@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -243,7 +243,8 @@ export function removeIsolatedProvider(agentDir: string, providerId: string): { 
  * caller looked (a provider added, a model removed, a value set on the host)
  * is kept: only the `input` of a model still listed without one is set. A
  * model with an `input` keeps it. Writes nothing when nothing changes, and
- * refuses to rewrite a file that can't be parsed.
+ * refuses to rewrite a file that can't be parsed, or one that is a link (the
+ * write renames a new file over it, which would replace the link unasked).
  */
 export function recordIsolatedModelInputs(
   agentDir: string,
@@ -252,6 +253,11 @@ export function recordIsolatedModelInputs(
 ): { path: string; recorded: string[]; error?: string } {
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) return { path: current.path, recorded: [], error: current.error };
+  try {
+    if (lstatSync(current.path).isSymbolicLink()) return { path: current.path, recorded: [], error: "models.json is a link" };
+  } catch {
+    return { path: current.path, recorded: [], error: "models.json can't be read" };
+  }
   const provider = Object.hasOwn(current.config.providers, providerId) ? current.config.providers[providerId] : undefined;
   if (!provider || !Array.isArray(provider.models)) return { path: current.path, recorded: [] };
   const recorded: string[] = [];
@@ -322,7 +328,8 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * the same address, still refusing redirects. Only Ollama Cloud's registration
  * and start-up check pass it, for its fixed address. It is called at most once,
  * and only when such an answer comes; `keyed` lists the models that answered
- * only then.
+ * only then. `notChat` lists the models that answered without "completion"
+ * (embedding models), whether or not they are dropped.
  */
 export async function ollamaChatModelIds(params: {
   /** The OpenAI-compatible base URL, ending in /v1. */
@@ -335,9 +342,9 @@ export async function ollamaChatModelIds(params: {
   /** The key for the single retry after a 401 or 403; undefined: no retry. Never logged or returned. */
   retryKey?: () => Promise<string | undefined>;
   fetchImpl?: typeof fetch;
-}): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[]; keyed: string[] }> {
+}): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[]; keyed: string[]; notChat: string[] }> {
   const base = normalizeBaseUrl(params.baseUrl);
-  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [], noVision: [], keyed: [] };
+  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [], noVision: [], keyed: [], notChat: [] };
   const root = base.slice(0, -"/v1".length);
   const fetchImpl = params.fetchImpl ?? fetch;
   // One deadline for every lookup: a server that stops answering costs this long, once.
@@ -346,6 +353,7 @@ export async function ollamaChatModelIds(params: {
   const vision = new Set<string>();
   const noVision = new Set<string>();
   const keyed = new Set<string>();
+  const notChat = new Set<string>();
   const ask = (id: string, key?: string): Promise<Response> =>
     fetchImpl(`${root}/api/show`, {
       method: "POST",
@@ -392,7 +400,7 @@ export async function ollamaChatModelIds(params: {
       if (capabilities.includes("completion")) {
         (capabilities.includes("vision") ? vision : noVision).add(id);
         if (withKey) keyed.add(id);
-      }
+      } else if (capabilities.length > 0) notChat.add(id);
       return capabilities.length > 0 && !capabilities.includes("completion");
     } catch {
       return false;
@@ -410,8 +418,8 @@ export async function ollamaChatModelIds(params: {
     clearTimeout(timeout);
   }
   const ids = params.ids.filter((id) => !dropped.has(id));
-  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)), noVision: params.ids.filter((id) => noVision.has(id)), keyed: params.ids.filter((id) => keyed.has(id)) };
-  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)), noVision: ids.filter((id) => noVision.has(id)), keyed: ids.filter((id) => keyed.has(id)) };
+  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)), noVision: params.ids.filter((id) => noVision.has(id)), keyed: params.ids.filter((id) => keyed.has(id)), notChat: params.ids.filter((id) => notChat.has(id)) };
+  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)), noVision: ids.filter((id) => noVision.has(id)), keyed: ids.filter((id) => keyed.has(id)), notChat: params.ids.filter((id) => notChat.has(id)) };
 }
 
 /**

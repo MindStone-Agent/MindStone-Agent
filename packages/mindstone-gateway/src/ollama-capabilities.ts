@@ -16,9 +16,13 @@
  *   `/api/show` without one. A model that answers 401 or 403 is asked once more
  *   with the provider's key as Pi resolves it under the provider key source
  *   policy, never with a key that carries a gateway credential; the key is
- *   resolved only then. A local Ollama is asked only at a local address, with no key.
+ *   resolved only then, and never when resolving it would run a command (a `!`
+ *   key or header, allowed only by MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES), since
+ *   that runs synchronously. A local Ollama is asked only at a local address,
+ *   with no key.
  * - Bounded: at most 100 models a provider, 4 seconds a lookup and 8 seconds a
  *   provider. It runs after the gateway is listening and never holds a request.
+ * - models.json is never rewritten when it doesn't parse or is a link.
  * - The log line has counts only: never a key, an address or a reply.
  */
 
@@ -35,6 +39,8 @@ export type OllamaCapabilityCheckDeps = {
   isLocalHost(hostname: string): boolean;
   /** The provider's key as Pi resolves it, or why it can't be used. */
   providerApiKey(providerId: string): Promise<{ ok: true; apiKey?: string; baseUrl?: string } | { ok: false; error: string }>;
+  /** Whether resolving the provider's key or headers would run a command. */
+  keyRunsCommand(providerId: string): Promise<boolean>;
   /** Whether a value carries one of the gateway's own credentials. */
   carriesGatewayCredential(value: string): boolean;
   /** The gateway's admin write lock, so this write never interleaves with a registration's. */
@@ -51,6 +57,10 @@ export type OllamaCapabilityCheckResult = {
   vision: number;
   /** Recorded only from the keyed retry after a 401 or 403. */
   keyed: number;
+  /** Answered, but without "completion" (embedding models): nothing to record. */
+  notChat: number;
+  /** Why the answers weren't written, in fixed words. */
+  notWritten?: string;
   /** Why the key wasn't used when a retry needed it, in fixed words. */
   keyNotUsed?: string;
   /** Why the provider wasn't asked, in fixed words. */
@@ -77,6 +87,16 @@ function lookupTarget(
     if (trimmed(baseUrl) !== fixed) return { skipped: "its address isn't Ollama Cloud's" };
     // The key, for a model that answered 401 or 403 only: every guard applies, and a refused key is never sent.
     const retryKey = async (): Promise<string | undefined> => {
+      // A command runs synchronously when Pi resolves it; at start it is never run.
+      try {
+        if (await deps.keyRunsCommand(providerId)) {
+          result.keyNotUsed = "its key is a command, which isn't run at start";
+          return undefined;
+        }
+      } catch {
+        result.keyNotUsed = "its key can't be read";
+        return undefined;
+      }
       let auth: Awaited<ReturnType<OllamaCapabilityCheckDeps["providerApiKey"]>>;
       try {
         auth = await deps.providerApiKey(providerId);
@@ -120,7 +140,10 @@ function lookupTarget(
 export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityCheckDeps): Promise<OllamaCapabilityCheckResult[]> {
   const results: OllamaCapabilityCheckResult[] = [];
   const snapshot = readIsolatedModelsConfig(deps.agentDir);
-  if (snapshot.error) return results;
+  if (snapshot.error) {
+    deps.log("[mindstone] model capabilities at start: models.json can't be read, so nothing was checked");
+    return results;
+  }
   for (const providerId of PROVIDERS) {
     const provider = Object.hasOwn(snapshot.config.providers, providerId) ? snapshot.config.providers[providerId] : undefined;
     if (!provider || !Array.isArray(provider.models)) continue;
@@ -128,7 +151,7 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
       .filter((model) => model && typeof model === "object" && typeof model.id === "string" && model.input === undefined)
       .map((model) => model.id);
     if (missing.length === 0) continue;
-    const result: OllamaCapabilityCheckResult = { providerId, missing: missing.length, recorded: 0, vision: 0, keyed: 0 };
+    const result: OllamaCapabilityCheckResult = { providerId, missing: missing.length, recorded: 0, vision: 0, keyed: 0, notChat: 0 };
     results.push(result);
     try {
       const target = lookupTarget(providerId, provider.baseUrl, deps, result);
@@ -146,13 +169,20 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
       });
       // Only answers: a model Ollama answered for with vision reads images, without it text only.
       // A model with no answer is in neither list and keeps no `input`.
+      result.notChat = answer.notChat.length;
       const inputs = new Map<string, Array<"text" | "image">>();
       for (const id of answer.vision) inputs.set(id, ["text", "image"]);
       for (const id of answer.noVision) inputs.set(id, ["text"]);
       if (inputs.size === 0) continue;
-      const written = await deps.writeLock(() => recordIsolatedModelInputs(deps.agentDir, providerId, inputs));
+      let written: ReturnType<typeof recordIsolatedModelInputs>;
+      try {
+        written = await deps.writeLock(() => recordIsolatedModelInputs(deps.agentDir, providerId, inputs));
+      } catch {
+        result.notWritten = "models.json can't be written";
+        continue;
+      }
       if (written.error) {
-        result.skipped = "models.json can't be read";
+        result.notWritten = written.error === "models.json is a link" ? "models.json is a link" : "models.json can't be read";
         continue;
       }
       result.recorded = written.recorded.length;
@@ -163,11 +193,18 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
     }
   }
   for (const result of results) {
-    const unset = result.missing - result.recorded;
+    if (result.skipped) {
+      deps.log(`[mindstone] model capabilities at start: ${result.providerId}: ${result.missing} model(s) with no recorded input not asked (${result.skipped})`);
+      continue;
+    }
+    const unset = result.missing - result.recorded - result.notChat;
     deps.log(
-      result.skipped
-        ? `[mindstone] model capabilities at start: ${result.providerId}: ${result.missing} model(s) with no recorded input not asked (${result.skipped})`
-        : `[mindstone] model capabilities at start: ${result.providerId}: ${result.recorded} of ${result.missing} recorded (${result.vision} read images; ${result.recorded - result.keyed} answered without a key, ${result.keyed} with the key after a 401 or 403)${result.keyNotUsed ? `; the key wasn't used (${result.keyNotUsed})` : ""}; ${unset} unanswered or failed, left unset and asked again at the next start`,
+      `[mindstone] model capabilities at start: ${result.providerId}: ${result.recorded} of ${result.missing} recorded ` +
+        `(${result.vision} read images; ${result.recorded - result.keyed} answered without a key, ${result.keyed} with the key after a 401 or 403)` +
+        (result.keyNotUsed ? `; the key wasn't used (${result.keyNotUsed})` : "") +
+        (result.notWritten ? `; the answers weren't written (${result.notWritten})` : "") +
+        `; ${result.notChat} not chat models (nothing to record)` +
+        `; ${unset} unanswered, failed or not written, left unset and asked again at the next start`,
     );
   }
   return results;

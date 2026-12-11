@@ -4,8 +4,9 @@
 //   so the gateway uses Ollama Cloud's real, fixed address and the stub receives the request.
 // - Any other address that isn't loopback fails as a refused connection: nothing leaves the machine
 //   and no request reaches a real model.
-// ROUTE_LOG, when set, gets one line per request: "routed <path>", "blocked <host>" or "passed <host>"
-// (never a query, header or body).
+// ROUTE_LOG, when set, gets "loaded" when this module is imported (so a smoke can see it is in place),
+// then one line per request: "routed <path>", "blocked <host>" or "passed <host>" (never a query, header
+// or body).
 import { appendFileSync } from "node:fs";
 
 const realFetch = globalThis.fetch;
@@ -14,6 +15,7 @@ const log = (line) => {
   if (process.env.ROUTE_LOG) appendFileSync(process.env.ROUTE_LOG, `${line}\n`);
 };
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+log("loaded");
 
 globalThis.fetch = async function routedFetch(input, init) {
   const original = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;

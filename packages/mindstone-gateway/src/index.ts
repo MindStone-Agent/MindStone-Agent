@@ -10800,6 +10800,22 @@ export async function stopConfiguredConnectors(): Promise<void> {
   runningConnectors.clear();
 }
 
+/**
+ * Whether resolving a provider's key or headers would run a command: a `!` value
+ * (allowed only by MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES) for its key or a header in
+ * models.json, or its stored key in auth.json. Pi runs those synchronously.
+ */
+async function providerKeyRunsCommand(agentDir: string, providerId: string): Promise<boolean> {
+  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as (IsolatedProviderConfigShape | undefined);
+  const values: unknown[] = [provider?.apiKey, ...Object.values(provider?.headers ?? {})];
+  for (const model of Array.isArray(provider?.models) ? provider.models : []) values.push(...Object.values((model as { headers?: Record<string, unknown> })?.headers ?? {}));
+  for (const override of Object.values(provider?.modelOverrides ?? {})) values.push(...Object.values((override as { headers?: Record<string, unknown> } | undefined)?.headers ?? {}));
+  const stored = await piProviderCredential(agentDir, providerId);
+  if (stored?.type === "api_key") values.push(stored.key);
+  return values.some((value) => typeof value === "string" && value.startsWith("!"));
+}
+type IsolatedProviderConfigShape = { apiKey?: unknown; headers?: Record<string, unknown>; models?: unknown[]; modelOverrides?: Record<string, unknown> };
+
 /** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */
 async function recordOllamaCapabilitiesAtStart(): Promise<void> {
   try {
@@ -10812,6 +10828,7 @@ async function recordOllamaCapabilitiesAtStart(): Promise<void> {
       agentDir,
       isLocalHost,
       providerApiKey: (providerId) => new PiMindStoneProvider({ agentDir }).providerApiKey(providerId),
+      keyRunsCommand: (providerId) => providerKeyRunsCommand(agentDir, providerId),
       carriesGatewayCredential: (value) => carriesGatewayCredential(value, loaded.config, configPath),
       writeLock: withAdminWriteLock,
       log: (line) => console.log(line),

@@ -13,14 +13,18 @@
 #   B  An install registered without the flags (as before this change) gets them at the next start; the
 #      one keyed retry uses the key it already holds, so nothing is re-entered.
 #   C  A model that already has an input is not asked and keeps it.
-#   D  An Ollama Cloud entry whose address isn't Ollama Cloud's is never asked. With a key source refused
-#      by the policy (#476), or a key that is a gateway credential, the keyless lookups still run and no
-#      key is ever sent.
+#   D  An Ollama Cloud entry whose address isn't Ollama Cloud's, and a local Ollama entry at a public
+#      address, are never asked. With a key source refused by the policy (#476), a key that is a gateway
+#      credential, or a key that is a command, the keyless lookups still run, no key is sent and no command
+#      runs. A models.json that doesn't parse, or is a link, is never rewritten.
 #   E  The key is in no log and no API response.
 #   F  A local Ollama registered before #295 gets its flags at start, asked with no key.
-#   G  A failed lookup records nothing (never text only), and the next start asks again.
-#   H  The start-up check never holds the gateway: /health answers while a lookup hangs, each lookup has its
-#      own time limit, and the log line has counts only.
+#   G  A failed lookup records nothing (never text only), and the next start asks again. A redirect is never
+#      followed, also on the keyed retry.
+#   H  The start-up check never holds the gateway: /health answers while a lookup hangs; each lookup has its
+#      own time limit, each provider 8 seconds, and at most 100 models are asked; the log line has counts
+#      only, embedding models counted apart.
+#   R  The fetch router is in place (a positive control for E4).
 #   I  models.json changed during the check (a provider added, an input set on the host) keeps the change.
 # Every assertion is named; a failing one prints "FAIL [<id>]" and the run goes on, then exits non-zero.
 # Binds base+127 and base+128: run one smoke at a time. Synthetic keys only; no live model calls.
@@ -105,7 +109,13 @@ api_input_of() { get /admin/models | node -e 'let s="";process.stdin.on("data",(
 # shows <path> <model> [auth]: how many requests the stub got at the path for the model (with that auth: key, other, null).
 shows() { node -e 'const [p,m,a]=process.argv.slice(1); const n=require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((e)=>e.path===p&&e.model===m&&(a===undefined||String(e.auth)===a)).length; console.log(n)' "$@"; }
 # keyed_shows: how many /api/show requests carried any Authorization header, and for which models.
-keyed_shows() { node -e 'const e=require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((x)=>/api\/show$/.test(x.path??"")&&x.auth!==null); console.log(e.length+":"+e.map((x)=>x.model+"="+x.auth).join(","))'; }
+keyed_shows() { node -e 'const e=require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((x)=>/api\/show$/.test(x.path??"")&&x.auth!==null); console.log(e.length+":"+e.map((x)=>x.model+"="+x.auth).sort().join(","))'; }
+# hits <path>: how many requests reached the path, whatever the model.
+hits() { node -e 'console.log(require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((x)=>x.path===process.argv[1]).length)' "$1"; }
+# hits_like <regex>: how many requests reached a path matching it.
+hits_like() { node -e 'const r=new RegExp(process.argv[1]); console.log(require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((x)=>r.test(x.path??"")).length)' "$1"; }
+# input_count <provider> <id regex> <input json>: how many of the provider's models matching the regex have that input.
+input_count() { node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const r=new RegExp(process.argv[3]); console.log((c.providers[process.argv[2]]?.models??[]).filter((m)=>r.test(m.id)&&JSON.stringify(m.input)===process.argv[4]).length)' "${MODELS_JSON}" "$1" "$2" "$3"; }
 # first_auth <model>: the Authorization of the first /api/show request for the model (key, other, null, none).
 first_auth() { node -e 'const e=require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).find((x)=>x.path==="/api/show"&&x.model===process.argv[1]); console.log(e?String(e.auth):"none")' "$1"; }
 is() { [[ "$1" == "$2" ]]; }
@@ -123,6 +133,7 @@ LOCAL_URL="http://127.0.0.1:${STUB_PORT}/local/v1"
 
 # A. Registration through the admin API, with the key from a stored secret.
 start_gateway A
+check R0 "the fetch router is loaded in the gateway" grep -qx loaded "${ROUTE_LOG}"
 check A0 "advanced settings are granted (registering a provider needs them)" is "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200
 check A0 "the key is stored as a secret" is "$(post /admin/secrets/ollama-cloud.key "{\"value\":\"${CLOUD_KEY}\"}")" 200
 mark_stub
@@ -133,18 +144,20 @@ check A3 "registration records gpt-oss:120b as text only" is "$(input_of ollama-
 check A4 "GET /admin/models gives deepseek-v4.1-flash image input" is "$(api_input_of ollama-cloud/deepseek-v4.1-flash)" '["text","image"]'
 check A5 "GET /admin/models gives gpt-oss:120b text only" is "$(api_input_of ollama-cloud/gpt-oss:120b)" '["text"]'
 check A6 "registration's first lookup carries no Authorization header" is "$(first_auth deepseek-v4.1-flash):$(first_auth gpt-oss:120b):$(first_auth needs-key)" "null:null:null"
-check A7 "registration sends the key only on needs-key's single retry" is "$(keyed_shows)" "1:needs-key=key"
+check A7 "registration sends the key only on the single retry of the two models that answered 401" is "$(keyed_shows)" "2:needs-key-redirect=key,needs-key=key"
 check A8 "registration records needs-key, answered on the keyed retry after a 401, as reading images" is "$(input_of ollama-cloud needs-key)" '["text","image"]'
 check A9 "registration asks fail-500 once, with no key (no retry for a 500)" is "$(shows /api/show fail-500):$(shows /api/show fail-500 null)" "1:1"
 for model in fail-500 fail-badjson fail-redirect fail-hang; do
   check G1 "registration records nothing for ${model}, whose lookup failed" is "$(input_of ollama-cloud "${model}")" unset
 done
+check G5 "a redirect is never followed (registration)" is "$(hits /redirected/api/show)" 0
+check G7 "a keyed retry that is redirected never resends the key, and records nothing (registration)" is "$(hits /redirected-keyed/api/show):$(input_of ollama-cloud needs-key-redirect)" "0:unset"
 stop_gateway
 
 # B, C, F, G, H, I. An install registered without the flags, as before this change: the key it already holds
 # (as registration stores it), no input anywhere, plus a model whose input was set on the host, and a local
 # Ollama registered before #295.
-CLOUD_MODELS='[{"id":"deepseek-v4.1-flash"},{"id":"gpt-oss:120b"},{"id":"needs-key"},{"id":"race-model"},{"id":"host-set","input":["text"]},{"id":"fail-500"},{"id":"fail-badjson"},{"id":"fail-redirect"},{"id":"fail-hang"}]'
+CLOUD_MODELS='[{"id":"deepseek-v4.1-flash"},{"id":"gpt-oss:120b"},{"id":"needs-key"},{"id":"needs-key-redirect"},{"id":"race-model"},{"id":"host-set","input":["text"]},{"id":"fail-500"},{"id":"fail-badjson"},{"id":"fail-redirect"},{"id":"fail-hang"}]'
 LOCAL_ENTRY='{"name":"Ollama (local)","baseUrl":"'"${LOCAL_URL}"'","api":"openai-completions","apiKey":"ollama","models":[{"id":"llava-local"},{"id":"llama-local"}]}'
 set_models '{"ollama-cloud":'"$(cloud_entry "\"${CLOUD_KEY}\"" "${CLOUD_URL}" "${CLOUD_MODELS}")"',"ollama":'"${LOCAL_ENTRY}"'}'
 mark_stub
@@ -168,16 +181,18 @@ check B1 "at start, deepseek-v4.1-flash is recorded as reading images" is "$(inp
 check B2 "at start, gpt-oss:120b is recorded as text only" is "$(input_of ollama-cloud gpt-oss:120b)" '["text"]'
 check B3 "GET /admin/models gives deepseek-v4.1-flash image input after the restart" is "$(api_input_of ollama-cloud/deepseek-v4.1-flash)" '["text","image"]'
 check B4 "the start-up lookups to Ollama Cloud carry no Authorization header" is "$(first_auth deepseek-v4.1-flash):$(first_auth gpt-oss:120b):$(first_auth needs-key)" "null:null:null"
-check B5 "at start, the key goes only on needs-key's single retry" is "$(keyed_shows)" "1:needs-key=key"
+check B5 "at start, the key goes only on the single retry of the two models that answered 401" is "$(keyed_shows)" "2:needs-key-redirect=key,needs-key=key"
 check B6 "at start, needs-key, answered on the keyed retry after a 401, is recorded as reading images" is "$(input_of ollama-cloud needs-key)" '["text","image"]'
-check G5 "at start, fail-500 is asked once, with no key (no retry for a 500)" is "$(shows /api/show fail-500):$(shows /api/show fail-500 null)" "1:1"
+check G5 "a redirect is never followed (start)" is "$(hits /redirected/api/show)" 0
+check G7 "a keyed retry that is redirected never resends the key, and records nothing (start)" is "$(hits /redirected-keyed/api/show):$(input_of ollama-cloud needs-key-redirect)" "0:unset"
+check G6 "at start, fail-500 is asked once, with no key (no retry for a 500)" is "$(shows /api/show fail-500):$(shows /api/show fail-500 null)" "1:1"
 check C1 "a model with an input set on the host is not asked" is "$(shows /api/show host-set)" 0
 check C2 "a model with an input set on the host keeps it" is "$(input_of ollama-cloud host-set)" '["text"]'
 for model in fail-500 fail-badjson fail-redirect fail-hang; do
   check G2 "at start, nothing is recorded for ${model}, whose lookup failed" is "$(input_of ollama-cloud "${model}")" unset
 done
 check H2 "each start-up lookup has its own limit (the hanging one is dropped well before the provider's)" node -e 'const e=require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).find((x)=>x.event==="hang-closed"); process.exit(e&&e.heldMs<6500?0:1)'
-check H3 "the start-up check logs counts for the unanswered models" grep -qE 'model capabilities at start: ollama-cloud: 3 of 8 recorded \(2 read images; 2 answered without a key, 1 with the key after a 401 or 403\); 5 unanswered or failed' "${GATEWAY_LOG}"
+check H3 "the start-up check logs counts for the unanswered models" grep -qE 'model capabilities at start: ollama-cloud: 3 of 9 recorded \(2 read images; 2 answered without a key, 1 with the key after a 401 or 403\); 0 not chat models \(nothing to record\); 6 unanswered, failed or not written' "${GATEWAY_LOG}"
 check I1 "a provider added during the start-up check is still in models.json" is "$(input_of added-during-check m1)" unset
 check I2 "an input set on the host during the start-up check is kept" is "$(input_of ollama-cloud race-model)" '["text"]'
 check F1 "at start, a local Ollama model that reads images is recorded so" is "$(input_of ollama llava-local)" '["text","image"]'
@@ -196,14 +211,17 @@ stop_gateway
 # D. An Ollama Cloud entry at another address is never asked. A refused key source (#476) or a gateway
 # credential as the key: the keyless lookups still run, and no key is sent on the retry.
 D_MODELS='[{"id":"deepseek-v4.1-flash"},{"id":"needs-key"}]'
-start_d() { # start_d <id> <apiKey json> <baseUrl>
-  set_models '{"ollama-cloud":'"$(cloud_entry "$2" "$3" "${D_MODELS}")"'}'
+start_d() { # start_d <id> <apiKey json> <baseUrl> [local entry json]
+  set_models '{"ollama-cloud":'"$(cloud_entry "$2" "$3" "${D_MODELS}")"''"${4:+,\"ollama\":$4}"'}'
   mark_stub
   local before; before="$(grep -c 'model capabilities at start: ollama-cloud' "${GATEWAY_LOG}" || true)"
   start_gateway "$1"
   for _ in $(seq 1 80); do [[ "$(grep -c 'model capabilities at start: ollama-cloud' "${GATEWAY_LOG}")" -gt "${before}" ]] && break; sleep 0.25; done
 }
-start_d D1 "\"${CLOUD_KEY}\"" "http://127.0.0.1:${STUB_PORT}/v1"
+start_d D1 "\"${CLOUD_KEY}\"" "http://127.0.0.1:${STUB_PORT}/v1" '{"name":"Ollama (local)","baseUrl":"http://example.com/v1","api":"openai-completions","apiKey":"ollama","models":[{"id":"llava-local"}]}'
+for _ in $(seq 1 40); do grep -qF "isn't a local server's" "${GATEWAY_LOG}" && break; sleep 0.25; done
+check D5 "a local Ollama entry at a public address: not asked, nothing recorded, and the log says why" bash -c '[[ "$(grep -c example.com "$1")" == 0 ]] && grep -qF "1 model(s) with no recorded input not asked (its address isn'"'"'t a local server'"'"'s)" "$2"' _ "${ROUTE_LOG}" "${GATEWAY_LOG}"
+check D5 "a local Ollama entry at a public address keeps no input" is "$(input_of ollama llava-local)" unset
 check D1 "an Ollama Cloud entry whose address isn't Ollama Cloud's: not asked" is "$(node -e 'console.log(require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((e)=>/api\/show$/.test(e.path??"")).length)')" 0
 check D1 "an Ollama Cloud entry whose address isn't Ollama Cloud's: nothing recorded" is "$(input_of ollama-cloud deepseek-v4.1-flash)" unset
 check D1 "an Ollama Cloud entry whose address isn't Ollama Cloud's: the log says why, in counts" grep -qF "2 model(s) with no recorded input not asked (its address isn't Ollama Cloud's)" "${GATEWAY_LOG}"
@@ -215,14 +233,60 @@ run_d_key() { # run_d_key <id> <label> <apiKey json> <reason>
   check "$1" "$2: the log says the key wasn't used, and why" grep -qF "the key wasn't used ($4)" "${GATEWAY_LOG}"
   stop_gateway
 }
-run_d_key D2 "an Ollama Cloud key source refused by the policy (a command)" "\"!printf ${CLOUD_KEY}\"" "its key source is refused or can't be resolved"
+run_d_key D2 "an Ollama Cloud key source refused by the policy (it names the gateway token's variable)" "\"\$SMOKE_GW_TOKEN\"" "its key source is refused or can't be resolved"
 run_d_key D3 "an Ollama Cloud key that is the gateway's own token" "\"${SMOKE_GW_TOKEN}\"" "its key carries a gateway credential"
+
+# D8. A key that is a command, allowed by the host flag: never run at start (it would run synchronously).
+MARKER="${TEMP_RUNTIME}/command-ran"
+export MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1
+run_d_key D8 "an Ollama Cloud key that is a command (allowed by the host flag)" "\"!touch ${MARKER}; printf ${CLOUD_KEY}\"" "its key is a command, which isn't run at start"
+unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES
+check D8 "the key command never ran at start" bash -c '[[ ! -e "$1" ]]' _ "${MARKER}"
+
+# D6. A models.json that doesn't parse: nothing checked, nothing written, the gateway answers.
+printf '{ "providers": { not json\n' >"${MODELS_JSON}"
+BEFORE_SUM="$(shasum -a 256 "${MODELS_JSON}")"
+mark_stub
+start_gateway D6
+wait_log "models.json can't be read, so nothing was checked" || true
+check D6 "a models.json that doesn't parse: the log says so, nothing is asked or rewritten" bash -c 'grep -qF "models.json can'"'"'t be read, so nothing was checked" "$1" && [[ "$(shasum -a 256 "$2")" == "$3" ]]' _ "${GATEWAY_LOG}" "${MODELS_JSON}" "${BEFORE_SUM}"
+check D6 "a models.json that doesn't parse: no lookup at all" is "$(hits_like 'api/show$')" 0
+stop_gateway
+
+# D7. models.json is a link: the lookups run, the answers are not written, and the link stays a link.
+REAL_MODELS="${TEMP_RUNTIME}/models.real.json"
+rm -f "${MODELS_JSON}"
+PROVIDERS='{"ollama-cloud":'"$(cloud_entry "\"${CLOUD_KEY}\"" "${CLOUD_URL}" '[{"id":"deepseek-v4.1-flash"}]')"'}' node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({providers: JSON.parse(process.env.PROVIDERS)}, null, 2) + "\n", {mode: 0o600})' "${REAL_MODELS}"
+ln -s "${REAL_MODELS}" "${MODELS_JSON}"
+mark_stub
+before_d7="$(grep -c 'model capabilities at start: ollama-cloud' "${GATEWAY_LOG}" || true)"
+start_gateway D7
+for _ in $(seq 1 80); do [[ "$(grep -c 'model capabilities at start: ollama-cloud' "${GATEWAY_LOG}")" -gt "${before_d7}" ]] && break; sleep 0.25; done
+check D7 "models.json as a link is not rewritten: still a link, the target unchanged, and the log says why" bash -c '[[ -L "$1" ]] && grep -qF "the answers weren'"'"'t written (models.json is a link)" "$2"' _ "${MODELS_JSON}" "${GATEWAY_LOG}"
+check D7 "models.json as a link: the target keeps no input" is "$(input_of ollama-cloud deepseek-v4.1-flash)" unset
+stop_gateway
+rm -f "${MODELS_JSON}"
+
+# H4-H6. The per-provider limit (17 models that each answer in 3 s: two batches of 8 finish, the third is
+# stopped at 8 s) and the 100-model cap (a local Ollama with 106 models: only the first 100 are asked).
+SLOW='['"$(for i in $(seq 0 16); do printf '%s{"id":"slow-%d"}' "$([[ $i -gt 0 ]] && echo ,)" "$i"; done)"']'
+CAP='[{"id":"embed-local"}'"$(for i in $(seq 0 104); do printf ',{"id":"cap-%d"}' "$i"; done)"']'
+set_models '{"ollama-cloud":'"$(cloud_entry "\"${CLOUD_KEY}\"" "${CLOUD_URL}" "${SLOW}")"',"ollama":{"name":"Ollama (local)","baseUrl":"'"${LOCAL_URL}"'","api":"openai-completions","apiKey":"ollama","models":'"${CAP}"'}}'
+mark_stub
+before_h4="$(grep -c 'model capabilities at start: ollama:' "${GATEWAY_LOG}" || true)"
+start_gateway H4
+for _ in $(seq 1 120); do [[ "$(grep -c 'model capabilities at start: ollama:' "${GATEWAY_LOG}")" -gt "${before_h4}" ]] && break; sleep 0.25; done
+check H4 "the 8-second provider limit: 16 of 17 slow models recorded, the third batch stopped" is "$(input_count ollama-cloud '^slow-' '["text"]'):$(input_of ollama-cloud slow-16)" "16:unset"
+check H5 "at most 100 models of a provider are asked" is "$(hits /local/api/show)" 100
+check H6 "an embedding model is counted apart in the log, not as unanswered" grep -qE 'model capabilities at start: ollama: 99 of 106 recorded \(0 read images; 99 answered without a key, 0 with the key after a 401 or 403\); 1 not chat models \(nothing to record\); 6 unanswered' "${GATEWAY_LOG}"
+stop_gateway
 
 # E. The key is in no log and no API response. (The stub logs only whether the key matched.)
 check E1 "the key is not in the gateway log" not_contains "${GATEWAY_LOG}" "${CLOUD_KEY}"
 check E2 "the key is not in any API response" not_contains "${RESPONSES}" "${CLOUD_KEY}"
 check E3 "the key is not in the admin audit log" not_contains "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" "${CLOUD_KEY}"
 check E4 "the fetch router sent nothing past loopback but Ollama Cloud's address" not_contains "${ROUTE_LOG}" "blocked"
+check E6 "requests to Ollama Cloud were routed to the stub" grep -q '^routed /api/show' "${ROUTE_LOG}"
 check E5 "the start-up log lines have counts, not addresses" bash -c '! grep "model capabilities at start" "$1" | grep -qE "https?://|127\.0\.0\.1"' _ "${GATEWAY_LOG}"
 
 if [[ "${failures}" -gt 0 ]]; then

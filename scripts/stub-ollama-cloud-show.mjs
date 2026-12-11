@@ -7,13 +7,18 @@
 //   GET  /api/tags     the same models in Ollama's own form
 //   POST /api/show     each model's capabilities:
 //     needs-key                                  401 with no key; with the key: completion, vision
+//     needs-key-redirect                         401 with no key; with the key: 302 to /redirected-keyed/api/show
+//     slow-<n>                                   completion, after 3 seconds
 //     deepseek-v4.1-flash, race-model, host-set   completion, thinking, tools, vision
 //     gpt-oss:120b                               completion, tools, thinking (no vision)
 //     fail-500                                   HTTP 500
 //     fail-badjson                               200 with a body that isn't JSON
-//     fail-redirect                              302 to another path (a lookup refuses redirects)
+//     fail-redirect                              302 to /redirected/api/show (a lookup refuses redirects)
+//   /redirected/api/show and /redirected-keyed/api/show answer completion, vision, so a followed redirect
+//   would record something; the smoke asserts they are never reached.
 //     fail-hang                                  never answers (held until the caller gives up)
-// A local Ollama under /local (no key needed): llava-local reads images, llama-local doesn't.
+// A local Ollama under /local (no key needed): llava-local reads images, llama-local doesn't, embed-local is
+// an embedding model, and cap-<n> can chat.
 //
 // STUB_LOG gets one JSON line per request: { path, model, auth } where auth is "key" (the expected key),
 // "other" (some other Authorization) or null (none); never the header's value. A held request adds
@@ -29,7 +34,7 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-const CLOUD_MODELS = ["deepseek-v4.1-flash", "gpt-oss:120b", "needs-key", "fail-500", "fail-badjson", "fail-redirect", "fail-hang"];
+const CLOUD_MODELS = ["deepseek-v4.1-flash", "gpt-oss:120b", "needs-key", "needs-key-redirect", "fail-500", "fail-badjson", "fail-redirect", "fail-hang"];
 const VISION = ["completion", "thinking", "tools", "vision"];
 const TEXT = ["completion", "tools", "thinking"];
 
@@ -43,6 +48,7 @@ createServer((req, res) => {
     try { model = JSON.parse(raw).model; } catch { model = undefined; }
     const path = req.url ?? "";
     log({ path, method: req.method, model: model ?? null, auth });
+    if (path === "/redirected/api/show" || path === "/redirected-keyed/api/show") return json(res, 200, { capabilities: VISION });
     const local = path.startsWith("/local/");
     const route = local ? path.slice("/local".length) : path;
     if (!local && (auth === "other" || (auth !== "key" && route !== "/api/show"))) return json(res, 401, { error: "unauthorized" });
@@ -53,10 +59,20 @@ createServer((req, res) => {
       return json(res, 200, { models: (local ? ["llava-local", "llama-local"] : CLOUD_MODELS).map((name) => ({ name, model: name })) });
     }
     if (route === "/api/show" && req.method === "POST") {
-      if (local) return model === "llava-local" ? json(res, 200, { capabilities: ["completion", "vision"] }) : model === "llama-local" ? json(res, 200, { capabilities: ["completion"] }) : json(res, 404, { error: "not found" });
+      if (local) {
+        if (model === "llava-local") return json(res, 200, { capabilities: ["completion", "vision"] });
+        if (model === "llama-local" || /^cap-\d+$/.test(model ?? "")) return json(res, 200, { capabilities: ["completion"] });
+        if (model === "embed-local") return json(res, 200, { capabilities: ["embedding"] });
+        return json(res, 404, { error: "not found" });
+      }
       if (model === "deepseek-v4.1-flash" || model === "race-model" || model === "host-set") return json(res, 200, { capabilities: VISION });
       if (model === "gpt-oss:120b") return json(res, 200, { capabilities: TEXT });
       if (model === "needs-key") return auth === "key" ? json(res, 200, { capabilities: ["completion", "vision"] }) : json(res, 401, { error: "unauthorized" });
+      if (model === "needs-key-redirect") {
+        if (auth !== "key") return json(res, 401, { error: "unauthorized" });
+        res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected-keyed/api/show` }); res.end(); return;
+      }
+      if (/^slow-\d+$/.test(model ?? "")) { setTimeout(() => json(res, 200, { capabilities: TEXT }), 3000); return; }
       if (model === "fail-500") return json(res, 500, { error: "internal" });
       if (model === "fail-badjson") { res.writeHead(200, { "content-type": "application/json" }); res.end("this is not json"); return; }
       if (model === "fail-redirect") { res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected/api/show` }); res.end(); return; }
