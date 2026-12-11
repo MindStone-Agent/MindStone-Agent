@@ -105,6 +105,8 @@ const plans = {
   "stop before any text": [[B + "mindstone-skill-proposal\n", 0], ...slowly(skill, 6, 120)],
   // A fence name still being written, held four seconds, then the client goes away.
   "stop at partial opener": [["Here it is:\n\n" + B + "mindstone-ski", 0], ["", 4000], ["ll-proposal\n" + skill + "\n" + B + "\n", 0]],
+  // A bare fence at "m" (markdown, mermaid, matlab all start so), held four seconds, then the client goes away.
+  "stop at bare m": [["Example:\n\n" + B + "m", 0], ["", 4000], ["ermaid\ngraph TD\n" + B + "\n", 0]],
   // A shown line that mentions a fence name and ends in a space, then a pause: nothing is held.
   "inline mention": [["Use `mindstone-skill-proposal` blocks for that. ", 0], ["", 1500], ["Done.", 0]],
 };
@@ -315,6 +317,12 @@ await check("a turn stopped while a fence name is still being written, held a wh
   ok(entry && entry.metadata?.stopped === true && entry.text === "Here it is:\n\n" + STOPPED_PROPOSAL_NOTE, "no note after the partial opener: " + JSON.stringify(entry?.text));
   ok(got.statuses.length === 1 && got.statuses[0].text === "Writing a proposal for your approval\u2026\n", "the statuses: " + JSON.stringify(got.statuses));
 });
+await check("a turn stopped at a bare fence and \"m\" (a language name, not yet a proposal): no note, and no proposal status", async () => {
+  const got = await stoppedTurn("conv-bare-m", "stop at bare m", "Example:", 1800);
+  const entry = stored("conv-bare-m").at(-1);
+  ok(entry && entry.metadata?.stopped === true && !entry.text.includes(STOPPED_PROPOSAL_NOTE), "a note for a bare m: " + JSON.stringify(entry?.text));
+  ok(got.statuses.every((status) => !status.text.startsWith("Writing a proposal")), "a proposal status for a bare m: " + JSON.stringify(got.statuses));
+});
 await check("a shown line that mentions a fence name and ends in a space, then a pause: no status (nothing is held)", async () => {
   const got = await readStream(await request("conv-inline", "inline mention", { stream: true }));
   ok(got.text.includes("blocks for that.") && got.text.includes("Done."), "control: the reply: " + JSON.stringify(got.text));
@@ -347,6 +355,33 @@ await check("a streamed turn aborted (POST /chat/abort) in the middle of a skill
   ok(got.text.includes("Here it is:") && !got.text.includes("mindstone-skill-proposal"), "control: the stream: " + JSON.stringify(got.text));
   ok(got.text.includes("Here it is:\n\n" + STOPPED_PROPOSAL_NOTE + "\n\n[The reply stopped here"), "no note before the stopped line: " + JSON.stringify(got.text));
   ok(pendingFor("conv-abort").length === 0, "something was put up for approval");
+});
+// A streamed turn aborted mid-block, with something run while it is in flight; returns the stream.
+async function abortedTurn(conversation, during) {
+  const response = await request(conversation, "abort mid block", { stream: true });
+  ok(response.status === 200, "status " + response.status);
+  const reading = readStream(response);
+  const key = await sessionKeyFor(conversation);
+  if (during) await during();
+  await sleep(1800);
+  const abort = await fetch(process.env.URL + "/chat/abort", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionKey: key }) });
+  const abortBody = await abort.json().catch(() => ({}));
+  ok(abortBody.aborted === true, "control: the abort found no run: " + abort.status + " " + JSON.stringify(abortBody));
+  return reading;
+}
+await check("an aborted turn in a conversation with an EARLIER pending approval still ends with the note (only this turn's approvals count)", async () => {
+  const first = await request("conv-abort-earlier", "skill block");
+  ok(first.status === 200 && pendingFor("conv-abort-earlier").length === 1, "control: the earlier turn's approval wasn't recorded");
+  const got = await abortedTurn("conv-abort-earlier");
+  ok(got.text.includes(STOPPED_PROPOSAL_NOTE + "\n\n[The reply stopped here"), "an earlier approval suppressed the note: " + JSON.stringify(got.text));
+});
+await check("an aborted turn while ANOTHER conversation records an approval still ends with the note (only this session's approvals count)", async () => {
+  const got = await abortedTurn("conv-abort-other", async () => {
+    await sleep(200);
+    const other = await request("conv-other-records", "skill block");
+    ok(other.status === 200 && pendingFor("conv-other-records").length === 1, "control: the other conversation's approval wasn't recorded");
+  });
+  ok(got.text.includes(STOPPED_PROPOSAL_NOTE + "\n\n[The reply stopped here"), "another session's approval suppressed the note: " + JSON.stringify(got.text));
 });
 await check("a non-owner's turn with a skill block, one with a persona block, one with both, and a streamed one: the reply says that kind can't be made from this chat; nothing is recorded", async () => {
   for (const [conversation, question, note] of [["conv-user-skill", "skill block", SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE], ["conv-user-persona", "persona block", PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE], ["conv-user-both", "both blocks", PROPOSALS_NOT_FROM_THIS_CHAT_NOTE]]) {

@@ -1016,6 +1016,8 @@ export class ReplyStreamFilter {
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
     this.#raw = this.#raw.trimEnd();
+    // The trim may have rewritten the open line's end: it is looked at again from its start.
+    this.#resetOpenLine();
     if (!options.failed) this.#finishedChars = this.#raw.length;
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
@@ -1266,10 +1268,62 @@ export class ReplyStreamFilter {
 
   /** The open line ends in a fence and the start of a proposal fence name, not shown: that name start. */
   #unshownOpenerPrefix(): string | undefined {
-    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length)).trimEnd();
-    const prefix = partialOpenerTail(line);
+    this.#trackOpenLine();
+    // Only the line's end can hold an opener being written: the last OPENER_TAIL_WINDOW characters are scanned.
+    const tail = this.#raw.slice(Math.max(this.#openLineStart, this.#raw.length - OPENER_TAIL_WINDOW)).trimEnd();
+    const prefix = partialOpenerTail(tail);
     if (!prefix || completeProposalName(prefix) === undefined) return undefined;
-    return this.#shown.endsWith(line) ? undefined : prefix;
+    return this.#openLineShown() ? undefined : prefix;
+  }
+
+  /** Where the line still being written starts in #raw, how much of #raw was looked at, and a fence name seen in that line. */
+  #openLineStart = 0;
+  #openLineScanned = 0;
+  #openLineHasName = false;
+
+  /**
+   * Keeps the open line's start, and whether a fence name is in it, as #raw grows: only the text added since the
+   * last look is scanned (#416's bounded push), with an overlap so a name split across pushes is found. A trim at a
+   * segment break shrinks #raw: the open line is then looked at once again from its start.
+   */
+  #trackOpenLine(): void {
+    const raw = this.#raw;
+    if (raw.length < this.#openLineScanned) this.#resetOpenLine();
+    const from = this.#openLineScanned;
+    // A line break as lineStartOf reads one: a line feed, or a carriage return not followed by a line feed (one
+    // that ended the last look may be followed by one now, so the scan starts a character back).
+    for (let index = raw.length - 1; index >= Math.max(0, from - 1); index -= 1) {
+      const char = raw[index];
+      if (char === "\n" || (char === "\r" && raw[index + 1] !== "\n")) {
+        if (index + 1 !== this.#openLineStart) {
+          this.#openLineStart = index + 1;
+          this.#openLineHasName = false;
+        }
+        break;
+      }
+    }
+    if (!this.#openLineHasName) {
+      const windowStart = Math.max(this.#openLineStart, from - PROPOSAL_NAME_OVERLAP);
+      this.#openLineHasName = ANY_PROPOSAL_NAME.test(raw.slice(windowStart));
+    }
+    this.#openLineScanned = raw.length;
+  }
+
+  /** Looks at the open line again from its start (after #raw was trimmed). */
+  #resetOpenLine(): void {
+    this.#openLineStart = lineStartOf(this.#raw, this.#raw.length);
+    this.#openLineScanned = this.#openLineStart;
+    this.#openLineHasName = false;
+  }
+
+  /**
+   * The open line is shown in full (trimmed, as the shown text is). A line past OPEN_LINE_LIMIT is held whole until
+   * it ends, so it isn't; a shorter one is compared, at most OPEN_LINE_LIMIT characters.
+   */
+  #openLineShown(): boolean {
+    const length = this.#raw.length - this.#openLineStart;
+    if (length > OPEN_LINE_LIMIT) return false;
+    return this.#shown.endsWith(this.#raw.slice(this.#openLineStart).trimEnd());
   }
 
   /**
@@ -1279,10 +1333,10 @@ export class ReplyStreamFilter {
    * only, scanned linearly).
    */
   get holdingProposalLine(): boolean {
+    this.#trackOpenLine();
+    if (this.#raw.length === this.#openLineStart) return false;
     // Trimmed as the shown text is (assistantPartText): a shown line that ends in a space is shown, not held.
-    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length)).trimEnd();
-    if (line === "") return false;
-    return ANY_PROPOSAL_NAME.test(line) ? !this.#shown.endsWith(line) : this.#unshownOpenerPrefix() !== undefined;
+    return this.#openLineHasName ? !this.#openLineShown() : this.#unshownOpenerPrefix() !== undefined;
   }
 }
 
@@ -1319,11 +1373,21 @@ function partialOpenerTail(line: string): string | undefined {
 }
 const PROPOSAL_NAMES = PROPOSAL_KIND_NAMES.map((kind) => `mindstone-${kind}-proposal`);
 
-/** The first proposal fence name that `prefix` starts (any case), or undefined when it starts none. */
+/**
+ * The first proposal fence name that `prefix` starts (any case), or undefined when it starts none. The prefix must
+ * be at least MIN_OPENER_PREFIX characters ("mind"): a shorter one ("m", "mi") also starts a common fence language
+ * (markdown, mermaid, matlab, mips...), and counts for nothing.
+ */
 function completeProposalName(prefix: string): string | undefined {
+  if (prefix.length < MIN_OPENER_PREFIX) return undefined;
   const lower = prefix.toLowerCase();
   return PROPOSAL_NAMES.find((name) => name.startsWith(lower) && name !== lower);
 }
+const MIN_OPENER_PREFIX = 4;
+/** How much of the open line's end an opener being written can span (a fence, a language word, a name start). */
+const OPENER_TAIL_WINDOW = 200;
+/** Longer than any proposal fence name, so one split across two pushes is found in the overlap. */
+const PROPOSAL_NAME_OVERLAP = 40;
 
 /** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
 function lineStartOf(text: string, at: number): number {

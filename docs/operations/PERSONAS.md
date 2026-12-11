@@ -202,8 +202,9 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   note in the stored reply (the note alone if nothing was shown); an
   aborted turn stores no reply, as before, and the note ends its stream.
   "Proposal text" is read as the stored reply is: a block, a fence name read
-  fail safe, or a fence name still being written ("```mindstone-ski"), read
-  as the block it would open. A proposal example gets no note: in a quote
+  fail safe, or a fence name still being written ("```mindstone-ski", at
+  least "mind": a bare "m" also starts markdown or mermaid), read as the
+  block it would open. A proposal example gets no note: in a quote
   or a code block, shown or still being written, or in inline code in
   single backticks. A triple-backtick code span still being written can't
   be told from a block until its closing backticks arrive, so a stop there

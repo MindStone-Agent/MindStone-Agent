@@ -9993,7 +9993,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const stoppedShown = (): string => {
       if (!clientGone || !live) return "";
       const text = assistantPartText(shown.shown);
-      return shown.heldProposalText ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;
+      // Not when this turn recorded an approval before it stopped (a fault after the discipline ran): the note would be false.
+      return shown.heldProposalText && !recordedApprovalThisTurn() ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;
     };
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
