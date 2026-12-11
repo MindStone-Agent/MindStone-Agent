@@ -1311,12 +1311,19 @@ export type RefusedProposalBlock = { kind: RepairableProposalKind; index: number
 /** The proposal kinds a same-turn repair can correct (#448): every kind applyActionProposalDiscipline records. */
 export type RepairableProposalKind = "persona" | "skill" | "network" | "memory" | "calendar";
 
+/** A key as a person reads it (#536 review): NFKC, trimmed, case-folded. */
+const foldedKey = (key: string): string => key.normalize("NFKC").trim().toLowerCase();
+
 /**
  * A field the owner approves, as a block wrote it (#448 review), so a block whose JSON can't be parsed is bound as
- * one that can. JSON that parses: the top-level key, matched in any case (a key in another case is `ambiguous`:
- * the code reads only the exact one). JSON that doesn't: the raw text, the key written once (in any case) with a
- * plain string after it; `ambiguous` when it is written more than once or without a plain string, or when the
- * block holds a `\u` escape (a key written that way can't be seen).
+ * one that can. Structural, not a list of spellings (#536 review):
+ * - JSON that parses: the one top-level key that folds (NFKC, trimmed, case-folded) to the field's name. Any such
+ *   key that isn't exactly the name (`"Operation"`, `"operation "`), or more than one, is `ambiguous`.
+ * - JSON that doesn't: the field's name as a bare word, in any case, must occur exactly once in the whole block,
+ *   and that one occurrence must be the double-quoted key `"name":` with a plain string after it. Any other count
+ *   or form (unquoted, single-quoted, inside a string or a comment, twice) is `ambiguous`, and so is a block with
+ *   a `\u` escape (a name written that way can't be seen). No occurrence at all is `absent`.
+ * An `ambiguous` field is never repaired: the block keeps today's note.
  */
 export function proposalFieldAsWritten(body: string, field: string): { state: "absent" } | { state: "ambiguous" } | { state: "found"; value: string } {
   let parsed: unknown;
@@ -1324,16 +1331,19 @@ export function proposalFieldAsWritten(body: string, field: string): { state: "a
   try { parsed = JSON.parse(body); } catch { readable = false; }
   if (readable) {
     const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-    const keys = Object.keys(record).filter((key) => key.toLowerCase() === field.toLowerCase());
+    const keys = Object.keys(record).filter((key) => foldedKey(key) === field.toLowerCase());
     if (keys.length === 0) return { state: "absent" };
     const value = record[field];
+    // One key, and exactly the name: a folded twin (`"operation "`) leaves record[field] unset, so it is ambiguous.
     return keys.length === 1 && typeof value === "string" ? { state: "found", value } : { state: "ambiguous" };
   }
   if (body.includes("\\u")) return { state: "ambiguous" };
-  const keys = body.match(new RegExp(`"${field}"\\s*:`, "gi"))?.length ?? 0;
-  if (keys === 0) return { state: "absent" };
-  const match = keys === 1 ? new RegExp(`"${field}"\\s*:\\s*("(?:[^"\\\\\\r\\n]|\\\\.)*")`, "i").exec(body) : null;
-  if (!match) return { state: "ambiguous" };
+  const words = [...body.normalize("NFKC").matchAll(new RegExp(`\\b${field}\\b`, "gi"))];
+  if (words.length === 0) return { state: "absent" };
+  if (words.length !== 1 || body.normalize("NFKC") !== body) return { state: "ambiguous" };
+  const at = words[0]!.index!;
+  const match = new RegExp(`^"${field}"\\s*:\\s*("(?:[^"\\\\\r\n]|\\\\.)*")`).exec(body.slice(at - 1));
+  if (at === 0 || !match) return { state: "ambiguous" };
   try {
     const value: unknown = JSON.parse(match[1]!);
     return typeof value === "string" ? { state: "found", value } : { state: "ambiguous" };

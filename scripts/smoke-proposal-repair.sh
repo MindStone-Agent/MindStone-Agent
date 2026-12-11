@@ -99,6 +99,7 @@ const plans = {
   "persona extra field": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "ops", name: "Ops", voice: "Terse.", tools: ["bash"], note: "fix-ok" })) + "\n",
   "persona new by shape": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: { skills: ["qa", newSkill] } })) + "\n",
   "persona misnamed list": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "kbn", name: "Kbn", voice: "Plain.", components: { knowledge_bases: ["finance"] } })) + "\n",
+  "calendar delete unquoted": "I can remove that.\n\n" + fence("calendar", "{operation:\"delete\",\"resource\":\"event\",\"data\":{\"eventId\":\"fix-ok\"}}") + "\n",
   "calendar delete unreadable": "I can remove that.\n\n" + fence("calendar", "{\"operation\":\"delete\",\"resource\":\"event\",\"data\":{\"eventId\":\"fix-ok\"},}") + "\n",
   "calendar delete": "I can remove that.\n\n" + fence("calendar", JSON.stringify({ operation: "delete", resource: "event", data: { eventId: "fix-ok" } })) + "\n",
   "skill stop before repair": "Here is the skill.\n\n" + fence("skill", JSON.stringify({ id: "fix-early", label: "No description" })) + "\n",
@@ -459,6 +460,26 @@ await check("offline: a refusal made on purpose isn't sent when the JSON can't b
     ok(core.proposalRepairCandidates(reply, { allowNetwork: network }).length === 0, kind + " block is a repair candidate: " + body);
   }
 });
+await check("offline: a field the owner approves written any way but once, as the plain double-quoted key, isn't sent (unreadable JSON); nor a key that folds to its name in JSON that parses", async () => {
+  const notSent = [
+    ["calendar", "{operation: \"delete\", \"resource\":\"event\", \"data\":{\"eventId\":\"abc\"}}", {}],
+    ["calendar", "{'operation': 'delete', \"resource\":\"event\", \"data\":{\"eventId\":\"abc\"}}", {}],
+    ["memory", "{path: \"no​te.md\", \"content\":\"x\"}", {}],
+    ["network", "{domain: \"*.evil.example\", /* \"domain\": \"pypi.org\" */ \"reason\":\"x\"}", { allowNetwork: true }],
+    ["network", "{\"domain\":\"pypi.org\",\"reason\":\"r\", domain: \"*.evil.example\"}", { allowNetwork: true }],
+    ["persona", "{\"id\":\"w\", name: \"W\", \"voice\":\"v\",}", { allowPersona: true }],
+    ["memory", "{\"content\":\"keep the path to the file\",}", {}],
+  ];
+  for (const [kind, body, scope] of notSent) {
+    ok(core.proposalRepairCandidates("Hi.\n\n" + fence(kind, body), scope).length === 0, "an unreadable " + kind + " block is a repair candidate: " + body);
+  }
+  for (const body of [JSON.stringify({ "operation ": "delete", resource: "event", data: { eventId: "abc" } }), JSON.stringify({ "ｏｐｅｒａｔｉｏｎ": "delete", data: { eventId: "abc" } })]) {
+    ok(core.proposalRepairCandidates("Hi.\n\n" + fence("calendar", body), {}).length === 0, "a readable calendar block with a folded twin key is a repair candidate: " + body);
+  }
+  for (const [kind, body, scope] of [["memory", "{\"content\":\"x\",}", {}], ["calendar", "{\"resource\":\"event\",\"data\":{\"summary\":\"x\"},}", {}], ["persona", "{\"id\":\"w\",\"name\":\"W\",, \"voice\":\"v\"}", { allowPersona: true }]]) {
+    ok(core.proposalRepairCandidates("Hi.\n\n" + fence(kind, body), scope).length === 1, "control: a plain unreadable " + kind + " block isn't a candidate: " + body);
+  }
+});
 await check("offline: a repair never changes a network domain, a calendar operation or resource, or a memory path", async () => {
   const net = "Here.\n\n" + fence("network", JSON.stringify({ domain: "pypi.org", reason: "one\ntwo" }));
   const netCandidates = core.proposalRepairCandidates(net, { allowNetwork: true });
@@ -507,7 +528,7 @@ await check("a persona repair that follows the shape (a new skill inside compone
   ok(eventOf("conv-persona-new")[0]?.outcome === "repaired", "the event: " + JSON.stringify(eventOf("conv-persona-new")));
   ok(core.PROPOSAL_SHAPES.persona.shape.includes('and "new", inside "components"') && !/no list means/.test(core.PROPOSAL_SHAPES.persona.shape), "the persona shape: " + core.PROPOSAL_SHAPES.persona.shape);
 });
-for (const [question, conversation, what] of [["persona missing ids", "conv-persona-missing", "a persona whose listed ids aren't on this install"], ["persona extra field", "conv-persona-extra", "a persona with a field it doesn't have"], ["calendar delete", "conv-calendar-delete", "a calendar operation other than create or update"], ["persona misnamed list", "conv-persona-misnamed", "a persona listing under a key the shape doesn't have (knowledge_bases)"], ["calendar delete unreadable", "conv-calendar-unreadable", "a calendar delete whose JSON can't be read"]]) {
+for (const [question, conversation, what] of [["persona missing ids", "conv-persona-missing", "a persona whose listed ids aren't on this install"], ["persona extra field", "conv-persona-extra", "a persona with a field it doesn't have"], ["calendar delete", "conv-calendar-delete", "a calendar operation other than create or update"], ["persona misnamed list", "conv-persona-misnamed", "a persona listing under a key the shape doesn't have (knowledge_bases)"], ["calendar delete unreadable", "conv-calendar-unreadable", "a calendar delete whose JSON can't be read"], ["calendar delete unquoted", "conv-calendar-unquoted", "a calendar delete whose operation key isn't quoted"]]) {
   await check(`not sent for repair: ${what} (nothing recorded, no repair call)`, async () => {
     const before = repairCalls().length;
     await turn(conversation, question);

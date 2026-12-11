@@ -150,9 +150,16 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   path stay as the block wrote them; a persona repair keeps its id, name and
   boundaries, may remove ids from a list that is too long or write an id
   given as an object as its plain id, and never adds or drops a list, adds an
-  id or a new component, or adds or drops a boundary. Text fields (a voice, a
-  description, a memory's content, a missing reason) may be written or
-  rewritten to fit the shape; the owner reads them on the card. An answer
+  id or a new component, or adds or drops a boundary. Such a field is read
+  only when it is written plainly: in JSON that can't be parsed, its name must
+  occur once, as the double-quoted key; any other spelling keeps today's
+  note, with no repair. Text fields (a voice, a description, a memory's
+  content, a missing reason) may be written or rewritten to fit the shape,
+  and so may a bound field the block left out (a memory path, a calendar
+  operation or resource, a persona's id or name): the owner reads every one
+  on the card. A network block without a domain is never sent, a memory file
+  that already exists still needs force to overwrite, and a calendar delete
+  can't be produced. An answer
   that breaks these rules, or would add a block or change the reply's text,
   is refused, and the original reply stands. One repair per turn, at most 30 s
   (`PROPOSAL_REPAIR_TIMEOUT_MS`), on the turn's own abort signal, counted as

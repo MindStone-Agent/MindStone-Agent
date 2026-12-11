@@ -15,7 +15,8 @@
  * operation and resource, and a memory path stay as the block wrote them (`decisiveFieldRefusal`); and a persona
  * repair keeps its id, name and boundaries and may only take ids away from its lists (`personaRepairRefusal`).
  * Text fields (a description, a voice, a memory's content, a missing reason) may be written or rewritten to fit
- * the shape: the owner reads them on the card. A block refused on purpose (approval.ts `refusedBlocks`: a persona
+ * the shape, and so may a bound field the block left out: the owner reads them on the card. A bound field written
+ * any way but plainly (approval.ts proposalFieldAsWritten) keeps the block from being sent. A block refused on purpose (approval.ts `refusedBlocks`: a persona
  * field it doesn't have, a network address or wildcard, another calendar operation, a name with hidden
  * characters, whether its JSON parses or not) is never sent, nor a persona whose listed ids aren't on this
  * install, nor one whose lists can't be read where the shape puts them: nothing safe can be done there but say so.
@@ -146,6 +147,9 @@ const COMPONENT_KEYS = ["skills", "workflows", "knowledgebases", "new"];
  * otherwise look like no list, and dropping it would give every knowledge base).
  */
 function personaRepairable(body: string): boolean {
+  // The id and name are kept by the repair, so each must be readable as written (#536 review: an unquoted `name`
+  // read as missing let the repair choose one).
+  if (["id", "name"].some((field) => proposalFieldAsWritten(body, field).state === "ambiguous")) return false;
   if (!readable(body)) return !/components|boundaries|"new"|skills|workflows|knowledge|tools|permissions|\\u/i.test(body);
   const components = objectOf(JSON.parse(body))?.components;
   if (components === undefined) return true;
