@@ -112,6 +112,7 @@ for (const combo of combos) {
         eq(core.sqliteMemoryDatabasePath(paths), join(V, "memory.sqlite"), `${how}: memory index`);
         eq(core.workingNoteFile(KEY, paths), join(D, "working-notes", `${sha(KEY)}.json`), `${how}: working note`);
         eq(core.todoFile(KEY, paths), join(D, "todos", `${sha(KEY)}.json`), `${how}: plan`);
+        eq(core.agentSaveLedgerFile(KEY, paths), join(D, "agent-saves", `${sha(KEY)}.json`), `${how}: agent-saves ledger`);
         eq(core.experientialStatePath(paths), join(D, "memory-weights", "state.json"), `${how}: weights state`);
         eq(core.experientialLogPath(paths), join(D, "logs", "memory-weights.jsonl"), `${how}: weights log`);
         eq(core.currentHandoffPath(paths), join(T, ".handoff.md"), `${how}: handoff`);
@@ -194,7 +195,7 @@ for (const field of ["root", "runtimeDir", "dataDir", "tokenDir", "piAgentDir"])
 const KEY = "agent:ua-abc1:webchat:internal:u";
 for (const [what, path] of [
   ["transcript", core.transcriptPathForSession(KEY, { paths: p })], ["memory index", core.sqliteMemoryDatabasePath(p)], ["working note", core.workingNoteFile(KEY, p)],
-  ["plan", core.todoFile(KEY, p)], ["weights state", core.experientialStatePath(p)], ["weights log", core.experientialLogPath(p)], ["handoff", core.currentHandoffPath(p)],
+  ["plan", core.todoFile(KEY, p)], ["agent-saves ledger", core.agentSaveLedgerFile(KEY, p)], ["weights state", core.experientialStatePath(p)], ["weights log", core.experientialLogPath(p)], ["handoff", core.currentHandoffPath(p)],
   ["recall-usage log", core.recallUsageLogPathFor(p)], ["learned memories", core.learnedMemoryRoot(on, p)], ["memory files", core.fileMemoryDirectory({ config: on, paths: p }).dir],
   ["Documents KB", core.documentsKbRoot(on, p)], ["Console conversation path", conv.conversationPathFile(core.agentDataDir(p), KEY)],
   ["Pi sessions", gw.piSessionRunnerOptions(on, "owner", false, { paths: p }).sessionDir], ["files", core.agentDataDir(p)],

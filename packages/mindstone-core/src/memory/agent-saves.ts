@@ -28,6 +28,7 @@ import { PROPOSAL_UNSAFE_TEXT } from "../channels/approval.js";
 import { detectClassified } from "../classification/detectors.js";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir } from "../paths/agent.js";
 import { PERSONA_TEXT_INVISIBLE } from "../persona/create.js";
 import { cleanLearnedMemoryText, findLearnedMemoryByText, writeLearnedMemory, type LearnedMemoryKind } from "./learning.js";
 import {
@@ -312,7 +313,8 @@ export const AGENT_SAVE_LEDGER_MAX = 500;
  * takes back empties it.
  */
 export function agentSaveLedgerFile(sessionKey: string, paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
-  return join(paths.dataDir, "agent-saves", `${createHash("sha256").update(sessionKey).digest("hex")}.json`);
+  // Per agent store (#391): `<dataDir>/agent-saves` for the default store, the User agent's own folder for one.
+  return join(agentDataDir(paths), "agent-saves", `${createHash("sha256").update(sessionKey).digest("hex")}.json`);
 }
 
 type LedgerEntry = { id: string; at: string };

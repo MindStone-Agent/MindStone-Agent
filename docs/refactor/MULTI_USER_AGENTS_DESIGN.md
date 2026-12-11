@@ -376,8 +376,8 @@ Transcripts go under `<dataDir>/agents/<agentId>/transcripts/`, and Pi sessions 
 
 **One root per User agent (amended in #391's first slice).** Everything a User's agent keeps is
 under `<dataDir>/agents/<agentId>/`: memory, journals, LOG.md, vectors, transcripts (with the
-handoff), Pi sessions, weights and their log, the recall-usage log, working notes, plans, files
-out, the Console's conversation paths, the classification sidecar and the Documents KB. The
+handoff), Pi sessions, weights and their log, the recall-usage log, working notes, plans, the agent-saves ledger,
+files out, the Console's conversation paths, the classification sidecar and the Documents KB. The
 `MINDSTONE_AGENT_*` and `PI_CODING_AGENT_SESSION_DIR` settings and the config's `memory.files`
 and `knowledgebases.dir` settings apply to the default store only. Earlier drafts put transcripts
 and Pi sessions under their own override folders; one root is one place to confine and check, a
