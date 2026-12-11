@@ -31,8 +31,8 @@
 #   small      A 32,768-token model registered without maxTokens (Pi asks for 16,384), every fifth reply filling its
 #              budget, "Always keep" at 6 messages: the reply's budget is the window's reservation (8,192), so a full
 #              reply stops there and Pi doesn't read it as context pressure and summarize.
-#   auto       auto_compact mode: Pi summarizes after the same turn as before this change (turn 21), and the window
-#              writes nothing.
+#   auto       auto_compact mode, with a window ceiling of 80% left in the settings (below Pi's threshold): Pi
+#              summarizes where its own rule says, and the window writes nothing.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-long-conversation-mutation.sh reads them). Binds gateway
 # port base+132; the stubs and the embedder pick free ports. Synthetic keys only, no live model.
 set -euo pipefail
@@ -167,7 +167,8 @@ const model = { ratio2: "ratio2/ratio2-model", rich: "rich/rich-model", small: "
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: model, pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: model, identityPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/IDENTITY.md", userPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/USER.md" } };
-if (s === "auto") c.contextManagement = { mode: "auto_compact" };
+// A window ceiling left in the settings, below the threshold of Pi: auto_compact mode must ignore it.
+if (s === "auto") c.contextManagement = { mode: "auto_compact", ceilingPercent: 80, floorPercent: 60 };
 else if (s === "threshold" || s === "band") c.contextManagement = { mode: "sliding_window", ceilingPercent: 99, floorPercent: 70 };
 else if (s === "small") c.contextManagement = { mode: "sliding_window", minRecentMessages: 6 };
 else delete c.contextManagement;
