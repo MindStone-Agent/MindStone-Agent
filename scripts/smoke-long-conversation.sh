@@ -150,7 +150,7 @@ check("an oversized turn is refused by the model first (the window can't cut it)
 check("an oversized turn recovers: Pi's overflow recovery summarizes", firstOverflow !== -1 && big[firstOverflow + 1]?.kind === "summary", `after the refusal: ${JSON.stringify(big[firstOverflow + 1] ?? null).slice(0, 200)}`);
 // The retry is sent the summaries (of turns 1 to 10 and of the oversized message itself: Pi cuts inside a turn
 // bigger than keepRecentTokens), so the model answers from a summary of the paste, not the paste.
-const retry = big[firstOverflow + 2];
+const retry = firstOverflow === -1 ? undefined : big.slice(firstOverflow + 1).find((r) => r.kind === "turn");
 const ov = answers.oversized ?? [];
 check("an oversized turn recovers without a hard error: it and the next turn are answered", ov.length === 12 && ov.slice(0, 10).every((a) => a.text === `ACK TURN-${String(a.n).padStart(2, "0")}`) && /^ACK /.test(ov[10]?.text ?? "") && ov[11]?.text === "ACK TURN-12", JSON.stringify(ov.slice(10)));
 check("an oversized turn's retry is sent the summary", retry?.kind === "turn" && retry.summarySentinels.length > 0 && Math.ceil(retry.chars / 4) <= window, `the retry: ${JSON.stringify(retry ?? null).slice(0, 200)}`);

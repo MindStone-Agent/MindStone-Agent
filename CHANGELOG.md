@@ -6,6 +6,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+- **"Drop the oldest messages" now drops them instead of summarizing** (#509). On the pi-session route Pi's own compaction used to run first on most models (on a 128,000-token model at 108,000 tokens, before the sliding window's 92%), so the default mode summarized the conversation. In `sliding_window` mode Pi's threshold compaction is now off and the window decides what the model is sent. When a request is still too long for the model (a single message the window can't cut), Pi's overflow recovery summarizes and retries, as before. `npm run smoke:long-conversation` (#178's test).
 - **Before you upgrade: the `routing.pi.compaction` settings now take effect** (#507). Until now each turn reset them before Pi read them, so on the pi-session route Pi summarized a conversation at its own defaults: when it came within 16,384 tokens of the model's limit, keeping about 20,000 tokens word for word. From this release:
   - `reserveTokensFloor` (default 20,000) applies on every install, so Pi summarizes about 3,600 tokens sooner than before: at 108,000 tokens on a 128,000-token model instead of 111,616.
   - `reserveTokens` and `keepRecentTokens` take effect where they are set.
