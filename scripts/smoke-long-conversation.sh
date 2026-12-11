@@ -21,7 +21,8 @@
 #   wide       A model registered with maxTokens equal to the window: the reply's reservation is capped, so the window
 #              still keeps a sensible conversation, with no refusal.
 #   threshold  Sliding window with a 99% ceiling and Pi's reserve at 60,000, so Pi's threshold comes well before the
-#              window's: Pi still never summarizes (#509: in sliding_window mode its threshold compaction is off).
+#              window's: Pi still never summarizes (#509: in sliding_window mode its threshold compaction is off), and
+#              short turns near the ceiling keep the reply's full budget (Pi's 4,096 is counted).
 #   auto       auto_compact mode: Pi summarizes after the same turn as before this change (turn 21), and the window
 #              writes nothing.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-long-conversation-mutation.sh reads them). Binds gateway
@@ -200,7 +201,11 @@ run dense 30
 for n in 31 32 33; do reply dense "${n}" "$(turn dense "${n}" "" stub/stub-model)"; done
 run sparse 25
 run wide 30
-run threshold 26
+# 22 ordinary turns, then 18 short ones (about 1,000 tokens), so requests step through the last few thousand tokens
+# below the ceiling, where only Pi's 4,096 (counted by the window) leaves the reply its room.
+config threshold; mark threshold
+for n in $(seq 1 22); do reply threshold "${n}" "$(turn threshold "${n}")"; done
+for n in $(seq 23 40); do reply threshold "${n}" "$(turn threshold "${n}" 4000)"; done
 run auto 22
 
 # The gateway transcript of the window conversation: every user turn kept.
@@ -325,7 +330,7 @@ check("wide: the window still keeps a sensible conversation (8 or more turns, re
 
 // threshold
 check("threshold: Pi's threshold comes before the window's and still doesn't summarize", summaryTurns("threshold").length === 0 && (cuts.threshold ?? []).length > 0, `summaries after turns ${JSON.stringify(summaryTurns("threshold"))}; window cuts ${(cuts.threshold ?? []).length}`);
-check("threshold: every turn answered", allAnswered("threshold", 26) === "", allAnswered("threshold", 26));
+check("threshold: every turn answered", allAnswered("threshold", 40) === "", allAnswered("threshold", 40));
 // At a 99% ceiling only Pi's 4,096 (counted by the window) keeps the reply's room: without it Pi would lower the budget.
 check("threshold: every request leaves the reply its full budget", fullBudget(turnsOf("threshold"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("threshold"), 4096))}`);
 

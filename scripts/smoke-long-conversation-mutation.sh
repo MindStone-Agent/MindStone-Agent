@@ -58,6 +58,8 @@ while IFS= read -r line; do
   [[ -n "${line}" ]] || continue
   total=$((total + 1))
   IFS='|' read -r name file find replace expected <<<"${line}"
+  # MUTANT_ONLY=<text>: run only the mutants whose name contains it (a full run takes over an hour).
+  if [[ -n "${MUTANT_ONLY:-}" && "${name}" != *"${MUTANT_ONLY}"* ]]; then total=$((total - 1)); continue; fi
   rsync -a --exclude node_modules --exclude vendor --exclude .git --exclude .runtime "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/"
   if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/tree/${file}" node -e '
     const fs = require("fs");
