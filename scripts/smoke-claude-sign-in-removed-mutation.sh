@@ -43,6 +43,16 @@
 #   M38 the CLI start warning ignores routing.pi.agentDir
 #   M39 the connector-token value check skipped (a copy under another name is accepted)
 #   M40 `auth login Anthropic` (other case) gets the generic refusal
+#   M41 the env warning ignores a stored Anthropic entry (says the token keeps working when it isn't used)
+#   M42 the env warning ignores ANTHROPIC_AUTH_TOKEN, which Pi reads first
+#   M43 the Console list ignores ANTHROPIC_AUTH_TOKEN, which Pi reads first
+#   M44 a key saved over an env sign-in token isn't answered as a replace
+#   M45 the Console list doesn't flag a sign-in token stored as the key
+#   M46 the wizard accepts a variable whose value holds a sign-in token
+#   M47 the wizard accepts a variable name that isn't one name
+#   M48 a stored reference to a variable holding a sign-in token isn't flagged
+#   M49 the stored-key test is a prefix test again, not Pi's contains test
+#   M50 install.sh points at scripts/pi-agent again
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -59,7 +69,9 @@ GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 PI_WRAPPER="scripts/pi-agent"
 PI_FILTER="scripts/pi-sign-in-filter.ts"
 CLI_BIN="packages/mindstone-cli/bin/mindstone.js"
-FILES=("${SIGN_IN}" "${WIZARD}" "${DOCTOR}" "${CLI}" "${GATEWAY_MAIN}" "${GATEWAY_INDEX}" "${PI_WRAPPER}" "${PI_FILTER}" "${CLI_BIN}")
+PROVIDER_AUTH="packages/mindstone-cli/src/provider-auth.ts"
+INSTALL_SH="install.sh"
+FILES=("${SIGN_IN}" "${WIZARD}" "${DOCTOR}" "${CLI}" "${GATEWAY_MAIN}" "${GATEWAY_INDEX}" "${PI_WRAPPER}" "${PI_FILTER}" "${CLI_BIN}" "${PROVIDER_AUTH}" "${INSTALL_SH}")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -110,6 +122,7 @@ run_mutant() {
     # A script mutant: the wrapper and the bin must parse and the filter must type-check; the packages stay clean.
     bash -n "${PI_WRAPPER}" || { echo "ERROR ${id}: ${PI_WRAPPER} does not parse" >&2; exit 1; }
     node --check "${CLI_BIN}" || { echo "ERROR ${id}: ${CLI_BIN} does not parse" >&2; exit 1; }
+    bash -n "${INSTALL_SH}" || { echo "ERROR ${id}: ${INSTALL_SH} does not parse" >&2; exit 1; }
     npx tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --types node "${PI_FILTER}" || { echo "ERROR ${id}: ${PI_FILTER} does not type-check" >&2; exit 1; }
     [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: a package build changed for a script mutant" >&2; exit 1; }
   fi
@@ -148,7 +161,7 @@ mutate "${CLI}" '        "  mindstone auth login openai-codex",
         "Notes:",'
 run_mutant M5 "help\.auth\.noAnthropic"
 
-mutate "${CLI}" '  if (refusal) throw new Error(refusal);' '  if (refusal && !options.dryRun) throw new Error(refusal);'
+mutate "${PROVIDER_AUTH}" '  if (refusal) throw new Error(refusal);' '  if (refusal && !options.dryRun) throw new Error(refusal);'
 run_mutant M6 "cli\.refuse\.anthropicDryRun"
 
 mutate "${DOCTOR}" '      check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);' '      void ANTHROPIC_SIGN_IN_WARNING;'
@@ -187,7 +200,9 @@ mutate "${GATEWAY_INDEX}" "      if (!readAdminPermissions(paths.dataDir).advanc
         refuse(403, { error: \"setting a provider's API key needs the advanced-settings permission\" }"
 run_mutant M16 "replace\.needsAdvanced"
 
-mutate "${GATEWAY_INDEX}" '        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });' '        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true, key: value });'
+mutate "${GATEWAY_INDEX}" 'note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });' 'note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true, key: value });'
 run_mutant M17 "replace\.noEcho"
 
 mutate "${GATEWAY_INDEX}" 'note: "anthropic oauth replaced by api key" });' 'note: "anthropic oauth replaced by api key", key: value });'
@@ -217,19 +232,19 @@ mutate "${PI_FILTER}" '    for (const model of ctx.modelRegistry.getAll()) ids.a
 ' ''
 run_mutant M25 "piAgent\.noOtherSignIns" script
 
-mutate "${CLI}" '  const refusal = providerAuthSetupRefusal(request);' '  const refusal = request.mode === "login" ? providerAuthSetupRefusal(request) : undefined;'
+mutate "${PROVIDER_AUTH}" '  const refusal = providerAuthSetupRefusal(request);' '  const refusal = request.mode === "login" ? providerAuthSetupRefusal(request) : undefined;'
 run_mutant M26 "wizardKey\.refuse\.token"
 
-mutate "${SIGN_IN}" '  if (request.mode === "api_key" && request.apiKey.includes("sk-ant-oat")) {' '  if (request.mode === "api_key" && request.apiKey.includes("sk-ant-oat-never")) {'
+mutate "${SIGN_IN}" '  if (request.mode === "api_key" && request.apiKey.includes(SIGN_IN_TOKEN_MARK)) {' '  if (request.mode === "api_key" && request.apiKey.includes("sk-ant-oat-never")) {'
 run_mutant M27 "wizardKey\.refuse\.token"
 
-mutate "${SIGN_IN}" '=== ANTHROPIC_OAUTH_TOKEN_ENV) {' '=== `${ANTHROPIC_OAUTH_TOKEN_ENV}_NEVER`) {'
+mutate "${SIGN_IN}" '    if (name === ANTHROPIC_OAUTH_TOKEN_ENV || envHoldsSignInToken(name, env)) {' '    if (name === "NEVER_SET_497" || envHoldsSignInToken(name, env)) {'
 run_mutant M28 "wizardKey\.refuse\.envName"
 
-mutate "${SIGN_IN}" '  return key.startsWith("sk-ant-oat") ||' '  return key.startsWith("sk-ant-") ||'
+mutate "${SIGN_IN}" '  if (trimmed.includes(SIGN_IN_TOKEN_MARK)) return true;' '  if (trimmed.includes("sk-ant-")) return true;'
 run_mutant M29 "asKey\.noWarnOnApiKey"
 
-mutate "${DOCTOR}" '    if (anthropicSignInTokenStoredAsKey(signInDir)) {' '    if (false && anthropicSignInTokenStoredAsKey(signInDir)) {'
+mutate "${DOCTOR}" '    if (anthropicSignInTokenStoredAsKey(signInDir, env)) {' '    if (false && anthropicSignInTokenStoredAsKey(signInDir, env)) {'
 run_mutant M30 "asKey\.doctor\.warn"
 
 mutate "${CLI}" '  if (anthropicSignInTokenStoredAsKey(agentDir)) process.stderr.write(' '  if (false && anthropicSignInTokenStoredAsKey(agentDir)) process.stderr.write('
@@ -265,4 +280,38 @@ run_mutant M39 "replace\.refused\.connectorTokenCopy"
 mutate "${SIGN_IN}" '  if (providerId.trim().toLowerCase() === "anthropic") {' '  if (providerId === "anthropic") {'
 run_mutant M40 "cli\.refuse\.anthropicMixedCase"
 
-echo "== Claude sign-in removed mutation check passed: ${killed} of 40 mutants killed =="
+mutate "${SIGN_IN}" '  return !hasAnthropicEntry(agentDir) && !(' '  return !('
+run_mutant M41 "gateway\.startup\.envUnused"
+
+mutate "${SIGN_IN}" 'authToken.trim() !== "");' 'authToken.trim() === "never");'
+run_mutant M42 "gateway\.startup\.envUnusedAuth"
+
+mutate "${GATEWAY_INDEX}" '  if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";' '  if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN_NEVER?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";'
+run_mutant M43 "console\.authTokenWins"
+
+mutate "${GATEWAY_INDEX}" '      if (signInTokenBefore) {' '      if (false && signInTokenBefore) {'
+run_mutant M44 "console\.envReplaceIsReplace"
+
+mutate "${GATEWAY_INDEX}" 'apiKeyIsSignInToken(credential.key)) return "signed in (OAuth)";' 'apiKeyIsSignInToken("")) return "signed in (OAuth)";'
+run_mutant M45 "console\.asKeyShown"
+
+mutate "${SIGN_IN}" '    if (name === ANTHROPIC_OAUTH_TOKEN_ENV || envHoldsSignInToken(name, env)) {' '    if (name === ANTHROPIC_OAUTH_TOKEN_ENV || envHoldsSignInToken("NEVER_SET_497", env)) {'
+run_mutant M46 "wizardKey\.refuse\.envValue"
+
+mutate "${SIGN_IN}" '    if (!ENV_NAME.test(name)) return' '    if (!ENV_NAME.test("ok")) return'
+run_mutant M47 "wizardKey\.refuse\.badName"
+
+mutate "${SIGN_IN}" '(reference[1] === ANTHROPIC_OAUTH_TOKEN_ENV || envHoldsSignInToken(reference[1]!, env))' '(reference[1] === ANTHROPIC_OAUTH_TOKEN_ENV || envHoldsSignInToken("NEVER_SET_497", env))'
+run_mutant M48 "asKey\.varRef\.warn"
+
+mutate "${SIGN_IN}" '  if (trimmed.includes(SIGN_IN_TOKEN_MARK)) return true;' '  if (trimmed.startsWith(SIGN_IN_TOKEN_MARK)) return true;'
+run_mutant M49 "asKey\.containsWarn"
+
+mutate "${INSTALL_SH}" '  ${MINDSTONE_CMD} auth login openai-codex
+' '  cd ${INSTALL_DIR}
+  ./scripts/pi-agent
+  /login openai-codex
+'
+run_mutant M50 "docs\.installNoPiAgent" script
+
+echo "== Claude sign-in removed mutation check passed: ${killed} of 50 mutants killed =="

@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenStoredAsKey, loadMindStoneConfig, mcpStackUrlListRefusal, resolveConfigPath, runtimePathsFromEnv } from "@mindstone-agent/core";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenInEnvIsUsed, anthropicSignInTokenStoredAsKey, loadMindStoneConfig, mcpStackUrlListRefusal, resolveConfigPath, runtimePathsFromEnv } from "@mindstone-agent/core";
 import { exitGatewayOnSignals, startGateway } from "./index.js";
 import { CONNECTOR_EXTRA_HOSTS_ENV, connectorExtraEndpoints } from "./connectors/endpoints.js";
 
@@ -12,7 +12,7 @@ console.log(`MindStone-Agent Gateway listening at ${gateway.url}`);
   if (anthropicSignInStored(agentDir)) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_WARNING}`);
   if (anthropicSignInTokenStoredAsKey(agentDir)) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_AS_KEY_WARNING}`);
   // Whether ANTHROPIC_OAUTH_TOKEN is set, never its value.
-  if (anthropicSignInTokenInEnv()) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_ENV_WARNING}`);
+  if (anthropicSignInTokenInEnv()) console.warn(`[mindstone] WARNING: ${anthropicSignInTokenInEnvIsUsed(agentDir) ? ANTHROPIC_SIGN_IN_ENV_WARNING : ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING}`);
 }
 // A refused add-on list, loudly: no add-on address works until it's fixed (the bad entries' places and reasons only).
 const stackListRefusal = mcpStackUrlListRefusal();

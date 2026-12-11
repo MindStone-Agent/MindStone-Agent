@@ -62,7 +62,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
-import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
@@ -6064,6 +6064,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // "$VAR" reads the environment), so the key is stored escaped (#80).
       // A Claude subscription sign-in (#497) may be replaced by an Anthropic key, after every check above
       // and in the same single locked write; no other provider's sign-in, and never a removal.
+      // A sign-in token Pi was using before this key (from the environment, or stored as the key) is read
+      // here only to word the answer and the audit; the write below doesn't depend on it.
+      const signInTokenBefore = providerId === "anthropic" && (() => {
+        const before = readPiAuth(`${agentDir}/auth.json`);
+        return !before.error && hostedAuthSummary(Object.hasOwn(before.data, providerId) ? before.data[providerId] : undefined, info.env) === "signed in (OAuth)";
+      })();
       let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
       try {
         change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value), undefined, undefined, { replaceSignIn: providerId === "anthropic" });
@@ -6074,6 +6080,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (answered(change)) return;
       if (change === "replaced_sign_in") {
         appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
+      if (signInTokenBefore) {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic sign-in token replaced by api key" });
         sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
         return;
       }
@@ -8707,10 +8718,14 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
   const credential = entry as { type?: unknown; key?: unknown } | undefined;
   if (credential?.type === "oauth") return "signed in (OAuth)";
   if (credential?.type === "api_key") {
+    // A Claude sign-in token stored as the Anthropic key (#497), or a reference to one: shown as the sign-in it is.
+    if (env === "ANTHROPIC_API_KEY" && typeof credential.key === "string" && apiKeyIsSignInToken(credential.key)) return "signed in (OAuth)";
     const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
     return reference ? `env: ${reference[1]}` : "stored key";
   }
-  // Pi reads ANTHROPIC_OAUTH_TOKEN ahead of ANTHROPIC_API_KEY (#497): shown as the sign-in it is, so the Console warns.
+  // With nothing stored, Pi reads ANTHROPIC_AUTH_TOKEN (as a Bearer header), then ANTHROPIC_OAUTH_TOKEN, ahead of
+  // ANTHROPIC_API_KEY (#497): shown as what Pi uses, the sign-in token as a sign-in, so the Console warns.
+  if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";
   if (env === "ANTHROPIC_API_KEY" && anthropicSignInTokenInEnv()) return "signed in (OAuth)";
   if (process.env[env]) return `env: ${env}`;
   return null;

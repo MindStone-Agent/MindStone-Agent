@@ -133,12 +133,8 @@ check cli.refuse.anthropicMixedCase "auth login Anthropic (any case) must get th
 # 2b. The wizard's key options (the CLI's own setupProviderAuth, as onboard and config call it): a Claude
 # sign-in token as an API key, or ANTHROPIC_OAUTH_TOKEN as a key's variable, is refused, before --dry-run
 # too, and nothing is written; an ordinary Anthropic API key is still stored.
-WIZKEY_OUT="$(node --input-type=module -e '
-process.argv = [process.argv[0], "smoke", "help"];
-const write = process.stdout.write.bind(process.stdout);
-process.stdout.write = () => true;
-const { setupProviderAuth } = await import("./packages/mindstone-cli/dist/index.js");
-process.stdout.write = write;
+WIZKEY_OUT="$(MY_CLAUDE_497="sk-ant-oat01-ENVVALUE-SENTINEL-497" ORDINARY_KEY_497="sk-ant-api03-ORDINARY-SENTINEL-497" node --input-type=module -e '
+const { setupProviderAuth } = await import("./packages/mindstone-cli/dist/provider-auth.js");
 const fs = await import("node:fs");
 const auth = process.env.PI_CODING_AGENT_DIR + "/auth.json";
 const prompter = { note: async () => {}, close() {} };
@@ -149,12 +145,16 @@ const advice = "Use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Mi
 const refusedToken = [await outcome({ providerId: "anthropic", mode: "api_key", apiKey: token }, false), await outcome({ providerId: "openrouter", mode: "api_key", apiKey: token }, true)];
 say("wizardKey.refuse.token", refusedToken.every((r) => r.startsWith("refused: That is an Anthropic sign-in (OAuth) token") && r.includes(advice)) && !fs.existsSync(auth), refusedToken.map((r) => r.slice(0, 60)));
 say("wizardKey.refuse.tokenNoValue", refusedToken.every((r) => !r.includes("WIZARD-SENTINEL")), "the refusal quoted the token");
-const refusedEnv = [await outcome({ providerId: "anthropic", mode: "env", envVar: "ANTHROPIC_OAUTH_TOKEN" }, false), await outcome({ providerId: "anthropic", mode: "env", envVar: "${ANTHROPIC_OAUTH_TOKEN}" }, true)];
+const refusedEnv = [await outcome({ providerId: "anthropic", mode: "env", envVar: "ANTHROPIC_OAUTH_TOKEN" }, false), await outcome({ providerId: "anthropic", mode: "env", envVar: " ANTHROPIC_OAUTH_TOKEN " }, true)];
 say("wizardKey.refuse.envName", refusedEnv.every((r) => r.startsWith("refused: ANTHROPIC_OAUTH_TOKEN holds a Claude sign-in token") && r.includes(advice)) && !fs.existsSync(auth), refusedEnv.map((r) => r.slice(0, 60)));
-const allowed = [await outcome({ providerId: "anthropic", mode: "api_key", apiKey: "sk-ant-api03-ORDINARY-SENTINEL-497" }, true), await outcome({ providerId: "anthropic", mode: "env", envVar: "ANTHROPIC_API_KEY" }, true)];
+const refusedValue = [await outcome({ providerId: "anthropic", mode: "env", envVar: "MY_CLAUDE_497" }, false), await outcome({ providerId: "openrouter", mode: "env", envVar: "MY_CLAUDE_497" }, true)];
+say("wizardKey.refuse.envValue", refusedValue.every((r) => r.startsWith("refused: MY_CLAUDE_497 holds a Claude sign-in token") && r.includes(advice) && !r.includes("ENVVALUE-SENTINEL")) && !fs.existsSync(auth), refusedValue.map((r) => r.slice(0, 60)));
+const badNames = [await outcome({ providerId: "anthropic", mode: "env", envVar: "X$ANTHROPIC_OAUTH_TOKEN" }, false), await outcome({ providerId: "anthropic", mode: "env", envVar: "${ANTHROPIC_OAUTH_TOKEN}" }, true), await outcome({ providerId: "anthropic", mode: "env", envVar: "TWO WORDS" }, true)];
+say("wizardKey.refuse.badName", badNames.every((r) => r === "refused: Enter one environment variable name (letters, digits and _).") && !fs.existsSync(auth), badNames.map((r) => r.slice(0, 60)));
+const allowed = [await outcome({ providerId: "anthropic", mode: "api_key", apiKey: "sk-ant-api03-ORDINARY-SENTINEL-497" }, true), await outcome({ providerId: "anthropic", mode: "env", envVar: "ANTHROPIC_API_KEY" }, true), await outcome({ providerId: "anthropic", mode: "env", envVar: "ORDINARY_KEY_497" }, true)];
 say("wizardKey.allowsApiKey", allowed.every((r) => r === "stored"), allowed.map((r) => r.slice(0, 60)));
 ' 2>&1 || true)"
-for name in wizardKey.refuse.token wizardKey.refuse.tokenNoValue wizardKey.refuse.envName wizardKey.allowsApiKey; do
+for name in wizardKey.refuse.token wizardKey.refuse.tokenNoValue wizardKey.refuse.envName wizardKey.refuse.envValue wizardKey.refuse.badName wizardKey.allowsApiKey; do
   if grep -qx "WIZKEY-PASS ${name}" <<<"${WIZKEY_OUT}"; then pass "${name}"; else fail "${name}" "$(grep -F "${name}" <<<"${WIZKEY_OUT}" || echo "${WIZKEY_OUT}" | tail -3)"; fi
 done
 check cli.refuse.nothingWritten "a refused sign-in must not create auth.json" -- test ! -e "${AUTHJSON}"
@@ -167,6 +167,7 @@ check cli.codex.dryRun "auth login openai-codex --dry-run must still start the e
 auth_help="$(cli auth --help 2>&1)"
 check help.auth.noAnthropic "auth --help still lists auth login anthropic" -- lacks "${auth_help}" "auth login anthropic"
 check help.auth.codexOnly "auth --help must say only ChatGPT Plus/Pro sign-in is offered" -- contains "${auth_help}" "Only ChatGPT Plus/Pro sign-in (openai-codex) is offered"
+check docs.installNoPiAgent "install.sh must point at mindstone auth login openai-codex, not scripts/pi-agent" -- bash -c '! grep -qF "scripts/pi-agent" install.sh && grep -qF "auth login openai-codex" install.sh'
 main_help="$(cli help 2>&1)"
 check help.main.codexOnly "mindstone help must name auth login openai-codex, not <provider>" -- bash -c 'grep -qF -- "mindstone auth login openai-codex" <<<"$0" && ! grep -qF -- "auth login <provider>" <<<"$0"' "${main_help}"
 
@@ -179,7 +180,7 @@ check control.doctor.noEnvWarnWithoutVar "doctor warned about ANTHROPIC_OAUTH_TO
 # (scripts/env.sh drops host provider variables; the sentinel is put back after it, alone.)
 ENV_SENTINEL="sk-ant-oat01-ENV-SENTINEL-497"
 env_doctor="$(ENV_SENTINEL="${ENV_SENTINEL}" bash -c 'source scripts/env.sh; export ANTHROPIC_OAUTH_TOKEN="${ENV_SENTINEL}"; exec node packages/mindstone-cli/dist/index.js doctor' </dev/null 2>&1 || true)"
-check doctor.envWarn "doctor must warn when ANTHROPIC_OAUTH_TOKEN is set" -- bash -c 'grep -qF -- "provider.anthropicSignInEnv" <<<"$0" && grep -qF -- "ANTHROPIC_OAUTH_TOKEN is set in this environment" <<<"$0"' "${env_doctor}"
+check doctor.envWarn "doctor must warn when ANTHROPIC_OAUTH_TOKEN is set (nothing stored: it keeps working)" -- bash -c 'grep -qF -- "provider.anthropicSignInEnv" <<<"$0" && grep -qF -- "ANTHROPIC_OAUTH_TOKEN is set in this environment" <<<"$0" && grep -qF -- "It keeps working until you remove the variable" <<<"$0"' "${env_doctor}"
 check doctor.envNoValue "doctor printed ANTHROPIC_OAUTH_TOKEN's value" -- lacks "${env_doctor}" "ENV-SENTINEL-497"
 # From the runtime's env.local (loaded after scripts/env.sh drops host provider variables): warned too.
 printf 'export ANTHROPIC_OAUTH_TOKEN=sk-ant-oat01-ENVLOCAL-SENTINEL-497\n' > "${TEMP_RUNTIME}/env.local"
@@ -207,6 +208,14 @@ check asKey.noValue "a warning showed part of the stored token" -- bash -c '! gr
 put_entry anthropic '{"type":"api_key","key":"$ANTHROPIC_OAUTH_TOKEN"}'
 askey_ref="$(cli doctor 2>&1 || true)"
 check asKey.envRef.warn "doctor must warn about an Anthropic key stored as a reference to ANTHROPIC_OAUTH_TOKEN" -- contains "${askey_ref}" "provider.anthropicSignInAsKey"
+put_entry anthropic '{"type":"api_key","key":"Bearer sk-ant-oat01-PREFIXED-SENTINEL-497"}'
+askey_contains="$(cli doctor 2>&1 || true)"
+check asKey.containsWarn "doctor must warn when the stored key contains a sign-in token anywhere (Pi's own test)" -- bash -c 'grep -qF "provider.anthropicSignInAsKey" <<<"$0" && ! grep -qF "PREFIXED-SENTINEL" <<<"$0"' "${askey_contains}"
+put_entry anthropic '{"type":"api_key","key":"$MY_CLAUDE_497"}'
+askey_varref="$(MY_CLAUDE_497="sk-ant-oat01-VARREF-SENTINEL-497" ./scripts/mindstone doctor </dev/null 2>&1 || true)"
+check asKey.varRef.warn "doctor must warn when the stored key references a variable holding a sign-in token, never showing it" -- bash -c 'grep -qF "provider.anthropicSignInAsKey" <<<"$0" && ! grep -qF "VARREF-SENTINEL" <<<"$0"' "${askey_varref}"
+askey_varref_ok="$(MY_CLAUDE_497="sk-ant-api03-VARREF-ORDINARY-SENTINEL-497" ./scripts/mindstone doctor </dev/null 2>&1 || true)"
+check asKey.varRef.noWarnOnApiKey "a stored reference to an ordinary API key raised a sign-in warning" -- lacks "${askey_varref_ok}" "provider.anthropicSignInAsKey"
 put_entry anthropic '{"type":"api_key","key":"sk-ant-api03-REALSHAPED-SENTINEL-497"}'
 apikey_doctor="$(cli doctor 2>&1 || true)"
 set +e
@@ -256,6 +265,7 @@ start_gateway "${TEMP_RUNTIME}/gateway.log" "ANTHROPIC_OAUTH_TOKEN=${ENV_SENTINE
 check gateway.startup.warn "the gateway's startup log must warn: $(tail -5 "${TEMP_RUNTIME}/gateway.log")" -- grep -qF "[mindstone] WARNING: This install holds a Claude subscription (Claude Pro/Max) sign-in." "${TEMP_RUNTIME}/gateway.log"
 check gateway.startup.noToken "the gateway's startup log printed a token" -- bash -c '! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway.log"
 check gateway.startup.envWarn "the gateway's startup log must warn when ANTHROPIC_OAUTH_TOKEN is set" -- grep -qF "[mindstone] WARNING: ANTHROPIC_OAUTH_TOKEN is set in this environment" "${TEMP_RUNTIME}/gateway.log"
+check gateway.startup.envUnused "with an Anthropic entry stored, the startup warning must say the variable is no longer used" -- grep -qF "takes over, so it is no longer used" "${TEMP_RUNTIME}/gateway.log"
 check signIn.untouchedByWarnings "warnings changed the stored sign-in" -- test "$(entry anthropic)" == "${sig_before}"
 
 BODY="${TEMP_RUNTIME}/body.json"
@@ -333,7 +343,23 @@ check replace.apiKeyUpdate "an Anthropic API key must still update as before, go
 del_code="$(del /admin/auth/anthropic)"
 code="$(get /admin/auth)"
 check console.envSignInShown "with the Anthropic key removed (DELETE ${del_code}), GET /admin/auth must show an env sign-in token as signed in (OAuth): $(cat "${BODY}" | head -c 300)" -- bash -c '[[ "$2" == 200 ]] && [[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}" "${del_code}"
+# Saving a key over the env sign-in is a replace: the Console shows the replace text, and the audit says so.
+code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+check console.envReplaceIsReplace "a key saved over an env sign-in token must answer replacedSignIn, got ${code}: $(cat "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0" && grep -qF "anthropic sign-in token replaced by api key" "$2" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}" "${AUDIT}"
+# A sign-in token stored as the Anthropic key: the list shows a sign-in (the row warns), and a key saved over it is a replace.
+put_entry anthropic '{"type":"api_key","key":"sk-ant-oat01-ASKEY2-SENTINEL-497"}'
+code="$(get /admin/auth)"
+check console.asKeyShown "GET /admin/auth must show a sign-in token stored as the key as signed in (OAuth): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
+code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+check console.asKeyReplace "a key saved over a sign-in token stored as the key must answer replacedSignIn, got ${code}" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0"' "${BODY}" "${code}"
 stop_gateway
+# Nothing stored, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_OAUTH_TOKEN both set: Pi uses the AUTH token (as a Bearer header).
+node -e 'const fs=require("fs");const f=process.argv[1];const a=JSON.parse(fs.readFileSync(f,"utf8"));delete a.anthropic;fs.writeFileSync(f,JSON.stringify(a,null,2),{mode:0o600})' "${AUTHJSON}"
+start_gateway "${TEMP_RUNTIME}/gateway-auth.log" "ANTHROPIC_OAUTH_TOKEN=${ENV_SENTINEL}" "ANTHROPIC_AUTH_TOKEN=AUTH-TOKEN-SENTINEL-497"
+code="$(get /admin/auth)"
+check console.authTokenWins "with ANTHROPIC_AUTH_TOKEN set too, GET /admin/auth must show what Pi uses (env: ANTHROPIC_AUTH_TOKEN): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"env: ANTHROPIC_AUTH_TOKEN\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
+stop_gateway
+check gateway.startup.envUnusedAuth "with ANTHROPIC_AUTH_TOKEN set, the startup warning must say ANTHROPIC_OAUTH_TOKEN is no longer used" -- bash -c 'grep -qF "takes over, so it is no longer used" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway-auth.log"
 
 check gateway.log.noValue "the gateway's log holds a token or the variable's value" -- bash -c '! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway.log"
 
