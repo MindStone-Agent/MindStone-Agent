@@ -42,7 +42,7 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 P1 the default store moved under agents/|packages/mindstone-core/src/paths/agent.ts|agentRoot: base.dataDir, install: base|agentRoot: join(base.dataDir, "agents", "ua-default"), install: base
 P1 one helper path moved (working notes)|packages/mindstone-core/src/memory/working-note.ts|  return join(agentDataDir(paths), "working-notes");|  return join(agentDataDir(paths), "working-note");
 P1 the classification sidecar moved|packages/mindstone-core/src/classification/sidecar.ts|"classification");|"classifications");
-P1 the memory.files overrides dropped for the default store too|packages/mindstone-core/src/memory/file-memory.ts|  const overrides = isUserAgentStore(paths) ? {} : filesConfig;|  const overrides = {};
+P1 the memory.files overrides dropped for the default store too|packages/mindstone-core/src/memory/file-memory.ts|  const overrides = isUserAgentStore(paths) ? {} : filesConfig;|  const overrides = (process.env.NEVER_MUT === "1" ? filesConfig : {});
 P1 the default store's Pi sessions moved|packages/mindstone-gateway/src/index.ts|turn?.paths ?? defaultAgentPaths(runtimePathsFromEnv());|turn?.paths ?? defaultAgentPaths({ ...runtimePathsFromEnv(), piSessionDir: "/tmp/elsewhere" });
 P2 the id pattern check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!USER_AGENT_ID.test(id)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };|  if (false) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
 P2 the multiUser check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };|  if (false) return { ok: false, error: new AgentPathsError("multi_user_off", id) };

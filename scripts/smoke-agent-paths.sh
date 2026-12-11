@@ -57,7 +57,7 @@ export DATA CONFIG UNIT_DIR PROJECT_ROOT
 # --- U1 (P1). The default store, byte for byte ---
 npx tsx -e '
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 (async () => {
 const core = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/src/index.ts");
@@ -124,6 +124,20 @@ for (const combo of combos) {
       }
     }
     eq(core.recallUsageLogPath(process.env), join(D, "logs", "recall-usage.jsonl"), `${at}: recall-usage log from the environment`);
+    // Memory discovery reads the folders the config names for the default store (memory, journals, the log).
+    const J = files.journalsDir ? (isAbsolute(files.journalsDir) ? files.journalsDir : resolve(D, files.journalsDir)) : (e.MINDSTONE_AGENT_JOURNAL_DIR ?? `${D}/journals`);
+    const L = files.logPath ? (isAbsolute(files.logPath) ? files.logPath : resolve(D, files.logPath)) : (e.MINDSTONE_AGENT_LOG_PATH ?? `${D}/LOG.md`);
+    const tag = sha(at).slice(0, 8);
+    mkdirSync(memFiles, { recursive: true });
+    mkdirSync(J, { recursive: true });
+    mkdirSync(join(L, ".."), { recursive: true });
+    writeFileSync(join(memFiles, `u1-${tag}.md`), `---\nname: u1_${tag}\ndescription: U1 memory ${tag}.\n---\n\nU1-MEMORY-${tag}\n`);
+    writeFileSync(join(J, `2026-12-10-${tag}.md`), `# Journal\n\nU1-JOURNAL-${tag}\n`);
+    writeFileSync(L, `# Log\n\nU1-LOG-${tag}\n`);
+    for (const paths of [undefined, rt, core.pathsForAgent("default", { config })]) {
+      const texts = core.discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) }).map((doc) => doc.text).join("\n");
+      for (const want of [`U1-MEMORY-${tag}`, `U1-JOURNAL-${tag}`, `U1-LOG-${tag}`]) if (!texts.includes(want)) F(`${at} (${paths === undefined ? "no paths" : paths === rt ? "runtime paths" : "agent paths"}): memory discovery did not find ${want}`);
+    }
     // The classification sidecar: its key file is made where it always was.
     rmSync(join(D, "classification"), { recursive: true, force: true });
     core.conversationHmac(KEY, { paths: core.pathsForAgent("default", { config }) });
