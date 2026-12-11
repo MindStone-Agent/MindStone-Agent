@@ -75,6 +75,7 @@ const server = createServer((req, res) => {
     const thinkingSent = messages.reduce((n, m) => n + (typeof m?.reasoning_content === "string" ? m.reasoning_content.length : 0), 0);
     const imagesSent = messages.reduce((n, m) => n + imagesOf(m), 0);
     const lastRole = messages.at(-1)?.role;
+    const longRepliesSent = messages.filter((m) => m?.role === "assistant" && messageText(m).includes("and so the long answer goes on")).length;
     const isSummary = /context summarization assistant/i.test(system);
     // Markers in the conversation messages only (a summary request carries them inside its one user message).
     const conversationText = conversation.map((m) => textOf(m?.content)).join("\n");
@@ -131,6 +132,7 @@ const server = createServer((req, res) => {
           imagesSent,
           richTool: richTool ?? null,
           lengthStop,
+          longRepliesSent,
           markers,
           userMarkers,
           summarySentinels,

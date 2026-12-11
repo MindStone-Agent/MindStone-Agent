@@ -51,7 +51,7 @@ the margin is kept across a model switch|packages/mindstone-gateway/src/pi-conte
 the stale usage isn't replaced after a cut|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|      return { messages: withCurrentUsage(cut.messages, counts) };|      return { messages: cut.messages };|threshold: every request leaves the reply its full budget
 the reply's reservation isn't capped|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return Math.min(asked, Math.floor(contextWindowTokens * WINDOW_REPLY_SHARE_MAX));|  return asked + 0 * WINDOW_REPLY_SHARE_MAX;|wide: the window still keeps a sensible conversation
 the window also loads in auto_compact mode|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    createMindStoneContextPruningExtension(options.contextManagement),|    createMindStoneContextPruningExtension({ mode: "sliding_window" }),|auto_compact: the window writes nothing
-the reply budget isn't the window's reservation|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return reserved > 0 && reserved < asked ? { ...model, maxTokens: reserved } : model;|  return reserved < 0 ? { ...model, maxTokens: reserved } : model;|small: a reply that fills its budget isn't summarized
+the reply budget isn't the window's reservation|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return reserved > 0 && reserved < asked ? { ...model, maxTokens: reserved } : model;|  return reserved < 0 ? { ...model, maxTokens: reserved } : model;|small: a reply that fills its budget stays in the conversation
 EOT
 
 survivors=()

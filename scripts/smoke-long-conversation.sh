@@ -394,6 +394,10 @@ const smallAnswers = answers.small ?? [];
 const smallAnswered = smallAnswers.length === 30 && smallAnswers.every((a) => a.text.startsWith(`ACK TURN-${String(a.n).padStart(2, "0")}`));
 check("small: every turn answered, no refusal, the window cuts", smallAnswered && overflows("small") === 0 && (cuts.small ?? []).length > 0, `answered ${smallAnswered}, refused ${overflows("small")}, cuts ${(cuts.small ?? []).length}`);
 check("small: some replies filled their budget (the scenario's own precondition)", small.some((r) => r.lengthStop), "no length stop");
+// Before this change Pi read a full reply below maxTokens as context pressure: it dropped that reply from what the model
+// is sent (and, with more to compact, summarized). The request after a full reply must carry it.
+const dropped = small.map((r, i) => (r.lengthStop && small[i + 1] && small[i + 1].longRepliesSent === 0 ? i + 1 : 0)).filter(Boolean);
+check("small: a reply that fills its budget stays in the conversation", small.some((r) => r.lengthStop) && dropped.length === 0, `full replies on turns ${JSON.stringify(dropped)} were gone from the next request`);
 
 // auto
 // Pi's own rule, unchanged by this PR: it summarizes after the first reply whose usage (prompt + reply) passes the
