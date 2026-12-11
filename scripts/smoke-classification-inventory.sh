@@ -24,7 +24,7 @@ ALLOWED = {
   r"ModelRuntime\.create\(": {
     "packages/mindstone-gateway/src/pi-provider.ts": 1,
     "packages/mindstone-gateway/src/pi-session-executor.ts": 1,
-    "packages/mindstone-cli/src/index.ts": 1,  # OAuth sign-in only: no model is asked
+    "packages/mindstone-cli/src/pi-login.ts": 1,  # OAuth sign-in only (moved from index.ts in #476): no model is asked
   },
   r"\.completeSimple\(": {
     "packages/mindstone-gateway/src/pi-provider.ts": 4,  # the provider Test (exempt: fixed text), completeBrief, completeExact, completeChat
