@@ -9,12 +9,16 @@
  * persona the install's id catalog. No conversation history, no tool results, no secrets, nothing else from the
  * turn. It is never streamed and never written to the agent's session.
  *
- * The repair ANSWER is untrusted too (#448 review). It may only correct how a block was written, never what it
- * proposes: an answer block holding a fence line or a proposal fence name is refused; the rebuilt reply must have
- * exactly the blocks the reply had, of the same kinds, in the same order, around the same text; and a persona
- * repair may only take away (`personaRepairRefusal`). A block refused on purpose (approval.ts `refusedBlocks`:
- * a persona field it doesn't have, a network address or wildcard, another calendar operation) is never sent,
- * nor a persona whose listed ids aren't on this install: nothing safe can be done there but say so.
+ * The repair ANSWER is untrusted too (#448 review). The fields the owner approves are bound in code: an answer
+ * block holding a fence line or a proposal fence name is refused; the rebuilt reply must have exactly the blocks
+ * the reply had, of the same kinds, in the same order, around the same text; a network domain, a calendar
+ * operation and resource, and a memory path stay as the block wrote them (`decisiveFieldRefusal`); and a persona
+ * repair keeps its id, name and boundaries and may only take ids away from its lists (`personaRepairRefusal`).
+ * Text fields (a description, a voice, a memory's content, a missing reason) may be written or rewritten to fit
+ * the shape: the owner reads them on the card. A block refused on purpose (approval.ts `refusedBlocks`: a persona
+ * field it doesn't have, a network address or wildcard, another calendar operation, a name with hidden
+ * characters, whether its JSON parses or not) is never sent, nor a persona whose listed ids aren't on this
+ * install, nor one whose lists can't be read where the shape puts them: nothing safe can be done there but say so.
  *
  * This module is the pure part: which blocks can be repaired, what the call says, how its answer is read, and how
  * the reply is rebuilt with the repaired blocks. The gateway makes the call (`proposal_repair` usage, the turn's
@@ -23,11 +27,14 @@
 import {
   extractActionProposals,
   PERSONA_COMPONENT_LIMITS,
+  PROPOSAL_DECISIVE_FIELDS,
+  proposalFieldAsWritten,
   SKILL_PROPOSAL_LIMITS,
   type ProposedAction,
   type RepairableProposalKind,
 } from "./approval.js";
 import { ANY_PROPOSAL_NAME, splitProposalBlocks } from "./proposal-blocks.js";
+import { normalEgressHost } from "../security/egress-allow.js";
 import { PERSONA_PROPOSAL_TEXT_LIMITS, type PersonaComponentCatalog } from "../persona/create.js";
 
 /** How long the person waits for a repair at the end of the turn, at most (#448 ruling): then today's note. */
@@ -73,9 +80,10 @@ export const PROPOSAL_SHAPES: Record<RepairableProposalKind, { shape: string; ex
 /**
  * Whether a turn's reply may be repaired at all (#448): an owner's turn, not a delegated child's, where the model
  * is a Pi provider (the `pi` or `pi-session` routing mode), not stopped, and not cut at the length limit (its
- * block may simply be unfinished). Pure, so each condition is checked on its own (smoke:proposal-repair): a stop
- * through the gateway ends a turn before this step in every case it can be made to, so `stopped` is a guard
- * for a stop that lands after the route returns.
+ * block may simply be unfinished). Pure, so each condition is checked on its own (smoke:proposal-repair). A turn
+ * reaches this step stopped in the `pi` routing mode when a streamed turn's client leaves (the route returns what
+ * the model wrote; smoke:proposal-repair stops one), and in `pi-session` when a stop lands during an automatic
+ * compaction after the route (the compaction's cancel isn't an AbortError, so the route goes on).
  */
 export function proposalRepairMayRun(turn: { delegateChild: boolean; audience: string; routingMode: string; stopped: boolean; stopReason?: string }): boolean {
   return !turn.delegateChild
@@ -118,7 +126,7 @@ export function proposalRepairCandidates(replyText: string, scope: ProposalRepai
   for (const { kind, index, body, repairable } of extracted.refusedBlocks ?? []) {
     const error = errorOf[kind];
     if (!error || !repairable || !allowed(kind)) continue;
-    if (kind === "persona" && !readable(body) && /components|boundaries|"new"/i.test(body)) continue;
+    if (kind === "persona" && !personaRepairable(body)) continue;
     candidates.push({ kind, index, body, error });
   }
   return candidates.filter((candidate) => candidate.body.length <= PROPOSAL_REPAIR_MAX_BLOCK_CHARS);
@@ -127,6 +135,22 @@ export function proposalRepairCandidates(replyText: string, scope: ProposalRepai
 const readable = (body: string): boolean => {
   try { JSON.parse(body); return true; } catch { return false; }
 };
+/** The keys `components` may have (approval.ts checkPersonaComponentsProposal). */
+const COMPONENT_KEYS = ["skills", "workflows", "knowledgebases", "new"];
+/**
+ * Whether a refused persona may be sent for repair at all (#448 review): only when what it lists can be read where
+ * the shape puts it, so the repair can be held to taking away. Not when its JSON can't be read and it names a
+ * list, a boundary or a field it doesn't have (or holds a `\u` escape, which could hide one), and not when its
+ * `components` isn't an object or uses a key the shape doesn't have (a list under `knowledge_bases` would
+ * otherwise look like no list, and dropping it would give every knowledge base).
+ */
+function personaRepairable(body: string): boolean {
+  if (!readable(body)) return !/components|boundaries|"new"|skills|workflows|knowledge|tools|permissions|\\u/i.test(body);
+  const components = objectOf(JSON.parse(body))?.components;
+  if (components === undefined) return true;
+  const record = objectOf(components);
+  return Boolean(record) && Object.keys(record!).every((key) => COMPONENT_KEYS.includes(key));
+}
 const objectOf = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 /** JSON with every object's keys in order, so two objects that hold the same are the same text. */
@@ -157,8 +181,11 @@ function idsWritten(list: unknown): Set<string> {
  * - every new component under `components.new` is one the block brought, word for word (under `new`, or as an
  *   object in the matching list);
  * - every boundary the block gave stays.
- * When the block's JSON couldn't be read, the repair lists no components (such a block is a candidate only when
- * it names none). A repair that can't be read is left to the discipline, which refuses it.
+ * - the persona's id and name stay as the block wrote them, and no boundary is added.
+ * When the block's JSON couldn't be read, the repair lists no components and no boundaries (such a block is a
+ * candidate only when it names none), and its id and name are read from the raw text. A block whose `components`
+ * isn't an object, or uses a key the shape doesn't have, is refused here too (it is never sent). A repair that
+ * can't be read is left to the discipline, which refuses it.
  */
 export function personaRepairRefusal(originalBody: string, repairedBody: string): string | undefined {
   let repaired: Record<string, unknown> | undefined;
@@ -166,8 +193,18 @@ export function personaRepairRefusal(originalBody: string, repairedBody: string)
   if (!repaired) return undefined;
   let original: Record<string, unknown> | undefined;
   try { original = objectOf(JSON.parse(originalBody)); } catch { original = undefined; }
-  if (!original) return repaired.components === undefined ? undefined : "it lists components the block didn't";
+  for (const field of ["id", "name"]) {
+    const given = proposalFieldAsWritten(originalBody, field);
+    if (given.state === "ambiguous") return `the block's ${field} can't be read, so it can't be kept`;
+    if (given.state === "found" && repaired[field] !== given.value) return `it changes the persona's ${field}`;
+  }
+  if (!original) {
+    if (repaired.components !== undefined) return "it lists components the block didn't";
+    return repaired.boundaries === undefined ? undefined : "it adds boundaries the block didn't have";
+  }
   const before = objectOf(original.components);
+  if (original.components !== undefined && !before) return "the block's components aren't an object, so what it listed can't be kept";
+  if (before && Object.keys(before).some((key) => !COMPONENT_KEYS.includes(key))) return "the block lists components under a key the shape doesn't have";
   const after = objectOf(repaired.components);
   if (repaired.components !== undefined && !after) return undefined;
   for (const list of PERSONA_LISTS) {
@@ -195,6 +232,29 @@ export function personaRepairRefusal(originalBody: string, repairedBody: string)
   const boundaries = Array.isArray(original.boundaries) ? original.boundaries : [original.boundaries];
   const keptBoundaries = new Set((Array.isArray(repaired.boundaries) ? repaired.boundaries : []).filter((item): item is string => typeof item === "string").map((item) => item.trim()));
   if (boundaries.some((item) => typeof item === "string" && item.trim() && !keptBoundaries.has(item.trim()))) return "it drops one of the block's boundaries";
+  const givenBoundaries = new Set(boundaries.filter((item): item is string => typeof item === "string").map((item) => item.trim()));
+  if ([...keptBoundaries].some((item) => !givenBoundaries.has(item))) return "it adds a boundary the block didn't have";
+  return undefined;
+}
+
+/**
+ * Why a repair changes a field the owner approves, or undefined (#448 review): a network domain, a calendar
+ * operation and resource, a memory path (approval.ts PROPOSAL_DECISIVE_FIELDS) stay as the block wrote them,
+ * read from its raw text when its JSON can't be parsed. A field the block left out may be filled (a network
+ * block without a domain is never sent). A repair that can't be read is left to the discipline.
+ */
+export function decisiveFieldRefusal(kind: RepairableProposalKind, originalBody: string, repairedBody: string): string | undefined {
+  let repaired: Record<string, unknown> | undefined;
+  try { repaired = objectOf(JSON.parse(repairedBody)); } catch { return undefined; }
+  if (!repaired) return undefined;
+  for (const { field } of PROPOSAL_DECISIVE_FIELDS[kind] ?? []) {
+    const given = proposalFieldAsWritten(originalBody, field);
+    if (given.state === "absent") continue;
+    if (given.state === "ambiguous") return `the block's ${field} can't be read, so it can't be kept`;
+    const value = repaired[field];
+    const same = typeof value === "string" && (kind === "network" ? normalEgressHost(value) === normalEgressHost(given.value) : value.trim() === given.value.trim());
+    if (!same) return `it changes the block's ${field}`;
+  }
   return undefined;
 }
 
@@ -254,7 +314,7 @@ export function readProposalRepair(answer: string, candidates: readonly Proposal
         ? "its block names a proposal fence"
         : kind === "persona"
           ? personaRepairRefusal(candidate.body, body)
-          : undefined;
+          : decisiveFieldRefusal(kind, candidate.body, body);
     if (reason) read.refused.push({ kind, reason });
     else read.repaired.set(kind, body);
   }
@@ -293,7 +353,8 @@ export function replyWithRepairedBlocks(
     && again.blocks.length === split.blocks.length
     && again.blocks.every((block, index) => block.kind === split.blocks[index]!.kind && block.body.trim() === bodies[index])
     // The text around the blocks, byte for byte (the rebuild ends it where its blocks start, so only its end's
-    // whitespace may differ).
+    // whitespace may differ). A second line: no known input reaches it past the fence-line refusal, the block
+    // count and the body comparison (a 30k fuzz in review), so no check can show it deciding.
     && again.text.trimEnd() === split.text.trimEnd();
   return same ? { reply } : { refusal: "the rebuilt reply doesn't have exactly the reply's blocks and text" };
 }

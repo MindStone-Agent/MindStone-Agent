@@ -3611,7 +3611,28 @@ async function runConfiguredRouteUncounted(input: {
       : [];
     // What the repair did, for the audit and the journey's measure (the kinds, the outcome, how long, why an
     // answer was refused; no block text). Written after the discipline: `repaired` only when a card was made.
-    let repairReport: { started: number; kinds: RepairableProposalKind[]; outcome: "repaired" | "still_invalid" | "refused" | "no_block" | "failed"; refusals: string[]; failure?: string } | undefined;
+    type RepairOutcome = "repaired" | "still_invalid" | "refused" | "no_block" | "failed";
+    let repairReport: { started: number; kinds: RepairableProposalKind[]; outcome: RepairOutcome; refusals: string[]; failure?: string } | undefined;
+    const writeRepairEvent = (report: NonNullable<typeof repairReport>, outcome: RepairOutcome, stillInvalid: readonly string[]) => {
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: `Proposal repair: ${outcome} (${report.kinds.join(", ")})`,
+        runId: run.id,
+        source,
+        metadata: {
+          event: "proposal_repair",
+          outcome,
+          kinds: report.kinds,
+          stillInvalid,
+          ms: Date.now() - report.started,
+          ...(report.refusals.length ? { refusals: report.refusals.map((line) => line.slice(0, 200)) } : {}),
+          ...(report.failure ? { failure: report.failure.slice(0, 200) } : {}),
+        },
+      });
+      console.info(`[mindstone] proposal repair ${outcome} (${report.kinds.join(", ")}) in run ${run.id}`);
+    };
     if (repairCandidates.length > 0) {
       const report: NonNullable<typeof repairReport> = { started: Date.now(), kinds: repairCandidates.map((candidate) => candidate.kind), outcome: "failed", refusals: [] };
       repairReport = report;
@@ -3631,8 +3652,12 @@ async function runConfiguredRouteUncounted(input: {
       } catch (repairError) {
         report.failure = repairError instanceof Error ? repairError.message : String(repairError);
       }
-      // Stopped while the repair ran: the turn is a stopped turn, and nothing in it is put up for approval.
-      if (run.abortController.signal.aborted) throw new Error("the turn was stopped while a proposal was being repaired");
+      // Stopped while the repair ran: the turn is a stopped turn, and nothing in it is put up for approval. The
+      // event is still written, so the measure counts the repair (#536 review).
+      if (run.abortController.signal.aborted) {
+        writeRepairEvent({ ...report, failure: "stopped" }, "failed", report.kinds);
+        throw new Error("the turn was stopped while a proposal was being repaired");
+      }
     }
 
     // Action-proposal discipline (issues #21/#22) — same shared step as the
@@ -3663,25 +3688,7 @@ async function runConfiguredRouteUncounted(input: {
 
     if (repairReport) {
       const stillInvalid = proposalRepairUnrecorded(repairReport.kinds, route.result.text, proposalDiscipline.proposals, repeatedBlocksOnce);
-      const outcome = repairReport.outcome === "still_invalid" && stillInvalid.length === 0 ? "repaired" : repairReport.outcome;
-      appendTranscriptEntry({
-        sessionKey: input.sessionKey,
-        agentId: input.agentId,
-        role: "event",
-        text: `Proposal repair: ${outcome} (${repairReport.kinds.join(", ")})`,
-        runId: run.id,
-        source,
-        metadata: {
-          event: "proposal_repair",
-          outcome,
-          kinds: repairReport.kinds,
-          stillInvalid,
-          ms: Date.now() - repairReport.started,
-          ...(repairReport.refusals.length ? { refusals: repairReport.refusals.map((line) => line.slice(0, 200)) } : {}),
-          ...(repairReport.failure ? { failure: repairReport.failure.slice(0, 200) } : {}),
-        },
-      });
-      console.info(`[mindstone] proposal repair ${outcome} (${repairReport.kinds.join(", ")}) in run ${run.id}`);
+      writeRepairEvent(repairReport, repairReport.outcome === "still_invalid" && stillInvalid.length === 0 ? "repaired" : repairReport.outcome, stillInvalid);
     }
 
     // Which of the answering persona's components were in play (#125). A

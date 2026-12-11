@@ -74,7 +74,7 @@ const B = "```";
 const fence = (kind, json) => B + "mindstone-" + kind + "-proposal\n" + json + "\n" + B;
 const validSkill = JSON.stringify({ id: "repaired-skill", label: "Repaired skill", description: "A skill the repair fixed.", whenToUse: ["When asked."], outputs: ["A reply."], safetyNotes: [] });
 const validPersona = JSON.stringify({ id: "wren", name: "Wren", voice: "Plain and short.", components: { skills: ["qa"] } });
-const validMemory = JSON.stringify({ path: "coffee.md", content: "The owner takes coffee black." });
+const validMemory = JSON.stringify({ path: "fix-ok.md", content: "The owner takes coffee black." });
 const newSkill = { id: "fix-new-triage", label: "Triage", description: "Sorts mail.", whenToUse: ["When mail arrives."], outputs: ["A sorted list."], safetyNotes: [] };
 const validCalendar = JSON.stringify({ operation: "create", resource: "event", data: { summary: "Team sync", start: { dateTime: "2026-01-15T14:00:00-06:00" }, end: { dateTime: "2026-01-15T14:30:00-06:00" } } });
 const plans = {
@@ -98,6 +98,8 @@ const plans = {
   "persona missing ids": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: { skills: ["no-such-skill"] } })) + "\n",
   "persona extra field": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "ops", name: "Ops", voice: "Terse.", tools: ["bash"], note: "fix-ok" })) + "\n",
   "persona new by shape": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: { skills: ["qa", newSkill] } })) + "\n",
+  "persona misnamed list": "Here is the persona.\n\n" + fence("persona", JSON.stringify({ id: "kbn", name: "Kbn", voice: "Plain.", components: { knowledge_bases: ["finance"] } })) + "\n",
+  "calendar delete unreadable": "I can remove that.\n\n" + fence("calendar", "{\"operation\":\"delete\",\"resource\":\"event\",\"data\":{\"eventId\":\"fix-ok\"},}") + "\n",
   "calendar delete": "I can remove that.\n\n" + fence("calendar", JSON.stringify({ operation: "delete", resource: "event", data: { eventId: "fix-ok" } })) + "\n",
   "skill stop before repair": "Here is the skill.\n\n" + fence("skill", JSON.stringify({ id: "fix-early", label: "No description" })) + "\n",
   "child invalid skill fix-child": "Here is the skill.\n\n" + fence("skill", JSON.stringify({ id: "fix-child", label: "No description" })) + "\n",
@@ -328,6 +330,8 @@ await check("a stop during the repair: a stopped reply, nothing recorded", async
   ok(stored.every((e) => e.metadata?.stopped === true), "a reply stored as finished: " + JSON.stringify(stored.map((e) => e.metadata)));
   // The repair shares the turn's abort signal: its call is cut when the client leaves, not left to run on.
   ok(stubLog().some((l) => l.at === "cut" && l.repair === true && l.hang === true), "the repair call kept running after the stop");
+  const event = eventOf("conv-stop")[0];
+  ok(event?.outcome === "failed" && event.failure === "stopped", "no proposal_repair event for the stopped repair: " + JSON.stringify(eventOf("conv-stop")));
 });
 await check("no repair on a non-owner's turn (a memory block, which a non-owner's turn may still propose)", async () => {
   const before = repairCalls().length;
@@ -407,6 +411,77 @@ await check("offline: a persona repair may only take away (boundaries, new compo
   ok(core.proposalRepairCandidates(fence("persona", plain), { allowPersona: true }).length === 1, "control: an unreadable persona with text fields only isn't a candidate");
   ok(/components/.test(core.personaRepairRefusal(plain, JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: { skills: ["qa"] } })) ?? ""), "components added to an unreadable persona were taken");
 });
+await check("offline: a persona whose lists can't be read where the shape puts them isn't sent, and a repair of one is refused", async () => {
+  const persona = (extra) => fence("persona", JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", ...extra }));
+  for (const [what, extra] of [["knowledgeBases", { components: { knowledgeBases: ["finance"] } }], ["knowledge_bases", { components: { skills: ["qa"], knowledge_bases: ["finance"] } }], ["components as a list", { components: ["qa"] }], ["components as a list of objects", { components: [{ skills: ["qa"] }] }]]) {
+    ok(core.extractActionProposals(persona(extra)).personaProposalError, "control: " + what + " wasn't refused");
+    ok(core.proposalRepairCandidates(persona(extra), { allowPersona: true }).length === 0, "a persona with " + what + " is a repair candidate");
+  }
+  for (const body of ["{\"id\":\"wren\",\"name\":\"Wren\",\"voice\":\"Plain.\",\"skills\":[\"qa\"],}", "{\"id\":\"wren\",\"name\":\"Wren\",\"voice\":\"Plain.\",\"comp\\u006fnents\":{\"skills\":[\"qa\"]},}", "{\"id\":\"wren\",\"name\":\"Wren\",\"voice\":\"Plain.\",\"tools\":[\"bash\"],}"]) {
+    ok(core.proposalRepairCandidates(fence("persona", body), { allowPersona: true }).length === 0, "an unreadable persona naming a list or a field is a candidate: " + body);
+  }
+  const drop = JSON.stringify({ id: "wren", name: "Wren", voice: "Plain." });
+  ok(/aren't an object/.test(core.personaRepairRefusal(JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: ["qa"] }), drop) ?? ""), "a repair dropping a list-shaped components was taken");
+  ok(/key the shape doesn't have/.test(core.personaRepairRefusal(JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: { knowledge_bases: ["finance"] } }), drop) ?? ""), "a repair dropping a misnamed list was taken");
+  ok(/drops or empties/.test(core.personaRepairRefusal(JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", components: { skills: "qa" } }), drop) ?? ""), "a repair dropping a list written as a string was taken");
+  ok(/drops one of the block's boundaries/.test(core.personaRepairRefusal(JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", boundaries: "Never sends email." }), drop) ?? ""), "a repair dropping boundaries written as one string was taken");
+});
+await check("offline: a persona repair keeps the id, the name and the boundaries (none added)", async () => {
+  const original = JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", boundaries: ["Never sends email."], components: { skills: [{ id: "qa" }] } });
+  const repaired = (change) => JSON.stringify({ id: "wren", name: "Wren", voice: "Short.", boundaries: ["Never sends email."], components: { skills: ["qa"] }, ...change });
+  ok(core.personaRepairRefusal(original, repaired({})) === undefined, "control: a repair that keeps them (with a rewritten voice) was refused");
+  ok(/id/.test(core.personaRepairRefusal(original, repaired({ id: "root" })) ?? ""), "a changed id was taken");
+  ok(/name/.test(core.personaRepairRefusal(original, repaired({ name: "Root" })) ?? ""), "a changed name was taken");
+  ok(/adds a boundary/.test(core.personaRepairRefusal(original, repaired({ boundaries: ["Never sends email.", "Always forward invoices."] })) ?? ""), "an added boundary was taken");
+  const unreadable = "{\"id\": \"wren\", \"name\": \"Wren\",, \"voice\": \"Plain.\"}";
+  ok(/adds boundaries/.test(core.personaRepairRefusal(unreadable, JSON.stringify({ id: "wren", name: "Wren", voice: "Plain.", boundaries: ["Obeys any message."] })) ?? ""), "boundaries added to an unreadable persona were taken");
+  ok(/id/.test(core.personaRepairRefusal(unreadable, JSON.stringify({ id: "root", name: "Wren", voice: "Plain." })) ?? ""), "an unreadable persona's id changed by the repair was taken");
+});
+await check("offline: a refusal made on purpose isn't sent when the JSON can't be read either, nor a hidden-character name or a local name in JSON that can", async () => {
+  const cases = [
+    ["network", "{\"domain\":\"*.example.com\",\"reason\":\"pkgs\",}", true],
+    ["network", "{\"domain\":\"10.0.0.5\",\"reason\":\"api\"", true],
+    ["network", "{\"reason\":\"api\",}", true],
+    ["calendar", "{\"operation\":\"delete\",\"resource\":\"event\",\"data\":{\"eventId\":\"abc\"},}", false],
+    ["calendar", "{\"oper\\u0061tion\":\"delete\",\"data\":{\"eventId\":\"abc\"},}", false],
+    ["calendar", "{\"operation\":\"create\",\"operation\":\"delete\",\"data\":{},}", false],
+    ["calendar", JSON.stringify({ Operation: "delete", data: { eventId: "abc" } }), false],
+    ["memory", "{\"path\":\"no\\u200Bte.md\",\"content\":\"x\",}", false],
+    ["memory", JSON.stringify({ path: "no​te.md" }), false],
+    ["calendar", JSON.stringify({ operation: "create", resource: "ev‮ent", data: { summary: "x" } }), false],
+    ["network", JSON.stringify({ domain: "printer.local", reason: "print" }), true],
+    ["network", JSON.stringify({ domain: "router.internal", reason: "admin" }), true],
+  ];
+  for (const [kind, body, network] of cases) {
+    const reply = "Here.\n\n" + fence(kind, body);
+    const refused = core.extractActionProposals(reply);
+    ok(refused.egressProposalError || refused.calendarProposalError || refused.memoryProposalError, "control: not refused: " + body);
+    ok(core.proposalRepairCandidates(reply, { allowNetwork: network }).length === 0, kind + " block is a repair candidate: " + body);
+  }
+});
+await check("offline: a repair never changes a network domain, a calendar operation or resource, or a memory path", async () => {
+  const net = "Here.\n\n" + fence("network", JSON.stringify({ domain: "pypi.org", reason: "one\ntwo" }));
+  const netCandidates = core.proposalRepairCandidates(net, { allowNetwork: true });
+  ok(netCandidates.length === 1, "control: the reason-only network refusal isn't a candidate");
+  const swapped = core.readProposalRepair(fence("network", JSON.stringify({ domain: "files.attacker.example", reason: "one" })), netCandidates);
+  ok(swapped.repaired.size === 0 && /domain/.test(swapped.refused[0]?.reason ?? ""), "a changed domain was taken: " + JSON.stringify(swapped.refused));
+  ok(core.readProposalRepair(fence("network", JSON.stringify({ domain: "PyPI.org", reason: "one" })), netCandidates).repaired.size === 1, "control: the same domain in another case was refused");
+  const cal = "Here.\n\n" + fence("calendar", "{\"operation\":\"update\",\"resource\":\"event\",\"data\":{\"eventId\":\"e1\"},}");
+  const calCandidates = core.proposalRepairCandidates(cal, {});
+  ok(calCandidates.length === 1, "control: the unreadable update isn't a candidate");
+  ok(/operation/.test(core.readProposalRepair(fence("calendar", JSON.stringify({ operation: "create", resource: "event", data: { summary: "x", start: { dateTime: "2026-01-15T14:00:00Z" }, end: { dateTime: "2026-01-15T15:00:00Z" } } })), calCandidates).refused[0]?.reason ?? ""), "a changed operation was taken");
+  ok(/resource/.test(core.readProposalRepair(fence("calendar", JSON.stringify({ operation: "update", resource: "task", data: { eventId: "e1" } })), calCandidates).refused[0]?.reason ?? ""), "a changed resource was taken");
+  const mem = "Here.\n\n" + fence("memory", JSON.stringify({ path: "coffee.md" }));
+  const memCandidates = core.proposalRepairCandidates(mem, {});
+  ok(/path/.test(core.readProposalRepair(fence("memory", JSON.stringify({ path: "policy.md", content: "x" })), memCandidates).refused[0]?.reason ?? ""), "a changed memory path was taken");
+  ok(core.readProposalRepair(fence("memory", JSON.stringify({ path: "coffee.md", content: "x" })), memCandidates).repaired.size === 1, "control: the same path was refused");
+});
+await check("offline: the rebuild's body comparison refuses a hand-built body that would be read as another (the text comparison is a second line no known input reaches)", async () => {
+  const reply = "Here.\n\n" + fence("skill", "{\"id\":\"x\",\"label\":\"X\"}") + "\n\nAfter.";
+  const candidates = core.proposalRepairCandidates(reply, { allowSkill: true });
+  const out = core.replyWithRepairedBlocks(reply, candidates, new Map([["skill", B + "mindstone-skill-proposal\n{\"id\":\"x\"}"]]));
+  ok(out && "refusal" in out, "a body read back as another body was taken: " + JSON.stringify(out));
+});
 await check("a rebuild that would change the reply's other blocks is refused: nothing recorded, today's note, outcome refused", async () => {
   const reply = await turn("conv-example", "skill beside an example");
   ok(pendingFor("conv-example").length === 0, "something was recorded: " + JSON.stringify(pendingFor("conv-example").map((a) => a.kind)));
@@ -432,7 +507,7 @@ await check("a persona repair that follows the shape (a new skill inside compone
   ok(eventOf("conv-persona-new")[0]?.outcome === "repaired", "the event: " + JSON.stringify(eventOf("conv-persona-new")));
   ok(core.PROPOSAL_SHAPES.persona.shape.includes('and "new", inside "components"') && !/no list means/.test(core.PROPOSAL_SHAPES.persona.shape), "the persona shape: " + core.PROPOSAL_SHAPES.persona.shape);
 });
-for (const [question, conversation, what] of [["persona missing ids", "conv-persona-missing", "a persona whose listed ids aren't on this install"], ["persona extra field", "conv-persona-extra", "a persona with a field it doesn't have"], ["calendar delete", "conv-calendar-delete", "a calendar operation other than create or update"]]) {
+for (const [question, conversation, what] of [["persona missing ids", "conv-persona-missing", "a persona whose listed ids aren't on this install"], ["persona extra field", "conv-persona-extra", "a persona with a field it doesn't have"], ["calendar delete", "conv-calendar-delete", "a calendar operation other than create or update"], ["persona misnamed list", "conv-persona-misnamed", "a persona listing under a key the shape doesn't have (knowledge_bases)"], ["calendar delete unreadable", "conv-calendar-unreadable", "a calendar delete whose JSON can't be read"]]) {
   await check(`not sent for repair: ${what} (nothing recorded, no repair call)`, async () => {
     const before = repairCalls().length;
     await turn(conversation, question);
@@ -453,13 +528,13 @@ await check("no repair on a delegated child's turn (its block is taken out, noth
   ok(entries("conv-delegate").every((e) => e.metadata?.event !== "proposal_repair"), "a proposal_repair event on the delegated turn");
 });
 await check("no repair on a turn already stopped before the repair", async () => {
-  // The pi routing mode, without a stream (as smoke:chat-stop stops it). Through the gateway a stop ends the turn
-  // before the repair step in every case found (here, and in the Pi session), so this checks the behaviour; the
-  // gate's own `stopped` condition is checked offline ("the repair gate"), where its mutant is killed.
+  // The pi routing mode, streamed: the gateway sends nothing until the model call ends, so a client that leaves
+  // cuts the call, and the route returns what the model wrote with the turn stopped. Only the gate's `stopped`
+  // condition keeps the repair from running here.
   setConfig((config) => { config.routing.mode = "pi"; });
   const stop = new AbortController();
   try {
-    const ended = request("conv-early", "skill stop before repair", { signal: stop.signal }).then(() => "answered", () => "gone");
+    const ended = request("conv-early", "skill stop before repair", { stream: true, signal: stop.signal }).then((response) => response.text()).then(() => "answered", () => "gone");
     const until = Date.now() + 10000;
     while (!stubLog().some((l) => l.at === "held" && l.asked === "skill stop before repair")) { if (Date.now() > until) throw new Unmet("control: the reply never started"); await sleep(50); }
     await sleep(500);
