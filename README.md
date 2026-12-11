@@ -551,7 +551,7 @@ Choose **one** path.
 
 ##### B2(a). In a terminal: `mindstone onboard`
 
-`mindstone onboard` and `mindstone auth login <provider>` are **interactive**: they need a real terminal (TTY), and an OAuth login opens a browser. If you are an agent without a TTY, either ask the human to run this in the checkout folder, or use path B2(b):
+`mindstone onboard` and `mindstone auth login openai-codex` are **interactive**: they need a real terminal (TTY), and an OAuth login opens a browser. If you are an agent without a TTY, either ask the human to run this in the checkout folder, or use path B2(b):
 
 ```bash
 mindstone onboard
@@ -675,7 +675,7 @@ Onboarding walks through:
 - risk notice and runtime isolation;
 - QuickStart vs manual setup;
 - provider-first model/account setup;
-- optional embedded OAuth login through isolated Pi auth;
+- optional ChatGPT Plus/Pro sign-in (embedded OAuth) through isolated Pi auth;
 - profile selection;
 - collaboration preferences;
 - memory/checkpoint preferences;
@@ -689,13 +689,15 @@ mindstone config --section routing
 mindstone config --sections gateway,memory
 ```
 
-Connect a provider account through MindStone’s isolated auth path:
+Sign in with a ChatGPT Plus/Pro plan through MindStone’s isolated auth path:
 
 ```bash
 mindstone auth login openai-codex
 ```
 
 MindStone-Agent does not require or use your global Pi auth directory for its normal runtime. Credentials are stored under the project/runtime isolation path.
+
+**Subscription sign-in is ChatGPT Plus/Pro only.** MindStone no longer offers Claude subscription (Claude Pro/Max) sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. For Claude models, use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry. A Claude sign-in stored before this change keeps working until an Admin replaces it; `mindstone doctor`, the CLI and the gateway warn about it, and an Admin can replace it with an API key on the Console's Model providers page. Other subscription sign-ins (GitHub Copilot, Kimi, xAI, Meta, Google AI Ultra) are offered only after their terms are checked; a sign-in already stored keeps working.
 
 ## Runtime isolation
 

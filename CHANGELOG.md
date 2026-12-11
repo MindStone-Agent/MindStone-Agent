@@ -6,6 +6,15 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Before you upgrade
+- **Claude subscription (Claude Pro/Max) sign-in is no longer offered** ([#497](https://github.com/MindStone-Agent/MindStone-Agent/issues/497)). Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. Nothing stops working: a Claude sign-in already stored keeps working until an Admin replaces it, and nothing is deleted. `mindstone doctor` (and **Diagnostics > Doctor** in the Console), `mindstone chat` and `mindstone tui` on start, the gateway's startup log and the Console's Model providers page warn about it. Switch to an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry.
+- **The setup wizard no longer offers GitHub Copilot sign-in until its terms are checked; a stored Copilot sign-in keeps working.** The same goes for the other subscription sign-ins Pi has (Kimi, xAI, Meta, Google AI Ultra); the terms check is tracked in [#499](https://github.com/MindStone-Agent/MindStone-Agent/issues/499). ChatGPT Plus/Pro sign-in (`mindstone auth login openai-codex`) is unchanged.
+
+### Changed
+- **Subscription sign-in is ChatGPT Plus/Pro only (#497).** `mindstone auth login` accepts only `openai-codex`. `mindstone auth login anthropic` is refused with "Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in" and the advice to use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry; any other provider is refused until its terms are checked. Both are refused before a `--dry-run` too, and nothing is written. The setup wizard offers the sign-in option only for `openai-codex`, and the CLI help lists only `mindstone auth login openai-codex`. Pi's own sign-in code (`vendor/pi`) is unchanged.
+- **A stored Claude sign-in is reported, and an Admin can replace it with an API key (#497).** Doctor has a new warning, `provider.anthropicSignIn`; the CLI (`chat`, `tui`) and the gateway's startup log print the same warning. None of them reads the token. `POST /admin/auth/anthropic` replaces an Anthropic OAuth sign-in with the key from a stored secret, with the same advanced-settings permission and the same checks as any key, in one locked write; a refused key leaves the sign-in unchanged. It answers `replacedSignIn: true` and is audited as `provider_sign_in_replaced` ("anthropic oauth replaced by api key"), with the secret's name and never the value. Removing any OAuth sign-in, and replacing another provider's, are still refused (`409`).
+- **`POST /admin/auth/<provider>` refuses a secret that carries one of the gateway's own credentials inside a longer value or base64-encoded**, as `readProviderSecret` does, not only one that is the whole value (`422`). The refusal of an Anthropic sign-in token offered as an API key now says "store an Anthropic API key instead" instead of pointing at `mindstone auth login`. Covered in `scripts/smoke-claude-sign-in-removed.sh` (`npm run smoke:claude-sign-in-removed`) and its mutation check.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.

@@ -6014,14 +6014,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
         return;
       }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
+      // The shared check (#497, as readProviderSecret): a credential inside a longer value, or base64-encoded, counts too.
+      if (carriesGatewayCredential(value, loaded.config, configPath)) {
         refuseHostCredential();
         return;
       }
       // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
       // (The runtime looks for this in any provider's key that speaks Anthropic's API, so it is refused for all.)
       if (value.includes("sk-ant-oat")) {
-        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }, { reason: "oauth_token", provider: providerId });
+        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; store an Anthropic API key instead" }, { reason: "oauth_token", provider: providerId });
         return;
       }
       // A copy of a connector's token under another name is still that connector's token.
@@ -6038,14 +6039,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // Pi resolves auth.json keys as templates ("!cmd" runs a command,
       // "$VAR" reads the environment), so the key is stored escaped (#80).
+      // A Claude subscription sign-in (#497) may be replaced by an Anthropic key, after every check above
+      // and in the same single locked write; no other provider's sign-in, and never a removal.
       let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
       try {
-        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value));
+        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value), undefined, undefined, { replaceSignIn: providerId === "anthropic" });
       } catch {
         failed();
         return;
       }
       if (answered(change)) return;
+      if (change === "replaced_sign_in") {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_key_stored", provider: providerId, keySource: `secret:${secret}` });
       sendJson(res, 200, { ok: true, providerId, auth: "stored key" });
     });

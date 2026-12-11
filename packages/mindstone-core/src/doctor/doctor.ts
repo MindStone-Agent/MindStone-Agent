@@ -31,6 +31,7 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored } from "../provider/subscription-sign-in.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
@@ -799,6 +800,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "No custom local/cloud providers in isolated models.json",
       "use onboarding or `mindstone config --section routing` to register Ollama/LM Studio/Ollama Cloud",
     );
+  }
+
+  // A Claude subscription sign-in stored before #497: it keeps working until replaced, but is no longer offered.
+  {
+    const configuredDir = typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? resolvePath(paths.root, config.routing.pi.agentDir) : undefined;
+    if (anthropicSignInStored(configuredDir ?? paths.piAgentDir)) {
+      check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);
+    }
   }
 
   // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.

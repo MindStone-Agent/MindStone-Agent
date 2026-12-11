@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Claude subscription sign-in removed (#497). Anthropic's terms don't allow
+# third-party apps to offer Claude.ai sign-in, so MindStone no longer offers it:
+#   - the setup wizard offers sign-in only for ChatGPT Plus/Pro (openai-codex);
+#   - `mindstone auth login anthropic` (and any provider but openai-codex) is refused;
+#   - the help lists only openai-codex;
+#   - an install that holds a Claude sign-in is warned (doctor, CLI start, gateway
+#     start), and the sign-in keeps working: it is never changed or deleted;
+#   - an Admin with advanced settings can replace it with an Anthropic API key
+#     (POST /admin/auth/anthropic), after the same checks as any key; a refused
+#     replace leaves the sign-in byte-identical, and no other OAuth entry can be
+#     replaced or removed.
+# Every assertion is named and checked; the run reports all failures at the end.
+# No live sign-in, no model call, synthetic tokens only.
+# Binds gateway port base+100: serialize per smoke protocol.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-claude-sign-in.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 100))"
+stop_gateway() { if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi; }
+cleanup() { stop_gateway; rm -rf "${TEMP_RUNTIME}"; }
+trap cleanup EXIT
+
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+export SIGNIN_SMOKE_TOKEN="claude-sign-in-smoke-service-token"
+export SIGNIN_SMOKE_ADMIN_TOKEN="claude-sign-in-smoke-admin-token"
+AUTHJSON="${PI_CODING_AGENT_DIR}/auth.json"
+CONFIG="${TEMP_RUNTIME}/mindstone/config.json"
+BASE="http://127.0.0.1:${GATEWAY_PORT}"
+cd "${PROJECT_ROOT}"
+echo "== Claude sign-in removed smoke test (#497) =="
+# The mutation check builds each mutant itself (SKIP_BUILD=1).
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then npm run build:mindstone >"${TEMP_RUNTIME}/build.log" 2>&1 || { cat "${TEMP_RUNTIME}/build.log" >&2; exit 1; }; fi
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+
+FAILED=()
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1: $2" >&2; FAILED+=("$1"); }
+# check NAME DESCRIPTION -- command...: the command's exit status decides.
+check() { local name="$1" why="$2"; shift 3; if "$@"; then pass "${name}"; else fail "${name}" "${why}"; fi; }
+contains() { grep -qF -- "$2" <<<"$1"; }
+lacks() { ! grep -qiF -- "$2" <<<"$1"; }
+cli() { ./scripts/mindstone "$@" </dev/null; }
+entry() { node -e 'let a={};try{a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))}catch{};const e=a[process.argv[2]];console.log(e?JSON.stringify(e):"none")' "${AUTHJSON}" "$1"; }
+put_entry() { node -e 'const fs=require("fs");const f=process.argv[1];let a={};try{a=JSON.parse(fs.readFileSync(f,"utf8"))}catch{};a[process.argv[2]]=JSON.parse(process.argv[3]);fs.writeFileSync(f,JSON.stringify(a,null,2),{mode:0o600})' "${AUTHJSON}" "$1" "$2"; }
+
+# 1. The setup wizard (#497, Done when 1 and 3): sign-in only for openai-codex.
+WIZARD_OUT="$(MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" MINDSTONE_AGENT_CONFIG="${TEMP_RUNTIME}/wizard-config.json" npx tsx <<'TS' 2>&1 || true
+import { runMindStoneOnboardingWizard, type MindStonePrompter, type MindStoneSelectOption } from "./packages/mindstone-core/src/index.ts";
+
+type Seen = { connect?: Array<{ value: string; hint?: string }>; providers?: Array<{ value: string; hint?: string }> };
+async function run(providerId: string, name: string, modelId: string): Promise<Seen> {
+  const seen: Seen = {};
+  const selects = ["software_engineering_partner", "balanced", "direct", "act_directly", "standard", "propose_checkpoint_memories", "none", "defer", "quickstart", "connect", `provider:${providerId}`, "skip", `model:${modelId}`];
+  const texts = ["Smoke work.", "smoke goal", "smoke preference"];
+  const confirms = [true, true, true];
+  const prompter: MindStonePrompter = {
+    intro: async () => undefined,
+    outro: async () => undefined,
+    note: async () => undefined,
+    confirm: async () => confirms.shift() ?? false,
+    select: async <T extends string>({ message, options }: { message: string; options: Array<MindStoneSelectOption<T>>; initialValue?: T }): Promise<T> => {
+      if (message.startsWith("How do you want to connect")) seen.connect = options.map((o) => ({ value: o.value, hint: o.hint }));
+      if (options.some((o) => String(o.value).startsWith("provider:"))) seen.providers = options.map((o) => ({ value: o.value, hint: o.hint }));
+      const next = selects.shift();
+      const found = options.find((option) => option.value === next);
+      if (!found) throw new Error(`Selection not available for ${message}: ${next}; available=${options.map((option) => option.value).join(",")}`);
+      return found.value;
+    },
+    text: async () => texts.shift() ?? "",
+  };
+  await runMindStoneOnboardingWizard(prompter, {
+    configPath: process.env.MINDSTONE_AGENT_CONFIG!,
+    showHeader: false,
+    availableProviders: [{ id: providerId, name, authStatus: { configured: false, source: "missing", label: "not connected" }, modelCount: 1, availableModelCount: 0 }],
+    availableModels: [{ id: modelId, name: modelId, provider: providerId, contextWindowTokens: 200000, maxOutputTokens: 8000 }],
+    setupProviderAuth: async () => undefined,
+  });
+  return seen;
+}
+const say = (name: string, ok: boolean, detail: unknown) => console.log(`${ok ? "WIZARD-PASS" : "WIZARD-FAIL"} ${name}${ok ? "" : ` ${JSON.stringify(detail)}`}`);
+const anthropic = await run("anthropic", "Anthropic", "anthropic/claude-sonnet-4-5");
+say("wizard.anthropic.noSignIn", !!anthropic.connect && !anthropic.connect.some((o) => o.value === "login"), anthropic.connect);
+const anthropicHints = JSON.stringify(anthropic.providers ?? []);
+say("wizard.anthropic.providerHint", !!anthropic.providers && !/claude subscription|oauth/i.test(anthropicHints), anthropic.providers);
+const copilot = await run("github-copilot", "GitHub Copilot", "github-copilot/gpt-5.5");
+say("wizard.copilot.noSignIn", !!copilot.connect && !copilot.connect.some((o) => o.value === "login"), copilot.connect);
+const codex = await run("openai-codex", "OpenAI Codex", "openai-codex/gpt-5.5");
+const codexLogin = codex.connect?.find((o) => o.value === "login");
+say("wizard.codex.signIn", !!codexLogin, codex.connect);
+say("wizard.codex.hintNoClaude", !!codexLogin && !/claude|pro\/max|copilot/i.test(codexLogin.hint ?? ""), codexLogin);
+TS
+)"
+echo "${WIZARD_OUT}" | grep -E '^WIZARD-(PASS|FAIL)' >/dev/null || { echo "${WIZARD_OUT}" >&2; }
+for name in wizard.anthropic.noSignIn wizard.anthropic.providerHint wizard.copilot.noSignIn wizard.codex.signIn wizard.codex.hintNoClaude; do
+  if grep -qx "WIZARD-PASS ${name}" <<<"${WIZARD_OUT}"; then pass "${name}"; else fail "${name}" "$(grep -F "${name}" <<<"${WIZARD_OUT}" || echo "the wizard run did not reach it")"; fi
+done
+
+# 2. `mindstone auth login`: refused with the advice, nothing written; openai-codex still works.
+ADVICE="Use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry instead."
+REASON="Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in"
+rm -f "${AUTHJSON}"
+set +e
+out="$(cli auth login anthropic 2>&1)"; status=$?
+set -e
+check cli.refuse.anthropic "auth login anthropic must fail with the reason and the advice: ${out}" -- bash -c '[[ $0 -ne 0 ]] && grep -qF -- "$1" <<<"$3" && grep -qF -- "$2" <<<"$3"' "${status}" "${REASON}" "${ADVICE}" "${out}"
+set +e
+out="$(cli auth login anthropic --dry-run 2>&1)"; status=$?
+set -e
+check cli.refuse.anthropicDryRun "auth login anthropic --dry-run must be refused too: ${out}" -- bash -c '[[ $0 -ne 0 ]] && grep -qF -- "$1" <<<"$2"' "${status}" "${ADVICE}" "${out}"
+set +e
+out="$(cli auth login github-copilot --dry-run 2>&1)"; status=$?
+set -e
+check cli.refuse.copilot "auth login github-copilot must be refused until its terms are checked: ${out}" -- bash -c '[[ $0 -ne 0 ]] && grep -qF -- "until its terms are checked" <<<"$1"' "${status}" "${out}"
+check cli.refuse.nothingWritten "a refused sign-in must not create auth.json" -- test ! -e "${AUTHJSON}"
+set +e
+out="$(cli auth login openai-codex --dry-run 2>&1)"; status=$?
+set -e
+check cli.codex.dryRun "auth login openai-codex --dry-run must still start the embedded sign-in: ${out}" -- bash -c '[[ $0 -eq 0 ]] && grep -qF -- "MindStone would start embedded subscription/OAuth login for openai-codex" <<<"$1"' "${status}" "${out}"
+
+# 3. Help: no `auth login anthropic`; the usage names openai-codex.
+auth_help="$(cli auth --help 2>&1)"
+check help.auth.noAnthropic "auth --help still lists auth login anthropic" -- lacks "${auth_help}" "auth login anthropic"
+check help.auth.codexOnly "auth --help must say only ChatGPT Plus/Pro sign-in is offered" -- contains "${auth_help}" "Only ChatGPT Plus/Pro sign-in (openai-codex) is offered"
+main_help="$(cli help 2>&1)"
+check help.main.codexOnly "mindstone help must name auth login openai-codex, not <provider>" -- bash -c 'grep -qF -- "mindstone auth login openai-codex" <<<"$0" && ! grep -qF -- "auth login <provider>" <<<"$0"' "${main_help}"
+
+# 4. Doctor without a Claude sign-in: no warning (control).
+doctor_out="$(cli doctor 2>&1 || true)"
+check control.doctor.noWarnWithoutSignIn "doctor warned without a Claude sign-in" -- lacks "${doctor_out}" "provider.anthropicSignIn"
+
+# 5. An install that holds a Claude sign-in: warned everywhere, the sign-in untouched.
+SIGNIN='{"type":"oauth","access":"OAUTH-SENTINEL-497","refresh":"REFRESH-SENTINEL-497","expires":4102444800000}'
+put_entry anthropic "${SIGNIN}"
+put_entry xai '{"type":"oauth","access":"XAI-OAUTH-SENTINEL-497","refresh":"r","expires":4102444800000}'
+sig_before="$(entry anthropic)"
+WARNING="MindStone no longer offers that sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in."
+doctor_out="$(cli doctor 2>&1 || true)"
+check doctor.warn "doctor must warn about a stored Claude sign-in" -- bash -c 'grep -qF -- "provider.anthropicSignIn" <<<"$0" && grep -qF -- "$1" <<<"$0" && grep -qF -- "It keeps working until you replace it" <<<"$0"' "${doctor_out}" "${WARNING}"
+check doctor.noToken "doctor printed a token" -- lacks "${doctor_out}" "SENTINEL-497"
+set +e
+chat_err="$(cli chat --once "hello" 2>&1 >/dev/null)"
+set -e
+check cli.chatStart.warn "mindstone chat must warn on start (stderr): ${chat_err}" -- contains "${chat_err}" "WARNING: This install holds a Claude subscription (Claude Pro/Max) sign-in."
+check cli.chatStart.noToken "the CLI start warning printed a token" -- lacks "${chat_err}" "SENTINEL-497"
+
+# 6. The gateway: startup warning, then the Admin's replace path.
+node -e '
+const fs=require("fs"); const p=process.argv[1]; const c=JSON.parse(fs.readFileSync(p,"utf8"));
+c.gateway={...(c.gateway||{}), auth:{mode:"token", tokenEnv:"SIGNIN_SMOKE_TOKEN"}, admin:{tokenEnv:"SIGNIN_SMOKE_ADMIN_TOKEN"}};
+fs.writeFileSync(p, JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 60); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -sf "${BASE}/health" >/dev/null 2>&1 || { cat "${TEMP_RUNTIME}/gateway.log" >&2; echo "the gateway did not start" >&2; exit 1; }
+sleep 0.5
+check gateway.startup.warn "the gateway's startup log must warn: $(tail -5 "${TEMP_RUNTIME}/gateway.log")" -- grep -qF "[mindstone] WARNING: This install holds a Claude subscription (Claude Pro/Max) sign-in." "${TEMP_RUNTIME}/gateway.log"
+check gateway.startup.noToken "the gateway's startup log printed a token" -- bash -c '! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway.log"
+check signIn.untouchedByWarnings "warnings changed the stored sign-in" -- test "$(entry anthropic)" == "${sig_before}"
+
+BODY="${TEMP_RUNTIME}/body.json"
+AUDIT="${TEMP_RUNTIME}/mindstone/admin/audit.jsonl"
+PERMS="${TEMP_RUNTIME}/mindstone/admin/permissions.json"
+ADMIN=(-H "Authorization: Bearer ${SIGNIN_SMOKE_TOKEN}" -H "x-mindstone-admin-token: ${SIGNIN_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
+post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
+del() { curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}$1"; }
+get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
+KEY="sk-ant-api03-REPLACEMENT-SENTINEL-497"
+[[ "$(post /admin/secrets/anth497.key "{\"value\":\"${KEY}\"}")" == 200 ]] || { echo "storing the replacement key failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/svc497.key "{\"value\":\"${SIGNIN_SMOKE_TOKEN}\"}")" == 200 ]] || { echo "storing the service-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/svcin497.key "{\"value\":\"sk-ant-api03-${SIGNIN_SMOKE_TOKEN}-tail\"}")" == 200 ]] || { echo "storing the embedded service-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/oat497.key '{"value":"sk-ant-oat01-SIGN-IN-TOKEN-SENTINEL-497"}')" == 200 ]] || { echo "storing the sign-in token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+printf 'CONNECTOR-TOKEN-SENTINEL-497\n' > "${TEMP_RUNTIME}/mindstone/secrets/conn497.key"
+node -e 'const fs=require("fs");const p=process.argv[1];const c=JSON.parse(fs.readFileSync(p,"utf8"));c.channels={...(c.channels||{}),telegram:{enabled:false,tokenFile:"secrets/conn497.key"}};fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n")' "${CONFIG}"
+
+# Same gate as any key write: advanced settings.
+printf '{"advancedSettings":false}\n' > "${PERMS}"
+code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+check replace.needsAdvanced "a replace without advanced settings must be 403, got ${code}" -- test "${code}" == 403
+check replace.needsAdvanced.untouched "a replace refused for permission changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
+[[ "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" == 200 ]] || { echo "granting advanced settings failed: $(cat "${BODY}")" >&2; exit 1; }
+
+# A refused key leaves the sign-in byte-identical (validate first, write once).
+code="$(post /admin/auth/anthropic '{"secret":"svc497.key"}')"
+check replace.refused.gatewayCredential "a gateway credential as the replacement must be 422, got ${code}" -- test "${code}" == 422
+check replace.refused.gatewayCredential.untouched "a refused replace (gateway credential) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
+code="$(post /admin/auth/anthropic '{"secret":"svcin497.key"}')"
+check replace.refused.gatewayCredentialInside "a replacement that carries a gateway credential inside a longer value must be 422, got ${code}" -- test "${code}" == 422
+check replace.refused.gatewayCredentialInside.untouched "a refused replace (credential inside a longer value) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
+code="$(post /admin/auth/anthropic '{"secret":"oat497.key"}')"
+check replace.refused.signInToken "a Claude sign-in token as the replacement must be 422, got ${code}" -- test "${code}" == 422
+check replace.refused.signInToken.untouched "a refused replace (sign-in token) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
+check replace.refused.newText "the sign-in-token refusal must not point at mindstone auth login: $(cat "${BODY}")" -- bash -c 'grep -qF "store an Anthropic API key instead" "$0" && ! grep -qF "mindstone auth login" "$0"' "${BODY}"
+code="$(post /admin/auth/anthropic '{"secret":"conn497.key"}')"
+check replace.refused.connectorToken "a connector's token as the replacement must be 422, got ${code}" -- test "${code}" == 422
+check replace.refused.connectorToken.untouched "a refused replace (connector token) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
+
+# No other OAuth entry can be replaced or removed; a Claude sign-in can't be removed.
+code="$(post /admin/auth/xai '{"secret":"anth497.key"}')"
+check replace.otherProvider409 "replacing another provider's OAuth entry must stay 409, got ${code}" -- test "${code}" == 409
+code="$(del /admin/auth/anthropic)"
+check replace.deleteSignIn409 "removing the Claude sign-in must stay 409, got ${code}" -- test "${code}" == 409
+code="$(del /admin/auth/xai)"
+check replace.deleteOtherOAuth409 "removing another OAuth entry must stay 409, got ${code}" -- test "${code}" == 409
+check replace.refusals.untouched "a refusal changed an OAuth entry" -- bash -c '[[ "$0" == "$1" ]] && grep -qF "XAI-OAUTH-SENTINEL-497" <<<"$2"' "$(entry anthropic)" "${sig_before}" "$(entry xai)"
+
+# The replace: one write, the key stored literal, never echoed, audited without the value.
+code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+check replace.ok "an Admin with advanced settings must be able to replace the Claude sign-in with an API key, got ${code}: $(cat "${BODY}")" -- test "${code}" == 200
+check replace.stored "the anthropic entry must now be the API key: $(entry anthropic | sed 's/SENTINEL/S…/g')" -- test "$(entry anthropic)" == "{\"type\":\"api_key\",\"key\":\"${KEY}\"}"
+check replace.noEcho "the replace response showed the key" -- bash -c '! grep -qF "REPLACEMENT-SENTINEL-497" "$0"' "${BODY}"
+check replace.audited "the replace must be audited as an Anthropic sign-in replaced by an API key" -- bash -c 'grep -F "\"action\":\"provider_sign_in_replaced\"" "$0" | grep -F "\"userId\":\"smoke-admin\"" | grep -F "\"provider\":\"anthropic\"" | grep -qF "anthropic oauth replaced by api key"' "${AUDIT}"
+check replace.auditNoValue "the audit holds a key or token value" -- bash -c '! grep -qE "SENTINEL-497" "$0"' "${AUDIT}"
+code="$(get /admin/auth)"
+check replace.listed "GET /admin/auth must show anthropic as a stored key without the value" -- bash -c '[[ "$1" == 200 ]] && ! grep -qF "SENTINEL-497" "$0" && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"stored key\"?0:1)" "$0"' "${BODY}" "${code}"
+check replace.otherOAuthKept "the replace changed another provider's OAuth entry" -- bash -c 'grep -qF "XAI-OAUTH-SENTINEL-497" <<<"$0"' "$(entry xai)"
+
+# An Anthropic API-key entry still updates as before.
+[[ "$(post /admin/secrets/anth497b.key '{"value":"sk-ant-api03-SECOND-SENTINEL-497"}')" == 200 ]] || { echo "storing the second key failed" >&2; exit 1; }
+code="$(post /admin/auth/anthropic '{"secret":"anth497b.key"}')"
+check replace.apiKeyUpdate "an Anthropic API key must still update as before, got ${code}" -- bash -c '[[ "$0" == 200 ]] && grep -qF "\"action\":\"provider_key_stored\",\"provider\":\"anthropic\",\"keySource\":\"secret:anth497b.key\"" "$1"' "${code}" "${AUDIT}"
+stop_gateway
+
+# Once replaced, the warnings stop.
+doctor_out="$(cli doctor 2>&1 || true)"
+check doctor.noWarnAfterReplace "doctor still warned after the sign-in was replaced" -- lacks "${doctor_out}" "provider.anthropicSignIn"
+
+echo
+if [[ ${#FAILED[@]} -gt 0 ]]; then
+  echo "Claude sign-in removed smoke: ${#FAILED[@]} failed: ${FAILED[*]}" >&2
+  exit 1
+fi
+echo "Claude sign-in removed smoke passed."

@@ -98,6 +98,9 @@ import {
   type MindStoneSelectOption,
   ollamaDecisionSetupOptions,
   DECISION_PROBE_TIMEOUT_MS,
+  ANTHROPIC_SIGN_IN_WARNING,
+  anthropicSignInStored,
+  subscriptionSignInRefusal,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -120,8 +123,8 @@ function usage(): string {
     "                         Configure MindStone-Agent runtime settings or one section",
     "  mindstone onboard      First-run onboarding with risk notice, config, and identity/user scaffold",
     "  mindstone reset        Reset the isolated local runtime after typed destructive confirmation",
-    "  mindstone auth login <provider> [--dry-run]",
-    "                         Connect a subscription/OAuth provider through MindStone's isolated auth flow",
+    "  mindstone auth login openai-codex [--dry-run]",
+    "                         Sign in with a ChatGPT Plus/Pro plan through MindStone's isolated auth flow",
     "  mindstone gateway [status|run|start|stop|restart|logs|install|uninstall]",
     "                         Manage the local MindStone Gateway process/service",
     "  mindstone identity activate [--agent ID] [--dry-run] [--force] [--yes] [--json]",
@@ -226,6 +229,9 @@ async function setupProviderAuth(
   const authPath = join(paths.piAgentDir, "auth.json");
 
   if (request.mode === "login") {
+    // Only the sign-ins MindStone offers (#497), checked before a dry run too.
+    const refusal = subscriptionSignInRefusal(request.providerId);
+    if (refusal) throw new Error(refusal);
     if (options.dryRun) {
       return [
         `MindStone would start embedded subscription/OAuth login for ${request.providerId}.`,
@@ -1677,13 +1683,13 @@ async function runAuthCommand(argv: string[]): Promise<void> {
         gold("🔶 MindStone auth"),
         "",
         "Usage:",
-        "  mindstone auth login <provider> [--dry-run]",
+        "  mindstone auth login openai-codex [--dry-run]",
         "",
-        "Examples:",
+        "Example:",
         "  mindstone auth login openai-codex",
-        "  mindstone auth login anthropic",
         "",
         "Notes:",
+        "  Only ChatGPT Plus/Pro sign-in (openai-codex) is offered. For other providers, use an API key.",
         "  Credentials are stored in MindStone-Agent's isolated .runtime/pi-agent/auth.json.",
         "  Global Pi auth is not used.",
       ].join("\n"),
@@ -2178,6 +2184,18 @@ async function runCalendarCommand(argv: string[]): Promise<void> {
   }
 }
 
+/**
+ * A Claude subscription sign-in stored before #497 keeps working until it is
+ * replaced; the CLI says so on start (stderr, so `chat --once` output is unchanged).
+ */
+function warnStoredAnthropicSignIn(): void {
+  const paths = runtimePathsFromEnv();
+  const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+  if (anthropicSignInStored(resolve(paths.root, loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir))) {
+    process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_WARNING}\n`);
+  }
+}
+
 async function main(): Promise<void> {
   const command = parseCommand(process.argv);
   if (command === "help") {
@@ -2237,6 +2255,7 @@ async function main(): Promise<void> {
     await runGatewayCommand(process.argv);
     return;
   }
+  if (command === "chat" || command === "tui") warnStoredAnthropicSignIn();
   if (command === "chat") {
     await runChatCommand(process.argv);
     return;
