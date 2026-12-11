@@ -22,7 +22,9 @@
 #              still keeps a sensible conversation, with no refusal.
 #   threshold  Sliding window with a 99% ceiling and Pi's reserve at 60,000, so Pi's threshold comes well before the
 #              window's: Pi still never summarizes (#509: in sliding_window mode its threshold compaction is off), and
-#              short turns near the ceiling keep the reply's full budget (Pi's 4,096 is counted).
+#              the first cut keeps the reply's full budget (the last reply's stale usage is replaced).
+#   band       The same 99% ceiling with short turns stepping just below it: the reply keeps its full budget (Pi's
+#              4,096 is counted).
 #   auto       auto_compact mode: Pi summarizes after the same turn as before this change (turn 21), and the window
 #              writes nothing.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-long-conversation-mutation.sh reads them). Binds gateway
@@ -143,12 +145,12 @@ config() {
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 const s = process.env.SCENARIO;
-const model = { threshold: "stub/stub-model", window: "stub/stub-model", oversized: "stub/stub-model", owner: "stub/stub-owner", dense: "dense/dense-model", sparse: "sparse/sparse-model", wide: "wide/wide-model", auto: "stub/stub-model" }[s];
+const model = { band: "stub/stub-model", threshold: "stub/stub-model", window: "stub/stub-model", oversized: "stub/stub-model", owner: "stub/stub-owner", dense: "dense/dense-model", sparse: "sparse/sparse-model", wide: "wide/wide-model", auto: "stub/stub-model" }[s];
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: model, pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: model, identityPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/IDENTITY.md", userPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/USER.md" } };
 if (s === "auto") c.contextManagement = { mode: "auto_compact" };
-else if (s === "threshold") c.contextManagement = { mode: "sliding_window", ceilingPercent: 99, floorPercent: 70 };
+else if (s === "threshold" || s === "band") c.contextManagement = { mode: "sliding_window", ceilingPercent: 99, floorPercent: 70 };
 else delete c.contextManagement;
 if (s === "threshold") c.routing.pi.compaction = { reserveTokens: 60000 };
 if (s === "owner") {
@@ -201,11 +203,12 @@ run dense 30
 for n in 31 32 33; do reply dense "${n}" "$(turn dense "${n}" "" stub/stub-model)"; done
 run sparse 25
 run wide 30
-# 22 ordinary turns, then 18 short ones (about 1,000 tokens), so requests step through the last few thousand tokens
-# below the ceiling, where only Pi's 4,096 (counted by the window) leaves the reply its room.
-config threshold; mark threshold
-for n in $(seq 1 22); do reply threshold "${n}" "$(turn threshold "${n}")"; done
-for n in $(seq 23 40); do reply threshold "${n}" "$(turn threshold "${n}" 4000)"; done
+run threshold 26
+# band: the same 99% ceiling; 22 ordinary turns, then 18 short ones (about 1,000 tokens), so requests step through the
+# last few thousand tokens below the ceiling, where only Pi's 4,096 (counted by the window) leaves the reply its room.
+config band; mark band
+for n in $(seq 1 22); do reply band "${n}" "$(turn band "${n}")"; done
+for n in $(seq 23 40); do reply band "${n}" "$(turn band "${n}" 4000)"; done
 run auto 22
 
 # The gateway transcript of the window conversation: every user turn kept.
@@ -330,9 +333,13 @@ check("wide: the window still keeps a sensible conversation (8 or more turns, re
 
 // threshold
 check("threshold: Pi's threshold comes before the window's and still doesn't summarize", summaryTurns("threshold").length === 0 && (cuts.threshold ?? []).length > 0, `summaries after turns ${JSON.stringify(summaryTurns("threshold"))}; window cuts ${(cuts.threshold ?? []).length}`);
-check("threshold: every turn answered", allAnswered("threshold", 40) === "", allAnswered("threshold", 40));
-// At a 99% ceiling only Pi's 4,096 (counted by the window) keeps the reply's room: without it Pi would lower the budget.
+check("threshold: every turn answered", allAnswered("threshold", 26) === "", allAnswered("threshold", 26));
+// The first cut lands on a 5,000-token turn added to a conversation near the 99% ceiling: the last reply's usage is
+// stale there, and only the window's count in its place keeps the reply's budget.
 check("threshold: every request leaves the reply its full budget", fullBudget(turnsOf("threshold"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("threshold"), 4096))}`);
+// band: short turns just below the 99% ceiling, where only Pi's 4,096 (counted by the window) keeps the reply's room.
+check("band: every request leaves the reply its full budget", fullBudget(turnsOf("band"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("band"), 4096))}`);
+check("band: every turn answered", allAnswered("band", 40) === "", allAnswered("band", 40));
 
 // auto
 check("auto_compact: Pi summarizes after the same turn as before (turn 21)", JSON.stringify(summaryTurns("auto").slice(0, 1)) === "[21]", `first summary after turn ${summaryTurns("auto")[0] ?? "none"}`);

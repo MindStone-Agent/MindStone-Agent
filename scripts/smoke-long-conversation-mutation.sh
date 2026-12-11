@@ -43,7 +43,7 @@ Pi's threshold compaction isn't cancelled in sliding_window mode|packages/mindst
 the system prompt isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        systemTokens: Math.ceil(systemPrompt.length / 4),|        systemTokens: 0 * systemPrompt.length,|owner: the window counts the system prompt and the tool schemas it is sent
 the tool schemas aren't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        toolTokens: toolSchemaTokens(api),|        toolTokens: 0 * toolSchemaTokens(api),|owner: the window counts the system prompt and the tool schemas it is sent
 the reply's reservation isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        replyTokens: replyReservation(ctx.model?.maxTokens, contextWindow),|        replyTokens: 0 * replyReservation(ctx.model?.maxTokens, contextWindow),|owner: every request leaves the reply its full budget (16,384)
-Pi's 4,096 isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|counts.replyTokens + PI_CONTEXT_SAFETY_TOKENS;|counts.replyTokens + 0 * PI_CONTEXT_SAFETY_TOKENS;|threshold: every request leaves the reply its full budget
+Pi's 4,096 isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|counts.replyTokens + PI_CONTEXT_SAFETY_TOKENS;|counts.replyTokens + 0 * PI_CONTEXT_SAFETY_TOKENS;|band: every request leaves the reply its full budget
 calibration can lower the count|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|const WINDOW_MARGIN_MIN = 1;|const WINDOW_MARGIN_MIN = 0.5;|sparse: calibration never lowers the count below characters / 4
 the fixed margin is 1.0|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|export const WINDOW_FIXED_MARGIN = 1.1;|export const WINDOW_FIXED_MARGIN = 1.0;|after a model switch the margin is the fixed 1.10
 the margin is kept across a model switch|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  if (last.modelKey !== modelKey) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };|  if (last.modelKey === "never") return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };|after a model switch the margin is the fixed 1.10
@@ -58,8 +58,13 @@ while IFS= read -r line; do
   [[ -n "${line}" ]] || continue
   total=$((total + 1))
   IFS='|' read -r name file find replace expected <<<"${line}"
-  # MUTANT_ONLY=<text>: run only the mutants whose name contains it (a full run takes over an hour).
-  if [[ -n "${MUTANT_ONLY:-}" && "${name}" != *"${MUTANT_ONLY}"* ]]; then total=$((total - 1)); continue; fi
+  # MUTANT_ONLY=<text>[;<text>...]: run only the mutants whose name contains one of them (a full run takes over an hour).
+  if [[ -n "${MUTANT_ONLY:-}" ]]; then
+    wanted=0
+    IFS=';' read -r -a parts <<<"${MUTANT_ONLY}"
+    for part in "${parts[@]}"; do [[ "${name}" == *"${part}"* ]] && wanted=1; done
+    if [[ "${wanted}" -eq 0 ]]; then total=$((total - 1)); continue; fi
+  fi
   rsync -a --exclude node_modules --exclude vendor --exclude .git --exclude .runtime "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/"
   if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/tree/${file}" node -e '
     const fs = require("fs");
