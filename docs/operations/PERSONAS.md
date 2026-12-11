@@ -177,9 +177,10 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   read a proposal in that reply; ask me again.)". That happens to a reply of
   more than about 24,000 characters with a block after that point, five or
   more blocks in one sub-list (blocks in a row at the top level are all
-  read, after a list, quote or code block too, unless the line after the
-  fifth is indented or the fifth is left unclosed), or a block after a long
-  sub-list or quote. A line still being
+  read), or a block after a long sub-list or quote. Known limit: after a
+  list, quote or code block, runs of five or more proposal blocks can be
+  read fail safe (raw blocks and a note asking to try again) and hold the
+  stream until the reply ends; main records them (#515). A line still being
   written past 8,000 characters is held whole until it ends. Past 16 blocks the reply is
   cut at the 17th, and the rest of it, text included, isn't shown or stored;
   it ends with "(This reply was too long to show in full; ask me to
