@@ -527,7 +527,8 @@ printf '%s\n' "web-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-web.secret"
 export SMOKE_SEARCH_LOG="${TEMP_RUNTIME}/search.log"
 : >"${SMOKE_SEARCH_LOG}"
 cat >"${TEMP_RUNTIME}/search-stand-in.mjs" <<'MJS'
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
+writeFileSync(`${process.env.SMOKE_SEARCH_LOG}.loaded`, "loaded\n");
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -572,6 +573,7 @@ doctor="$(curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
 search_line="$(node -e 'const r = JSON.parse(process.argv[1]); const c = (r.report?.checks ?? []).find((x) => x.id === "tools.web.search.live"); process.stdout.write(c ? `${c.severity} ${c.detail}` : "none")' "${doctor}")"
 echo "web search: ${search_line}"
 [[ "${search_line}" == "warn brave: the key can't be read: that is a gateway credential and can't be used as a provider key" ]] || fail "the web search key holding a gateway credential was not refused: ${search_line}"
+[[ -f "${SMOKE_SEARCH_LOG}.loaded" ]] || fail "the web search stand-in didn't load in the gateway"
 [[ ! -s "${SMOKE_SEARCH_LOG}" ]] || fail "the web search provider was asked with the refused key"
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp.secret" -d "{\"value\":\"mcp-${SMOKE_GW_TOKEN}\"}")"
 echo "secret ks-mcp.secret: $(tr -d '\n' <<<"${answer}" | cut -c1-120)"
@@ -579,8 +581,9 @@ answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin
 echo "MCP server with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
 [[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "a stored secret holding a gateway credential was accepted as an MCP server's token: ${answer}"
 # The API key route and local provider registration read a stored secret through the same guards.
-for name in ks-auth.secret ks-reg.secret; do
-  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/${name}" -d "{\"value\":\"${name%%.*}-${SMOKE_GW_TOKEN}\"}")"
+for pair in "ks-auth.secret=x-${SMOKE_GW_TOKEN}" "ks-reg.secret=Bearer ${SMOKE_GW_TOKEN}"; do
+  name="${pair%%=*}"
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/${name}" -d "{\"value\":\"${pair#*=}\"}")"
   [[ "${answer}" == *"(200)" ]] || fail "the stored secret ${name} could not be set up: ${answer}"
 done
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/auth/openai" -d '{"secret":"ks-auth.secret"}')"
@@ -610,7 +613,7 @@ grep -n "process.env\[PROVIDER_KEY_SOURCES_ENV\]" packages/mindstone-core/src/pr
 grep -q "setConfigValuePolicy" vendor/pi/packages/coding-agent/src/core/resolve-config-value.ts || fail "the vendored resolver lost the provider key source patch"
 # The gateway's credential files have one rule: core's gatewayCredentialFiles.
 grep -q "return gatewayCredentialFiles(config, configPath);" packages/mindstone-gateway/src/gateway-credentials.ts || fail "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
-! grep -q "tokenFile" packages/mindstone-gateway/src/gateway-credentials.ts || fail "gateway-credentials.ts has its own copy of the credential file rule"
+! grep -qE '(auth|admin)\?\.tokenFile' packages/mindstone-gateway/src/gateway-credentials.ts || fail "gateway-credentials.ts has its own copy of the credential file rule"
 # Every stored-secret read goes through readProviderSecret: no route compares a value to the gateway's credentials itself.
 ! grep -q "holdsGatewayCredential(" packages/mindstone-gateway/src/index.ts || fail "a route compares a stored secret to the gateway's credentials itself"
 

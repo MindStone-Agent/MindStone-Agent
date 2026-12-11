@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Before you upgrade
+- **A stored secret, connector token or other credential setting that contains the gateway's own credential inside a longer value (or base64-encoded) is now refused.** Before, only an exact match was. This covers a connector's `…Env` or `…File` setting (the connector doesn't start, and its status says why), and a stored secret used as a hosted provider's API key (`POST /admin/auth/<provider>`), in a local provider's registration (`POST /admin/providers/<preset>`), as an enterprise provider's secret, as an MCP server's token or as the web search key (refused with 422, or reported in the doctor). If a save or a connector start fails after upgrading, check that the value doesn't include the gateway token.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.
