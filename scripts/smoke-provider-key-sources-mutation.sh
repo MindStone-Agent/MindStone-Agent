@@ -25,6 +25,9 @@
 #   M37 gateway-credentials.ts keeps its own copy of the credential file rule again
 #   M38, M39 the API key route, or local provider registration, reads a stored secret itself again and
 #       checks it only for a whole gateway credential
+#   M40 the doctor no longer reports stored literal keys holding the gateway credential
+#   M41 the doctor no longer reports an MCP server's stored token holding it
+#   M42 readProviderSecret matches the gateway's credential files without following a link to a missing one
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -151,7 +154,7 @@ mutate "${PI_RESOLVER}" "    if (refused && configValuePolicy)
 " ""
 run_mutant M12 "the resolver's refusal is not its own error"
 
-mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential });" " });"
+mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });" ", mcpStoredSecretRefusals });"
 run_mutant M13 'the doctor has no refusal for p-cred-2'
 
 mutate "${PROVIDER_LOADER}" "    const refusal = providerKeySourceRefusal(this.#agentDir, provider, modelId);
@@ -302,4 +305,17 @@ mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, 
       }'
 run_mutant M39 "provider registration accepted a stored secret holding a gateway credential"
 
-echo "== Provider key sources mutation check passed: ${killed} of 39 mutants killed =="
+mutate "${DOCTOR}" "  if (options.holdsGatewayCredential) {
+    const usedIds = new Set<string>();
+    for (const copy" "  if (false) {
+    const usedIds = new Set<string>();
+    for (const copy"
+run_mutant M40 "the doctor doesn't report p-literal's stored key holding the gateway's credential"
+
+mutate "${GATEWAY_INDEX}" '        return "error" in read && read.reason === "host_only";' "        return false;"
+run_mutant M41 "the doctor doesn't report the MCP server's stored token holding the gateway's credential"
+
+mutate "${GATEWAY_INDEX}" '  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {' '  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {'
+run_mutant M42 "provider registration didn't refuse a stored secret linking to the missing admin token file"
+
+echo "== Provider key sources mutation check passed: ${killed} of 42 mutants killed =="

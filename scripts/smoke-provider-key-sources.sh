@@ -609,6 +609,9 @@ ln -s "${TEMP_RUNTIME}/mindstone/missing-admin-token" "${SECRETS_DIR}/ks-dangle.
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/auth/openai" -d '{"secret":"ks-dangle.secret"}')"
 echo "API key route with a link to the missing admin token file: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
 [[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "a stored secret linking to the missing admin token file was not refused as the gateway's: ${answer}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"secret\":\"ks-dangle.secret\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-dangle/v1\"}")"
+echo "provider registration with that link: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "provider registration didn't refuse a stored secret linking to the missing admin token file as the gateway's: ${answer}"
 # An MCP server saved with a clean token whose stored secret later holds the gateway's credential (as one saved
 # before such values were refused): the doctor reports it, naming only the server.
 attempt -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
