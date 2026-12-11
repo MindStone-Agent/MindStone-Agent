@@ -369,9 +369,9 @@ export async function ollamaChatModelIds(params: {
   const keyOnce = (): Promise<string | undefined> => (retryKey ??= params.retryKey ? params.retryKey().catch(() => undefined) : Promise.resolve(undefined));
   // Resolving the key counts against the shared limit: when it ends, the retry is given up.
   const stopped = new Promise<undefined>((resolve) => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
-  // The key's verdict. Until the first keyed retry is answered, keyed retries go one at a time, so a key
+  // The key's verdict. Until a keyed retry succeeds or the key is refused, keyed retries go one at a time, so a key
   // the service refuses is sent once, not once for each model waiting in a batch: refused (401 or 403
-  // before any keyed success), it isn't sent again; accepted (a keyed retry answered), the rest go
+  // before any keyed success), it isn't sent again; accepted (a keyed retry answered with success), the rest go
   // without waiting for each other. A 401 or 403 after the key was accepted refuses only that model.
   let keyRefused = false;
   let keyAccepted = false;
