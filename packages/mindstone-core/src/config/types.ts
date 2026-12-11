@@ -170,7 +170,12 @@ export type MindStoneSessionConfig = {
 export type MindStoneRoutingMode = "placeholder" | "mock" | "pi" | "pi-session";
 
 export type MindStonePiCompactionConfig = {
-  /** Override Pi native compaction enabled state for this isolated route. */
+  /**
+   * false turns off Pi's threshold compaction (a summary as the conversation nears the limit). Pi's overflow
+   * recovery still runs: a request the model refuses as too long is summarized and retried. Needs MindStone's
+   * extensions (not with routing.pi.noExtensions). true turns Pi's compaction back on if Pi's own settings
+   * file turned it off.
+   */
   enabled?: boolean;
   /** Pi native compaction reserve tokens. Raised to reserveTokensFloor when lower. */
   reserveTokens?: number;

@@ -10,6 +10,8 @@
 #      every request under the model's limit; the oldest turns are left out instead.
 #   4. enabled: false without the sliding window (auto_compact): no threshold compaction, and when a request
 #      goes over the limit Pi's overflow recovery summarizes and retries; every turn is answered.
+#   5. The gateway's own compaction call (runner.compact, from an emergency handoff) uses the settings too:
+#      with keepRecentTokens 10,000 its summary covers all but the last two turns (Pi's default keeps four).
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-pi-compaction-settings-mutation.sh reads them).
 # Binds gateway port base+131; the stub picks a free port. Synthetic key only, no live model.
 set -euo pipefail
@@ -89,6 +91,7 @@ scenario floor 22 null null
 scenario reserve 14 null '{"reserveTokens":60000}'
 scenario off-window 30 null '{"enabled":false}'
 scenario off-compact 30 '{"mode":"auto_compact"}' '{"enabled":false}'
+scenario gateway-compact 13 '{"mode":"auto_compact","emergencyAutoHandoff":true}' '{"keepRecentTokens":10000}'
 
 # The checks, read from what the stub was sent and what the gateway answered.
 node - "${STUB_LONG_RECORD}" "${TEMP_RUNTIME}/replies.tsv" "${WINDOW}" <<'NODE'
@@ -149,6 +152,12 @@ const firstSummary = offCompact.findIndex((r) => r.kind === "summary");
 check("enabled: false turns threshold compaction off (no sliding window)", firstSummary === -1 || (firstOverflow !== -1 && firstOverflow < firstSummary), `first summary at request ${firstSummary}, first over-window request at ${firstOverflow}`);
 check("enabled: false keeps overflow recovery: a summary follows the over-window request", firstOverflow !== -1 && firstSummary === firstOverflow + 1, `first over-window request at ${firstOverflow}, first summary at ${firstSummary}`);
 check("enabled: false keeps overflow recovery: every turn answered", allAnswered("off-compact", 30) === "", allAnswered("off-compact", 30));
+// 5. The gateway's compaction: the first summary covers turns 1 to (turns before it - 2).
+const gatewayCompact = byScenario["gateway-compact"] ?? [];
+const gcIndex = gatewayCompact.findIndex((r) => r.kind === "summary");
+const gcTurns = gatewayCompact.slice(0, gcIndex).filter((r) => r.kind === "turn").length;
+const gcExpected = Array.from({ length: Math.max(0, gcTurns - 2) }, (_, i) => `TURN-${String(i + 1).padStart(2, "0")}`);
+check("the gateway's compaction uses keepRecentTokens", gcIndex !== -1 && gcTurns > 2 && JSON.stringify(gatewayCompact[gcIndex].markers) === JSON.stringify(gcExpected), `summary after turn ${gcTurns} covered ${JSON.stringify(gatewayCompact[gcIndex]?.markers ?? null)}, expected ${JSON.stringify(gcExpected)}`);
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE
 echo "Pi compaction settings smoke test passed."

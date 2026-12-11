@@ -185,7 +185,7 @@ export function applyPiSessionCompactionSettings(input: {
   compaction?: MindStonePiCompactionConfig;
 }): {
   didOverride: boolean;
-  compaction: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number };
+  compaction: { enabled?: boolean; thresholdCompaction: boolean; reserveTokens?: number; keepRecentTokens?: number };
 } {
   const currentEnabled = input.settingsManager.getCompactionEnabled?.();
   const currentReserveTokens = input.settingsManager.getCompactionReserveTokens?.();
@@ -193,7 +193,10 @@ export function applyPiSessionCompactionSettings(input: {
   const reserveTokensFloor = nonNegativeInt(input.compaction?.reserveTokensFloor) ?? DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR;
   const configuredReserveTokens = nonNegativeInt(input.compaction?.reserveTokens);
   const configuredKeepRecentTokens = positiveInt(input.compaction?.keepRecentTokens);
-  const targetEnabled = typeof input.compaction?.enabled === "boolean" ? input.compaction.enabled : currentEnabled;
+  // enabled: false turns off Pi's threshold compaction only: MindStone's extension cancels it
+  // (createMindStoneThresholdCompactionOffExtension). Pi's own switch stays on, because it also gates
+  // Pi's overflow recovery, the compact-and-retry that keeps an over-limit request from failing (#507).
+  const targetEnabled = input.compaction?.enabled === true ? true : currentEnabled;
   const targetReserveTokens = Math.max(configuredReserveTokens ?? currentReserveTokens ?? 0, reserveTokensFloor);
   const targetKeepRecentTokens = configuredKeepRecentTokens ?? currentKeepRecentTokens;
   const overrides: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number } = {};
@@ -210,6 +213,7 @@ export function applyPiSessionCompactionSettings(input: {
     didOverride: Object.keys(overrides).length > 0,
     compaction: {
       enabled: targetEnabled,
+      thresholdCompaction: input.compaction?.enabled !== false,
       reserveTokens: targetReserveTokens > 0 ? targetReserveTokens : undefined,
       keepRecentTokens: targetKeepRecentTokens,
     },
@@ -1461,7 +1465,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
-      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({
         cwd: this.#cwd,
@@ -1471,6 +1474,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         options: this.#resourceOptions,
       }));
       await resourceLoader.reload();
+      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops
+      // overrides applied before it, so routing.pi.compaction never took effect (#507).
+      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       const { session } = await modules.createAgentSession({
         cwd: this.#cwd,
         agentDir: this.#agentDir,
@@ -1554,7 +1560,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${model.provider}/${model.id}`, rewound: rewind.rewound });
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
-      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const promptParts = buildPiSessionPromptParts(request.messages);
       const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({
@@ -1565,6 +1570,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         options: this.#resourceOptions,
       }));
       await resourceLoader.reload();
+      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops
+      // overrides applied before it, so routing.pi.compaction never took effect (#507).
+      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       // Sandbox mode: this turn's tools, in the conversation's folder in the sandbox. A token or URL
       // that is wrong refuses the turn here; nothing runs on the gateway instead.
       const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
