@@ -12,7 +12,7 @@ import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { recordPiSessionUsageEvent, recordPiCompactionUsage } from "./usage-ledger.js";
@@ -1321,6 +1321,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   readonly #defaultProvider?: string;
   readonly #defaultModel?: string;
   readonly #compactionOptions?: MindStonePiCompactionConfig;
+  readonly #contextManagement?: ContextManagementPolicy;
   readonly #resumeCapOptions?: MindStonePiResumeCapConfig;
   readonly #resourceOptions: PiSessionResourceLoaderOptions;
   readonly #excludeTools: string[];
@@ -1341,6 +1342,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     this.#defaultProvider = options.defaultProvider;
     this.#defaultModel = options.defaultModel;
     this.#compactionOptions = options.compaction;
+    this.#contextManagement = options.contextManagement;
     this.#resumeCapOptions = options.resumeCap;
     if (options.sandbox) {
       // Sandbox mode: only the sandbox's tools may carry built-in names; the gateway runs none itself.
@@ -1587,7 +1589,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         cwd: this.#cwd,
         agentDir: this.#agentDir,
         modelRuntime: runtime,
-        model,
+        // In sliding_window mode, a reply budget equal to what the window reserved (#519 review).
+        model: windowSessionModel(model, this.#contextManagement),
         sessionManager,
         settingsManager,
         resourceLoader,

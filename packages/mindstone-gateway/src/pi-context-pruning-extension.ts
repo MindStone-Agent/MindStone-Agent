@@ -178,10 +178,16 @@ const WINDOW_MARGIN_MAX = 1.5;
 /** The reply's reservation is at most this share of the window (see replyReservation). */
 export const WINDOW_REPLY_SHARE_MAX = 0.25;
 
-/** The characters of a message the provider is sent: text, thinking, tool calls (name and arguments), images. */
-function messageChars(message: MindStonePiContextMessage): number {
+/**
+ * The characters of a message the provider is sent: text, thinking, tool calls (name and arguments), images, and the
+ * text Pi sends for its own message kinds (a compaction or branch summary's `summary`, a shell run's command and output;
+ * vendor/pi/packages/coding-agent/src/core/messages.ts).
+ */
+export function windowMessageChars(message: MindStonePiContextMessage): number {
   const content = message.content;
   let chars = typeof message.role === "string" ? message.role.length : 0;
+  if (typeof message.summary === "string") chars += message.summary.length;
+  if (message.role === "bashExecution") chars += String(message.command ?? "").length + String(message.output ?? "").length;
   if (typeof content === "string") return chars + content.length;
   if (!Array.isArray(content)) return chars + (content === undefined || content === null ? 0 : JSON.stringify(content).length);
   for (const part of content) {
@@ -198,7 +204,7 @@ function messageChars(message: MindStonePiContextMessage): number {
 }
 
 function estimateMessageTokens(message: MindStonePiContextMessage): number {
-  return Math.ceil(messageChars(message) / 4) + 4;
+  return Math.ceil(windowMessageChars(message) / 4) + 4;
 }
 
 /**
@@ -212,6 +218,23 @@ function estimateMessageTokens(message: MindStonePiContextMessage): number {
 export function replyReservation(maxTokens: number | undefined, contextWindowTokens: number): number {
   const asked = typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 0;
   return Math.min(asked, Math.floor(contextWindowTokens * WINDOW_REPLY_SHARE_MAX));
+}
+
+/**
+ * The model a sliding_window session runs with (#519 review): its maxTokens lowered to the window's reservation when
+ * the cap makes it smaller. Pi asks for maxTokens and treats a reply that stops at `length` below maxTokens as a sign
+ * of context pressure, answering with an overflow compaction (a summary) and a retry (vendor/pi/packages/ai/src/utils/
+ * overflow.ts, isRecoverableLength; agent-session.ts, _checkCompaction). With the budget equal to what the window
+ * reserved, a reply that fills it stops at maxTokens: a long reply is cut there, as at any provider's limit, and the
+ * conversation isn't summarized. The window keeps that much free, so Pi's clamp doesn't lower it further.
+ */
+export function windowSessionModel<T extends { maxTokens?: number; contextWindow?: number }>(model: T, contextManagement?: ContextManagementPolicy): T {
+  if (resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return model;
+  const window = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+  const asked = typeof model.maxTokens === "number" ? model.maxTokens : 0;
+  if (window <= 0 || asked <= 0) return model;
+  const reserved = replyReservation(asked, window);
+  return reserved > 0 && reserved < asked ? { ...model, maxTokens: reserved } : model;
 }
 
 /** What the window counts for one request besides its messages. */
@@ -350,7 +373,7 @@ function withCurrentUsage(messages: MindStonePiContextMessage[], counts: WindowR
  * over the window's characters / 4 for it, kept in [1.0, 1.5]; the fixed 1.10 until that has been seen, after a
  * gateway restart, after a model switch, and when the provider reports no usage. In memory only.
  */
-const lastRequests = new Map<string, { modelKey: string; estimate: number; margin?: number }>();
+const lastRequests = new Map<string, { modelKey: string; estimate: number; seenReply: number; margin?: number }>();
 const LAST_REQUESTS_MAX = 2_000;
 
 function providerPromptTokens(message: MindStonePiContextMessage): number {
@@ -360,6 +383,12 @@ function providerPromptTokens(message: MindStonePiContextMessage): number {
   return n("input") + n("cacheRead") + n("cacheWrite");
 }
 
+/** When the newest assistant reply among the messages was written (0 if none). */
+function newestReplyTime(messages: MindStonePiContextMessage[]): number {
+  const reply = [...messages].reverse().find((message) => message.role === "assistant");
+  return reply && typeof reply.timestamp === "number" && Number.isFinite(reply.timestamp) ? reply.timestamp : 0;
+}
+
 function windowMargin(sessionKey: string | undefined, modelKey: string, messages: MindStonePiContextMessage[]): { margin: number; source: "calibrated" | "fixed" } {
   const last = sessionKey ? lastRequests.get(sessionKey) : undefined;
   if (!last) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
@@ -367,7 +396,10 @@ function windowMargin(sessionKey: string | undefined, modelKey: string, messages
   if (last.modelKey !== modelKey) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
   const reply = [...messages].reverse().find((message) => message.role === "assistant");
   const replyModel = reply && typeof reply.provider === "string" && typeof reply.model === "string" ? `${reply.provider}/${reply.model}` : undefined;
-  const counted = reply && (replyModel === undefined || replyModel === modelKey) ? providerPromptTokens(reply) : 0;
+  // Only a reply newer than the last request's newest is that request's answer. After a retry (Pi drops a failed
+  // attempt) the newest reply is still the one the last request already had: its count belongs to an older request.
+  const answered = Boolean(reply) && newestReplyTime(messages) > last.seenReply;
+  const counted = reply && answered && (replyModel === undefined || replyModel === modelKey) ? providerPromptTokens(reply) : 0;
   if (counted > 0 && last.estimate > 0) {
     const margin = Math.min(WINDOW_MARGIN_MAX, Math.max(WINDOW_MARGIN_MIN, counted / last.estimate));
     last.margin = margin;
@@ -376,11 +408,11 @@ function windowMargin(sessionKey: string | undefined, modelKey: string, messages
   return last.margin !== undefined ? { margin: last.margin, source: "calibrated" } : { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
 }
 
-function rememberRequest(sessionKey: string | undefined, modelKey: string, estimate: number): void {
+function rememberRequest(sessionKey: string | undefined, modelKey: string, estimate: number, seenReply: number): void {
   if (!sessionKey) return;
   const previous = lastRequests.get(sessionKey);
   lastRequests.delete(sessionKey);
-  lastRequests.set(sessionKey, { modelKey, estimate, ...(previous?.modelKey === modelKey && previous.margin !== undefined ? { margin: previous.margin } : {}) });
+  lastRequests.set(sessionKey, { modelKey, estimate, seenReply, ...(previous?.modelKey === modelKey && previous.margin !== undefined ? { margin: previous.margin } : {}) });
   if (lastRequests.size > LAST_REQUESTS_MAX) lastRequests.delete(lastRequests.keys().next().value as string);
 }
 
@@ -424,7 +456,7 @@ export function createMindStoneContextPruningExtension(
       const cut = pruneMessagesForPolicy(event.messages, contextWindow, policy, counts);
       const sent = cut ? cut.messages : event.messages;
       const sentMessageTokens = cut ? cut.messageTokensAfter : sent.reduce((total, message) => total + estimateMessageTokens(message), 0);
-      rememberRequest(sessionKey, modelKey, counts.systemTokens + counts.toolTokens + sentMessageTokens);
+      rememberRequest(sessionKey, modelKey, counts.systemTokens + counts.toolTokens + sentMessageTokens, newestReplyTime(event.messages));
       if (!cut) return undefined;
       // One line per cut: what QA reads to see the window at work (#519).
       console.info(`[mindstone] [window] left out ${cut.messagesBefore - cut.messagesAfter} of ${cut.messagesBefore} messages: estimated ${cut.usedAfter} of ${contextWindow} (system ${counts.systemTokens}, tools ${counts.toolTokens}, messages ${cut.messageTokensAfter}, reply ${counts.replyTokens}; margin ${counts.marginSource} ${counts.margin.toFixed(2)})`);
