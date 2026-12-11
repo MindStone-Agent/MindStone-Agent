@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenStoredAsKey, loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv } from "@mindstone-agent/core";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenStoredAsKey, loadMindStoneConfig, mcpStackUrlListRefusal, resolveConfigPath, runtimePathsFromEnv } from "@mindstone-agent/core";
 import { exitGatewayOnSignals, startGateway } from "./index.js";
 import { CONNECTOR_EXTRA_HOSTS_ENV, connectorExtraEndpoints } from "./connectors/endpoints.js";
 
@@ -14,6 +14,9 @@ console.log(`MindStone-Agent Gateway listening at ${gateway.url}`);
   // Whether ANTHROPIC_OAUTH_TOKEN is set, never its value.
   if (anthropicSignInTokenInEnv()) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_ENV_WARNING}`);
 }
+// A refused add-on list, loudly: no add-on address works until it's fixed (the bad entries' places and reasons only).
+const stackListRefusal = mcpStackUrlListRefusal();
+if (stackListRefusal) console.error(`[mindstone] ERROR: ${stackListRefusal}`);
 // Operator-only extra connector endpoints: which are allowed, and each ignored entry's place and reason.
 {
   const extra = connectorExtraEndpoints();
