@@ -227,18 +227,28 @@ assert.equal(extractActionProposals(block({ ...base, components: { skills: ["a"]
 {
   const catalog = () => ({ skills: ["real-skill"], workflows: ["real-flow"], knowledgebases: ["real-kb"] });
   const idStore = new ApprovalStore({ path: join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "ids-approvals.json") });
-  for (const [components, why] of [
-    [{ knowledgebases: ["shared-kb"] }, /a shared knowledge base "shared-kb" that doesn't exist/],
-    [{ skills: ["existing-skill"] }, /a skill "existing-skill" that isn't installed/],
-    [{ workflows: ["triage"] }, /a workflow "triage" that doesn't exist/],
-    [{ new: { workflows: [{ id: "wf-x", steps: [route({ skills: ["ghost"] })] }] } }, /new workflow "wf-x" names a skill "ghost"/],
-    [{ new: { workflows: [{ id: "wf-y", steps: [route({ knowledgebases: ["ghost-kb"] })] }] } }, /new workflow "wf-y" names a knowledge base "ghost-kb"/],
+  // A list whose ids are all unknown can't be narrowed (#416): an empty skills or shared-KB list means
+  // every one, so it is refused. A new workflow's step naming an unknown id is refused as before.
+  for (const [components, why, advice] of [
+    [{ knowledgebases: ["shared-kb"] }, /none of the shared knowledge bases it lists exists here \(shared-kb\)/, /list the shared knowledge bases this persona needs/],
+    [{ skills: ["existing-skill"] }, /none of the skills it lists is installed here \(existing-skill\)/, /list the installed skills this persona needs/],
+    [{ new: { workflows: [{ id: "wf-x", steps: [route({ skills: ["ghost"] })] }] } }, /new workflow "wf-x" names a skill "ghost"/, /list only the ids your instructions give/],
+    [{ new: { workflows: [{ id: "wf-y", steps: [route({ knowledgebases: ["ghost-kb"] })] }] } }, /new workflow "wf-y" names a knowledge base "ghost-kb"/, /list only the ids your instructions give/],
   ] as const) {
     const refused = applyActionProposalDiscipline({ replyText: block({ ...base, id: "ids", components }), origin: "unit", allowPersona: true, store: idStore, componentCatalog: catalog, sessionKey: "unit:ids" });
     assert.equal(refused.proposals.length, 0, `no card for ${JSON.stringify(components)}`);
     assert.match(refused.text, why);
-    assert.match(refused.text, /wasn't saved, and nothing was put up for approval: .*list only the ids your instructions give/);
+    assert.match(refused.text, /wasn't saved, and nothing was put up for approval: /);
+    assert.match(refused.text, advice);
     assert.equal(refused.events[0]?.metadata?.reason, "invalid_proposal", "the drop is in the transcript");
+  }
+  // An unknown listed id among known ones, or a workflow list (empty means none), is left out and said (#416).
+  {
+    const narrowedStore = new ApprovalStore({ path: join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "narrowed-approvals.json") });
+    const narrowed = applyActionProposalDiscipline({ replyText: block({ ...base, id: "narrowed", components: { skills: ["real-skill", "existing-skill"], workflows: ["triage"] } }), origin: "unit", allowPersona: true, store: narrowedStore, componentCatalog: catalog, sessionKey: "unit:narrowed" });
+    const card = narrowed.proposals.find((action) => action.kind === "persona_create");
+    assert.deepEqual(card?.components, { skills: ["real-skill"], workflows: [], knowledgebases: [] }, "only the known ids are recorded");
+    assert.match(narrowed.text, /put up for approval without skills that aren't installed: existing-skill; workflows that don't exist: triage\.\)/);
   }
   // Ids it has, and a new workflow naming the persona's own new skill and private KB, are put up.
   const known = applyActionProposalDiscipline({
@@ -500,7 +510,7 @@ echo "reject cascade ok"
 # --- 7. Refusals.
 # A listed component this install doesn't have is caught in the turn (#160): no card, and the reply says which.
 say admin conv-p4 "$(proposal '{"id":"p4","name":"Four","voice":"x","components":{"skills":["ghost-skill"]}}')"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("a skill \"ghost-skill\" that isn'"'"'t installed")) { console.error("the reply must say which id: " + reply); process.exit(1); }' "${BODY}"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("none of the skills it lists is installed here (ghost-skill)")) { console.error("the reply must say which id: " + reply); process.exit(1); }' "${BODY}"
 node -e 'const a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).actions; if (a.some((x)=>x.persona?.id==="p4")) { console.error("a card was made for a persona listing a missing skill"); process.exit(1); }' "${DATA}/approvals/actions.json"
 # One that goes missing after it was proposed is still refused at approval.
 cp -R "${DATA}/knowledgebases/g1" "${DATA}/knowledgebases/g-gone"
@@ -557,9 +567,11 @@ say admin conv-p11 "$(proposal '{"id":"p11","name":"Eleven","voice":"x","compone
 shows "$(card p11 persona_create)" "wf-p2:" 'route-it: route when {"messagePrefix":"p2:"}'
 expect 200 "the persona card's detail" GET "/admin/approvals/$(card p11 persona_create)"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const w=b.action?.listedWorkflows; if (!(w?.length === 1 && w[0].id === "wf-p2" && w[0].steps?.[0]?.id === "route-it")) { console.error("the detail lacks the listed workflow steps: " + JSON.stringify(b.action)); process.exit(1); }' "${BODY}"
-# A listed workflow in another case isn't one this install has: caught in the turn (#160).
+# A listed workflow in another case isn't one this install has: caught in the turn (#160), and left
+# out of the proposal, which is recorded without it (#416: an empty workflow list means none).
 say admin conv-p12b "$(proposal '{"id":"p12b","name":"Twelve B","voice":"x","components":{"workflows":["WF-P2"]}}')"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("a workflow \"WF-P2\" that doesn'"'"'t exist")) { console.error("the reply must name the workflow: " + reply); process.exit(1); }' "${BODY}"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("put up for approval without workflows that don'"'"'t exist: WF-P2.)")) { console.error("the reply must name the workflow: " + reply); process.exit(1); }' "${BODY}"
+expect 200 "reject p12b" POST "/admin/approvals/$(card p12b persona_create)/reject" '{}'
 # One removed after it was proposed is shown as the approval finds it: not there.
 cp -R "${DATA}/workflows/wf-p2" "${DATA}/workflows/wf-gone"
 say admin conv-p13 "$(proposal '{"id":"p13","name":"Thirteen","voice":"x","components":{"workflows":["wf-gone"]}}')"
