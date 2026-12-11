@@ -35,7 +35,7 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 WINDOW=128000
 export STUB_LONG_RECORD="${TEMP_RUNTIME}/requests.jsonl"
 : >"${STUB_LONG_RECORD}"
-STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/stub.json" &
+STUB_COUNT_COMPLETION=1 STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
 export STUB_URL="http://127.0.0.1:$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${TEMP_RUNTIME}/stub.json")/v1"
@@ -131,14 +131,22 @@ const win = byScenario.window ?? [];
 const turns = win.filter((r) => r.kind === "turn");
 check("the sliding window cuts first: Pi doesn't summarize in 30 turns", summaryTurns("window").length === 0, `summaries after turns ${JSON.stringify(summaryTurns("window"))}`);
 check("window: every turn answered", allAnswered("window", 30) === "", allAnswered("window", 30));
-check("window: no request over the model's limit", win.every((r) => r.kind !== "overflow") && turns.every((r) => Math.ceil(r.chars / 4) <= window), `over-window requests: ${win.filter((r) => r.kind === "overflow").length}`);
+// What the provider counts: messages, tool schemas and the reply's reservation (the stub counts all three).
+const counted = (r) => r.promptTokens + (r.completionBudget ?? 0);
+check("window: no request over the model's limit (messages, tools and the reply's reservation)", win.every((r) => r.kind !== "overflow") && turns.every((r) => counted(r) <= window), `over-window requests: ${win.filter((r) => r.kind === "overflow").length}; largest ${Math.max(...turns.map(counted))}`);
+// Pi lowers a request's reply budget to what it thinks is left (window - its estimate - 4,096); a window that leaves
+// the reply its room never sees a budget below the model's maxTokens (4,096 here).
+const squeezed = turns.map((r, i) => ({ turn: i + 1, budget: r.completionBudget })).filter((r) => r.budget !== 4096);
+check("window: every request leaves the reply its full budget", squeezed.length === 0, `reply budget cut on ${JSON.stringify(squeezed)}`);
 const firstCut = turns.findIndex((r) => !r.userMarkers.includes("TURN-01"));
 check("window: the oldest turns are left out once the conversation passes the ceiling", firstCut > 0 && turns.slice(0, firstCut).every((r) => r.userMarkers.length === turns.indexOf(r) + 1), `first request without TURN-01 is turn ${firstCut + 1}`);
 const last = turns.at(-1);
 check("window: the newest turns are always sent", Boolean(last) && ["TURN-30", "TURN-29", "TURN-19"].every((m) => last.userMarkers.includes(m)), `turn 30 carried ${JSON.stringify(last?.userMarkers ?? null)}`);
-// The window counts the messages, not the system prompt (Pi's context event leaves it out), so a request is under
-// 92% of the window plus the system prompt, and after a cut at least the 70% floor minus one turn.
-check("window: what is sent stays between the floor and the ceiling", Boolean(last) && Math.ceil(last.chars / 4) <= 0.92 * window + Math.ceil(last.systemChars / 4) && Math.ceil(last.chars / 4) >= 0.6 * window, `turn 30 sent ${last ? Math.ceil(last.chars / 4) : "-"} tokens`);
+// Every request from the first cut on: under the 92% ceiling counting everything the provider counts, and above
+// half the window (the window cuts toward its 70% floor, not further).
+const afterCut = firstCut > 0 ? turns.slice(firstCut) : [];
+const outOfBand = afterCut.filter((r) => counted(r) > 0.92 * window || counted(r) < 0.5 * window);
+check("window: what is sent stays between the floor and the ceiling on every turn", afterCut.length > 0 && outOfBand.length === 0, `${outOfBand.length} of ${afterCut.length} requests out of band: ${JSON.stringify(outOfBand.slice(0, 3).map(counted))}`);
 // 2. The full conversation stays in the transcript.
 const entries = transcriptPath ? fs.readFileSync(transcriptPath, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
 const userTurns = entries.filter((e) => e.role === "user").map((e) => String(e.text ?? "").slice(0, 7));
@@ -152,7 +160,9 @@ check("an oversized turn recovers: Pi's overflow recovery summarizes", firstOver
 // bigger than keepRecentTokens), so the model answers from a summary of the paste, not the paste.
 const retry = firstOverflow === -1 ? undefined : big.slice(firstOverflow + 1).find((r) => r.kind === "turn");
 const ov = answers.oversized ?? [];
-check("an oversized turn recovers without a hard error: it and the next turn are answered", ov.length === 12 && ov.slice(0, 10).every((a) => a.text === `ACK TURN-${String(a.n).padStart(2, "0")}`) && /^ACK /.test(ov[10]?.text ?? "") && ov[11]?.text === "ACK TURN-12", JSON.stringify(ov.slice(10)));
+// Answered by the retry itself: not an error, and not a repeat of the previous reply (the gateway returns the last
+// assistant text when a turn produced none).
+check("an oversized turn recovers without a hard error: it and the next turn are answered", ov.length === 12 && ov.slice(0, 10).every((a) => a.text === `ACK TURN-${String(a.n).padStart(2, "0")}`) && Boolean(retry) && ov[10]?.text === retry.reply && ov[10]?.text !== "ACK TURN-10" && ov[11]?.text === "ACK TURN-12", JSON.stringify({ replies: ov.slice(10), retry: retry?.reply }));
 check("an oversized turn's retry is sent the summary", retry?.kind === "turn" && retry.summarySentinels.length > 0 && Math.ceil(retry.chars / 4) <= window, `the retry: ${JSON.stringify(retry ?? null).slice(0, 200)}`);
 // #517: the turn after it is still sent the summary (the resume cap used to drop the compaction).
 const after = big.filter((r) => r.kind === "turn").at(-1);

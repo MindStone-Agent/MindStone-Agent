@@ -2,10 +2,12 @@
 // - A chat turn is answered "ACK <marker>", the newest TURN-NN marker it was sent.
 // - A summary request (Pi's compaction: its system prompt names a "context summarization
 //   assistant") is answered "STUB-SUMMARY-<n>" plus the markers it was asked to summarize.
-// - Usage reports prompt tokens as the request's characters / 4, as a real model's count would
-//   grow, so Pi's own threshold check sees the conversation grow.
-// - With STUB_LONG_WINDOW set, a request over that many tokens (characters / 4) is refused as a
-//   real provider refuses it: HTTP 400, "This model's maximum context length is N tokens...".
+// - Usage reports prompt tokens as the request's characters / 4 (messages and the tool schemas, as a provider
+//   counts them), times STUB_TOKEN_RATIO (default 1; above 1 is a provider whose tokenizer counts more than
+//   characters / 4), so Pi's own threshold check sees the conversation grow.
+// - With STUB_LONG_WINDOW set, a request over that many tokens is refused as a real provider refuses it:
+//   HTTP 400, "This model's maximum context length is N tokens...". With STUB_COUNT_COMPLETION=1 the
+//   request's max_completion_tokens (or max_tokens) counts against the window too, as some providers do.
 // - Each request is recorded to STUB_LONG_RECORD as one JSON line: its kind, the TURN markers and
 //   STUB-SUMMARY sentinels it carried, its message count and size. What the model was sent, not
 //   what the caller logged.
@@ -15,6 +17,8 @@ import { createServer } from "node:http";
 
 const RECORD = process.env.STUB_LONG_RECORD;
 const WINDOW = Number(process.env.STUB_LONG_WINDOW ?? 0);
+const RATIO = Number(process.env.STUB_TOKEN_RATIO ?? 1);
+const COUNT_COMPLETION = process.env.STUB_COUNT_COMPLETION === "1";
 let summaries = 0;
 
 function textOf(content) {
@@ -61,15 +65,18 @@ const server = createServer((req, res) => {
     const userMarkers = uniqueInOrder(
       conversation.filter((m) => m?.role === "user").flatMap((m) => textOf(m.content).match(/^TURN-\d{2,3}/gm) ?? []),
     );
-    const promptTokens = Math.ceil(allText.length / 4);
-    if (WINDOW > 0 && promptTokens > WINDOW) {
+    const toolsChars = Array.isArray(parsed.tools) && parsed.tools.length > 0 ? JSON.stringify(parsed.tools).length : 0;
+    const promptTokens = Math.ceil(((allText.length + toolsChars) / 4) * RATIO);
+    const completionBudget = Number(parsed.max_completion_tokens ?? parsed.max_tokens ?? 0);
+    const counted = promptTokens + (COUNT_COMPLETION ? completionBudget : 0);
+    if (WINDOW > 0 && counted > WINDOW) {
       if (RECORD) {
-        appendFileSync(RECORD, `${JSON.stringify({ kind: "overflow", promptTokens, messageCount: conversation.length, markers, userMarkers, summarySentinels })}\n`);
+        appendFileSync(RECORD, `${JSON.stringify({ kind: "overflow", promptTokens, completionBudget, counted, toolsChars, messageCount: conversation.length, markers, userMarkers, summarySentinels })}\n`);
       }
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({
         error: {
-          message: `This model's maximum context length is ${WINDOW} tokens. However, your messages resulted in ${promptTokens} tokens. Please reduce the length of the messages.`,
+          message: `This model's maximum context length is ${WINDOW} tokens. However, you requested ${counted} tokens (${promptTokens} in the messages, ${COUNT_COMPLETION ? completionBudget : 0} in the completion). Please reduce the length of the messages.`,
           type: "invalid_request_error",
           param: "messages",
           code: "context_length_exceeded",
@@ -94,6 +101,9 @@ const server = createServer((req, res) => {
           messageCount: conversation.length,
           chars: allText.length,
           systemChars: system.length,
+          toolsChars,
+          promptTokens,
+          completionBudget,
           markers,
           userMarkers,
           summarySentinels,
