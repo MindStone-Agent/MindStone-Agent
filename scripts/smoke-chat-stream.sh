@@ -35,7 +35,7 @@ npm run build:mindstone
 # The filter on its own: over random replies cut at random places, what it shows is always the start of
 # the stored reply (proposal blocks out), and the whole of it at the end.
 node --input-type=module <<'JS' || { echo "FAIL: the reply stream filter" >&2; exit 1; }
-import { ReplyStreamFilter, extractActionProposals } from "./packages/mindstone-core/dist/index.js";
+import { ReplyStreamFilter, assistantPartText, extractActionProposals } from "./packages/mindstone-core/dist/index.js";
 let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
 const pick = (a) => a[Math.floor(rnd() * a.length)];
 const P = (k, body) => "```mindstone-" + k + "-proposal\n" + body + "\n```";
@@ -55,7 +55,8 @@ const pieces = [
 let fails = 0, runs = 0, lagMax = 0;
 for (let n = 0; n < 4000; n++) {
   const segs = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => Array.from({ length: 1 + Math.floor(rnd() * 6) }, () => pick(pieces)).join(pick(["\n", "\n\n", " ", ""])));
-  const joined = segs.map((s) => s.trim()).filter(Boolean).join("\n\n");
+  // Each part as it is stored (#416): leading blank lines and trailing whitespace go, a first line's indent stays.
+  const joined = segs.map((s) => assistantPartText(s)).filter(Boolean).join("\n\n");
   const final = extractActionProposals(joined).text;
   const f = new ReplyStreamFilter(); let shown = "", ok = true;
   for (const seg of segs) {
@@ -139,8 +140,8 @@ for (let n = 0; n < 3000; n++) {
   for (const message of messages) {
     for (let i = 0; i < message.text.length;) { const k = 1 + Math.floor(rnd() * 9); shown += live.push(message.text.slice(i, i + k)); i += k; }
     live.segmentBreak({ failed: message.failed });
-    // What the executor stores: the message's own text, trimmed, when it has any.
-    if (message.text.trim()) { whole.push(message.text.trim()); whole.segmentBreak({ failed: message.failed }); }
+    // What the executor stores: the message's own text as a part (assistantPartText), when it has any.
+    if (assistantPartText(message.text)) { whole.push(assistantPartText(message.text)); whole.segmentBreak({ failed: message.failed }); }
   }
   const stored = extractActionProposals(whole.raw).text;
   if (live.raw !== whole.raw) ok = false;
@@ -230,6 +231,12 @@ require("http").createServer((req, res) => {
       await say("Booked it.\n\n" + block + "\n\nAnd once more.\n\n" + block, 9, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return;
     }
     if (flag("plain")) { await say("  One plain answer, no tools.  ", 4, 25); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // A proposal block written slowly: the gateway holds it back for well over a second (#416).
+    if (flag("slow-block")) { await say("Here it is:\n\n```mindstone-memory-proposal\n{\"path\":\"held.md\",\"content\":\"" + "HELD-BODY ".repeat(30) + "\"}\n```\n\nDone.", 6, 30); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // Two blocks, each stopped mid-way for 1.5 s, with text between: two holds, so two statuses (#416).
+    if (flag("two-holds")) { await say("First:\n\n```mindstone-memory-proposal\n{\"path\":\"one.md\",", 8, 10); await sleep(1500); await say("\"content\":\"ONE-BODY\"}\n```\n\nThen the second:\n\n```mindstone-memory-proposal\n{\"path\":\"two.md\",", 32, 10); await sleep(1500); await say("\"content\":\"TWO-BODY\"}\n```\n\nDone.", 64, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // A proposal block the model stops writing for two seconds mid-way: the hold is said while nothing arrives (#416).
+    if (flag("silent-block")) { await say("Here it is:\n\n```mindstone-memory-proposal\n{\"path\":\"held.md\",", 8, 10); await sleep(2000); await say("\"content\":\"SILENT-BODY\"}\n```\n\nDone.", 64, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     // A call of a tool that is no tool of the turn, under a name with characters no tool name has.
     if (flag("bad-tool") && !afterTool) { res.write(chunk({ tool_calls: [{ index: 0, id: "call_9", type: "function", function: { name: "no such/tool <x>", arguments: "{}" } }] }, null)); res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return; }
     if (flag("bad-tool")) { await say("That tool is not there.", 6, 10); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
@@ -266,7 +273,7 @@ import fs from "node:fs";
 const [name, conversation, text] = process.argv.slice(1);
 const started = Date.now();
 const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-" + (process.env.STREAM_ROLE || "admin"), "x-mindstone-user-role": process.env.STREAM_ROLE || "admin", "x-mindstone-conversation-id": conversation }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: [{ role: "user", content: text }] }), signal: AbortSignal.timeout(90000) });
-const chunks = []; const notes = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
+const chunks = []; const notes = []; const statuses = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
 for await (const part of response.body) {
   buffer += decoder.decode(part, { stream: true });
   let at;
@@ -278,16 +285,19 @@ for await (const part of response.body) {
     if (choice.delta.content) chunks.push({ at: Date.now() - started, text: choice.delta.content });
     // A line about a tool in use comes beside the reply, as reasoning: kept with how much of the reply had arrived by then.
     if (choice.delta.reasoning_content) notes.push({ at: Date.now() - started, text: choice.delta.reasoning_content, after: chunks.map((c) => c.text).join("") });
+    // A status about the reply (#416: "reply_held"), on the same chunk as its note.
+    if (parsed.mindstone?.status) statuses.push({ at: Date.now() - started, status: parsed.mindstone.status, text: choice.delta.reasoning_content ?? "", after: chunks.map((c) => c.text).join("") });
   }
 }
-fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.headers.get("content-type"), chunks, notes, text: chunks.map((c) => c.text).join(""), done, finish, ms: Date.now() - started }));' "${OUT}/$1.json" "$2" "$3"
+fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.headers.get("content-type"), chunks, notes, statuses, text: chunks.map((c) => c.text).join(""), done, finish, ms: Date.now() - started }));' "${OUT}/$1.json" "$2" "$3"
 }
 check() { node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const bad = []; new Function("r", "bad", process.argv[2])(r, bad); if (bad.length) { console.error(bad.join("; ") + "\n" + JSON.stringify({ ...r, chunks: r.chunks.length }).slice(0, 1500)); process.exit(1); }' "${OUT}/$1.json" "$2"; }
 
 # The turn puts a memory write up for approval, so the gateway ends the reply with its own line: where
 # to approve it, as a link the Console opens. It is there whatever the model wrote.
 APPROVALS_NOTE='(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)'
-EXPECTED="$(node -e 'process.stdout.write("Let me read the note first.\n\nThe note says hello.\n\n\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```\n\n" + process.argv[1])' "${APPROVALS_NOTE}")"
+# The block is cut out cleanly, with its lines and the line break that ends them (#416 PM rule (b)).
+EXPECTED="$(node -e 'process.stdout.write("Let me read the note first.\n\nThe note says hello.\n\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```\n\n" + process.argv[1])' "${APPROVALS_NOTE}")"
 
 # A turn with text, a tool call, and an answer that carries a proposal block.
 stream tool conv-stream-1 "What does the note say?"
@@ -310,6 +320,7 @@ check tool '
 if (r.notes.length !== 1 || r.notes[0].text !== "Calling read\n") bad.push("the tool in use was not named once beside the reply: " + JSON.stringify(r.notes));
 else if (!r.notes[0].after.includes("Let me read the note first.") || r.notes[0].after.includes("The note says")) bad.push("the tool was named at the wrong point of the reply: after " + JSON.stringify(r.notes[0].after));
 if (r.text.includes("Calling read")) bad.push("the line about the tool is in the reply text");
+if (r.statuses.length) bad.push("a reply with nothing held got a status: " + JSON.stringify(r.statuses));
 ' || fail "the tool in use is named beside the reply"
 
 # What was shown is what is stored.
@@ -335,9 +346,11 @@ stream plain conv-stream-2 "Say something plain."
 check plain '
 if (r.text !== "One plain answer, no tools.") bad.push("the plain reply is " + JSON.stringify(r.text));
 if (r.notes.length) bad.push("a turn that called no tool named one: " + JSON.stringify(r.notes));
+if (r.statuses.length) bad.push("a reply with nothing held got a status: " + JSON.stringify(r.statuses));
 if (r.chunks.length < 4) bad.push("only " + r.chunks.length + " chunks");
 if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
 ' || fail "a plain streamed turn"
+
 
 # Line breaks and spaces that arrive as deltas of their own are part of the text.
 touch "${STUB_FLAGS}/spaced"
@@ -358,6 +371,40 @@ grep -q 'One plain answer, no tools.' "${OUT}/json" || { cat "${OUT}/json"; fail
 if grep -q 'mindstone/approvals' "${OUT}/json"; then fail "a reply with no proposal was given the approvals line"; fi
 rm "${STUB_FLAGS}/plain"
 
+# A hold of over a second (a proposal block written slowly) is said once, as a "reply_held" status beside
+# the reply (#416): the chunk carries reasoning_content "Still writing…\n" and "mindstone": {"status": "reply_held"}.
+touch "${STUB_FLAGS}/slow-block"
+stream held conv-stream-held "Save something slowly."
+check held '
+if (r.statuses.length !== 1 || r.statuses[0].status !== "reply_held" || r.statuses[0].text !== "Still writing\u2026\n") bad.push("no single reply_held status: " + JSON.stringify(r.statuses));
+else if (r.statuses[0].after !== "Here it is:") bad.push("the status came at the wrong place: " + JSON.stringify(r.statuses[0]));
+if (r.text.includes("HELD-BODY") || r.text.includes("mindstone-memory-proposal")) bad.push("the held block was shown");
+if (!r.text.startsWith("Here it is:") || !r.text.includes("Done.")) bad.push("the reply is " + JSON.stringify(r.text));
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a held proposal block is said as a reply_held status"
+rm "${STUB_FLAGS}/slow-block"
+# The model goes quiet for two seconds in the middle of a block: the status still comes about a second into
+# the hold, while nothing arrives, not with the next delta.
+touch "${STUB_FLAGS}/silent-block"
+stream silent conv-stream-silent "Save something, then pause."
+check silent '
+const last = r.chunks[r.chunks.length - 1];
+if (r.statuses.length !== 1 || r.statuses[0].status !== "reply_held") bad.push("no single reply_held status: " + JSON.stringify(r.statuses));
+else if (r.statuses[0].after !== "Here it is:") bad.push("the status came at the wrong place: " + JSON.stringify(r.statuses[0]));
+else if (!last || last.at - r.statuses[0].at < 600) bad.push("the status came with the next delta from the model, not during the silence: status at " + r.statuses[0].at + " ms, last chunk at " + (last && last.at) + " ms");
+if (r.text.includes("SILENT-BODY") || !r.text.includes("Done.")) bad.push("the reply is " + JSON.stringify(r.text));
+' || fail "a hold is said while the model writes nothing (a timer, not the next delta)"
+rm "${STUB_FLAGS}/silent-block"
+# Two holds of over a second, with text that streams between them: one status for each (once per hold).
+touch "${STUB_FLAGS}/two-holds"
+stream twoholds conv-stream-twoholds "Save two things, slowly."
+check twoholds '
+if (r.statuses.length !== 2 || r.statuses.some((status) => status.status !== "reply_held")) bad.push("not one status per hold: " + JSON.stringify(r.statuses));
+else if (r.statuses[0].after !== "First:" || !r.statuses[1].after.includes("Then the second:")) bad.push("the statuses came at the wrong places: " + JSON.stringify(r.statuses));
+if (r.text.includes("ONE-BODY") || r.text.includes("TWO-BODY") || !r.text.includes("Done.")) bad.push("the reply is " + JSON.stringify(r.text));
+' || fail "each hold of over a second is said once (two holds, two statuses)"
+rm "${STUB_FLAGS}/two-holds"
+
 # A call of a tool the turn does not have, under a name no tool could have: the line carries the name
 # cut down to a tool name's characters, then says the call returned an error; neither is in the reply.
 touch "${STUB_FLAGS}/bad-tool"
@@ -375,7 +422,7 @@ proposals() { { grep -rho '"approval_proposed"' "${TEMP_RUNTIME}/mindstone" 2>/d
 touch "${STUB_FLAGS}/twice"
 BEFORE="$(proposals)"
 stream twice conv-stream-twice "Book the review."
-NOTE="${APPROVALS_NOTE}" check twice 'if (r.text !== "Booked it.\n\n\n\nAnd once more.\n\n" + process.env.NOTE) bad.push("the reply with two blocks was shown as " + JSON.stringify(r.text));' || fail "a streamed reply with the same block twice"
+NOTE="${APPROVALS_NOTE}" check twice 'if (r.text !== "Booked it.\n\n\nAnd once more.\n\n" + process.env.NOTE) bad.push("the reply with two blocks was shown as " + JSON.stringify(r.text));' || fail "a streamed reply with the same block twice"
 STREAMED="$(( $(proposals) - BEFORE ))"
 curl -s --max-time 60 -o "${OUT}/twice-json" -H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-plain-twice' \
   -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Book the review."}]}' "${URL}/v1/chat/completions"
@@ -385,7 +432,7 @@ rm "${STUB_FLAGS}/twice"
 NOTE="${APPROVALS_NOTE}" node -e '
 const body = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 const text = body.choices[0].message.content;
-if (text !== "Booked it.\n\n\n\nAnd once more.\n\n" + process.env.NOTE) { console.error("the reply without stream is " + JSON.stringify(text)); process.exit(1); }
+if (text !== "Booked it.\n\n\nAnd once more.\n\n" + process.env.NOTE) { console.error("the reply without stream is " + JSON.stringify(text)); process.exit(1); }
 ' "${OUT}/twice-json" || fail "a reply without stream that put something up for approval does not end with the approvals line, once"
 [[ "${STREAMED}" -ge 1 && "${PLAIN}" == "$(( STREAMED * 2 ))" ]] || fail "the same block twice: ${STREAMED} proposal record(s) for the streamed turn, ${PLAIN} for the one without stream (twice as many expected)"
 
