@@ -9,8 +9,11 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 echo "== Prompt-window estimate smoke test (#508) =="
 
+# PROMPT_WINDOW_CORE: core's index.ts to test (the mutation check points it at a mutated copy).
+export PROMPT_WINDOW_CORE="${PROMPT_WINDOW_CORE:-${PROJECT_ROOT}/packages/mindstone-core/src/index.ts}"
 npx tsx <<'TS'
-import { buildPromptWindow, type TranscriptEntry } from "./packages/mindstone-core/src/index.ts";
+import type { TranscriptEntry } from "./packages/mindstone-core/src/index.ts";
+const { buildPromptWindow } = (await import(process.env.PROMPT_WINDOW_CORE!)) as typeof import("./packages/mindstone-core/src/index.ts");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail: string) => {

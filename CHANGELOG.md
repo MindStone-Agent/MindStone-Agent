@@ -6,6 +6,8 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+- **The prompt-window estimate counts each transcript entry's text once** (#508). A chat turn is stored with the same message as `text` and `content`, and both were counted, so a conversation was estimated at about twice its size. What reads this estimate now fires at the size it names: in `auto_compact` mode the `auto_compact_warning` event (`checkpointWarningPercent`, 85%) and the `auto_compact_required` event (`compactTargetPercent`, 92%) with the emergency handoff behind it; and core's sliding window (`ceilingPercent`, `floorPercent`) where core builds the prompt (the gateway's prompt-window summary, the `pi` and provider routes, the CLI chat). They used to fire at about half the window. The Pi-side sliding window on the pi-session route has its own estimate and is not changed. `npm run smoke:prompt-window-estimate`, `npm run smoke:prompt-window-estimate-mutation`.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.

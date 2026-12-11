@@ -41,6 +41,7 @@
     "smoke:webchat-ui": "./scripts/smoke-webchat-ui.sh",
     "smoke:context-window": "./scripts/smoke-context-window.sh",
     "smoke:prompt-window-estimate": "./scripts/smoke-prompt-window-estimate.sh",
+    "smoke:prompt-window-estimate-mutation": "./scripts/smoke-prompt-window-estimate-mutation.sh",
     "smoke:sliding-window": "./scripts/smoke-sliding-window.sh",
     "smoke:router-mock": "./scripts/smoke-router-mock.sh",
     "smoke:identity-context": "./scripts/smoke-identity-context.sh",
