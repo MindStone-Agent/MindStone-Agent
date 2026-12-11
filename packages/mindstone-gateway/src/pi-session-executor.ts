@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, restoreFileToolArguments } from "@mindstone-agent/core";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
@@ -354,8 +354,9 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
 }
 
 /**
- * Neutralize media-placeholder tokens in every model request this session sends, with or without
- * an image (see model-control-tokens.ts in core; #549). It wraps Pi's own hook, so extensions'
+ * Neutralize media-placeholder tokens in the model requests this session sends: both shapes with an
+ * image, only DeepSeek's `<｜…image…｜>` form to a DeepSeek model with no image, nothing otherwise
+ * (see model-control-tokens.ts in core; #549). It wraps Pi's own hook, so extensions'
  * before_provider_request handlers run first, and sees the wire format: system prompt, history,
  * tool results and tool-call arguments. The session's stored messages are not changed.
  *
@@ -365,9 +366,9 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * the classification backstop, which Pi never ran for it (the classified runtime still checks the
  * model). A call that brings its own onPayload (a turn) is passed on as it is.
  *
- * The model sees media tokens full-width because of this rewrite, so it can copy that form into an
- * edit or write. Before each tool call runs, its file-content arguments get the raw form back
- * (restoreFileToolArguments in core), so a file is written with the tokens it had.
+ * The model sees rewritten tokens full-width, so it can copy that form into an edit or write. Before
+ * each tool call runs, its file-content arguments get the raw form back for what the latest turn
+ * request rewrote (restoreFileToolArguments in core), and nothing when it rewrote nothing.
  */
 function piModelId(model: unknown): string {
   const record = model as { provider?: unknown; id?: unknown } | undefined;
@@ -378,9 +379,14 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
   const agent = session.agent;
   if (!agent) return;
   const prior = agent.onPayload;
+  // What the latest turn request had rewritten: the tool calls that follow answer that request, so
+  // its scope is what the model saw full-width, and the only thing restored.
+  let lastRewrite: ModelControlTokenScope = "none";
   agent.onPayload = async (payload, model) => {
     const next = prior ? await prior(payload, model) : undefined;
-    const outgoing = neutralizeProviderPayload(next === undefined ? payload : next);
+    const report = neutralizeProviderPayloadReport(next === undefined ? payload : next, model);
+    lastRewrite = report.scope;
+    const outgoing = report.payload;
     // Data classification's backstop (#324 PR 3, §3.4 M3): detectors over the whole request, with the
     // turn's level, against the model actually called. Off (no scope), nothing is read.
     const refused = checkClassifiedPayload(piModelId(model), outgoing);
@@ -391,13 +397,14 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
   if (typeof stream === "function") {
     agent.streamFunction = (model, context, options) => stream.call(agent, model, context, options?.onPayload
       ? options
-      : { ...options, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) });
+      : { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
   }
-  // The way back: an edit or write tool call's file content gets raw media tokens before the tool
-  // runs, the built-ins and the sandbox's alike, and before extensions' tool_call handlers see it.
+  // The way back: an edit or write tool call's file content gets the raw form of what that request
+  // rewrote, before the tool runs (the built-ins and the sandbox's alike) and before extensions'
+  // tool_call handlers see it. Nothing rewritten, nothing restored.
   const priorBeforeToolCall = agent.beforeToolCall;
   agent.beforeToolCall = async (context, signal) => {
-    restoreFileToolArguments(context?.toolCall?.name, context?.args);
+    restoreFileToolArguments(context?.toolCall?.name, context?.args, lastRewrite);
     return priorBeforeToolCall ? priorBeforeToolCall.call(agent, context, signal) : undefined;
   };
 }

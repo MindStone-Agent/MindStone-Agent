@@ -472,7 +472,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         signal: controller.signal,
         maxTokens: input.maxTokens,
         // The conversation's text is in the prompt, so its media-placeholder tokens go out neutralized (#549).
-        onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
+        onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model),
       });
       // The caller names the purpose (a title, a summary) with withUsagePurpose.
       recordPiModelCall(piModel, assistant, "summary", { sent: [input.system, input.user], startedAt: started });
@@ -538,8 +538,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
           maxTokens: input.maxTokens,
           // The owner's turn is in the prompt, so its media-placeholder tokens go out neutralized (#549).
           // The response schema is added after, so it is sent as given.
-          onPayload: (payload: unknown) => {
-            const neutralized = neutralizeProviderPayload(payload);
+          onPayload: (payload: unknown, model: unknown) => {
+            const neutralized = neutralizeProviderPayload(payload, model);
             return structured && input.jsonSchema && neutralized && typeof neutralized === "object"
               ? { ...(neutralized as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema.name, strict: true, schema: input.jsonSchema.schema } } }
               : neutralized;
@@ -643,9 +643,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
-      // Media-placeholder tokens go out neutralized, with or without an image (#549), as on the
-      // session route (guardPiSessionProviderPayloads).
-      onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
+      // Media-placeholder tokens go out neutralized as on the session route (guardPiSessionProviderPayloads):
+      // both shapes with an image, DeepSeek's form to a DeepSeek model without one (#549).
+      onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model),
     });
     // Pi reports provider failures as a message with stopReason "error" rather
     // than throwing. Passing that through as an empty reply hides the failure.
