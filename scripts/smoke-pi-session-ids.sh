@@ -16,9 +16,10 @@
 #      branches and appends, which don't walk the tree, so no gateway behaviour shows that one site).
 #   8. Through the gateway: a turn on a stuck file is answered, and the log says the session was repaired without its
 #      file name. On a conversation the gateway wrote, then made stuck the way the resume cap's reuse did (a later
-#      turn's entry given an earlier reply's id): a regenerate to the renamed entry, the next turn, a regenerate the
-#      client leaves (put back through a reopen), a reply stopped part way (kept through a reopen) and the gateway's own
-#      compaction (an emergency handoff) each work, and the model is sent the conversation the client holds.
+#      turn's entry given an earlier reply's id): while its newest entries still lead back through the reused id, a
+#      reply stopped part way (kept through a reopen) and the gateway's own compaction (an emergency handoff); then a
+#      regenerate to the renamed entry, the next turn, and a regenerate the client leaves (put back through a reopen).
+#      Each works, and the model is sent the conversation the client holds.
 # Each check prints "FAIL <name>" when it fails. Binds gateway port base+134; the stub model picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -377,31 +378,11 @@ writeFileSync(process.env.DUP_FILE, lines.map((e) => JSON.stringify(e)).join("\n
 const raw = spawnSync(process.execPath, ["--max-old-space-size=256", "--input-type=module", "-e", `const { SessionManager } = await import(${JSON.stringify(`${process.env.PROJECT_ROOT}/vendor/pi/packages/coding-agent/dist/core/session-manager.js`)}); const sm = SessionManager.open(process.env.DUP_FILE, process.env.SESSIONS); console.log(sm.getBranch().length);`], { timeout: 20000, encoding: "utf8" });
 report("control: without the repair the conversation's session file can't be loaded", raw.status !== 0, `Pi loaded it: ${raw.stdout.trim()} entries`);
 
-// A regenerate of TURN-2 (the same question again, its reply gone): the session goes back to TURN-1's reply, the
-// entry that is renamed in memory.
-const [u1, a1, u2] = held;
-let since = records().length;
-let r = await say([u1, a1, u2]);
-report("a regenerate to a renamed entry on a stuck conversation is answered, and the model is sent the conversation up to it", r.text && !sawExactly(since, [u1, a1, u2]), r.text ? sawExactly(since, [u1, a1, u2]) : JSON.stringify(r) + " " + gatewayTail());
-const now = [u1, a1, u2, A(r.text ?? ""), U("TURN-3 after the regenerate")];
-since = records().length;
-r = await say(now);
-report("the next turn after it is sent the conversation the client holds (the rename is the same on the next load)", r.text && !sawExactly(since, now), r.text ? sawExactly(since, now) : JSON.stringify(r) + " " + gatewayTail());
-now.push(A(r.text ?? ""));
-
-// A regenerate of that turn the client leaves before anything is shown: the turn is put back through a reopen.
-ctl({ firstDelayMs: 4000 });
-r = await say(now.slice(0, -1), { leaveMs: 1000 });
-await sleep(4500);
-ctl({});
-now.push(U("TURN-4 after a regenerate the client left"));
-since = records().length;
-const afterLeft = await say(now);
-report("a regenerate the client leaves on a stuck conversation is put back, and the next turn is sent the conversation the client holds", r.left && afterLeft.text && !sawExactly(since, now), !r.left ? `the client didn't leave: ${JSON.stringify(r)}` : afterLeft.text ? sawExactly(since, now) : JSON.stringify(afterLeft) + " " + gatewayTail());
-now.push(A(afterLeft.text ?? ""));
-
-// A reply stopped after its first part is shown: the shown part is kept through a reopen.
-now.push(U("TURN-5 stopped part way"));
+// First, while the conversation's newest entries still lead back through the reused id (a walk without the repair
+// loops there): a reply stopped after its first part is shown, kept through a reopen.
+const now = [...held, U("TURN-5 stopped part way")];
+let since;
+let r;
 ctl({ restDelayMs: 4000 });
 r = await say(now, { stopAfterFirst: true });
 await sleep(4500);
@@ -435,12 +416,36 @@ if (compacted.text) now.push(A(compacted.text));
 now.push(U("TURN-8 after the compaction"));
 r = await say(now);
 report("after the compaction the next turn on it is answered", Boolean(r.text), JSON.stringify(r) + " " + gatewayTail());
+
+// Then a regenerate of TURN-2 (the same question again, its reply gone): the session goes back to TURN-1's reply, the
+// entry that is renamed in memory. The session's newest entries then name that entry by its new name.
+const [u1, a1, u2] = held;
+since = records().length;
+r = await say([u1, a1, u2]);
+report("a regenerate to a renamed entry on a stuck conversation is answered, and the model is sent the conversation up to it", r.text && !sawExactly(since, [u1, a1, u2]), r.text ? sawExactly(since, [u1, a1, u2]) : JSON.stringify(r) + " " + gatewayTail());
+const later = [u1, a1, u2, A(r.text ?? ""), U("TURN-3 after the regenerate")];
+since = records().length;
+r = await say(later);
+report("the next turn after it is sent the conversation the client holds (the rename is the same on the next load)", r.text && !sawExactly(since, later), r.text ? sawExactly(since, later) : JSON.stringify(r) + " " + gatewayTail());
+later.push(A(r.text ?? ""));
+
+// A regenerate of that turn the client leaves before anything is shown: the turn is put back through a reopen.
+ctl({ firstDelayMs: 4000 });
+r = await say(later.slice(0, -1), { leaveMs: 1000 });
+await sleep(4500);
+ctl({});
+later.push(U("TURN-4 after a regenerate the client left"));
+since = records().length;
+const afterLeft = await say(later);
+report("a regenerate the client leaves on a stuck conversation is put back, and the next turn is sent the conversation the client holds", r.left && afterLeft.text && !sawExactly(since, later), !r.left ? `the client didn't leave: ${JSON.stringify(r)}` : afterLeft.text ? sawExactly(since, later) : JSON.stringify(afterLeft) + " " + gatewayTail());
+later.push(A(afterLeft.text ?? ""));
+
 process.exit(failed > 0 ? 1 : 0);
 NODE
 set -e
 cat "${TEMP_RUNTIME}/dup.log"
 FAILED=$((FAILED + $(grep -c "^FAIL " "${TEMP_RUNTIME}/dup.log" || true)))
-grep -q "^ok after the compaction" "${TEMP_RUNTIME}/dup.log" || grep -q "^FAIL after the compaction" "${TEMP_RUNTIME}/dup.log" || { echo "FAIL the gateway checks ran to the end"; FAILED=$((FAILED + 1)); }
+grep -qE "^(ok|FAIL) a regenerate the client leaves" "${TEMP_RUNTIME}/dup.log" || { echo "FAIL the gateway checks ran to the end"; FAILED=$((FAILED + 1)); }
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed"; exit 1; fi
 echo "Pi session ids smoke test passed."
