@@ -175,8 +175,7 @@ function searchKindOf(kind: MemoryKind): MemorySearchKind {
  */
 export function memoryConversationLabel(sessionKey: unknown): string | undefined {
   if (typeof sessionKey !== "string" || !sessionKey) return undefined;
-  // A Console conversation, or a User agent's (#391: `user:<user part>:<agent id>:<conversation>`).
-  const consoleKey = /^agent:console:console:[^:]+:([^:]+)$/.exec(sessionKey) ?? /^user:[^:]+:[^:]+:([^:]+)$/.exec(sessionKey);
+  const consoleKey = /^agent:console:console:[^:]+:([^:]+)$/.exec(sessionKey);
   if (consoleKey) {
     try {
       return decodeURIComponent(consoleKey[1]);

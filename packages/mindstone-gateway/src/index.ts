@@ -2325,10 +2325,12 @@ function agentOwnerOfTurn(metadata: Record<string, unknown> | undefined): AgentO
   return owner instanceof AgentOwnerUser ? owner : undefined;
 }
 
-/** Who a turn is for, for experiential weighting: a User agent's owner, the Console admin it was sent for, else the install owner. */
+/**
+ * Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. A User
+ * agent's owner (#391) carries no Console admin marker, so theirs is the install owner key: in their agent's store
+ * every session is theirs, and its memories read as that store's own owner (memoryOwnerKeyOfSession), the same key.
+ */
 function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined): string {
-  const agentOwner = agentOwnerOfTurn(metadata);
-  if (agentOwner) return weightingCallerKey(agentOwner.userId);
   const user = metadata?.[CONSOLE_OWNER_USER_METADATA_KEY];
   return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);
 }
@@ -3815,7 +3817,9 @@ async function runConfiguredRouteUncounted(input: {
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       // A User agent's proposals are its owner's alone (#391, design §4.1 row 19).
-      ...(input.audience === "agent_owner" ? { ownerKey: weightingCallerKeyOfTurn(input.metadata) } : {}),
+      ...(input.audience === "agent_owner" ? { ownerKey: consoleUserOwnerKey(agentOwnerOfTurn(input.metadata)?.userId ?? "") } : {}),
+      // A User agent's owner can't act through the install's connectors (#391).
+      allowConnectorMutations: input.audience !== "agent_owner",
       origin: source?.substrate ?? "gateway",
       source,
       runId: run.id,

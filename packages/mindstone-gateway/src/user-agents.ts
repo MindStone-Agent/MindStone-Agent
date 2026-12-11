@@ -9,7 +9,7 @@
  * - Ownership is by owner key (`console:<user part>`), never by role: an Admin who owns a User agent reaches it, and no
  *   one reaches someone else's. The install caller owns none.
  */
-import { consoleSessionKeyPart, consoleUserOwnerKey, isUserAgentStore, multiUserEnabled, todoSettings, type AgentPaths, type MindStoneConfig } from "@mindstone-agent/core";
+import { agentStoreKey, consoleSessionKeyPart, consoleUserOwnerKey, isUserAgentStore, multiUserEnabled, todoSettings, type AgentPaths, type MindStoneConfig } from "@mindstone-agent/core";
 
 /** Who a request is for. */
 export type TurnCaller = {
@@ -69,12 +69,12 @@ export const RESERVED_SESSION_KEY_TEXT = "session keys starting with \"user:\" a
 export const RESERVED_SESSION_KEY_CODE = "reserved_session_key";
 
 /**
- * The key per-conversation state held in this process is kept under (runs, the classification lock, the working
- * note's ceiling log): the session key for the default store, as today, and the store and the session key for a User
- * agent, so two stores never share it even with the same session key.
+ * The key per-conversation state held in this process is kept under (the classification lock, the working note's
+ * ceiling log): the store and the session key, so two stores never share it, even when a caller names a session key
+ * that spells out another store's key.
  */
 export function storeSessionKey(paths: AgentPaths, sessionKey: string): string {
-  return isUserAgentStore(paths) ? `${paths.agentId}\u0000${sessionKey}` : sessionKey;
+  return `${agentStoreKey(paths)}\u0000${sessionKey}`;
 }
 
 /**

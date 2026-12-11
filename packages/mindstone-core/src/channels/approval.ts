@@ -1474,6 +1474,11 @@ export function applyActionProposalDiscipline(params: {
    */
   ownerKey?: string;
   /**
+   * Whether this turn may propose a connector mutation (a calendar change): false for a User agent's turn (#391), whose
+   * owner can't act through the install's connectors. The block is still stripped from the reply. Absent: allowed.
+   */
+  allowConnectorMutations?: boolean;
+  /**
    * Whether this turn may propose a persona (#105): the owner's turns only.
    * Otherwise a persona block is stripped and dropped.
    */
@@ -1630,7 +1635,8 @@ export function applyActionProposalDiscipline(params: {
         metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
       }, params.paths ? { paths: params.paths } : {}))
     : [];
-  if (!extracted.memory && !extracted.mutations.length && !persona && !skill && !egress) {
+  const mutations = params.allowConnectorMutations === false ? [] : extracted.mutations;
+  if (!extracted.memory && !mutations.length && !persona && !skill && !egress) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
   }
   const approvals = {
@@ -1721,7 +1727,7 @@ export function applyActionProposalDiscipline(params: {
           egress,
         })]
       : []),
-    ...extracted.mutations.map((mutation) =>
+    ...mutations.map((mutation) =>
       approvals.propose({
         kind: "connector_mutation" as const,
         connectorId: mutation.connectorId,

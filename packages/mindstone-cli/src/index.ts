@@ -12,6 +12,7 @@ import {
   classificationPolicyFor,
   ApprovalStore,
   approveProposedAction,
+  approvalVisibleTo,
   checkApprovable,
   rejectProposedAction,
   ConnectorDeliveryQueue,
@@ -1948,7 +1949,8 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
 
   if (subcommand === "list") {
     const all = hasOption(argv, "--all");
-    const actions = all ? store.list() : store.pending();
+    // A User agent's proposal is its owner's (#391): not listed or shown here, as on the admin API.
+    const actions = (all ? store.list() : store.pending()).filter((entry) => approvalVisibleTo(entry, undefined));
     if (hasOption(argv, "--json")) {
       output.write(`${JSON.stringify(actions, null, 2)}\n`);
       return;
@@ -1966,7 +1968,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
   const id = argv[4];
   if (!id || id.startsWith("--")) throw new Error(`approvals ${subcommand} requires an action id (see: mindstone approvals list)`);
   const action = store.get(id);
-  if (!action) throw new Error(`no proposed action matches id "${id}"`);
+  if (!action || !approvalVisibleTo(action, undefined)) throw new Error(`no proposed action matches id "${id}"`);
 
   if (subcommand === "show") {
     output.write(`${gold(action.id)}\n`);

@@ -141,10 +141,11 @@ if (ua.userAgentSessionKey(ONE, "ua-a1", "c") === ua.userAgentSessionKey(ONE, "u
 if (!ua.reservedSessionKey(on, "user:one:ua-a1:c") || !ua.reservedSessionKey(on, " USER:x") || ua.reservedSessionKey(on, "agent:default:main") || ua.reservedSessionKey(off, "user:x")) F("UA3", "the user: prefix");
 const userPaths = store("ua-a1", on, ONE).paths;
 const otherPaths = store("ua-b1", on, TWO).paths;
-if (ua.storeSessionKey(userPaths, "k") === ua.storeSessionKey(otherPaths, "k") || ua.storeSessionKey(userPaths, "k") === "k") F("UA3", "two stores share a per-session state key");
-if (ua.storeSessionKey(core.defaultAgentPaths(), "k") !== "k") F("UA3", "the default store state key changed");
-if (core.memoryOwnerKeyOfSession("user:one:ua-a1:c") !== "console:one") F("UA3", "the owner of a User agent conversation");
-if (core.memoryConversationLabel("user:one:ua-a1:conv%201") !== "conv 1") F("UA3", "the conversation of a User agent session");
+if (ua.storeSessionKey(userPaths, "k") === ua.storeSessionKey(otherPaths, "k") || ua.storeSessionKey(userPaths, "k") === ua.storeSessionKey(core.defaultAgentPaths(), "k")) F("UA3", "two stores share a per-session state key");
+// A key spelled to look like another store's never shares its state (the default store is prefixed too).
+if (ua.storeSessionKey(core.defaultAgentPaths(), "ua-a1\u0000k") === ua.storeSessionKey(userPaths, "k")) F("UA3", "two stores share a per-session state key (a spelled-out key)");
+// The session-key readers are unchanged (with Users' agents off too): a user: key reads as its store's own owner.
+if (core.memoryOwnerKeyOfSession("user:one:ua-a1:c") !== "install-owner" || core.memoryConversationLabel("user:one:ua-a1:c") !== "user:one:ua-a1:c") F("UA3", "the session-key readers changed");
 console.log("UA3 ok");
 
 // UA4: what a User agent turn may use.
@@ -196,6 +197,22 @@ core.checkApprovable(approvals, owned.id, { ownerKey: "console:one" });
 core.checkApprovable(approvals, install.id);
 const withOwner = core.applyActionProposalDiscipline({ replyText: "ok\n\n```mindstone-memory-proposal\n{\"path\":\"p.md\",\"content\":\"PROPOSED\"}\n```", origin: "openai", agentId: "ua-a1", ownerKey: "console:one", store: approvals, paths: userPaths });
 if (withOwner.proposals[0]?.ownerKey !== "console:one") F("UA5", "a User agent turn proposal has no owner key");
+const mutateReply = "ok\n\n```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"title\":\"t\"}}\n```";
+const noMutation = core.applyActionProposalDiscipline({ replyText: mutateReply, origin: "openai", agentId: "ua-a1", ownerKey: "console:one", allowConnectorMutations: false, store: approvals, paths: userPaths });
+if (noMutation.proposals.length || noMutation.text.includes("mindstone-calendar-proposal")) F("UA5", "a connector mutation was proposed (or left in the reply) with mutations not allowed");
+if (core.applyActionProposalDiscipline({ replyText: mutateReply, origin: "openai", agentId: "default", store: approvals }).proposals[0]?.kind !== "connector_mutation") F("UA5", "control: an install turn cannot propose a connector mutation");
+// The CLI on the gateway host neither lists nor shows a User agent proposal.
+const { execFileSync } = await import("node:child_process");
+const hostStore = new core.ApprovalStore();
+const hostOwned = hostStore.propose({ kind: "memory_write", connectorId: "openai", agentId: "ua-a1", ownerKey: "console:one", summary: "HOST-OWNED", memory: { path: "h.md", content: "HOST-OWNED" } });
+hostStore.propose({ kind: "memory_write", connectorId: "openai", agentId: "default", summary: "HOST-INSTALL", memory: { path: "i.md", content: "HOST-INSTALL" } });
+const cli = (args: string[]) => execFileSync(process.execPath, [process.env.PROJECT_ROOT + "/packages/mindstone-cli/bin/mindstone.js", ...args], { env: process.env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const listed = cli(["approvals", "list", "--all", "--json"]);
+if (!listed.includes("HOST-INSTALL")) F("UA5", "control: the CLI does not list an install proposal");
+if (listed.includes("HOST-OWNED")) F("UA5", "the CLI lists a User agent proposal");
+let shownOwned = "";
+try { shownOwned = cli(["approvals", "show", hostOwned.id]); } catch (error) { shownOwned = String((error as { stderr?: string }).stderr ?? ""); }
+if (shownOwned.includes("HOST-OWNED") || !shownOwned.includes("no proposed action matches")) F("UA5", "the CLI shows a User agent proposal");
 console.log("UA5 ok");
 
 // UA6: a User agent reads only its own Documents knowledge base (#530).
@@ -289,7 +306,7 @@ c = json.load(open(p))
 # A host whose settings would offer a User agent the web tools and delegation (tools.web.audiences, delegation.nonOwner):
 # only the User agent turn's own capabilities keep them away.
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/chat", "backgroundDecisionModel": "stub/decider",
-  "delegation": {"nonOwner": True},
+  "delegation": {"nonOwner": True, "agents": ["default", "helper"]},
   "pi": {"agentDir": root + "/pi-agent", "gatewayBuiltinTools": ["bash"], "noSkills": True, "noContextFiles": True}}
 c["tools"] = {**c.get("tools", {}), "web": {"audiences": ["owner", "agent_owner"]}}
 c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/chat"}, "helper": {"id": "helper", "description": "A helper agent."}}
@@ -407,6 +424,7 @@ if (told.status !== 200) F("GU1", `User 1 telling Atlas: ${told.status} ${told.t
 await waitIndexed("ua-a1", "4417-ZEBRA", "GU1");
 recalled = await chat("user", "user-one", "mindstone/ua-a1", "a1-c2", "LEARN-NONE what is my locker code");
 if (recalled.status !== 200 || !recalled.last) F("GU1", `User 1 asking Atlas again: ${recalled.status}`);
+if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:a1-c1") || !transcriptKeys("ua-a1").includes("user:user-one:ua-a1:a1-c2")) F("GU1", `the conversations are not each in their own session: ${transcriptKeys("ua-a1").join(", ")}`);
 if (!recalled.last.prompt.includes("4417-ZEBRA")) F("GU1", "control: Ranked Recall did not find the fact in the agent that was told");
 for (const [label, role, user, model] of [["User 1 asking Beacon", "user", "user-one", "mindstone/ua-a2"], ["User 2 asking Delta", "user", "user-two", "mindstone/ua-b1"]]) {
   const asked = await chat(role, user, model, "other-c1", "LEARN-NONE what is my locker code");
@@ -566,6 +584,12 @@ for (const decision of ["approve", "reject"]) {
   const u = await post(`/admin/approvals/${fake}/${decision}`, {}, adminHeaders);
   if (r.status !== 404 || r.text.replace(mine.id, "ID") !== u.text.replace(fake, "ID")) F("GU6", `the Admin can ${decision} a User agent proposal: ${r.status} ${r.text.slice(0, 200)}`);
 }
+// A connector mutation (a calendar change) from a User agent turn is never recorded; the Admin turn's is (control).
+await chat("user", "user-one", "mindstone/ua-a1", "a1-c7", "LEARN-MUTATE schedule it");
+await chat("admin", "user-admin", "mindstone/default", "adm-c7", "LEARN-MUTATE schedule it");
+const mutations = JSON.parse(readFileSync(join(D, "approvals", "actions.json"), "utf8")).actions.filter((a) => a.kind === "connector_mutation");
+if (!mutations.some((a) => a.agentId === "default")) F("GU6", "control: the Admin turn recorded no connector mutation");
+if (mutations.some((a) => a.agentId === "ua-a1")) F("GU6", "a User agent turn recorded a connector mutation");
 const still = JSON.parse(readFileSync(join(D, "approvals", "actions.json"), "utf8")).actions.find((a) => a.id === mine.id);
 if (still?.status !== "pending" || existsSync(join(D, "memory", "notes", "ua-private.md"))) F("GU6", "a User agent proposal was decided or written by an Admin route");
 console.log("GU6 ok");
