@@ -262,8 +262,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   {
     const reserved = reservedConfigAgentIdCount(config);
     const on = multiUserEnabled(config);
-    if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}", which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
-    if (reserved > 0 && on) check(checks, "fail", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}": with multiUser on that prefix means a User's agent, so they no longer run; rename them on the gateway host`);
+    if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case, which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
+    if (reserved > 0 && on) check(checks, "fail", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case: with multiUser on, a lower-case one no longer runs (the prefix means a User's agent), and on a case-insensitive disk any of them shares a folder with a User's agent; rename them on the gateway host`);
     // Off, the agent index isn't opened at all (as at run time).
     const index = on ? readUserAgentIndex(paths.dataDir) : undefined;
     if (!index) {

@@ -608,6 +608,8 @@ async function runOneChatTurn(params: {
   const model = resolveMindStoneChatModel({ config, agentId, routingMode: mode, metadata });
   return runMindStoneChatTurn({
     agentId,
+    // The terminal reads and writes the default store (#391).
+    paths: pathsForAgent(DEFAULT_AGENT_ID),
     sessionKey,
     message: params.message,
     config,
@@ -2100,7 +2102,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
       // Searchable by its words now (#317); a running gateway embeds it with its next update.
       if (cliConfig?.memory?.vectorStore === "sqlite-vec") {
         try {
-          indexSqliteMemorySources({ config: cliConfig });
+          indexSqliteMemorySources({ config: cliConfig, paths: pathsForAgent(DEFAULT_AGENT_ID) });
         } catch (error) {
           output.write(`It is indexed with the next turn (indexing it now failed: ${error instanceof Error ? error.message : String(error)}).\n`);
         }

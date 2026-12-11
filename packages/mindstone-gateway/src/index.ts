@@ -3208,7 +3208,9 @@ async function runConfiguredRouteUncounted(input: {
     });
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
-    const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
+    // No delegation from a User agent's turn (#504 review): the install's agents are the Admin's, and a child loads its
+    // agent's identity and the owner profile. Which agents a User agent may ask, as whom, is MSA-2's decision.
+    const delegateAgents = delegateChild || agentPaths.store === "user" ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
     const delegateTool = delegateAgents.length > 0
       ? createDelegateTool({
           agents: delegateAgents,
@@ -3282,6 +3284,7 @@ async function runConfiguredRouteUncounted(input: {
       // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
       ...kbSearchToolsForTurn({
         config: input.config,
+        paths: agentPaths,
         audience: input.audience,
         ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
         components: turnComponents,
@@ -3294,6 +3297,7 @@ async function runConfiguredRouteUncounted(input: {
         scope: input.scope,
         ...(classified ? { classified } : {}),
         sessionKey: input.sessionKey,
+        paths: agentPaths,
         surface: classificationSurface,
         runId: run.id,
         delegateChild,
@@ -10585,7 +10589,7 @@ async function handleConnectorInbound(params: {
   const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
   // classification is on: off, the key is the connector's own, as before.
-  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;
+  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey, { paths: store.paths }) : baseSessionKey;
   const source = connectorTranscriptSource({ connectorId, message });
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session

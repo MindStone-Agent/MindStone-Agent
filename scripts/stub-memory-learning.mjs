@@ -141,7 +141,9 @@ const server = createServer((req, res) => {
     const user = textOf([...messages].reverse().find((m) => m?.role === "user")?.content ?? "");
     const role = system.startsWith("You write one short note") ? "writer" : "chat";
     const marker = /LEARN-[A-Z]+/.exec(role === "chat" ? user.split("\n\n").at(-1) ?? "" : user)?.[0] ?? "none";
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
+    // The tools the request offered, by name (the agent-paths smoke checks a User agent's turn is offered no delegate).
+    const tools = Array.isArray(parsed.tools) ? parsed.tools.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, tools, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
     if (role === "writer" && marker === "LEARN-MIXED") {
       // The writer does what its prompt says: told to keep to the fact (no instructions), it writes the fact only;

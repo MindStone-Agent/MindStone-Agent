@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { agentPathsOf, defaultAgentPaths } from "../paths/agent.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { buildPromptWindow } from "../context/index.js";
 import type { MindStoneConfig } from "../config/index.js";
 import { loadMindStoneIdentity } from "../identity/index.js";
@@ -73,6 +75,11 @@ export type MindStoneRunnerStreamTranscriptOptions = {
 
 export type MindStoneChatTurnInput = {
   agentId: string;
+  /**
+   * The agent store this turn reads and writes (#391): transcripts, the handoff, memory, the recall index, the
+   * classification sidecar. The terminal passes the default store (`pathsForAgent("default")`); absent, the default store.
+   */
+  paths?: MindStoneRuntimePaths;
   sessionKey: string;
   message: string;
   config?: MindStoneConfig;
@@ -394,6 +401,7 @@ function runnerStreamEventMetadata(event: AgentRunStreamEvent): Record<string, u
 }
 
 function appendRunnerStreamTranscriptEvents(input: {
+  paths: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   runId: string;
@@ -415,7 +423,7 @@ function appendRunnerStreamTranscriptEvents(input: {
     runId: input.runId,
     source: input.source,
     metadata: runnerStreamEventMetadata(event),
-  }));
+  }, { paths: input.paths }));
 }
 
 function loadRouteIdentityContext(input: { agentId: string; config?: MindStoneConfig; configPath?: string }) {
@@ -433,6 +441,7 @@ function loadRouteIdentityContext(input: { agentId: string; config?: MindStoneCo
 }
 
 function appendPromptWindowEvents(input: {
+  paths: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   runId: string;
@@ -449,7 +458,7 @@ function appendPromptWindowEvents(input: {
       runId: input.runId,
       source: input.source,
       metadata: input.route.promptWindow.pruneEvent,
-    }));
+    }, { paths: input.paths }));
   }
   if (input.route.promptWindow.autoCompactEvent) {
     const event = input.route.promptWindow.autoCompactEvent;
@@ -463,12 +472,14 @@ function appendPromptWindowEvents(input: {
       runId: input.runId,
       source: input.source,
       metadata: event,
-    }));
+    }, { paths: input.paths }));
   }
   return events;
 }
 
 export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promise<MindStoneChatTurnResult> {
+  // The store every read and write of this turn uses (#391).
+  const paths = agentPathsOf(input.paths ?? defaultAgentPaths());
   const message = input.message.trim();
   if (!message) throw new Error("chat message is required");
 
@@ -688,6 +699,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
           // An App Engine run that isn't the owner's never gets the owner's chats,
           // even when its recall scope comes out empty (#106 review).
           excludeOwnerTranscripts: !ownerContext,
+          paths,
         },
         invariants: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
@@ -809,6 +821,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   }
 
   events.push(...appendPromptWindowEvents({
+    paths,
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     runId,
@@ -885,6 +898,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   }
 
   const runnerStreamTranscriptEvents = appendRunnerStreamTranscriptEvents({
+    paths,
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     runId,

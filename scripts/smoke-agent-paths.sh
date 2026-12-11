@@ -12,6 +12,7 @@ set -euo pipefail
 #      a "ua-" config key works only while multiUser is off; an unknown non-"ua-" id is the default store
 #   U3 (P3) the agent index and migration marker readers, and the doctor's multi-user lines (a fresh install
 #      has no multi-user warning); a new "ua-" config key is refused, an existing one never blocks a save
+#   U6 (#504 review) the web tools read the conversation level in the turn's own store
 #   U4 (P4) one recall-index queue per agent store: configured agents share the default store's, a User agent
 #      has its own, and a blocked queue doesn't hold another store's
 #   U5 (P6) turnAgentStore: every refusal is a typed AgentPathsError, a listed User agent included (no caller
@@ -21,7 +22,11 @@ set -euo pipefail
 #      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
-#   Binds gateway port base+100 (serialize per smoke protocol).
+#   G3 (#504 review) a listed User agent's own turn, through a test-only switch: every write in its store, no
+#      delegation offered, the default store unchanged
+#   G4 (#504 review) a not-routed turn's prompt window and event in the turn's store; a connector whose default agent
+#      can't be used stores nothing
+#   Binds gateway port base+100 (serialize per smoke protocol); G3 starts a local model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -152,7 +157,7 @@ console.log("U1 ok");
 
 # --- U2 (P2). A User agent's store is confined; refusals are typed ---
 npx tsx -e '
-import { mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 (async () => {
 const core = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/src/index.ts");
@@ -179,6 +184,8 @@ writeFileSync(join(D, "agents", "index.json"), JSON.stringify({ version: 1, agen
   { id: "ua-out1", ownerKey: "user:three", name: "Linked out", createdAt: NOW },
   { id: "ua-alias", ownerKey: "user:four", name: "Linked to another", createdAt: NOW },
   { id: "ua-dang1", ownerKey: "user:five", name: "Dangling link", createdAt: NOW },
+  { id: "ua-deep1", ownerKey: "user:six", name: "Link inside", createdAt: NOW },
+  { id: "ua-case1", ownerKey: "user:seven", name: "Case twin", createdAt: NOW },
 ] }));
 const on = { multiUser: { enabled: true }, agents: { default: {}, helper: {} }, memory: { files: { memoryDir: base + "/override-memory", journalsDir: "override-journals" } }, knowledgebases: { dir: base + "/override-kbs" } };
 const off = { ...on, multiUser: { enabled: false } };
@@ -251,6 +258,17 @@ for (const id of ["ua-out1", "ua-alias", "ua-dang1"]) {
   if (linked.ok || linked.error.code !== "store_outside") F(`${id}: a linked agent folder was not refused (${linked.ok ? linked.paths.agentRoot : linked.error.code})`);
 }
 if (!core.tryPathsForAgent("ua-abc1", { config: on }).ok) F("a real agent folder was refused");
+// A link inside the folder: its transcripts folder leads to the default store.
+mkdirSync(join(D, "agents", "ua-deep1"), { recursive: true });
+symlinkSync(rt.transcriptDir, join(D, "agents", "ua-deep1", "transcripts"));
+const deep = core.tryPathsForAgent("ua-deep1", { config: on });
+if (deep.ok || deep.error.code !== "store_outside") F(`ua-deep1: a store folder that is a link was not refused (${deep.ok ? "ok" : deep.error.code})`);
+// A configured agent folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused.
+mkdirSync(join(D, "agents", "UA-CASE1"), { recursive: true });
+const caseInsensitive = existsSync(join(D, "agents", "ua-case1"));
+const twin = core.tryPathsForAgent("ua-case1", { config: on });
+if (caseInsensitive && (twin.ok || twin.error.code !== "store_outside")) F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
+if (!caseInsensitive && !twin.ok) F("ua-case1 was refused on a case-sensitive disk, where UA-CASE1 is another folder");
 // An unknown id without the prefix: the default store, as before, on and off.
 for (const config of [on, off, undefined]) {
   const someone = core.tryPathsForAgent("someone-else", { config });
@@ -323,6 +341,9 @@ if (!core.validateMindStoneConfig({ multiUser: { enabled: "yes" } }).some((i) =>
 // The default agent id too, change-only.
 if (!core.validateMindStoneConfig({ routing: { defaultAgentId: "ua-x1" } }, { before: { routing: { defaultAgentId: "default" } } }).some((i) => i.includes("routing.defaultAgentId"))) F("a new ua- default agent id was accepted");
 if (core.validateMindStoneConfig({ routing: { defaultAgentId: "ua-x1" }, gateway: { port: 1234 } }, { before: { routing: { defaultAgentId: "ua-x1" } } }).some((i) => i.includes("ua-"))) F("an existing ua- default agent id blocked an unrelated save");
+// In any case: on a case-insensitive disk UA-ABC1 is the folder of User agent ua-abc1.
+if (!core.validateMindStoneConfig({ agents: { default: {}, "UA-ABC1": {} } }, { before: { agents: { default: {} } } }).some((i) => i.includes("ua-"))) F("a new UA- agent key was accepted");
+if (!core.validateMindStoneConfig({ routing: { defaultAgentId: "Ua-x1" } }, { before: { routing: { defaultAgentId: "default" } } }).some((i) => i.includes("routing.defaultAgentId"))) F("a new Ua- default agent id was accepted");
 console.log("U3 ok");
 })().catch((error) => { console.error(error); process.exit(1); });
 ' || fail U3 "readers, doctor and reserved prefix"
@@ -379,6 +400,24 @@ if (!seam.ok || seam.paths.store !== "user" || seam.paths.agentRoot !== join(D, 
 if (storeOf("ua-zzz9", on).ok || storeOf("ua-abc1", { ...on, multiUser: { enabled: false } }).ok) F("U5", "the test switch let an unlisted agent, or one with multiUser off, through");
 delete process.env[core.USER_AGENT_TURNS_TEST_ENV];
 console.log("U5 ok");
+
+// U6: the web tools read the level of the conversation in the turn'"'"'s own store (#504 review). The default store holds
+// the same session key at a higher level: a User agent'"'"'s turn must not take it.
+const web = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/web-tools.ts");
+const wcfg = { routing: { mode: "pi-session" }, classification: { enabled: true } };
+const loaded = core.classificationPolicyFor(wcfg);
+const policy = loaded.policy;
+const classified = { loaded, ledger: { level: policy.order.bottom, labels: [] }, fullLedger: { level: policy.order.bottom, labels: [] }, outcome: { outcome: "allow" }, history: "session", actor: { audience: "owner", agentId: "ua-abc1" }, rewindRequired: false };
+const S = "agent:default:main";
+const userPaths = core.pathsForAgent("ua-abc1", { config: on });
+const defaultPaths = core.defaultAgentPaths();
+core.raiseConversationLevel(policy, { sessionKey: S, level: "confidential", reasons: ["smoke"] }, { paths: defaultPaths });
+const offer = (paths) => web.webToolsForTurn({ config: wcfg, audience: "owner", classified, sessionKey: S, paths, surface: "smoke", readSecret: () => ({ error: "none" }) }).map((t) => t.name);
+if (offer(defaultPaths).length !== 0) F("U6", "control: the default store above the ceiling still offers the web tools");
+if (offer(userPaths).join(",") !== "web_fetch") F("U6", `a User agent turn read the default store level: offered ${JSON.stringify(offer(userPaths))}`);
+core.raiseConversationLevel(policy, { sessionKey: S, level: "confidential", reasons: ["smoke"] }, { paths: userPaths });
+if (offer(userPaths).length !== 0) F("U6", "a User agent turn missed a raise in its own store");
+console.log("U6 ok");
 })().catch((error) => { console.error(error); process.exit(1); });
 ' || fail U4 "queues and turn store"
 
@@ -584,6 +623,11 @@ while (Date.now() < until) {
 }
 for (const [what, ok] of Object.entries(have)) if (!ok) F(`the User agent store has no ${what} (store: ${walk(R).map((f) => relative(R, f)).join(", ") || "empty"})`);
 await sleep(2000);
+// No delegation from a User agent turn: no request the turn made offered the delegate tool.
+const record = readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat");
+if (record.length === 0) F("no chat request was recorded");
+if (record.some((r) => !Array.isArray(r.tools))) F("the stub did not record the tools offered");
+if (record.some((r) => r.tools.includes("delegate"))) F(`a User agent turn was offered delegation: ${JSON.stringify(record.map((r) => r.tools))}`);
 // Nothing else under agents/, and the default store unchanged.
 const others = readdirSync(join(D, "agents")).filter((n) => !["default", "ua-abc1", "index.json"].includes(n));
 if (others.length) F(`other entries under agents/: ${others.join(", ")}`);
@@ -592,5 +636,45 @@ const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].fi
 if (changed.length) F(`the default store changed during the User agent turn: ${changed.join(", ")}`);
 JS
 echo "G3 ok"
+
+# --- G4 (#504 review). Not routed, and a connector's refused agent: still the turn's store, or nothing ---
+# A placeholder gateway (no provider routes the turn) with the test switch: a User agent's message and the prompt
+# window answered for it are in its own store. A connector whose default agent is an unlisted "ua-" id stores nothing.
+for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
+unset gateway_pid stub_pid
+python3 - <<'PY'
+import json, os
+p = os.environ["CONFIG"]
+c = json.load(open(p))
+c["routing"] = {"mode": "placeholder", "defaultAgentId": "ua-x1"}
+c["multiUser"] = {"enabled": True}
+c["channels"] = {**c.get("channels", {}), "loopback": {"enabled": True, "allowedSenders": ["owner1"], "ownerSenders": ["owner1"], "pollMs": 100}}
+json.dump(c, open(p, "w"), indent=2)
+PY
+MINDSTONE_TEST_USER_AGENT_TURNS=1 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g4.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
+DEFAULT_BEFORE="$(transcripts)"
+[[ "$(post /chat/send '{"text":"PW-MARKER for the prompt window","agentId":"ua-abc1","sessionKey":"agent:ua-abc1:pw"}')" == 501 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+BODY_FILE="${LOG_DIR}/body" node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const fail = (m) => { console.error(`FAIL G4: ${m}`); process.exit(1); };
+const b = JSON.parse(fs.readFileSync(process.env.BODY_FILE, "utf8"));
+if (!(b.promptWindow?.promptEntries >= 1)) fail(`the prompt window was read from another store: ${JSON.stringify(b.promptWindow)}`);
+const dir = path.join(process.env.DATA, "agents", "ua-abc1", "transcripts");
+const lines = fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((f) => fs.readFileSync(path.join(dir, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))) : [];
+if (!lines.some((e) => e.role === "user" && String(e.text).includes("PW-MARKER"))) fail("the message is not in the User agent store");
+if (!lines.some((e) => e.metadata?.event === "routing_not_implemented")) fail("the not-routed event is not in the User agent store");
+' || exit 1
+# The connector: its default agent (ua-x1) is unlisted, so the message is neither stored nor answered.
+mkdir -p "${DATA}/connectors/loopback"
+printf '%s\n' '{"messageId":"c1","text":"C1-MARKER from a connector","senderId":"owner1","chatId":"dm-owner1","chatType":"direct"}' >> "${DATA}/connectors/loopback/inbox.jsonl"
+for _ in $(seq 1 50); do grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g4.log" && break; sleep 0.1; done
+grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g4.log" || fail G4 "the connector did not refuse its unlisted default agent"
+if grep -rq "C1-MARKER" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then fail G4 "a connector stored a message for an agent it can't use"; fi
+[[ "$(transcripts)" == "${DEFAULT_BEFORE}" ]] || fail G4 "the default store's transcripts changed"
+echo "G4 ok"
 
 echo "Agent paths smoke test passed."

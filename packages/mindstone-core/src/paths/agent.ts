@@ -44,7 +44,8 @@ export const USER_AGENT_ID_PREFIX = "ua-";
  * Test only (#504 review): with this set to "1" in the gateway's environment, a listed User agent's turn runs, though
  * no caller is checked against an agent's owner yet (turnAgentStore refuses every User agent otherwise). Only
  * scripts/smoke-agent-paths.sh sets it, to show a User agent's turn keeps to its own store. The gateway logs a warning
- * at start while it is set, and `mindstone doctor` fails (`multiUser.testTurns`). Never set it on an install.
+ * at start while it is set, and `mindstone doctor` fails (`multiUser.testTurns`). Never set it on an install. It is
+ * deleted in the PR that adds the owner check (MSA-2): from then on the smoke runs User turns as their owners.
  */
 export const USER_AGENT_TURNS_TEST_ENV = "MINDSTONE_TEST_USER_AGENT_TURNS";
 
@@ -141,8 +142,8 @@ export function tryPathsForAgent(
   if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };
   if (!readUserAgentIndex(base.dataDir).agents.some((agent) => agent.id === id)) return { ok: false, error: new AgentPathsError("unknown_agent", id) };
   const paths = userAgentPaths(base, id);
-  // One confinement root: the agent's folder stays inside `<dataDir>/agents` once every link is followed (a folder not
-  // made yet counts by the nearest one that is), so a link put in its place can't send its files elsewhere.
+  // One confinement root, checked as the store is resolved (storeStaysInPlace): the folder and each store entry in it
+  // that exists are themselves, not links. A link planted after this needs write access to the host's data folder.
   if (!storeStaysInPlace(join(base.dataDir, "agents"), paths.agentRoot, id)) return { ok: false, error: new AgentPathsError("store_outside", id) };
   return { ok: true, paths };
 }
@@ -152,10 +153,19 @@ function isConfiguredAgentId(config: MindStoneConfig | undefined, id: string): b
   return Boolean(agents && typeof agents === "object" && !Array.isArray(agents) && Object.hasOwn(agents, id));
 }
 
+/** The entries under a User agent's folder the gateway reads and writes (#391): each must be a real folder or file there. */
+const USER_AGENT_STORE_ENTRIES = [
+  "memory", "memory/learned", "journals", "LOG.md", "vectors", "transcripts", "pi-sessions", "memory-weights", "logs", "working-notes",
+  "todos", "files", "console", "console/paths", "classification", "knowledgebases", "knowledgebases/documents", "agent-saves",
+];
+
 /**
  * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
- * yet counts by the nearest one that is), and, when it exists, exactly `<agentsDir>/<id>` there, so a link to another
- * agent's folder is refused too.
+ * yet counts by the nearest one that is) and, when it exists, exactly `<agentsDir>/<id>` there in the case it has on
+ * disk (realpathSync.native), so a link to another agent's folder, or a configured agent's folder that differs only in
+ * case on a case-insensitive disk, is refused. Every store entry the gateway uses that exists (USER_AGENT_STORE_ENTRIES)
+ * must be that entry itself, not a link. Checked when the store is resolved: a link someone with write access to the
+ * host's data folder plants afterwards isn't caught (the host's data folder is the trust boundary).
  */
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;
@@ -164,11 +174,29 @@ function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): bo
   } catch {
     return true; // Nothing in its place yet (not even a link).
   }
+  let root: string;
   try {
-    return realpathSync(agentRoot) === join(realpathSync(agentsDir), id);
+    root = realpathSync.native(agentRoot);
+    if (root !== join(realpathSync.native(agentsDir), id)) return false;
   } catch {
     return false; // A link that leads nowhere.
   }
+  for (const entry of USER_AGENT_STORE_ENTRIES) {
+    const at = join(agentRoot, entry);
+    let link: boolean;
+    try {
+      link = lstatSync(at).isSymbolicLink();
+    } catch {
+      continue; // Not made yet.
+    }
+    if (link) return false;
+    try {
+      if (realpathSync.native(at) !== join(root, entry)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** A listed User agent's paths: everything under `<dataDir>/agents/<id>/`. The id must already be checked. */
@@ -286,7 +314,15 @@ export function readMultiUserMigrationMarker(dataDir: string): { state: "absent"
 
 // --- Reserved agent ids (F3): a new `config.agents` key may not start with "ua-".
 
-const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}", which is kept for Users' agents`;
+const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}" (in any case), which is kept for Users' agents`;
+
+/**
+ * Whether an id starts with the User agent prefix in any case: a configured agent's identity folder is
+ * `<dataDir>/agents/<key>/`, and on a case-insensitive disk "UA-abc1" is the folder of User agent "ua-abc1".
+ */
+function hasReservedPrefix(id: string): boolean {
+  return id.toLowerCase().startsWith(USER_AGENT_ID_PREFIX);
+}
 
 /**
  * A `config.agents` key starting "ua-": with `before` (the config a write starts from), only a key the write adds
@@ -299,7 +335,7 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
   if (agents && typeof agents === "object" && !Array.isArray(agents)) {
     const had = (before as { agents?: unknown } | undefined)?.agents;
     const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
-    if (Object.keys(agents).some((key) => key.startsWith(USER_AGENT_ID_PREFIX) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+    if (Object.keys(agents).some((key) => hasReservedPrefix(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
     }
   }
@@ -307,7 +343,7 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
   // `<dataDir>/agents/<id>/`, where a User agent's store would be. One already in the config never blocks a save.
   const defaultId = (config as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
   const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
-  if (typeof defaultId === "string" && defaultId.startsWith(USER_AGENT_ID_PREFIX) && (checkAll || defaultId !== hadDefault)) {
+  if (typeof defaultId === "string" && hasReservedPrefix(defaultId) && (checkAll || defaultId !== hadDefault)) {
     issues.push(`routing.defaultAgentId ${RESERVED_AGENT_ID_RULE}`);
   }
   return issues;
@@ -316,7 +352,7 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
 /** How many agent ids in the config start with "ua-": `config.agents` keys and `routing.defaultAgentId` (the doctor's warning). */
 export function reservedConfigAgentIdCount(config: MindStoneConfig | undefined): number {
   const agents = config?.agents;
-  const keys = agents && typeof agents === "object" ? Object.keys(agents).filter((key) => key.startsWith(USER_AGENT_ID_PREFIX)) : [];
+  const keys = agents && typeof agents === "object" ? Object.keys(agents).filter(hasReservedPrefix) : [];
   const defaultId = config?.routing?.defaultAgentId;
-  return keys.length + (typeof defaultId === "string" && defaultId.startsWith(USER_AGENT_ID_PREFIX) && !keys.includes(defaultId) ? 1 : 0);
+  return keys.length + (typeof defaultId === "string" && hasReservedPrefix(defaultId) && !keys.includes(defaultId) ? 1 : 0);
 }

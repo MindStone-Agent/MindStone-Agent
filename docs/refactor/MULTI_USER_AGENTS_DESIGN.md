@@ -388,9 +388,12 @@ sessions on a separate volume through those settings gets a User agent's under `
 **The default store.** `default`, every configured agent and any id without the `ua-` prefix keep
 today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `^ua-[a-z0-9]+$`,
 is listed in `<dataDir>/agents/index.json` and `multiUser.enabled` is on; any other `ua-` id is
-refused (a typed error, never the default store). So is a listed id whose folder is a link: once
-links are followed, `<dataDir>/agents/<id>` must be exactly that folder inside `<dataDir>/agents`. A
-`config.agents` key (or `routing.defaultAgentId`) that already starts with `ua-` keeps working while
+refused (a typed error, never the default store). So is a listed id whose folder isn't itself:
+when the store is resolved, `<dataDir>/agents/<id>` must be exactly that folder inside
+`<dataDir>/agents` (links followed, compared in the case it has on disk), and each store folder or
+file the gateway uses inside it that exists must be that entry, not a link. A link planted after the
+check needs write access to the host's data folder, which is the trust boundary. A
+`config.agents` key (or `routing.defaultAgentId`) that already starts with `ua-`, in any case, keeps working while
 `multiUser.enabled` is off; a new one can't be saved. Every entry point resolves the store once and
 uses it for the message it stores and for the turn.
 

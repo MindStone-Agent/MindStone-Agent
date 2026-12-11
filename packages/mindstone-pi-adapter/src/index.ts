@@ -549,7 +549,7 @@ async function memorySearchMessage(query: string, limit: number): Promise<{ text
   // so auto-vs-manual pull can be compared empirically (#36 AC, shared schema).
   // "injected" is false here: manual search displays results, it does not inject
   // them into a model turn. Fail-open logger — never breaks the search path.
-  logRecallUsage("manual", query, hits, new Set());
+  logRecallUsage("manual", query, hits, new Set(), pathsForAgent(DEFAULT_AGENT_ID));
   return {
     text: [
       `MindStone recall search: ${query}`,
