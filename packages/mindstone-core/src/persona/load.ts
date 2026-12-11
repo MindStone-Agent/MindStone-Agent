@@ -116,6 +116,24 @@ export function loadMindStonePersona(personasDir: string, personaId: string): Lo
   };
 }
 
+/**
+ * The persona folder's name exactly as it is on disk, when it differs from `personaId` only in letter
+ * case; undefined when the names match or there is no such folder (#534). A case-insensitive file
+ * system (macOS, Windows) finds "PQ" for the folder "pq" and Linux doesn't; an id set on an agent must
+ * be the folder's own name so every platform reads the same persona (and its private knowledge bases,
+ * used only under the name on disk).
+ */
+export function personaFolderCaseMismatch(personasDir: string, personaId: string): string | undefined {
+  let names: string[];
+  try {
+    names = readdirSync(personasDir);
+  } catch {
+    return undefined;
+  }
+  if (names.includes(personaId)) return undefined;
+  return names.find((name) => name.toLowerCase() === personaId.toLowerCase());
+}
+
 export function discoverMindStonePersonas(personasDir: string): MindStonePersonaSummary[] {
   if (!existsSync(personasDir)) return [];
   const summaries: MindStonePersonaSummary[] = [];
@@ -161,7 +179,7 @@ export function discoverMindStonePersonas(personasDir: string): MindStonePersona
 export function resolveMindStonePersona(params: {
   config: MindStoneConfig | undefined;
   /** The agent the turn runs as; its own persona comes before the route rules. */
-  agentId?: string;
+  agentId: string | undefined;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;
@@ -244,7 +262,7 @@ export function loadRoutePersonaContextById(params: {
 export function resolveRoutePersonaContext(params: {
   config: MindStoneConfig | undefined;
   paths?: MindStoneRuntimePaths;
-  agentId?: string;
+  agentId: string | undefined;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;

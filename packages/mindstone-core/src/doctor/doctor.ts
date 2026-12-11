@@ -12,7 +12,7 @@ import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
-import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
+import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
@@ -1198,18 +1198,20 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // closed (no skills, no knowledge bases). Only when an agent sets one.
   {
     const withPersona = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
-      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "persona") && (agent as { persona?: unknown }).persona !== null && (agent as { persona?: unknown }).persona !== undefined);
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "persona") && (agent as { persona?: unknown }).persona !== null && (agent as { persona?: unknown }).persona !== undefined && (agent as { persona?: unknown }).persona !== "");
     if (withPersona.length) {
       const personasDir = personasDirFromConfig(config, paths);
       const bad = withPersona.flatMap(([id, agent]) => {
         const value = (agent as { persona?: unknown }).persona;
         if (typeof value !== "string") return [`agents.${id}.persona is not a persona id`];
-        if (!value.trim()) return [];
+        if (!value.trim()) return [`agents.${id}.persona is only spaces (use null or "" for no persona)`];
         const loaded = loadMindStonePersona(personasDir, value);
-        return loaded.ok ? [] : [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} doesn't load: ${loaded.error}`];
+        if (!loaded.ok) return [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} doesn't load: ${loaded.error}`];
+        const onDisk = personaFolderCaseMismatch(personasDir, value);
+        return onDisk ? [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} differs in letter case from its folder "${onDisk}"`] : [];
       });
       if (bad.length) {
-        check(checks, "warn", "agents.persona", "Agents' own personas load", `${bad.join(" · ")}. Such an agent answers with no skills and no knowledge bases until it is fixed: create the persona or change agents.<id>.persona`);
+        check(checks, "warn", "agents.persona", "Agents' own personas load", `${bad.join(" · ")}. An agent whose persona doesn't load answers with no skills and no knowledge bases until it is fixed: change or clear agents.<id>.persona. A persona can't be created under an id the config already uses; if you add that folder by hand, the agent answers with it at once`);
       } else {
         check(checks, "pass", "agents.persona", "Agents' own personas load", withPersona.map(([id, agent]) => `${id}: ${String((agent as { persona?: unknown }).persona)}`).join(", "));
       }

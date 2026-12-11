@@ -152,7 +152,7 @@ function capList(own: string[] | undefined, cap: string[] | undefined): string[]
 }
 
 /**
- * A delegated child's components when its agent has a persona of its own (#534, Q-A11): that
+ * A delegated child's components when its agent has a persona of its own (#534): that
  * persona's skills and knowledge bases, never more than the asking turn had.
  * - Skills and global KBs: the child persona's list narrowed to the parent's (absent: everything).
  * - A workflow step's KB list on the parent turn narrows the child too.

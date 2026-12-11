@@ -8,7 +8,8 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
  * stay as setup has always allowed them (the setup wizard takes the agent id as typed).
  * - `routing.defaultAgentId`: setup's IDENTITY.md and USER.md go to `agents/<id>/` when the agent sets no file of its own.
  * - each key of `agents`: the identity-formation check reads `agents/<id>/IDENTITY.md` the same way.
- * - `agents.<id>.persona` (#534): `<personas folder>/<id>/`. Null means none and is allowed.
+ * - `agents.<id>.persona` (#534): `<personas folder>/<id>/`. Null or "" means none and is allowed; a value of
+ *   spaces only is refused (it reads as none at run time, so it is never what was meant).
  * - `personas.active` and `personas.routes[].personaId`: `<personas folder>/<id>/`.
  * - `workflows.active` and `workflows.routes[].workflowId`: `<workflows folder>/<id>/workflow.json`.
  */
@@ -55,9 +56,13 @@ export function configIdIssues(config: unknown, before?: unknown): string[] {
     for (const [key, agent] of Object.entries(c.agents as Record<string, unknown>)) {
       if (!agent || typeof agent !== "object" || Array.isArray(agent) || !Object.hasOwn(agent, "persona")) continue;
       const value = (agent as { persona?: unknown }).persona;
-      if (value === null) continue;
+      if (value === null || value === "") continue;
       const before = (had as Record<string, unknown>)[key];
       const previous = before && typeof before === "object" && !Array.isArray(before) ? (before as { persona?: unknown }).persona : undefined;
+      if (typeof value === "string" && !value.trim()) {
+        if (checkAll || value !== previous) issues.push(`agents.${key}.persona is only spaces: use null or "" for no persona`);
+        continue;
+      }
       one(`agents.${key}.persona`, value, (kept) => kept === previous);
     }
   }

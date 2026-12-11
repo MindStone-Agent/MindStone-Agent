@@ -253,6 +253,7 @@ import {
   resolveTurnComponents,
   capTurnComponents,
   agentPersonaId,
+  personaFolderCaseMismatch,
   type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
@@ -821,7 +822,7 @@ async function runDelegateChild(input: {
       config: parent.config,
       configPath: parent.configPath,
       // The child's agent's own persona answers it, with that persona's skills and knowledge bases
-      // capped at the asking turn's (#534, Q-A11). An agent with no persona of its own answers with the
+      // capped at the asking turn's (#534). An agent with no persona of its own answers with the
       // asking turn's persona (a persona that failed to load fails the child closed too), with exactly
       // its parent's skills and knowledge bases.
       ...(childPersonaId
@@ -7194,6 +7195,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const personasDir = personasDirFromConfig(current);
         const personaErrors = agentPersonaErrors(current.agents, merged, (personaId) => {
           const loaded = loadMindStonePersona(personasDir, personaId);
+          // The folder's own name, letter case included, so macOS and Linux read the same persona.
+          const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
+          if (onDisk) return `the persona's folder is named "${onDisk}"; use that id, with the same letter case`;
           if (loaded.ok) return undefined;
           // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
           return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))

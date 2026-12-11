@@ -2,9 +2,11 @@
 # An agent's own persona and its delegation switches (#534, #417 item 3): agents.<id>.persona and
 # agents.<id>.delegation.{askable, mayAsk, askSelf}, on the pi-session route with a stub model.
 #   P1      each agent answers with its own persona; the reply metadata names it ("agent:<id>")
+#   P2      the in-process chat path (`mindstone chat`, the TUI, runMindStone) answers with it too
 #   PR1-PR8 the persona order: request-named > workflow step > agent persona > route rules > personas.active,
 #           one case per adjacent pair; an agent persona that doesn't load fails closed (no fallback);
-#           a persona set under routing.defaultAgentId's key answers a Console turn addressed as default
+#           a persona set under routing.defaultAgentId's key answers a Console turn addressed as default (PR8)
+#           and one under `default` answers a turn addressed by routing.defaultAgentId (PR9)
 #   W1      with no workflow configured, the agent's persona's workflows are the candidates
 #   D1-D5   askable false hides an agent from the others' delegate enum (and naming it is refused); mayAsk
 #           narrows; the switches never widen routing.delegation.agents; they apply on non-owner turns; a
@@ -13,8 +15,11 @@
 #           listing rule; askable false doesn't remove self; a non-owner turn with nonOwner off gets no self
 #   C1-C8   a delegated child answers with its own agent's persona and that persona's skills, capped at the
 #           parent turn's skills, knowledge bases (global and private), tools, recall and audience; an agent
-#           with no persona of its own answers with its parent's persona and components, as before
-#   V1-V4, A1-A3, R1-R2  validation, the admin API (free keys, nothing else loosened) and the doctor lines
+#           with no persona of its own answers with its parent's persona and components, as before; C9-C11: a
+#           parent's workflow-step KB list, another persona's private KBs and a child persona with no lists
+#   G1      an id an agent names counts as in use: a persona can't be created under it (the #105 guard)
+#   V1-V5, A1-A3, R1-R2  validation (incl. spaces-only and a letter-case variant), the admin API (free keys,
+#           nothing else loosened) and the doctor lines
 # AG3_CONTINUE=1 reports every failing check instead of stopping at the first (the base-vs-new run).
 # AG3_FINGERPRINT_OUT=<file> runs only a scenario with none of the new fields and writes every model
 # request (messages and tools), normalized, to <file>, for a byte-for-byte comparison with another build;
@@ -41,7 +46,7 @@ echo "== Agent persona and delegation smoke test =="
 if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 export STUB_OPENAI_RECORD="${TEMP_RUNTIME}/stub.jsonl"
-export STUB_OPENAI_SENTINELS="PERSONA-PP,PERSONA-PQ,PERSONA-PALL,PERSONA-PBETA,PERSONA-PRULE,PERSONA-PACTIVE,PERSONA-PWF,PERSONA-PREQ,PERSONA-PAGENTWF,PERSONA-PWF2,The alpha-skill sentinel,The beta-skill sentinel,The gamma-skill sentinel,KBA-7301,KBB-7302,QPRIV-7305"
+export STUB_OPENAI_SENTINELS="PERSONA-PP,PERSONA-PQ,PERSONA-PALL,PERSONA-PBETA,PERSONA-PRULE,PERSONA-PACTIVE,PERSONA-PWF,PERSONA-PREQ,PERSONA-PAGENTWF,PERSONA-PSTEPTWO,The alpha-skill sentinel,The beta-skill sentinel,The gamma-skill sentinel,KBA-7301,KBB-7302,QPRIV-7305,PERSONA-PTWO,P2PRIV-7306"
 if [[ -n "${AG3_FINGERPRINT_OUT:-}" ]]; then export STUB_OPENAI_BODIES="${TEMP_RUNTIME}/bodies.jsonl"; : >"${STUB_OPENAI_BODIES}"; fi
 : >"${STUB_OPENAI_RECORD}"
 node scripts/stub-openai-tool-turns.mjs >"${TEMP_RUNTIME}/stub.json" &
@@ -69,7 +74,8 @@ c["agents"] = {
     "helper": {"id": "helper", "defaultModel": "stub/m1", "description": "Answers delegated questions"},
     "third": {"id": "third", "defaultModel": "stub/m1", "description": "A third agent"},
 }
-c["memory"] = {**c.get("memory", {}), "autoRecall": True, "skipped": True}
+# Room for every knowledge-base hit: earlier conversations that quote the same question must not crowd them out.
+c["memory"] = {**c.get("memory", {}), "autoRecall": True, "skipped": True, "recall": {"maxResults": 100}}
 c.pop("personas", None)
 c.pop("workflows", None)
 c["workspace"] = {"root": str(root / "work")}
@@ -99,8 +105,9 @@ persona("prule", "PERSONA-PRULE")
 persona("pactive", "PERSONA-PACTIVE")
 persona("pwf", "PERSONA-PWF")
 persona("preq", "PERSONA-PREQ")
-persona("pwf2", "PERSONA-PWF2")
+persona("pwf2", "PERSONA-PSTEPTWO")
 persona("pagentwf", "PERSONA-PAGENTWF", workflows=["agent-wf"])
+persona("pp2", "PERSONA-PTWO")
 
 def kb(base, kb_id, fact):
     write(base / kb_id / "kb.json", json.dumps({"name": kb_id, "version": "0.1.0"}))
@@ -109,15 +116,18 @@ def kb(base, kb_id, fact):
 kb(data / "knowledgebases", "kb-a", "KBA-7301")
 kb(data / "knowledgebases", "kb-b", "KBB-7302")
 kb(data / "personas" / "pq" / "knowledgebases", "qnotes", "QPRIV-7305")
+kb(data / "personas" / "pp2" / "knowledgebases", "p2notes", "P2PRIV-7306")
 
 def workflow(wid, steps):
     write(data / "workflows" / wid / "workflow.json", json.dumps({"name": wid, "version": "0.1.0", "steps": steps}))
 
 workflow("wf-step", [{"id": "to-pwf", "kind": "route", "when": {"messagePrefix": "Q-ECHO pr"}, "personaId": "pwf"}])
 workflow("agent-wf", [{"id": "to-pwf2", "kind": "route", "when": {"messagePrefix": "Q-ECHO w1"}, "personaId": "pwf2"}])
+workflow("wf-kb", [{"id": "kb-step", "kind": "route", "when": {"messagePrefix": "M-CALL"}, "personaId": "pall", "knowledgebases": ["kb-a"]}])
 PY
 for kb_id in kb-a kb-b; do ./scripts/mindstone kb ingest "${kb_id}" --json >/dev/null; done
 ./scripts/mindstone kb ingest --persona pq qnotes --json >/dev/null
+./scripts/mindstone kb ingest --persona pp2 p2notes --json >/dev/null
 [[ -f "${TEMP_RUNTIME}/mindstone/personas/pq/knowledgebases/qnotes/index.json" ]] || fail "setup: the private KB was not indexed"
 
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
@@ -127,6 +137,7 @@ curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "setup: th
 
 BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail "agent persona and delegation checks (see above)"
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const continueMode = process.env.AG3_CONTINUE === "1";
 const failed = [];
@@ -171,7 +182,7 @@ async function adminPatch(section, body) {
   return { status: res.status, body: await res.json().catch(() => ({})) };
 }
 const transcripts = () => fs.readdirSync(`${root}/mindstone/transcripts`).flatMap((name) => fs.readFileSync(`${root}/mindstone/transcripts/${name}`, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)));
-const assistantEntry = (conversation, agentId, child) => transcripts().filter((e) => e.role === "assistant" && e.agentId === agentId && typeof e.sessionKey === "string" && e.sessionKey.includes(conversation) && e.sessionKey.includes(":mindstone-delegate:") === child).at(-1);
+const assistantEntry = (conversation, agentId, child) => transcripts().filter((e) => e.role === "assistant" && e.agentId === agentId && typeof e.sessionKey === "string" && e.sessionKey.split(":").includes(conversation) && e.sessionKey.includes(":mindstone-delegate:") === child).at(-1);
 const delegateCall = (agent, task) => `M-CALL delegate ${JSON.stringify({ agent, task })}`;
 const QUESTION = "Which reference code applies for this collection?";
 const ALL_SKILLS = ["The alpha-skill sentinel", "The beta-skill sentinel", "The gamma-skill sentinel"];
@@ -218,6 +229,15 @@ check("P1", has(first("Q-ECHO p1 helper"), "PERSONA-PQ") && !has(first("Q-ECHO p
 const p1Entry = assistantEntry("p1b", "helper", false);
 check("P1", p1Entry?.metadata?.personaContext?.personaId === "pq" && p1Entry?.metadata?.personaContext?.reason === "agent:helper", "helper's reply metadata should name pq, activated via agent:helper: " + JSON.stringify(p1Entry?.metadata?.personaContext && { ...p1Entry.metadata.personaContext, promptText: undefined }));
 
+// ---- P2: the in-process chat path (mindstone chat, the TUI, runMindStone) answers with the agent's persona.
+reset((c) => { c.agents.helper.persona = "pq"; });
+try {
+  execFileSync("./scripts/mindstone", ["chat", "--once", "Q-ECHO p2 cli", "--agent", "helper", "--json"], { stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+} catch (error) {
+  console.error("P2: mindstone chat failed: " + String(error?.stderr ?? error).slice(0, 300));
+}
+check("P2", has(first("Q-ECHO p2 cli"), "PERSONA-PQ"), "the CLI chat turn as helper should answer with pq: " + JSON.stringify(first("Q-ECHO p2 cli")?.sentinels));
+
 // ---- PR1: a persona the request names beats a workflow step.
 reset((c) => { c.agents.default.persona = "pp"; c.workflows = { active: "wf-step" }; });
 const pr1 = await appRun("default", { input: "Q-ECHO pr1 request", personaId: "preq" });
@@ -245,15 +265,19 @@ reset((c) => { c.agents.helper.persona = "no-such-persona"; c.personas = { activ
 await chat("admin", "pr7", "Q-ECHO pr7 broken", "mindstone/helper");
 const pr7 = first("Q-ECHO pr7 broken");
 check("PR7", Boolean(pr7) && !has(pr7, "PERSONA-PRULE") && !has(pr7, "PERSONA-PACTIVE") && ALL_SKILLS.every((s) => !has(pr7, s)), "a broken agent persona should fail closed, with no rule's persona and no skills: " + JSON.stringify(pr7?.sentinels));
-check("PR7", transcripts().some((e) => e.metadata?.event === "persona_load_failed" && e.metadata?.personaId === "no-such-persona" && e.sessionKey?.includes("pr7")), "the failed load should be recorded");
+check("PR7", transcripts().some((e) => e.metadata?.event === "persona_load_failed" && e.metadata?.personaId === "no-such-persona" && e.sessionKey?.split(":").includes("pr7")), "the failed load should be recorded");
 // ---- PR8: a persona set under routing.defaultAgentId's key answers a Console turn addressed as default.
 reset((c) => { c.routing.defaultAgentId = "main"; const d = c.agents.default; delete c.agents.default; c.agents.main = { ...d, id: "main", persona: "pbeta" }; });
 await chat("admin", "pr8", "Q-ECHO pr8 alias");
 check("PR8", has(first("Q-ECHO pr8 alias"), "PERSONA-PBETA"), "a persona under the defaultAgentId key should answer mindstone/default: " + JSON.stringify(first("Q-ECHO pr8 alias")?.sentinels));
+// ---- PR9: the alias the other way: a persona under `default` answers a turn addressed by routing.defaultAgentId.
+reset((c) => { c.routing.defaultAgentId = "main"; c.agents.default.persona = "pbeta"; });
+await chat("admin", "pr9", "Q-ECHO pr9 alias", "mindstone/main");
+check("PR9", has(first("Q-ECHO pr9 alias"), "PERSONA-PBETA"), "a persona under the default key should answer mindstone/main: " + JSON.stringify(first("Q-ECHO pr9 alias")?.sentinels));
 // ---- W1: the agent's persona's workflows are the candidates when none is configured.
 reset((c) => { c.agents.helper.persona = "pagentwf"; });
 await chat("admin", "w1", "Q-ECHO w1 agent workflow", "mindstone/helper");
-check("W1", has(first("Q-ECHO w1 agent workflow"), "PERSONA-PWF2") && !has(first("Q-ECHO w1 agent workflow"), "PERSONA-PAGENTWF"), "the agent persona's workflow step should route the turn: " + JSON.stringify(first("Q-ECHO w1 agent workflow")?.sentinels));
+check("W1", has(first("Q-ECHO w1 agent workflow"), "PERSONA-PSTEPTWO") && !has(first("Q-ECHO w1 agent workflow"), "PERSONA-PAGENTWF"), "the agent persona's workflow step should route the turn: " + JSON.stringify(first("Q-ECHO w1 agent workflow")?.sentinels));
 
 // ---- D1: askable false hides an agent from every other agent's delegate enum.
 reset((c) => { c.agents.helper.delegation = { askable: false }; });
@@ -308,11 +332,11 @@ check("S5", Boolean(first("Q-ECHO s5 user")) && !first("Q-ECHO s5 user").tools.i
 
 // ---- C1, C3, C4, C5: A (persona pp) delegates to B (persona pq).
 reset((c) => { c.agents.default.persona = "pp"; c.agents.helper.persona = "pq"; });
-await chat("admin", "c1", delegateCall("helper", `C-ECHO c1 ${QUESTION}`));
+await chat("admin", "cx1", delegateCall("helper", `C-ECHO c1 ${QUESTION}`));
 const c1Parent = first(delegateCall("helper", `C-ECHO c1 ${QUESTION}`));
 const c1Child = first(`C-ECHO c1 ${QUESTION}`);
 check("C1", has(c1Child, "PERSONA-PQ") && !has(c1Child, "PERSONA-PP"), "the child should answer with its own agent's persona pq: " + JSON.stringify(c1Child?.sentinels));
-const c1Entry = assistantEntry("c1", "helper", true);
+const c1Entry = assistantEntry("cx1", "helper", true);
 check("C1", c1Entry?.metadata?.personaContext?.personaId === "pq" && c1Entry?.metadata?.personaContext?.reason === "agent:helper", "the child's reply metadata should name pq: " + JSON.stringify(c1Entry?.metadata?.personaContext?.personaId));
 check("C3", has(c1Child, "The alpha-skill sentinel") && !has(c1Child, "The beta-skill sentinel"), "the child should keep only the skills its parent had (alpha): " + JSON.stringify(c1Child?.sentinels));
 check("C4", has(c1Parent, "KBA-7301") && !has(c1Parent, "KBB-7302"), "control: the parent should recall kb-a only: " + JSON.stringify(c1Parent?.sentinels));
@@ -320,44 +344,80 @@ check("C4", has(c1Child, "KBA-7301") && !has(c1Child, "KBB-7302"), "the child sh
 check("C5", !has(c1Child, "QPRIV-7305"), "the child should not get its persona's private KB, which its parent couldn't reach: " + JSON.stringify(c1Child?.sentinels));
 check("C6", Boolean(c1Child) && c1Child.tools.every((tool) => c1Parent.tools.includes(tool)) && !c1Child.tools.includes("delegate"), "an owner's child should have no tool its parent lacked: " + JSON.stringify({ parent: c1Parent?.tools, child: c1Child?.tools }));
 // Controls: helper answering directly has both global KBs and its private one.
-await chat("admin", "c5direct", `Q-ECHO c5 ${QUESTION}`, "mindstone/helper");
+await chat("admin", "cx5direct", `Q-ECHO c5 ${QUESTION}`, "mindstone/helper");
 const direct = first(`Q-ECHO c5 ${QUESTION}`);
 check("C4", has(direct, "KBA-7301") && has(direct, "KBB-7302"), "control: pq's own turn recalls both global KBs: " + JSON.stringify(direct?.sentinels));
 check("C5", has(direct, "QPRIV-7305"), "control: pq's own turn recalls its private KB: " + JSON.stringify(direct?.sentinels));
 // The same persona on both sides: the parent reached pq's private KB, so the child may too.
 reset((c) => { c.agents.default.persona = "pq"; c.agents.helper.persona = "pq"; });
-await chat("admin", "c5same", delegateCall("helper", `C-ECHO c5same ${QUESTION}`));
+await chat("admin", "cx5same", delegateCall("helper", `C-ECHO c5same ${QUESTION}`));
 check("C5", has(first(`C-ECHO c5same ${QUESTION}`), "QPRIV-7305"), "a child on its parent's own persona keeps that persona's private KB: " + JSON.stringify(first(`C-ECHO c5same ${QUESTION}`)?.sentinels));
 // ---- C2: a parent with every skill; the child has exactly its persona's skills.
 reset((c) => { c.agents.default.persona = "pall"; c.agents.helper.persona = "pbeta"; });
-await chat("admin", "c2", delegateCall("helper", "C-ECHO c2 skills"));
+await chat("admin", "cx2", delegateCall("helper", "C-ECHO c2 skills"));
 const c2Parent = first(delegateCall("helper", "C-ECHO c2 skills"));
 const c2Child = first("C-ECHO c2 skills");
 check("C2", ALL_SKILLS.every((s) => has(c2Parent, s)), "control: the parent (pall) should have every skill: " + JSON.stringify(c2Parent?.sentinels));
 check("C2", has(c2Child, "PERSONA-PBETA") && has(c2Child, "The beta-skill sentinel") && !has(c2Child, "The alpha-skill sentinel") && !has(c2Child, "The gamma-skill sentinel"), "the child should have exactly its persona's skill (beta): " + JSON.stringify(c2Child?.sentinels));
-const c2Entry = assistantEntry("c2", "helper", true);
+const c2Entry = assistantEntry("cx2", "helper", true);
 check("C2", c2Entry?.metadata?.personaComponents?.personaId === "pbeta" && sameList(c2Entry?.metadata?.personaComponents?.skills, ["beta-skill"]), "the child's reply metadata should name pbeta and its skills: " + JSON.stringify(c2Entry?.metadata?.personaComponents));
 // ---- C6: a non-owner parent's child keeps the non-owner audience, even on its own persona.
 reset((c) => { c.agents.default.persona = "pp"; c.agents.helper.persona = "pq"; c.routing.delegation = { nonOwner: true, agents: ["helper"] }; });
-await chat("user", "c6", delegateCall("helper", `C-ECHO c6 ${QUESTION}`));
+await chat("user", "cx6", delegateCall("helper", `C-ECHO c6 ${QUESTION}`));
 const c6Parent = first(delegateCall("helper", `C-ECHO c6 ${QUESTION}`));
 const c6Child = first(`C-ECHO c6 ${QUESTION}`);
 check("C6", Boolean(c6Parent) && Boolean(c6Child) && has(c6Child, "PERSONA-PQ"), "control: the non-owner's child should run as pq: " + JSON.stringify(c6Child?.sentinels));
 check("C6", Boolean(c6Child) && c6Child.tools.every((tool) => c6Parent.tools.includes(tool)) && !c6Child.tools.includes("read"), "a non-owner's child should have no tool its parent lacked: " + JSON.stringify({ parent: c6Parent?.tools, child: c6Child?.tools }));
 check("C6", Boolean(c6Child) && !has(c6Child, "KBA-7301") && !has(c6Child, "KBB-7302") && !has(c6Child, "QPRIV-7305"), "a non-owner's child should recall nothing, as its parent can't: " + JSON.stringify(c6Child?.sentinels));
-check("C6", transcripts().some((e) => e.role === "assistant" && e.agentId === "helper" && e.sessionKey?.includes(":mindstone-delegate:") && e.sessionKey.includes("c6") && e.sessionKey.includes("non-owner%3A")), "the non-owner's child session should sit inside the non-owner's key");
+check("C6", transcripts().some((e) => e.role === "assistant" && e.agentId === "helper" && e.sessionKey?.includes(":mindstone-delegate:") && e.sessionKey.split(":").includes("cx6") && e.sessionKey.includes("non-owner%3A")), "the non-owner's child session should sit inside the non-owner's key");
 // ---- C7: an agent with no persona of its own answers with its parent's persona and components.
 reset((c) => { c.agents.default.persona = "pp"; });
-await chat("admin", "c7", delegateCall("helper", `C-ECHO c7 ${QUESTION}`));
+await chat("admin", "cx7", delegateCall("helper", `C-ECHO c7 ${QUESTION}`));
 const c7Child = first(`C-ECHO c7 ${QUESTION}`);
 check("C7", has(c7Child, "PERSONA-PP") && has(c7Child, "The alpha-skill sentinel") && !has(c7Child, "The beta-skill sentinel") && has(c7Child, "KBA-7301") && !has(c7Child, "KBB-7302"), "a child of an agent with no persona should answer as its parent's persona, with its parent's components: " + JSON.stringify(c7Child?.sentinels));
-const c7Entry = assistantEntry("c7", "helper", true);
+const c7Entry = assistantEntry("cx7", "helper", true);
 check("C7", c7Entry?.metadata?.personaContext?.personaId === "pp" && c7Entry?.metadata?.personaContext?.reason === "forced:request", "the inheriting child's metadata should name pp as before: " + JSON.stringify(c7Entry?.metadata?.personaContext?.reason));
 // ---- C8: a parent whose persona failed to load gives a child on its own persona nothing.
 reset((c) => { c.agents.default.persona = "no-such-persona"; c.agents.helper.persona = "pq"; });
-await chat("admin", "c8", delegateCall("helper", `C-ECHO c8 ${QUESTION}`));
+await chat("admin", "cx8", delegateCall("helper", `C-ECHO c8 ${QUESTION}`));
 const c8Child = first(`C-ECHO c8 ${QUESTION}`);
 check("C8", Boolean(c8Child) && has(c8Child, "PERSONA-PQ") && ALL_SKILLS.every((s) => !has(c8Child, s)) && !has(c8Child, "KBA-7301") && !has(c8Child, "KBB-7302") && !has(c8Child, "QPRIV-7305"), "a child of a parent with no skills or KBs should get none: " + JSON.stringify(c8Child?.sentinels));
+
+// ---- C9: a parent turn narrowed by a workflow step's KB list narrows the child on its own persona too.
+reset((c) => { c.workflows = { active: "wf-kb" }; c.agents.helper.persona = "pq"; });
+await chat("admin", "cx9", delegateCall("helper", `C-ECHO c9 ${QUESTION}`));
+const c9Parent = first(delegateCall("helper", `C-ECHO c9 ${QUESTION}`));
+const c9Child = first(`C-ECHO c9 ${QUESTION}`);
+check("C9", has(c9Parent, "PERSONA-PALL") && has(c9Parent, "KBA-7301") && !has(c9Parent, "KBB-7302"), "control: the workflow step should answer the parent as pall with kb-a only: " + JSON.stringify(c9Parent?.sentinels));
+check("C9", has(c9Child, "PERSONA-PQ") && has(c9Child, "KBA-7301") && !has(c9Child, "KBB-7302"), "the child should keep the parent's step KB list (kb-a only): " + JSON.stringify(c9Child?.sentinels));
+// ---- C10: a parent that searched another persona's private KBs gives the child none of its own persona's.
+reset((c) => { c.agents.default.persona = "pp2"; c.agents.helper.persona = "pq"; });
+await chat("admin", "cx10", delegateCall("helper", `C-ECHO c10 ${QUESTION}`));
+const c10Parent = first(delegateCall("helper", `C-ECHO c10 ${QUESTION}`));
+const c10Child = first(`C-ECHO c10 ${QUESTION}`);
+check("C10", has(c10Parent, "P2PRIV-7306"), "control: the parent (pp2) should recall its own private KB: " + JSON.stringify(c10Parent?.sentinels));
+check("C10", Boolean(c10Child) && has(c10Child, "PERSONA-PQ") && !has(c10Child, "QPRIV-7305") && !has(c10Child, "P2PRIV-7306"), "the child should get neither persona's private KB: " + JSON.stringify(c10Child?.sentinels));
+// ---- C11: a child persona with no lists of its own is capped by the parent's lists.
+reset((c) => { c.agents.default.persona = "pp"; c.agents.helper.persona = "pall"; });
+await chat("admin", "cx11", delegateCall("helper", `C-ECHO c11 ${QUESTION}`));
+const c11Child = first(`C-ECHO c11 ${QUESTION}`);
+check("C11", has(c11Child, "PERSONA-PALL") && has(c11Child, "The alpha-skill sentinel") && !has(c11Child, "The beta-skill sentinel") && !has(c11Child, "The gamma-skill sentinel") && has(c11Child, "KBA-7301") && !has(c11Child, "KBB-7302"), "a child persona with no lists should get only the parent's (alpha, kb-a): " + JSON.stringify(c11Child?.sentinels));
+
+// ---- G1: an id an agent names counts as in use (#105): a persona can't be created under it.
+reset((c) => { c.agents.helper.persona = "ghost"; c.personas = { active: "ghost-active" }; });
+const createPersona = async (id) => {
+  const res = await fetch(`${process.env.BASE}/admin/personas`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json", "x-mindstone-admin-token": process.env.AG3_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin" },
+    body: JSON.stringify({ id, name: id, personaMarkdown: "# x\n\nA persona." }),
+  });
+  return { status: res.status, body: await res.json().catch(() => ({})) };
+};
+let created = await createPersona("ghost-active");
+check("G1", created.status === 409 && JSON.stringify(created.body).includes("persona_referenced"), "control: an id personas.active names is refused: " + created.status + " " + JSON.stringify(created.body).slice(0, 200));
+created = await createPersona("ghost");
+check("G1", created.status === 409 && JSON.stringify(created.body).includes("persona_referenced"), "an id an agent's persona names should be refused like personas.active's: " + created.status + " " + JSON.stringify(created.body).slice(0, 200));
+check("G1", !fs.existsSync(`${root}/mindstone/personas/ghost`), "no persona folder should be made under the agent's id");
 
 // ---- V1-V3: validateMindStoneConfig.
 const { validateMindStoneConfig, getMindStoneDoctorReport } = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
@@ -365,6 +425,8 @@ const withAgents = (change) => { const c = structuredClone(original); change(c);
 const issuesOf = (config, before) => validateMindStoneConfig(config, before === undefined ? {} : { before });
 check("V1", issuesOf(withAgents((c) => { c.agents.helper.persona = "../pq"; })).some((i) => i.startsWith("agents.helper.persona")), "a persona that isn't one folder name should be refused");
 check("V1", issuesOf(withAgents((c) => { c.agents.helper.persona = 5; })).some((i) => i.startsWith("agents.helper.persona")), "a persona that isn't a string should be refused");
+check("V1", issuesOf(withAgents((c) => { c.agents.helper.persona = "   "; })).some((i) => i.startsWith("agents.helper.persona is only spaces")), "a persona of spaces only should be refused");
+check("V1", issuesOf(withAgents((c) => { c.agents.helper.persona = ""; c.agents.third.persona = null; })).length === 0, "control: an empty string and null both mean no persona");
 check("V1", issuesOf(withAgents((c) => { c.agents.helper.persona = null; c.agents.default.persona = "pq"; })).length === 0, "control: null and a persona id are valid: " + JSON.stringify(issuesOf(withAgents((c) => { c.agents.helper.persona = null; c.agents.default.persona = "pq"; }))));
 check("V2", issuesOf(withAgents((c) => { c.agents.default.delegation = { mayAsk: ["helper", "nobody"] }; })).some((i) => i.includes("mayAsk names an agent that isn't configured") && i.includes("nobody")), "mayAsk naming an unknown agent should be refused");
 check("V2", issuesOf(withAgents((c) => { c.agents.default.delegation = { mayAsk: ["helper", "default"] }; })).length === 0, "control: mayAsk naming configured agents is valid");
@@ -387,6 +449,14 @@ r = await adminPatch("agents", { helper: { delegation: { askable: false, mayAsk:
 check("A2", r.status === 200 && readConfig().agents.helper.delegation?.askSelf === true, "the delegation switches should not need advanced settings: " + r.status + " " + JSON.stringify(r.body).slice(0, 300));
 r = await adminPatch("agents", { helper: { delegation: { mayAsk: ["nobody"] } } });
 check("V4", r.status === 422, "mayAsk naming an unknown agent should be refused by the admin API: " + r.status);
+// ---- V5: the id must be the persona folder's own name, letter case included (macOS and Linux agree).
+const { personaFolderCaseMismatch } = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
+const personasDir = `${root}/mindstone/personas`;
+check("V5", personaFolderCaseMismatch(personasDir, "PQ") === "pq" && personaFolderCaseMismatch(personasDir, "pq") === undefined && personaFolderCaseMismatch(personasDir, "nope") === undefined, "the case check should name the folder for PQ and nothing for pq or a missing id");
+r = await adminPatch("agents", { helper: { persona: "PQ" } });
+check("V5", r.status === 422 && JSON.stringify(r.body).includes("agents.helper.persona"), "a letter-case variant of a persona id should be refused: " + r.status + " " + JSON.stringify(r.body).slice(0, 200));
+r = await adminPatch("agents", { helper: { persona: "" } });
+check("V5", r.status === 200, "control: clearing with an empty string is free: " + r.status + " " + JSON.stringify(r.body).slice(0, 200));
 r = await adminPatch("agents", { helper: { somethingNew: true } });
 check("A3", r.status === 403, "another agents key should still need advanced settings: " + r.status + " " + JSON.stringify(r.body).slice(0, 200));
 r = await adminPatch("agents", { helper: { delegation: { askable: true, unknownSwitch: true } } });

@@ -30,8 +30,8 @@ export type MindStoneAgentConfig = {
    * The agent's own persona (#534): the id of a persona folder. It answers this agent's turns
    * unless the request names a persona or a workflow step routes to one, and it comes before
    * `personas.routes` and `personas.active`, which apply only to agents with no persona of their
-   * own. Unset, null or blank: none. A persona that doesn't load fails the turn closed (no skills,
-   * no knowledge bases), as a route rule's does.
+   * own. Unset, null or "": none (spaces only is refused). A persona that doesn't load fails the turn
+   * closed (no skills, no knowledge bases), as a route rule's does.
    */
   persona?: string | null;
   /** This agent's delegation switches (#534), on top of `routing.delegation`. */
@@ -45,7 +45,7 @@ export type MindStoneAgentConfig = {
  * audience and gets nothing new.
  */
 export type MindStoneAgentDelegationConfig = {
-  /** Other agents may name this one in their `delegate` tool. On unless false. */
+  /** Other agents may name this one in their `delegate` tool. On when true or unset; any other value hides it (fails closed). */
   askable?: boolean;
   /** The other agents this one may name: "all" (the default) or a list of agent ids. */
   mayAsk?: "all" | string[];

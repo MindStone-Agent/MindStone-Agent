@@ -125,7 +125,7 @@ export function loadMindStoneWorkflow(workflowsDir: string, workflowId: string):
 
 /**
  * Persona ids (as written, and lowercased) the config already puts to use: `personas.active`, a persona
- * route rule, or a workflow step (its persona, or a gate on one being
+ * route rule, an agent's own persona (`agents.<id>.persona`, #534), or a workflow step (its persona, or a gate on one being
  * loadable). Approving a persona the agent proposed under one of these ids
  * would make it answer with no switch, so the approval is refused (#105
  * review).
@@ -139,6 +139,10 @@ export function referencedPersonaIds(config: MindStoneConfig | undefined, paths?
   };
   add(config?.personas?.active);
   for (const rule of Array.isArray(config?.personas?.routes) ? config.personas.routes : []) add(rule?.personaId);
+  // An agent's own persona (#534) answers that agent's turns as soon as its folder exists.
+  for (const agent of config?.agents && typeof config.agents === "object" ? Object.values(config.agents) : []) {
+    if (agent && typeof agent === "object" && !Array.isArray(agent)) add((agent as { persona?: unknown }).persona);
+  }
   const workflowsDir = workflowsDirFromConfig(config, paths);
   if (existsSync(workflowsDir)) {
     for (const entry of readdirSync(workflowsDir, { withFileTypes: true })) {
@@ -179,7 +183,7 @@ export function discoverMindStoneWorkflows(workflowsDir: string): MindStoneWorkf
 
 export type WorkflowTurnInput = {
   /** The agent the turn runs as: with no workflow configured, its own persona's workflows are the candidates (#534). */
-  agentId?: string;
+  agentId: string | undefined;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;

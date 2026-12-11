@@ -36,8 +36,8 @@ export function agentSetting<K extends keyof MindStoneAgentConfig>(config: MindS
 const UNLOADABLE_PERSONA_ID = "(not a persona id)";
 
 /**
- * The agent's own persona id (`agents.<id>.persona`), or undefined when it has none: unset, null or
- * blank. Any other value that isn't a string (a hand-edited config) yields an id that can't load, so
+ * The agent's own persona id (`agents.<id>.persona`), or undefined when it has none: unset, null or ""
+ * (a value of spaces only, which validation refuses, reads as none too). Any other value that isn't a string (a hand-edited config) yields an id that can't load, so
  * the turn fails closed (no skills, no knowledge bases) instead of answering with everything.
  */
 export function agentPersonaId(config: MindStoneConfig | undefined, agentId: string | undefined): string | undefined {
@@ -92,7 +92,9 @@ export function agentDelegationIssues(config: unknown, before?: unknown): string
       if (!Array.isArray(mayAsk) || !mayAsk.every((entry) => typeof entry === "string")) {
         issues.push(`agents.${id}.delegation.mayAsk must be "all" or a list of agent ids`);
       } else if (mayAsk.some((entry) => !agentIds.has(entry))) {
-        issues.push(`agents.${id}.delegation.mayAsk names an agent that isn't configured: ${(mayAsk as string[]).filter((entry) => !agentIds.has(entry)).map((entry) => JSON.stringify(entry.slice(0, 64))).join(", ")}`);
+        const unknown = (mayAsk as string[]).filter((entry) => !agentIds.has(entry));
+        const named = unknown.slice(0, 5).map((entry) => JSON.stringify(entry.slice(0, 64))).join(", ");
+        issues.push(`agents.${id}.delegation.mayAsk names an agent that isn't configured: ${named}${unknown.length > 5 ? ` and ${unknown.length - 5} more` : ""}`);
       }
     }
   }

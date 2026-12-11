@@ -136,12 +136,15 @@ The order for a turn, first match wins:
 5. `personas.active`.
 
 So route rules and `personas.active` apply only to agents with no persona of
-their own. Unset, `null` or blank means none. A persona that doesn't load fails
+their own. Unset, `null` or `""` means none; a value of spaces only is
+refused (the admin API and `mindstone doctor` say so). A persona that doesn't load fails
 the turn closed (no skills and no knowledge bases, and a `persona_load_failed`
 event), as a route rule's does: it never falls back to a rule. With no workflow
 configured, the agent's persona's own workflows are the candidates, as with
 any answering persona. The reply records the persona as activated via
-`agent:<id>`. `default` and `routing.defaultAgentId` name the same agent, so a
+`agent:<id>`. The id must be the persona folder's own name, letter case
+included, so macOS and Linux read the same persona: the admin API refuses a
+case variant, and the doctor reports one. `default` and `routing.defaultAgentId` name the same agent, so a
 persona under either key answers it; when both keys set one, the agent's own
 key wins. An Admin can set it without advanced settings; the admin API refuses
 a persona that doesn't load, and `mindstone doctor` reports one in the file

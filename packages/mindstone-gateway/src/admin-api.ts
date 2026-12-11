@@ -439,8 +439,8 @@ const isNote: Check = (value) => value === undefined || (typeof value === "strin
 /** An agent's one-line description (display text): removed, or a value core's check accepts. An empty string clears it. */
 const isAgentDescription: Check = (value) => value === undefined || readAgentDescription(value).valid;
 const isId: Check = (value) => value === undefined || (typeof value === "string" && PLAIN_ID.test(value));
-/** An agent's own persona (#534): cleared (removed or null), or a persona id. */
-const isPersonaIdOrNone: Check = (value) => value === undefined || value === null || (typeof value === "string" && PLAIN_ID.test(value));
+/** An agent's own persona (#534): cleared (removed, null or ""), or a persona id. */
+const isPersonaIdOrNone: Check = (value) => value === undefined || value === null || value === "" || (typeof value === "string" && PLAIN_ID.test(value));
 /** An agent's mayAsk (#534): removed, "all", or a list of ids (validateMindStoneConfig checks they are agents). */
 const isMayAsk: Check = (value) => value === undefined || value === "all" || (Array.isArray(value) && value.length <= 256 && value.every((id) => typeof id === "string" && PLAIN_ID.test(id)));
 /** An agent's delegation block written whole as an empty object, or removed (#534). */
@@ -520,11 +520,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // variable, URL, file or directory, opens the agent to nobody and is never
   // put in a prompt. One line, bounded, no control or format characters.
   { pattern: "agents.*.description", value: isAgentDescription },
-  // An agent's own persona and its delegation switches among the configured agents (#534, PM ruling
-  // Q-A8 (i)): free for an Admin. A persona is one already on the gateway (the agents PATCH refuses one
-  // that doesn't load) and is never a path. askable and mayAsk only narrow what routing.delegation
-  // allows; askSelf (Q-A10) lets an agent ask itself for a fresh start, a child with the same audience
-  // and tools as its parent. Nothing else under agents.* is made free: these exact paths only.
+  // An agent's own persona and its delegation switches among the configured agents (#534): free for an
+  // Admin. A persona is one already on the gateway (the agents PATCH refuses one that doesn't load) and
+  // is never a path. askable and mayAsk only narrow what routing.delegation allows; askSelf lets an agent
+  // ask itself for a fresh start, a child with the same audience and tools as its parent. Nothing else
+  // under agents.* is made free: these exact paths only.
   { pattern: "agents.*.persona", value: isPersonaIdOrNone },
   { pattern: "agents.*.delegation.askable", value: isBool },
   { pattern: "agents.*.delegation.askSelf", value: isBool },
@@ -691,7 +691,7 @@ export function agentDescriptionErrors(before: unknown, after: unknown): Array<{
  * The agents' own personas a change to the agents section sets that don't load (#534), one error per
  * agent, named by path. Only a persona the change sets or alters is checked: one already in a
  * hand-edited config.json doesn't block other changes (`mindstone doctor` warns about it), and
- * clearing one (removed, null or blank) is free. `loads` says whether a persona id loads.
+ * clearing one (removed, null or "") is free; one of spaces only is left to validateMindStoneConfig, which refuses it. `loads` says whether a persona id loads.
  */
 export function agentPersonaErrors(before: unknown, after: unknown, loads: (personaId: string) => string | undefined): Array<{ path: string; error: string }> {
   const isObject = (value: unknown): value is Record<string, unknown> =>

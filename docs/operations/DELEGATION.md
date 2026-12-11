@@ -48,6 +48,7 @@ One turn of the named agent, run through the gateway's own route:
   - Private knowledge bases: only when the parent turn searched the same persona's private knowledge bases. Another persona's private knowledge bases are never reachable from the parent turn, so the child gets none.
   - A persona that doesn't load fails the child closed: no skills and no knowledge bases. So does a parent turn that had none.
   - The child's reply records the persona as activated via `agent:<id>`.
+  - Its prompt carries that persona's text and its `safety.md`, not the asking persona's. The asking turn's own persona and safety notes still apply to what the asking agent does with the reply.
 - **Persona, when the named agent has none of its own:** as before. When a persona answered the asking turn, the child answers with it too, and a persona that failed to load fails the child closed too. When none did, the child's persona is chosen as any turn's would be, from the same source and session. Either way the child has exactly its parent's skills and knowledge bases, as the parent's turn worked them out (its persona and workflow step); they are never worked out again from the task's words.
 - **Audience, tools and scope:** exactly the parent turn's. A child of a Console user's turn is a Console user's turn; a child of a tenant run keeps that run's scope. It never has a tool, memory or recall its parent turn didn't have: there is no per-agent tool setting, so a child's tools are its parent's. A persona of its own doesn't change that: personas list skills and knowledge bases, not tools, and a child's `skill_load` loads only the skills it was capped to.
 - **No delegate tool:** a child can't delegate (depth 1).
@@ -63,7 +64,7 @@ One turn of the named agent, run through the gateway's own route:
 |---|---|---|
 | `enabled` | on | `false` turns delegation off. |
 | `agents` | every other configured agent | The agents that can be named. Unset, the owner can name every configured agent except the one its turn runs as; a non-owner turn none. The agent a turn runs as (self-delegation, a fresh context) only when listed here, unless its own `askSelf` says otherwise (below). So a fresh install with only `default` has no delegate tool, and a turn with no tools is still told it has none. `default` and `routing.defaultAgentId` count as one agent, so an install whose only agent is named by `defaultAgentId` has none either. |
-| `nonOwner` | off | Non-owner and tenant turns may delegate too, to the agents in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. With no `agents`, such a turn has no delegate tool. The tool is offered even to a turn that has no other tools. A value of `agents` that isn't a list of names allows only `default`. |
+| `nonOwner` | off | Non-owner and tenant turns may delegate too, to the agents in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. With no `agents`, such a turn can only ask itself, and only when its agent's own `askSelf` is `true` (below); otherwise it has no delegate tool. The tool is offered even to a turn that has no other tools. A value of `agents` that isn't a list of names allows only `default`. |
 | `maxConcurrent` | 4 | Children running at once for one turn (1 to 16). |
 | `maxConcurrentTotal` | 8 | Children running at once across the whole gateway, whatever turn asked (1 to 64). |
 | `maxPerTurn` | 8 | Children one turn may start (1 to 64). |
@@ -85,7 +86,7 @@ A value that isn't valid fails closed: an `askable` that isn't `true` or `false`
 
 `default` and `routing.defaultAgentId` name the same agent, so switches under either key apply to it; when both keys set one, the agent's own key wins.
 
-All three, and `agents.<id>.persona`, can be changed by an Admin without advanced settings (PM ruling Q-A8 (i)).
+All three, and `agents.<id>.persona`, can be changed by an Admin without advanced settings (#534).
 
 Delegation is only on the `pi-session` route, and off with `routing.pi.noExtensions`. The tool is offered only when at least one agent can be named. The parent's `delegated` event is kept out of recall like other bookkeeping: it quotes the task.
 
