@@ -441,11 +441,14 @@ console.log("U6 ok");
 // U7: the core chat turn (the terminal and the in-process API) refuses a User agent id before anything is read or written.
 const walkU = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); if (statSync(p).isDirectory()) walkU(p, out); else out.push(`${p}:${statSync(p).size}`); } return out; };
 const treeU = () => walkU(base).sort().join("\n");
+const u7Provider = new gw.MockMindStoneProvider({});
+const u7Model = u7Provider.listModels()[0];
+if (!u7Model) F("U7", "control: the mock provider lists no model");
 for (const id of ["ua-abc1", "ua-zzz9"]) {
   const beforeTurn = treeU();
   let thrown;
   try {
-    await core.runMindStoneChatTurn({ agentId: id, sessionKey: "agent:default:main", message: "U7-MARKER", config: on, provider: new gw.MockMindStoneProvider({}) });
+    await core.runMindStoneChatTurn({ agentId: id, sessionKey: "agent:default:main", message: "U7-MARKER", config: on, provider: u7Provider, model: u7Model });
   } catch (error) {
     thrown = error;
   }
