@@ -88,7 +88,7 @@ assert.equal(JSON.stringify(signedOut[6]), JSON.stringify(signed[6]), "OpenRoute
 const toolUse = deep({ type: "tool_use", id: "t1", name: "send", input: { signature: "Best, Sam", body: "template: <|image|>" } }) as { input: { body: string } };
 assert.equal(toolUse.input.body, "template: ＜|image|＞", "tool arguments with a signature field are still rewritten");
 
-// The hook: every request is rewritten, with or without an image, and never its tool definitions.
+// The hook: a request with an image is rewritten for every model; with no image, only the DeepSeek form for a DeepSeek model; never its tool definitions.
 const dataUrl = "data:image/png;base64,AAAA";
 const shapes: Array<[string, unknown]> = [
   ["OpenAI completions", { messages: [{ role: "user", content: [{ type: "text", text: "<|image|>" }, { type: "image_url", image_url: { url: dataUrl } }] }] }],
