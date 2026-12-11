@@ -316,9 +316,13 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * with no answer is in neither, and keeps what was stored: a lookup that fails
  * (an error status, no answer in time, a body that isn't JSON, a redirect) says
  * nothing about the model.
- * `apiKey` is sent as a bearer token with each lookup. Only Ollama Cloud's
- * registration and start-up check pass one, for its fixed address (#498): the
- * same host its key already goes to for the model list and chat.
+ * Every lookup is sent with no key: Ollama Cloud answers `/api/show` without
+ * one, as a local Ollama does (#498). `retryKey` is the one exception: a model
+ * whose keyless lookup answers 401 or 403 is asked once more with that key, at
+ * the same address, still refusing redirects. Only Ollama Cloud's registration
+ * and start-up check pass it, for its fixed address. It is called at most once,
+ * and only when such an answer comes; `keyed` lists the models that answered
+ * only then.
  */
 export async function ollamaChatModelIds(params: {
   /** The OpenAI-compatible base URL, ending in /v1. */
@@ -328,12 +332,12 @@ export async function ollamaChatModelIds(params: {
   timeoutMs?: number;
   /** For each lookup on its own; without it, only the shared limit applies. */
   requestTimeoutMs?: number;
-  /** A bearer token for the lookups. Never logged or returned. */
-  apiKey?: string;
+  /** The key for the single retry after a 401 or 403; undefined: no retry. Never logged or returned. */
+  retryKey?: () => Promise<string | undefined>;
   fetchImpl?: typeof fetch;
-}): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[] }> {
+}): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[]; keyed: string[] }> {
   const base = normalizeBaseUrl(params.baseUrl);
-  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [], noVision: [] };
+  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [], noVision: [], keyed: [] };
   const root = base.slice(0, -"/v1".length);
   const fetchImpl = params.fetchImpl ?? fetch;
   // One deadline for every lookup: a server that stops answering costs this long, once.
@@ -341,16 +345,30 @@ export async function ollamaChatModelIds(params: {
   const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 6_000);
   const vision = new Set<string>();
   const noVision = new Set<string>();
+  const keyed = new Set<string>();
+  const ask = (id: string, key?: string): Promise<Response> =>
+    fetchImpl(`${root}/api/show`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify({ model: id }),
+      redirect: "error",
+      signal: params.requestTimeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(params.requestTimeoutMs)]) : controller.signal,
+    });
+  let retryKey: Promise<string | undefined> | undefined;
+  const keyOnce = (): Promise<string | undefined> => (retryKey ??= params.retryKey ? params.retryKey().catch(() => undefined) : Promise.resolve(undefined));
   const cannotChat = async (id: string): Promise<boolean> => {
     if (controller.signal.aborted) return false;
     try {
-      const response = await fetchImpl(`${root}/api/show`, {
-        method: "POST",
-        headers: { "content-type": "application/json", ...(params.apiKey ? { authorization: `Bearer ${params.apiKey}` } : {}) },
-        body: JSON.stringify({ model: id }),
-        redirect: "error",
-        signal: params.requestTimeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(params.requestTimeoutMs)]) : controller.signal,
-      });
+      let response = await ask(id);
+      let withKey = false;
+      // Only a refusal for want of a key is asked again, once; any other failure is final.
+      if ((response.status === 401 || response.status === 403) && params.retryKey) {
+        await response.body?.cancel().catch(() => undefined);
+        const key = await keyOnce();
+        if (!key) return false;
+        response = await ask(id, key);
+        withKey = true;
+      }
       if (!response.ok) return false;
       // A model's description is small. Reading stops at the cap, so a server that
       // never stops sending can't fill the gateway's memory.
@@ -371,7 +389,10 @@ export async function ollamaChatModelIds(params: {
       const text = Buffer.concat(chunks).toString("utf-8");
       const body = JSON.parse(text) as { capabilities?: unknown };
       const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
-      if (capabilities.includes("completion")) (capabilities.includes("vision") ? vision : noVision).add(id);
+      if (capabilities.includes("completion")) {
+        (capabilities.includes("vision") ? vision : noVision).add(id);
+        if (withKey) keyed.add(id);
+      }
       return capabilities.length > 0 && !capabilities.includes("completion");
     } catch {
       return false;
@@ -389,8 +410,8 @@ export async function ollamaChatModelIds(params: {
     clearTimeout(timeout);
   }
   const ids = params.ids.filter((id) => !dropped.has(id));
-  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)), noVision: params.ids.filter((id) => noVision.has(id)) };
-  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)), noVision: ids.filter((id) => noVision.has(id)) };
+  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)), noVision: params.ids.filter((id) => noVision.has(id)), keyed: params.ids.filter((id) => keyed.has(id)) };
+  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)), noVision: ids.filter((id) => noVision.has(id)), keyed: ids.filter((id) => keyed.has(id)) };
 }
 
 /**

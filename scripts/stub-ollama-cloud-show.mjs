@@ -1,10 +1,12 @@
 // A stand-in Ollama Cloud for smoke:ollama-cloud-vision (#498), on loopback. Never a real model.
 //
-// Cloud paths (at the root, where the fetch router sends https://ollama.com) need the key: any other
-// Authorization gets 401, as a key-only service answers.
+// Cloud paths are at the root, where the fetch router sends https://ollama.com. The listing needs the key
+// (anything else gets 401); /api/show answers with no key, as Ollama Cloud does, except for needs-key. A
+// wrong key gets 401 anywhere.
 //   GET  /v1/models    the listing
 //   GET  /api/tags     the same models in Ollama's own form
 //   POST /api/show     each model's capabilities:
+//     needs-key                                  401 with no key; with the key: completion, vision
 //     deepseek-v4.1-flash, race-model, host-set   completion, thinking, tools, vision
 //     gpt-oss:120b                               completion, tools, thinking (no vision)
 //     fail-500                                   HTTP 500
@@ -27,7 +29,7 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-const CLOUD_MODELS = ["deepseek-v4.1-flash", "gpt-oss:120b", "fail-500", "fail-badjson", "fail-redirect", "fail-hang"];
+const CLOUD_MODELS = ["deepseek-v4.1-flash", "gpt-oss:120b", "needs-key", "fail-500", "fail-badjson", "fail-redirect", "fail-hang"];
 const VISION = ["completion", "thinking", "tools", "vision"];
 const TEXT = ["completion", "tools", "thinking"];
 
@@ -43,7 +45,7 @@ createServer((req, res) => {
     log({ path, method: req.method, model: model ?? null, auth });
     const local = path.startsWith("/local/");
     const route = local ? path.slice("/local".length) : path;
-    if (!local && auth !== "key") return json(res, 401, { error: "unauthorized" });
+    if (!local && (auth === "other" || (auth !== "key" && route !== "/api/show"))) return json(res, 401, { error: "unauthorized" });
     if (route === "/v1/models" && req.method === "GET") {
       return json(res, 200, { object: "list", data: (local ? ["llava-local", "llama-local"] : CLOUD_MODELS).map((id) => ({ id, object: "model" })) });
     }
@@ -54,6 +56,7 @@ createServer((req, res) => {
       if (local) return model === "llava-local" ? json(res, 200, { capabilities: ["completion", "vision"] }) : model === "llama-local" ? json(res, 200, { capabilities: ["completion"] }) : json(res, 404, { error: "not found" });
       if (model === "deepseek-v4.1-flash" || model === "race-model" || model === "host-set") return json(res, 200, { capabilities: VISION });
       if (model === "gpt-oss:120b") return json(res, 200, { capabilities: TEXT });
+      if (model === "needs-key") return auth === "key" ? json(res, 200, { capabilities: ["completion", "vision"] }) : json(res, 401, { error: "unauthorized" });
       if (model === "fail-500") return json(res, 500, { error: "internal" });
       if (model === "fail-badjson") { res.writeHead(200, { "content-type": "application/json" }); res.end("this is not json"); return; }
       if (model === "fail-redirect") { res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected/api/show` }); res.end(); return; }

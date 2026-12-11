@@ -12,9 +12,11 @@
  *   value recorded at registration or set on the host is never replaced, and
  *   models.json is read again at write time, so a change made meanwhile stays.
  * - A failed lookup records nothing: the model is asked again at the next start.
- * - Ollama Cloud is asked only at its fixed address, with its key as Pi resolves
- *   it under the provider key source policy, and never with a key that carries a
- *   gateway credential. A local Ollama is asked only at a local address, with no key.
+ * - Ollama Cloud is asked only at its fixed address, and with no key: it answers
+ *   `/api/show` without one. A model that answers 401 or 403 is asked once more
+ *   with the provider's key as Pi resolves it under the provider key source
+ *   policy, never with a key that carries a gateway credential; the key is
+ *   resolved only then. A local Ollama is asked only at a local address, with no key.
  * - Bounded: at most 100 models a provider, 4 seconds a lookup and 8 seconds a
  *   provider. It runs after the gateway is listening and never holds a request.
  * - The log line has counts only: never a key, an address or a reply.
@@ -47,6 +49,10 @@ export type OllamaCapabilityCheckResult = {
   missing: number;
   recorded: number;
   vision: number;
+  /** Recorded only from the keyed retry after a 401 or 403. */
+  keyed: number;
+  /** Why the key wasn't used when a retry needed it, in fixed words. */
+  keyNotUsed?: string;
   /** Why the provider wasn't asked, in fixed words. */
   skipped?: string;
 };
@@ -57,24 +63,46 @@ function trimmed(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-/** The address to ask, and the key to send, or why the provider isn't asked. */
-async function lookupTarget(providerId: (typeof PROVIDERS)[number], baseUrl: unknown, deps: OllamaCapabilityCheckDeps): Promise<{ baseUrl: string; apiKey?: string } | { skipped: string }> {
+/** The address to ask, and for Ollama Cloud the guarded key for a retry, or why the provider isn't asked. */
+function lookupTarget(
+  providerId: (typeof PROVIDERS)[number],
+  baseUrl: unknown,
+  deps: OllamaCapabilityCheckDeps,
+  result: OllamaCapabilityCheckResult,
+): { baseUrl: string; retryKey?: () => Promise<string | undefined> } | { skipped: string } {
   if (typeof baseUrl !== "string") return { skipped: "no address" };
   if (providerId === "ollama-cloud") {
-    // The key only goes to Ollama Cloud's own address, as registration fixes it.
+    // Only Ollama Cloud's own address, as registration fixes it.
     const fixed = LOCAL_PROVIDER_PRESETS["ollama-cloud"].baseUrl;
     if (trimmed(baseUrl) !== fixed) return { skipped: "its address isn't Ollama Cloud's" };
-    let auth: Awaited<ReturnType<OllamaCapabilityCheckDeps["providerApiKey"]>>;
-    try {
-      auth = await deps.providerApiKey(providerId);
-    } catch {
-      return { skipped: "its key can't be read" };
-    }
-    if (!auth.ok) return { skipped: "its key source is refused or can't be resolved" };
-    if (auth.baseUrl !== undefined && trimmed(auth.baseUrl) !== fixed) return { skipped: "its address isn't Ollama Cloud's" };
-    if (!auth.apiKey) return { skipped: "no key" };
-    if (deps.carriesGatewayCredential(auth.apiKey)) return { skipped: "its key carries a gateway credential" };
-    return { baseUrl: fixed, apiKey: auth.apiKey };
+    // The key, for a model that answered 401 or 403 only: every guard applies, and a refused key is never sent.
+    const retryKey = async (): Promise<string | undefined> => {
+      let auth: Awaited<ReturnType<OllamaCapabilityCheckDeps["providerApiKey"]>>;
+      try {
+        auth = await deps.providerApiKey(providerId);
+      } catch {
+        result.keyNotUsed = "its key can't be read";
+        return undefined;
+      }
+      if (!auth.ok) {
+        result.keyNotUsed = "its key source is refused or can't be resolved";
+        return undefined;
+      }
+      if (auth.baseUrl !== undefined && trimmed(auth.baseUrl) !== fixed) {
+        result.keyNotUsed = "its key is set for another address";
+        return undefined;
+      }
+      if (!auth.apiKey) {
+        result.keyNotUsed = "no key";
+        return undefined;
+      }
+      if (deps.carriesGatewayCredential(auth.apiKey)) {
+        result.keyNotUsed = "its key carries a gateway credential";
+        return undefined;
+      }
+      return auth.apiKey;
+    };
+    return { baseUrl: fixed, retryKey };
   }
   let url: URL;
   try {
@@ -100,10 +128,10 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
       .filter((model) => model && typeof model === "object" && typeof model.id === "string" && model.input === undefined)
       .map((model) => model.id);
     if (missing.length === 0) continue;
-    const result: OllamaCapabilityCheckResult = { providerId, missing: missing.length, recorded: 0, vision: 0 };
+    const result: OllamaCapabilityCheckResult = { providerId, missing: missing.length, recorded: 0, vision: 0, keyed: 0 };
     results.push(result);
     try {
-      const target = await lookupTarget(providerId, provider.baseUrl, deps);
+      const target = lookupTarget(providerId, provider.baseUrl, deps, result);
       if ("skipped" in target) {
         result.skipped = target.skipped;
         continue;
@@ -111,7 +139,7 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
       const answer = await ollamaChatModelIds({
         baseUrl: target.baseUrl,
         ids: missing,
-        ...(target.apiKey ? { apiKey: target.apiKey } : {}),
+        ...(target.retryKey ? { retryKey: target.retryKey } : {}),
         timeoutMs: START_CHECK_PROVIDER_MS,
         requestTimeoutMs: START_CHECK_REQUEST_MS,
         ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
@@ -129,6 +157,7 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
       }
       result.recorded = written.recorded.length;
       result.vision = written.recorded.filter((id) => answer.vision.includes(id)).length;
+      result.keyed = written.recorded.filter((id) => answer.keyed.includes(id)).length;
     } catch {
       result.skipped = result.skipped ?? "the check failed";
     }
@@ -138,7 +167,7 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
     deps.log(
       result.skipped
         ? `[mindstone] model capabilities at start: ${result.providerId}: ${result.missing} model(s) with no recorded input not asked (${result.skipped})`
-        : `[mindstone] model capabilities at start: ${result.providerId}: ${result.recorded} of ${result.missing} recorded (${result.vision} read images); ${unset} unanswered or failed, left unset and asked again at the next start`,
+        : `[mindstone] model capabilities at start: ${result.providerId}: ${result.recorded} of ${result.missing} recorded (${result.vision} read images; ${result.recorded - result.keyed} answered without a key, ${result.keyed} with the key after a 401 or 403)${result.keyNotUsed ? `; the key wasn't used (${result.keyNotUsed})` : ""}; ${unset} unanswered or failed, left unset and asked again at the next start`,
     );
   }
   return results;
