@@ -161,6 +161,11 @@ export type ProposedAction = {
   connectorId: string;
   sessionKey?: string;
   agentId?: string;
+  /**
+   * A User agent's proposal (#391, design §4.1 row 19): its owner's key. Only that owner may see or decide it; an Admin
+   * route, the CLI and anyone else get "no proposed action matches". Absent: the install's (the Admin's) proposal.
+   */
+  ownerKey?: string;
   createdAt?: string;
   /** Human-readable one-liner for list surfaces. */
   summary: string;
@@ -1464,6 +1469,11 @@ export function applyActionProposalDiscipline(params: {
   runId?: string;
   store?: ApprovalStore;
   /**
+   * A User agent's own turn (#391): every proposal it records carries its owner's key (ProposedAction.ownerKey), so
+   * only that owner sees or decides it.
+   */
+  ownerKey?: string;
+  /**
    * Whether this turn may propose a persona (#105): the owner's turns only.
    * Otherwise a persona block is stripped and dropped.
    */
@@ -1623,7 +1633,9 @@ export function applyActionProposalDiscipline(params: {
   if (!extracted.memory && !extracted.mutations.length && !persona && !skill && !egress) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
   }
-  const approvals = store;
+  const approvals = {
+    propose: (action: Omit<ProposedAction, "id" | "status">) => store.propose(params.ownerKey ? { ...action, ownerKey: params.ownerKey } : action),
+  };
   const personaCard = persona
     ? approvals.propose({
         kind: "persona_create" as const,

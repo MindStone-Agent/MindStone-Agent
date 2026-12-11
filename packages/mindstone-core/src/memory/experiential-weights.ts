@@ -91,13 +91,16 @@ export function consoleUserOwnerKey(userId: string): string {
 export const INSTALL_OWNER_KEY = "install-owner";
 
 /**
- * Whose conversation a session key is: `console:<user part>` for a Console conversation, `non-owner:<part>` for a
- * Console user who is not an admin, the install owner otherwise. Undefined with no session key (owner unknown: no one
+ * Whose conversation a session key is: `console:<user part>` for a Console conversation and for a User agent's
+ * (`user:<user part>:<agent id>:<conversation>`, #391), `non-owner:<part>` for a Console user who is not an admin, the
+ * install owner otherwise. Undefined with no session key (owner unknown: no one
  * may act on it). A delegated child's key (`<parent>:mindstone-delegate:<id>`) is its parent's.
  */
 export function memoryOwnerKeyOfSession(sessionKey: string | undefined): string | undefined {
   if (typeof sessionKey !== "string" || !sessionKey.trim()) return undefined;
   const parts = sessionKey.split(":");
+  // A User agent's conversation (#391): `user:<user part>:<agent id>:<conversation>`, its owner's.
+  if (parts.length >= 4 && parts[0] === "user" && parts[1] && parts[2]) return `console:${parts[1]}`;
   if (parts.length >= 5 && parts[0] === "agent" && parts[1] === "console" && parts[2] === "console" && parts[3]) {
     const user = parts[3];
     return user.startsWith("non-owner%3A") ? `non-owner:${user.slice("non-owner%3A".length)}` : `console:${user}`;
