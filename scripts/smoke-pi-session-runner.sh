@@ -149,6 +149,36 @@ const compactionManager = createFakeSessionManager([
 ]);
 const compactionStats = capPiSessionManagerOnLoad(compactionManager, resolvePiSessionResumeCapOptions({ maxEntries: 2 }));
 if (compactionStats.action !== 'noop' || !compactionStats.compactionExpanded || compactionManager.fileEntries[1].id !== 'c1') throw new Error(`compaction resume cap expansion failed: ${JSON.stringify(compactionStats)}`);
+// #517: Pi's overflow recovery of a turn bigger than keepRecentTokens keeps from the refused reply (stopReason
+// error), marked left out with a context_edit. Dropping that reply on the next load keeps the compaction and its
+// summary, kept from the next surviving entry (here none before it, so from itself, as Pi writes it), and drops
+// the context_edit aimed at it.
+const overflowManager = createFakeSessionManager([
+  msg('o1', null),
+  msg('o2', 'o1', 'assistant'),
+  msg('o3', 'o2'),
+  msg('o-err', 'o3', 'assistant', { stopReason: 'error' }),
+  { type: 'context_edit', id: 'o-edit', parentId: 'o-err', timestamp: new Date().toISOString(), targetId: 'o-err', replacement: null },
+  { type: 'compaction', id: 'o-compact', parentId: 'o-edit', timestamp: new Date().toISOString(), summary: 'summary of o1 to o3', firstKeptEntryId: 'o-err', tokensBefore: 1000 },
+  msg('o4', 'o-compact', 'assistant'),
+  msg('o5', 'o4'),
+]);
+const overflowStats = capPiSessionManagerOnLoad(overflowManager, resolvePiSessionResumeCapOptions({ maxEntries: 800 }));
+const overflowCompaction = overflowManager.byId.get('o-compact');
+if (!overflowCompaction) throw new Error(`#517: the compaction after an overflow recovery was dropped with its refused reply: ${JSON.stringify(overflowStats)}`);
+if (overflowCompaction.firstKeptEntryId !== 'o-compact') throw new Error(`#517: the compaction should keep from itself once the refused reply is dropped, got ${overflowCompaction.firstKeptEntryId}`);
+if (overflowManager.byId.has('o-err') || overflowManager.byId.has('o-edit')) throw new Error('#517: the refused reply and the context_edit aimed at it should be dropped');
+if (overflowCompaction.parentId !== 'o3') throw new Error(`#517: the compaction should hang off the entry before the dropped ones, got ${overflowCompaction.parentId}`);
+// With a surviving entry between the refused reply and the compaction, it keeps from that entry.
+const overflowKeepManager = createFakeSessionManager([
+  msg('k1', null),
+  msg('k-err', 'k1', 'assistant', { stopReason: 'error' }),
+  msg('k2', 'k-err'),
+  { type: 'compaction', id: 'k-compact', parentId: 'k2', timestamp: new Date().toISOString(), summary: 'summary', firstKeptEntryId: 'k-err', tokensBefore: 1000 },
+  msg('k3', 'k-compact', 'assistant'),
+]);
+capPiSessionManagerOnLoad(overflowKeepManager, resolvePiSessionResumeCapOptions({ maxEntries: 800 }));
+if (overflowKeepManager.byId.get('k-compact')?.firstKeptEntryId !== 'k2') throw new Error(`#517: the compaction should keep from the next surviving entry, got ${overflowKeepManager.byId.get('k-compact')?.firstKeptEntryId}`);
 const toolManager = createFakeSessionManager([
   { ...msg('tool-call', null, 'assistant'), message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'README.md' } }] } },
   { ...msg('tool-result', 'tool-call', 'toolResult'), message: { role: 'toolResult', toolCallId: 'call-1', content: 'ok' } },
