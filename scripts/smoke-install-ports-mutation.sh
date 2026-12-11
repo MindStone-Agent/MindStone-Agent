@@ -18,7 +18,11 @@ s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bi
 while True:
     s.accept()[0].close()' &
   holder=$!
-  sleep 1
+  for _ in $(seq 1 50); do
+    (exec 3<>"/dev/tcp/127.0.0.1/3085") 2>/dev/null && break
+    sleep 0.1
+  done
+  (exec 3<>"/dev/tcp/127.0.0.1/3085") 2>/dev/null || { echo "the 3085 listener did not start" >&2; exit 1; }
   refused_rc=0
   refused_out="$(MUTATION_SELFTEST=0 bash "${BASH_SOURCE[0]}" 2>&1)" || refused_rc=$?
   kill "${holder}" >/dev/null 2>&1 || true; wait "${holder}" >/dev/null 2>&1 || true; holder=""
@@ -57,8 +61,15 @@ mutant() { # mutant CASE_TAG NAME OLD NEW [OLD NEW ...]: in each pair, OLD must 
   total=$((total + 1))
   # A mutant that doesn't parse would "fail" the smoke by crashing: not a kill.
   bash -n "${file}" || { echo "INVALID: ${name} does not parse" >&2; exit 1; }
-  out="$(INSTALLER="${file}" bash scripts/smoke-install-ports.sh 2>&1)" || mrc=$?
+  out="$(INSTALLER="${file}" SMOKE_KEEP_GOING="${MUTANT_EXPECT:+1}" bash scripts/smoke-install-ports.sh 2>&1)" || mrc=$?
   if [[ "${mrc}" == 0 ]]; then echo "SURVIVED: ${name}" >&2; exit 1; fi
+  # MUTANT_EXPECT: "text|text": each must be in a failed check's name too, so a check an older one hides is still shown to bite.
+  local want
+  if [[ -n "${MUTANT_EXPECT:-}" ]]; then
+    while IFS= read -r want; do
+      grep -q "^FAIL: .*${want}" <<<"${out}" || { echo "NOT PROTECTED: ${name}: no failed check named '${want}'" >&2; exit 1; }
+    done < <(tr '|' '\n' <<<"${MUTANT_EXPECT}")
+  fi
   if ! grep -q "^FAIL: (${tag})" <<<"${out}"; then
     echo "WRONG KILL: ${name} (exit ${mrc}) should fail a (${tag}) check; it failed: $(grep -m1 '^FAIL' <<<"${out}" || echo 'nothing named')" >&2; exit 1
   fi
@@ -78,6 +89,9 @@ mutant b b-explicit-bumped 'port_usable "${value}" || fail "Port ${value} on 127
 mutant b b-variable-not-explicit 'elif [[ -n "${!env_name:-}" ]]; then explicit_via="${env_name}"' 'elif false; then explicit_via=""'
 # (the two variables stay defined, empty, so nothing before the late check crashes on an unset variable)
 mutant b b-checked-late "${CONSOLE_CALL}"$'\n'"${GATEWAY_CALL}"$'\n' $'  CONSOLE_PORT=""\n  MINDSTONE_GATEWAY_PORT=""\n' $'  make_install_dir\n' "${CONSOLE_CALL}"$'\n'"${GATEWAY_CALL}"$'\n  make_install_dir\n'
+# The calls put back just before the folder is made (after the ref lookup and the admin's questions): the GitHub-path
+# check and the terminal check must both fail on it, not only an older check.
+MUTANT_EXPECT="GitHub path|at a terminal with no --admin-email" mutant b b-moved-before-install-folder "${CONSOLE_CALL}"$'\n'"${GATEWAY_CALL}"$'\n' $'  CONSOLE_PORT=""\n  MINDSTONE_GATEWAY_PORT=""\n' $'  # The install folder and its settings\n' "${CONSOLE_CALL}"$'\n'"${GATEWAY_CALL}"$'\n  # The install folder and its settings\n'
 mutant b b-no-digit-limit '[[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1' '[[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1'
 mutant b b-gateway-abc-unnamed '"Not a port number: ${gateway_first}${gateway_via}"' '"Not a port number: ${gateway_first}"'
 # (c) a terminal, and the two ports meeting

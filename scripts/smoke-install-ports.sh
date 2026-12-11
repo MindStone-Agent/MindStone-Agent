@@ -225,7 +225,8 @@ check "(b) the same port for both is refused, naming a flag" '[[ "${rc}" != 0 &&
 # ref is looked up, and at a terminal before the admin is asked for anything.
 CONSOLE_PORT=3080 run_plain notty "${NONE}" -- --dir "${TMP_DIR}/b-github" --without-updater --admin-email owner@example.com
 check "(b) GitHub path: a busy CONSOLE_PORT stops before any ref lookup, clone or folder" '[[ "${rc}" != 0 && "${out}" == *"(CONSOLE_PORT)"* && ! -e "${TMP_DIR}/b-github" ]] && ! grep -qE "ls-remote|clone|^curl " "${CALLS}"'
-CONSOLE_PORT=3080 run_plain tty "${NONE}" -- --dir "${TMP_DIR}/b-tty" --without-updater
+# (local sources and a full ref, so no lookup comes first: only the admin's questions can tell when the port was checked)
+CONSOLE_PORT=3080 run_plain tty "${NONE}" -- --dir "${TMP_DIR}/b-tty" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater
 check "(b) at a terminal with no --admin-email: a busy CONSOLE_PORT stops before the admin is asked" '[[ "${rc}" != 0 && "${out}" == *"(CONSOLE_PORT)"* && "${out}" != *"Email:"* && ! -e "${TMP_DIR}/b-tty" ]] && ! grep -qE "ls-remote|clone|^curl " "${CALLS}"'
 run notty "${TMP_DIR}/b-big" "${NONE}" -- --console-port 18446744073709555616
 check "(b) a port number with too many digits is refused, naming the flag, not wrapped to 4000" '[[ "${rc}" != 0 && "${out}" == *"Not a port number: 18446744073709555616 (--console-port)"* && ! -e "${TMP_DIR}/b-big" ]]'
