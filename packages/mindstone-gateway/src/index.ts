@@ -1395,6 +1395,49 @@ async function appendAutoCompactTranscriptEvent(input: {
   });
 }
 
+/**
+ * The context events of a pi-session turn (#510), from what the executor reports in the result: the sliding
+ * window's cut (the last model call it cut, with how many calls it cut) and each compaction Pi finished. A
+ * compaction that was cancelled or failed isn't one.
+ */
+export function piSessionContextEvents(raw: unknown): Array<{ text: string; metadata: Record<string, unknown> }> {
+  const piSession = raw && typeof raw === "object" ? (raw as { piSession?: { contextPruned?: unknown; compactions?: unknown } }).piSession : undefined;
+  const out: Array<{ text: string; metadata: Record<string, unknown> }> = [];
+  const prunes = Array.isArray(piSession?.contextPruned) ? (piSession.contextPruned as Array<Record<string, number>>) : [];
+  const last = prunes.at(-1);
+  if (last) {
+    const left = last.messagesBefore - last.messagesAfter;
+    out.push({
+      text: `Context window pruned: ${left} of ${last.messagesBefore} messages left out of what the model was sent (${last.tokensBefore} to ${last.tokensAfter} estimated tokens). Transcript preserved.`,
+      metadata: {
+        event: "context_window_pruned",
+        mode: "sliding_window",
+        source: "pi-session",
+        tokensBefore: last.tokensBefore,
+        tokensAfter: last.tokensAfter,
+        contextWindowTokens: last.contextWindowTokens,
+        ceilingPercent: last.ceilingPercent,
+        floorPercent: last.floorPercent,
+        minRecentMessages: last.minRecentMessages,
+        prunedMessages: left,
+        keptMessages: last.messagesAfter,
+        modelCallsPruned: prunes.length,
+      },
+    });
+  }
+  const compactions = Array.isArray(piSession?.compactions) ? (piSession.compactions as Array<{ reason?: string; aborted?: boolean; failed?: boolean; willRetry?: boolean }>) : [];
+  for (const compaction of compactions) {
+    if (compaction.aborted || compaction.failed) continue;
+    out.push({
+      text: compaction.reason === "overflow"
+        ? "The model refused the request as too long; Pi summarized older messages and retried. Transcript preserved."
+        : "Pi summarized older messages as the conversation neared the model's limit. Transcript preserved.",
+      metadata: { event: "pi_compaction", source: "pi-session", reason: compaction.reason ?? "unknown", retried: compaction.willRetry === true },
+    });
+  }
+  return out;
+}
+
 function maybeRecordPromptWindowEvent(input: {
   sessionKey: string;
   agentId: string;
@@ -1413,7 +1456,9 @@ function maybeRecordPromptWindowEvent(input: {
     policy: input.config?.contextManagement,
   });
 
-  if (result.pruneEvent) {
+  // On the pi-session route the turn path records what the model was sent (#510); this estimate of the
+  // MindStone transcript isn't that.
+  if (result.pruneEvent && resolveRoutingMode(input.config) !== "pi-session") {
     appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
@@ -3420,7 +3465,14 @@ async function runConfiguredRouteUncounted(input: {
       });
     }
 
-    if (route.promptWindow.pruneEvent) {
+    // The context events say what happened to what the model was sent (#510). On the pi-session route the model
+    // is sent Pi's session, cut by the Pi-side sliding window and summarized by Pi: those are recorded. The core
+    // window above measures the MindStone transcript, which isn't what was sent, so it records nothing there.
+    if (provider.id === "pi-session") {
+      for (const entry of piSessionContextEvents(route.result.raw)) {
+        appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: entry.text, runId: run.id, source, metadata: entry.metadata });
+      }
+    } else if (route.promptWindow.pruneEvent) {
       appendTranscriptEntry({
         sessionKey: input.sessionKey,
         agentId: input.agentId,

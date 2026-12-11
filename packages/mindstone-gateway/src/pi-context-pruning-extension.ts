@@ -44,6 +44,20 @@ export type MindStonePiExtensionFactoryOptions = {
   contextManagement?: ContextManagementPolicy;
   compaction?: MindStonePiCompactionConfig;
   noExtensions?: boolean;
+  /** Told each time the sliding window leaves messages out of a model call (#510). */
+  onContextPruned?: (report: MindStonePiContextPruneReport) => void;
+};
+
+/** What the sliding window did to one model call: by its own count, the messages it was given and sent (#510). */
+export type MindStonePiContextPruneReport = {
+  messagesBefore: number;
+  messagesAfter: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  contextWindowTokens: number;
+  ceilingPercent: number;
+  floorPercent: number;
+  minRecentMessages: number;
 };
 
 export type MindStonePiFileOperations = {
@@ -207,7 +221,7 @@ function pruneMessagesForPolicy(
   messages: MindStonePiContextMessage[],
   contextWindowTokens: number,
   policy: ResolvedSlidingWindowContextPolicy,
-): MindStonePiContextMessage[] | undefined {
+): { messages: MindStonePiContextMessage[]; report: MindStonePiContextPruneReport } | undefined {
   if (!Number.isFinite(contextWindowTokens) || contextWindowTokens <= 0) return undefined;
   const tokensBefore = messages.reduce((total, message) => total + estimateMessageTokens(message), 0);
   if ((tokensBefore / contextWindowTokens) * 100 < policy.ceilingPercent) return undefined;
@@ -232,11 +246,25 @@ function pruneMessagesForPolicy(
 
   if (!pruned) return undefined;
   const keptIndexes = new Set(keptUnits.flatMap((unit) => unit.indexes));
-  return messages.filter((_, index) => keptIndexes.has(index));
+  const kept = messages.filter((_, index) => keptIndexes.has(index));
+  return {
+    messages: kept,
+    report: {
+      messagesBefore: messages.length,
+      messagesAfter: kept.length,
+      tokensBefore,
+      tokensAfter: currentTokens,
+      contextWindowTokens,
+      ceilingPercent: policy.ceilingPercent,
+      floorPercent: policy.floorPercent,
+      minRecentMessages: policy.minRecentMessages,
+    },
+  };
 }
 
 export function createMindStoneContextPruningExtension(
   contextManagement?: ContextManagementPolicy,
+  onContextPruned?: (report: MindStonePiContextPruneReport) => void,
 ): MindStonePiExtensionFactory | undefined {
   const policy = resolveContextManagementPolicy(contextManagement);
   if (policy.mode !== "sliding_window") return undefined;
@@ -244,7 +272,13 @@ export function createMindStoneContextPruningExtension(
   return (api: MindStonePiExtensionApi): void => {
     api.on("context", (event, ctx) => {
       const pruned = pruneMessagesForPolicy(event.messages, ctx.model?.contextWindow ?? 0, policy);
-      return pruned ? { messages: pruned } : undefined;
+      if (!pruned) return undefined;
+      try {
+        onContextPruned?.(pruned.report);
+      } catch {
+        // Reporting never changes what is sent.
+      }
+      return { messages: pruned.messages };
     });
   };
 }
@@ -301,7 +335,7 @@ export function buildMindStonePiExtensionFactories(
   if (options.noExtensions) return [];
   return [
     createMindStoneEarlierImagesExtension(),
-    createMindStoneContextPruningExtension(options.contextManagement),
+    createMindStoneContextPruningExtension(options.contextManagement, options.onContextPruned),
     createMindStoneCompactionSafeguardExtension(options.compaction),
   ].filter((factory): factory is MindStonePiExtensionFactory => Boolean(factory));
 }
