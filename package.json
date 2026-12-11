@@ -159,6 +159,8 @@
     "smoke:synapse": "./scripts/smoke-synapse.sh",
     "smoke:teams": "./scripts/smoke-teams.sh",
     "smoke:teams-admin": "./scripts/smoke-teams-admin.sh",
+    "smoke:agent-paths": "./scripts/smoke-agent-paths.sh",
+    "smoke:agent-paths-mutation": "./scripts/smoke-agent-paths-mutation.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",

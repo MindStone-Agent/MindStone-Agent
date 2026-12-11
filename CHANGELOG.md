@@ -6,6 +6,17 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **Where each agent's data lives, the first part of Users' own agents (#391).** A new `multiUser.enabled` setting, off on every install and changed only in the config file on the gateway host. The default agent and every configured agent keep their data exactly where it is today; nothing moves. A User's agent (an id `ua-` followed by lower-case letters and digits, listed in `<dataDir>/agents/index.json`) keeps everything under one folder, `<dataDir>/agents/<id>/`: memory, transcripts, the recall index, weights, working notes, plans, files, Pi sessions, the classification sidecar and its Documents knowledge base. Each agent's recall index updates in its own queue. Nothing in this release creates a User's agent, and no turn runs as one yet: those come with the routes that check who owns an agent.
+- **The doctor's `multiUser.agents` and `multiUser.migration` lines** report the agent index and the multi-user migration marker (`<dataDir>/admin/multi-user-migration.json`, read only; nothing writes it yet). Off, both pass.
+
+### Changed
+- **A turn for an agent id starting with `ua-` is refused (404) before anything is stored** when it is not a User's agent this request may use: a malformed id, one not listed, any while `multiUser.enabled` is off, and in this release every User's agent. The answer is the same for every reason. Other unknown agent ids run as the default agent, as before.
+- **A new agent id (a key of `agents`) may not start with `ua-`**, which is kept for Users' agents. One already in the config file doesn't block a save and keeps working while `multiUser.enabled` is off; the doctor warns about it (`config.agentIds.reserved`), and fails it once multi-user is on.
+
+### Known limits
+- An install that keeps transcripts or Pi sessions on a separate volume (the `MINDSTONE_AGENT_TRANSCRIPT_DIR` or `PI_CODING_AGENT_SESSION_DIR` settings, or the config's `memory.files` and `knowledgebases.dir`) gets a User's agent's files under `<dataDir>/agents/<id>/`: those settings apply to the default agent only.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.
