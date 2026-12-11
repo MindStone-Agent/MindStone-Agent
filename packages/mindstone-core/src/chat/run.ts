@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agentPathsOf, defaultAgentPaths } from "../paths/agent.js";
+import { AgentPathsError, defaultAgentPaths, tryPathsForAgent } from "../paths/agent.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { buildPromptWindow } from "../context/index.js";
 import type { MindStoneConfig } from "../config/index.js";
@@ -75,11 +75,6 @@ export type MindStoneRunnerStreamTranscriptOptions = {
 
 export type MindStoneChatTurnInput = {
   agentId: string;
-  /**
-   * The agent store this turn reads and writes (#391): transcripts, the handoff, memory, the recall index, the
-   * classification sidecar. The terminal passes the default store (`pathsForAgent("default")`); absent, the default store.
-   */
-  paths?: MindStoneRuntimePaths;
   sessionKey: string;
   message: string;
   config?: MindStoneConfig;
@@ -478,8 +473,12 @@ function appendPromptWindowEvents(input: {
 }
 
 export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promise<MindStoneChatTurnResult> {
-  // The store every read and write of this turn uses (#391).
-  const paths = agentPathsOf(input.paths ?? defaultAgentPaths());
+  // The core chat turn (the terminal's, and the in-process App Engine API's) runs in the default store only (#391). A
+  // User agent's id is refused before anything is read or written: this turn doesn't take an agent store yet.
+  const resolved = tryPathsForAgent(input.agentId, { config: input.config });
+  if (!resolved.ok) throw resolved.error;
+  if (resolved.paths.store === "user") throw new AgentPathsError("not_allowed", input.agentId);
+  const paths = defaultAgentPaths();
   const message = input.message.trim();
   if (!message) throw new Error("chat message is required");
 

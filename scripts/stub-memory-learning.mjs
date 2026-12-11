@@ -144,6 +144,8 @@ const server = createServer((req, res) => {
     // The tools the request offered, by name (the agent-paths smoke checks a User agent's turn is offered no delegate).
     const tools = Array.isArray(parsed.tools) ? parsed.tools.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
     if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, tools, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
+    // LEARN-PROPOSE: the reply proposes a memory write (the agent-paths smoke checks where the proposal event goes).
+    if (role === "chat" && marker === "LEARN-PROPOSE") return respond(res, parsed, "Noted.\n\n```mindstone-memory-proposal\n{\"path\":\"notes/ua-private.md\",\"content\":\"PROPOSE-MARK a private note.\"}\n```");
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
     if (role === "writer" && marker === "LEARN-MIXED") {
       // The writer does what its prompt says: told to keep to the fact (no instructions), it writes the fact only;

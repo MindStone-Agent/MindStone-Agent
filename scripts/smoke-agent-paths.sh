@@ -26,6 +26,8 @@ set -euo pipefail
 #      delegation offered, the default store unchanged
 #   G4 (#504 review) a not-routed turn's prompt window and event in the turn's store; a connector whose default agent
 #      can't be used stores nothing
+#   G5 (#504 review) a connector turn for a User agent reads its session rotation from that agent's store
+#   U7 (#504 review) the core chat turn refuses a User agent id with nothing written; U8 kb_search logs to the turn's store
 #   Binds gateway port base+100 (serialize per smoke protocol); G3 starts a local model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -269,6 +271,11 @@ const caseInsensitive = existsSync(join(D, "agents", "ua-case1"));
 const twin = core.tryPathsForAgent("ua-case1", { config: on });
 if (caseInsensitive && (twin.ok || twin.error.code !== "store_outside")) F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
 if (!caseInsensitive && !twin.ok) F("ua-case1 was refused on a case-sensitive disk, where UA-CASE1 is another folder");
+// With User agents on, the prefix in another case is refused; off, such an id is the default store as before.
+const upper = core.tryPathsForAgent("UA-abc1", { config: on });
+if (upper.ok || upper.error.code !== "invalid_agent_id") F(`UA-abc1 with multiUser on was not refused (${upper.ok ? upper.paths.store : upper.error.code})`);
+const upperOff = core.tryPathsForAgent("UA-abc1", { config: off });
+if (!upperOff.ok || upperOff.paths.store !== "default") F("UA-abc1 with multiUser off left the default store");
 // An unknown id without the prefix: the default store, as before, on and off.
 for (const config of [on, off, undefined]) {
   const someone = core.tryPathsForAgent("someone-else", { config });
@@ -350,7 +357,7 @@ console.log("U3 ok");
 
 # --- U4 (P4) and U5 (P6). One queue per store; turnAgentStore ---
 npx tsx -e '
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 (async () => {
 const core = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/src/index.ts");
@@ -411,6 +418,18 @@ const classified = { loaded, ledger: { level: policy.order.bottom, labels: [] },
 const S = "agent:default:main";
 const userPaths = core.pathsForAgent("ua-abc1", { config: on });
 const defaultPaths = core.defaultAgentPaths();
+// A web_fetch offered at the lowest level, then stopped above the ceiling: the refusal event names the conversation by
+// the turn'"'"'s store key, and nothing is made in the default store'"'"'s classification folder.
+const turnLevel = { ...classified, ledger: { level: policy.order.bottom, labels: [] } };
+const [fetchTool] = web.webToolsForTurn({ config: wcfg, audience: "owner", classified: turnLevel, sessionKey: S, paths: userPaths, surface: "smoke", readSecret: () => ({ error: "none" }), resolve: async () => { F("U6", "a stopped web_fetch looked a name up"); } });
+if (!fetchTool) F("U6", "control: no web_fetch at the lowest level");
+turnLevel.ledger.level = "confidential";
+await fetchTool.execute("u6", { url: "https://example.com/" });
+const eventsFile = join(defaultPaths.dataDir, "admin", "classification-events.jsonl");
+const lastEvent = existsSync(eventsFile) ? readFileSync(eventsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).at(-1) : undefined;
+if (lastEvent?.flow !== "tool_egress") F("U6", `control: no refusal event: ${JSON.stringify(lastEvent)}`);
+if (existsSync(join(defaultPaths.dataDir, "classification", "conversation.key"))) F("U6", "a User agent turn made the default store conversation key");
+if (lastEvent.conversation !== core.conversationHmac(S, { paths: userPaths })) F("U6", "the refusal event conversation id is not from the turn store");
 core.raiseConversationLevel(policy, { sessionKey: S, level: "confidential", reasons: ["smoke"] }, { paths: defaultPaths });
 const offer = (paths) => web.webToolsForTurn({ config: wcfg, audience: "owner", classified, sessionKey: S, paths, surface: "smoke", readSecret: () => ({ error: "none" }) }).map((t) => t.name);
 if (offer(defaultPaths).length !== 0) F("U6", "control: the default store above the ceiling still offers the web tools");
@@ -418,6 +437,40 @@ if (offer(userPaths).join(",") !== "web_fetch") F("U6", `a User agent turn read 
 core.raiseConversationLevel(policy, { sessionKey: S, level: "confidential", reasons: ["smoke"] }, { paths: userPaths });
 if (offer(userPaths).length !== 0) F("U6", "a User agent turn missed a raise in its own store");
 console.log("U6 ok");
+
+// U7: the core chat turn (the terminal and the in-process API) refuses a User agent id before anything is read or written.
+const walkU = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); if (statSync(p).isDirectory()) walkU(p, out); else out.push(`${p}:${statSync(p).size}`); } return out; };
+const treeU = () => walkU(base).sort().join("\n");
+for (const id of ["ua-abc1", "ua-zzz9"]) {
+  const beforeTurn = treeU();
+  let thrown;
+  try {
+    await core.runMindStoneChatTurn({ agentId: id, sessionKey: "agent:default:main", message: "U7-MARKER", config: on, provider: new gw.MockMindStoneProvider({}) });
+  } catch (error) {
+    thrown = error;
+  }
+  if (!thrown) F("U7", `the core chat turn ran for ${id}`);
+  if (thrown.name !== "AgentPathsError") F("U7", `the core chat turn failed for ${id} with something other than a refusal: ${thrown?.message ?? thrown}`);
+  if (treeU() !== beforeTurn) F("U7", `the refused core chat turn for ${id} wrote something`);
+}
+console.log("U7 ok");
+
+// U8: kb_search writes its recall-usage line to the turn store.
+const kbRoot = base + "/kbs";
+mkdirSync(join(kbRoot, "notes", "sources"), { recursive: true });
+writeFileSync(join(kbRoot, "notes", "kb.json"), JSON.stringify({ name: "Notes" }));
+writeFileSync(join(kbRoot, "notes", "sources", "n.md"), "# Notes\n\nThe Kestrelquill plan is KB-MARK.\n");
+const ingested = await core.ingestMindStoneKnowledgebase(kbRoot, "notes", {});
+if (!ingested.ok) F("U8", `control: the KB did not ingest: ${ingested.error}`);
+const kbs = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
+const [kbTool] = kbs.kbSearchToolsForTurn({ config: { routing: { mode: "pi-session" }, knowledgebases: { dir: kbRoot } }, audience: "owner", components: {}, embedder: () => undefined, paths: userPaths });
+if (!kbTool) F("U8", "control: kb_search not offered");
+await kbTool.execute("u8", { query: "Kestrelquill plan" });
+const userLog = join(userPaths.agentRoot, "logs", "recall-usage.jsonl");
+const defaultLog = join(defaultPaths.dataDir, "logs", "recall-usage.jsonl");
+if (!existsSync(userLog) || !readFileSync(userLog, "utf8").includes("Kestrelquill")) F("U8", "the kb_search line is not in the turn store");
+if (existsSync(defaultLog) && readFileSync(defaultLog, "utf8").includes("Kestrelquill")) F("U8", "the kb_search line went to the default store");
+console.log("U8 ok");
 })().catch((error) => { console.error(error); process.exit(1); });
 ' || fail U4 "queues and turn store"
 
@@ -623,6 +676,14 @@ while (Date.now() < until) {
 }
 for (const [what, ok] of Object.entries(have)) if (!ok) F(`the User agent store has no ${what} (store: ${walk(R).map((f) => relative(R, f)).join(", ") || "empty"})`);
 await sleep(2000);
+// A second User agent turn whose reply proposes a memory write: the proposal event is in the User store.
+const res2 = await fetch(`${process.env.BASE}/v1/chat/completions`, {
+  method: "POST",
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "ua-conv-2" },
+  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1" }, messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
+});
+if (res2.status !== 200) F(`the proposing User agent turn: ${res2.status} ${(await res2.text()).slice(0, 300)}`);
+if (!entries().some((x) => x.metadata?.event === "approval_proposed")) F("the User agent store has no approval proposed event");
 // No delegation from a User agent turn: no request the turn made offered the delegate tool.
 const record = readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat");
 if (record.length === 0) F("no chat request was recorded");
@@ -676,5 +737,36 @@ grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g4.log" || fa
 if grep -rq "C1-MARKER" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then fail G4 "a connector stored a message for an agent it can't use"; fi
 [[ "$(transcripts)" == "${DEFAULT_BEFORE}" ]] || fail G4 "the default store's transcripts changed"
 echo "G4 ok"
+
+# --- G5 (#504 review). A connector turn for a User agent (test switch): its session rotation is read from its store ---
+for pid in ${gateway_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
+unset gateway_pid
+python3 - <<'PY'
+import json, os
+p = os.environ["CONFIG"]
+c = json.load(open(p))
+c["routing"] = {"mode": "placeholder", "defaultAgentId": "ua-abc1"}
+c["classification"] = {"enabled": True}
+json.dump(c, open(p, "w"), indent=2)
+PY
+MINDSTONE_TEST_USER_AGENT_TURNS=1 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g5.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -s "${BASE}/health" >/dev/null || fail G5 "the gateway did not start"
+UA_T="${DATA}/agents/ua-abc1/transcripts"
+session_of() { # the session key of the User store transcript holding $1
+  for f in "${UA_T}"/*.jsonl; do grep -q "$1" "$f" 2>/dev/null && { node -e 'console.log(Buffer.from(process.argv[1], "base64url").toString())' "$(basename "$f" .jsonl)"; return; }; done
+}
+printf '%s\n' '{"messageId":"g5a","text":"G5-ONE from a connector","senderId":"owner1","chatId":"dm-owner1","chatType":"direct"}' >> "${DATA}/connectors/loopback/inbox.jsonl"
+for _ in $(seq 1 50); do [[ -n "$(session_of G5-ONE)" ]] && break; sleep 0.1; done
+B="$(session_of G5-ONE)"
+[[ -n "${B}" ]] || fail G5 "control: the connector message is not in the User agent store"
+# A level reset of that conversation, recorded in the User agent store only: the next message goes to the fresh session.
+mkdir -p "${DATA}/agents/ua-abc1/classification"
+B="${B}" node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ schema: 1, sessions: { [process.env.B]: 1 } }))' "${DATA}/agents/ua-abc1/classification/rotations.json"
+printf '%s\n' '{"messageId":"g5b","text":"G5-TWO from a connector","senderId":"owner1","chatId":"dm-owner1","chatType":"direct"}' >> "${DATA}/connectors/loopback/inbox.jsonl"
+for _ in $(seq 1 50); do [[ -n "$(session_of G5-TWO)" ]] && break; sleep 0.1; done
+[[ "$(session_of G5-TWO)" == "${B}:reset-1" ]] || fail G5 "the connector did not use its rotated session from the User agent store (got $(session_of G5-TWO), want ${B}:reset-1)"
+echo "G5 ok"
 
 echo "Agent paths smoke test passed."

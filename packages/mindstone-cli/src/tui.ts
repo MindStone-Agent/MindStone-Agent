@@ -517,8 +517,6 @@ async function sendTuiTurn(params: {
   };
   return runMindStoneChatTurn({
     agentId: params.ctx.agentId,
-    // The terminal reads and writes the default store (#391).
-    paths: pathsForAgent(DEFAULT_AGENT_ID),
     sessionKey: params.ctx.sessionKey,
     message: params.message,
     config,

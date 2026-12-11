@@ -133,8 +133,11 @@ export function tryPathsForAgent(
 ): { ok: true; paths: AgentPaths } | { ok: false; error: AgentPathsError } {
   const base = installPathsOf(options.paths ?? runtimePathsFromEnv());
   const id = agentId ?? DEFAULT_AGENT_ID;
-  if (!id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };
   const on = multiUserEnabled(options.config);
+  // With User agents on, the prefix in another case ("UA-abc1") is refused too: on a case-insensitive disk its folder is
+  // a User agent's. Off, such an id runs as today.
+  if (on && hasReservedPrefix(id) && !id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
+  if (!id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };
   // A `config.agents` key that already starts "ua-" keeps working while User agents are off (F3: the doctor warns).
   // With them on, the prefix means a User agent only.
   if (!on && isConfiguredAgentId(options.config, id)) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };
@@ -142,8 +145,8 @@ export function tryPathsForAgent(
   if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };
   if (!readUserAgentIndex(base.dataDir).agents.some((agent) => agent.id === id)) return { ok: false, error: new AgentPathsError("unknown_agent", id) };
   const paths = userAgentPaths(base, id);
-  // One confinement root, checked as the store is resolved (storeStaysInPlace): the folder and each store entry in it
-  // that exists are themselves, not links. A link planted after this needs write access to the host's data folder.
+  // One confinement root, checked as the store is resolved (storeStaysInPlace): the folder and each top-level store
+  // entry in it that exists are themselves, not links. A deeper or later link needs write access to the host's data folder.
   if (!storeStaysInPlace(join(base.dataDir, "agents"), paths.agentRoot, id)) return { ok: false, error: new AgentPathsError("store_outside", id) };
   return { ok: true, paths };
 }
@@ -163,9 +166,10 @@ const USER_AGENT_STORE_ENTRIES = [
  * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
  * yet counts by the nearest one that is) and, when it exists, exactly `<agentsDir>/<id>` there in the case it has on
  * disk (realpathSync.native), so a link to another agent's folder, or a configured agent's folder that differs only in
- * case on a case-insensitive disk, is refused. Every store entry the gateway uses that exists (USER_AGENT_STORE_ENTRIES)
- * must be that entry itself, not a link. Checked when the store is resolved: a link someone with write access to the
- * host's data folder plants afterwards isn't caught (the host's data folder is the trust boundary).
+ * case on a case-insensitive disk, is refused. Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must
+ * be that entry itself, not a link; anything below them isn't checked. Checked when the store is resolved: a link
+ * someone with write access to the host's data folder plants below the top level, or afterwards, isn't caught (the
+ * host's data folder is the trust boundary; opening files without following links is MSA-2's).
  */
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;

@@ -608,8 +608,6 @@ async function runOneChatTurn(params: {
   const model = resolveMindStoneChatModel({ config, agentId, routingMode: mode, metadata });
   return runMindStoneChatTurn({
     agentId,
-    // The terminal reads and writes the default store (#391).
-    paths: pathsForAgent(DEFAULT_AGENT_ID),
     sessionKey,
     message: params.message,
     config,

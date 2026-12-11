@@ -390,11 +390,15 @@ today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `
 is listed in `<dataDir>/agents/index.json` and `multiUser.enabled` is on; any other `ua-` id is
 refused (a typed error, never the default store). So is a listed id whose folder isn't itself:
 when the store is resolved, `<dataDir>/agents/<id>` must be exactly that folder inside
-`<dataDir>/agents` (links followed, compared in the case it has on disk), and each store folder or
-file the gateway uses inside it that exists must be that entry, not a link. A link planted after the
-check needs write access to the host's data folder, which is the trust boundary. A
+`<dataDir>/agents` (links followed, compared in the case it has on disk), and each top-level store
+entry inside it (the store's folders and LOG.md) that exists must be that entry, not a link. Links
+below the top level aren't checked, nor is a link planted after the check: both need write access to
+the host's data folder, which is the trust boundary (opening files without following links is
+MSA-2's). A
 `config.agents` key (or `routing.defaultAgentId`) that already starts with `ua-`, in any case, keeps working while
-`multiUser.enabled` is off; a new one can't be saved. Every entry point resolves the store once and
+`multiUser.enabled` is off; a new one can't be saved. The core chat turn (the terminal's, and the
+in-process App Engine API) is default-store only for now and refuses a User agent's id. Every gateway
+entry point resolves the store once and
 uses it for the message it stores and for the turn.
 
 Unchanged by the slice, and still the install's: IDENTITY.md and USER.md, the identity-formation
