@@ -249,6 +249,13 @@ for (const [label, agentId, agentPaths, audience] of [["a User agent store as th
   const routed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId, agentPaths, audience, config: on });
   if (routed.status !== 404) F("UA10", `${label}: ${routed.status}`);
 }
+// With no store given, the turn resolves one as the install's own client, which owns no User agent.
+const noStore = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-a1", audience: "agent_owner", config: on });
+if (noStore.status !== 404) F("UA10", `no store given: a User agent turn ran for the install (${noStore.status})`);
+// A User agent's run is recorded in its own store, so an abort from another store never finds it.
+let runStore: string | undefined;
+const mockRun = await gw.runConfiguredRoute({ sessionKey: "ua10-run", agentId: "ua-a1", agentPaths: userPaths, audience: "agent_owner", config: { ...on, routing: { mode: "mock", mock: { responsePrefix: "Mock" } } }, onRunStarted: (id: string) => { runStore = gw.runManager.get(id)?.storeKey; } });
+if (mockRun.status !== 200 || runStore !== "ua-a1") F("UA10", `a User agent run is recorded in store ${runStore} (status ${mockRun.status})`);
 writeIndex({ version: 1, agents: [{ id: "ua-n1", ownerKey: "console:one", name: "No model", createdAt: "t" }] });
 const noModel = store("ua-n1", on, ONE);
 if (!noModel.ok) F("UA10", "control: the version 1 agent has no store for its owner");
