@@ -65,6 +65,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -1006,6 +1007,8 @@ function appendRunnerStreamTranscriptEvents(input: {
   streamOptions: RunnerStreamOptions;
   /** The run's App Engine scope, stamped on each event so backfill labels it with its own run (#62). */
   scope?: Record<string, string>;
+  /** The turn's agent store (#391). */
+  paths: AgentPaths;
 }): TranscriptEntry[] {
   if (!input.streamOptions.persistTranscriptEvents || input.streamOptions.maxEvents <= 0) return [];
   const selectedTypes = new Set(input.streamOptions.eventTypes);
@@ -1021,7 +1024,7 @@ function appendRunnerStreamTranscriptEvents(input: {
       runId: input.runId,
       source: input.source,
       metadata: { ...runnerStreamEventMetadata(event), ...(input.scope ? { scope: input.scope } : {}) },
-    }));
+    }, { paths: input.paths }));
 }
 
 function resolveRoutingMode(config: MindStoneConfig | undefined): "placeholder" | "mock" | "pi" | "pi-session" {
@@ -1046,7 +1049,7 @@ function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string,
   };
 }
 
-function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelProvider | undefined {
+function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") return new MockMindStoneProvider(config?.routing?.mock);
   if (mode === "pi-session") {
@@ -1054,7 +1057,8 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
     return new PiSessionMindStoneProvider({
       projectRoot: paths.root,
       agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
-      sessionDir: paths.piSessionDir,
+      // The turn's agent store keeps its own Pi sessions (#391); the default store's are where they are today.
+      sessionDir: (agentPaths ?? defaultAgentPaths(paths)).piSessionDir,
       cwd: config?.workspace?.root,
       defaultModel: config?.routing?.defaultModel,
       contextManagement: config?.contextManagement,
@@ -1097,7 +1101,14 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
 type RouteAudience = "owner" | "non_owner" | "tenant";
 
 /** Whose turn a file comes from (#219): kept in the file's meta, so per-user access can come later. */
-export type GatewayTurnInfo = { sessionKey?: string; audience?: RouteAudience; /** An App Engine run with a scope: it can't propose a network domain (#220). */ scoped?: boolean };
+export type GatewayTurnInfo = {
+  sessionKey?: string;
+  audience?: RouteAudience;
+  /** An App Engine run with a scope: it can't propose a network domain (#220). */
+  scoped?: boolean;
+  /** The turn's agent store (#391): its Pi sessions and the files it stores. Absent: the default store. */
+  paths?: AgentPaths;
+};
 
 /** The files.ttlHours the config sets now, read when a file is stored. */
 function fileTtlHours(paths: MindStoneRuntimePaths): unknown {
@@ -1140,7 +1151,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
       let storedId: string | undefined;
       try {
         const meta = storeFileBytes({
-          dataDir: paths.dataDir,
+          dataDir: agentDataDir(paths),
           name: file.name,
           bytes: file.bytes,
           source: { kind: "mcp", server: from.server, tool: from.tool, ...(file.declaredType ? { declaredType: file.declaredType } : {}) },
@@ -1155,7 +1166,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
         return { ok: true, line };
       } catch (error) {
         // Nothing stays stored that the model wasn't told about.
-        if (storedId) removeStoredFile(paths.dataDir, storedId);
+        if (storedId) removeStoredFile(agentDataDir(paths), storedId);
         return { ok: false, reason: error instanceof Error ? error.message : "it could not be stored" };
       }
     },
@@ -1192,7 +1203,7 @@ function sandboxShareFile(paths: MindStoneRuntimePaths, sharedBy: GatewayTurnInf
   const turn: GatewayTurnInfo = { ...sharedBy, ...(sharedBy.sessionKey ? { sessionKey: delegateParentSessionKey(sharedBy.sessionKey) } : {}) };
   return async ({ path, stream }) => {
     const meta = await storeFileStream({
-      dataDir: paths.dataDir,
+      dataDir: agentDataDir(paths),
       name: path,
       stream,
       source: { kind: "sandbox", path },
@@ -1205,7 +1216,7 @@ function sandboxShareFile(paths: MindStoneRuntimePaths, sharedBy: GatewayTurnInf
     try {
       line = `Stored. Put this Markdown link in your reply exactly as written, not inside code or backticks: ${fileMarkdownLink(meta)} (${formatSize(meta.size)}; the user downloads it from the MindStone Console; it expires ${meta.expiresAt})`;
     } catch (error) {
-      removeStoredFile(paths.dataDir, meta.id);
+      removeStoredFile(agentDataDir(paths), meta.id);
       throw error;
     }
     auditStoredFile(paths, meta, { source: "sandbox" }, turn);
@@ -1233,7 +1244,9 @@ export function piSessionRunnerOptions(
   toolsAllowed = false,
   turn?: GatewayTurnInfo,
 ): ConstructorParameters<typeof PiSessionAgentRunner>[0] {
-  const paths = runtimePathsFromEnv();
+  // The turn's agent store (#391): its Pi sessions and stored files. Install settings (the Pi agent dir, config,
+  // secrets, the audit) are the same for every store.
+  const paths: AgentPaths = turn?.paths ?? defaultAgentPaths(runtimePathsFromEnv());
   const options: ConstructorParameters<typeof PiSessionAgentRunner>[0] = {
     projectRoot: paths.root,
     agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
@@ -1316,7 +1329,10 @@ async function appendAutoCompactTranscriptEvent(input: {
   signal?: AbortSignal;
   /** The session's classification level, recorded in the handoff when classification is on (#324 PR 2). */
   classificationLevel?: string;
+  /** The turn's agent store (#391): the handoff and the event. Absent: the default store. */
+  paths?: AgentPaths;
 }): Promise<TranscriptEntry> {
+  const paths = input.paths ?? defaultAgentPaths();
   const metadata: Record<string, unknown> = { ...input.event };
   let text = input.event.event === "auto_compact_required"
     ? `Auto-compact threshold reached at ${input.event.utilizationPercent.toFixed(1)}% utilization. Checkpoint/handoff/compact should run.`
@@ -1332,7 +1348,7 @@ async function appendAutoCompactTranscriptEvent(input: {
         source: input.source,
         runId: input.runId,
         ...(input.classificationLevel ? { classificationLevel: input.classificationLevel } : {}),
-      });
+      }, { paths });
       const compaction = resolveRoutingMode(input.config) === "pi-session" && input.runner?.compact && input.model
         ? await input.runner.compact({
             sessionKey: input.sessionKey,
@@ -1372,7 +1388,7 @@ async function appendAutoCompactTranscriptEvent(input: {
     runId: input.runId,
     source: input.source,
     metadata,
-  });
+  }, { paths });
 }
 
 function maybeRecordPromptWindowEvent(input: {
@@ -1653,17 +1669,37 @@ function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, a
  * - After the reply, never ahead of it: the update starts on a later tick.
  * - Without a session key, memory files only (a memory file the gateway wrote, indexMemoryNow).
  */
-let recallIndexTail: Promise<void> = Promise.resolve();
-let recallIndexFailedAt = 0;
+/**
+ * One queue per agent store (#391): an update for one agent's index never waits behind, or waits for, another's. The
+ * default store's key is "default", whichever configured agent the turn ran as.
+ */
+const recallIndexQueues = new Map<string, { tail: Promise<void>; failedAt: number }>();
+
+/** The recall index queue of these paths' store, made on first use. */
+export function recallIndexQueueOf(paths: AgentPaths): { tail: Promise<void>; failedAt: number } {
+  const key = agentStoreKey(paths);
+  let queue = recallIndexQueues.get(key);
+  if (!queue) {
+    queue = { tail: Promise.resolve(), failedAt: 0 };
+    recallIndexQueues.set(key, queue);
+  }
+  return queue;
+}
+
+/** The stores with a recall index queue, by key (the agent-paths smoke reads it). */
+export function recallIndexQueueKeys(): string[] {
+  return [...recallIndexQueues.keys()];
+}
 
 /** Waits before retrying a turn update that found the index locked (a rebuild running), in milliseconds (1, 3 and 10 s). */
 const RECALL_INDEX_BUSY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
 const isDatabaseBusy = (error: unknown) => /database is locked|SQLITE_BUSY/i.test(error instanceof Error ? error.message : String(error));
 
-function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: string): void {
+function queueRecallIndex(config: MindStoneConfig | undefined, paths: AgentPaths, sessionKey?: string): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
-  const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey);
-  recallIndexTail = recallIndexTail
+  const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey, { paths });
+  const queue = recallIndexQueueOf(paths);
+  queue.tail = queue.tail
     .then(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
@@ -1673,7 +1709,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
       let indexed: Awaited<ReturnType<typeof indexSqliteMemoryTurn>>;
       for (let attempt = 0; ; attempt += 1) {
         try {
-          indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+          indexed = await indexSqliteMemoryTurn({ transcriptFile, config, paths, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
           break;
         } catch (error) {
           const delay = RECALL_INDEX_BUSY_RETRY_DELAYS_MS[attempt];
@@ -1684,11 +1720,11 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
       if (indexed.chunksRejected > 0) {
         console.warn(`[mindstone] the embedding model refused ${indexed.chunksRejected} memory chunks in this turn's index update; they are found by their words until embedded, and after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart one is skipped, and tried again a day later (see mindstone memory status) (#170)`);
       }
-      recallIndexFailedAt = 0;
-      queueMemoryReembed(config);
+      queue.failedAt = 0;
+      queueMemoryReembed(config, paths);
     })
     .catch((error: unknown) => {
-      recallIndexFailedAt = Date.now();
+      queue.failedAt = Date.now();
       console.warn(`[mindstone] recall index update failed: ${error instanceof Error ? error.message : String(error)}`);
     });
 }
@@ -1702,23 +1738,23 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
  * doctor` counts what isn't (`mindstone memory rebuild` builds it all again).
  * Never fails the write it follows: a failure is logged.
  */
-function indexMemoryNow(config: MindStoneConfig | undefined): void {
+function indexMemoryNow(config: MindStoneConfig | undefined, paths: AgentPaths): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
   try {
-    indexSqliteMemorySources({ config, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+    indexSqliteMemorySources({ config, paths, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
   } catch (error) {
     console.warn(`[mindstone] indexing a memory file failed; the next turn's update indexes it: ${error instanceof Error ? error.message : String(error)}`);
   }
-  queueRecallIndex(config);
+  queueRecallIndex(config, paths);
 }
 
 /**
  * A learned memory just undone (#317 phase 2) leaves the recall index at once, through the same
  * entry point that indexed it. Throws: the undo is taken back when this fails.
  */
-function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]): void {
+function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[], paths: AgentPaths): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
-  const result = indexSqliteMemorySources({ config, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+  const result = indexSqliteMemorySources({ config, paths, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
   // Nothing removed means the index still holds it under some other id: a failure, not an undo.
   if (result.sourcesRemoved === 0) throw new Error("the index held no source for the undone memory");
 }
@@ -1795,9 +1831,9 @@ const memoryLearning = new MemoryLearningQueue({
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
   },
   appendEvent: (input) => {
-    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
-  indexWritten: (config) => indexMemoryNow(config),
+  indexWritten: (config, paths) => indexMemoryNow(config, paths ? agentPathsOf(paths) : defaultAgentPaths()),
   // The config as it is now: learning turned off since the turn was queued makes no call.
   liveConfig: () => loadGatewayConfig().config,
 });
@@ -1809,7 +1845,7 @@ const memoryLearning = new MemoryLearningQueue({
 const experientialWeighting = new ExperientialWeightingQueue({
   decide: decisionGate.decide,
   appendEvent: (input) => {
-    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
   liveConfig: () => loadGatewayConfig().config,
 });
@@ -1834,14 +1870,14 @@ function weightChangeView(entry: { ts: string; source: string; changes: Record<s
  */
 function scheduleLastRecalled(
   hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
-  turn: { config?: MindStoneConfig; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
+  turn: { config?: MindStoneConfig; paths: AgentPaths; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
 ): void {
   if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
   // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
   const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
   setImmediate(() => {
     try {
-      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config });
+      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config, paths: turn.paths });
     } catch (error) {
       console.warn(`[mindstone] the memories' last recall was not recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1889,9 +1925,9 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
   },
   appendEvent: (input) => {
-    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
-  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+  readEntries: (sessionKey, paths) => readTranscriptEntries(sessionKey, { paths: paths ?? defaultAgentPaths() }),
   // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
   liveConfig: () => loadGatewayConfig().config,
 });
@@ -1900,10 +1936,10 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
  * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
-function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
+function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean, paths: AgentPaths): { promptText: string } | undefined {
   if (!eligible || !workingNotePlacementOn(config)) return undefined;
   try {
-    const text = renderWorkingNote(readWorkingNote(sessionKey));
+    const text = renderWorkingNote(readWorkingNote(sessionKey, paths));
     return text ? { promptText: text } : undefined;
   } catch (error) {
     console.warn(`[mindstone] the working note was left out of this turn: ${error instanceof Error ? error.message : String(error)}`);
@@ -1924,17 +1960,20 @@ function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: s
  * recall no longer counts: memory is embedded with it off too, #317), and chunks removed or rewritten meanwhile aren't sent (#157 review). A failed run is logged and left for
  * a minute (the chunks keep word match meanwhile).
  */
-let memoryReembedRunning = false;
-let memoryReembedFailedAt = 0;
+/** The re-embed run's state per agent store (#391), by agentStoreKey. */
+const memoryReembedStates = new Map<string, { running: boolean; failedAt: number }>();
 
 class MemoryReembedStopped extends Error {}
 
 /** The usage attribution of background work no turn owns (#323). */
 const SYSTEM_USAGE: UsageAttribution = { userId: "system", audience: "system" };
 
-function queueMemoryReembed(config: MindStoneConfig | undefined): void {
-  if (memoryReembedRunning || (memoryReembedFailedAt && Date.now() - memoryReembedFailedAt < 60_000)) return;
-  memoryReembedRunning = true;
+function queueMemoryReembed(config: MindStoneConfig | undefined, paths: AgentPaths): void {
+  const storeKey = agentStoreKey(paths);
+  const state = memoryReembedStates.get(storeKey) ?? { running: false, failedAt: 0 };
+  memoryReembedStates.set(storeKey, state);
+  if (state.running || (state.failedAt && Date.now() - state.failedAt < 60_000)) return;
+  state.running = true;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
   void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     const provider = createMemoryEmbeddingProvider(config);
@@ -1944,6 +1983,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     const embedderAtStart = JSON.stringify(resolveMemoryEmbeddingProviderConfig(config) ?? null);
     const result = await reembedSqliteMemoryOtherModel({
       config,
+      paths,
       provider,
       busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
       beforeBatch: async () => {
@@ -1960,16 +2000,16 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     if (result.chunksRejected > 0) {
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
-    memoryReembedFailedAt = 0;
+    state.failedAt = 0;
   })(), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;
-      memoryReembedFailedAt = Date.now();
+      state.failedAt = Date.now();
       console.warn(`[mindstone] memory re-embed after a model switch failed: ${error instanceof Error ? error.message : String(error)}`);
     })
     .finally(() => {
-      memoryReembedRunning = false;
+      state.running = false;
     });
 }
 
@@ -2083,11 +2123,12 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
  * a down embedder would otherwise add the wait to every turn (#106 review).
  * Chunks not embedded yet are still found by their words.
  */
-async function awaitRecallIndex(ms = 5_000): Promise<void> {
-  if (recallIndexFailedAt && Date.now() - recallIndexFailedAt < 60_000) return;
+async function awaitRecallIndex(paths: AgentPaths, ms = 5_000): Promise<void> {
+  const queue = recallIndexQueueOf(paths);
+  if (queue.failedAt && Date.now() - queue.failedAt < 60_000) return;
   let timer: NodeJS.Timeout | undefined;
   await Promise.race([
-    recallIndexTail,
+    queue.tail,
     new Promise<void>((resolve) => {
       timer = setTimeout(resolve, ms);
     }),
@@ -2679,10 +2720,12 @@ function refuseClassifiedTurn(params: {
   provider: string;
   surface: string;
   runId?: string;
+  /** The turn's agent store (#391). */
+  paths: AgentPaths;
 }): { routed: true; status: number; body: unknown } {
   const { input, classified, outcome } = params;
-  recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
-  recordClassifiedContent(classified, params.entries, params.source);
+  recordTurnClassification({ paths: params.paths, classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+  recordClassifiedContent(classified, params.entries, params.source, params.paths);
   const field = classificationResponseField(outcome);
   const entry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
@@ -2693,7 +2736,7 @@ function refuseClassifiedTurn(params: {
     ...(params.runId ? { runId: params.runId } : {}),
     metadata: { event: "classification_decision", ...field, why: outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
     classification: { level: outcome.level, by: "inherited", ...(outcome.reasons.length ? { reasons: [...outcome.reasons] } : {}) },
-  });
+  }, { paths: params.paths });
   return {
     routed: true,
     status: 200,
@@ -2706,14 +2749,14 @@ function refuseClassifiedTurn(params: {
  * a title or summary request that resends these messages under another session key is judged at the
  * level they were stored at. Never fails the turn.
  */
-function recordClassifiedContent(classified: TurnClassification, entries: readonly TranscriptEntry[], source: TranscriptEntry["source"], extra: readonly { text: string; level: string }[] = []): void {
+function recordClassifiedContent(classified: TurnClassification, entries: readonly TranscriptEntry[], source: TranscriptEntry["source"], paths: AgentPaths, extra: readonly { text: string; level: string }[] = []): void {
   try {
     const policy = classified.loaded.policy;
     const items = [
       ...entries.filter((entry) => entry.role !== "event" && entry.classification && typeof entry.text === "string" && entry.text.trim()).map((entry) => ({ hash: conversationTextHash(entry.text!), level: entry.classification!.level })),
       ...extra.filter((item) => item.text.trim()).map((item) => ({ hash: conversationTextHash(item.text), level: item.level })),
     ];
-    recordContentLevels(policy, source?.senderId ?? "owner", items);
+    recordContentLevels(policy, source?.senderId ?? "owner", items, { paths });
   } catch (error) {
     console.warn(`[mindstone] the classified content index could not be updated: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -2789,6 +2832,24 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
   }
 }
 
+/** The one answer a turn gets for an agent id with no store it may use (#391): it never says whether a User agent exists. */
+export const AGENT_UNAVAILABLE_TEXT = "there is no agent with that id that this request can use";
+export const AGENT_UNAVAILABLE_CODE = "agent_unavailable";
+
+/**
+ * The store a turn for this agent runs in (#391): the default store for "default", a configured agent or any other id
+ * without the "ua-" prefix, exactly as today. An id with the prefix is refused here with a typed error the caller turns
+ * into a 404, never a throw that ends the request: a bad id, an unlisted one, any while multiUser is off, and in this
+ * release every User agent, since no caller is checked against an agent's owner yet (that check comes with the
+ * routes that let a User reach their agent).
+ */
+export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined): { ok: true; paths: AgentPaths } | { ok: false; error: AgentPathsError } {
+  const resolved = tryPathsForAgent(agentId, { config });
+  if (!resolved.ok) return resolved;
+  if (resolved.paths.store === "user") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
+  return resolved;
+}
+
 async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
   agentId: string;
@@ -2853,12 +2914,16 @@ async function runConfiguredRouteUncounted(input: {
   status: number;
   body: unknown;
 }> {
-  const provider = resolveProvider(input.config);
+  // The turn's agent store (#391), before anything is read or written: every per-agent file below is read through it.
+  const store = turnAgentStore(input.agentId, input.config);
+  if (!store.ok) return { routed: true, status: 404, body: { ok: false, error: AGENT_UNAVAILABLE_TEXT, code: AGENT_UNAVAILABLE_CODE } };
+  const agentPaths = store.paths;
+  const provider = resolveProvider(input.config, agentPaths);
   if (!provider) return { routed: false, status: 501, body: undefined };
 
   let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
-  const entries = readTranscriptEntries(input.sessionKey);
-  const currentHandoff = readCurrentHandoff();
+  const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
+  const currentHandoff = readCurrentHandoff(agentPaths);
   // The handoff is the verbatim tail of an owner session: never replayed into
   // a non-owner turn (#61) or a scoped App Engine / tenant run (#62).
   // A handoff is replayed only into the session that wrote it (#38): with a
@@ -2911,7 +2976,7 @@ async function runConfiguredRouteUncounted(input: {
   // reads a level that is about to rise. A level that can't be recorded throws: nothing is sent.
   // Off, none of this runs.
   const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
-    const decided = await classifyTurn({
+    const decided = await classifyTurn({ paths: agentPaths,
       loaded: classification,
       sessionKey: input.sessionKey,
       history: resolveRoutingMode(input.config) === "pi-session" ? "session" : "transcript",
@@ -2926,7 +2991,7 @@ async function runConfiguredRouteUncounted(input: {
     });
     // Recorded before the model is asked: a turn that fails part-way may already be in the session.
     if (decided && decided.outcome.outcome !== "refuse") {
-      recordTurnClassification({
+      recordTurnClassification({ paths: agentPaths,
         classified: decided,
         entries,
         sessionKey: input.sessionKey,
@@ -2940,7 +3005,7 @@ async function runConfiguredRouteUncounted(input: {
     return decided;
   });
   if (classified?.outcome.outcome === "refuse") {
-    return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface });
+    return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface, paths: agentPaths });
   }
   // A route runs this turn on the cleared model; the agent's model setting is left as it is (§3.2).
   const requestedModelId = model.id;
@@ -2976,7 +3041,7 @@ async function runConfiguredRouteUncounted(input: {
       text: workflowEvent.text,
       source,
       metadata: workflowEvent.metadata,
-    });
+    }, { paths: agentPaths });
   }
 
   // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
@@ -2997,7 +3062,7 @@ async function runConfiguredRouteUncounted(input: {
           // A turn cleared only by its rewind runs once the session has moved (or not at all): the
           // taken-back messages' raises, not yet dropped (that happens as the rewind settles), don't count.
           const takenBack = classified.rewindRequired ? rewindHashes(rewindRequest) : undefined;
-          const now = classified.history === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey), takenBack) : undefined;
+          const now = classified.history === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey, { paths: agentPaths }), takenBack) : undefined;
           return maxLevel(classification.policy.order, [classified.ledger.level, ...(now ? [now.level] : [])], classification.policy.defaultLevel);
         },
         reasons: classified.ledger.reasons,
@@ -3019,7 +3084,7 @@ async function runConfiguredRouteUncounted(input: {
           ...(classified.rewindRequired ? { mustRewind: true } : {}),
           onRewound: (droppedUserTurns) => {
             try {
-              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken });
+              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken }, { paths: agentPaths });
             } catch (error) {
               // Not lowered: the conversation stays at the higher level, which is safe.
               console.warn(`[mindstone] the conversation's classification level was not lowered after a rewind: ${error instanceof Error ? error.message : String(error)}`);
@@ -3030,7 +3095,7 @@ async function runConfiguredRouteUncounted(input: {
         turnMetadata = { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: wrapped };
       }
       // The last check, made by the Pi provider with the model it actually resolved, just before it sends.
-      turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
+      turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ paths: agentPaths, classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
       // A route is said before the reply starts, beside it, as a tool line is (§4.3).
       if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
     }
@@ -3047,8 +3112,8 @@ async function runConfiguredRouteUncounted(input: {
             ...asked,
             onRewound: (droppedUserTurns: number) => {
               try {
-                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id });
-                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id }, agentPaths);
+                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } }, { paths: agentPaths });
               } catch (error) {
                 console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
               }
@@ -3061,15 +3126,15 @@ async function runConfiguredRouteUncounted(input: {
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
     if ((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) {
-      await awaitRecallIndex();
+      await awaitRecallIndex(agentPaths);
     }
     // Walked once and shared: the recall provider and the invariant tier both
     // read the same files, and the tier must not depend on the vector store.
-    const fileMemoryDocuments = discoverFileMemoryDocuments({ config: input.config });
+    const fileMemoryDocuments = discoverFileMemoryDocuments({ paths: agentPaths, config: input.config });
     // One decision for every tool surface this turn: the Pi runner's built-in
     // tools and skills, and the installed-skills prompt.
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
-    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope) });
+    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope), paths: agentPaths });
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
     const personaResult = input.route?.personaId
@@ -3134,14 +3199,14 @@ async function runConfiguredRouteUncounted(input: {
           if (!rewindSettled || workingNoteRetractionRan) return false;
           workingNoteRetractionRan = true;
           // The note is touched only when it is on in the config or already has a file (as on the reply path).
-          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey))) return false;
+          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey, agentPaths))) return false;
           const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
           if (!userEntry) return false;
           const ownerWordsOnly = learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry);
-          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey, agentPaths).retracted, ownerWordsOnly });
           const droppedIds = change.retracted;
           if (!droppedIds.length && !change.moved) return false;
-          const retracted = retractWorkingNoteSources(input.sessionKey, change);
+          const retracted = retractWorkingNoteSources(input.sessionKey, change, agentPaths);
           if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
             appendTranscriptEntry({
               sessionKey: input.sessionKey,
@@ -3151,7 +3216,7 @@ async function runConfiguredRouteUncounted(input: {
               runId: run.id,
               source,
               metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
-            });
+            }, { paths: agentPaths });
           }
           // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
           return retracted.movedSources > 0;
@@ -3167,9 +3232,10 @@ async function runConfiguredRouteUncounted(input: {
         audience: input.audience,
         scope: input.scope,
         agentId: input.agentId,
+        paths: agentPaths,
         // Experiential weighting (#188): a memory the agent reads is a use (hits +1, last_applied), capped, owner rule.
         onRead: (documentId) => {
-          countMemoryRead({ config: input.config, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
+          countMemoryRead({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
         },
       }),
       // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
@@ -3215,8 +3281,9 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
       }, {
-        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
-        indexWritten: (config) => indexMemoryNow(config),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }, { paths: agentPaths }),
+        indexWritten: (config) => indexMemoryNow(config, agentPaths),
+        paths: agentPaths,
       }),
       // The agent's memory_feedback (#188): the same turns as the save tools (experiential-weighting.ts).
       ...memoryFeedbackToolForTurn({
@@ -3234,7 +3301,8 @@ async function runConfiguredRouteUncounted(input: {
         source,
       }, {
         callerKey: weightingCallerKeyOfTurn(input.metadata),
-        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }, { paths: agentPaths }),
+        paths: agentPaths,
       }),
       // The conversation's plan (#342 item 3): the todo tool (todo-tool.ts).
       ...todoToolsForTurn({
@@ -3249,7 +3317,8 @@ async function runConfiguredRouteUncounted(input: {
         ...(turnUserEntryId ? { entryId: turnUserEntryId } : {}),
         source,
       }, {
-        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }, { paths: agentPaths }),
+        paths: agentPaths,
       }),
       // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
       ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
@@ -3280,7 +3349,7 @@ async function runConfiguredRouteUncounted(input: {
           enabled: (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
           provider: ((embedder) => selectMemoryRecallProvider({
-            sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
+            sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ paths: agentPaths, config: input.config, embeddingProvider: embedder }) : undefined,
             localDocuments: input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
             knowledgebases: createKnowledgebaseRecallProvider({
@@ -3297,6 +3366,7 @@ async function runConfiguredRouteUncounted(input: {
           excludeOwnerTranscripts: input.audience !== "owner",
           // The recall check (#317 PR C): off unless opted into; the owner's own turn only, never a delegated child's.
           check: recallCheckForTurn({ config: input.config, audience: input.audience, delegateChild }, { gate: decisionGate }),
+          paths: agentPaths,
         },
         invariants: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
@@ -3317,9 +3387,9 @@ async function runConfiguredRouteUncounted(input: {
         // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
         skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
         // The conversation's working note (#201), after the stable prefix and before recall.
-        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
+        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn, agentPaths),
         // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
-        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack),
+        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack, agentPaths),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
@@ -3349,7 +3419,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: { event: "persona_load_failed", personaId: personaResult.resolution?.personaId, reason: personaResult.resolution?.reason },
-      });
+      }, { paths: agentPaths });
     }
     if (route.identityFormation?.enabled) {
       appendTranscriptEntry({
@@ -3360,7 +3430,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: { event: "identity_formation_prompted", mode: route.identityFormation.mode, durable: false },
-      });
+      }, { paths: agentPaths });
     }
     if (route.handoffReplay) {
       appendTranscriptEntry({
@@ -3380,7 +3450,7 @@ async function runConfiguredRouteUncounted(input: {
           },
           durable: false,
         },
-      });
+      }, { paths: agentPaths });
       const maintenance = planPostCompactMaintenance({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
@@ -3396,7 +3466,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: maintenance,
-      });
+      }, { paths: agentPaths });
     }
 
     if (route.promptWindow.pruneEvent) {
@@ -3408,7 +3478,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: route.promptWindow.pruneEvent,
-      });
+      }, { paths: agentPaths });
     }
     const autoCompactEvent = route.promptWindow.autoCompactEvent;
     if (autoCompactEvent) {
@@ -3428,6 +3498,7 @@ async function runConfiguredRouteUncounted(input: {
         signal: run.abortController.signal,
         // The handoff's tail is copied from the transcript (refused and taken-back messages included): its level covers them.
         ...(classified ? { classificationLevel: handoffLevelFor(classified.loaded.policy, classified.fullLedger.level, route.promptWindow.entries) } : {}),
+        paths: agentPaths,
       }));
     }
 
@@ -3449,7 +3520,7 @@ async function runConfiguredRouteUncounted(input: {
           promptTokens: route.invariants.tokens,
           admissions: route.invariants.admissions,
         },
-      });
+      }, { paths: agentPaths });
     }
 
     if (route.memoryIndex && route.memoryIndex.total > 0) {
@@ -3469,7 +3540,7 @@ async function runConfiguredRouteUncounted(input: {
           total,
           promptTokens: route.memoryIndex.tokens,
         },
-      });
+      }, { paths: agentPaths });
     }
 
     if (route.memoryRecall?.hits.length) {
@@ -3501,11 +3572,11 @@ async function runConfiguredRouteUncounted(input: {
             source: typeof hit.metadata?.sessionKey === "string" ? hit.metadata.sessionKey : hit.kind,
           })),
         },
-      });
+      }, { paths: agentPaths });
     }
     // Each injected memory's latest recall (#188 follow-up): after this turn's own work, never in its way.
     if (route.memoryRecall?.hits.length) {
-      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
+      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, paths: agentPaths, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
     }
 
     if (route.memoryRecall?.check) {
@@ -3519,7 +3590,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: { event: "memory_recall_check", purpose: "recall_relevance", ...check },
-      });
+      }, { paths: agentPaths });
     }
 
     const runnerStreamTranscriptEvents = appendRunnerStreamTranscriptEvents({
@@ -3530,6 +3601,7 @@ async function runConfiguredRouteUncounted(input: {
       streamEvents,
       streamOptions,
       scope: input.scope,
+      paths: agentPaths,
     });
 
     // Action-proposal discipline (issues #21/#22) — same shared step as the
@@ -3617,10 +3689,10 @@ async function runConfiguredRouteUncounted(input: {
         ...(input.scope ? { scope: input.scope } : {}),
         providerDiagnostics: maskDiagnosticErrors(providerDiagnosticsFromChatResult(route.result)),
       },
-    });
+    }, { paths: agentPaths });
     runManager.complete(run.id);
-    if (classified) recordClassifiedContent(classified, entries, source, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
-    queueRecallIndex(input.config, input.sessionKey);
+    if (classified) recordClassifiedContent(classified, entries, source, agentPaths, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
+    queueRecallIndex(input.config, agentPaths, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
     if (ownerLearningTurn) {
@@ -3634,7 +3706,7 @@ async function runConfiguredRouteUncounted(input: {
       // runs whenever the note is on in the config or a note file exists (a refused decision model never skips it);
       // only asking the decision model waits for a refusal to lift.
       const noteConfigured = workingNoteConfiguredOn(input.config);
-      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey))) {
+      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey, agentPaths))) {
         try {
           // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
@@ -3647,16 +3719,16 @@ async function runConfiguredRouteUncounted(input: {
           // clear with no config change (models.json fixed, the provider added), and they are read once it does.
           // While nothing reads them the queue is capped at its ceiling, and that is logged once per conversation.
           if (!noteConfigured) {
-            noteState = readWorkingNote(input.sessionKey);
+            noteState = readWorkingNote(input.sessionKey, agentPaths);
           } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
-            const added = addWorkingNotePending(input.sessionKey, userEntry.id);
+            const added = addWorkingNotePending(input.sessionKey, userEntry.id, agentPaths);
             noteState = added.state;
             if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
               workingNoteCeilingLogged.add(input.sessionKey);
               console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
             }
           } else {
-            noteState = readWorkingNote(input.sessionKey);
+            noteState = readWorkingNote(input.sessionKey, agentPaths);
           }
           const due = workingNoteUpdateDue({
             pending: noteState.pending,
@@ -3666,7 +3738,7 @@ async function runConfiguredRouteUncounted(input: {
             // Data classification (#324 PR 3, M11): the decision model and the writer must be cleared for the conversation.
             const noteSettings = workingNoteSettings(input.config);
             const noteClassification = classified ? backgroundClassification({ classified, models: [noteSettings.decisionModel, noteSettings.writerModel ?? route.result.model?.id], purpose: "working_note", sessionKey: input.sessionKey, memoryCap: true }) : undefined;
-            workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id, ...(noteClassification ? { classification: noteClassification } : {}) });
+            workingNoteMaintainer.enqueue({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id, ...(noteClassification ? { classification: noteClassification } : {}) });
           }
         } catch (error) {
           console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
@@ -3675,6 +3747,7 @@ async function runConfiguredRouteUncounted(input: {
       if (userEntry && trustedOwnerMessage) {
         memoryLearning.enqueue({
           config: input.config,
+          paths: agentPaths,
           sessionKey: input.sessionKey,
           agentId: input.agentId,
           runId: run.id,
@@ -3697,6 +3770,7 @@ async function runConfiguredRouteUncounted(input: {
         const weighSettings = experientialWeightingSettings(input.config);
         experientialWeighting.enqueue({
           config: input.config,
+          paths: agentPaths,
           sessionKey: input.sessionKey,
           agentId: input.agentId,
           runId: run.id,
@@ -3783,24 +3857,24 @@ async function runConfiguredRouteUncounted(input: {
     if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError) && !(error instanceof ClassificationModelCheckError)) {
       const stopped = callScope.refused;
       try {
-        if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+        if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) }, { paths: agentPaths });
       } catch (raiseError) {
         console.warn(`[mindstone] the conversation's classification level could not be raised after a stopped call: ${raiseError instanceof Error ? raiseError.message : String(raiseError)}`);
       }
       const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: stopped.model, why: "uncleared", level: stopped.level, reasons: stopped.reasons.length ? stopped.reasons : [...classified.fullLedger.reasons], ruleId: stopped.why === "payload" ? "backstop.payload" : `runtime.${stopped.why}` };
-      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id, paths: agentPaths });
     }
     if (classified && (error instanceof PiSessionRewindRequiredError || error instanceof ClassificationModelCheckError)) {
       // The model check names the model the turn would actually have reached and the level it found.
       const checked = error instanceof ClassificationModelCheckError ? error : undefined;
       // Nothing was sent: the raise this turn recorded before the run goes too.
       try {
-        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });
+        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken }, { paths: agentPaths });
       } catch (dropError) {
         console.warn(`[mindstone] a refused turn's classification raise could not be removed: ${dropError instanceof Error ? dropError.message : String(dropError)}`);
       }
       const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: checked?.model ?? requestedModelId, why: "uncleared", level: checked?.level ?? classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: checked ? "model_check" : classified.outcome.ruleId };
-      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id, paths: agentPaths });
     }
     // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.
     const modelFailed = error instanceof PiSessionModelCallFailedError;
@@ -3814,7 +3888,7 @@ async function runConfiguredRouteUncounted(input: {
       source,
       runId: run.id,
       metadata: { event: "routing_failed", provider: provider.id, model: model.id, ...(input.scope ? { scope: input.scope } : {}) },
-    });
+    }, { paths: agentPaths });
     const noText = error instanceof PiSessionModelNoTextError;
     return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), ...(noText ? { reason: MODEL_NO_TEXT_REASON } : {}), entry } };
   } finally {
@@ -4655,7 +4729,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const fileMatch = /^\/admin\/files\/([^/]+)$/.exec(url.pathname);
   if (req.method === "GET" && fileMatch) {
     const id = fileMatch[1]!;
-    const stored = FILE_ID.test(id) ? readStoredFile(paths.dataDir, id) : undefined;
+    // The default store's files (#391): a User agent's files are served once its owner can be checked.
+    const stored = FILE_ID.test(id) ? readStoredFile(agentDataDir(defaultAgentPaths(paths)), id) : undefined;
     if (!stored) {
       sendJson(res, 404, { ok: false, error: "no such file, or it has expired" });
       return;
@@ -5234,7 +5309,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(file.path, markdown, mode);
       appendAdminAudit(paths.dataDir, { userId, action: "user_md_replaced", bytes: Buffer.byteLength(markdown, "utf-8") });
       // Indexed now when it lies where memory files are found (#317); identity files elsewhere are read every turn instead.
-      indexMemoryNow(loaded.config);
+      indexMemoryNow(loaded.config, defaultAgentPaths());
       sendJson(res, 200, { ok: true, bytes: Buffer.byteLength(markdown, "utf-8"), etag: userMarkdownEtag(Buffer.from(markdown, "utf-8")) });
     });
     return;
@@ -5882,7 +5957,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         });
         const { result } = approved;
         // An approved memory file is searchable now, not at the next turn (#317).
-        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config);
+        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
         // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
         if (result.kind === "sandbox_egress" && result.outcome === "approved") {
           try {
@@ -6736,7 +6811,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, `${JSON.stringify(next, null, 2)}\n`, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "onboarding_completed", identityCreated: scaffold.identityCreated, userCreated: scaffold.userCreated });
       // As USER.md above: indexed now when the scaffold lies where memory files are found (#317).
-      indexMemoryNow(next);
+      indexMemoryNow(next, defaultAgentPaths());
       sendJson(res, 200, { ok: true, identity: scaffold.identityCreated ? "created" : "kept", user: scaffold.userCreated ? "created" : "kept" });
     });
     return;
@@ -6771,7 +6846,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       try {
-        unindexMemoryFiles(loaded.config, [undo.file]);
+        unindexMemoryFiles(loaded.config, [undo.file], defaultAgentPaths(paths));
       } catch (error) {
         // Still recallable: the undo is taken back whole, so the list and recall agree.
         restoreLearnedMemory(undo);

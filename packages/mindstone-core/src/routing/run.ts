@@ -19,6 +19,7 @@ import type { MindStoneChatMessage, MindStoneChatResult, MindStoneModelInfo, Min
 import type { MindStoneRoutePersonaContext, MindStoneRoutePersonaContextSummary } from "../persona/types.js";
 import type { TranscriptEntry } from "../transcript/index.js";
 import type { MemoryRecallCheck } from "../memory/recall-check.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { stripGatewayNotes } from "../channels/gateway-notes.js";
 
 export type MindStoneHandoffReplay = {
@@ -82,6 +83,8 @@ export type MindStoneRouteInput = {
     excludeOwnerTranscripts?: boolean;
     /** The recall check (#317 PR C), when on for this turn: drops the memories the decision model is sure are not relevant. */
     check?: MemoryRecallCheck;
+    /** The turn's agent store (#391): the weights read live and the recall-usage log. Absent: the default store. */
+    paths?: MindStoneRuntimePaths;
   };
   /**
    * Always-in-force rules. Sourced from memory FILES rather than the vector
@@ -339,6 +342,7 @@ export async function planMindStoneRoute(input: MindStoneRouteInput): Promise<Mi
         scope: input.memoryRecall.scope,
         excludeOwnerTranscripts: input.memoryRecall.excludeOwnerTranscripts,
         ...(input.memoryRecall.check ? { check: input.memoryRecall.check } : {}),
+        ...(input.memoryRecall.paths ? { paths: input.memoryRecall.paths } : {}),
       })
     : undefined;
   return buildMindStoneRoutePlan({ ...input, memoryRecall });

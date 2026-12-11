@@ -58,7 +58,7 @@ import { learningSourceAllowed, learningTurnHasOutsideText, memoryLearningEligib
  */
 export const AGENT_SAVE_STAND_INS: ReadonlyArray<string | RegExp> = [IMAGE_NOTE_PATTERN, ATTACHMENT_NOT_READ_NOTE];
 
-export type AgentSaveAppendEvent = (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown> }) => void;
+export type AgentSaveAppendEvent = (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown>; paths?: MindStoneRuntimePaths }) => void;
 
 export type AgentSaveTurn = {
   config: MindStoneConfig | undefined;

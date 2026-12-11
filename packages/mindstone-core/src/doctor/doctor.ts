@@ -11,6 +11,7 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
@@ -246,6 +247,32 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   {
     const idIssues = configIdIssues(config);
     check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
+  // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
+  {
+    const reserved = reservedConfigAgentIdCount(config);
+    const on = multiUserEnabled(config);
+    if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in agents start with "${USER_AGENT_ID_PREFIX}", which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
+    if (reserved > 0 && on) check(checks, "fail", "config.agentIds.reserved", `${reserved} agent id(s) in agents start with "${USER_AGENT_ID_PREFIX}": with multiUser on that prefix means a User's agent, so they no longer run; rename them on the gateway host`);
+    const index = readUserAgentIndex(paths.dataDir);
+    if (!on) {
+      check(checks, "pass", "multiUser.agents", index.exists ? "Users' agents are off (multiUser.enabled); the agent index isn't read" : "Users' agents are off (multiUser.enabled)");
+    } else if (!index.exists) {
+      check(checks, "pass", "multiUser.agents", "Users' agents are on; no User agent is listed yet");
+    } else {
+      check(
+        checks,
+        index.problems.length ? "warn" : "pass",
+        "multiUser.agents",
+        index.problems.length ? `The agent index has ${index.problems.length} problem(s); the entries named aren't used` : `Users' agents are on; ${index.agents.length} User agent(s) listed`,
+        index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
+      );
+    }
+    const marker = readMultiUserMigrationMarker(paths.dataDir);
+    if (marker.state === "bad") check(checks, "fail", "multiUser.migration", "The multi-user migration marker can't be read", `${multiUserMigrationMarkerPath(paths.dataDir)}: ${marker.reason}`);
+    else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");
+    else if (marker.state === "absent") check(checks, "warn", "multiUser.migration", "Users' agents are on, but the multi-user migration hasn't run on this install", multiUserMigrationMarkerPath(paths.dataDir));
+    else check(checks, "pass", "multiUser.migration", `The multi-user migration marker is version ${marker.marker.version}`, Object.keys(marker.marker.steps).join(", ") || undefined);
   }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];

@@ -42,6 +42,7 @@ import {
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
+import { configReservedAgentIdIssues } from "../paths/agent.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -261,6 +262,13 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
 
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
   issues.push(...configIdIssues(config, options.before));
+  // A new agent id may not take the prefix kept for Users' agents (#391); one already in the config never blocks a save.
+  issues.push(...configReservedAgentIdIssues(config, options.before));
+  {
+    const multiUser: unknown = (config as { multiUser?: unknown }).multiUser;
+    if (multiUser !== undefined && (!multiUser || typeof multiUser !== "object" || Array.isArray(multiUser))) issues.push("multiUser must be an object ({ enabled: true or false })");
+    else if (multiUser !== undefined && (multiUser as { enabled?: unknown }).enabled !== undefined && typeof (multiUser as { enabled?: unknown }).enabled !== "boolean") issues.push("multiUser.enabled must be true or false");
+  }
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));

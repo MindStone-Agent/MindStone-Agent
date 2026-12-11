@@ -504,4 +504,10 @@ export type MindStoneConfig = {
    * by `mindstone doctor`; not yet enforced anywhere (PR 1 is the policy core only).
    */
   classification?: MindStoneClassificationConfig;
+  /**
+   * Users' own agents (#391, docs/operations/MULTI_USER_AGENTS_DESIGN.md). Off unless `enabled` is true, and set on the
+   * gateway host only (not an editable section). Off, nothing reads `<dataDir>/agents/index.json` and every agent's
+   * data is where it is today.
+   */
+  multiUser?: { enabled?: boolean };
 };

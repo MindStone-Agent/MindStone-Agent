@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir } from "../paths/agent.js";
 import type { ClassificationPolicy } from "./config.js";
 import { levelRank, maxLevel } from "./levels.js";
 
@@ -43,7 +44,7 @@ type Options = { paths?: MindStoneRuntimePaths };
 const MAX_RAISES = 200;
 
 function classificationDir(options: Options): string {
-  return join((options.paths ?? runtimePathsFromEnv()).dataDir, "classification");
+  return join(agentDataDir(options.paths ?? runtimePathsFromEnv()), "classification");
 }
 
 function writePrivate(path: string, text: string): void {
