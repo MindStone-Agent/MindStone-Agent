@@ -6,8 +6,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
-import { credentialCandidates, gatewayCredentialEnvNames, resolveGatewayAuthRequirement, type MindStoneConfig } from "@mindstone-agent/core";
+import { credentialCandidates, gatewayCredentialEnvNames, gatewayCredentialFiles, resolveGatewayAuthRequirement, type MindStoneConfig } from "@mindstone-agent/core";
 import { resolveAdminDigest } from "./admin-api.js";
 
 export { gatewayCredentialEnvNames };
@@ -100,10 +99,7 @@ export function carriesGatewayCredential(value: string, config: MindStoneConfig 
     .some((credential) => value.includes(credential) || base64Forms(credential).some((form) => compact.includes(form)));
 }
 
-/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */
+/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files): core's one rule. */
 export function hostCredentialFiles(config: MindStoneConfig | undefined, configPath: string): string[] {
-  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
-  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
-    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
-    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));
+  return gatewayCredentialFiles(config, configPath);
 }
