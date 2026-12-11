@@ -146,6 +146,7 @@
     "smoke:cli-chat": "./scripts/smoke-cli-chat.sh",
     "smoke:cli-chat-recall": "./scripts/smoke-cli-chat-recall.sh",
     "smoke:pi-session-runner": "./scripts/smoke-pi-session-runner.sh",
+    "smoke:context-events": "./scripts/smoke-context-events.sh",
     "smoke:pi-session-live": "./scripts/smoke-pi-session-live.sh",
     "smoke:pi-session-tools": "./scripts/smoke-pi-session-tools.sh",
     "smoke:shell-tools": "./scripts/smoke-shell-tools.sh",
