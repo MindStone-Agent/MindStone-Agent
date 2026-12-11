@@ -1243,7 +1243,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
             return 0
         }
-        function Select-Port([string]$Label, [string]$Flag, [string]$EnvName, [string]$Given, [string]$Default, [int]$Low, [int]$High, [int]$Other) {
+        function Select-Port([string]$Label, [string]$Flag, [string]$EnvName, [string]$Given, [string]$Default, [int]$Low, [int]$High, [int]$Other, [string]$OtherLabel, [bool]$OtherExplicit) {
             $explicitVia = ''
             if ($Given) { $explicitVia = $Flag } elseif ([Environment]::GetEnvironmentVariable($EnvName)) { $explicitVia = $EnvName }
             $text = Get-Setting $EnvName $Given $EnvName $Default
@@ -1253,38 +1253,59 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 Exit-Install "Not a port number: $text$via"
             }
             $value = [int]$text
-            if ($value -eq $Other) {
-                if ($explicitVia) { Exit-Install "The Console and the gateway can not share port $value ($explicitVia). Choose another with $Flag <port>." }
-            } elseif (Test-PortUsable $value) {
+            if ($explicitVia) {
+                # Both ports given, and the same: the only conflict that stops the run. A port given alone
+                # that is the other one's default moves the other one.
+                if ($value -eq $Other -and $OtherExplicit) { Exit-Install "The Console and the gateway can not share port $value ($explicitVia). Choose another with $Flag <port>." }
+                if (-not (Test-PortInUse $value) -and -not (Test-PortBindable $value)) {
+                    Exit-Install "Port $value on 127.0.0.1 can't be used ($explicitVia), though nothing answers on it: Windows may reserve it (see: netsh interface ipv4 show excludedportrange protocol=tcp). Choose another port with $Flag <port>."
+                }
+                if (-not (Test-PortUsable $value)) {
+                    Exit-Install "Port $value on 127.0.0.1 is already in use ($explicitVia). Stop what uses it, or choose another port with $Flag <port>."
+                }
                 return $value
-            } elseif ($explicitVia) {
-                Exit-Install "Port $value on 127.0.0.1 is already in use, or reserved by Windows ($explicitVia). Stop what uses it, or choose another port with $Flag <port>."
             }
+            if ($value -ne $Other -and (Test-PortUsable $value)) { return $value }
             $stored = $value
-            $suggestion = Get-NextFreePort $Low $High ($value + 1) $Other
-            if ($suggestion -eq 0) {
-                Exit-Install "Port $stored on 127.0.0.1 is in use and no port from $Low to $High is free. Stop what uses it, or choose a port with $Flag <port>."
+            if ($value -eq $Other) {
+                $reason = "$stored is the $OtherLabel's port"
+                $heading = "Port $stored is the $OtherLabel's port."
+            } else {
+                $reason = "$stored is in use"
+                $heading = "Port $stored is in use."
             }
+            $suggestion = Get-NextFreePort $Low $High ($value + 1) $Other
             if (Test-Interactive) {
                 while ($true) {
-                    $answer = Read-Host -Prompt "Port $stored is in use. Port for the $Label [$suggestion]"
-                    if (-not $answer) { $answer = [string]$suggestion }
-                    if (-not (Test-PortNumber $answer)) { Write-Host 'That is not a port number.' }
-                    elseif ([int]$answer -lt 1024) { Write-Host 'The port must be from 1024 to 65535.' }
+                    if ($suggestion -ne 0) { $promptText = "$heading Port for the $Label [$suggestion]" } else { $promptText = "$heading Port for the $Label" }
+                    $answer = Read-Host -Prompt $promptText
+                    if ($null -eq $answer) { Exit-Install "No answer for the $Label port. Choose one with $Flag <port>." }
+                    if (-not $answer -and $suggestion -ne 0) { $answer = [string]$suggestion }
+                    if (-not $answer) { Write-Host 'Enter a port number.' }
+                    elseif ($answer -cnotmatch '\A[0-9]{1,5}\z') { Write-Host 'That is not a port number.' }
+                    elseif ([int]$answer -lt 1024 -or [int]$answer -gt 65535) { Write-Host 'The port must be from 1024 to 65535.' }
                     elseif ([int]$answer -eq $Other) { Write-Host "That is the other port the stack uses ($Other)." }
                     elseif (-not (Test-PortUsable ([int]$answer))) { Write-Host "Port $([int]$answer) is in use too." }
                     else { $suggestion = [int]$answer; break }
                 }
+            } elseif ($suggestion -eq 0) {
+                Exit-Install "$heading No port from $Low to $High is free. Stop what uses it, or choose a port with $Flag <port>."
             }
-            $note = "$($Label.Substring(0, 1).ToUpperInvariant())$($Label.Substring(1)) port changed from $stored to $suggestion because $stored is in use."
+            $note = "$($Label.Substring(0, 1).ToUpperInvariant())$($Label.Substring(1)) port changed from $stored to $suggestion because $reason."
             $portNotes.Add($note)
             Write-InstallLog $note
             return $suggestion
         }
         $gatewayFirst = Get-Setting 'MINDSTONE_GATEWAY_PORT' $GatewayPort 'MINDSTONE_GATEWAY_PORT' '19789'
-        if (-not (Test-PortNumber $gatewayFirst)) { Exit-Install "Not a port number: $gatewayFirst" }
-        $consolePort = Select-Port 'Console' '-ConsolePort' 'CONSOLE_PORT' $ConsolePort '3080' 3081 3099 ([int]$gatewayFirst)
-        $gatewayPort = Select-Port 'gateway' '-GatewayPort' 'MINDSTONE_GATEWAY_PORT' $GatewayPort '19789' 19790 19809 $consolePort
+        $gatewayGiven = [bool]($GatewayPort -or [Environment]::GetEnvironmentVariable('MINDSTONE_GATEWAY_PORT'))
+        $consoleGiven = [bool]($ConsolePort -or [Environment]::GetEnvironmentVariable('CONSOLE_PORT'))
+        if (-not (Test-PortNumber $gatewayFirst)) {
+            $gatewayVia = ''
+            if ($GatewayPort) { $gatewayVia = ' (-GatewayPort)' } elseif ($gatewayGiven) { $gatewayVia = ' (MINDSTONE_GATEWAY_PORT)' }
+            Exit-Install "Not a port number: $gatewayFirst$gatewayVia"
+        }
+        $consolePort = Select-Port 'Console' '-ConsolePort' 'CONSOLE_PORT' $ConsolePort '3080' 3081 3099 ([int]$gatewayFirst) 'gateway' $gatewayGiven
+        $gatewayPort = Select-Port 'gateway' '-GatewayPort' 'MINDSTONE_GATEWAY_PORT' $GatewayPort '19789' 19790 19809 $consolePort 'Console' $consoleGiven
         $profiles = Get-EnvValue $S.EnvFile 'COMPOSE_PROFILES'
         $gatewayOllamaUrl = ''
         if ($ollamaMode -eq 'stack') { $profiles = 'ollama'; $gatewayOllamaUrl = $StackOllamaUrl }

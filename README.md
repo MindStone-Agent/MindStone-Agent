@@ -369,7 +369,7 @@ Tell the person where the password file is. They should sign in once, store the 
 
 #### A4. Finish setup in the Console
 
-Setup is done in the Console, in a browser: skip `mindstone onboard`, and don't set `routing` yourself. The person signs in at <http://localhost:3080>. Until setup is finished, an admin sees a **Set up MindStone** banner; the same setup is at <http://localhost:3080/mindstone/onboarding>. It chooses the model provider, the model and the persona, then sets up memory (an embedding model with a live check; with Ollama the Console can download it; or **Skip memory for now**, so recall finds memories by their words until memory is set up in Settings), optional chat connectors, and a short **About you** step. Its first step asks the person to type `enable advanced settings`.
+Setup is done in the Console, in a browser: skip `mindstone onboard`, and don't set `routing` yourself. The person signs in at <http://localhost:3080> (or the Console port the installer's summary gave). Until setup is finished, an admin sees a **Set up MindStone** banner; the same setup is at <http://localhost:3080/mindstone/onboarding>. It chooses the model provider, the model and the persona, then sets up memory (an embedding model with a live check; with Ollama the Console can download it; or **Skip memory for now**, so recall finds memories by their words until memory is set up in Settings), optional chat connectors, and a short **About you** step. Its first step asks the person to type `enable advanced settings`.
 
 Ollama on this machine is reached from the gateway container as `http://host.docker.internal:11434/v1`: the Ollama choice in setup is already filled in with it. To check the container reaches it:
 

@@ -82,6 +82,8 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
+# What the installer asks before it looks anything up: the version, and whether a ref's name is valid.
+case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
 cat >"${STUB}/docker" <<'EOF'
@@ -112,7 +114,7 @@ unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTON
 # exist (as under automation), whatever terminal this smoke runs from. "tty": a terminal made for it,
 # the answers typed ahead, input not echoed. Output and exit code go to files.
 cat >"${TMP_DIR}/drive.py" <<'EOF'
-import os, pty, sys, termios
+import os, pty, select, signal, sys, termios, time
 mode, outfile, rcfile, answers = sys.argv[1:5]
 cmd = sys.argv[5:]
 if mode == "notty":
@@ -131,7 +133,16 @@ else:
         os.execvp(cmd[0], cmd)
     os.write(master, open(answers, "rb").read())
     chunks = []
+    deadline = time.time() + 60
     while True:
+        # A run that waits for an answer nobody typed is killed, not waited for.
+        if time.time() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            chunks.append(b"\n[smoke: killed after 60 s waiting]\n")
+            deadline = time.time() + 600
+        ready, _, _ = select.select([master], [], [], 1)
+        if not ready:
+            continue
         try:
             data = os.read(master, 4096)
         except OSError:
@@ -153,6 +164,15 @@ run() {
     bash "${INSTALLER}" --dir "${dir}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com "$@" || true
   out="$(cat "${TMP_DIR}/out")"; rc="$(cat "${TMP_DIR}/rc")"
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run ${mode} rc=${rc} 3080:$(in_use 3080 && echo busy || echo free)"; printf '%s\n' "${out}" | head -n 8; fi
+}
+# run_plain MODE ANSWERS_FILE -- ARGS...: the installer with exactly these arguments (the GitHub path when
+# no --source or --ref is given), sets out and rc.
+run_plain() {
+  local mode="$1" answers="$2"; shift 3
+  : >"${CALLS}"
+  PATH="${STUB}:${PATH}" MINDSTONE_PROJECT=portsproj python3 "${TMP_DIR}/drive.py" "${mode}" "${TMP_DIR}/out" "${TMP_DIR}/rc" "${answers}" \
+    bash "${INSTALLER}" "$@" || true
+  out="$(cat "${TMP_DIR}/out")"; rc="$(cat "${TMP_DIR}/rc")"
 }
 value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$1/.env"; }
 NONE="${TMP_DIR}/no-answers"; : >"${NONE}"
@@ -201,6 +221,19 @@ check "(b) a flag wins over the variable" '[[ "${rc}" == 0 && "$(value "${TMP_DI
 run notty "${TMP_DIR}/same" "${NONE}" -- --console-port 45803 --gateway-port 45803
 check "(b) the same port for both is refused, naming a flag" '[[ "${rc}" != 0 && "${out}" == *"can not share port 45803"* && "${out}" == *"--console-port"* && ! -e "${TMP_DIR}/same" ]]'
 
+# Checked first (Done-when 2): on the GitHub path (no --source, no --ref) a busy port stops the run before the
+# ref is looked up, and at a terminal before the admin is asked for anything.
+CONSOLE_PORT=3080 run_plain notty "${NONE}" -- --dir "${TMP_DIR}/b-github" --without-updater --admin-email owner@example.com
+check "(b) GitHub path: a busy CONSOLE_PORT stops before any ref lookup, clone or folder" '[[ "${rc}" != 0 && "${out}" == *"(CONSOLE_PORT)"* && ! -e "${TMP_DIR}/b-github" ]] && ! grep -qE "ls-remote|clone|^curl " "${CALLS}"'
+CONSOLE_PORT=3080 run_plain tty "${NONE}" -- --dir "${TMP_DIR}/b-tty" --without-updater
+check "(b) at a terminal with no --admin-email: a busy CONSOLE_PORT stops before the admin is asked" '[[ "${rc}" != 0 && "${out}" == *"(CONSOLE_PORT)"* && "${out}" != *"Email:"* && ! -e "${TMP_DIR}/b-tty" ]] && ! grep -qE "ls-remote|clone|^curl " "${CALLS}"'
+run notty "${TMP_DIR}/b-big" "${NONE}" -- --console-port 18446744073709555616
+check "(b) a port number with too many digits is refused, naming the flag, not wrapped to 4000" '[[ "${rc}" != 0 && "${out}" == *"Not a port number: 18446744073709555616 (--console-port)"* && ! -e "${TMP_DIR}/b-big" ]]'
+run notty "${TMP_DIR}/b-abc" "${NONE}" -- --gateway-port abc
+check "(b) --gateway-port abc names the flag" '[[ "${rc}" != 0 && "${out}" == *"Not a port number: abc (--gateway-port)"* ]]'
+run notty "${TMP_DIR}/b-abc2" "${NONE}" -- --console-port abc
+check "(b) --console-port abc names the flag" '[[ "${rc}" != 0 && "${out}" == *"Not a port number: abc (--console-port)"* ]]'
+
 echo "== (c) a terminal: asked, and asked again until it is a free port =="
 release 19789
 C1="${TMP_DIR}/c1"
@@ -211,6 +244,10 @@ count1="$(grep -cF "${prompt1}" <<<"${out}" || true)"
 check "(c) the Console prompt is exactly '${prompt1}'" '[[ "${out}" == *"${prompt1}"* ]]'
 check "(c) it asks 5 times: not a number, below 1024, the other port, a busy port, then the offer" '[[ "${count1}" == 5 && "${out}" == *"That is not a port number."* && "${out}" == *"from 1024 to 65535"* && "${out}" == *"the other port the stack uses (19789)"* && "${out}" == *"Port 3080 is in use too."* ]]'
 check "(c) the offer was taken, and the run finished on it" '[[ "${rc}" == 0 && "$(value "${C1}" CONSOLE_PORT)" == 3081 && "$(value "${C1}" MINDSTONE_GATEWAY_PORT)" == 19789 ]]'
+# A Console port given alone that is the gateway's default moves the gateway (it does not stop the run).
+N5="${TMP_DIR}/n5"
+run notty "${N5}" "${NONE}" -- --console-port 19789
+check "(c) --console-port 19789 alone: the Console keeps it and the gateway moves, with a note that says why" '[[ "${rc}" == 0 && "$(value "${N5}" CONSOLE_PORT)" == 19789 && "$(value "${N5}" MINDSTONE_GATEWAY_PORT)" == 19790 && "${out}" == *"Gateway port changed from 19789 to 19790 because 19789 is the Console'"'"'s port."* && "${out}" != *"Console port changed"* ]]'
 hold 19789
 release 3080
 C2="${TMP_DIR}/c2"
@@ -220,6 +257,11 @@ prompt2='Port 19789 is in use. Port for the gateway [19790]: '
 count2="$(grep -cF "${prompt2}" <<<"${out}" || true)"
 check "(c) the gateway prompt is exactly '${prompt2}', asked 5 times" '[[ "${count2}" == 5 && "${out}" == *"the other port the stack uses (45801)"* ]]'
 check "(c) the typed gateway port is used" '[[ "${rc}" == 0 && "$(value "${C2}" CONSOLE_PORT)" == 45801 && "$(value "${C2}" MINDSTONE_GATEWAY_PORT)" == 45802 ]]'
+# A gateway port given alone that is the Console's default (3080, free here) moves the Console, and the note
+# does not claim 3080 is in use.
+N2="${TMP_DIR}/n2"
+run notty "${N2}" "${NONE}" -- --gateway-port 3080
+check "(c) --gateway-port 3080 alone, 3080 free: the Console moves, and the note says why, not \"in use\"" '[[ "${rc}" == 0 && "$(value "${N2}" CONSOLE_PORT)" == 3081 && "$(value "${N2}" MINDSTONE_GATEWAY_PORT)" == 3080 && "${out}" == *"Console port changed from 3080 to 3081 because 3080 is the gateway'"'"'s port."* && "${out}" != *"3080 is in use"* ]]'
 hold 3080
 
 echo "== (d) a re-run keeps the stored port its own containers hold =="
@@ -247,6 +289,16 @@ hold 3081; hold 19790
 run notty "${A}" "${NONE}" --
 check "(e) the Console and the gateway move on, kept in .env" '[[ "${rc}" == 0 && "$(value "${A}" CONSOLE_PORT)" == 3082 && "$(value "${A}" MINDSTONE_GATEWAY_PORT)" == 19791 ]]'
 check "(e) the summary says the address changed" '[[ "${out##*MindStone is running.}" == *"Open http://localhost:3082"*"Console port changed from 3081 to 3082 because 3081 is in use."* ]]'
+
+echo "== (f) every port in the Console's range is busy =="
+for port in $(seq 3082 3099); do hold "${port}"; done
+run notty "${TMP_DIR}/f-nt" "${NONE}" --
+check "(f) no terminal: stops, naming --console-port" '[[ "${rc}" != 0 && "${out}" == *"No port from 3081 to 3099 is free"* && "${out}" == *"--console-port"* && ! -e "${TMP_DIR}/f-nt" ]]'
+F="${TMP_DIR}/f-tty"
+printf '\n45805\n\n' >"${TMP_DIR}/answers-f"
+run tty "${F}" "${TMP_DIR}/answers-f" --
+check "(f) at a terminal it asks with no offer, and an empty answer is asked again" '[[ "${out}" == *"Port 3080 is in use. Port for the Console: "* && "${out}" == *"Enter a port number."* && "${out}" == *"Port 19789 is in use. Port for the gateway [19791]: "* ]]'
+check "(f) the typed port and the offered gateway port are used" '[[ "${rc}" == 0 && "$(value "${F}" CONSOLE_PORT)" == 45805 && "$(value "${F}" MINDSTONE_GATEWAY_PORT)" == 19791 ]]'
 
 [[ "${FAILED}" == 0 ]] || { echo "${FAILED} check(s) failed." >&2; exit 1; }
 echo "Install ports smoke passed."

@@ -760,7 +760,7 @@ MSG
   port_usable() { # whether PORT is free, or published by this stack already
     ! port_in_use "$1" || port_is_ours "$1"
   }
-  valid_port_number() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+  valid_port_number() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
   next_free_port() { # next_free_port LOW HIGH START AVOID: the first free port from START up, then from LOW; empty when none
     local low="$1" high="$2" start="$3" avoid="$4" p
     (( start >= low && start <= high )) || start="${low}"
@@ -772,48 +772,67 @@ MSG
     done
     return 0
   }
-  choose_port() { # choose_port VAR LABEL FLAG ENV_NAME ARG DEFAULT LOW HIGH OTHER  (sets VAR)
-    local var="$1" label="$2" flag="$3" env_name="$4" arg="$5" default="$6" low="$7" high="$8" other="$9"
-    local explicit_via="" value stored suggestion answer
+  choose_port() { # choose_port VAR LABEL FLAG ENV_NAME ARG DEFAULT LOW HIGH OTHER OTHER_LABEL OTHER_EXPLICIT  (sets VAR)
+    local var="$1" label="$2" flag="$3" env_name="$4" arg="$5" default="$6" low="$7" high="$8" other="$9" other_label="${10}" other_explicit="${11}"
+    local explicit_via="" value stored suggestion answer reason heading
     if [[ -n "${arg}" ]]; then explicit_via="${flag}"
     elif [[ -n "${!env_name:-}" ]]; then explicit_via="${env_name}"
     fi
     value="$(setting "${env_name}" "${arg}" "${env_name}" "${default}")"
     valid_port_number "${value}" || fail "Not a port number: ${value}${explicit_via:+ (${explicit_via})}"
     value=$((10#${value}))
-    if [[ "${value}" == "${other}" ]]; then
-      [[ -z "${explicit_via}" ]] || fail "The Console and the gateway can not share port ${value} (${explicit_via}). Choose another with ${flag} <port>."
-    elif port_usable "${value}"; then
+    if [[ -n "${explicit_via}" ]]; then
+      # Both ports given, and the same: the only conflict that stops the run. A port given alone that
+      # is the other one's default moves the other one.
+      [[ "${value}" != "${other}" || "${other_explicit}" != 1 ]] || fail "The Console and the gateway can not share port ${value} (${explicit_via}). Choose another with ${flag} <port>."
+      port_usable "${value}" || fail "Port ${value} on 127.0.0.1 is already in use (${explicit_via}). Stop what uses it, or choose another port with ${flag} <port>."
       printf -v "${var}" '%s' "${value}"
       return
-    elif [[ -n "${explicit_via}" ]]; then
-      fail "Port ${value} on 127.0.0.1 is already in use (${explicit_via}). Stop what uses it, or choose another port with ${flag} <port>."
+    fi
+    if [[ "${value}" != "${other}" ]] && port_usable "${value}"; then
+      printf -v "${var}" '%s' "${value}"
+      return
     fi
     stored="${value}"
+    if [[ "${value}" == "${other}" ]]; then
+      reason="${stored} is the ${other_label}'s port"
+      heading="Port ${stored} is the ${other_label}'s port."
+    else
+      reason="${stored} is in use"
+      heading="Port ${stored} is in use."
+    fi
     suggestion="$(next_free_port "${low}" "${high}" "$((value + 1))" "${other}")"
-    [[ -n "${suggestion}" ]] || fail "Port ${stored} on 127.0.0.1 is in use and no port from ${low} to ${high} is free. Stop what uses it, or choose a port with ${flag} <port>."
     if have_tty; then
       while :; do
-        printf 'Port %s is in use. Port for the %s [%s]: ' "${stored}" "${label}" "${suggestion}" >/dev/tty
+        if [[ -n "${suggestion}" ]]; then printf '%s Port for the %s [%s]: ' "${heading}" "${label}" "${suggestion}" >/dev/tty
+        else printf '%s Port for the %s: ' "${heading}" "${label}" >/dev/tty
+        fi
         IFS= read -r answer </dev/tty || fail "No answer for the ${label} port. Choose one with ${flag} <port>."
         [[ -n "${answer}" ]] || answer="${suggestion}"
-        if ! [[ "${answer}" =~ ^[0-9]+$ ]]; then printf 'That is not a port number.\n' >/dev/tty
+        if [[ -z "${answer}" ]]; then printf 'Enter a port number.\n' >/dev/tty
+        elif ! [[ "${answer}" =~ ^[0-9]{1,5}$ ]]; then printf 'That is not a port number.\n' >/dev/tty
         elif (( 10#${answer} < 1024 || 10#${answer} > 65535 )); then printf 'The port must be from 1024 to 65535.\n' >/dev/tty
         elif [[ "$((10#${answer}))" == "${other}" ]]; then printf 'That is the other port the stack uses (%s).\n' "${other}" >/dev/tty
         elif ! port_usable "$((10#${answer}))"; then printf 'Port %s is in use too.\n' "$((10#${answer}))" >/dev/tty
         else suggestion="$((10#${answer}))"; break
         fi
       done
+    else
+      [[ -n "${suggestion}" ]] || fail "${heading} No port from ${low} to ${high} is free. Stop what uses it, or choose a port with ${flag} <port>."
     fi
     printf -v "${var}" '%s' "${suggestion}"
-    PORT_NOTES+=("$(printf '%s' "${label:0:1}" | tr '[:lower:]' '[:upper:]')${label:1} port changed from ${stored} to ${suggestion} because ${stored} is in use.")
+    PORT_NOTES+=("$(printf '%s' "${label:0:1}" | tr '[:lower:]' '[:upper:]')${label:1} port changed from ${stored} to ${suggestion} because ${reason}.")
     log "${PORT_NOTES[${#PORT_NOTES[@]}-1]}"
   }
-  local gateway_first
+  local gateway_first gateway_given=0 console_given=0 gateway_via=""
   gateway_first="$(setting MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" MINDSTONE_GATEWAY_PORT 19789)"
-  valid_port_number "${gateway_first}" || fail "Not a port number: ${gateway_first}"
-  choose_port CONSOLE_PORT Console --console-port CONSOLE_PORT "${arg_console_port}" 3080 3081 3099 "$((10#${gateway_first}))"
-  choose_port MINDSTONE_GATEWAY_PORT gateway --gateway-port MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" 19789 19790 19809 "${CONSOLE_PORT}"
+  if [[ -n "${arg_gateway_port}" ]]; then gateway_given=1; gateway_via=" (--gateway-port)"
+  elif [[ -n "${MINDSTONE_GATEWAY_PORT:-}" ]]; then gateway_given=1; gateway_via=" (MINDSTONE_GATEWAY_PORT)"
+  fi
+  if [[ -n "${arg_console_port}" || -n "${CONSOLE_PORT:-}" ]]; then console_given=1; fi
+  valid_port_number "${gateway_first}" || fail "Not a port number: ${gateway_first}${gateway_via}"
+  choose_port CONSOLE_PORT Console --console-port CONSOLE_PORT "${arg_console_port}" 3080 3081 3099 "$((10#${gateway_first}))" gateway "${gateway_given}"
+  choose_port MINDSTONE_GATEWAY_PORT gateway --gateway-port MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" 19789 19790 19809 "${CONSOLE_PORT}" Console "${console_given}"
   local profiles ollama_url
   profiles="$(env_get "${ENV_FILE}" COMPOSE_PROFILES)"
   case "${ollama_mode}" in
