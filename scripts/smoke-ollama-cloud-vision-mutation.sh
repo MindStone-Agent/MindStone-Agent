@@ -83,8 +83,11 @@ echo "-- unmutated: the smoke passes"
 SKIP_BUILD=1 ./scripts/smoke-ollama-cloud-vision.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
+skipped=0
+# ONLY="M3 M15" runs just those mutants (to re-run a few after a change); every other one is put back unrun.
 run_mutant() {
   local id="$1" expected="$2"
+  if [[ -n "${ONLY:-}" && " ${ONLY} " != *" ${id} "* ]]; then restore; skipped=$((skipped + 1)); return 0; fi
   # The mutant must build and its built files parse: a broken file is not a kill.
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   for file in "${BUILT[@]}"; do node --check "${file}" || { echo "ERROR ${id}: ${file} does not parse" >&2; exit 1; }; done
@@ -154,7 +157,7 @@ run_mutant M13 E1
 mutate "${GATEWAY_INDEX}" 'sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount,' 'sendJson(res, 200, { ok: true, providerId: preset.providerId, key: probeKey, modelCount: result.modelCount,'
 run_mutant M14 E2
 
-mutate "${CORE_MODELS}" 'if ((response.status === 401 || response.status === 403) && params.retryKey) {' 'if (!response.ok && params.retryKey) {'
+mutate "${CORE_MODELS}" 'if ((response.status === 401 || response.status === 403) && params.retryKey && !keyRefused) {' 'if (!response.ok && params.retryKey && !keyRefused) {'
 run_mutant M15 A9
 
 mutate "${GATEWAY_INDEX}" '...(cloudKey ? { retryKey: async () => cloudKey } : {})' '...({})'
@@ -194,4 +197,5 @@ mutate "${CHECK}" '  if (snapshot.error) {
 ' ''
 run_mutant M26 D6
 
-echo "PASS: ${killed} of 26 mutants killed, each by its named assertion; every mutant built and parsed"
+[[ "${skipped}" == 0 ]] || echo "(${skipped} mutants not run: ONLY=${ONLY})"
+echo "PASS: ${killed} of $((26 - skipped)) mutants run killed, each by its named assertion; every mutant built and parsed"
