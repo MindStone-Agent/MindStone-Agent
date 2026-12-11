@@ -45,7 +45,7 @@ export type PiSessionTreeRepairStats = {
   action: "noop" | "repaired" | "unsupported";
   /** Entries whose id an earlier entry already had (each is one collision). */
   duplicateIds: number;
-  /** Entries whose parentId named only a later entry (cut to the root). */
+  /** Entries whose parentId isn't an earlier entry, whether it names a later entry or none in the file (cut to the root). */
   forwardParents: number;
 };
 
@@ -98,7 +98,7 @@ export function repairPiSessionTreeInMemory(sessionManager: unknown): PiSessionT
     if (parentId === null) resolvedParent.set(entry, null);
     else if (latestSoFar.has(parentId)) resolvedParent.set(entry, latestSoFar.get(parentId));
     else if (lastIndex.has(parentId)) resolvedParent.set(entry, null); // names only a later entry: cut to the root
-    else resolvedParent.set(entry, undefined); // an id not in the file: left as Pi has it
+    else resolvedParent.set(entry, undefined); // an id not in the file: the last pass cuts it to the root when the file needs a repair; a file with no duplicate or forward parent is left alone
     const field = REFERENCE_FIELDS[entry.type];
     if (field) {
       const referenced = entry[field];

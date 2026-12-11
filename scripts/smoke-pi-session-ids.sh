@@ -445,7 +445,19 @@ NODE
 set -e
 cat "${TEMP_RUNTIME}/dup.log"
 FAILED=$((FAILED + $(grep -c "^FAIL " "${TEMP_RUNTIME}/dup.log" || true)))
-grep -qE "^(ok|FAIL) a regenerate the client leaves" "${TEMP_RUNTIME}/dup.log" || { echo "FAIL the gateway checks ran to the end"; FAILED=$((FAILED + 1)); }
+# A gateway check that wasn't reached (the gateway crashed, or the setup failed) is a FAIL of its own, so a run always
+# reports all 16 checks: scripts/smoke-pi-session-ids-mutation.sh counts a kill only when it did.
+while IFS= read -r name; do
+  grep -qF -e "ok ${name}" -e "FAIL ${name}" "${TEMP_RUNTIME}/dup.log" || { echo "FAIL ${name}: not reached"; FAILED=$((FAILED + 1)); }
+done <<'NAMES'
+control: without the repair the conversation's session file can't be loaded
+a reply stopped part way on a stuck conversation is kept, and the next turn is sent it
+the gateway's compaction on a stuck conversation completes
+after the compaction the next turn on it is answered
+a regenerate to a renamed entry on a stuck conversation is answered, and the model is sent the conversation up to it
+the next turn after it is sent the conversation the client holds (the rename is the same on the next load)
+a regenerate the client leaves on a stuck conversation is put back, and the next turn is sent the conversation the client holds
+NAMES
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed"; exit 1; fi
 echo "Pi session ids smoke test passed."

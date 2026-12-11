@@ -33,7 +33,10 @@ run_smoke() {
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+# A check line is "ok <name>" or "FAIL <name>"; the setup lines are extra and don't count.
+count_checks() { grep -E "^(ok|FAIL) " "$1" | grep -vE "^FAIL setup" | wc -l | tr -d ' '; }
+CHECKS="$(count_checks "${WORK}/smoke.log")"
+echo "unmutated copy: smoke passes (${CHECKS} checks)"
 
 # name | file | text to find (exactly once; \n is a line break) | replacement | a check that must fail (the start of its name)
 # No field may hold a "|" (the separator): write a mutant's logic without "||".
@@ -79,8 +82,11 @@ while IFS= read -r line; do
   if ! build; then echo "DOES NOT BUILD: ${name}"; tail -5 "${WORK}/build.log"; survivors+=("${name} (does not build)"); continue; fi
   if run_smoke; then
     echo "SURVIVED: ${name}"; survivors+=("${name}")
+  elif [[ "$(count_checks "${WORK}/smoke.log")" != "${CHECKS}" ]]; then
+    echo "NOT A KILL: ${name} (the smoke reported $(count_checks "${WORK}/smoke.log") of ${CHECKS} checks, so it did not run to the end)"; tail -5 "${WORK}/smoke.log"
+    survivors+=("${name} (the smoke did not report all ${CHECKS} checks)")
   elif grep -qF "FAIL ${expected}" "${WORK}/smoke.log"; then
-    echo "killed: ${name} (FAIL ${expected})"
+    echo "killed: ${name} (FAIL ${expected}; ${CHECKS} of ${CHECKS} checks reported)"
   else
     echo "FAILED ANOTHER WAY: ${name} (expected FAIL ${expected})"; grep -E "^FAIL" "${WORK}/smoke.log" | head -3; tail -5 "${WORK}/smoke.log"
     survivors+=("${name} (not killed by its check)")
