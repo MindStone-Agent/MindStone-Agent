@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Stopped-proposal smoke: a reply that is stopped, or broken off, while proposal text was held back from the
+# stream says so, and a proposal block on a chat that can't propose one is said too, never dropped unsaid.
+#   - a streamed turn stopped mid-block (a skill block written on its text's line, the client gone): the
+#     stored reply is the shown text, then STOPPED_PROPOSAL_NOTE; nothing is put up for approval
+#   - a completed block, then more text, then the stop: the same note (the block was hidden, and a stopped
+#     reply is never put up for approval)
+#   - a stop after a proposal example shown as written (a quote), or after plain prose: no note
+#   - a turn that isn't stopped, with a complete skill block: recorded, the approvals line, no stop note
+#     (the path before this change, unchanged)
+#   - a hold over a second on proposal text: one "reply_held" status, "Writing a proposal for your
+#     approval…"; a hold on a bare fence line (no proposal text): "Still writing…"
+#   - a reply whose last model call breaks off mid-block: the stream shows what the stored reply decided (its
+#     refusal note), then the stopped line; nothing is put up for approval
+#   - a non-owner's turn with a skill block, and one with a persona block: the reply ends with
+#     PROPOSALS_NOT_FROM_THIS_CHAT_NOTE and nothing is recorded; an owner's turn has no such note
+# A stub OpenAI-compatible provider on base+128 writes each reply in timed pieces; the gateway is on base+127.
+# Synthetic text only.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-stopped-proposal-smoke.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 127))"
+STUB_PORT="$((SMOKE_PORT_BASE + 128))"
+cleanup() {
+  for pid in "${gateway_pid:-}" "${stub_pid:-}"; do
+    if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; fi
+  done
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+cd "${PROJECT_ROOT}"
+echo "== Stopped-proposal smoke test =="
+[[ "${SMOKE_SKIP_BUILD:-}" == 1 ]] || npm run build:mindstone
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+URL="http://127.0.0.1:${GATEWAY_PORT}"
+STUB_LOG="${TEMP_RUNTIME}/stub.log"
+: >"${STUB_LOG}"
+mkdir -p "${TEMP_RUNTIME}/stub-pi-agent" "${TEMP_RUNTIME}/work"
+fail() { echo "FAIL: $*" >&2; echo "--- gateway log" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
+
+WORK="${TEMP_RUNTIME}/work" python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("gateway", {})["auth"] = {"mode": "none"}
+c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": ["read"], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["workspace"] = {"root": os.environ["WORK"]}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+
+# The stub provider. The question names a reply plan: pieces of text written at a set pace, and for
+# "break-*" plans, the connection destroyed after the last piece (a model call that broke off).
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" node -e '
+const fs = require("fs");
+const log = (line) => fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(line) + "\n");
+const B = "```";
+const intro = "Here is the \"Chat check phrase\" skill, drafted to your spec. I filled in the goal, when-to-use trigger, and outputs";
+const skill = JSON.stringify({ id: "chat-check-phrase", label: "Chat check phrase", description: "Replies with the chat check phrase.", goal: "Reply with the phrase when asked.", instructions: "When asked for the chat check phrase, reply with exactly umber-plover-3662." });
+const persona = JSON.stringify({ id: "wren", name: "Wren", voice: "Plain and short." });
+const slowly = (text, size, ms) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => [text.slice(i * size, (i + 1) * size), ms]);
+const plans = {
+  // A skill block on its text line, written slowly: the client goes away in the middle of it.
+  "stop mid block": [[intro, 0], ...slowly(" " + B + "mindstone-skill-proposal " + skill + "\n" + B + "\n\nApprove it and it is installed.", 6, 80)],
+  // A complete block, then slow prose: the client goes away during the prose.
+  // (Text after a block is not shown piece by piece, so the client leaves on a timer, during the prose.)
+  "stop after block": [[intro, 0], [" " + B + "mindstone-skill-proposal " + skill + "\n" + B + "\n\n", 100], ...slowly("More words come here, slowly, one piece at a time, for a good while yet, and then some more.", 4, 120)],
+  // A proposal example shown as written (a quote), then slow prose.
+  "stop after example": [["Use this form:\n\n> " + B + "mindstone-skill-proposal {\"id\":\"example\"}\n\n", 0], ...slowly("More words come here, slowly, one piece at a time, for a while yet.", 6, 120)],
+  "stop plain": slowly("Plain words come here, slowly, one piece at a time, for a while yet.", 6, 120),
+  // Not stopped: a complete block written over more than a second (a held stream that says so).
+  "whole block": [[intro + ":\n\n" + B + "mindstone-skill-proposal\n", 0], ...slowly(skill, 12, 100), ["\n" + B + "\n\nApprove it and it is installed.", 0]],
+  // Not stopped: a bare fence line held over a second, then its code (no proposal text).
+  // (A fence line is read, and held, once the line after it has begun.)
+  "bare fence": [["Run this:\n" + B + "\nn", 0], ["", 1500], ["pm i\n" + B + "\n\nDone.", 0]],
+  // The model call breaks off in the middle of a block.
+  "break mid block": [[intro, 0], ...slowly(" " + B + "mindstone-skill-proposal " + skill.slice(0, 80), 8, 60)],
+  // Whole replies at once, for the non-owner and owner turns.
+  "skill block": [[intro + " " + B + "mindstone-skill-proposal " + skill + "\n" + B + "\n\nThat is it.", 0]],
+  "persona block": [["Here is the persona:\n\n" + B + "mindstone-persona-proposal\n" + persona + "\n" + B + "\n\nThat is it.", 0]],
+};
+require("http").createServer((req, res) => {
+  let raw = "";
+  req.on("data", (chunk) => { raw += chunk; });
+  req.on("end", () => {
+    let body = {}; try { body = JSON.parse(raw); } catch {}
+    const text = (m) => typeof m.content === "string" ? m.content : (Array.isArray(m.content) ? m.content.map((p) => p.text || "").join("") : "");
+    const asked = ((Array.isArray(body.messages) ? body.messages : []).filter((m) => m.role === "user").map(text).at(-1) || "").trim();
+    const plan = plans[asked] || [["quick reply to: " + asked, 0]];
+    const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    log({ at: "start", asked });
+    let i = 0, closed = false;
+    res.on("close", () => { if (!closed) log({ at: "cut", asked, pieces: i }); closed = true; });
+    const next = () => {
+      if (closed) return;
+      if (i >= plan.length) {
+        if (asked.startsWith("break")) { closed = true; log({ at: "broke", asked }); res.destroy(); return; }
+        res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); closed = true; log({ at: "done", asked }); return;
+      }
+      const [piece, ms] = plan[i]; i += 1;
+      setTimeout(() => { if (closed) return; if (piece) res.write(chunk(i === 1 ? { role: "assistant", content: piece } : { content: piece }, null)); next(); }, ms);
+    };
+    next();
+  });
+}).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
+stub_pid=$!
+STUB_PORT="${STUB_PORT}" node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/stub-pi-agent", "stub", { baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+if (!result.wrote) { console.error("could not register the stub provider: " + result.error); process.exit(1); }'
+
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -sf "${URL}/health" >/dev/null || fail "the gateway didn't start"
+
+URL="${URL}" STUB_LOG="${STUB_LOG}" TEMP_RUNTIME="${TEMP_RUNTIME}" node --input-type=module <<'JS' || fail "see above"
+import fs from "node:fs";
+import path from "node:path";
+const core = await import(process.cwd() + "/packages/mindstone-core/dist/index.js");
+const { ApprovalStore } = core;
+// The approved texts, word for word.
+const STOPPED_PROPOSAL_NOTE = "(The reply was stopped while a proposal was still being written, so nothing was put up for approval.)";
+const PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill and persona proposals can't be made from this chat, so nothing was put up for approval.)";
+const failures = [];
+const check = async (name, fn) => {
+  try { await fn(); console.log("PASS " + name); } catch (error) { failures.push(name); console.log("FAIL " + name + ": " + (error instanceof Error ? error.message : String(error))); }
+};
+const ok = (condition, message) => { if (!condition) throw new Error(message); };
+await check("core has the two notes, word for word, among the exact notes a model can't write itself", async () => {
+  ok(core.STOPPED_PROPOSAL_NOTE === STOPPED_PROPOSAL_NOTE, "STOPPED_PROPOSAL_NOTE: " + JSON.stringify(core.STOPPED_PROPOSAL_NOTE));
+  ok(core.PROPOSALS_NOT_FROM_THIS_CHAT_NOTE === PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, "PROPOSALS_NOT_FROM_THIS_CHAT_NOTE: " + JSON.stringify(core.PROPOSALS_NOT_FROM_THIS_CHAT_NOTE));
+  const stripped = core.stripGatewayNotes("Words.\n\n" + STOPPED_PROPOSAL_NOTE + "\n\n" + PROPOSALS_NOT_FROM_THIS_CHAT_NOTE);
+  ok(stripped.trim() === "Words.", "a model-written copy is kept: " + JSON.stringify(stripped));
+});
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const stubLog = () => fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const request = (conversation, content, options = {}) => fetch(process.env.URL + "/v1/chat/completions", {
+  method: "POST",
+  headers: { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin", "x-mindstone-conversation-id": conversation },
+  body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content }], ...(options.stream ? { stream: true } : {}) }),
+  signal: options.signal ?? AbortSignal.timeout(60000),
+});
+// The stream's chunks: the reply text, and each status with its text.
+async function readStream(response, until) {
+  const reader = response.body.getReader(); const decoder = new TextDecoder();
+  let buffered = "", text = "";
+  const statuses = [];
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffered += decoder.decode(value, { stream: true });
+    let at;
+    while ((at = buffered.indexOf("\n\n")) >= 0) {
+      const event = buffered.slice(0, at); buffered = buffered.slice(at + 2);
+      const data = event.replace(/^data: /, "");
+      if (data === "[DONE]") continue;
+      let parsed; try { parsed = JSON.parse(data); } catch { continue; }
+      const delta = parsed.choices?.[0]?.delta ?? {};
+      if (typeof delta.content === "string") text += delta.content;
+      if (parsed.mindstone?.status) statuses.push({ status: parsed.mindstone.status, text: delta.reasoning_content ?? "" });
+    }
+    if (until && until(text)) return { text, statuses, reader };
+  }
+  return { text, statuses };
+}
+// A streamed turn the client leaves once `seen` is on screen, after `waitMs` more.
+async function stoppedTurn(conversation, question, seen, waitMs) {
+  const stop = new AbortController();
+  const response = await request(conversation, question, { stream: true, signal: stop.signal });
+  ok(response.status === 200, "status " + response.status);
+  const got = await readStream(response, (text) => text.includes(seen));
+  ok(got.text.includes(seen), "the stream ended before " + JSON.stringify(seen) + " was shown: " + JSON.stringify(got.text));
+  await sleep(waitMs);
+  stop.abort();
+  await got.reader?.cancel().catch(() => undefined);
+  const until = Date.now() + 8000;
+  while (!stubLog().some((l) => l.asked === question && (l.at === "cut" || l.at === "done"))) { if (Date.now() > until) throw new Error("the provider never saw the stop"); await sleep(50); }
+  await sleep(400);
+  return got.text;
+}
+// The assistant entries the gateway stored for a conversation, in order.
+function stored(conversation) {
+  const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+  walk(process.env.TEMP_RUNTIME + "/mindstone");
+  const entries = [];
+  for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.role === "assistant" && typeof e.sessionKey === "string" && e.sessionKey.includes(conversation)) entries.push(e);
+  }
+  return entries.sort((a, b) => String(a.createdAt ?? a.timestamp ?? "").localeCompare(String(b.createdAt ?? b.timestamp ?? "")));
+}
+const pendingFor = (conversation) => new ApprovalStore().pending().filter((action) => String(action.sessionKey ?? "").includes(conversation));
+
+await check("a turn stopped in the middle of a skill block: the stored reply is the shown text, then the stopped-proposal note; nothing is put up for approval", async () => {
+  const shown = await stoppedTurn("conv-mid", "stop mid block", "and outputs", 600);
+  const entry = stored("conv-mid").at(-1);
+  ok(entry && entry.metadata?.stopped === true, "no stopped reply stored: " + JSON.stringify(stored("conv-mid")));
+  ok(entry.text.endsWith("and outputs\n\n" + STOPPED_PROPOSAL_NOTE), "the stopped reply: " + JSON.stringify(entry.text));
+  ok(!entry.text.includes("mindstone-skill-proposal") && !shown.includes("mindstone-skill-proposal"), "the block was shown or stored raw");
+  ok(pendingFor("conv-mid").length === 0, "something was put up for approval: " + JSON.stringify(pendingFor("conv-mid")));
+});
+await check("a turn stopped after a complete skill block, in the prose after it: the same note; nothing is put up for approval", async () => {
+  await stoppedTurn("conv-after", "stop after block", "and outputs", 900);
+  const entry = stored("conv-after").at(-1);
+  ok(entry && entry.metadata?.stopped === true && entry.text.endsWith("\n\n" + STOPPED_PROPOSAL_NOTE) && entry.text.includes("and outputs"), "the stopped reply: " + JSON.stringify(entry?.text));
+  ok(pendingFor("conv-after").length === 0, "something was put up for approval: " + JSON.stringify(pendingFor("conv-after")));
+});
+await check("a turn stopped after a proposal example shown as written (a quote): no note", async () => {
+  const shown = await stoppedTurn("conv-example", "stop after example", "More words", 300);
+  ok(shown.includes("> ```mindstone-skill-proposal"), "control: the example wasn't shown: " + JSON.stringify(shown));
+  const entry = stored("conv-example").at(-1);
+  ok(entry && entry.metadata?.stopped === true && !entry.text.includes(STOPPED_PROPOSAL_NOTE), "the stopped reply: " + JSON.stringify(entry?.text));
+});
+await check("a turn of plain prose, stopped: no note", async () => {
+  await stoppedTurn("conv-plain", "stop plain", "Plain words", 300);
+  const entry = stored("conv-plain").at(-1);
+  ok(entry && entry.metadata?.stopped === true && !entry.text.includes(STOPPED_PROPOSAL_NOTE), "the stopped reply: " + JSON.stringify(entry?.text));
+});
+await check("a turn that isn't stopped, with a complete skill block written over a second: recorded, the approvals line, one reply_held status saying a proposal is being written, no stop note", async () => {
+  const response = await request("conv-whole", "whole block", { stream: true });
+  const got = await readStream(response);
+  ok(got.text.includes("and outputs:") && got.text.includes("Approve it and it is installed.") && got.text.includes(core.CONSOLE_APPROVALS_NOTE) && !got.text.includes(STOPPED_PROPOSAL_NOTE) && !got.text.includes("mindstone-skill-proposal"), "the streamed reply: " + JSON.stringify(got.text));
+  ok(got.statuses.length === 1 && got.statuses[0].status === "reply_held" && got.statuses[0].text === "Writing a proposal for your approval…\n", "the statuses: " + JSON.stringify(got.statuses));
+  ok(pendingFor("conv-whole").some((action) => action.kind === "skill_install"), "the skill wasn't put up for approval");
+  const entry = stored("conv-whole").at(-1);
+  ok(entry && entry.metadata?.stopped !== true && entry.text.endsWith(core.CONSOLE_APPROVALS_NOTE), "the stored reply: " + JSON.stringify(entry?.text));
+});
+await check("a hold on a bare fence line (no proposal text): one reply_held status, still \"Still writing…\"", async () => {
+  const response = await request("conv-bare", "bare fence", { stream: true });
+  const got = await readStream(response);
+  ok(got.text.includes("npm i") && got.text.includes("Done."), "the streamed reply: " + JSON.stringify(got.text));
+  ok(got.statuses.length === 1 && got.statuses[0].text === "Still writing…\n", "the statuses: " + JSON.stringify(got.statuses));
+});
+await check("a reply whose model call breaks off in the middle of a block: the stream shows the stored reply's refusal note, then the stopped line; nothing is put up for approval", async () => {
+  const response = await request("conv-break", "break mid block", { stream: true });
+  const got = await readStream(response);
+  ok(got.text.includes("and outputs") && got.text.includes(core.SKILL_REFUSED_NOTE_START) && /\[The reply stopped here[^\]]*\]$/.test(got.text.trim()), "the streamed reply: " + JSON.stringify(got.text));
+  ok(got.text.indexOf(core.SKILL_REFUSED_NOTE_START) < got.text.indexOf("[The reply stopped here"), "the refusal note isn't before the stopped line: " + JSON.stringify(got.text));
+  ok(!got.text.includes(STOPPED_PROPOSAL_NOTE), "the stream says nothing was put up, where the stored reply decided: " + JSON.stringify(got.text));
+  ok(pendingFor("conv-break").length === 0, "something was put up for approval");
+});
+await check("a non-owner's turn with a skill block, and one with a persona block: the reply says proposals can't be made from this chat; nothing is recorded", async () => {
+  for (const [conversation, question] of [["conv-user-skill", "skill block"], ["conv-user-persona", "persona block"]]) {
+    const response = await request(conversation, question, { role: "user", user: "smoke-user" });
+    const body = await response.json();
+    ok(response.status === 200, conversation + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
+    const reply = body.choices[0].message.content;
+    ok(reply.endsWith(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && reply.includes("That is it.") && !reply.includes("-proposal"), conversation + ": " + JSON.stringify(reply));
+    ok(pendingFor(conversation).length === 0, conversation + ": something was put up for approval");
+  }
+});
+await check("an owner's turn with the same skill block: recorded, and no can't-be-made note", async () => {
+  const response = await request("conv-owner-skill", "skill block");
+  const body = await response.json();
+  const reply = body.choices[0].message.content;
+  ok(!reply.includes(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && reply.endsWith(core.CONSOLE_APPROVALS_NOTE), "the reply: " + JSON.stringify(reply));
+  ok(pendingFor("conv-owner-skill").some((action) => action.kind === "skill_install"), "the skill wasn't put up for approval");
+});
+
+if (failures.length) { console.log("Stopped-proposal smoke failed: " + failures.length + " check(s): " + failures.join("; ")); process.exit(1); }
+console.log("Stopped-proposal smoke test passed.");
+JS

@@ -18,6 +18,7 @@ import {
   PERSONA_CAPPED_NOTE,
   PERSONA_DROPPED_NOTE_START,
   PERSONA_REFUSED_NOTE_START,
+  PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_EXTRA_NOTE,
   SKILL_CLASH_NOTE,
   SKILL_REFUSED_NOTE_START,
@@ -1237,6 +1238,31 @@ export class ReplyStreamFilter {
   get holding(): boolean {
     return this.#capped || this.#readResult.held === true;
   }
+
+  /**
+   * The reply has proposal text it didn't show: a proposal block the reply holds as it stands (read as if it
+   * ended here), a held stream with a fence name in what it holds, or a last line with a fence name not shown
+   * yet. A reply stopped there says so (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for
+   * approval. A fence name shown as an example (a quote, a code block) is in the shown text too, and counts
+   * for nothing.
+   */
+  get heldProposalText(): boolean {
+    const raw = this.#raw.trimEnd();
+    if (!ANY_PROPOSAL_NAME.test(raw)) return false;
+    if (this.holding || splitProposalBlocks(raw).spans.length > 0) return true;
+    const last = raw.slice(lineStartOf(raw, raw.length)).trim();
+    return ANY_PROPOSAL_NAME.test(last) && !this.#shown.trimEnd().endsWith(last);
+  }
+
+  /**
+   * The line still being written has a proposal fence name in it that isn't shown: a block written on its
+   * text's line, held back as that line grows. Not a hold of the read (`holding`), but the reply is
+   * withholding proposal text all the same; cheap enough for every push (the open line only).
+   */
+  get holdingProposalLine(): boolean {
+    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length));
+    return line !== "" && ANY_PROPOSAL_NAME.test(line) && !this.#shown.endsWith(line);
+  }
 }
 
 /** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
@@ -1569,7 +1595,12 @@ export function applyActionProposalDiscipline(params: {
     : undefined;
   const droppedText = persona && droppedComponents.length ? describeDroppedComponents(droppedComponents) : "";
   const extraBlocks = persona ? extracted.personaBlocksDropped ?? 0 : 0;
+  // A skill or persona block on a chat that can't propose one (a non-owner's turn, or a scoped one) is taken
+  // out and nothing is recorded, as before; the reply now says so rather than dropping it unsaid.
+  const notFromThisChat = (!params.allowSkill && Boolean(extracted.skill || extracted.skillProposalError))
+    || (!params.allowPersona && Boolean(extracted.persona || extracted.personaProposalError));
   const cappedNote = [
+    notFromThisChat ? PROPOSALS_NOT_FROM_THIS_CHAT_NOTE : "",
     capped
       ? PERSONA_CAPPED_NOTE
       : refused

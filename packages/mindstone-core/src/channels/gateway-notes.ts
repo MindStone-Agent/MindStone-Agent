@@ -38,6 +38,20 @@ export const SKILL_REFUSED_NOTE_START = "(The skill proposal wasn't saved, and n
 export const NETWORK_DROPPED_NOTE_START = "(The network proposal wasn't saved: ";
 export const NETWORK_REFUSED_NOTE_START = "(The network proposal wasn't saved, and nothing was put up for approval: ";
 
+/**
+ * A streamed reply stopped (Stop, a closed tab, a dropped connection) or broken off while proposal text was
+ * held back from it: nothing in a stopped reply is put up for approval, and the stored reply says so instead of
+ * ending where the shown text stopped.
+ */
+export const STOPPED_PROPOSAL_NOTE = "(The reply was stopped while a proposal was still being written, so nothing was put up for approval.)";
+
+/**
+ * A skill or persona proposal block in a reply on a chat that can't propose one (a non-owner's, or a scoped
+ * one): the block is taken out and nothing is recorded, and the reply says so. Worded for the chat, not the
+ * person, so it stays true if more people may propose later.
+ */
+export const PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill and persona proposals can't be made from this chat, so nothing was put up for approval.)";
+
 /** A separate skill proposal dropped because the persona brings a skill with the same id. */
 export const SKILL_CLASH_NOTE = "(The separate skill proposal wasn't saved: the persona brings a skill with the same id, on its own card.)";
 export const SKILL_CLASH_EXTRA_NOTE = "(The separate skill proposal wasn't saved: the persona brings a skill with the same id, on its own card. The other skill block(s) in this reply weren't saved either: one skill proposal per reply is read.)";
@@ -73,7 +87,7 @@ export const GATEWAY_NOTE_PATTERNS: readonly RegExp[] = COUNT_TEMPLATES.map((tem
  */
 export const CLASSIFICATION_ROUTE_NOTE_START = "(This conversation holds ";
 
-const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE];
+const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE, STOPPED_PROPOSAL_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE];
 
 /**
  * The notes whose reason is free text: the fixed start, then anything, then
