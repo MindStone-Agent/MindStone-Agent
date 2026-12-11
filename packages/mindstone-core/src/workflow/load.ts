@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { loadMindStonePersona, personasDirFromConfig, resolveMindStonePersona } from "../persona/load.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { isConfigId } from "../security/config-ids.js";
 import type {
   MindStoneWorkflowCondition,
   MindStoneWorkflowDefinition,
@@ -42,6 +43,11 @@ export type LoadWorkflowResult =
   | { ok: false; workflowId: string; error: string };
 
 export function loadMindStoneWorkflow(workflowsDir: string, workflowId: string): LoadWorkflowResult {
+  // One folder name, never a path (GHSA-95v5-rhf2-g45c), as the persona loader does: the folder is always one inside
+  // the workflows folder.
+  if (!isConfigId(workflowId)) {
+    return { ok: false, workflowId, error: "the workflow id isn't a folder name in the workflows folder" };
+  }
   const dir = join(workflowsDir, workflowId);
   const definitionPath = join(dir, "workflow.json");
   if (!existsSync(definitionPath)) {

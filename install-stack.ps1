@@ -1668,10 +1668,18 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
   with, while memory follows the new one.
 "@
         }
-        $updateCommand = "irm $InstallUrl | iex"
-        if ($dirArg) { $updateCommand = "$runCommand$dirArg" }
-        $updateNote = '(the same refs and ports as now; secrets and data are kept)'
-        $uninstallCommand = "$runCommand$dirArg -Uninstall"
+        # The installed release's own installer, pinned (#453): never main's, which installs unreleased code.
+        $pinnedUrlRef = $agentGitRef
+        if ($agentRefName -cmatch '\Av[0-9]+\.[0-9]+\.[0-9]+') { $pinnedUrlRef = $agentRefName }
+        $pinnedRun = "& ([scriptblock]::Create((irm $RawMsa/$pinnedUrlRef/install-stack.ps1)))"
+        if ($agentRefName -cmatch '\Av[0-9]+\.[0-9]+\.[0-9]+') {
+            $updateCommand = "$pinnedRun$dirArg -Ref $agentRefName -ConsoleRef $consoleRefName"
+            $updateNote = "(this release again; secrets and data are kept. A newer release: its command`n              is in MindStone settings > Updates)"
+        } else {
+            $updateCommand = "& ([scriptblock]::Create((irm $RawMsa/v<version>/install-stack.ps1)))$dirArg -Ref v<version> -ConsoleRef v<Console version>"
+            $updateNote = "(this install follows $agentRefName, not a release; MindStone settings > Updates names the`n              newest; secrets and data are kept)"
+        }
+        $uninstallCommand = "$pinnedRun$dirArg -Uninstall"
         $updatesNote = "MindStone settings shows when a newer release is out. To install it, run this`n              again with its versions: -Ref <tag> -ConsoleRef <tag>. (Updating from the`n              Console needs the host updater, which isn't available on Windows yet.)"
         if ($msaCheckout -or $consoleCheckout) {
             $updatesNote = "MindStone settings shows when a newer release is out, and how to install it here."

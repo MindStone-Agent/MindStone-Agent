@@ -1,6 +1,6 @@
 {
   "name": "mindstone-agent",
-  "version": "0.3.6-beta",
+  "version": "0.3.7-beta",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
@@ -48,6 +48,8 @@
     "smoke:integration-builder-skill": "./scripts/smoke-integration-builder-skill.sh",
     "smoke:channel-catalog": "./scripts/smoke-channel-catalog.sh",
     "smoke:pi-provider-config": "./scripts/smoke-pi-provider-config.sh",
+    "smoke:provider-key-sources": "./scripts/smoke-provider-key-sources.sh",
+    "smoke:provider-key-sources-mutation": "./scripts/smoke-provider-key-sources-mutation.sh",
     "smoke:config-wizard": "./scripts/smoke-config-wizard.sh",
     "smoke:config-sections": "./scripts/smoke-config-sections.sh",
     "smoke:onboard": "./scripts/smoke-onboard.sh",
@@ -55,6 +57,9 @@
     "smoke:onboard-model-setup": "./scripts/smoke-onboard-model-setup.sh",
     "smoke:config-pi-models": "./scripts/smoke-config-pi-models.sh",
     "smoke:ollama-base-url": "./scripts/smoke-ollama-base-url.sh",
+    "smoke:memory-embed-address": "./scripts/smoke-memory-embed-address.sh",
+    "smoke:memory-embed-address-mutation": "./scripts/smoke-memory-embed-address-mutation.sh",
+    "smoke:memory-embed-native": "./scripts/smoke-memory-embed-native.sh",
     "smoke:docker-stack": "./scripts/smoke-docker-stack.sh",
     "smoke:local-route": "./scripts/smoke-local-route.sh",
     "smoke:persona": "./scripts/smoke-persona.sh",
@@ -90,6 +95,9 @@
     "smoke:app-engine": "./scripts/smoke-app-engine.sh",
     "smoke:app-engine-audience": "./scripts/smoke-app-engine-audience.sh",
     "smoke:connector": "./scripts/smoke-connector.sh",
+    "smoke:connector-endpoints": "./scripts/smoke-connector-endpoints.sh",
+    "smoke:agent-dir": "./scripts/smoke-agent-dir.sh",
+    "smoke:connector-endpoints-mutation": "./scripts/smoke-connector-endpoints-mutation.sh",
     "smoke:admin-api": "./scripts/smoke-admin-api.sh",
     "smoke:enterprise-endpoints": "./scripts/smoke-enterprise-endpoints.sh",
     "smoke:channel-trust": "./scripts/smoke-channel-trust.sh",
@@ -154,11 +162,15 @@
     "smoke:discord": "./scripts/smoke-discord.sh",
     "smoke:synapse": "./scripts/smoke-synapse.sh",
     "smoke:teams": "./scripts/smoke-teams.sh",
+    "smoke:teams-admin": "./scripts/smoke-teams-admin.sh",
+    "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
+    "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",
     "smoke:update-check": "./scripts/smoke-update-check.sh",
     "smoke:updater": "./scripts/smoke-updater.sh",
-    "smoke:update-customer-path": "./scripts/smoke-update-customer-path.sh"
+    "smoke:update-customer-path": "./scripts/smoke-update-customer-path.sh",
+    "smoke:updater-db-backup": "./scripts/smoke-updater-db-backup.sh"
   },
   "engines": {
     "node": ">=22.19.0"

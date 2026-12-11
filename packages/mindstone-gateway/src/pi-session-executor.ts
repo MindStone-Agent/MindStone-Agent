@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
+import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -374,6 +375,8 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
 }
 
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the policy is in place before any Pi runtime exists.
+  await installProviderKeySourcePolicy(projectRoot);
   const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools] = await Promise.all([
     importFromProject<{ createAgentSession: PiSessionModules["createAgentSession"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/sdk.js"),
     importFromProject<{ ModelRuntime: PiSessionModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
@@ -1399,6 +1402,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     const modelId = parsed.modelId ?? this.#defaultModel;
     const explicit = provider && modelId ? registry.find(provider, modelId) : undefined;
     if (explicit) {
+      // Provider key sources (GHSA-95v5-rhf2-g45c): a provider with a refused key or header value is not used, and says
+      // so, naming the provider and the field, never the value.
+      const refusal = providerKeySourceRefusal(this.#agentDir, explicit.provider, explicit.id);
+      if (refusal) throw new PiSessionModelCallFailedError(refusal);
       const configured = registry.hasConfiguredAuth ? registry.hasConfiguredAuth(explicit) : registry.getAvailable().some((model) => model.provider === explicit.provider && model.id === explicit.id);
       if (!configured) throw new Error(`Pi model is known but not available in isolated runtime auth: ${explicit.provider}/${explicit.id}`);
       return explicit;
@@ -1409,7 +1416,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       console.warn(`[mindstone] Pi has no model "${requestModelId}"; using the configured default ${this.#defaultModel}`);
       return this.#resolvePiModel(undefined);
     }
-    const available = registry.getAvailable();
+    // Provider key sources (GHSA-95v5-rhf2-g45c): never a refused provider's model.
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
     if (available.length > 0) {
       console.warn(`[mindstone] no configured Pi model resolved; using the first available one, ${available[0].provider}/${available[0].id}`);
       return available[0];
@@ -1623,7 +1632,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           request: imagesRequest,
           modelReadsImages: modelReadsImages(model),
           // The session prepares an image it is given; a vision model's call is prepared here the same way.
-          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, refusal: (provider) => providerKeySourceRefusal(this.#agentDir, provider), ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
         });
         throwIfAborted(request.signal);
         modelAsked = true;

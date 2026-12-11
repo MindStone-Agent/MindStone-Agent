@@ -24,7 +24,9 @@ import type { ModelConfig, ModelsJsonModel, ModelsJsonModelOverride, ModelsJsonP
 import {
 	clearConfigValueCache,
 	getConfigValueEnvVarNames,
+	hasConfigValuePolicy,
 	isCommandConfigValue,
+	isConfigValueAllowed,
 	isConfigValueConfigured,
 	resolveConfigValueOrThrow,
 	resolveHeadersOrThrow,
@@ -359,6 +361,13 @@ function composeApiKeyAuth(
 				key: await interaction.prompt({ type: "secret", message: "Enter API key" }),
 			})),
 		check: async (input) => {
+			// MindStone patch (provider key sources): a provider whose key or header values the host
+			// policy refuses is not configured, so it is not offered as available (a stored credential too).
+			const checked = [...(rawKey === undefined ? [] : [rawKey]), ...Object.values(rawHeaders ?? {})];
+			if (checked.length > 0 && hasConfigValuePolicy()) {
+				const checkedEnv = await configContextEnv(checked, input.ctx, input.credential?.env);
+				if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv))) return undefined;
+			}
 			if (input.credential) {
 				if (inherited?.check) return inherited.check(input);
 				if (input.credential.key) return { type: "api_key", source: "stored credential" };
@@ -600,6 +609,8 @@ export function configuredRequestAuthStatus(
 ): AuthStatus | undefined {
 	const value = configuredApiKey(config, extension);
 	if (value === undefined) return undefined;
+	// MindStone patch (provider key sources): a refused key is not configured.
+	if (!isConfigValueAllowed(value)) return { configured: false };
 	if (isCommandConfigValue(value)) return { configured: true, source: "models_json_command" };
 	const names = getConfigValueEnvVarNames(value);
 	if (names.length > 0) {
