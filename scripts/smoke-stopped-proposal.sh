@@ -12,8 +12,10 @@
 #     approval…"; a hold on a bare fence line (no proposal text): "Still writing…"
 #   - a reply whose last model call breaks off mid-block: the stream shows what the stored reply decided (its
 #     refusal note), then the stopped line; nothing is put up for approval
-#   - a non-owner's turn with a skill block, and one with a persona block: the reply ends with
-#     PROPOSALS_NOT_FROM_THIS_CHAT_NOTE and nothing is recorded; an owner's turn has no such note
+#   - a stop while a proposal example (a quote, an open code block) is still being written: no note, and
+#     the hold says "Still writing…"; a stop after a block read fail safe: the note
+#   - a non-owner's turn with a skill block, one with a persona block, and a streamed one: the reply ends
+#     with PROPOSALS_NOT_FROM_THIS_CHAT_NOTE and nothing is recorded; an owner's turn has no such note
 # A stub OpenAI-compatible provider on base+128 writes each reply in timed pieces; the gateway is on base+127.
 # Synthetic text only.
 set -euo pipefail
@@ -274,7 +276,7 @@ await check("a reply whose model call breaks off in the middle of a block: the s
   ok(!got.text.includes(STOPPED_PROPOSAL_NOTE), "the stream says nothing was put up, where the stored reply decided: " + JSON.stringify(got.text));
   ok(pendingFor("conv-break").length === 0, "something was put up for approval");
 });
-await check("a non-owner's turn with a skill block, and one with a persona block: the reply says proposals can't be made from this chat; nothing is recorded", async () => {
+await check("a non-owner's turn with a skill block, and one with a persona block, and a streamed one: the reply says proposals can't be made from this chat; nothing is recorded", async () => {
   for (const [conversation, question] of [["conv-user-skill", "skill block"], ["conv-user-persona", "persona block"]]) {
     const response = await request(conversation, question, { role: "user", user: "smoke-user" });
     const body = await response.json();
@@ -283,6 +285,10 @@ await check("a non-owner's turn with a skill block, and one with a persona block
     ok(reply.endsWith(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && reply.includes("That is it.") && !reply.includes("-proposal"), conversation + ": " + JSON.stringify(reply));
     ok(pendingFor(conversation).length === 0, conversation + ": something was put up for approval");
   }
+  // Streamed, the block is held back and the end of the stream carries the note.
+  const streamed = await readStream(await request("conv-user-stream", "skill block", { role: "user", user: "smoke-user", stream: true }));
+  ok(streamed.text.endsWith(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && streamed.text.includes("That is it.") && !streamed.text.includes("-proposal"), "streamed: " + JSON.stringify(streamed.text));
+  ok(pendingFor("conv-user-stream").length === 0, "streamed: something was put up for approval");
 });
 await check("an owner's turn with the same skill block: recorded, and no can't-be-made note", async () => {
   const response = await request("conv-owner-skill", "skill block");
