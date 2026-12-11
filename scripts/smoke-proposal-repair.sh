@@ -453,17 +453,31 @@ await check("no repair on a delegated child's turn (its block is taken out, noth
   ok(entries("conv-delegate").every((e) => e.metadata?.event !== "proposal_repair"), "a proposal_repair event on the delegated turn");
 });
 await check("no repair on a turn already stopped before the repair", async () => {
+  // The pi routing mode, without a stream (as smoke:chat-stop stops it). Through the gateway a stop ends the turn
+  // before the repair step in every case found (here, and in the Pi session), so this checks the behaviour; the
+  // gate's own `stopped` condition is checked offline ("the repair gate"), where its mutant is killed.
+  setConfig((config) => { config.routing.mode = "pi"; });
   const stop = new AbortController();
-  const response = await request("conv-early", "skill stop before repair", { stream: true, signal: stop.signal });
-  const reading = readStream(response).catch(() => "");
-  const until = Date.now() + 10000;
-  while (!stubLog().some((l) => l.at === "held" && l.asked === "skill stop before repair")) { if (Date.now() > until) throw new Unmet("control: the reply never started"); await sleep(50); }
-  await sleep(500);
-  stop.abort();
-  await reading;
-  await sleep(2500);
+  try {
+    const ended = request("conv-early", "skill stop before repair", { signal: stop.signal }).then(() => "answered", () => "gone");
+    const until = Date.now() + 10000;
+    while (!stubLog().some((l) => l.at === "held" && l.asked === "skill stop before repair")) { if (Date.now() > until) throw new Unmet("control: the reply never started"); await sleep(50); }
+    await sleep(500);
+    stop.abort();
+    ok(await ended === "gone", "control: the turn was answered before it was stopped");
+    const cutBy = Date.now() + 5000;
+    while (!stubLog().some((l) => l.at === "cut" && l.asked === "skill stop before repair")) { if (Date.now() > cutBy) throw new Unmet("control: the model call wasn't cut short, so the turn wasn't stopped"); await sleep(50); }
+    await sleep(2500);
+  } finally { setConfig((config) => { config.routing.mode = "pi-session"; }); }
   ok(repairCalls("fix-early").length === 0 && eventOf("conv-early").length === 0, "a repair ran on a stopped turn: " + JSON.stringify(eventOf("conv-early")));
   ok(pendingFor("conv-early").length === 0, "something was recorded");
+});
+await check("offline: the repair gate, each condition on its own (a delegated child's turn, a non-owner's, another routing mode, a stopped turn, a length cut)", async () => {
+  const base = { delegateChild: false, audience: "owner", routingMode: "pi-session", stopped: false, stopReason: "stop" };
+  ok(core.proposalRepairMayRun(base) && core.proposalRepairMayRun({ ...base, routingMode: "pi" }), "control: an owner's finished Pi turn may not be repaired");
+  for (const [what, change] of [["a delegated child's turn", { delegateChild: true }], ["a non-owner's turn", { audience: "user" }], ["the mock routing mode", { routingMode: "mock" }], ["the placeholder routing mode", { routingMode: "placeholder" }], ["a stopped turn", { stopped: true }], ["a length-cut reply", { stopReason: "length" }]]) {
+    ok(!core.proposalRepairMayRun({ ...base, ...change }), "the gate lets through " + what);
+  }
 });
 await check("the instructions give each list field's exact shape with an example, at the code's caps", async () => {
   const prompt = stubLog().filter((l) => l.at === "chat").at(-1)?.system ?? "";
@@ -521,8 +535,8 @@ await check("no repair in a routing mode other than pi and pi-session (the mock 
   const block = fence("skill", JSON.stringify({ id: "fix-mock", label: "No description" }));
   const before = repairCalls().length;
   const reply = await turn("conv-mock", "Here is the skill.\n\n" + block);
-  ok(/mock|Mock/.test(reply) && reply.includes(core.SKILL_REFUSED_NOTE_START), "control: not a mock reply with the refused block: " + JSON.stringify(reply));
   ok(repairCalls().length === before && eventOf("conv-mock").length === 0, "a repair ran in mock mode: " + JSON.stringify(eventOf("conv-mock")));
+  ok(/mock|Mock/.test(reply) && reply.includes(core.SKILL_REFUSED_NOTE_START), "control: not a mock reply with the refused block: " + JSON.stringify(reply));
 });
 
 if (failures.length) { console.log("Proposal repair smoke failed: " + failures.length + " check(s): " + failures.join("; ")); process.exit(1); }

@@ -132,19 +132,28 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   same turn, and the reply says which. A refusal's reason also reaches the
   agent on its next owner turn, and the gateway logs a line for it.
 - Same-turn repair (#448), for every proposal kind (persona, skill, memory,
-  calendar, network): a block refused for what it holds (its JSON can't be
-  read, a field doesn't hold up, or a persona's listed ids leave a list
-  empty) gets one corrected try before the reply is stored. The gateway asks
+  calendar, network): a block refused for how it was written (its JSON can't
+  be read, or a field doesn't hold up) gets one corrected try before the
+  reply is stored. A refusal made on purpose is never sent: a persona field
+  it doesn't have, a persona whose listed ids aren't on this install (the
+  only fixes would add ids or widen the persona), a network address or
+  wildcard, a calendar operation other than create or update. The gateway asks
   the turn's own model in an isolated brief call that carries only the
   refused block, the exact reason, the field's expected shape and, for a
   persona, the install's ids: no conversation, no tool results, no secrets.
   The corrected block is read by the same rules as any block: a card when it
-  holds up, today's note when it doesn't. One repair per turn, at most 30 s
+  holds up, today's note when it doesn't. The answer may only correct how the
+  block was written: a persona repair may remove ids from a list that is too
+  long, or write an id given as an object as its plain id, but never adds or
+  drops a list, an id, a new component or a boundary; an answer that would
+  add a block or change the reply's text is refused, and the original reply
+  stands. One repair per turn, at most 30 s
   (`PROPOSAL_REPAIR_TIMEOUT_MS`), on the turn's own abort signal, counted as
   `proposal_repair` usage, and recorded as a `proposal_repair` event (the
   kinds and the outcome, never the block). Never on a non-owner's turn, a
-  stopped turn, a reply cut at the length limit, or a reply whose blocks
-  are valid; a stop during the repair is a stopped turn, with nothing put up
+  delegated child's turn, a stopped turn, a reply cut at the length limit, a
+  reply whose blocks are valid, or a routing mode other than `pi` and
+  `pi-session`; a stop during the repair is a stopped turn, with nothing put up
   for approval. Nothing of the repair is streamed or kept in the agent's
   session. A skill refusal's reason now also reaches the agent on its next
   turn, as a persona's does.

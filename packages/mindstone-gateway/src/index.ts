@@ -347,6 +347,7 @@ import {
   lastPersonaProposalFeedback,
   lastSkillProposalFeedback,
   proposalRepairCandidates,
+  proposalRepairMayRun,
   proposalRepairRequest,
   proposalRepairUnrecorded,
   readProposalRepair,
@@ -3599,9 +3600,13 @@ async function runConfiguredRouteUncounted(input: {
     // non-owner's turn, a stopped turn, or a reply cut at the length limit (its block may simply be unfinished); never
     // when every block is valid; and only where the model is a Pi provider.
     let replyText = route.result.text;
-    const routingMode = resolveRoutingMode(input.config);
-    const repairCandidates: ProposalRepairCandidate[] = !delegateChild && input.audience === "owner" && (routingMode === "pi" || routingMode === "pi-session")
-      && !run.abortController.signal.aborted && resultStopReason(route.result) !== "length"
+    const repairCandidates: ProposalRepairCandidate[] = proposalRepairMayRun({
+      delegateChild,
+      audience: input.audience,
+      routingMode: resolveRoutingMode(input.config),
+      stopped: run.abortController.signal.aborted,
+      stopReason: resultStopReason(route.result),
+    })
       ? proposalRepairCandidates(replyText, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog })
       : [];
     // What the repair did, for the audit and the journey's measure (the kinds, the outcome, how long, why an

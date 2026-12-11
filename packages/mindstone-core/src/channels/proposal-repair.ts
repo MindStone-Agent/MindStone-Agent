@@ -70,6 +70,21 @@ export const PROPOSAL_SHAPES: Record<RepairableProposalKind, { shape: string; ex
   },
 };
 
+/**
+ * Whether a turn's reply may be repaired at all (#448): an owner's turn, not a delegated child's, where the model
+ * is a Pi provider (the `pi` or `pi-session` routing mode), not stopped, and not cut at the length limit (its
+ * block may simply be unfinished). Pure, so each condition is checked on its own (smoke:proposal-repair): a stop
+ * through the gateway ends a turn before this step in every case it can be made to, so `stopped` is a guard
+ * for a stop that lands after the route returns.
+ */
+export function proposalRepairMayRun(turn: { delegateChild: boolean; audience: string; routingMode: string; stopped: boolean; stopReason?: string }): boolean {
+  return !turn.delegateChild
+    && turn.audience === "owner"
+    && (turn.routingMode === "pi" || turn.routingMode === "pi-session")
+    && !turn.stopped
+    && turn.stopReason !== "length";
+}
+
 /** What a turn may propose (as applyActionProposalDiscipline is told), for choosing the blocks worth repairing. */
 export type ProposalRepairScope = {
   allowPersona?: boolean;
