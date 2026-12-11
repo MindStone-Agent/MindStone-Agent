@@ -265,7 +265,7 @@ const withDefault = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "
 if (withDefault.status === 409) F("UA10", "control: a version 1 agent with routing.defaultModel set was refused");
 console.log("UA10 ok");
 TS
-npx tsx "${UNIT_DIR}/units.mts" || fail UA "units (see above)"
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then npx tsx "${UNIT_DIR}/units.mts" || echo "FAIL UA: the units did not all pass (see above)" >&2; else npx tsx "${UNIT_DIR}/units.mts" || fail UA "units (see above)"; fi
 
 # --- Gateway phase: pi-session on a local model stub, Users' agents on ---
 export STUB_LEARNING_RECORD="${TEMP_RUNTIME}/stub.jsonl" STUB_LEARNING_RECORD_PROMPT=1
@@ -355,10 +355,25 @@ import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 const D = process.env.DATA;
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
-const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); process.exit(1); };
+// SMOKE_CONTINUE=1 (base-vs-new runs): a failed check ends its group only, and every group is tried.
+const CONTINUE = process.env.SMOKE_CONTINUE === "1";
+let failedGroups = 0;
+class GroupFail extends Error {}
+const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); if (!CONTINUE) process.exit(1); throw new GroupFail(what); };
+const group = async (name, run) => {
+  try {
+    await run();
+  } catch (error) {
+    if (!(error instanceof GroupFail)) console.error(`FAIL ${name}: it threw ${error?.message ?? error}`);
+    if (!CONTINUE) process.exit(1);
+    failedGroups += 1;
+  }
+};
+let told, recalled, admin, userTurn, delta;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const auth = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json" };
 const who = (role, user, conv) => ({ ...(role ? { "x-mindstone-user-role": role } : {}), ...(user ? { "x-mindstone-user-id": user } : {}), ...(conv ? { "x-mindstone-conversation-id": conv } : {}) });
+const adminHeaders = { "x-mindstone-admin-token": process.env.UA_ADMIN_TOKEN, ...who("admin", "user-admin") };
 const post = async (path, body, headers = {}) => { const res = await fetch(process.env.BASE + path, { method: "POST", headers: { ...auth, ...headers }, body: JSON.stringify(body) }); return { status: res.status, text: await res.text() }; };
 const get = async (path, headers = {}) => { const res = await fetch(process.env.BASE + path, { headers: { ...auth, ...headers } }); return { status: res.status, text: await res.text() }; };
 const records = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat");
@@ -384,12 +399,13 @@ const grepData = (needle) => walk(D).filter((f) => { try { return readFileSync(f
 const NOT_USER_TOOLS = ["web_fetch", "web_search", "delegate", "skill_load", "bash", "read", "write", "edit"];
 
 // GU1: two Users; Ranked Recall stays in the agent that was told.
+await group("GU1", async () => {
 await sleep(1500);
 const before = snapshot();
-const told = await chat("user", "user-one", "mindstone/ua-a1", "a1-c1", "LEARN-NONE my locker code is 4417-ZEBRA");
+told = await chat("user", "user-one", "mindstone/ua-a1", "a1-c1", "LEARN-NONE my locker code is 4417-ZEBRA");
 if (told.status !== 200) F("GU1", `User 1 telling Atlas: ${told.status} ${told.text.slice(0, 300)}`);
 await waitIndexed("ua-a1", "4417-ZEBRA", "GU1");
-const recalled = await chat("user", "user-one", "mindstone/ua-a1", "a1-c2", "LEARN-NONE what is my locker code");
+recalled = await chat("user", "user-one", "mindstone/ua-a1", "a1-c2", "LEARN-NONE what is my locker code");
 if (recalled.status !== 200 || !recalled.last) F("GU1", `User 1 asking Atlas again: ${recalled.status}`);
 if (!recalled.last.prompt.includes("4417-ZEBRA")) F("GU1", "control: Ranked Recall did not find the fact in the agent that was told");
 for (const [label, role, user, model] of [["User 1 asking Beacon", "user", "user-one", "mindstone/ua-a2"], ["User 2 asking Delta", "user", "user-two", "mindstone/ua-b1"]]) {
@@ -407,16 +423,18 @@ await sleep(2000);
 const after = snapshot();
 const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => before[k] !== after[k]);
 if (changed.length) F("GU1", `the default store changed during User turns: ${changed.join(", ")}`);
-const admin = await chat("admin", "user-admin", "mindstone/default", "adm-c1", "LEARN-NONE what is my locker code");
+admin = await chat("admin", "user-admin", "mindstone/default", "adm-c1", "LEARN-NONE what is my locker code");
 if (admin.status !== 200 || !admin.last) F("GU1", `the Admin turn: ${admin.status} ${admin.text.slice(0, 200)}`);
 if (admin.last.prompt.includes("4417-ZEBRA")) F("GU1", "a User agent fact reached the Admin");
 const where = grepData("4417-ZEBRA");
 if (!where.length || where.some((f) => !f.startsWith("agents/ua-a1/"))) F("GU1", `the fact is outside its agent store: ${where.join(", ")}`);
 if (grepData("BIKE-7731").some((f) => !f.startsWith("agents/ua-a3/"))) F("GU1", "a fact told to Cinder is outside its store");
 console.log("GU1 ok");
+});
 
 // GU4: tools, identity, persona and install documents of a User agent turn, with the Admin turn as the control.
-const userTurn = told.last;
+await group("GU4", async () => {
+userTurn = told.last;
 const offered = NOT_USER_TOOLS.filter((t) => userTurn.tools.includes(t));
 if (offered.length) F("GU4", `a User agent turn was offered ${offered.join(", ")}`);
 if (!userTurn.tools.includes("mindstone_memory_search")) F("GU4", `a User agent turn has no memory search: ${userTurn.tools.join(", ")}`);
@@ -434,11 +452,13 @@ if (!admin.last.prompt.includes("LOCALTEXT-MARK")) F("GU4", "control: the Admin 
 if (recalled.last.prompt.includes("LOCALTEXT-MARK")) F("GU4", "a User agent turn recalled the install documents");
 if (!admin.last.prompt.includes("INSTALLKB-MARK")) F("GU4", "control: the Admin turn did not recall the install knowledge base");
 if (recalled.last.prompt.includes("INSTALLKB-MARK")) F("GU4", "a User agent turn recalled the install knowledge base");
-const delta = (await chat("user", "user-two", "mindstone/ua-b1", "b1-c9", "LEARN-NONE hello")).last;
+delta = (await chat("user", "user-two", "mindstone/ua-b1", "b1-c9", "LEARN-NONE hello")).last;
 if (!delta || delta.prompt.includes("IDENT-A1-MARK") || delta.prompt.includes("USER-A1-MARK")) F("GU4", "another agent was given Atlas identity files");
 console.log("GU4 ok");
+});
 
 // GU5: the model fixed at creation.
+await group("GU5", async () => {
 if (userTurn.model !== "other") F("GU5", `Atlas ran on ${userTurn.model}, not the model it was created with`);
 if (delta.model !== "chat") F("GU5", `control: Delta ran on ${delta.model}`);
 const linesBefore = transcriptLines("ua-a1");
@@ -450,8 +470,10 @@ if (askedResp.status !== 200 || !askedResp.text.includes("This agent uses stub/o
 const own = await chat("user", "user-one", "mindstone/ua-a1", "a1-c5", "LEARN-NONE same model", { metadata: { model: "stub/other" } });
 if (own.status !== 200 || own.last?.model !== "other") F("GU5", "control: naming the agent's own model was refused");
 console.log("GU5 ok");
+});
 
 // GU2: refusals, identical to an unknown id, on every entry point; nothing stored.
+await group("GU2", async () => {
 // Background work from earlier turns (learning events) keeps writing to transcripts, so what a refusal stored is found by
 // its own words (REFUSED-PROBE), never by counting lines.
 const unknownOai = await post("/v1/chat/completions", { model: "mindstone/ua-zzz9", messages: [{ role: "user", content: "x" }] }, who("user", "user-two", "r1"));
@@ -474,6 +496,8 @@ for (const [label, body, headers] of oaiCases) {
 // A User can't redirect a turn with metadata: User 2's agentId naming Atlas is dropped, and the turn is Delta's.
 const redirected = await post("/v1/chat/completions", { model: "mindstone/ua-b1", metadata: { agentId: "ua-a1" }, messages: [{ role: "user", content: "LEARN-NONE redirect" }] }, who("user", "user-two", "r9"));
 if (redirected.status !== 200 || grepData("LEARN-NONE redirect").some((f) => !f.startsWith("agents/ua-b1/")) || !transcriptKeys("ua-b1").includes("user:user-two:ua-b1:r9")) F("GU2", `User 2 metadata naming Atlas: ${redirected.status} ${redirected.text.slice(0, 200)}`);
+});
+await group("GU2", async () => {
 const installCases = [
   ["REST chat/send", () => post("/chat/send", { text: "REFUSED-PROBE", agentId: "ua-a1" })],
   ["REST chat/inject", () => post("/chat/inject", { agentId: "ua-a1", role: "user", text: "REFUSED-PROBE" })],
@@ -492,8 +516,10 @@ for (const [label, call] of installCases) {
 const stored = grepData("REFUSED-PROBE");
 if (stored.length) F("GU2", `a refused request stored something: ${stored.join(", ")}`);
 console.log("GU2 ok");
+});
 
 // GU3: session keys on disk; "user:" keys named by anyone are refused.
+await group("GU3", async () => {
 await chat("user", "user-one", "mindstone/ua-a1", "shared-c", "LEARN-NONE one");
 await chat("user", "user-one", "mindstone/ua-a2", "shared-c", "LEARN-NONE two");
 if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:shared-c") || !transcriptKeys("ua-a2").includes("user:user-one:ua-a2:shared-c")) F("GU3", `the session keys: ${JSON.stringify([transcriptKeys("ua-a1"), transcriptKeys("ua-a2")])}`);
@@ -517,15 +543,16 @@ for (const [label, call] of reserved) {
   if (r.status !== 400 || !r.text.includes("reserved_session_key")) F("GU3", `a user: session key from ${label}: ${r.status} ${r.text.slice(0, 200)}`);
 }
 console.log("GU3 ok");
+});
 
 // GU6: approvals.
+await group("GU6", async () => {
 const proposed = await chat("user", "user-one", "mindstone/ua-a1", "a1-c6", "LEARN-PROPOSE keep a note");
 if (proposed.status !== 200) F("GU6", `the proposing turn: ${proposed.status}`);
 const actions = JSON.parse(readFileSync(join(D, "approvals", "actions.json"), "utf8")).actions;
 const mine = actions.find((a) => a.agentId === "ua-a1");
 if (!mine) F("GU6", "control: no proposal was recorded for Atlas");
 if (mine.ownerKey !== "console:user-one" || mine.status !== "pending") F("GU6", `a User agent proposal has no owner key: ${JSON.stringify(mine)}`);
-const adminHeaders = { "x-mindstone-admin-token": process.env.UA_ADMIN_TOKEN, ...who("admin", "user-admin") };
 const list = await get("/admin/approvals?all=1", adminHeaders);
 if (list.status !== 200) F("GU6", `control: the Admin list: ${list.status} ${list.text.slice(0, 200)}`);
 const listed = JSON.parse(list.text);
@@ -542,8 +569,10 @@ for (const decision of ["approve", "reject"]) {
 const still = JSON.parse(readFileSync(join(D, "approvals", "actions.json"), "utf8")).actions.find((a) => a.id === mine.id);
 if (still?.status !== "pending" || existsSync(join(D, "memory", "notes", "ua-private.md"))) F("GU6", "a User agent proposal was decided or written by an Admin route");
 console.log("GU6 ok");
+});
 
 // GU7: /v1/models, each caller's own agents by name.
+await group("GU7", async () => {
 const models = async (headers) => JSON.parse((await get("/v1/models", headers)).text).data;
 const one = await models(who("user", "user-one"));
 const names = Object.fromEntries(one.filter((m) => m.id.startsWith("mindstone/ua-")).map((m) => [m.id, m.name]));
@@ -554,14 +583,19 @@ for (const [label, headers] of [["the Admin", who("admin", "user-admin")], ["the
   if ((await models(headers)).some((m) => m.id.startsWith("mindstone/ua-"))) F("GU7", `${label} is listed User agents`);
 }
 console.log("GU7 ok");
+});
 
 // GU8: the gateway log (T13).
+await group("GU8", async () => {
 const logs = await get("/admin/logs?lines=500", adminHeaders);
 if (logs.status !== 200 || !JSON.parse(logs.text).available) F("GU8", `control: the gateway log: ${logs.status} ${logs.text.slice(0, 200)}`);
 for (const mark of ["4417-ZEBRA", "BIKE-7731", "locker code", "PROPOSE-MARK"]) if (logs.text.includes(mark)) F("GU8", `the gateway log holds User message text (${mark})`);
 console.log("GU8 ok");
+});
+if (failedGroups) process.exit(1);
+
 JS
-node "${UNIT_DIR}/gateway.mjs" || fail GU "the gateway phase (see above)"
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/gateway.mjs" || echo "FAIL GU: some groups failed (see above)" >&2; else node "${UNIT_DIR}/gateway.mjs" || fail GU "the gateway phase (see above)"; fi
 
 # --- GU9: no model to run on (a version 1 record, no routing.defaultModel) ---
 kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
@@ -579,6 +613,7 @@ cat >"${UNIT_DIR}/nomodel.mjs" <<'JS'
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 const F = (what) => { console.error(`FAIL GU9: ${what}`); process.exit(1); };
+// (GU9 is one group: SMOKE_CONTINUE needs nothing more here.)
 const headers = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": "n1-c1" };
 const chats = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).filter((l) => JSON.parse(l).role === "chat").length;
 const before = chats();
@@ -591,6 +626,7 @@ if (chats() !== before) F("an agent with no model ran on a model");
 if (existsSync(join(process.env.DATA, "agents", "ua-n1", "transcripts"))) F("an agent with no model stored a message");
 console.log("GU9 ok");
 JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || echo "FAIL GU9: (see above)" >&2; echo "User agents smoke test finished (SMOKE_CONTINUE: every FAIL line above is a failed group)."; exit 0; fi
 node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"
 
 echo "User agents smoke test passed."

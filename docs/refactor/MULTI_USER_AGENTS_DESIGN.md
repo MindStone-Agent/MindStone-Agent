@@ -301,6 +301,14 @@ agent can do.
 | 22 | Console usage route, `console:api/server/routes/mindstoneUsage.js:60-78`, `:122` | capabilities decide `admin` | Same fix as row 21 (T1). |
 | 23 | Model names, `console:api/server/routes/mindstoneModelNames.js:118-126` | fixed admin identity | Per-user listing (4.2). |
 
+**Built in #391's second slice (part a).** Rows 1 to 3: a User agent's own turn is a new audience, `agent_owner`,
+decided where the store is resolved (`turnAgentStore(agentId, config, caller)`, the caller's owner key against the
+record's), so every check written for `owner` is false for it unless opened on purpose. Row 4: a minimal
+`capabilitiesForTurn` (Q6 A: own memory, todo and kb_search on its own Documents; web, MCP, delegation, sandbox,
+built-in tools, skills and personas off), read by the turn's tool assembly; #395 turns it into the policy. Rows 13 to
+15: a User agent's own IDENTITY.md, USER.md and handoff, from its folder. Row 19: approvals carry `ownerKey` and
+`agentId`, and only the owner sees or decides a User agent's. Session keys are `user:<userKey>:<agentId>:<conversation>`.
+
 ### 4.2 Target entities
 
 The data model is User, then many agents, each with its own memory, personas, skills and sandbox.
@@ -309,7 +317,7 @@ The data model is User, then many agents, each with its own memory, personas, sk
 |---|---|---|
 | Admin | LibreChat account, role ADMIN | Can be several. Each can own many agents (Q2). |
 | User | LibreChat account, role USER; `userKey = consoleSessionKeyPart(LibreChat user id)` | Key from `experiential-weights.ts:79-82`. The LibreChat id stays the same when a sign-in provider is turned on, provided the account is relinked first (13). |
-| Agent | `id` (opaque, prefixed `ua-`, so it cannot collide with `config.agents`), `ownerKey`, `name`, `description`, `enabledPersonas[]`, `skills[]` (which of the Owner's private skills it uses), `sandbox` settings, `createdAt` | Kept in `<dataDir>/agents/index.json`. A User may have up to `maxAgentsPerUser` (an Admin cap, 5.1). Admin agents are today's `config.agents`. |
+| Agent | `id` (opaque, prefixed `ua-`, so it cannot collide with `config.agents`), `ownerKey`, `name`, `description`, `enabledPersonas[]`, `skills[]` (which of the Owner's private skills it uses), `sandbox` settings, `createdAt` | Kept in `<dataDir>/agents/index.json` (version 2 adds `model`, locked at creation, `rankedRecall`, on unless turned off, and `updatedAt`; version 1 entries are read with no model and Ranked Recall on). A User may have up to `maxAgentsPerUser` (an Admin cap, 5.1). Admin agents are today's `config.agents`. |
 | Persona | unchanged on disk, plus availability in the policy | Admin-made only. |
 | Skill | Admin (`skillsDir`), User-private (`<dataDir>/users/<userKey>/skills`), shared (copied into `skillsDir` with `sharedFrom` and the approval id) | Section 9. |
 
@@ -393,8 +401,8 @@ when the store is resolved, `<dataDir>/agents/<id>` must be exactly that folder 
 `<dataDir>/agents` (links followed, compared in the case it has on disk), and each top-level store
 entry inside it (the store's folders and LOG.md) that exists must be that entry, not a link. Links
 below the top level aren't checked, nor is a link planted after the check: both need write access to
-the host's data folder, which is the trust boundary (opening files without following links is
-MSA-2's). A
+the host's data folder, which is the trust boundary. The files the gateway reads or creates by name in a User agent's
+folder (IDENTITY.md and USER.md, which are also checked as store entries) are opened without following links. A
 `config.agents` key (or `routing.defaultAgentId`) that already starts with `ua-`, in any case, keeps working while
 `multiUser.enabled` is off; a new one can't be saved. The core chat turn (the terminal's, and the
 in-process App Engine API) is default-store only for now and refuses a User agent's id. Every gateway
