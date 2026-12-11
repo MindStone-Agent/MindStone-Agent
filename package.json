@@ -161,6 +161,8 @@
     "smoke:pi-config-sections": "./scripts/smoke-pi-config-sections.sh",
     "smoke:core-boundary": "./scripts/smoke-core-boundary.sh",
     "smoke:auth-login": "./scripts/smoke-auth-login.sh",
+    "smoke:claude-sign-in-removed": "./scripts/smoke-claude-sign-in-removed.sh",
+    "smoke:claude-sign-in-removed-mutation": "./scripts/smoke-claude-sign-in-removed-mutation.sh",
     "smoke:telegram": "./scripts/smoke-telegram.sh",
     "smoke:slack": "./scripts/smoke-slack.sh",
     "smoke:discord": "./scripts/smoke-discord.sh",
