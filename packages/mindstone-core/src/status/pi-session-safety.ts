@@ -40,6 +40,10 @@ export type PiSessionSafetyStatus = {
   compaction: {
     reserveTokensFloor: number;
     safeguardFallback: boolean;
+    /** routing.pi.compaction.enabled is false: Pi's threshold compaction is off (#507). */
+    thresholdCompactionOff: boolean;
+    /** The route's context mode: sliding_window or auto_compact (#507: the doctor's warning names what is left). */
+    contextMode: string;
   };
   /**
    * Pi built-in tools enabled per surface (#49): `local` is routing.pi.builtinTools (the terminal
@@ -93,6 +97,8 @@ export function getPiSessionSafetyStatus(input: {
     compaction: {
       reserveTokensFloor: nonNegativeInt(configuredCompaction?.reserveTokensFloor) ?? DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR,
       safeguardFallback: configuredCompaction?.safeguardFallback === true,
+      thresholdCompactionOff: configuredCompaction?.enabled === false,
+      contextMode: input.config?.contextManagement?.mode === "auto_compact" ? "auto_compact" : "sliding_window",
     },
     builtinTools: {
       local: enabledPiBuiltinTools(input.config?.routing?.pi?.builtinTools),
