@@ -44,6 +44,23 @@ export function anthropicSignInStored(agentDir: string): boolean {
   }
 }
 
+/** The variable Pi reads a Claude subscription sign-in token from. */
+export const ANTHROPIC_OAUTH_TOKEN_ENV = "ANTHROPIC_OAUTH_TOKEN";
+
+/**
+ * True when ANTHROPIC_OAUTH_TOKEN is set (not blank) in this environment.
+ * A presence check only: the value is never returned, logged or compared.
+ */
+export function anthropicSignInTokenInEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[ANTHROPIC_OAUTH_TOKEN_ENV];
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/** The warning for ANTHROPIC_OAUTH_TOKEN in the gateway's environment. Names the variable, never its value. */
+export const ANTHROPIC_SIGN_IN_ENV_WARNING =
+  `${ANTHROPIC_OAUTH_TOKEN_ENV} is set in this environment: a Claude subscription (Claude Pro/Max) sign-in token. MindStone doesn't offer that sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. `
+  + `It keeps working until you remove the variable. Switch to ${ANTHROPIC_SIGN_IN_ALTERNATIVES}.`;
+
 /** The warning for an install that holds a Claude subscription sign-in. */
 export const ANTHROPIC_SIGN_IN_WARNING =
   "This install holds a Claude subscription (Claude Pro/Max) sign-in. MindStone no longer offers that sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. "

@@ -23,6 +23,11 @@
 #   M18 the key's value written to the audit
 #   M19 the replace not audited
 #   M20 the sign-in-token refusal points at `mindstone auth login` again
+#   M21 doctor's ANTHROPIC_OAUTH_TOKEN check dropped
+#   M22 the gateway's startup ANTHROPIC_OAUTH_TOKEN check dropped
+#   M23 scripts/pi-agent doesn't load the sign-in filter
+#   M24 the sign-in filter offers `anthropic` again
+#   M25 the sign-in filter keeps the sign-ins of providers that have models (only the fixed list is filtered)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -36,7 +41,9 @@ DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 CLI="packages/mindstone-cli/src/index.ts"
 GATEWAY_MAIN="packages/mindstone-gateway/src/main.ts"
 GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
-FILES=("${SIGN_IN}" "${WIZARD}" "${DOCTOR}" "${CLI}" "${GATEWAY_MAIN}" "${GATEWAY_INDEX}")
+PI_WRAPPER="scripts/pi-agent"
+PI_FILTER="scripts/pi-sign-in-filter.ts"
+FILES=("${SIGN_IN}" "${WIZARD}" "${DOCTOR}" "${CLI}" "${GATEWAY_MAIN}" "${GATEWAY_INDEX}" "${PI_WRAPPER}" "${PI_FILTER}")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -77,11 +84,18 @@ SKIP_BUILD=1 ./scripts/smoke-claude-sign-in-removed.sh >/dev/null 2>&1 || { echo
 
 killed=0
 run_mutant() {
-  local id="$1" expected="$2"
+  local id="$1" expected="$2" kind="${3:-package}"
   # The mutant must build (TypeScript type-checks and emits): a broken file is not a kill.
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
-  # The mutant reached the built files the smoke runs, and only it: the previous mutant is gone.
-  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  if [[ "${kind}" == "package" ]]; then
+    # The mutant reached the built files the smoke runs, and only it: the previous mutant is gone.
+    [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  else
+    # A script mutant: the wrapper must parse and the filter must type-check; the packages stay clean.
+    bash -n "${PI_WRAPPER}" || { echo "ERROR ${id}: ${PI_WRAPPER} does not parse" >&2; exit 1; }
+    npx tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --types node "${PI_FILTER}" || { echo "ERROR ${id}: ${PI_FILTER} does not type-check" >&2; exit 1; }
+    [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: a package build changed for a script mutant" >&2; exit 1; }
+  fi
   local out status=0
   out="$(SKIP_BUILD=1 ./scripts/smoke-claude-sign-in-removed.sh 2>&1)" || status=$?
   if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
@@ -169,4 +183,21 @@ run_mutant M19 "replace\.audited"
 mutate "${GATEWAY_INDEX}" 'not an API key; store an Anthropic API key instead" }' 'not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }'
 run_mutant M20 "replace\.refused\.newText"
 
-echo "== Claude sign-in removed mutation check passed: ${killed} of 20 mutants killed =="
+mutate "${DOCTOR}" '    if (anthropicSignInTokenInEnv(env)) {' '    if (false && anthropicSignInTokenInEnv(env)) {'
+run_mutant M21 "doctor\.envWarn"
+
+mutate "${GATEWAY_MAIN}" '  if (anthropicSignInTokenInEnv()) console.warn(' '  if (false && anthropicSignInTokenInEnv()) console.warn('
+run_mutant M22 "gateway\.startup\.envWarn"
+
+mutate "${PI_WRAPPER}" 'exec node "${PI_CLI}" --extension "${SCRIPT_DIR}/pi-sign-in-filter.ts" "$@"' 'exec node "${PI_CLI}" "$@"'
+run_mutant M23 "piAgent\.noClaudeSignIn" script
+
+mutate "${PI_FILTER}" 'const OFFERED_SIGN_INS = new Set(["openai-codex"]);' 'const OFFERED_SIGN_INS = new Set(["openai-codex", "anthropic"]);'
+run_mutant M24 "piAgent\.noClaudeSignIn" script
+
+mutate "${PI_FILTER}" 'const KNOWN_SIGN_IN_PROVIDERS = ["anthropic", "github-copilot", "kimi-coding", "meta", "openrouter", "openrouter-images", "radius", "xai"];' 'const KNOWN_SIGN_IN_PROVIDERS = ["anthropic"];'
+mutate "${PI_FILTER}" '    for (const model of ctx.modelRegistry.getAll()) ids.add(model.provider);
+' ''
+run_mutant M25 "piAgent\.noOtherSignIns" script
+
+echo "== Claude sign-in removed mutation check passed: ${killed} of 25 mutants killed =="

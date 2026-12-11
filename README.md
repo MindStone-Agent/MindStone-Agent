@@ -697,7 +697,7 @@ mindstone auth login openai-codex
 
 MindStone-Agent does not require or use your global Pi auth directory for its normal runtime. Credentials are stored under the project/runtime isolation path.
 
-**Subscription sign-in is ChatGPT Plus/Pro only.** MindStone no longer offers Claude subscription (Claude Pro/Max) sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. For Claude models, use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry. A Claude sign-in stored before this change keeps working until an Admin replaces it; `mindstone doctor`, the CLI and the gateway warn about it, and an Admin can replace it with an API key on the Console's Model providers page. Other subscription sign-ins (GitHub Copilot, Kimi, xAI, Meta, Google AI Ultra) are offered only after their terms are checked; a sign-in already stored keeps working.
+**Subscription sign-in is ChatGPT Plus/Pro only.** MindStone no longer offers Claude subscription (Claude Pro/Max) sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. For Claude models, use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry. A Claude sign-in stored before this change keeps working until an Admin replaces it; `mindstone doctor`, the CLI and the gateway warn about it, and an Admin can replace it with an API key on the Console's Model providers page. Doctor and the gateway's startup log also warn when `ANTHROPIC_OAUTH_TOKEN` is set in the gateway's environment (they check only that it is set, never its value). Other subscription sign-ins (GitHub Copilot, Kimi, xAI, Meta, Google AI Ultra) are offered only after their terms are checked; a sign-in already stored keeps working.
 
 ## Runtime isolation
 
@@ -723,6 +723,8 @@ For development, use the project wrapper instead of bare global Pi:
 ```bash
 ./scripts/pi-agent
 ```
+
+Its `/login` list offers only ChatGPT Plus/Pro sign-in, like the rest of MindStone: the wrapper loads `scripts/pi-sign-in-filter.ts`, which takes Pi's sign-in method off every other provider (API keys still work). A Claude sign-in stored earlier isn't used by Pi run this way; the gateway, `mindstone chat` and the TUI keep using it until it is replaced.
 
 ## CLI commands
 

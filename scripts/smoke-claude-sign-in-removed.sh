@@ -132,6 +132,14 @@ check help.main.codexOnly "mindstone help must name auth login openai-codex, not
 # 4. Doctor without a Claude sign-in: no warning (control).
 doctor_out="$(cli doctor 2>&1 || true)"
 check control.doctor.noWarnWithoutSignIn "doctor warned without a Claude sign-in" -- lacks "${doctor_out}" "provider.anthropicSignIn"
+check control.doctor.noEnvWarnWithoutVar "doctor warned about ANTHROPIC_OAUTH_TOKEN without it" -- lacks "${doctor_out}" "provider.anthropicSignInEnv"
+
+# 4b. ANTHROPIC_OAUTH_TOKEN in the environment: a presence warning, the value never shown.
+# (scripts/env.sh drops host provider variables; the sentinel is put back after it, alone.)
+ENV_SENTINEL="sk-ant-oat01-ENV-SENTINEL-497"
+env_doctor="$(ENV_SENTINEL="${ENV_SENTINEL}" bash -c 'source scripts/env.sh; export ANTHROPIC_OAUTH_TOKEN="${ENV_SENTINEL}"; exec node packages/mindstone-cli/dist/index.js doctor' </dev/null 2>&1 || true)"
+check doctor.envWarn "doctor must warn when ANTHROPIC_OAUTH_TOKEN is set" -- bash -c 'grep -qF -- "provider.anthropicSignInEnv" <<<"$0" && grep -qF -- "ANTHROPIC_OAUTH_TOKEN is set in this environment" <<<"$0"' "${env_doctor}"
+check doctor.envNoValue "doctor printed ANTHROPIC_OAUTH_TOKEN's value" -- lacks "${env_doctor}" "ENV-SENTINEL-497"
 
 # 5. An install that holds a Claude sign-in: warned everywhere, the sign-in untouched.
 SIGNIN='{"type":"oauth","access":"OAUTH-SENTINEL-497","refresh":"REFRESH-SENTINEL-497","expires":4102444800000}'
@@ -153,13 +161,15 @@ node -e '
 const fs=require("fs"); const p=process.argv[1]; const c=JSON.parse(fs.readFileSync(p,"utf8"));
 c.gateway={...(c.gateway||{}), auth:{mode:"token", tokenEnv:"SIGNIN_SMOKE_TOKEN"}, admin:{tokenEnv:"SIGNIN_SMOKE_ADMIN_TOKEN"}};
 fs.writeFileSync(p, JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
-./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+# Started as start-gateway.sh does, with the env sentinel put back after scripts/env.sh.
+ENV_SENTINEL="${ENV_SENTINEL}" bash -c 'source scripts/env.sh; export ANTHROPIC_OAUTH_TOKEN="${ENV_SENTINEL}"; exec node packages/mindstone-gateway/dist/main.js' >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 60); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -sf "${BASE}/health" >/dev/null 2>&1 || { cat "${TEMP_RUNTIME}/gateway.log" >&2; echo "the gateway did not start" >&2; exit 1; }
 sleep 0.5
 check gateway.startup.warn "the gateway's startup log must warn: $(tail -5 "${TEMP_RUNTIME}/gateway.log")" -- grep -qF "[mindstone] WARNING: This install holds a Claude subscription (Claude Pro/Max) sign-in." "${TEMP_RUNTIME}/gateway.log"
 check gateway.startup.noToken "the gateway's startup log printed a token" -- bash -c '! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway.log"
+check gateway.startup.envWarn "the gateway's startup log must warn when ANTHROPIC_OAUTH_TOKEN is set" -- grep -qF "[mindstone] WARNING: ANTHROPIC_OAUTH_TOKEN is set in this environment" "${TEMP_RUNTIME}/gateway.log"
 check signIn.untouchedByWarnings "warnings changed the stored sign-in" -- test "$(entry anthropic)" == "${sig_before}"
 
 BODY="${TEMP_RUNTIME}/body.json"
@@ -176,6 +186,11 @@ KEY="sk-ant-api03-REPLACEMENT-SENTINEL-497"
 [[ "$(post /admin/secrets/oat497.key '{"value":"sk-ant-oat01-SIGN-IN-TOKEN-SENTINEL-497"}')" == 200 ]] || { echo "storing the sign-in token copy failed: $(cat "${BODY}")" >&2; exit 1; }
 printf 'CONNECTOR-TOKEN-SENTINEL-497\n' > "${TEMP_RUNTIME}/mindstone/secrets/conn497.key"
 node -e 'const fs=require("fs");const p=process.argv[1];const c=JSON.parse(fs.readFileSync(p,"utf8"));c.channels={...(c.channels||{}),telegram:{enabled:false,tokenFile:"secrets/conn497.key"}};fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n")' "${CONFIG}"
+
+# The gateway's own doctor (the Console's Diagnostics): the same warnings, no value.
+code="$(get /admin/doctor)"
+check gateway.doctor.envWarn "GET /admin/doctor must warn about ANTHROPIC_OAUTH_TOKEN and the stored sign-in, got ${code}" -- bash -c '[[ "$1" == 200 ]] && grep -qF "provider.anthropicSignInEnv" "$0" && grep -qF "provider.anthropicSignIn\"" "$0"' "${BODY}" "${code}"
+check gateway.doctor.noValue "GET /admin/doctor showed a token or the variable's value" -- bash -c '! grep -qF "SENTINEL-497" "$0"' "${BODY}"
 
 # Same gate as any key write: advanced settings.
 printf '{"advancedSettings":false}\n' > "${PERMS}"
@@ -225,9 +240,40 @@ code="$(post /admin/auth/anthropic '{"secret":"anth497b.key"}')"
 check replace.apiKeyUpdate "an Anthropic API key must still update as before, got ${code}" -- bash -c '[[ "$0" == 200 ]] && grep -qF "\"action\":\"provider_key_stored\",\"provider\":\"anthropic\",\"keySource\":\"secret:anth497b.key\"" "$1"' "${code}" "${AUDIT}"
 stop_gateway
 
+check gateway.log.noValue "the gateway's log holds a token or the variable's value" -- bash -c '! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway.log"
+
 # Once replaced, the warnings stop.
 doctor_out="$(cli doctor 2>&1 || true)"
 check doctor.noWarnAfterReplace "doctor still warned after the sign-in was replaced" -- lacks "${doctor_out}" "provider.anthropicSignIn"
+
+# 7. Pi run on its own (scripts/pi-agent, documented in the README for development and the root
+# Dockerfile's entrypoint): its /login list offers only openai-codex. Read through a probe extension
+# loaded after the wrapper's filter, in RPC mode: no sign-in, no network (PI_OFFLINE=1).
+cat >"${TEMP_RUNTIME}/probe.ts" <<'PROBE'
+export default function probe(pi: any): void {
+  pi.on("session_start", (_event: any, ctx: any) => {
+    const ids = ["anthropic", "github-copilot", "kimi-coding", "meta", "openrouter", "xai", "openai-codex"];
+    const rows = ids.map((id) => {
+      const auth = ctx.modelRegistry.getProvider(id)?.auth;
+      return `${id}:${auth?.oauth ? "oauth" : "none"}:${auth?.apiKey ? "key" : "nokey"}`;
+    });
+    require("node:fs").writeFileSync(process.env.PI_PROBE_OUT, rows.join("\n") + "\n");
+  });
+}
+PROBE
+PI_PROBE_OUT="${TEMP_RUNTIME}/pi-probe.txt"
+( sleep 5 ) | PI_PROBE_OUT="${PI_PROBE_OUT}" perl -e 'alarm 60; exec @ARGV' ./scripts/pi-agent --mode rpc --no-session --no-context-files --extension "${TEMP_RUNTIME}/probe.ts" >"${TEMP_RUNTIME}/pi-rpc.log" 2>&1 || true
+probe="$(cat "${PI_PROBE_OUT}" 2>/dev/null || echo "no probe output: $(tail -3 "${TEMP_RUNTIME}/pi-rpc.log")")"
+check piAgent.noClaudeSignIn "scripts/pi-agent still offers Claude sign-in: ${probe}" -- grep -qx "anthropic:none:key" <<<"${probe}"
+check piAgent.noOtherSignIns "scripts/pi-agent still offers a sign-in whose terms aren't checked: ${probe}" -- bash -c 'for id in github-copilot kimi-coding meta openrouter xai; do grep -qE "^${id}:none:" <<<"$0" || exit 1; done' "${probe}"
+check piAgent.codexSignIn "scripts/pi-agent must still offer ChatGPT Plus/Pro sign-in: ${probe}" -- grep -qx "openai-codex:oauth:nokey" <<<"${probe}"
+check piAgent.allowListInStep "the pi-agent filter's sign-in list must match SUBSCRIPTION_SIGN_IN_PROVIDERS" -- node -e '
+const fs = require("fs");
+const list = (text, re) => { const m = re.exec(text); return m ? JSON.stringify(JSON.parse(m[1].replace(/\x27/g, "\""))) : null; };
+const core = list(fs.readFileSync("packages/mindstone-core/src/provider/subscription-sign-in.ts", "utf8"), /SUBSCRIPTION_SIGN_IN_PROVIDERS: readonly string\[\] = (\[[^\]]*\]);/);
+let filter = null;
+try { filter = list(fs.readFileSync("scripts/pi-sign-in-filter.ts", "utf8"), /const OFFERED_SIGN_INS = new Set\((\[[^\]]*\])\);/); } catch {}
+process.exit(core !== null && core === filter ? 0 : 1);'
 
 echo
 if [[ ${#FAILED[@]} -gt 0 ]]; then
