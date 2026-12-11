@@ -19,6 +19,13 @@
 #   M14 the key in registration's response                                               -> E2
 #   M15 any failed lookup retried with the key, not only a 401 or 403                    -> A9
 #   M16 no keyed retry at registration after a 401                                       -> A8
+#   M17 redirects followed                                                               -> G5
+#   M18 the local-address rule removed                                                   -> D5
+#   M19 a command key resolved at start                                                  -> D8
+#   M20 a models.json that is a link rewritten                                           -> D7
+#   M21 the provider limit raised (8 s to 60 s)                                          -> H4
+#   M22 the 100-model cap raised                                                         -> H5
+#   M23 embedding models not counted apart                                               -> H6
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -150,4 +157,25 @@ run_mutant M15 A9
 mutate "${GATEWAY_INDEX}" '...(cloudKey ? { retryKey: async () => cloudKey } : {})' '...({})'
 run_mutant M16 A8
 
-echo "PASS: ${killed} of 16 mutants killed, each by its named assertion; every mutant built and parsed"
+mutate "${CORE_MODELS}" '      redirect: "error",' '      redirect: "follow",'
+run_mutant M17 G5
+
+mutate "${CHECK}" ' || !deps.isLocalHost(url.hostname)) {' ') {'
+run_mutant M18 D5
+
+mutate "${CHECK}" '        if (await deps.keyRunsCommand(providerId)) {' '        if (false && (await deps.keyRunsCommand(providerId))) {'
+run_mutant M19 D8
+
+mutate "${CORE_MODELS}" '    if (lstatSync(current.path).isSymbolicLink()) return' '    if (false && lstatSync(current.path).isSymbolicLink()) return'
+run_mutant M20 D7
+
+mutate "${CHECK}" 'export const START_CHECK_PROVIDER_MS = 8_000;' 'export const START_CHECK_PROVIDER_MS = 60_000;'
+run_mutant M21 H4
+
+mutate "${CORE_MODELS}" 'const OLLAMA_SHOW_MAX = 100;' 'const OLLAMA_SHOW_MAX = 1000;'
+run_mutant M22 H5
+
+mutate "${CORE_MODELS}" '      } else if (capabilities.length > 0) notChat.add(id);' '      }'
+run_mutant M23 H6
+
+echo "PASS: ${killed} of 23 mutants killed, each by its named assertion; every mutant built and parsed"
