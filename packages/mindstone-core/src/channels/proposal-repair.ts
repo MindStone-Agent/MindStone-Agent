@@ -82,8 +82,9 @@ export const PROPOSAL_SHAPES: Record<RepairableProposalKind, { shape: string; ex
  * is a Pi provider (the `pi` or `pi-session` routing mode), not stopped, and not cut at the length limit (its
  * block may simply be unfinished). Pure, so each condition is checked on its own (smoke:proposal-repair). A turn
  * reaches this step stopped in the `pi` routing mode when a streamed turn's client leaves (the route returns what
- * the model wrote; smoke:proposal-repair stops one), and in `pi-session` when a stop lands during an automatic
- * compaction after the route (the compaction's cancel isn't an AbortError, so the route goes on).
+ * the model wrote; smoke:proposal-repair stops one), and, by reading the code (not run), in `pi-session` when a
+ * stop lands during an automatic compaction after the route (the compaction's cancel isn't an AbortError, so the
+ * route goes on).
  */
 export function proposalRepairMayRun(turn: { delegateChild: boolean; audience: string; routingMode: string; stopped: boolean; stopReason?: string }): boolean {
   return !turn.delegateChild
