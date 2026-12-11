@@ -273,6 +273,8 @@ await check("a stop during the repair: a stopped reply, nothing recorded", async
   ok(pendingFor("conv-stop").length === 0, "something was recorded: " + JSON.stringify(pendingFor("conv-stop")));
   const stored = entries("conv-stop").filter((e) => e.role === "assistant");
   ok(stored.every((e) => e.metadata?.stopped === true), "a reply stored as finished: " + JSON.stringify(stored.map((e) => e.metadata)));
+  // The repair shares the turn's abort signal: its call is cut when the client leaves, not left to run on.
+  ok(stubLog().some((l) => l.at === "cut" && l.repair === true), "the repair call kept running after the stop");
 });
 await check("no repair on a non-owner's turn", async () => {
   const before = repairCalls().length;
