@@ -3,22 +3,38 @@
  *
  * Text an agent sends (a fetched web page, a file, a tool result) can contain a model's own
  * special-token strings. A Hugging Face model card quotes its chat template, for example, and
- * DeepSeek's template contains `<｜deepseek_image｜>`. When a request also carries an image, the
- * provider counts the image-placeholder tokens in the text against the images attached, finds a
- * mismatch and fails the whole request with a bare 500. Every later turn then fails the same way,
+ * DeepSeek's template contains `<｜deepseek_image｜>`; so does MSA's own CHANGELOG.md. Some
+ * providers then fail the whole request with a bare 500. Every later turn fails the same way,
  * because the text stays in the session.
  *
  * Measured against Ollama cloud (`/api/chat` and `/v1/chat/completions`) on 2026-10-28, with one
- * image attached:
+ * image attached (the provider counts the image-placeholder tokens in the text against the images
+ * attached and finds a mismatch):
  * - deepseek-v4.1-flash:1017-cloud fails on `<｜deepseek_image｜>`
  * - gemma4:31b-cloud fails on `<|image|>`
- * The same requests pass with no image, and with the angle brackets swapped for full-width ones.
+ * Then, the same requests passed with no image.
+ *
+ * Measured on `/v1/chat/completions` on 2026-12-11 (#549), with no image: deepseek-v4.1-flash:cloud
+ * answers 500 to `<｜deepseek_image｜>` in a user message, and in a tool result with a tool defined.
+ * deepseek-v4-pro:cloud and glm-5.3-flash:cloud accept it. `<|image|>`, `<|im_end|>` and
+ * `<｜tool▁calls▁begin｜>` in a tool result pass on deepseek-v4.1-flash:cloud. Every failing request
+ * passes with the angle brackets swapped for full-width ones, so every request is rewritten now,
+ * with or without an image.
  *
  * Media-placeholder tokens in both shapes are rewritten: `<｜…image…｜>` (DeepSeek) and `<|…image…|>`
  * (Gemma, Qwen and others), also `img`, `vision`, `video` and `audio`. Only the outer angle brackets
  * change, to `＜` and `＞`, so the text still reads the same to the model but no longer matches a
  * tokenizer's special token. Other control tokens (`<|im_end|>`, `<｜tool▁calls▁begin｜>`) are left
- * alone: they don't break image requests, and agents copy them into files.
+ * alone: they don't break requests, and agents copy them into files.
+ *
+ * What this means for files: the model sees a file's media tokens full-width. An edit elsewhere in
+ * the file leaves them byte for byte as they were, and a token the model writes itself is written as
+ * it wrote it (scripts/smoke-model-control-tokens.sh shows both through the gateway's edit tool). But
+ * an edit whose old text copies the token's line, or lines around it as context, from that view
+ * still matches, through Pi's fuzzy match (NFKC folds `＜` to `<` and `｜` to `|`), and its new text
+ * is written as given, so those lines are saved in the full-width form (measured 2026-12-11). Tool-
+ * call arguments are rewritten too: leaving them raw doesn't change what reaches the file, since the
+ * edit is applied from the model's own arguments, and would keep sending a token the agent wrote.
  *
  * Deliberately not rewritten:
  * - Gemma 4's one-sided tokens (`<|image>`, `<image|>`, `<|turn>`): measured with a photo attached
@@ -28,9 +44,9 @@
  */
 
 // Only media-placeholder names (image, img, vision, video, audio) are rewritten. Those are the ones
-// measured to fail a request that carries an image. Rewriting every control token would also hit
-// tokens like <|im_end|> that agents read from and edit back into files, and a fuzzy edit match
-// (NFKC folds ＜ back to <) would then write the full-width form to disk.
+// measured to fail a request. Rewriting every control token would also hit tokens like <|im_end|>
+// that agents read from and edit back into files, and a fuzzy edit match (NFKC folds ＜ back to <)
+// would then write the full-width form to disk.
 const MEDIA = "[^｜|<>\\s]{0,40}(?:image|img|vision|video|audio)[^｜|<>\\s]{0,40}";
 const FULLWIDTH_BAR_TOKEN = new RegExp(`<｜(${MEDIA})｜>`, "gi");
 const ASCII_BAR_TOKEN = new RegExp(`<\\|(${MEDIA})\\|>`, "gi");
@@ -79,6 +95,7 @@ export function neutralizeModelControlTokensDeep<T>(value: T): T {
 /**
  * Whether a provider payload carries an image, in any of the wire shapes Pi's providers use. Each
  * shape has its own marker; a string that merely starts with a data URL (user text) doesn't count.
+ * It no longer decides whether a request is rewritten (#549: every request is).
  */
 export function payloadCarriesImage(value: unknown, depth = 0): boolean {
   if (depth > 64) return false;
@@ -123,14 +140,12 @@ function neutralizePayloadValue(value: unknown): unknown {
 }
 
 /**
- * A Pi `onPayload` / `before_provider_request` hook. A request that carries an image goes out with
- * media-placeholder tokens neutralized in its system prompt, messages, tool results and tool-call
- * arguments; tool definitions and signed blocks are left alone. A request with no image is
- * returned as it is. The session's stored text is not changed, but the model sees the rewritten
- * form.
+ * A Pi `onPayload` / `before_provider_request` hook. Every request, with or without an image, goes
+ * out with media-placeholder tokens neutralized in its system prompt, messages, tool results and
+ * tool-call arguments; tool definitions and signed blocks are left alone. The session's stored text
+ * is not changed, but the model sees the rewritten form.
  */
 export function neutralizeProviderPayload(payload: unknown): unknown {
-  if (!payloadCarriesImage(payload)) return payload;
   if (!isPlainObject(payload)) return neutralizePayloadValue(payload);
   return neutralizePayloadEntries(payload, true);
 }

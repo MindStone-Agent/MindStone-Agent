@@ -667,8 +667,9 @@ async function runConfigWizardCommand(args: string, ctx: PiCommandContext): Prom
 export default function mindstoneAgentPiAdapter(pi: PiExtensionApi): void {
   pi.on("before_agent_start", async (event) => injectPiAdapterPromptContext(event));
 
-  // Media-placeholder tokens in text plus an image in the request fail it with a 500 on some
-  // providers (core: provider/model-control-tokens.ts). The returned payload is what Pi sends.
+  // Media-placeholder tokens in text fail a request with a 500 on some providers, with an image or,
+  // on deepseek-v4.1-flash:cloud, without one (#549; core: provider/model-control-tokens.ts). The
+  // returned payload is what Pi sends.
   pi.on("before_provider_request", async (event) => neutralizeProviderPayload(event.payload));
 
   pi.on("session_shutdown", async (event) => {

@@ -468,7 +468,12 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         systemPrompt: input.system,
         messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
         tools: [],
-      }, { signal: controller.signal, maxTokens: input.maxTokens });
+      }, {
+        signal: controller.signal,
+        maxTokens: input.maxTokens,
+        // The conversation's text is in the prompt, so its media-placeholder tokens go out neutralized (#549).
+        onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
+      });
       // The caller names the purpose (a title, a summary) with withUsagePurpose.
       recordPiModelCall(piModel, assistant, "summary", { sent: [input.system, input.user], startedAt: started });
       const record = (assistant ?? {}) as { stopReason?: unknown };
@@ -531,13 +536,14 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         }, {
           signal: controller.signal,
           maxTokens: input.maxTokens,
-          ...(structured && input.jsonSchema
-            ? {
-                onPayload: (payload: unknown) => payload && typeof payload === "object"
-                  ? { ...(payload as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema!.name, strict: true, schema: input.jsonSchema!.schema } } }
-                  : undefined,
-              }
-            : {}),
+          // The owner's turn is in the prompt, so its media-placeholder tokens go out neutralized (#549).
+          // The response schema is added after, so it is sent as given.
+          onPayload: (payload: unknown) => {
+            const neutralized = neutralizeProviderPayload(payload);
+            return structured && input.jsonSchema && neutralized && typeof neutralized === "object"
+              ? { ...(neutralized as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema.name, strict: true, schema: input.jsonSchema.schema } } }
+              : neutralized;
+          },
         });
         // The caller names the purpose (the decision, the writer) with withUsagePurpose.
         recordPiModelCall(piModel, assistant, "memory_decision", { sent: [input.system, input.user], startedAt: started });
@@ -637,8 +643,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
-      // A request that carries an image goes out with media-placeholder tokens neutralized, as on the
-      // session route (guardPiSessionProviderPayloads); one with no image is sent as it is.
+      // Media-placeholder tokens go out neutralized, with or without an image (#549), as on the
+      // session route (guardPiSessionProviderPayloads).
       onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
     });
     // Pi reports provider failures as a message with stopReason "error" rather

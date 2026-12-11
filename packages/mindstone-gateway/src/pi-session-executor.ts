@@ -321,9 +321,13 @@ type PiSessionEventCapture = {
   toolCalled?: boolean;
 };
 
-/** The part of Pi's Agent this file touches: its provider-payload hook, read on every run. */
+/**
+ * The part of Pi's Agent this file touches: its provider-payload hook, read on every run, and its
+ * stream function, which Pi's compaction and summaries call directly.
+ */
 type PiAgentLike = {
   onPayload?: (payload: unknown, model: unknown) => unknown;
+  streamFunction?: (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown;
 };
 
 type PiAgentSession = {
@@ -348,11 +352,16 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
 }
 
 /**
- * Neutralize media-placeholder tokens in the chat requests this session sends when they carry an
- * image (see model-control-tokens.ts in core). It wraps Pi's own hook, so extensions'
+ * Neutralize media-placeholder tokens in every model request this session sends, with or without
+ * an image (see model-control-tokens.ts in core; #549). It wraps Pi's own hook, so extensions'
  * before_provider_request handlers run first, and sees the wire format: system prompt, history,
- * tool results and tool-call arguments. The session's stored messages are not changed. Not used
- * for compact: Pi's summarization request doesn't call onPayload, and it sends text only.
+ * tool results and tool-call arguments. The session's stored messages are not changed.
+ *
+ * Pi's compaction and branch summaries call the agent's stream function without onPayload, and
+ * their request carries the session's history as text, so a token in it fails them too. The stream
+ * function is wrapped to give such a call the neutralizer only: it doesn't run extensions' hooks or
+ * the classification backstop, which Pi never ran for it (the classified runtime still checks the
+ * model). A call that brings its own onPayload (a turn) is passed on as it is.
  */
 function piModelId(model: unknown): string {
   const record = model as { provider?: unknown; id?: unknown } | undefined;
@@ -372,6 +381,12 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
     if (refused) throw new Error(CLASSIFICATION_REFUSAL_MARKER);
     return outgoing;
   };
+  const stream = agent.streamFunction;
+  if (typeof stream === "function") {
+    agent.streamFunction = (model, context, options) => stream.call(agent, model, context, options?.onPayload
+      ? options
+      : { ...options, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) });
+  }
 }
 
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
@@ -1484,6 +1499,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         excludeTools: this.#sandbox ? [...PI_BUILTIN_TOOL_NAMES] : this.#excludeTools,
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
+      // The summary request carries the session's history, so its media tokens are neutralized too (#549).
+      guardPiSessionProviderPayloads(session);
       try {
         assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#sandbox ? [] : this.#builtinTools);
       } catch (error) {
