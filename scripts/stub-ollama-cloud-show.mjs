@@ -7,7 +7,9 @@
 //   GET  /api/tags     the same models in Ollama's own form
 //   POST /api/show     each model's capabilities:
 //     needs-key                                  401 with no key; with the key: completion, vision
+//     needs-key-403                              403 with no key; with the key: completion, vision
 //     needs-key-redirect                         401 with no key; with the key: 302 to /redirected-keyed/api/show
+//     bad-key-<n>                                401 with or without the key (a key the service refuses)
 //     slow-<n>                                   completion, after 3 seconds
 //     deepseek-v4.1-flash, race-model, host-set   completion, thinking, tools, vision
 //     gpt-oss:120b                               completion, tools, thinking (no vision)
@@ -34,7 +36,7 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-const CLOUD_MODELS = ["deepseek-v4.1-flash", "gpt-oss:120b", "needs-key", "needs-key-redirect", "fail-500", "fail-badjson", "fail-redirect", "fail-hang"];
+const CLOUD_MODELS = ["deepseek-v4.1-flash", "gpt-oss:120b", "needs-key", "needs-key-403", "needs-key-redirect", "fail-500", "fail-badjson", "fail-redirect", "fail-hang"];
 const VISION = ["completion", "thinking", "tools", "vision"];
 const TEXT = ["completion", "tools", "thinking"];
 
@@ -68,6 +70,8 @@ createServer((req, res) => {
       if (model === "deepseek-v4.1-flash" || model === "race-model" || model === "host-set") return json(res, 200, { capabilities: VISION });
       if (model === "gpt-oss:120b") return json(res, 200, { capabilities: TEXT });
       if (model === "needs-key") return auth === "key" ? json(res, 200, { capabilities: ["completion", "vision"] }) : json(res, 401, { error: "unauthorized" });
+      if (model === "needs-key-403") return auth === "key" ? json(res, 200, { capabilities: ["completion", "vision"] }) : json(res, 403, { error: "forbidden" });
+      if (/^bad-key-\d+$/.test(model ?? "")) return json(res, 401, { error: "unauthorized" });
       if (model === "needs-key-redirect") {
         if (auth !== "key") return json(res, 401, { error: "unauthorized" });
         res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected-keyed/api/show` }); res.end(); return;

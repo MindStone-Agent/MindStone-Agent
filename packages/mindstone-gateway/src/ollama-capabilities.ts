@@ -20,8 +20,9 @@
  *   key or header, allowed only by MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES), since
  *   that runs synchronously. A local Ollama is asked only at a local address,
  *   with no key.
- * - Bounded: at most 100 models a provider, 4 seconds a lookup and 8 seconds a
- *   provider. It runs after the gateway is listening and never holds a request.
+ * - Bounded: at most 100 models a provider, 4 seconds a request (a keyed retry
+ *   gets its own) and 8 seconds a provider, key lookup included. It runs after
+ *   the gateway is listening and never holds a request.
  * - models.json is never rewritten when it doesn't parse or is a link.
  * - The log line has counts only: never a key, an address or a reply.
  */

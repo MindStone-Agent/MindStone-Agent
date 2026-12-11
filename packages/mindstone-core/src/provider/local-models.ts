@@ -325,9 +325,11 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * Every lookup is sent with no key: Ollama Cloud answers `/api/show` without
  * one, as a local Ollama does (#498). `retryKey` is the one exception: a model
  * whose keyless lookup answers 401 or 403 is asked once more with that key, at
- * the same address, still refusing redirects. Only Ollama Cloud's registration
- * and start-up check pass it, for its fixed address. It is called at most once,
- * and only when such an answer comes; `keyed` lists the models that answered
+ * the same address, still refusing redirects, with its own per-request limit.
+ * Once a keyed retry is itself refused (401 or 403), no other model is retried
+ * with the key. Only Ollama Cloud's registration and start-up check pass it,
+ * for its fixed address. It is called at most once, only when such an answer
+ * comes, and inside the shared limit; `keyed` lists the models that answered
  * only then. `notChat` lists the models that answered without "completion"
  * (embedding models), whether or not they are dropped.
  */
@@ -364,17 +366,35 @@ export async function ollamaChatModelIds(params: {
     });
   let retryKey: Promise<string | undefined> | undefined;
   const keyOnce = (): Promise<string | undefined> => (retryKey ??= params.retryKey ? params.retryKey().catch(() => undefined) : Promise.resolve(undefined));
+  // Resolving the key counts against the shared limit: when it ends, the retry is given up.
+  const stopped = new Promise<undefined>((resolve) => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+  // Set when the service refuses the key itself: it isn't sent again for another model. Keyed retries
+  // run one at a time, so a refused key is sent once, not once for each model waiting in a batch.
+  let keyRefused = false;
+  let keyedChain: Promise<unknown> = Promise.resolve();
+  const askWithKey = (id: string): Promise<Response | undefined> => {
+    const run = keyedChain.then(async () => {
+      if (keyRefused || controller.signal.aborted) return undefined;
+      const key = await Promise.race([keyOnce(), stopped]);
+      if (!key || keyRefused || controller.signal.aborted) return undefined;
+      const keyedResponse = await ask(id, key);
+      if (keyedResponse.status === 401 || keyedResponse.status === 403) keyRefused = true;
+      return keyedResponse;
+    });
+    keyedChain = run.catch(() => undefined);
+    return run;
+  };
   const cannotChat = async (id: string): Promise<boolean> => {
     if (controller.signal.aborted) return false;
     try {
       let response = await ask(id);
       let withKey = false;
       // Only a refusal for want of a key is asked again, once; any other failure is final.
-      if ((response.status === 401 || response.status === 403) && params.retryKey) {
+      if ((response.status === 401 || response.status === 403) && params.retryKey && !keyRefused) {
         await response.body?.cancel().catch(() => undefined);
-        const key = await keyOnce();
-        if (!key) return false;
-        response = await ask(id, key);
+        const keyedResponse = await askWithKey(id);
+        if (!keyedResponse) return false;
+        response = keyedResponse;
         withKey = true;
       }
       if (!response.ok) return false;

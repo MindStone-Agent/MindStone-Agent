@@ -26,6 +26,9 @@
 #   M21 the provider limit raised (8 s to 60 s)                                          -> H4
 #   M22 the 100-model cap raised                                                         -> H5
 #   M23 embedding models not counted apart                                               -> H6
+#   M24 a refused key sent again for every model (the refused-key flag dropped)          -> K1
+#   M25 a 403 not retried with the key                                                   -> A10
+#   M26 a models.json that doesn't parse not reported                                    -> D6
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -178,4 +181,17 @@ run_mutant M22 H5
 mutate "${CORE_MODELS}" '      } else if (capabilities.length > 0) notChat.add(id);' '      }'
 run_mutant M23 H6
 
-echo "PASS: ${killed} of 23 mutants killed, each by its named assertion; every mutant built and parsed"
+mutate "${CORE_MODELS}" '      if (keyedResponse.status === 401 || keyedResponse.status === 403) keyRefused = true;' ''
+run_mutant M24 K1
+
+mutate "${CORE_MODELS}" 'if ((response.status === 401 || response.status === 403) && params.retryKey && !keyRefused) {' 'if (response.status === 401 && params.retryKey && !keyRefused) {'
+run_mutant M25 A10
+
+mutate "${CHECK}" '  if (snapshot.error) {
+    deps.log("[mindstone] model capabilities at start: models.json can'"'"'t be read, so nothing was checked");
+    return results;
+  }
+' ''
+run_mutant M26 D6
+
+echo "PASS: ${killed} of 26 mutants killed, each by its named assertion; every mutant built and parsed"
