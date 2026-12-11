@@ -65,7 +65,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
+import { AgentPathsError, USER_AGENT_TURNS_TEST_ENV, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -782,6 +782,11 @@ async function runDelegateChild(input: {
     configPath?: string;
     source?: TranscriptEntry["source"];
     components: MindStoneTurnComponents;
+    /**
+     * The asking turn's agent store (#391). The child's session is part of the asking conversation, so the child's
+     * task, its turn and the parent's record of it are all in this store, whichever agent the child is.
+     */
+    paths: AgentPaths;
   };
   agentId: string;
   task: string;
@@ -800,7 +805,7 @@ async function runDelegateChild(input: {
     source: parent.source ?? gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
     metadata: { delegatedBy: parent.agentId, parentRunId: parent.runId, ownerTurn: parent.audience === "owner", ...(parent.scope ? { scope: parent.scope } : {}) },
     ...(taskLabel ? { classification: taskLabel } : {}),
-  });
+  }, { paths: parent.paths });
   let childRunId: string | undefined;
   const abort = (): void => {
     if (childRunId) runManager.abort(childRunId);
@@ -812,6 +817,7 @@ async function runDelegateChild(input: {
     const routed = await withUsageAttribution({ parentRunId: parent.runId }, () => runConfiguredRoute({
       sessionKey: childSessionKey,
       agentId: input.agentId,
+      agentPaths: parent.paths,
       audience: parent.audience,
       toolsAllowed: parent.toolsAllowed,
       scope: parent.scope,
@@ -855,7 +861,7 @@ async function runDelegateChild(input: {
       source: parent.source,
       runId: parent.runId,
       metadata: { event: "delegated", agent: input.agentId, ...(childRunId ? { childRunId } : {}), answered: outcome.ok, ...(parent.scope ? { scope: parent.scope } : {}) },
-    });
+    }, { paths: parent.paths });
   } catch {
     // The record is for whoever reads the transcript; the turn goes on without it.
   }
@@ -1420,8 +1426,10 @@ function maybeRecordPromptWindowEvent(input: {
   entries?: TranscriptEntry[];
   model?: MindStoneModelInfo;
   audience: RouteAudience;
+  /** The request's agent store (#391). */
+  paths: AgentPaths;
 }): ReturnType<typeof buildPromptWindow> {
-  const entries = input.entries ?? readTranscriptEntries(input.sessionKey);
+  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: input.paths });
   const source = [...entries].reverse().find((entry) => entry.source)?.source;
   const result = buildPromptWindow({
     entries,
@@ -1438,7 +1446,7 @@ function maybeRecordPromptWindowEvent(input: {
       text: `Context window pruned from ${result.tokensBefore} to ${result.tokensAfter} estimated tokens. Transcript preserved.`,
       source,
       metadata: result.pruneEvent,
-    });
+    }, { paths: input.paths });
   }
   if (result.autoCompactEvent) {
     void appendAutoCompactTranscriptEvent({
@@ -1448,6 +1456,7 @@ function maybeRecordPromptWindowEvent(input: {
       entries,
       source,
       config: input.config,
+      paths: input.paths,
     }).catch(() => undefined);
   }
 
@@ -2679,7 +2688,7 @@ function identityFormationMarker(agentId: string): string {
  * or missing), this is the session's first turn, and the agent's formation
  * hasn't started. The caller claims the marker before the turn runs.
  */
-function pendingIdentityFormation(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string, sessionKey: string): MindStoneIdentityFormationPrompt | undefined {
+function pendingIdentityFormation(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string, sessionKey: string, paths: AgentPaths): MindStoneIdentityFormationPrompt | undefined {
   if (!config?.onboarding?.identity) return undefined;
   if (!config.agents || !Object.hasOwn(config.agents, agentId)) return undefined;
   if (existsSync(identityFormationMarker(agentId))) return undefined;
@@ -2699,7 +2708,7 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
     // Missing or unreadable: treated as pending.
   }
   if (identity?.trim() && !isPendingMindStoneIdentity(identity)) return undefined;
-  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey), config });
+  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey, { paths }), config });
 }
 
 /**
@@ -2867,13 +2876,10 @@ export const AGENT_UNAVAILABLE_CODE = "agent_unavailable";
 export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined): { ok: true; paths: AgentPaths } | { ok: false; error: AgentPathsError } {
   const resolved = tryPathsForAgent(agentId, { config });
   if (!resolved.ok) return resolved;
-  if (resolved.paths.store === "user") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
+  // No owner check yet: every User agent is refused. The one exception is a test switch the agent-paths smoke sets
+  // (USER_AGENT_TURNS_TEST_ENV, never on an install; the doctor fails while it is set).
+  if (resolved.paths.store === "user" && process.env[USER_AGENT_TURNS_TEST_ENV] !== "1") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
   return resolved;
-}
-
-/** Whether a turn for this agent would be refused (turnAgentStore): asked by each entry point before it stores the message. */
-function agentUnavailable(agentId: string, config: MindStoneConfig | undefined): boolean {
-  return !turnAgentStore(agentId, config).ok;
 }
 
 /** The refusal body (REST and the turn): the same bytes for every reason. */
@@ -2882,6 +2888,12 @@ const AGENT_UNAVAILABLE_BODY = { ok: false, error: AGENT_UNAVAILABLE_TEXT, code:
 async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
   agentId: string;
+  /**
+   * The store the entry point already resolved for this agent (turnAgentStore, #391): the turn uses it and doesn't
+   * resolve again, so the message the entry point stored and the turn's reads and writes are in one store. A delegated
+   * child gets its parent's. Absent: the turn resolves it from `agentId`.
+   */
+  agentPaths?: AgentPaths;
   /**
    * The reply is held for the owner's approval before it is sent (a connector
    * whose send policy is approval_required, #21): no line saying where a
@@ -2944,7 +2956,7 @@ async function runConfiguredRouteUncounted(input: {
   body: unknown;
 }> {
   // The turn's agent store (#391), before anything is read or written: every per-agent file below is read through it.
-  const store = turnAgentStore(input.agentId, input.config);
+  const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config);
   if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   const agentPaths = store.paths;
   const provider = resolveProvider(input.config, agentPaths);
@@ -3207,7 +3219,7 @@ async function runConfiguredRouteUncounted(input: {
           // sender's built-in tools when the sandbox is off (in sandbox mode only the owner has file tools).
           sharedFolder: turnHasFileTools(input.config, input.audience, toolsAllowed),
           runChild: (agentId, task, signal) => runDelegateChild({
-            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents },
+            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents, paths: agentPaths },
             agentId,
             task,
             signal,
@@ -3943,7 +3955,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
   }
 
   if (method === "chat.sessions") {
-    return { status: 200, body: rpcSuccess(id, { sessions: listTranscriptSessions() }) };
+    // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
+    return { status: 200, body: rpcSuccess(id, { sessions: listTranscriptSessions({ paths: defaultAgentPaths() }) }) };
   }
 
   if (method === "chat.history") {
@@ -3959,10 +3972,13 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       senderId: params.senderId,
       threadId: params.threadId,
     });
+    // An agent with no store this request may use (#391): refused, and nothing is read.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history
     const limit = typeof params.limit === "number" ? params.limit : undefined;
     return {
       status: 200,
-      body: rpcSuccess(id, { sessionKey, entries: readTranscriptEntries(sessionKey, limit ? { limit } : {}) }),
+      body: rpcSuccess(id, { sessionKey, entries: readTranscriptEntries(sessionKey, { ...(limit ? { limit } : {}), paths: store.paths }) }),
     };
   }
 
@@ -3975,6 +3991,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.inject
     // An injected entry is at `injectLevel`, raised by detectors (§2.3).
     const injectedLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: labelMessage(params.label, message), floor: classificationPolicyFor(loadedConfig.config).policy.injectLevel });
     const entry = appendTranscriptEntry({
@@ -3985,7 +4004,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       source,
       metadata: { source: "gateway-rpc", method: "chat.inject", threadId: stringParam(params.threadId) },
       ...(injectedLabel ? { classification: injectedLabel } : {}),
-    });
+    }, { paths: store.paths });
     return { status: 200, body: rpcSuccess(id, { ok: true, entry }) };
   }
 
@@ -3998,8 +4017,10 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
-    // An agent with no store this request may use (#391): refused before anything is stored.
-    if (agentUnavailable(agentId, loadedConfig.config)) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) };
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
+    // read and write below, and the turn, use this store.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.send
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -4009,12 +4030,12 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       source,
       metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
       ...(userLabel ? { classification: userLabel } : {}),
-    });
-    const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
+    }, { paths: store.paths });
+    const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
     if (routed.routed) {
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner" });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner", paths: store.paths });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -4023,7 +4044,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       parentId: userEntry.id,
       source,
       metadata: { event: "routing_not_implemented", source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
-    });
+    }, { paths: store.paths });
     return {
       status: 200,
       body: rpcSuccess(id, {
@@ -4049,6 +4070,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    // An agent with no store this request may use (#391): refused before anything is stopped or stored.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.abort
     const abort = abortGatewayRuns(sessionKey, params.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
@@ -4063,7 +4087,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
         runId: typeof params.runId === "string" ? params.runId : undefined,
         abortReason: abort.reason,
       },
-    });
+    }, { paths: store.paths });
     return { status: 200, body: rpcSuccess(id, { ok: true, aborted: abort.aborted, reason: abort.reason, runs: abort.runs, entry }) };
   }
 
@@ -5947,7 +5971,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         role: "event",
         text: `approval ${decided}: ${action.kind} ${action.id} — ${detail} (from the Console)`,
         metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
-      });
+        // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
+      }, { paths: defaultAgentPaths(paths) });
       appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) });
     };
     // Installing a skill changes what the agent is told on every turn, so it
@@ -9234,7 +9259,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/chat/sessions") {
     sendJson(res, 200, {
       ok: true,
-      sessions: listTranscriptSessions(),
+      // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
+      sessions: listTranscriptSessions({ paths: defaultAgentPaths() }),
     });
     return;
   }
@@ -9252,12 +9278,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       senderId: url.searchParams.get("senderId"),
       threadId: url.searchParams.get("threadId"),
     });
+    // An agent with no store this request may use (#391): refused, and nothing is read.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) { // rest chat/history
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     const limitText = url.searchParams.get("limit");
     const limit = limitText ? Number(limitText) : undefined;
     sendJson(res, 200, {
       ok: true,
       sessionKey,
-      entries: readTranscriptEntries(sessionKey, Number.isFinite(limit) ? { limit } : {}),
+      entries: readTranscriptEntries(sessionKey, { ...(Number.isFinite(limit) ? { limit } : {}), paths: store.paths }),
     });
     return;
   }
@@ -9313,8 +9345,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const appClassification = classificationPolicyFor(config);
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), appClassification.enabled);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
-    // An agent with no store this request may use (#391): refused before anything is stored.
-    if (agentUnavailable(agentId, config)) {
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: the
+    // message and the turn use this store.
+    const store = turnAgentStore(agentId, config);
+    if (!store.ok) { // app engine run
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
     }
@@ -9327,12 +9361,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source,
       metadata: { ...(metadata ?? {}), event: "user_message", appEngine: true, memoryScope, scope },
       ...(appUserLabel ? { classification: appUserLabel } : {}),
-    });
+    }, { paths: store.paths });
     const personaId = stringParam(input.personaId);
     const workflowId = stringParam(input.workflowId);
     const routed = await runConfiguredRoute({
       sessionKey,
       agentId,
+      agentPaths: store.paths,
       // An app-, tenant- or user-scoped run isn't the owner (#70): no owner
       // profile, memory index, private invariants or handoff; scoped recall stays.
       audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner",
@@ -9392,8 +9427,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
-    // An agent with no store this request may use (#391): refused before anything is stored.
-    if (agentUnavailable(agentId, loadedConfig.config)) {
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
+    // read and write below, and the turn, use this store.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) { // rest chat/send
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
     }
@@ -9406,13 +9443,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source,
       metadata: { ...(metadata ?? {}), threadId: stringParam(input.threadId) },
       ...(restLabel ? { classification: restLabel } : {}),
-    });
-    const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
+    }, { paths: store.paths });
+    const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
     if (routed.routed) {
       sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) });
       return;
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner" });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -9421,7 +9458,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       parentId: userEntry.id,
       source,
       metadata: { event: "routing_not_implemented", source: "gateway-rest", threadId: stringParam(input.threadId) },
-    });
+    }, { paths: store.paths });
     sendJson(res, 501, {
       ok: false,
       error: "MindStone routing is not implemented yet",
@@ -9454,6 +9491,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    // An agent with no store this request may use (#391): refused before anything is stopped or stored.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) { // rest chat/abort
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     const abort = abortGatewayRuns(sessionKey, input.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
@@ -9468,7 +9511,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         runId: typeof input.runId === "string" ? input.runId : undefined,
         abortReason: abort.reason,
       },
-    });
+    }, { paths: store.paths });
     sendJson(res, 202, {
       ok: true,
       aborted: abort.aborted,
@@ -9497,6 +9540,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "valid role is required" });
       return;
     }
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) { // rest chat/inject
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     // Any role, caller-chosen: at `injectLevel`, raised by detectors over its text (§2.3).
     const injectClassification = classificationPolicyFor(loadedConfig.config);
     const injectText = typeof input.text === "string" ? input.text : undefined;
@@ -9510,7 +9559,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source,
       metadata: { ...(withoutClientClassification(requestBodyMetadata(input.metadata), injectClassification.enabled) ?? {}), threadId: stringParam(input.threadId) },
       ...(injectLabel ? { classification: injectLabel } : {}),
-    });
+    }, { paths: store.paths });
     sendJson(res, 201, { ok: true, entry });
     return;
   }
@@ -9564,8 +9613,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
-    // An agent with no store this request may use (#391): refused before anything is stored.
-    if (agentUnavailable(agentId, loadedConfig.config)) {
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
+    // read and write below, and the turn, use this store.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) { // openai responses
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
     }
@@ -9602,10 +9653,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ownerTurn: audience === "owner",
         },
         ...(entryLabel ? { classification: entryLabel } : {}),
-      });
+      }, { paths: store.paths });
     });
 
-    const routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model } });
+    const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model } });
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       const outputText = routedBody.entry?.text ?? "";
@@ -9641,7 +9692,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -9649,7 +9700,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text: "OpenResponses-compatible responses are not connected to MindStone routing yet.",
       source,
       metadata: { event: "routing_not_implemented", source: "openai-responses", model },
-    });
+    }, { paths: store.paths });
 
     sendJson(res, 501, {
       ...openAiError(
@@ -9717,7 +9768,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // An agent with no store this request may use (#391): refused before anything is stored, a title request included.
-    if (agentUnavailable(agentId, loadedConfig.config)) {
+    // Resolved once: every read and write below, the conversation path and the turn use this store.
+    const store = turnAgentStore(agentId, loadedConfig.config);
+    if (!store.ok) { // openai chat completions
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
     }
@@ -9890,7 +9943,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     };
     if (newTurnStart < messages.length && clientSystemTexts.length > 0) {
-      const existing = readTranscriptEntries(sessionKey);
+      const existing = readTranscriptEntries(sessionKey, { paths: store.paths });
       const stored = new Set(existing.filter((entry) => entry.role === "system").map((entry) => entry.text?.trim()));
       const ignored = new Set(
         existing.filter((entry) => entry.metadata?.event === "client_system_prompt_ignored").map((entry) => entry.metadata?.promptHash),
@@ -9901,7 +9954,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         if (!keepClientSystem && ignored.has(promptHash)) continue;
         if (keepClientSystem) {
           const systemLabel = labelEntry(chatClassification.policy, { text });
-          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" }, ...(systemLabel ? { classification: systemLabel } : {}) }));
+          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" }, ...(systemLabel ? { classification: systemLabel } : {}) }, { paths: store.paths }));
           stored.add(text);
         } else {
           appendTranscriptEntry({
@@ -9911,7 +9964,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             text: `A client system prompt (${text.length} characters) was ignored: the ${forwarded.userRole} role can't set one.`,
             source,
             metadata: { ...commonMetadata, event: "client_system_prompt_ignored", length: text.length, promptHash },
-          });
+          }, { paths: store.paths });
           ignored.add(promptHash);
         }
       }
@@ -9938,7 +9991,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ...(offset === 0 && resentSkipped > 0 ? { resentMessagesSkipped: resentSkipped } : {}),
         },
         ...(messageLabel ? { classification: messageLabel } : {}),
-      });
+      }, { paths: store.paths });
     });
     const persistedEntries = [...keptSystemEntries, ...turnEntries];
     // The newest user message's images go to the model route beside the request, never into the
@@ -9954,7 +10007,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // Console conversation: a script calling with the service token doesn't
     // use it up.
     const pending = audience === "owner" && forwarded.conversationId
-      ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey)
+      ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey, store.paths)
       : undefined;
     const identityFormation = pending && claimIdentityFormation(agentId, sessionKey) ? pending : undefined;
     // A Console conversation is sent whole every turn (#210). The gateway keeps the path it last
@@ -9962,8 +10015,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // short of its end, the later turns were taken back (a regenerated reply, an edited message), and
     // the session is told which user messages to leave behind. Anything else leaves the session alone.
     // The conversation's path is kept in the turn's agent store (#391): today's `<dataDir>/console/paths` for the default store.
-    const turnStore = turnAgentStore(agentId, loadedConfig.config);
-    const conversationPaths = forwarded.conversationId && turnStore.ok ? agentDataDir(turnStore.paths) : undefined;
+    const conversationPaths = forwarded.conversationId ? agentDataDir(store.paths) : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;
@@ -9990,7 +10042,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 text: `The conversation was taken back ${droppedUserTurns} turn${droppedUserTurns === 1 ? "" : "s"}: a reply was regenerated or an earlier message was edited. The agent continues from before ${droppedUserTurns === 1 ? "it" : "them"}.`,
                 source,
                 metadata: { ...commonMetadata, event: "conversation_rewound", droppedUserTurns },
-              });
+              }, { paths: store.paths });
             } catch {
               // The note is for whoever reads the transcript; the turn goes on without it.
             }
@@ -10076,7 +10128,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         // A reply is at its turn's level, raised by detectors, with the model it ran on.
         const detected = labelEntry(chatClassification.policy, { text, ...(decidedTurn ? { floor: decidedTurn.level, by: "inherited" as const, reasons: decidedTurn.reasons } : {}) });
         const stoppedLabel = detected && decidedTurn ? { ...detected, model: decidedTurn.model, ...(decidedTurn.model !== decidedTurn.requestedModel ? { requestedModel: decidedTurn.requestedModel } : {}) } : detected;
-        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) });
+        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) }, { paths: store.paths });
       } catch {
         // The transcript line is for whoever reads it later; the stop goes on without it.
       }
@@ -10086,6 +10138,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       routed = await runConfiguredRoute({
         sessionKey,
         agentId,
+        agentPaths: store.paths,
         audience,
         config: loadedConfig.config,
         configPath: loadedConfig.path,
@@ -10213,7 +10266,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -10221,7 +10274,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text: "OpenAI-compatible chat completions are not connected to MindStone routing yet.",
       source,
       metadata: { event: "routing_not_implemented", source: "openai-chat-completions", model },
-    });
+    }, { paths: store.paths });
 
     sendJson(res, 501, {
       ...openAiError(
@@ -10520,6 +10573,13 @@ async function handleConnectorInbound(params: {
 
   const trigger = shouldTriggerConnectorReply(connectorTriggerPolicyFromChannelConfig(channelConfig), message);
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
+  // The agent's store, resolved once (#391): the message, its context and the turn are all in it. A default agent id
+  // with no store a connector may use (a "ua-" id) takes nothing: the message is not stored or answered.
+  const store = turnAgentStore(agentId, ctx.config);
+  if (!store.ok) {
+    console.warn(`[mindstone] connector ${connectorId}: a message was not stored or answered: routing.defaultAgentId names an agent a connector can't use`);
+    return;
+  }
   // The config as it is now (as the route will read it), not as it was when the connector started.
   const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
   const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
@@ -10563,7 +10623,7 @@ async function handleConnectorInbound(params: {
         partial: context?.partial === true,
         ownerTurn,
       },
-    });
+    }, { paths: store.paths });
   }
 
   const connectorUserLabel = labelEntry(connectorClassification.policy, { text: trigger.text || message.text });
@@ -10587,7 +10647,7 @@ async function handleConnectorInbound(params: {
       // Read by the memory backfill: non-owner turns stay out of the owner's recall (#62).
       ownerTurn,
     },
-  });
+  }, { paths: store.paths });
   writeConnectorRuntimeStatus({
     connectorId,
     state: "running",
@@ -10611,6 +10671,7 @@ async function handleConnectorInbound(params: {
   const route = runConfiguredRoute({
     sessionKey,
     agentId,
+    agentPaths: store.paths,
     audience: ownerTurn ? "owner" : "non_owner",
     // Read again below, when the reply is sent or held (#298).
     repliesHeldForApproval: connectorSendPolicy(connectorId, channelConfig) === "approval_required",
@@ -10748,7 +10809,7 @@ async function handleConnectorInbound(params: {
       text: `approval proposed: connector_send ${proposal.id} via ${connectorId} (draft held, not sent)`,
       source,
       metadata: { event: "approval_proposed", approvalId: proposal.id, kind: "connector_send", connector: connectorId },
-    });
+    }, { paths: store.paths });
     return;
   }
 
@@ -11008,6 +11069,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  if (process.env[USER_AGENT_TURNS_TEST_ENV] === "1") console.warn(`[mindstone] ${USER_AGENT_TURNS_TEST_ENV} is set: a listed User agent's turn runs with no owner check (test only; unset it on an install)`);
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

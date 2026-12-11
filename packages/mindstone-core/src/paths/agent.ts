@@ -1,7 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "./runtime.js";
+import { isInsideFolder } from "../security/config-ids.js";
 
 /**
  * Where an agent's own data lives (#391, MULTI_USER_AGENTS_DESIGN.md §4.3).
@@ -39,8 +40,16 @@ export const USER_AGENT_ID = /^ua-[a-z0-9]+$/;
 /** The prefix every User agent id starts with; a `config.agents` key may not take it (configReservedAgentIdIssues). */
 export const USER_AGENT_ID_PREFIX = "ua-";
 
+/**
+ * Test only (#504 review): with this set to "1" in the gateway's environment, a listed User agent's turn runs, though
+ * no caller is checked against an agent's owner yet (turnAgentStore refuses every User agent otherwise). Only
+ * scripts/smoke-agent-paths.sh sets it, to show a User agent's turn keeps to its own store. The gateway logs a warning
+ * at start while it is set, and `mindstone doctor` fails (`multiUser.testTurns`). Never set it on an install.
+ */
+export const USER_AGENT_TURNS_TEST_ENV = "MINDSTONE_TEST_USER_AGENT_TURNS";
+
 /** Why an id has no store, for a caller to turn into a refusal (MSA-2's routes); never a crash. */
-export type AgentPathsErrorCode = "invalid_agent_id" | "unknown_agent" | "multi_user_off" | "not_allowed";
+export type AgentPathsErrorCode = "invalid_agent_id" | "unknown_agent" | "multi_user_off" | "not_allowed" | "store_outside";
 
 /** A typed refusal: an id that claims to be a User agent but has no store. The message names no path. */
 export class AgentPathsError extends Error {
@@ -54,7 +63,9 @@ export class AgentPathsError extends Error {
           ? "there is no User agent with that id"
           : code === "multi_user_off"
             ? "User agents are off on this install (multiUser.enabled)"
-            : "that agent isn't available to this caller",
+            : code === "store_outside"
+              ? "that agent's folder isn't inside the agents folder"
+              : "that agent isn't available to this caller",
     );
     this.name = "AgentPathsError";
     this.code = code;
@@ -129,12 +140,35 @@ export function tryPathsForAgent(
   if (!USER_AGENT_ID.test(id)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
   if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };
   if (!readUserAgentIndex(base.dataDir).agents.some((agent) => agent.id === id)) return { ok: false, error: new AgentPathsError("unknown_agent", id) };
-  return { ok: true, paths: userAgentPaths(base, id) };
+  const paths = userAgentPaths(base, id);
+  // One confinement root: the agent's folder stays inside `<dataDir>/agents` once every link is followed (a folder not
+  // made yet counts by the nearest one that is), so a link put in its place can't send its files elsewhere.
+  if (!storeStaysInPlace(join(base.dataDir, "agents"), paths.agentRoot, id)) return { ok: false, error: new AgentPathsError("store_outside", id) };
+  return { ok: true, paths };
 }
 
 function isConfiguredAgentId(config: MindStoneConfig | undefined, id: string): boolean {
   const agents = config?.agents;
   return Boolean(agents && typeof agents === "object" && !Array.isArray(agents) && Object.hasOwn(agents, id));
+}
+
+/**
+ * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
+ * yet counts by the nearest one that is), and, when it exists, exactly `<agentsDir>/<id>` there, so a link to another
+ * agent's folder is refused too.
+ */
+function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
+  if (!isInsideFolder(agentsDir, agentRoot)) return false;
+  try {
+    lstatSync(agentRoot);
+  } catch {
+    return true; // Nothing in its place yet (not even a link).
+  }
+  try {
+    return realpathSync(agentRoot) === join(realpathSync(agentsDir), id);
+  } catch {
+    return false; // A link that leads nowhere.
+  }
 }
 
 /** A listed User agent's paths: everything under `<dataDir>/agents/<id>/`. The id must already be checked. */
@@ -259,18 +293,30 @@ const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}", whic
  * counts, so one already in the config never blocks a save (the doctor warns about it instead). Names no value.
  */
 export function configReservedAgentIdIssues(config: unknown, before?: unknown): string[] {
-  const agents = (config as { agents?: unknown } | undefined)?.agents;
-  if (!agents || typeof agents !== "object" || Array.isArray(agents)) return [];
-  const had = (before as { agents?: unknown } | undefined)?.agents;
-  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const issues: string[] = [];
   const checkAll = before === undefined;
-  return Object.keys(agents).filter((key) => key.startsWith(USER_AGENT_ID_PREFIX) && (checkAll || !Object.hasOwn(hadKeys, key))).length
-    ? [`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`]
-    : [];
+  const agents = (config as { agents?: unknown } | undefined)?.agents;
+  if (agents && typeof agents === "object" && !Array.isArray(agents)) {
+    const had = (before as { agents?: unknown } | undefined)?.agents;
+    const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+    if (Object.keys(agents).some((key) => key.startsWith(USER_AGENT_ID_PREFIX) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
+    }
+  }
+  // The default agent's id too: connectors and the Console fall back to it, and its identity folder is
+  // `<dataDir>/agents/<id>/`, where a User agent's store would be. One already in the config never blocks a save.
+  const defaultId = (config as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  if (typeof defaultId === "string" && defaultId.startsWith(USER_AGENT_ID_PREFIX) && (checkAll || defaultId !== hadDefault)) {
+    issues.push(`routing.defaultAgentId ${RESERVED_AGENT_ID_RULE}`);
+  }
+  return issues;
 }
 
-/** How many `config.agents` keys start with "ua-" (the doctor's warning). */
+/** How many agent ids in the config start with "ua-": `config.agents` keys and `routing.defaultAgentId` (the doctor's warning). */
 export function reservedConfigAgentIdCount(config: MindStoneConfig | undefined): number {
   const agents = config?.agents;
-  return agents && typeof agents === "object" ? Object.keys(agents).filter((key) => key.startsWith(USER_AGENT_ID_PREFIX)).length : 0;
+  const keys = agents && typeof agents === "object" ? Object.keys(agents).filter((key) => key.startsWith(USER_AGENT_ID_PREFIX)) : [];
+  const defaultId = config?.routing?.defaultAgentId;
+  return keys.length + (typeof defaultId === "string" && defaultId.startsWith(USER_AGENT_ID_PREFIX) && !keys.includes(defaultId) ? 1 : 0);
 }

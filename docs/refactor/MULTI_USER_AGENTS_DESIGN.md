@@ -388,8 +388,11 @@ sessions on a separate volume through those settings gets a User agent's under `
 **The default store.** `default`, every configured agent and any id without the `ua-` prefix keep
 today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `^ua-[a-z0-9]+$`,
 is listed in `<dataDir>/agents/index.json` and `multiUser.enabled` is on; any other `ua-` id is
-refused (a typed error, never the default store). A `config.agents` key that already starts with
-`ua-` keeps working while `multiUser.enabled` is off; a new one can't be saved.
+refused (a typed error, never the default store). So is a listed id whose folder is a link: once
+links are followed, `<dataDir>/agents/<id>` must be exactly that folder inside `<dataDir>/agents`. A
+`config.agents` key (or `routing.defaultAgentId`) that already starts with `ua-` keeps working while
+`multiUser.enabled` is off; a new one can't be saved. Every entry point resolves the store once and
+uses it for the message it stores and for the turn.
 
 Unchanged by the slice, and still the install's: IDENTITY.md and USER.md, the identity-formation
 marker, approvals, the usage ledger, the admin audit and update state, and every knowledge base

@@ -21,7 +21,7 @@ set -euo pipefail
 #      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
-#   Binds gateway port base+100 — serialize per smoke protocol.
+#   Binds gateway port base+100 (serialize per smoke protocol).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -34,7 +34,7 @@ GATEWAY_PORT="$((SMOKE_PORT_BASE + 100))"
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 
 cleanup() {
-  if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
+  for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
   rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}"
 }
 trap cleanup EXIT
@@ -152,7 +152,7 @@ console.log("U1 ok");
 
 # --- U2 (P2). A User agent's store is confined; refusals are typed ---
 npx tsx -e '
-import { mkdirSync, readdirSync, statSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 (async () => {
 const core = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/src/index.ts");
@@ -176,6 +176,9 @@ writeFileSync(join(D, "agents", "index.json"), JSON.stringify({ version: 1, agen
   { id: "ua-def2", ownerKey: "user:two", name: "Two", createdAt: NOW },
   { id: "ua-bad3", name: "No owner", createdAt: NOW },
   { id: "ua-BAD", ownerKey: "user:x", name: "Bad id", createdAt: NOW },
+  { id: "ua-out1", ownerKey: "user:three", name: "Linked out", createdAt: NOW },
+  { id: "ua-alias", ownerKey: "user:four", name: "Linked to another", createdAt: NOW },
+  { id: "ua-dang1", ownerKey: "user:five", name: "Dangling link", createdAt: NOW },
 ] }));
 const on = { multiUser: { enabled: true }, agents: { default: {}, helper: {} }, memory: { files: { memoryDir: base + "/override-memory", journalsDir: "override-journals" } }, knowledgebases: { dir: base + "/override-kbs" } };
 const off = { ...on, multiUser: { enabled: false } };
@@ -237,6 +240,17 @@ const legacy = { ...off, agents: { default: {}, "ua-legacy": {} } };
 const kept = core.tryPathsForAgent("ua-legacy", { config: legacy });
 if (!kept.ok || kept.paths.store !== "default") F("an existing ua- config key stopped working with multiUser off");
 if (core.tryPathsForAgent("ua-legacy", { config: { ...legacy, multiUser: { enabled: true } } }).ok) F("a ua- config key runs with multiUser on");
+// One confinement root: a listed agent whose folder is a link out of agents/, to the folder of another agent, or to nowhere
+// is refused; a real folder in its place is fine.
+mkdirSync(base + "/elsewhere", { recursive: true });
+symlinkSync(base + "/elsewhere", join(D, "agents", "ua-out1"));
+symlinkSync(join(D, "agents", "ua-abc1"), join(D, "agents", "ua-alias"));
+symlinkSync(base + "/nowhere", join(D, "agents", "ua-dang1"));
+for (const id of ["ua-out1", "ua-alias", "ua-dang1"]) {
+  const linked = core.tryPathsForAgent(id, { config: on });
+  if (linked.ok || linked.error.code !== "store_outside") F(`${id}: a linked agent folder was not refused (${linked.ok ? linked.paths.agentRoot : linked.error.code})`);
+}
+if (!core.tryPathsForAgent("ua-abc1", { config: on }).ok) F("a real agent folder was refused");
 // An unknown id without the prefix: the default store, as before, on and off.
 for (const config of [on, off, undefined]) {
   const someone = core.tryPathsForAgent("someone-else", { config });
@@ -273,14 +287,14 @@ writeFileSync(join(D, "agents", "index.json"), "{");
 if (core.readUserAgentIndex(D).agents.length !== 0 || core.readUserAgentIndex(D).problems.length !== 1) F("an unreadable index lists agents");
 
 // The doctor, on a copy of the smoke runtime (a fresh install).
-const doctorFor = (mutate) => {
+const doctorFor = (mutate, extraEnv = {}) => {
   const rt = process.env.UNIT_DIR + "/u3-rt-" + Math.random().toString(36).slice(2);
   cpSync(process.env.MINDSTONE_AGENT_RUNTIME_DIR, rt, { recursive: true });
   const data = rt + "/mindstone";
   const config = JSON.parse(readFileSync(data + "/config.json", "utf8"));
   mutate?.(config, data);
   writeFileSync(data + "/config.json", JSON.stringify(config));
-  const env = { ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: rt };
+  const env = { ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: rt, ...extraEnv };
   delete env.MINDSTONE_AGENT_DATA_DIR;
   const report = core.getMindStoneDoctorReport({ env, providerDiscovery: () => ({ ok: true, providers: [] }), embeddingProbe: () => undefined });
   const line = (id) => report.checks.find((c) => c.id === id);
@@ -296,6 +310,8 @@ if (sev(doctorFor((c, data) => { mkdirSync(data + "/admin", { recursive: true })
 if (sev(doctorFor((c, data) => { c.multiUser = { enabled: true }; writeFileSync(data + "/agents/index.json", JSON.stringify({ version: 1, agents: [{ id: "ua-X" }] })); }), "multiUser.agents") !== "warn") F("index problems are not a warning");
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; }), "config.agentIds.reserved") !== "warn") F("an existing ua- key with multiUser off is not a warning");
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; c.multiUser = { enabled: true }; }), "config.agentIds.reserved") !== "fail") F("a ua- key with multiUser on does not fail");
+if (sev(doctorFor((c) => { c.routing = { ...c.routing, defaultAgentId: "ua-x1" }; }), "config.agentIds.reserved") !== "warn") F("a ua- default agent id with multiUser off is not a warning");
+if (sev(doctorFor(undefined, { [core.USER_AGENT_TURNS_TEST_ENV]: "1" }), "multiUser.testTurns") !== "fail") F("the test-only User agent turns switch does not fail the doctor");
 
 // F3: a new ua- key is refused; one already there never blocks a save.
 const withKey = { agents: { default: {}, "ua-new": {} } };
@@ -304,6 +320,9 @@ if (core.validateMindStoneConfig({ ...withKey, gateway: { port: 1234 } }, { befo
 if (!core.validateMindStoneConfig(withKey).some((i) => i.includes("ua-"))) F("a ua- key passed a whole-config check");
 if (core.validateMindStoneConfig({ agents: { default: {}, helper: {} } }, { before: { agents: { default: {} } } }).length) F("a plain new agent key was refused");
 if (!core.validateMindStoneConfig({ multiUser: { enabled: "yes" } }).some((i) => i.includes("multiUser.enabled"))) F("multiUser.enabled as text was accepted");
+// The default agent id too, change-only.
+if (!core.validateMindStoneConfig({ routing: { defaultAgentId: "ua-x1" } }, { before: { routing: { defaultAgentId: "default" } } }).some((i) => i.includes("routing.defaultAgentId"))) F("a new ua- default agent id was accepted");
+if (core.validateMindStoneConfig({ routing: { defaultAgentId: "ua-x1" }, gateway: { port: 1234 } }, { before: { routing: { defaultAgentId: "ua-x1" } } }).some((i) => i.includes("ua-"))) F("an existing ua- default agent id blocked an unrelated save");
 console.log("U3 ok");
 })().catch((error) => { console.error(error); process.exit(1); });
 ' || fail U3 "readers, doctor and reserved prefix"
@@ -335,16 +354,30 @@ if (raced !== "free") F("U4", "a blocked User agent queue held the default store
 console.log("U4 ok");
 
 // U5: every refusal typed, a listed User agent included; anything else is the default store.
+const storeOf = (id, config) => {
+  try {
+    return gw.turnAgentStore(id, config);
+  } catch (error) {
+    F("U5", `turnAgentStore threw for ${id} instead of returning a refusal: ${error?.message ?? error}`);
+  }
+};
+if (process.env[core.USER_AGENT_TURNS_TEST_ENV] !== undefined) F("U5", "the test-only switch is set in the smoke environment");
 for (const [id, config, code] of [["ua-ABC", on, "invalid_agent_id"], ["ua-zzz9", on, "unknown_agent"], ["ua-abc1", { ...on, multiUser: { enabled: false } }, "multi_user_off"], ["ua-abc1", on, "not_allowed"]]) {
-  const store = gw.turnAgentStore(id, config);
+  const store = storeOf(id, config);
   if (store.ok) F("U5", `${id} got a turn store`);
   // The gateway is built against core'"'"'s package (dist), this check against its source: the class is matched by name.
   if (!(store.error instanceof Error) || store.error.name !== "AgentPathsError" || store.error.code !== code) F("U5", `${id}: ${store.error?.name} ${store.error?.code}, want AgentPathsError ${code}`);
 }
 for (const id of ["default", "helper", "someone-else"]) {
-  const store = gw.turnAgentStore(id, on);
+  const store = storeOf(id, on);
   if (!store.ok || store.paths.store !== "default") F("U5", `${id} is not the default store`);
 }
+// The test-only switch: a listed User agent gets its own store; nothing else changes.
+process.env[core.USER_AGENT_TURNS_TEST_ENV] = "1";
+const seam = storeOf("ua-abc1", on);
+if (!seam.ok || seam.paths.store !== "user" || seam.paths.agentRoot !== join(D, "agents", "ua-abc1")) F("U5", "with the test switch a listed User agent has no store of its own");
+if (storeOf("ua-zzz9", on).ok || storeOf("ua-abc1", { ...on, multiUser: { enabled: false } }).ok) F("U5", "the test switch let an unlisted agent, or one with multiUser off, through");
+delete process.env[core.USER_AGENT_TURNS_TEST_ENV];
 console.log("U5 ok");
 })().catch((error) => { console.error(error); process.exit(1); });
 ' || fail U4 "queues and turn store"
@@ -367,6 +400,8 @@ for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; slee
 curl -s "${BASE}/health" >/dev/null || fail G1 "the gateway did not start"
 AUTH=(-H "Authorization: Bearer ${AGENT_PATHS_GATEWAY_TOKEN}" -H 'content-type: application/json')
 post() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -d "$2" "${BASE}$1"; }
+get() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' "${AUTH[@]}" "${BASE}$1"; }
+SURFACES="rest rpc oai resp app rinject rabort rhist pinject pabort phist"
 transcripts() { find "${DATA}/transcripts" -name '*.jsonl' | sort | xargs -I{} sh -c 'wc -l < "{}"' | tr -d ' ' | tr '\n' ,; }
 
 # Turns on every surface, in the default store.
@@ -395,9 +430,24 @@ refuse_all() { # $1 = id, $2 = reason label
   cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-rpc-$2"
   [[ "$(post /v1/chat/completions "{\"model\":\"mindstone/default\",\"metadata\":{\"agentId\":\"$1\"},\"messages\":[{\"role\":\"user\",\"content\":\"to $1\"}]}")" == 404 ]] || fail "$3" "chat completions for $1 ($2): $(cat "${LOG_DIR}/body")"
   cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-oai-$2"
+  [[ "$(post /v1/responses "{\"model\":\"mindstone/default\",\"metadata\":{\"agentId\":\"$1\"},\"input\":\"to $1\"}")" == 404 ]] || fail "$3" "responses for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-resp-$2"
   [[ "$(post /agents/$1/runs '{"text":"to an app"}')" == 404 ]] || fail "$3" "App Engine run for $1 ($2): $(cat "${LOG_DIR}/body")"
   cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-app-$2"
-  for surface in rest rpc oai app; do grep -q agent_unavailable "${LOG_DIR}/refusal-${surface}-$2" || fail "$3" "the ${surface} 404 for $1 ($2) is not the agent refusal: $(cat "${LOG_DIR}/refusal-${surface}-$2")"; done
+  # The transcript routes too: nothing injected, stopped or read for an agent with no store this request may use.
+  [[ "$(post /chat/inject "{\"agentId\":\"$1\",\"role\":\"user\",\"text\":\"injected for $1\"}")" == 404 ]] || fail "$3" "REST chat/inject for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-rinject-$2"
+  [[ "$(post /chat/abort "{\"agentId\":\"$1\"}")" == 404 ]] || fail "$3" "REST chat/abort for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-rabort-$2"
+  [[ "$(get "/chat/history?agentId=$1")" == 404 ]] || fail "$3" "REST chat/history for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-rhist-$2"
+  [[ "$(post /rpc "{\"id\":7,\"method\":\"chat.inject\",\"params\":{\"message\":\"injected for $1\",\"agentId\":\"$1\"}}")" == 404 ]] || fail "$3" "RPC chat.inject for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-pinject-$2"
+  [[ "$(post /rpc "{\"id\":7,\"method\":\"chat.abort\",\"params\":{\"agentId\":\"$1\"}}")" == 404 ]] || fail "$3" "RPC chat.abort for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-pabort-$2"
+  [[ "$(post /rpc "{\"id\":7,\"method\":\"chat.history\",\"params\":{\"agentId\":\"$1\"}}")" == 404 ]] || fail "$3" "RPC chat.history for $1 ($2): $(cat "${LOG_DIR}/body")"
+  cp "${LOG_DIR}/body" "${LOG_DIR}/refusal-phist-$2"
+  for surface in ${SURFACES}; do grep -q agent_unavailable "${LOG_DIR}/refusal-${surface}-$2" || fail "$3" "the ${surface} 404 for $1 ($2) is not the agent refusal: $(cat "${LOG_DIR}/refusal-${surface}-$2")"; done
 }
 refuse_all "ua-ABC" invalid_agent_id G1
 refuse_all "ua-abc1" multi_user_off G1
@@ -429,7 +479,7 @@ refuse_all "ua-abc1" not_allowed G2
 [[ "$(transcripts)" == "${COUNT_BEFORE}" ]] || fail G2 "a refused turn stored something"
 ls -d "${DATA}"/agents/ua-* >/dev/null 2>&1 && fail G2 "a refused User agent got a folder"
 if cat "${LOG_DIR}"/refusal-* | grep -qE "ua-zzz9|unknown_agent|not_allowed"; then fail G2 "a refusal names the id or the reason"; fi
-for surface in rest rpc oai app; do
+for surface in ${SURFACES}; do
   for reason in multi_user_off unknown_agent not_allowed; do
     cmp -s "${LOG_DIR}/refusal-${surface}-${reason}" "${LOG_DIR}/refusal-${surface}-invalid_agent_id" \
       || fail G2 "the ${surface} refusal for ${reason} differs: $(cat "${LOG_DIR}/refusal-${surface}-${reason}") vs $(cat "${LOG_DIR}/refusal-${surface}-invalid_agent_id")"
@@ -437,5 +487,110 @@ for surface in rest rpc oai app; do
 done
 [[ "$(post /chat/send '{"text":"still here with multiUser on"}')" == 200 ]] || fail G2 "the default agent stopped working with multiUser on"
 echo "G2 ok"
+
+# --- G3 (S2-3). A listed User agent's own turn, through the test-only switch: every write is in its store ---
+# A real pi-session turn on a local model stub (no live model): learning (the stub's decision model keeps a fact and
+# its writer writes it), the recall index (sqlite) and the Pi session all run. With the switch set only for this
+# gateway, every file the turn writes must be under <dataDir>/agents/ua-abc1/, and the default store unchanged.
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
+export STUB_LEARNING_RECORD="${TEMP_RUNTIME}/stub.jsonl"
+: >"${STUB_LEARNING_RECORD}"
+node scripts/stub-memory-learning.mjs >"${TEMP_RUNTIME}/stub.json" 2>"${LOG_DIR}/stub.log" &
+stub_pid=$!
+for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
+STUB_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${TEMP_RUNTIME}/stub.json")" || fail G3 "the model stub did not start"
+export STUB_PORT
+node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] }, { replace: true });
+if (!r.wrote) { console.error("could not register the stub provider: " + r.error); process.exit(1); }' || fail G3 "the stub provider was not registered"
+python3 - <<'PY'
+import json, os
+p = os.environ["CONFIG"]
+root = os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]
+c = json.load(open(p))
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/chat", "backgroundDecisionModel": "stub/decider",
+  "pi": {"agentDir": root + "/pi-agent", "gatewayBuiltinTools": [], "noSkills": True, "noContextFiles": True}}
+c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/chat"}}
+c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
+c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": True, "implicitLearning": {"enabled": True}}
+c["memory"].pop("embeddingProvider", None)
+c["multiUser"] = {"enabled": True}
+json.dump(c, open(p, "w"), indent=2)
+PY
+if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fail G3 "ua-abc1 is not listed"; fi
+MINDSTONE_TEST_USER_AGENT_TURNS=1 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g3.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -s "${BASE}/health" >/dev/null || fail G3 "the gateway did not start with the test switch"
+grep -q "MINDSTONE_TEST_USER_AGENT_TURNS is set" "${LOG_DIR}/gateway-g3.log" || fail G3 "the gateway did not warn that the test switch is set"
+BASE="${BASE}" node --input-type=module <<'JS' || fail G3 "a User agent turn (see above)"
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+const F = (what) => { console.error(`FAIL G3: ${what}`); process.exit(1); };
+const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+const D = process.env.DATA;
+const R = join(D, "agents", "ua-abc1");
+const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); if (statSync(p).isDirectory()) walk(p, out); else out.push(p); } return out; };
+// The default store: every per-agent folder and file it has.
+const DEFAULT_STORE = ["transcripts", "vectors", "memory", "journals", "working-notes", "todos", "files", "console", "classification", "memory-weights", "agent-saves", "LOG.md", "logs/recall-usage.jsonl", "logs/memory-weights.jsonl"].map((x) => join(D, x)).concat([join(rt, "pi-sessions")]);
+const snapshot = () => {
+  const files = DEFAULT_STORE.flatMap((p) => (existsSync(p) && statSync(p).isFile() ? [p] : walk(p)));
+  return Object.fromEntries(files.sort().map((f) => [relative(rt, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+await sleep(1500);
+const before = snapshot();
+const res = await fetch(`${process.env.BASE}/v1/chat/completions`, {
+  method: "POST",
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "ua-conv-1" },
+  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1" }, messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
+});
+const raw = await res.text();
+if (res.status !== 200) F(`the User agent turn: ${res.status} ${raw.slice(0, 300)}`);
+const reply = JSON.parse(raw).choices?.[0]?.message?.content ?? "";
+if (!reply.trim()) F("the User agent turn has no reply");
+// Its own store: the transcript with the message and the reply, the learning decision, the learned memory, the
+// recall index and the Pi session.
+const entries = () => walk(join(R, "transcripts")).filter((f) => f.endsWith(".jsonl")).flatMap((f) => readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+const until = Date.now() + 30_000;
+let have = {};
+while (Date.now() < until) {
+  const e = entries();
+  have = {
+    message: e.some((x) => x.role === "user" && String(x.text ?? "").includes("LEARN-FACT")),
+    reply: e.some((x) => x.role === "assistant"),
+    decision: e.some((x) => x.metadata?.event === "memory_decision"),
+    learned: walk(join(R, "memory", "learned")).some((f) => f.endsWith(".md")),
+    index: existsSync(join(R, "vectors", "memory.sqlite")),
+    // The turn itself in its own recall index (the queue after the reply), from its own transcript.
+    turnIndexed: (() => {
+      if (!existsSync(join(R, "vectors", "memory.sqlite"))) return false;
+      const db = new DatabaseSync(join(R, "vectors", "memory.sqlite"), { readOnly: true });
+      try {
+        return db.prepare("SELECT COUNT(*) AS n FROM memory_sources s JOIN memory_chunks c ON c.source_id = s.id WHERE s.id LIKE 'transcript:%' AND c.text LIKE '%LEARN-FACT%'").get().n > 0;
+      } catch {
+        return false;
+      } finally {
+        db.close();
+      }
+    })(),
+    piSession: walk(join(R, "pi-sessions")).length > 0,
+  };
+  if (Object.values(have).every(Boolean)) break;
+  await sleep(250);
+}
+for (const [what, ok] of Object.entries(have)) if (!ok) F(`the User agent store has no ${what} (store: ${walk(R).map((f) => relative(R, f)).join(", ") || "empty"})`);
+await sleep(2000);
+// Nothing else under agents/, and the default store unchanged.
+const others = readdirSync(join(D, "agents")).filter((n) => !["default", "ua-abc1", "index.json"].includes(n));
+if (others.length) F(`other entries under agents/: ${others.join(", ")}`);
+const after = snapshot();
+const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => before[k] !== after[k]);
+if (changed.length) F(`the default store changed during the User agent turn: ${changed.join(", ")}`);
+JS
+echo "G3 ok"
 
 echo "Agent paths smoke test passed."

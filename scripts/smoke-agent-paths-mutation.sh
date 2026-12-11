@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mutation check for the agent paths (#391): each rule is turned off or moved in a copy of the tree, the copy is built,
-# and scripts/smoke-agent-paths.sh must fail. A mutant that leaves the smoke green is reported and fails this check.
+# and scripts/smoke-agent-paths.sh must fail on the check named for that mutant (its first FAIL line must contain the
+# mutant's expected text). A mutant that leaves the smoke green, or that fails some other check first, fails this check.
 # Every mutant must build (a mutant that doesn't compile is a failure of this check, never a kill). The working tree is
 # never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's port
 # (base+100), one mutant at a time. Takes a while.
@@ -36,38 +37,51 @@ build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.lo
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
-# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
+# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-P1 the default store moved under agents/|packages/mindstone-core/src/paths/agent.ts|agentRoot: base.dataDir, install: base|agentRoot: join(base.dataDir, "agents", "ua-default"), install: base
-P1 one helper path moved (working notes)|packages/mindstone-core/src/memory/working-note.ts|  return join(agentDataDir(paths), "working-notes");|  return join(agentDataDir(paths), "working-note");
-P1 the classification sidecar moved|packages/mindstone-core/src/classification/sidecar.ts|"classification");|"classifications");
-P1 the agent-saves ledger moved|packages/mindstone-core/src/memory/agent-saves.ts|  return join(agentDataDir(paths), "agent-saves", |  return join(agentDataDir(paths), "agent-save", 
-P1 the memory.files overrides dropped for the default store too|packages/mindstone-core/src/memory/file-memory.ts|  const overrides = isUserAgentStore(paths) ? {} : filesConfig;|  const overrides = (process.env.NEVER_MUT === "1" ? filesConfig : {});
-P1 the default store's Pi sessions moved|packages/mindstone-gateway/src/index.ts|turn?.paths ?? defaultAgentPaths(runtimePathsFromEnv());|turn?.paths ?? defaultAgentPaths({ ...runtimePathsFromEnv(), piSessionDir: "/tmp/elsewhere" });
-P2 the id pattern check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!USER_AGENT_ID.test(id)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };|  if (false) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
-P2 the multiUser check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };|  if (false) return { ok: false, error: new AgentPathsError("multi_user_off", id) };
-P2 the agent index check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!readUserAgentIndex(base.dataDir).agents.some((agent) => agent.id === id)) return|  if (false) return
-P2 the memory.files override applied to a User agent|packages/mindstone-core/src/memory/file-memory.ts|isUserAgentStore(paths) ? undefined : filesConfig.memoryDir|filesConfig.memoryDir
-P2 a ua- config key runs with multiUser on|packages/mindstone-core/src/paths/agent.ts|  if (!on && isConfiguredAgentId(options.config, id))|  if (isConfiguredAgentId(options.config, id))
-P2 index entries not checked (a bad id listed)|packages/mindstone-core/src/paths/agent.ts|    if (typeof entry.id !== "string" {PIPE}{PIPE} !USER_AGENT_ID.test(entry.id)) return problems.push|    if (typeof entry.id !== "string") return problems.push
-P3 the marker version not checked|packages/mindstone-core/src/paths/agent.ts|  if (marker.version !== MULTI_USER_MIGRATION_VERSION) return { state: "bad"|  if (false) return { state: "bad"
-P3 a fresh install warns (P5)|packages/mindstone-core/src/doctor/doctor.ts|    else if (!on) check(checks, "pass", "multiUser.migration"|    else if (!on) check(checks, "warn", "multiUser.migration"
-P3 on with no marker passes|packages/mindstone-core/src/doctor/doctor.ts|    else if (marker.state === "absent") check(checks, "warn", "multiUser.migration"|    else if (marker.state === "absent") check(checks, "pass", "multiUser.migration"
-F3 the reserved prefix rule dropped|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configReservedAgentIdIssues(config, options.before));|  void configReservedAgentIdIssues;
-F3 an existing ua- key blocks every save|packages/mindstone-core/src/paths/agent.ts|key.startsWith(USER_AGENT_ID_PREFIX) && (checkAll {PIPE}{PIPE} !Object.hasOwn(hadKeys, key))|key.startsWith(USER_AGENT_ID_PREFIX)
-F3 the doctor quiet about an existing ua- key|packages/mindstone-core/src/doctor/doctor.ts|    if (reserved > 0 && !on) check(|    if (reserved > 99 && !on) check(
-P4 one queue for every store|packages/mindstone-core/src/paths/agent.ts|  return agent.store === "user" ? agent.agentId : DEFAULT_AGENT_ID;|  return DEFAULT_AGENT_ID;
-P6 the blanket refusal of User agents dropped (MSA-2 replaces it with the owner check)|packages/mindstone-gateway/src/index.ts|  if (resolved.paths.store === "user") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };|  void 0;
-P6 a refusal thrown instead of returned|packages/mindstone-gateway/src/index.ts|  if (!resolved.ok) return resolved;\n  if (resolved.paths.store|  if (!resolved.ok) throw resolved.error;\n  if (resolved.paths.store
-P6 the REST entry point stores before refusing|packages/mindstone-gateway/src/index.ts|    if (agentUnavailable(agentId, loadedConfig.config)) {\n      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);|    if (false) {\n      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
-P6 the refusal body says why|packages/mindstone-gateway/src/index.ts|      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);\n      return;\n    }\n    const restLabel|      sendJson(res, 404, { ...AGENT_UNAVAILABLE_BODY, detail: JSON.stringify(turnAgentStore(agentId, loadedConfig.config)).length });\n      return;\n    }\n    const restLabel
+P1 the default store moved under agents/|packages/mindstone-core/src/paths/agent.ts|agentRoot: base.dataDir, install: base|agentRoot: join(base.dataDir, "agents", "ua-default"), install: base|FAIL U1: no path settings, no overrides, agent default: the per-agent data folder
+P1 one helper path moved (working notes)|packages/mindstone-core/src/memory/working-note.ts|  return join(agentDataDir(paths), "working-notes");|  return join(agentDataDir(paths), "working-note");|: working note:
+P1 the classification sidecar moved|packages/mindstone-core/src/classification/sidecar.ts|"classification");|"classifications");|the classification sidecar is not in
+P1 the agent-saves ledger moved|packages/mindstone-core/src/memory/agent-saves.ts|  return join(agentDataDir(paths), "agent-saves", |  return join(agentDataDir(paths), "agent-save", |: agent-saves ledger:
+P1 the memory.files overrides dropped for the default store too|packages/mindstone-core/src/memory/file-memory.ts|  const overrides = isUserAgentStore(paths) ? {} : filesConfig;|  const overrides = (process.env.NEVER_MUT === "1" ? filesConfig : {});|memory discovery did not find
+P1 the default store's Pi sessions moved|packages/mindstone-gateway/src/index.ts|turn?.paths ?? defaultAgentPaths(runtimePathsFromEnv());|turn?.paths ?? defaultAgentPaths({ ...runtimePathsFromEnv(), piSessionDir: "/tmp/elsewhere" });|: Pi sessions:
+P2 the id pattern check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!USER_AGENT_ID.test(id)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };|  if (false) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };|FAIL U2: "ua-ABC": refused as
+P2 the multiUser check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };|  if (false) return { ok: false, error: new AgentPathsError("multi_user_off", id) };|FAIL U2: "ua-abc1" (off) got a store
+P2 the agent index check dropped|packages/mindstone-core/src/paths/agent.ts|  if (!readUserAgentIndex(base.dataDir).agents.some((agent) => agent.id === id)) return|  if (false) return|FAIL U2: "ua-zzz9" (on) got a store
+P2 the memory.files override applied to a User agent|packages/mindstone-core/src/memory/file-memory.ts|isUserAgentStore(paths) ? undefined : filesConfig.memoryDir|filesConfig.memoryDir|FAIL U2: learned memories is outside the agent folder
+P2 a ua- config key runs with multiUser on|packages/mindstone-core/src/paths/agent.ts|  if (!on && isConfiguredAgentId(options.config, id))|  if (isConfiguredAgentId(options.config, id))|FAIL U2: a ua- config key runs with multiUser on
+P2 index entries not checked (a bad id listed)|packages/mindstone-core/src/paths/agent.ts|    if (typeof entry.id !== "string" {PIPE}{PIPE} !USER_AGENT_ID.test(entry.id)) return problems.push|    if (typeof entry.id !== "string") return problems.push|FAIL U3: the index:
+P2 a linked agent folder not refused (one confinement root)|packages/mindstone-core/src/paths/agent.ts|  if (!storeStaysInPlace(join(base.dataDir, "agents"), paths.agentRoot, id)) return|  if (false) return|FAIL U2: ua-out1: a linked agent folder was not refused
+P2 a link to another agent's folder allowed|packages/mindstone-core/src/paths/agent.ts|    return realpathSync(agentRoot) === join(realpathSync(agentsDir), id);|    return realpathSync(agentRoot).startsWith(realpathSync(agentsDir));|FAIL U2: ua-alias: a linked agent folder was not refused
+P3 the marker version not checked|packages/mindstone-core/src/paths/agent.ts|  if (marker.version !== MULTI_USER_MIGRATION_VERSION) return { state: "bad"|  if (false) return { state: "bad"|FAIL U3: a marker with version 2 is not bad
+P3 a fresh install warns (P5)|packages/mindstone-core/src/doctor/doctor.ts|    else if (!on) check(checks, "pass", "multiUser.migration"|    else if (!on) check(checks, "warn", "multiUser.migration"|FAIL U3: a fresh install:
+P3 on with no marker passes|packages/mindstone-core/src/doctor/doctor.ts|    else if (marker.state === "absent") check(checks, "warn", "multiUser.migration"|    else if (marker.state === "absent") check(checks, "pass", "multiUser.migration"|FAIL U3: on with no marker is not a warning
+P3 the test switch not reported by the doctor|packages/mindstone-core/src/doctor/doctor.ts|    if (env[USER_AGENT_TURNS_TEST_ENV] === "1") check(|    if (env[USER_AGENT_TURNS_TEST_ENV] === "never") check(|FAIL U3: the test-only User agent turns switch does not fail the doctor
+F3 the reserved prefix rule dropped|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configReservedAgentIdIssues(config, options.before));|  void configReservedAgentIdIssues;|FAIL U3: a new ua- agent key was accepted
+F3 an existing ua- key blocks every save|packages/mindstone-core/src/paths/agent.ts|key.startsWith(USER_AGENT_ID_PREFIX) && (checkAll {PIPE}{PIPE} !Object.hasOwn(hadKeys, key))|key.startsWith(USER_AGENT_ID_PREFIX)|FAIL U3: an existing ua- key blocked an unrelated save
+F3 the doctor quiet about an existing ua- key|packages/mindstone-core/src/doctor/doctor.ts|    if (reserved > 0 && !on) check(|    if (reserved > 99 && !on) check(|FAIL U3: an existing ua- key with multiUser off is not a warning
+F3 a ua- default agent id accepted|packages/mindstone-core/src/paths/agent.ts|  if (typeof defaultId === "string" && defaultId.startsWith(USER_AGENT_ID_PREFIX) && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)) {|  if (false) {|FAIL U3: a new ua- default agent id was accepted
+P4 one queue for every store|packages/mindstone-core/src/paths/agent.ts|  return agent.store === "user" ? agent.agentId : DEFAULT_AGENT_ID;|  return DEFAULT_AGENT_ID;|FAIL U2: ua-abc1 is not its own store
+P6 the blanket refusal of User agents dropped (MSA-2 replaces it with the owner check)|packages/mindstone-gateway/src/index.ts|  if (resolved.paths.store === "user" && process.env[USER_AGENT_TURNS_TEST_ENV] !== "1") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };|  void 0;|FAIL U5: ua-abc1 got a turn store
+P6 a refusal thrown instead of returned|packages/mindstone-gateway/src/index.ts|  if (!resolved.ok) return resolved;\n  // No owner check yet|  if (!resolved.ok) throw resolved.error;\n  // No owner check yet|FAIL U5: turnAgentStore threw
+P6 the REST turn entry point skips the refusal|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) { // rest chat/send|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) { // rest chat/send|FAIL G1: REST turn for ua-ABC
+P6 the responses entry point skips the refusal (R1)|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) { // openai responses|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) { // openai responses|FAIL G1: responses for ua-ABC
+P6 the refusal body says why|packages/mindstone-gateway/src/index.ts|      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);\n      return;\n    }\n    const restLabel|      sendJson(res, 404, { ...AGENT_UNAVAILABLE_BODY, detail: JSON.stringify(turnAgentStore(agentId, loadedConfig.config)).length });\n      return;\n    }\n    const restLabel|FAIL G2: the rest refusal for multi_user_off differs
+S2-2 REST chat/inject takes any agent|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) { // rest chat/inject|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) { // rest chat/inject|FAIL G1: REST chat/inject for ua-ABC
+S2-2 RPC chat.history reads for any agent|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history|FAIL G1: RPC chat.history for ua-ABC
+S2-1 chat completions stores the message in the default store|packages/mindstone-gateway/src/index.ts|        ...(messageLabel ? { classification: messageLabel } : {}),\n      }, { paths: store.paths });|        ...(messageLabel ? { classification: messageLabel } : {}),\n      }, { paths: defaultAgentPaths() });|FAIL G3: the User agent store has no message
+R2 the turn reads the default store transcript|packages/mindstone-gateway/src/index.ts|  const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });|  const entries = readTranscriptEntries(input.sessionKey, { paths: defaultAgentPaths() });|FAIL G3: the User agent store has no decision
+R3 learning queued without the turn store|packages/mindstone-gateway/src/index.ts|        memoryLearning.enqueue({\n          config: input.config,\n          paths: agentPaths,|        memoryLearning.enqueue({\n          config: input.config,|FAIL G3: the User agent store has no decision
+R4 the recall index queued on the default store|packages/mindstone-gateway/src/index.ts|    queueRecallIndex(input.config, agentPaths, input.sessionKey);|    queueRecallIndex(input.config, defaultAgentPaths(), input.sessionKey);|FAIL G3: the User agent store has no turnIndexed
 EOT
 
 killed=0
 survived=()
 broken=()
-while IFS='|' read -r name file find replace; do
+wrong=()
+while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -96,6 +110,10 @@ PY
   if run_smoke; then
     survived+=("${name}")
     echo "SURVIVED: ${name}"
+  elif [[ -z "${expect}" ]] || ! grep -m1 -E '^FAIL' "${WORK}/smoke.log" | grep -qF -- "${expect}"; then
+    # The smoke failed, but not on the check this mutant is for (or its first failure isn't that check): not a kill.
+    wrong+=("${name}: wanted \"${expect}\", first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)")
+    echo "WRONG CHECK: ${name} (first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
   else
     killed=$((killed + 1))
     # Which checks failed (units U*, gateway G*), and the first failure.
@@ -105,8 +123,9 @@ done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
-if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
-  echo "Agent paths mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; then
+  echo "Agent paths mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} killed by another check."
   exit 1
 fi
 echo "Agent paths mutation check passed: all ${killed} mutants killed."
