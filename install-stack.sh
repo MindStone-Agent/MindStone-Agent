@@ -60,6 +60,12 @@ Options:
   --admin-email EMAIL   Create the Console admin without prompts: the password is
                         generated into <dir>/admin-password (mode 600), never printed
   --admin-name NAME     The admin's display name, 3 to 80 characters. Default: Admin
+  --console-port N      The Console's port on 127.0.0.1. Default: 3080. A port you give is
+                        never changed: if it is in use the installer stops. Without one, a
+                        busy default is replaced by a free port (you are asked at a
+                        terminal; otherwise the next free one, 3081 to 3099)
+  --gateway-port N      The gateway's port on 127.0.0.1. Default: 19789. The same way
+                        (otherwise the next free one, 19790 to 19809)
   --with-ollama         Also run Ollama in a container (Linux, or no Ollama on this machine)
   --without-ollama      Go back to Ollama on this machine (undoes --with-ollama)
   --ollama-url URL      Ollama as the gateway container sees it, ending in /v1.
@@ -79,8 +85,8 @@ Environment (only these names are read; COMPOSE_* and the other variables
 compose.yml uses come from <dir>/.env only, and are unset for the installer's
 own docker compose commands):
   MINDSTONE_DIR, MINDSTONE_REF, CONSOLE_REF
-  CONSOLE_PORT               the Console's port on 127.0.0.1. Default: 3080
-  MINDSTONE_GATEWAY_PORT     the gateway's port on 127.0.0.1. Default: 19789
+  CONSOLE_PORT               same as --console-port (the flag wins). Default: 3080
+  MINDSTONE_GATEWAY_PORT     same as --gateway-port (the flag wins). Default: 19789
   MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack
   MINDSTONE_OLLAMA_BASE_URL  same as --ollama-url
 Set them on bash, not on curl:
@@ -600,6 +606,7 @@ remove_updater_agent() {
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
+  local arg_console_port="" arg_gateway_port=""
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -612,6 +619,8 @@ main() {
       --from-github) from_github=1; shift ;;
       --admin-email) [[ $# -ge 2 ]] || fail "--admin-email needs an address"; admin_email="$2"; shift 2 ;;
       --admin-name) [[ $# -ge 2 ]] || fail "--admin-name needs a name"; admin_name="$2"; shift 2 ;;
+      --console-port) [[ $# -ge 2 ]] || fail "--console-port needs a port number"; arg_console_port="$2"; shift 2 ;;
+      --gateway-port) [[ $# -ge 2 ]] || fail "--gateway-port needs a port number"; arg_gateway_port="$2"; shift 2 ;;
       --with-ollama) ollama_mode="stack"; shift ;;
       --without-ollama) ollama_mode="host"; shift ;;
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
@@ -700,7 +709,6 @@ MSG
   [[ -n "${CONSOLE_REF_NAME}" ]] || CONSOLE_REF_NAME="$(setting CONSOLE_REF "" "" main)"
   MINDSTONE_REF="${MINDSTONE_REF_NAME}"
   CONSOLE_REF="${CONSOLE_REF_NAME}"
-  CONSOLE_PORT="$(setting CONSOLE_PORT "" CONSOLE_PORT 3080)"
   # Local checkouts to build from: a flag, else the one an earlier run kept in
   # .env. No shell variable is read for these. A build context set in .env by
   # hand that isn't an absolute path (a git URL, say) is left as it is, and the
@@ -739,8 +747,72 @@ MSG
     # Compose reads the build context from .env: a path with characters it treats specially would be misread.
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
   fi
-  MINDSTONE_GATEWAY_PORT="$(setting MINDSTONE_GATEWAY_PORT "" MINDSTONE_GATEWAY_PORT 19789)"
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
+
+  # -------------------------------------------------------------------------
+  # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.
+  # A port given by a flag or by CONSOLE_PORT / MINDSTONE_GATEWAY_PORT is the person's choice and is
+  # never changed: if it is in use, the run stops. A port nobody chose (the default, or the one .env
+  # kept) that is in use is replaced: at a terminal the person is asked, otherwise the next free port
+  # in a small range is taken and said so. A port this stack's own containers publish is free (a re-run).
+  PORT_NOTES=()
+  port_usable() { # whether PORT is free, or published by this stack already
+    ! port_in_use "$1" || port_is_ours "$1"
+  }
+  valid_port_number() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+  next_free_port() { # next_free_port LOW HIGH START AVOID: the first free port from START up, then from LOW; empty when none
+    local low="$1" high="$2" start="$3" avoid="$4" p
+    (( start >= low && start <= high )) || start="${low}"
+    for (( p = start; p <= high; p++ )); do
+      [[ "${p}" != "${avoid}" ]] && ! port_in_use "${p}" && { printf '%s' "${p}"; return; }
+    done
+    for (( p = low; p < start; p++ )); do
+      [[ "${p}" != "${avoid}" ]] && ! port_in_use "${p}" && { printf '%s' "${p}"; return; }
+    done
+    return 0
+  }
+  choose_port() { # choose_port VAR LABEL FLAG ENV_NAME ARG DEFAULT LOW HIGH OTHER  (sets VAR)
+    local var="$1" label="$2" flag="$3" env_name="$4" arg="$5" default="$6" low="$7" high="$8" other="$9"
+    local explicit_via="" value stored suggestion answer
+    if [[ -n "${arg}" ]]; then explicit_via="${flag}"
+    elif [[ -n "${!env_name:-}" ]]; then explicit_via="${env_name}"
+    fi
+    value="$(setting "${env_name}" "${arg}" "${env_name}" "${default}")"
+    valid_port_number "${value}" || fail "Not a port number: ${value}${explicit_via:+ (${explicit_via})}"
+    value=$((10#${value}))
+    if [[ "${value}" == "${other}" ]]; then
+      [[ -z "${explicit_via}" ]] || fail "The ${label} port and the other port are both ${value} (${explicit_via}). They must differ: choose another with ${flag}."
+    elif port_usable "${value}"; then
+      printf -v "${var}" '%s' "${value}"
+      return
+    elif [[ -n "${explicit_via}" ]]; then
+      fail "Port ${value} on 127.0.0.1 is already in use (${explicit_via}). Stop what uses it, or choose another port with ${flag} <port>."
+    fi
+    stored="${value}"
+    suggestion="$(next_free_port "${low}" "${high}" "$((value + 1))" "${other}")"
+    [[ -n "${suggestion}" ]] || fail "Port ${stored} on 127.0.0.1 is in use and no port from ${low} to ${high} is free. Stop what uses it, or choose a port with ${flag} <port>."
+    if have_tty; then
+      while :; do
+        printf 'Port %s is in use. Port for the %s [%s]: ' "${stored}" "${label}" "${suggestion}" >/dev/tty
+        IFS= read -r answer </dev/tty || fail "No answer for the ${label} port. Choose one with ${flag} <port>."
+        [[ -n "${answer}" ]] || answer="${suggestion}"
+        if ! [[ "${answer}" =~ ^[0-9]+$ ]]; then printf 'That is not a port number.\n' >/dev/tty
+        elif (( 10#${answer} < 1024 || 10#${answer} > 65535 )); then printf 'The port must be from 1024 to 65535.\n' >/dev/tty
+        elif [[ "$((10#${answer}))" == "${other}" ]]; then printf 'That is the other port the stack uses (%s).\n' "${other}" >/dev/tty
+        elif ! port_usable "$((10#${answer}))"; then printf 'Port %s is in use too.\n' "$((10#${answer}))" >/dev/tty
+        else suggestion="$((10#${answer}))"; break
+        fi
+      done
+    fi
+    printf -v "${var}" '%s' "${suggestion}"
+    PORT_NOTES+=("${label} port changed from ${stored} to ${suggestion} because ${stored} is in use.")
+    log "${PORT_NOTES[${#PORT_NOTES[@]}-1]}"
+  }
+  local gateway_first
+  gateway_first="$(setting MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" MINDSTONE_GATEWAY_PORT 19789)"
+  valid_port_number "${gateway_first}" || fail "Not a port number: ${gateway_first}"
+  choose_port CONSOLE_PORT Console --console-port CONSOLE_PORT "${arg_console_port}" 3080 3081 3099 "$((10#${gateway_first}))"
+  choose_port MINDSTONE_GATEWAY_PORT gateway --gateway-port MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" 19789 19790 19809 "${CONSOLE_PORT}"
   local profiles ollama_url
   profiles="$(env_get "${ENV_FILE}" COMPOSE_PROFILES)"
   case "${ollama_mode}" in
@@ -753,12 +825,6 @@ MSG
   previous_ollama_url="$(env_get "${ENV_FILE}" OLLAMA_BASE_URL)"
   ollama_url="$(setting OLLAMA_BASE_URL "${ollama_url}" MINDSTONE_OLLAMA_BASE_URL "${HOST_OLLAMA_URL}")"
 
-  for port in "${CONSOLE_PORT}" "${MINDSTONE_GATEWAY_PORT}"; do
-    if ! [[ "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-      fail "Not a port number: ${port}"
-    fi
-  done
-  [[ "${CONSOLE_PORT}" != "${MINDSTONE_GATEWAY_PORT}" ]] || fail "CONSOLE_PORT and MINDSTONE_GATEWAY_PORT must differ."
   [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   for ref in "${MINDSTONE_REF}" "${CONSOLE_REF}"; do
     # The refs go into download URLs and into git: no "..", which a URL path collapses into
@@ -872,14 +938,6 @@ MSG
   fi
   log "Console port:       127.0.0.1:${CONSOLE_PORT}   gateway port: 127.0.0.1:${MINDSTONE_GATEWAY_PORT}"
   log "Compose project:    ${COMPOSE_PROJECT_NAME}"
-
-  # Both ports must be free, or held by this stack already (a re-run).
-  local name
-  for name in CONSOLE_PORT MINDSTONE_GATEWAY_PORT; do
-    if port_in_use "${!name}" && ! port_is_ours "${!name}"; then
-      fail "Port ${!name} on 127.0.0.1 is already in use (${name}). Stop what uses it (a native MindStone gateway uses 19789), or choose another port: curl ... | ${name}=<port> bash -s -- ..."
-    fi
-  done
 
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
@@ -1213,6 +1271,8 @@ MindStone is running.
 
   Open http://localhost:${CONSOLE_PORT}
 MSG
+  local note_index
+  for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
   case "${admin_status}" in
     generated)
       cat <<MSG
