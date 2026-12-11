@@ -131,6 +131,23 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   (and isn't brought by the persona) still drops the whole proposal in the
   same turn, and the reply says which. A refusal's reason also reaches the
   agent on its next owner turn, and the gateway logs a line for it.
+- Same-turn repair (#448), for every proposal kind (persona, skill, memory,
+  calendar, network): a block refused for what it holds (its JSON can't be
+  read, a field doesn't hold up, or a persona's listed ids leave a list
+  empty) gets one corrected try before the reply is stored. The gateway asks
+  the turn's own model in an isolated brief call that carries only the
+  refused block, the exact reason, the field's expected shape and, for a
+  persona, the install's ids: no conversation, no tool results, no secrets.
+  The corrected block is read by the same rules as any block: a card when it
+  holds up, today's note when it doesn't. One repair per turn, at most 30 s
+  (`PROPOSAL_REPAIR_TIMEOUT_MS`), on the turn's own abort signal, counted as
+  `proposal_repair` usage, and recorded as a `proposal_repair` event (the
+  kinds and the outcome, never the block). Never on a non-owner's turn, a
+  stopped turn, a reply cut at the length limit, or a reply whose blocks
+  are valid; a stop during the repair is a stopped turn, with nothing put up
+  for approval. Nothing of the repair is streamed or kept in the agent's
+  session. A skill refusal's reason now also reaches the agent on its next
+  turn, as a persona's does.
   Approving the persona checks again that they exist (`422 unknown_component`
   otherwise, for one removed since) and writes them as its lists.
 - The block is read where a CommonMark parser (micromark) puts it, which is

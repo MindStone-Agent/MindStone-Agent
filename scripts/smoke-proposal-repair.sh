@@ -109,7 +109,7 @@ require("http").createServer((req, res) => {
       log({ at: "chat", asked, system });
     }
     let closed = false;
-    res.on("close", () => { if (!closed) log({ at: "cut", repair, asked: asked.slice(0, 60) }); closed = true; });
+    res.on("close", () => { if (!closed) log({ at: "cut", repair, hang: asked.includes("fix-hang"), asked: asked.slice(0, 60) }); closed = true; });
     setTimeout(() => {
       if (closed) return;
       if (body.stream) {
@@ -274,11 +274,11 @@ await check("a stop during the repair: a stopped reply, nothing recorded", async
   const stored = entries("conv-stop").filter((e) => e.role === "assistant");
   ok(stored.every((e) => e.metadata?.stopped === true), "a reply stored as finished: " + JSON.stringify(stored.map((e) => e.metadata)));
   // The repair shares the turn's abort signal: its call is cut when the client leaves, not left to run on.
-  ok(stubLog().some((l) => l.at === "cut" && l.repair === true), "the repair call kept running after the stop");
+  ok(stubLog().some((l) => l.at === "cut" && l.repair === true && l.hang === true), "the repair call kept running after the stop");
 });
-await check("no repair on a non-owner's turn", async () => {
+await check("no repair on a non-owner's turn (a memory block, which a non-owner's turn may still propose)", async () => {
   const before = repairCalls().length;
-  await turn("conv-user", "skill invalid fields", { role: "user", user: "smoke-user" });
+  await turn("conv-user", "memory invalid", { role: "user", user: "smoke-user" });
   ok(repairCalls().length === before && repairEvents("conv-user").length === 0, "a repair ran on a non-owner's turn");
 });
 await check("no repair on a reply cut at the length limit", async () => {
@@ -296,6 +296,8 @@ await check("the instructions give each list field's exact shape with an example
   const prompt = stubLog().filter((l) => l.at === "chat").at(-1)?.system ?? "";
   ok(prompt.includes(`each a JSON array of up to ${core.SKILL_PROPOSAL_LIMITS.list} short strings`) && prompt.includes(core.PROPOSAL_SHAPES.skill.example), "the skill instructions: no list shape or example");
   ok(prompt.includes(`each hold up to ${core.PERSONA_COMPONENT_LIMITS.listed} ids as plain strings, never objects`), "the persona instructions: no list shape");
+  // Without an install catalog too (the instructions' other form).
+  ok(core.personaProposalInstructions().includes(`each hold up to ${core.PERSONA_COMPONENT_LIMITS.listed} ids as plain strings, never objects`), "the persona instructions without a catalog: no list shape");
 });
 await check("network proposals (offline): a refused block is a candidate only where the turn may propose one, and the rebuilt reply carries the repair", async () => {
   const reply = "Need a domain.\n\n```mindstone-network-proposal\n{\"domain\":\"*.example.com\",\"reason\":\"fetch\"}\n```";
