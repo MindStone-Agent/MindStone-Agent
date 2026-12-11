@@ -454,6 +454,12 @@ check("V4", r.status === 422, "mayAsk naming an unknown agent should be refused 
 const { personaFolderCaseMismatch } = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
 const personasDir = `${root}/mindstone/personas`;
 check("V5", typeof personaFolderCaseMismatch === "function" && personaFolderCaseMismatch(personasDir, "PQ") === "pq" && personaFolderCaseMismatch(personasDir, "pq") === undefined && personaFolderCaseMismatch(personasDir, "nope") === undefined, "the case check should name the folder for PQ and nothing for pq or a missing id");
+// Names that fold to the id beyond ASCII letter case (APFS folds a long s to s, and the Kelvin sign to K):
+// compared by Unicode compatibility form, so every file system gives the same answer.
+const foldDir = `${root}/case-fold-probe`;
+for (const name of ["pq", "\u017fhadow", "\u212aelvin"]) { fs.mkdirSync(`${foldDir}/${name}`, { recursive: true }); fs.writeFileSync(`${foldDir}/${name}/PERSONA.md`, "# x\n"); }
+check("V5", typeof personaFolderCaseMismatch === "function" && personaFolderCaseMismatch(foldDir, "shadow") === "\u017fhadow" && personaFolderCaseMismatch(foldDir, "kelvin") === "\u212aelvin" && personaFolderCaseMismatch(foldDir, "PQ") === "pq", "folders that fold to the id beyond letter case should be named: " + (typeof personaFolderCaseMismatch === "function" ? JSON.stringify([personaFolderCaseMismatch(foldDir, "shadow"), personaFolderCaseMismatch(foldDir, "kelvin")]) : "no helper"));
+fs.rmSync(foldDir, { recursive: true, force: true });
 r = await adminPatch("agents", { helper: { persona: "PQ" } });
 check("V5", r.status === 422 && JSON.stringify(r.body).includes("agents.helper.persona"), "a letter-case variant of a persona id should be refused: " + r.status + " " + JSON.stringify(r.body).slice(0, 200));
 r = await adminPatch("agents", { helper: { persona: "" } });
@@ -470,6 +476,14 @@ check("R1", !doctor().some((c) => c.id === "agents.persona" || c.id === "agents.
 reset((c) => { c.agents.helper.persona = "no-such-persona"; c.agents.third.persona = "pq"; });
 let line = doctor().find((c) => c.id === "agents.persona");
 check("R1", line?.severity === "warn" && line.detail?.includes("agents.helper.persona") && !line.detail.includes("agents.third"), "the doctor should warn about helper's persona only: " + JSON.stringify(line));
+reset((c) => { c.agents.helper.persona = "   "; });
+line = doctor().find((c) => c.id === "agents.persona");
+check("R1", line?.severity === "warn" && line.detail?.includes("agents.helper.persona is only spaces"), "the doctor should report a persona of spaces only: " + JSON.stringify(line));
+reset((c) => { c.agents.helper.persona = "PQ"; });
+line = doctor().find((c) => c.id === "agents.persona");
+// On a file system that folds letter case (macOS), "PQ" loads the folder "pq"; elsewhere it doesn't load at all.
+const caseFolds = fs.existsSync(`${root}/mindstone/personas/PQ/PERSONA.md`);
+check("R1", line?.severity === "warn" && line.detail?.includes("agents.helper.persona") && line.detail.includes(caseFolds ? "differs in letter case" : "doesn't load"), "the doctor should report a letter-case variant: " + JSON.stringify(line));
 reset((c) => { c.agents.helper.delegation = { mayAsk: ["nobody"] }; });
 line = doctor().find((c) => c.id === "agents.delegation");
 check("R2", line?.severity === "warn" && line.detail?.includes("nobody"), "the doctor should warn about a mayAsk naming no agent: " + JSON.stringify(line));

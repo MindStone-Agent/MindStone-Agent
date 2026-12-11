@@ -92,6 +92,9 @@ askSelf needs advanced settings|A2|packages/mindstone-gateway/src/admin-api.ts| 
 every agents key becomes free|A3|packages/mindstone-gateway/src/admin-api.ts|  { pattern: "agents.*.delegation", value: isEmptyBlock },|  { pattern: "agents.*.delegation", value: isEmptyBlock },\n  { pattern: "agents.*.*", value: () => true },\n  { pattern: "agents.*.*.*", value: () => true },
 the doctor says nothing about a broken agent persona|R1|packages/mindstone-core/src/doctor/doctor.ts|      if (bad.length) {\n        check(checks, "warn", "agents.persona"|      if (bad.length && bad.length > 999) {\n        check(checks, "warn", "agents.persona"
 an id an agent's persona names is not in use for the #105 guard|G1|packages/mindstone-core/src/workflow/load.ts|    if (agent && typeof agent === "object" && !Array.isArray(agent)) add((agent as { persona?: unknown }).persona);|    if (agent && typeof agent === "object" && !Array.isArray(agent) && Object.keys(agent).length < 0) add((agent as { persona?: unknown }).persona);
+the doctor doesn't report a letter-case variant|R1|packages/mindstone-core/src/doctor/doctor.ts|        const onDisk = personaFolderCaseMismatch(personasDir, value);|        const onDisk = value === "\u0000" ? personaFolderCaseMismatch(personasDir, value) : undefined;
+the doctor doesn't report a persona of spaces only|R1|packages/mindstone-core/src/doctor/doctor.ts|        if (!value.trim()) return [`agents.${id}.persona is only spaces (use null or "" for no persona)`];|        if (!value.trim()) return [];
+the case check folds only ASCII letter case|V5|packages/mindstone-core/src/persona/load.ts|  const key = (name: string): string => name.normalize("NFKC").toLowerCase();|  const key = (name: string): string => name.toLowerCase();
 the doctor says nothing about invalid switches|R2|packages/mindstone-core/src/doctor/doctor.ts|      if (issues.length) {\n        check(checks, "warn", "agents.delegation"|      if (issues.length && issues.length > 999) {\n        check(checks, "warn", "agents.delegation"
 EOT
 
@@ -103,6 +106,12 @@ while IFS='|' read -r name expect file find replace; do
   [[ -n "${name}" ]] || continue
   # AG3_MUTANTS=<text>: only the mutants whose name contains it (a quick re-run of one or two).
   if [[ -n "${AG3_MUTANTS:-}" && "${name}" != *"${AG3_MUTANTS}"* ]]; then continue; fi
+  # On a file system that tells letter case apart (probed, not guessed from the OS), a case variant never
+  # loads, so the PATCH refuses it as "no persona" anyway and this mutant can't be killed there.
+  if [[ "${name}" == "the admin API accepts a letter-case variant of a persona id" ]] && ! { : >"${WORK}/case-probe" && [[ -e "${WORK}/CASE-PROBE" ]]; }; then
+    echo "skipped: ${name} (this file system tells letter case apart, so a case variant never loads and the PATCH refuses it anyway)"
+    continue
+  fi
   total=$((total + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'

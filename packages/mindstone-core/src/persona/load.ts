@@ -117,11 +117,14 @@ export function loadMindStonePersona(personasDir: string, personaId: string): Lo
 }
 
 /**
- * The persona folder's name exactly as it is on disk, when it differs from `personaId` only in letter
- * case; undefined when the names match or there is no such folder (#534). A case-insensitive file
- * system (macOS, Windows) finds "PQ" for the folder "pq" and Linux doesn't; an id set on an agent must
- * be the folder's own name so every platform reads the same persona (and its private knowledge bases,
- * used only under the name on disk).
+ * The persona folder's name as it is on disk, when the file system finds a folder for `personaId` under
+ * another name; undefined when the names match exactly or there is no such folder (#534). A file
+ * system that folds names (macOS and Windows: "PQ" finds "pq"; APFS also folds some non-ASCII letters,
+ * such as a long s, to ASCII) and one that doesn't (Linux) would otherwise read different personas for
+ * the same id, and private knowledge bases are used only under the name on disk. Persona ids are ASCII
+ * (loadMindStonePersona's pattern), so an exact entry in the listing is the only match that agrees
+ * everywhere. The folded name is found by Unicode compatibility form and lower case; when the file
+ * system folds some other way, the folder is still refused, with a placeholder name.
  */
 export function personaFolderCaseMismatch(personasDir: string, personaId: string): string | undefined {
   let names: string[];
@@ -131,7 +134,15 @@ export function personaFolderCaseMismatch(personasDir: string, personaId: string
     return undefined;
   }
   if (names.includes(personaId)) return undefined;
-  return names.find((name) => name.toLowerCase() === personaId.toLowerCase());
+  const key = (name: string): string => name.normalize("NFKC").toLowerCase();
+  const folded = names.find((name) => key(name) === key(personaId));
+  if (folded !== undefined) return folded;
+  return existsSync(join(personasDir, personaId, "PERSONA.md")) ? "(a folder with another name)" : undefined;
+}
+
+/** A folder name for a message: quoted, with characters outside printable ASCII written as \\u escapes. */
+export function personaFolderNameForMessage(name: string): string {
+  return JSON.stringify(name).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 export function discoverMindStonePersonas(personasDir: string): MindStonePersonaSummary[] {

@@ -12,7 +12,7 @@ import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
-import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personasDirFromConfig } from "../persona/index.js";
+import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
@@ -1208,7 +1208,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         const loaded = loadMindStonePersona(personasDir, value);
         if (!loaded.ok) return [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} doesn't load: ${loaded.error}`];
         const onDisk = personaFolderCaseMismatch(personasDir, value);
-        return onDisk ? [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} differs in letter case from its folder "${onDisk}"`] : [];
+        return onDisk ? [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} differs in letter case from its folder ${personaFolderNameForMessage(onDisk)}`] : [];
       });
       if (bad.length) {
         check(checks, "warn", "agents.persona", "Agents' own personas load", `${bad.join(" · ")}. An agent whose persona doesn't load answers with no skills and no knowledge bases until it is fixed: change or clear agents.<id>.persona. A persona can't be created under an id the config already uses; if you add that folder by hand, the agent answers with it at once`);

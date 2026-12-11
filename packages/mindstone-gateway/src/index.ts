@@ -254,6 +254,7 @@ import {
   capTurnComponents,
   agentPersonaId,
   personaFolderCaseMismatch,
+  personaFolderNameForMessage,
   type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
@@ -7197,7 +7198,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           const loaded = loadMindStonePersona(personasDir, personaId);
           // The folder's own name, letter case included, so macOS and Linux read the same persona.
           const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
-          if (onDisk) return `the persona's folder is named "${onDisk}"; use that id, with the same letter case`;
+          if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
           if (loaded.ok) return undefined;
           // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
           return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
