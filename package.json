@@ -120,6 +120,8 @@
     "smoke:working-note": "./scripts/smoke-working-note.sh",
     "smoke:agent-saves": "./scripts/smoke-agent-saves.sh",
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
+    "smoke:stack-mcp-urls": "./scripts/smoke-stack-mcp-urls.sh",
+    "smoke:stack-mcp-urls-mutation": "./scripts/smoke-stack-mcp-urls-mutation.sh",
     "smoke:experiential-weighting": "./scripts/smoke-experiential-weighting.sh",
     "smoke:experiential-weighting-mutation": "./scripts/smoke-experiential-weighting-mutation.sh",
     "smoke:persona-skills-mutation": "./scripts/smoke-persona-skills-mutation.sh",
