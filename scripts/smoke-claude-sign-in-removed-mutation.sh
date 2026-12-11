@@ -28,6 +28,21 @@
 #   M23 scripts/pi-agent doesn't load the sign-in filter
 #   M24 the sign-in filter offers `anthropic` again
 #   M25 the sign-in filter keeps the sign-ins of providers that have models (only the fixed list is filtered)
+#   M26 the CLI's setupProviderAuth checks only sign-ins, not the wizard's key options
+#   M27 a Claude sign-in token pasted as an API key is accepted
+#   M28 ANTHROPIC_OAUTH_TOKEN named as a key's variable is accepted
+#   M29 the stored-as-key test widened from "sk-ant-oat" to "sk-ant-" (would flag ordinary keys)
+#   M30 doctor's stored-as-key warning dropped
+#   M31 the CLI's stored-as-key start warning dropped
+#   M32 the gateway's stored-as-key startup warning dropped
+#   M33 the Console list no longer shows an env sign-in token as a sign-in
+#   M34 bin/mindstone.js keeps an inherited ANTHROPIC_OAUTH_TOKEN
+#   M35 `mindstone tui` no longer warns on start
+#   M36 doctor reports the stored sign-in at level info, not warn
+#   M37 doctor ignores routing.pi.agentDir
+#   M38 the CLI start warning ignores routing.pi.agentDir
+#   M39 the connector-token value check skipped (a copy under another name is accepted)
+#   M40 `auth login Anthropic` (other case) gets the generic refusal
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -43,7 +58,8 @@ GATEWAY_MAIN="packages/mindstone-gateway/src/main.ts"
 GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 PI_WRAPPER="scripts/pi-agent"
 PI_FILTER="scripts/pi-sign-in-filter.ts"
-FILES=("${SIGN_IN}" "${WIZARD}" "${DOCTOR}" "${CLI}" "${GATEWAY_MAIN}" "${GATEWAY_INDEX}" "${PI_WRAPPER}" "${PI_FILTER}")
+CLI_BIN="packages/mindstone-cli/bin/mindstone.js"
+FILES=("${SIGN_IN}" "${WIZARD}" "${DOCTOR}" "${CLI}" "${GATEWAY_MAIN}" "${GATEWAY_INDEX}" "${PI_WRAPPER}" "${PI_FILTER}" "${CLI_BIN}")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -91,8 +107,9 @@ run_mutant() {
     # The mutant reached the built files the smoke runs, and only it: the previous mutant is gone.
     [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
   else
-    # A script mutant: the wrapper must parse and the filter must type-check; the packages stay clean.
+    # A script mutant: the wrapper and the bin must parse and the filter must type-check; the packages stay clean.
     bash -n "${PI_WRAPPER}" || { echo "ERROR ${id}: ${PI_WRAPPER} does not parse" >&2; exit 1; }
+    node --check "${CLI_BIN}" || { echo "ERROR ${id}: ${CLI_BIN} does not parse" >&2; exit 1; }
     npx tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --types node "${PI_FILTER}" || { echo "ERROR ${id}: ${PI_FILTER} does not type-check" >&2; exit 1; }
     [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: a package build changed for a script mutant" >&2; exit 1; }
   fi
@@ -131,19 +148,19 @@ mutate "${CLI}" '        "  mindstone auth login openai-codex",
         "Notes:",'
 run_mutant M5 "help\.auth\.noAnthropic"
 
-mutate "${CLI}" '    if (refusal) throw new Error(refusal);' '    if (refusal && !options.dryRun) throw new Error(refusal);'
+mutate "${CLI}" '  if (refusal) throw new Error(refusal);' '  if (refusal && !options.dryRun) throw new Error(refusal);'
 run_mutant M6 "cli\.refuse\.anthropicDryRun"
 
 mutate "${DOCTOR}" '      check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);' '      void ANTHROPIC_SIGN_IN_WARNING;'
 run_mutant M7 "doctor\.warn"
 
-mutate "${SIGN_IN}" '    return !!entry && typeof entry === "object" && entry.type === "oauth";' '    return !!entry && typeof entry === "object" && entry.type === "api_key";'
+mutate "${SIGN_IN}" '  return anthropicAuthEntry(agentDir)?.type === "oauth";' '  return anthropicAuthEntry(agentDir)?.type === "api_key";'
 run_mutant M8 "doctor\.warn"
 
-mutate "${GATEWAY_MAIN}" '    console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_WARNING}`);' '    void ANTHROPIC_SIGN_IN_WARNING;'
+mutate "${GATEWAY_MAIN}" 'console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_WARNING}`);' 'void ANTHROPIC_SIGN_IN_WARNING;'
 run_mutant M9 "gateway\.startup\.warn"
 
-mutate "${CLI}" '    process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_WARNING}\n`);' '    void ANTHROPIC_SIGN_IN_WARNING;'
+mutate "${CLI}" 'process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_WARNING}\n`);' 'void ANTHROPIC_SIGN_IN_WARNING;'
 run_mutant M10 "cli\.chatStart\.warn"
 
 mutate "${GATEWAY_INDEX}" '{ replaceSignIn: providerId === "anthropic" }' '{ replaceSignIn: true }'
@@ -200,4 +217,52 @@ mutate "${PI_FILTER}" '    for (const model of ctx.modelRegistry.getAll()) ids.a
 ' ''
 run_mutant M25 "piAgent\.noOtherSignIns" script
 
-echo "== Claude sign-in removed mutation check passed: ${killed} of 25 mutants killed =="
+mutate "${CLI}" '  const refusal = providerAuthSetupRefusal(request);' '  const refusal = request.mode === "login" ? providerAuthSetupRefusal(request) : undefined;'
+run_mutant M26 "wizardKey\.refuse\.token"
+
+mutate "${SIGN_IN}" '  if (request.mode === "api_key" && request.apiKey.includes("sk-ant-oat")) {' '  if (request.mode === "api_key" && request.apiKey.includes("sk-ant-oat-never")) {'
+run_mutant M27 "wizardKey\.refuse\.token"
+
+mutate "${SIGN_IN}" '=== ANTHROPIC_OAUTH_TOKEN_ENV) {' '=== `${ANTHROPIC_OAUTH_TOKEN_ENV}_NEVER`) {'
+run_mutant M28 "wizardKey\.refuse\.envName"
+
+mutate "${SIGN_IN}" '  return key.startsWith("sk-ant-oat") ||' '  return key.startsWith("sk-ant-") ||'
+run_mutant M29 "asKey\.noWarnOnApiKey"
+
+mutate "${DOCTOR}" '    if (anthropicSignInTokenStoredAsKey(signInDir)) {' '    if (false && anthropicSignInTokenStoredAsKey(signInDir)) {'
+run_mutant M30 "asKey\.doctor\.warn"
+
+mutate "${CLI}" '  if (anthropicSignInTokenStoredAsKey(agentDir)) process.stderr.write(' '  if (false && anthropicSignInTokenStoredAsKey(agentDir)) process.stderr.write('
+run_mutant M31 "asKey\.chatStart\.warn"
+
+mutate "${GATEWAY_MAIN}" '  if (anthropicSignInTokenStoredAsKey(agentDir)) console.warn(' '  if (false && anthropicSignInTokenStoredAsKey(agentDir)) console.warn('
+run_mutant M32 "asKey\.gateway\.warn"
+
+mutate "${GATEWAY_INDEX}" '  if (env === "ANTHROPIC_API_KEY" && anthropicSignInTokenInEnv()) return "signed in (OAuth)";' '  if (false && env === "ANTHROPIC_API_KEY" && anthropicSignInTokenInEnv()) return "signed in (OAuth)";'
+run_mutant M33 "console\.envSignInShown"
+
+mutate "${CLI_BIN}" '      "ANTHROPIC_OAUTH_TOKEN",
+' ''
+run_mutant M34 "bin\.scrubsSignInToken" script
+
+mutate "${CLI}" '  if (command === "chat" || command === "tui") warnStoredAnthropicSignIn();' '  if (command === "chat") warnStoredAnthropicSignIn();'
+run_mutant M35 "cli\.tuiStart\.warn"
+
+mutate "${DOCTOR}" '      check(checks, "warn", "provider.anthropicSignIn", ' '      check(checks, "info", "provider.anthropicSignIn", '
+run_mutant M36 "doctor\.warnLevel"
+
+mutate "${DOCTOR}" '    const signInDir = configuredDir ?? paths.piAgentDir;' '    const signInDir = configuredDir === "" ? configuredDir : paths.piAgentDir;'
+run_mutant M37 "agentDir\.doctor\.warn"
+
+mutate "${CLI}" '  const agentDir = resolve(paths.root, loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+  if (anthropicSignInStored(agentDir))' '  const agentDir = resolve(paths.root, loaded.error ? paths.piAgentDir : paths.piAgentDir);
+  if (anthropicSignInStored(agentDir))'
+run_mutant M38 "agentDir\.chatStart\.warn"
+
+mutate "${GATEWAY_INDEX}" '      if (connectorValues.some((token) => token.length > 0 && token === value)) {' '      if (false && connectorValues.some((token) => token.length > 0 && token === value)) {'
+run_mutant M39 "replace\.refused\.connectorTokenCopy"
+
+mutate "${SIGN_IN}" '  if (providerId.trim().toLowerCase() === "anthropic") {' '  if (providerId === "anthropic") {'
+run_mutant M40 "cli\.refuse\.anthropicMixedCase"
+
+echo "== Claude sign-in removed mutation check passed: ${killed} of 40 mutants killed =="

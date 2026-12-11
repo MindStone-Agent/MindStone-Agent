@@ -31,7 +31,7 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
-import { ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv } from "../provider/subscription-sign-in.js";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenStoredAsKey } from "../provider/subscription-sign-in.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
@@ -805,8 +805,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // A Claude subscription sign-in stored before #497: it keeps working until replaced, but is no longer offered.
   {
     const configuredDir = typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? resolvePath(paths.root, config.routing.pi.agentDir) : undefined;
-    if (anthropicSignInStored(configuredDir ?? paths.piAgentDir)) {
+    const signInDir = configuredDir ?? paths.piAgentDir;
+    if (anthropicSignInStored(signInDir)) {
       check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);
+    }
+    if (anthropicSignInTokenStoredAsKey(signInDir)) {
+      check(checks, "warn", "provider.anthropicSignInAsKey", "An Anthropic sign-in token is stored as an API key", ANTHROPIC_SIGN_IN_AS_KEY_WARNING);
     }
     // ANTHROPIC_OAUTH_TOKEN, which Pi also reads: whether it is set, never its value.
     if (anthropicSignInTokenInEnv(env)) {

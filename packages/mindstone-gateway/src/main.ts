@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv } from "@mindstone-agent/core";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenStoredAsKey, loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv } from "@mindstone-agent/core";
 import { exitGatewayOnSignals, startGateway } from "./index.js";
 import { CONNECTOR_EXTRA_HOSTS_ENV, connectorExtraEndpoints } from "./connectors/endpoints.js";
 
@@ -8,9 +8,9 @@ console.log(`MindStone-Agent Gateway listening at ${gateway.url}`);
 // A Claude subscription sign-in stored before #497 keeps working until an Admin replaces it.
 {
   const paths = runtimePathsFromEnv();
-  if (anthropicSignInStored(resolve(paths.root, loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir))) {
-    console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_WARNING}`);
-  }
+  const agentDir = resolve(paths.root, loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+  if (anthropicSignInStored(agentDir)) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_WARNING}`);
+  if (anthropicSignInTokenStoredAsKey(agentDir)) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_AS_KEY_WARNING}`);
   // Whether ANTHROPIC_OAUTH_TOKEN is set, never its value.
   if (anthropicSignInTokenInEnv()) console.warn(`[mindstone] WARNING: ${ANTHROPIC_SIGN_IN_ENV_WARNING}`);
 }

@@ -98,9 +98,11 @@ import {
   type MindStoneSelectOption,
   ollamaDecisionSetupOptions,
   DECISION_PROBE_TIMEOUT_MS,
+  ANTHROPIC_SIGN_IN_AS_KEY_WARNING,
   ANTHROPIC_SIGN_IN_WARNING,
   anthropicSignInStored,
-  subscriptionSignInRefusal,
+  anthropicSignInTokenStoredAsKey,
+  providerAuthSetupRefusal,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -220,7 +222,7 @@ async function runProviderOAuthLogin(prompter: MindStonePrompter, providerId: st
   return `Connected ${providerId}. Credentials saved in isolated auth file: ${authPath}`;
 }
 
-async function setupProviderAuth(
+export async function setupProviderAuth(
   prompter: MindStonePrompter,
   request: MindStoneProviderAuthSetupRequest,
   options: { dryRun?: boolean } = {},
@@ -228,10 +230,11 @@ async function setupProviderAuth(
   const paths = runtimePathsFromEnv();
   const authPath = join(paths.piAgentDir, "auth.json");
 
+  // Only the sign-ins MindStone offers, and no Claude sign-in token as a key (#497); checked before a dry run too.
+  const refusal = providerAuthSetupRefusal(request);
+  if (refusal) throw new Error(refusal);
+
   if (request.mode === "login") {
-    // Only the sign-ins MindStone offers (#497), checked before a dry run too.
-    const refusal = subscriptionSignInRefusal(request.providerId);
-    if (refusal) throw new Error(refusal);
     if (options.dryRun) {
       return [
         `MindStone would start embedded subscription/OAuth login for ${request.providerId}.`,
@@ -2191,9 +2194,9 @@ async function runCalendarCommand(argv: string[]): Promise<void> {
 function warnStoredAnthropicSignIn(): void {
   const paths = runtimePathsFromEnv();
   const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
-  if (anthropicSignInStored(resolve(paths.root, loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir))) {
-    process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_WARNING}\n`);
-  }
+  const agentDir = resolve(paths.root, loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+  if (anthropicSignInStored(agentDir)) process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_WARNING}\n`);
+  if (anthropicSignInTokenStoredAsKey(agentDir)) process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_AS_KEY_WARNING}\n`);
 }
 
 async function main(): Promise<void> {

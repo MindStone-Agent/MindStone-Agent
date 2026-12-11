@@ -13,39 +13,81 @@ export const SUBSCRIPTION_SIGN_IN_PROVIDERS: readonly string[] = ["openai-codex"
 /** What to use instead of a Claude subscription sign-in. */
 export const ANTHROPIC_SIGN_IN_ALTERNATIVES = "an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry";
 
+/** The variable Pi reads a Claude subscription sign-in token from. */
+export const ANTHROPIC_OAUTH_TOKEN_ENV = "ANTHROPIC_OAUTH_TOKEN";
+
 export function subscriptionSignInOffered(providerId: string): boolean {
   return SUBSCRIPTION_SIGN_IN_PROVIDERS.includes(providerId);
 }
 
-/** Why a sign-in isn't offered, or undefined when it is. */
+/** Why a sign-in isn't offered, or undefined when it is. The allow-list is exact; the message ignores case. */
 export function subscriptionSignInRefusal(providerId: string): string | undefined {
   if (subscriptionSignInOffered(providerId)) return undefined;
-  if (providerId === "anthropic") {
+  if (providerId.trim().toLowerCase() === "anthropic") {
     return `MindStone no longer offers Claude subscription (Claude Pro/Max) sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. Use ${ANTHROPIC_SIGN_IN_ALTERNATIVES} instead.`;
   }
   return `MindStone doesn't offer sign-in for ${providerId} until its terms are checked. Only ChatGPT Plus/Pro sign-in is offered: mindstone auth login openai-codex. You can use the provider's API key instead.`;
 }
 
 /**
- * True when the isolated auth.json holds a Claude subscription sign-in
- * (an `anthropic` entry of type `oauth`), stored before #497. Reads only the
- * entry's type, never its token. A missing, unreadable or linked file is false.
+ * Why a provider credential from the setup wizard or `auth login` is refused
+ * (#497), or undefined: a sign-in MindStone doesn't offer; a Claude sign-in
+ * token pasted as an API key (Pi sends any key holding "sk-ant-oat" as a
+ * subscription token, so it is refused for every provider, as the gateway
+ * does); or ANTHROPIC_OAUTH_TOKEN named as a key's variable. Never quotes the value.
  */
-export function anthropicSignInStored(agentDir: string): boolean {
+export function providerAuthSetupRefusal(
+  request: { providerId: string; mode: "login" } | { providerId: string; mode: "env"; envVar: string } | { providerId: string; mode: "api_key"; apiKey: string },
+): string | undefined {
+  if (request.mode === "login") return subscriptionSignInRefusal(request.providerId);
+  if (request.mode === "api_key" && request.apiKey.includes("sk-ant-oat")) {
+    return `That is an Anthropic sign-in (OAuth) token, not an API key. ${subscriptionSignInRefusal("anthropic")}`;
+  }
+  if (request.mode === "env" && request.envVar.trim().replace(/^\$\{?|\}$/g, "") === ANTHROPIC_OAUTH_TOKEN_ENV) {
+    return `${ANTHROPIC_OAUTH_TOKEN_ENV} holds a Claude sign-in token, not an API key. ${subscriptionSignInRefusal("anthropic")}`;
+  }
+  return undefined;
+}
+
+/**
+ * The isolated auth.json's `anthropic` entry, or undefined when there is none
+ * or the file is missing, unreadable or a link. auth.json is parsed to find the
+ * entry; its callers never print, log or return a token.
+ */
+function anthropicAuthEntry(agentDir: string): { type?: unknown; key?: unknown } | undefined {
   const path = join(agentDir, "auth.json");
   try {
-    if (!lstatSync(path).isFile()) return false;
+    if (!lstatSync(path).isFile()) return undefined;
     const data = JSON.parse(readFileSync(path, "utf-8").replace(/^﻿/, "")) as unknown;
-    if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "anthropic")) return false;
-    const entry = (data as Record<string, unknown>).anthropic as { type?: unknown } | null;
-    return !!entry && typeof entry === "object" && entry.type === "oauth";
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "anthropic")) return undefined;
+    const entry = (data as Record<string, unknown>).anthropic;
+    return entry && typeof entry === "object" ? (entry as { type?: unknown; key?: unknown }) : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-/** The variable Pi reads a Claude subscription sign-in token from. */
-export const ANTHROPIC_OAUTH_TOKEN_ENV = "ANTHROPIC_OAUTH_TOKEN";
+/**
+ * True when the isolated auth.json holds a Claude subscription sign-in (an
+ * `anthropic` entry of type `oauth`), stored before #497. auth.json is parsed
+ * to find the entry's type; no token is printed, logged or returned.
+ */
+export function anthropicSignInStored(agentDir: string): boolean {
+  return anthropicAuthEntry(agentDir)?.type === "oauth";
+}
+
+/**
+ * True when a Claude sign-in token was stored as the Anthropic API key before
+ * #497: a key that starts with "sk-ant-oat" (a prefix test, so an ordinary
+ * "sk-ant-api…" key never matches), or a reference to ANTHROPIC_OAUTH_TOKEN.
+ * No part of the key is printed, logged or returned.
+ */
+export function anthropicSignInTokenStoredAsKey(agentDir: string): boolean {
+  const entry = anthropicAuthEntry(agentDir);
+  if (entry?.type !== "api_key" || typeof entry.key !== "string") return false;
+  const key = entry.key.trim();
+  return key.startsWith("sk-ant-oat") || /^\$\{?ANTHROPIC_OAUTH_TOKEN\}?$/.test(key);
+}
 
 /**
  * True when ANTHROPIC_OAUTH_TOKEN is set (not blank) in this environment.
@@ -60,6 +102,11 @@ export function anthropicSignInTokenInEnv(env: NodeJS.ProcessEnv = process.env):
 export const ANTHROPIC_SIGN_IN_ENV_WARNING =
   `${ANTHROPIC_OAUTH_TOKEN_ENV} is set in this environment: a Claude subscription (Claude Pro/Max) sign-in token. MindStone doesn't offer that sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. `
   + `It keeps working until you remove the variable. Switch to ${ANTHROPIC_SIGN_IN_ALTERNATIVES}.`;
+
+/** The warning for a Claude sign-in token stored as the Anthropic API key. Never names any part of the value. */
+export const ANTHROPIC_SIGN_IN_AS_KEY_WARNING =
+  "An Anthropic sign-in token is stored as an API key. MindStone doesn't offer Claude subscription sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. "
+  + `It keeps working until you replace it. Switch to ${ANTHROPIC_SIGN_IN_ALTERNATIVES}; an Admin can set the Anthropic API key on the Console's Model providers page.`;
 
 /** The warning for an install that holds a Claude subscription sign-in. */
 export const ANTHROPIC_SIGN_IN_WARNING =
