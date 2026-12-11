@@ -25,6 +25,7 @@
 //   chat request: "CHAT-REPLY-OK" (the turn's reply; ids are the gateway's).
 // Each request is recorded to STUB_LEARNING_RECORD as one JSON line:
 //   { role (chat | writer | decision | probe | show | tags), model, marker, user, questionIds, startedAt }
+//   (with STUB_LEARNING_RECORD_PROMPT=1, a chat request also records its prompt text and the delegate agent list)
 //   (a decision's `user` is its state as JSON).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -143,7 +144,13 @@ const server = createServer((req, res) => {
     const marker = /LEARN-[A-Z]+/.exec(role === "chat" ? user.split("\n\n").at(-1) ?? "" : user)?.[0] ?? "none";
     // The tools the request offered, by name (the agent-paths smoke checks a User agent's turn is offered no delegate).
     const tools = Array.isArray(parsed.tools) ? parsed.tools.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, tools, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
+    // The user-agents smoke (#391): with STUB_LEARNING_RECORD_PROMPT=1, a chat request's whole prompt text (every
+    // message) and the delegate tool's agent list, so it can see what a turn was given (recall, identity, persona).
+    const delegateTool = Array.isArray(parsed.tools) ? parsed.tools.find((t) => (t?.function?.name ?? t?.name) === "delegate") : undefined;
+    const promptExtras = process.env.STUB_LEARNING_RECORD_PROMPT === "1" && role === "chat"
+      ? { prompt: messages.map((m) => `${m?.role}: ${textOf(m?.content)}`).join("\n"), delegateAgents: (delegateTool?.function ?? delegateTool)?.parameters?.properties?.agent?.enum ?? null }
+      : {};
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, tools, startedAt: Date.now(), user: role === "chat" ? undefined : user, ...promptExtras })}\n`);
     // LEARN-PROPOSE: the reply proposes a memory write (the agent-paths smoke checks where the proposal event goes).
     if (role === "chat" && marker === "LEARN-PROPOSE") return respond(res, parsed, "Noted.\n\n```mindstone-memory-proposal\n{\"path\":\"notes/ua-private.md\",\"content\":\"PROPOSE-MARK a private note.\"}\n```");
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);

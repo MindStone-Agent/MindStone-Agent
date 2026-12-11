@@ -1525,6 +1525,16 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
   return { object: "list", data };
 }
 
+/**
+ * Whether a conversation title or summary reads the named conversation's stored level (#324 PR 3). A brief names no
+ * agent (#391): for someone who owns a User agent, the conversation may be in that agent's store, so its stored level
+ * can't be read here, and the brief is taken to be at the top level (as with no conversation named) until the briefs
+ * read the agent's store (#531).
+ */
+export function briefReadsStoredLevel(config: MindStoneConfig | undefined, caller: TurnCaller, conversationId: string | undefined): boolean {
+  return Boolean(conversationId) && ownedUserAgents(config, caller).length === 0;
+}
+
 /** The User agents this caller owns and can use (#391): none with Users' agents off or for a caller with no user id. */
 function ownedUserAgents(config: MindStoneConfig | undefined, caller: TurnCaller): UserAgentRecord[] {
   if (!multiUserEnabled(config) || !caller.ownerKey) return [];
@@ -2672,7 +2682,7 @@ function labelMessage(label: unknown, message: string): string {
   return typeof label === "string" && label.trim() ? `[${label.trim()}]\n\n${message}` : message;
 }
 
-const runManager = new GatewayRunManager();
+export const runManager = new GatewayRunManager();
 
 /** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
 let mcpListingQueue: Promise<void> = Promise.resolve();
@@ -2687,7 +2697,7 @@ const MCP_LISTING_HOLD_MS = 60_000;
  * Stops a session's runs, or one run by id, in one agent store only (#391): a run in another store (a User agent's) is
  * "not found" here, and isn't echoed back.
  */
-function abortGatewayRuns(paths: AgentPaths, sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+export function abortGatewayRuns(paths: AgentPaths, sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
   const storeKey = agentStoreKey(paths);
   const byId = typeof runId === "string" && runId.trim() ? runManager.get(runId.trim()) : undefined;
   const results = typeof runId === "string" && runId.trim()
@@ -10000,10 +10010,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       });
       return;
     }
-    // A conversation title or summary names no agent (#391): for someone who owns a User agent, their conversation may
-    // be in that agent's store, so its stored level isn't read here; the brief is taken to be at the top level until
-    // the briefs read the agent's store (#531).
-    const briefConversationNamed = Boolean(forwarded.conversationId) && ownedUserAgents(loadedConfig.config, caller.caller).length === 0;
+    const briefConversationNamed = briefReadsStoredLevel(loadedConfig.config, caller.caller, forwarded.conversationId);
 
     // A conversation title (#205): answered here, before anything is stored or run.
     if (isTitleRequest(loadedConfig.config, input.model)) {
