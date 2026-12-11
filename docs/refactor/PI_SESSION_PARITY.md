@@ -35,7 +35,8 @@ Implemented now:
 - native config-wizard advanced routing support for pi-session safety settings
 - per-session-file serialization around pi-session prompt and compaction operations, combining in-process ordering with a conservative cross-process `.lock` file and stale-lock recovery
 - pre-open Pi session JSONL tail repair for interrupted trailing writes, with `.corrupt-*.bak` backup preservation; this trims malformed tails only and does not rewrite valid history
-- in-memory Pi SessionManager resume cap derived from `routing.pi.resumeCap`, defaulting to 800 message-emitting entries and dropping assistant error turns; this mutates only loaded SessionManager state after open and does not rewrite the Pi session JSONL or MindStone transcript
+- in-memory Pi SessionManager resume cap derived from `routing.pi.resumeCap`, defaulting to 800 message-emitting entries and dropping assistant error turns; this mutates only loaded SessionManager state after open and does not rewrite the Pi session JSONL or MindStone transcript. The ids of the entries it drops stay taken for id generation, so a new entry never reuses one that is still in the file (#521)
+- in-memory Pi session tree repair after every `SessionManager.open` (`openPiSessionManager`, #521): each reference resolves to the most recent earlier entry with that id, older duplicates get a unique id in memory (the same on every load), and any parent that isn't an earlier entry is cut to the root, so a walk of the tree can't loop; the file is never rewritten
 - `AgentSession.prompt(...)` path when isolated auth/model config is available
 - bounded sanitized Pi session diagnostics
 - explicit durable Pi-session metadata policy in Core, shared by runner substrate-event persistence and provider diagnostics; raw Pi message/messages/args/result/partialResult/assistantMessageEvent values are excluded while safe summary names/ids/counts survive
@@ -124,7 +125,7 @@ Current MindStone embedded runner includes production-grade behavior that should
 
 ### Tier 2 — important but not absolute MVP blockers
 
-- deeper session-file/tree repair beyond the current lockfile/stale-lock, malformed-tail safety layer, and in-memory resume cap
+- session-file repair on disk (rewriting a file whose ids repeat, so a loader without the in-memory repair can read it); today the lockfile/stale-lock, malformed-tail repair, in-memory resume cap and in-memory tree repair cover what is loaded
 - session-store indirection beyond direct deterministic session-key mapping
 - provider-specific stream function wrappers
 - thinking-block sanitization policies
@@ -150,4 +151,4 @@ Current MindStone embedded runner includes production-grade behavior that should
 2. Use live authenticated Pi event observations to refine the durable metadata allowlist only if necessary.
 3. Decide whether full staged compaction-safeguard summary parity is needed before MVP; minimal native compaction setting parity and optional fallback-only safeguard parity are already implemented.
 4. Validate `AgentSession.compact(...)` under isolated auth/model with `MINDSTONE_PI_SESSION_LIVE=1 MINDSTONE_PI_SESSION_LIVE_COMPACT=1 npm run smoke:pi-session-live`.
-5. Revisit deeper tree repair/session-store indirection once live basic execution is proven; basic cross-process lockfile safety, malformed-tail repair, and in-memory resume cap are now implemented.
+5. Revisit on-disk session-file repair/session-store indirection once live basic execution is proven; basic cross-process lockfile safety, malformed-tail repair, the in-memory resume cap and the in-memory tree repair (#521) are now implemented.

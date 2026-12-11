@@ -44,14 +44,28 @@ earlier duplicates keep their id|packages/mindstone-gateway/src/pi-session-tree-
 the cap's dropped ids aren't reserved|packages/mindstone-gateway/src/pi-session-tree-repair.ts|    if (typeof id === "string" && id && !reserved.has(id)) {|    if (typeof id === "string" && id && reserved.has(id)) {|a capped session never hands out an id still in its file
 a reserved id isn't counted as taken|packages/mindstone-gateway/src/pi-session-tree-repair.ts|    return this.reserved.has(id);|    return this.reserved.size < 0;|a capped session never hands out an id still in its file
 the turn path opens the session without the repair|packages/mindstone-gateway/src/pi-session-executor.ts|      const sessionManager = openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));\n      // Turns the client took back|      const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);\n      // Turns the client took back|a gateway turn on a stuck conversation is answered
+label, compaction and branch summary references aren't rewritten|packages/mindstone-gateway/src/pi-session-tree-repair.ts|  for (const [entry, target] of resolvedReference) entry[REFERENCE_FIELDS[entry.type]!] = target.id;|  void resolvedReference;|a label and a compaction naming a duplicated id resolve to the entry they meant
+a renamed duplicate's name differs between loads|packages/mindstone-gateway/src/pi-session-tree-repair.ts|    let renamed = `${entry.id}~dup${n}`;|    let renamed = `${entry.id}~dup${n}r${Math.random().toString(36).slice(2, 6)}`;|renames are the same on every load
+the last pass (parents before children) is skipped|packages/mindstone-gateway/src/pi-session-tree-repair.ts|    if (parentId !== null && !earlier.has(parentId)) {|    if (parentId !== null && earlier.size < 0) {|a crafted file naming a renamed duplicate's id before that entry loads
+each duplicate's numbering starts again at 1|packages/mindstone-gateway/src/pi-session-tree-repair.ts|    let n = nextSuffix.get(entry.id) ?? 1;|    let n = 1;|one id repeated 20,000 times loads in under 2 seconds
+the stopped reply opens the session without the repair|packages/mindstone-gateway/src/pi-session-executor.ts|kept = keepStoppedPiSessionReply(openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd)), stopped.cutCallText);|kept = keepStoppedPiSessionReply(modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd), stopped.cutCallText);|a reply stopped part way on a stuck conversation is kept
+the compaction opens the session without the repair|packages/mindstone-gateway/src/pi-session-executor.ts|      const sessionManager = openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));\n      const resumeCap = capPiSessionManagerOnLoad(|      const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);\n      const resumeCap = capPiSessionManagerOnLoad(|the gateway's compaction on a stuck conversation completes
+the rewind undo reopens the session without the repair|packages/mindstone-gateway/src/pi-session-executor.ts|() => openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd)));|() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));|every Pi session open in the packages goes through the repair
 EOT
 
 survivors=()
 total=0
 while IFS= read -r line; do
   [[ -n "${line}" ]] || continue
-  total=$((total + 1))
   IFS='|' read -r name file find replace expected <<<"${line}"
+  # MUTANT_ONLY=<text>[;<text>...]: run only the mutants whose name contains one of them.
+  if [[ -n "${MUTANT_ONLY:-}" ]]; then
+    wanted=0
+    IFS=';' read -r -a parts <<<"${MUTANT_ONLY}"
+    for part in "${parts[@]}"; do [[ "${name}" == *"${part}"* ]] && wanted=1; done
+    [[ "${wanted}" == 1 ]] || continue
+  fi
+  total=$((total + 1))
   rsync -a --exclude node_modules --exclude vendor --exclude .git --exclude .runtime "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/"
   if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/tree/${file}" node -e '
     const fs = require("fs");
