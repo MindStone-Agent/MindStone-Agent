@@ -12,7 +12,7 @@ import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { buildMindStonePiExtensionFactories, type MindStonePiContextPruneReport, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { recordPiSessionUsageEvent, recordPiCompactionUsage } from "./usage-ledger.js";
@@ -304,6 +304,8 @@ export type PiSessionEventSummary = {
 
 type PiSessionEventCapture = {
   events: PiSessionEventSummary[];
+  /** Each compaction the session finished or gave up this turn (#510), kept apart from `events`, which is capped. */
+  compactions: Array<{ reason?: string; aborted: boolean; failed: boolean; willRetry: boolean }>;
   eventCounts: Record<string, number>;
   assistantTexts: string[];
   /** Each assistant message that ended with text, in order; `brokeOff`: its model call failed or was aborted. */
@@ -1202,7 +1204,7 @@ function piSessionEventCallbackFromMetadata(metadata: Record<string, unknown> | 
 }
 
 export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEventCapture; record: (event: PiAgentEvent) => PiSessionEventSummary } {
-  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
+  const capture: PiSessionEventCapture = { events: [], compactions: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
     const text = textFromContent(message.content).trim();
@@ -1230,6 +1232,7 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (type === "tool_execution_end") capture.toolCalled = true;
+      if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true });
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -1283,7 +1286,10 @@ export function buildPiSessionPromptParts(messages: MindStoneChatRequest["messag
  * non-owner turn, #61) skips the extensions Pi would discover or be pointed
  * at, while MindStone's own pruning/compaction extensions still load.
  */
-export function piSessionResourceOptions(options: PiSessionExecutorOptions): PiSessionResourceLoaderOptions {
+export function piSessionResourceOptions(
+  options: PiSessionExecutorOptions,
+  onContextPruned?: (report: MindStonePiContextPruneReport) => void,
+): PiSessionResourceLoaderOptions {
   return {
     additionalExtensionPaths: options.additionalExtensionPaths,
     additionalSkillPaths: options.additionalSkillPaths,
@@ -1302,6 +1308,7 @@ export function piSessionResourceOptions(options: PiSessionExecutorOptions): PiS
         contextManagement: options.contextManagement,
         compaction: options.compaction,
         noExtensions: options.noExtensions,
+        onContextPruned,
       }),
     ],
   };
@@ -1318,6 +1325,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   readonly #compactionOptions?: MindStonePiCompactionConfig;
   readonly #resumeCapOptions?: MindStonePiResumeCapConfig;
   readonly #resourceOptions: PiSessionResourceLoaderOptions;
+  #contextPrunes: MindStonePiContextPruneReport[] = [];
   readonly #excludeTools: string[];
   readonly #builtinTools: string[];
   readonly #projectTrusted: boolean;
@@ -1347,7 +1355,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       this.#excludeTools = piSessionExcludedBuiltinTools(options.builtinTools);
     }
     this.#projectTrusted = options.trustProjectResources === true;
-    this.#resourceOptions = piSessionResourceOptions(options);
+    // What the sliding window left out of each model call of the turn running now (#510), for its transcript event.
+    this.#resourceOptions = piSessionResourceOptions(options, (report) => this.#contextPrunes.push(report));
   }
 
   async #load(): Promise<{ modules: PiSessionModules; registry: PiRegistry; runtime: PiModelRuntime }> {
@@ -1596,6 +1605,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       }
 
       const { capture, record } = createPiSessionEventCapture();
+      this.#contextPrunes = [];
       // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
@@ -1676,6 +1686,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
               ...(rewind.rewound ? { rewind: { droppedUserTurns: rewind.droppedUserTurns } } : {}),
               eventCounts: capture.eventCounts,
               events: capture.events,
+              // What was done to what the model was sent this turn (#510): the sliding window's cuts, one per
+              // model call it cut, and Pi's compactions.
+              contextPruned: this.#contextPrunes.slice(),
+              compactions: capture.compactions.slice(),
               assistantTexts: capture.assistantTexts,
             },
           },
