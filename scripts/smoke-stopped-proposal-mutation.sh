@@ -33,29 +33,38 @@ build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.lo
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
-# name | the check that must fail (start of its FAIL line) | file | text to find (exactly once; {NL} is a line break;
+# name | the check that must fail (start of its FAIL line) | the failure it must report (text in that FAIL line,
+# so a timing miss on the right check is not a kill) | file | text to find (exactly once; {NL} is a line break;
 # {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-a block read fail safe isn't proposal text|a turn stopped after a block that is read fail safe|packages/mindstone-core/src/channels/approval.ts|    return read.spans.length > 0 {PIPE}{PIPE} read.unread === true;|    return read.spans.length > 0;
-a block cut out isn't proposal text|a turn stopped in the middle of a skill block written on its text's line|packages/mindstone-core/src/channels/approval.ts|    return read.spans.length > 0 {PIPE}{PIPE} read.unread === true;|    return read.unread === true;
-any fence name is proposal text (an example too)|a turn stopped after a proposal example shown as written (a quote): no note|packages/mindstone-core/src/channels/approval.ts|    const read = splitProposalBlocks(raw);{NL}    return read.spans.length > 0 {PIPE}{PIPE} read.unread === true;|    return raw.length > 0;
-a stopped reply gets no note|a turn stopped in the middle of a skill block written on its text's line|packages/mindstone-gateway/src/index.ts|      return shown.heldProposalText ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;|      return text;
-a broken-off reply says nothing was put up, not what the stored reply decided|a reply whose model call breaks off in the middle of a block|packages/mindstone-gateway/src/index.ts|      if (heldProposal && stored !== undefined) {|      if (heldProposal && stored === "\u0000") {
-a held proposal says only "Still writing"|a turn that isn't stopped, with a complete skill block written over a second|packages/mindstone-gateway/src/index.ts|live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);|live.status("reply_held", REPLY_HELD_STATUS_TEXT);
-every hold says a proposal is being written|a hold on a bare fence line (no proposal text)|packages/mindstone-gateway/src/index.ts|live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);|live.status("reply_held", REPLY_HELD_PROPOSAL_STATUS_TEXT);
-a hold that starts in a push that showed text isn't timed|a hold on a bare fence line (no proposal text)|packages/mindstone-gateway/src/index.ts|                  if (held && !heldTimer && !heldSaid) {|                  if (!more && held && !heldTimer && !heldSaid) {
-a block held on its text's line isn't timed|a turn stopped in the middle of a skill block written on its text's line|packages/mindstone-gateway/src/index.ts|                  const held = shown.holding {PIPE}{PIPE} shown.holdingProposalLine;|                  const held = shown.holding;
-a non-owner's skill block isn't said|a non-owner's turn with a skill block, and one with a persona block|packages/mindstone-core/src/channels/approval.ts|  const notFromThisChat = (!params.allowSkill && Boolean(extracted.skill {PIPE}{PIPE} extracted.skillProposalError)){NL}|  const notFromThisChat = (!params.allowSkill && Boolean(extracted.skill && false)){NL}
-a non-owner's persona block isn't said|a non-owner's turn with a skill block, and one with a persona block|packages/mindstone-core/src/channels/approval.ts|    {PIPE}{PIPE} (!params.allowPersona && Boolean(extracted.persona {PIPE}{PIPE} extracted.personaProposalError));|    {PIPE}{PIPE} (!params.allowPersona && false);
-an owner's skill block is said as not from this chat|an owner's turn with the same skill block|packages/mindstone-core/src/channels/approval.ts|  const notFromThisChat = (!params.allowSkill && Boolean(|  const notFromThisChat = (Boolean(
-a model-written copy of the stopped note is kept|core has the two notes, word for word|packages/mindstone-core/src/channels/gateway-notes.ts|SKILL_CLASH_EXTRA_NOTE, STOPPED_PROPOSAL_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE];|SKILL_CLASH_EXTRA_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE];
+a block read fail safe isn't proposal text|a turn stopped after a block that is read fail safe|the stopped reply:|packages/mindstone-core/src/channels/approval.ts|      return result.spans.length > 0 {PIPE}{PIPE} result.unread === true;|      return result.spans.length > 0;
+a block cut out isn't proposal text|a turn stopped in the middle of a skill block written on its text's line|the statuses:|packages/mindstone-core/src/channels/approval.ts|      return result.spans.length > 0 {PIPE}{PIPE} result.unread === true;|      return result.unread === true;
+any fence name is proposal text (an example too)|a turn stopped after a proposal example shown as written (a quote): no note|the stopped reply:|packages/mindstone-core/src/channels/approval.ts|      const result = splitProposalBlocks(text);{NL}      return result.spans.length > 0 {PIPE}{PIPE} result.unread === true;|      return text.length > 0;
+a fence name still being written isn't proposal text|a turn stopped while a fence name is still being written|no note after the partial opener|packages/mindstone-core/src/channels/approval.ts|    return read(raw) {PIPE}{PIPE} (opener !== undefined && read(|    return read(raw) {PIPE}{PIPE} (opener === "\u0000" && read(
+a hold on a fence name still being written isn't timed|a turn stopped while a fence name is still being written|the statuses:|packages/mindstone-core/src/channels/approval.ts|    return ANY_PROPOSAL_NAME.test(line) ? !this.#shown.endsWith(line) : this.#unshownOpenerPrefix() !== undefined;|    return ANY_PROPOSAL_NAME.test(line) ? !this.#shown.endsWith(line) : false;
+a shown line ending in a space counts as held|a shown line that mentions a fence name and ends in a space|a status with nothing held|packages/mindstone-core/src/channels/approval.ts|    // Trimmed as the shown text is (assistantPartText): a shown line that ends in a space is shown, not held.{NL}    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length)).trimEnd();|    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length));
+a stopped reply gets no note|a turn stopped in the middle of a skill block written on its text's line|the stopped reply:|packages/mindstone-gateway/src/index.ts|      return shown.heldProposalText ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;|      return shown.heldProposalText ? (text ? text : STOPPED_PROPOSAL_NOTE) : text;
+a stopped reply with nothing shown stores nothing|a turn stopped before any text was shown|not the note alone|packages/mindstone-gateway/src/index.ts|      return shown.heldProposalText ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;|      return shown.heldProposalText ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : text) : text;
+a broken-off reply says nothing was put up, not what the stored reply decided|a reply whose model call breaks off in the middle of a block|the streamed reply:|packages/mindstone-gateway/src/index.ts|      if (heldProposal && stored !== undefined) {|      if (heldProposal && stored === "\u0000") {
+an aborted turn gets no note|a streamed turn aborted (POST /chat/abort)|no note before the stopped line|packages/mindstone-gateway/src/index.ts|      } else if (heldProposal && !recordedApprovalThisTurn()) {|      } else if (heldProposal && false) {
+every turn reads as having recorded an approval (the note never written)|a streamed turn aborted (POST /chat/abort)|no note before the stopped line|packages/mindstone-gateway/src/index.ts|        return new ApprovalStore().pending().some((action) => action.sessionKey === sessionKey && (action.createdAt ?? "") >= turnStartedAt);|        return true;
+a held proposal says only "Still writing"|a turn that isn't stopped, with a complete skill block written over a second|the statuses:|packages/mindstone-gateway/src/index.ts|live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);|live.status("reply_held", REPLY_HELD_STATUS_TEXT);
+every hold says a proposal is being written|a hold on a bare fence line (no proposal text)|the statuses:|packages/mindstone-gateway/src/index.ts|live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);|live.status("reply_held", REPLY_HELD_PROPOSAL_STATUS_TEXT);
+a hold that starts in a push that showed text isn't timed|a hold on a bare fence line (no proposal text)|the statuses:|packages/mindstone-gateway/src/index.ts|                  if (held && !heldTimer && !heldSaid) {|                  if (!more && held && !heldTimer && !heldSaid) {
+a block held on its text's line isn't timed|a turn stopped in the middle of a skill block written on its text's line|the statuses:|packages/mindstone-gateway/src/index.ts|                  const held = shown.holding {PIPE}{PIPE} shown.holdingProposalLine;|                  const held = shown.holding;
+a non-owner's skill block isn't said|a non-owner's turn with a skill block|wrong note: conv-user-skill|packages/mindstone-core/src/channels/approval.ts|  const skillRefusedHere = !params.allowSkill && Boolean(extracted.skill {PIPE}{PIPE} extracted.skillProposalError);|  const skillRefusedHere = !params.allowSkill && Boolean(extracted.skill && false);
+a non-owner's persona block isn't said|a non-owner's turn with a skill block|wrong note: conv-user-persona|packages/mindstone-core/src/channels/approval.ts|  const personaRefusedHere = !params.allowPersona && Boolean(extracted.persona {PIPE}{PIPE} extracted.personaProposalError);|  const personaRefusedHere = !params.allowPersona && Boolean(extracted.persona && false);
+one refused kind gets the both-kinds note|a non-owner's turn with a skill block|wrong note: conv-user-skill|packages/mindstone-core/src/channels/approval.ts|  const notFromThisChat = skillRefusedHere && personaRefusedHere|  const notFromThisChat = skillRefusedHere {PIPE}{PIPE} personaRefusedHere
+a persona block where skills are allowed isn't said (an owner's App Engine run)|an owner's App Engine run|wrong note: persona|packages/mindstone-core/src/channels/approval.ts|  const personaRefusedHere = !params.allowPersona && Boolean(|  const personaRefusedHere = !params.allowSkill && Boolean(
+an owner's skill block is said as not from this chat|an owner's turn with the same skill block|a note on the owner's turn|packages/mindstone-core/src/channels/approval.ts|  const skillRefusedHere = !params.allowSkill && Boolean(|  const skillRefusedHere = Boolean(
+a model-written copy of the stopped note is kept|core has the notes, word for word|a model-written copy is kept: STOPPED_PROPOSAL_NOTE|packages/mindstone-core/src/channels/gateway-notes.ts|SKILL_CLASH_EXTRA_NOTE, STOPPED_PROPOSAL_NOTE, |SKILL_CLASH_EXTRA_NOTE, 
 EOT
 
 killed=0
 survived=()
 broken=()
-while IFS='|' read -r name expect file find replace; do
+while IFS='|' read -r name expect fragment file find replace; do
   [[ -n "${name}" ]] || continue
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -71,11 +80,11 @@ PY
   if run_smoke; then
     survived+=("${name}")
     echo "SURVIVED: ${name}"
-  elif grep -F "FAIL ${expect}" "${WORK}/smoke.log" | grep -qv ": CRASH "; then
+  elif grep -F "FAIL ${expect}" "${WORK}/smoke.log" | grep -v ": CRASH " | grep -qF "${fragment}"; then
     killed=$((killed + 1))
-    echo "killed: ${name} [FAIL ${expect}]"
+    echo "killed: ${name} [FAIL ${expect} ... ${fragment}]"
   else
-    survived+=("${name} (the smoke failed, but not on: ${expect})")
+    survived+=("${name} (the smoke failed, but not on: ${expect} ... ${fragment})")
     echo "NOT KILLED BY NAME: ${name}: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-200)"
   fi
 done <<<"${MUTANTS}"

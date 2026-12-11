@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
-import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
+import { ANY_PROPOSAL_NAME, lastLineBreak, PROPOSAL_KIND_NAMES, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
 
 /** The stream's limits (#416 review), for the gateway's docs and the smokes. */
 export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
@@ -18,8 +18,10 @@ import {
   PERSONA_CAPPED_NOTE,
   PERSONA_DROPPED_NOTE_START,
   PERSONA_REFUSED_NOTE_START,
+  PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_EXTRA_NOTE,
+  SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_NOTE,
   SKILL_REFUSED_NOTE_START,
   stripGatewayNotes,
@@ -267,7 +269,8 @@ export class ApprovalStore {
 
   propose(action: Omit<ProposedAction, "id" | "status">): ProposedAction {
     return this.#mutate((file) => {
-      const record: ProposedAction = { ...action, id: randomUUID(), status: "pending" };
+      // Every record has the time it was proposed (the gateway reads which ones a turn recorded).
+      const record: ProposedAction = { ...action, createdAt: action.createdAt ?? new Date().toISOString(), id: randomUUID(), status: "pending" };
       file.actions.push(record);
       return { result: record, write: true };
     });
@@ -1241,27 +1244,85 @@ export class ReplyStreamFilter {
 
   /**
    * The reply has proposal text: read as if it ended here (as the stored reply is read), a proposal block is
-   * cut out of it, or a fence name in it is read fail safe. A proposal block is never shown, so a reply
-   * stopped there says so (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for approval. A
-   * fence name in an example (a quote, a code block, inline code), shown or still being written, is no block
-   * and counts for nothing. Parses the reply: for a stop, a failure, or a hold's one status, not every push.
+   * cut out of it, or a fence name in it is read fail safe; a fence name still being written is read as the
+   * block it would open. A proposal block is never shown, so a reply stopped there says so
+   * (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for approval. A fence name in an example (a
+   * quote or a code block, shown or still being written, or inline code in single backticks) is no block and
+   * counts for nothing; a triple-backtick span still being written can't be told from a block until it closes.
+   * Parses the reply: for a stop, a failure, or a hold's one status, not every push.
    */
   get heldProposalText(): boolean {
     const raw = this.#raw.trimEnd();
-    if (!ANY_PROPOSAL_NAME.test(raw)) return false;
-    const read = splitProposalBlocks(raw);
-    return read.spans.length > 0 || read.unread === true;
+    // A fence opener still being written ("```mindstone-ski"), held back: read as the proposal it would open, so
+    // the hold's status and a stop's note follow the same rule as a complete opener (an example stays one).
+    const opener = this.#unshownOpenerPrefix();
+    const read = (text: string) => {
+      if (!ANY_PROPOSAL_NAME.test(text)) return false;
+      const result = splitProposalBlocks(text);
+      return result.spans.length > 0 || result.unread === true;
+    };
+    return read(raw) || (opener !== undefined && read(`${raw.slice(0, raw.length - opener.length)}${completeProposalName(opener)}`));
+  }
+
+  /** The open line ends in a fence and the start of a proposal fence name, not shown: that name start. */
+  #unshownOpenerPrefix(): string | undefined {
+    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length)).trimEnd();
+    const prefix = partialOpenerTail(line);
+    if (!prefix || completeProposalName(prefix) === undefined) return undefined;
+    return this.#shown.endsWith(line) ? undefined : prefix;
   }
 
   /**
-   * The line still being written has a proposal fence name in it that isn't shown: a block written on its
-   * text's line, held back as that line grows. Not a hold of the read (`holding`), but the reply is
-   * withholding proposal text all the same; cheap enough for every push (the open line only).
+   * The line still being written has a proposal fence name in it, or a fence and the start of one, that isn't
+   * shown: a block written on its text's line, held back as that line grows. Not a hold of the read
+   * (`holding`), but the reply is withholding text all the same; cheap enough for every push (the open line
+   * only, scanned linearly).
    */
   get holdingProposalLine(): boolean {
-    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length));
-    return line !== "" && ANY_PROPOSAL_NAME.test(line) && !this.#shown.endsWith(line);
+    // Trimmed as the shown text is (assistantPartText): a shown line that ends in a space is shown, not held.
+    const line = this.#raw.slice(lineStartOf(this.#raw, this.#raw.length)).trimEnd();
+    if (line === "") return false;
+    return ANY_PROPOSAL_NAME.test(line) ? !this.#shown.endsWith(line) : this.#unshownOpenerPrefix() !== undefined;
   }
+}
+
+/**
+ * The name at the end of `line` when it follows a fence (``` or ~~~, three or more), with an optional language
+ * word between: "```mindstone-ski", "``` mindstone-sk", "```json mindstone-". A scan back from the end, linear in
+ * the line (it runs on every push; a pattern here backtracked on a long run of backticks).
+ */
+function partialOpenerTail(line: string): string | undefined {
+  const isNameChar = (c: string) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "-";
+  const isWordChar = (c: string) => isNameChar(c) || (c >= "0" && c <= "9") || c === "_" || c === "+";
+  const isSpace = (c: string) => c === " " || c === "\t";
+  const fenceEndsAt = (at: number) => {
+    const c = line[at - 1];
+    if (c !== "`" && c !== "~") return false;
+    let run = 0;
+    while (at - 1 - run >= 0 && line[at - 1 - run] === c) run += 1;
+    return run >= 3;
+  };
+  let nameStart = line.length;
+  while (nameStart > 0 && isNameChar(line[nameStart - 1]!)) nameStart -= 1;
+  const name = line.slice(nameStart);
+  if (name[0] !== "m" && name[0] !== "M") return undefined;
+  let beforeName = nameStart;
+  while (beforeName > 0 && isSpace(line[beforeName - 1]!)) beforeName -= 1;
+  if (fenceEndsAt(beforeName)) return name;
+  if (beforeName === nameStart) return undefined;
+  let wordStart = beforeName;
+  while (wordStart > 0 && isWordChar(line[wordStart - 1]!)) wordStart -= 1;
+  if (wordStart === beforeName) return undefined;
+  let beforeWord = wordStart;
+  while (beforeWord > 0 && isSpace(line[beforeWord - 1]!)) beforeWord -= 1;
+  return fenceEndsAt(beforeWord) ? name : undefined;
+}
+const PROPOSAL_NAMES = PROPOSAL_KIND_NAMES.map((kind) => `mindstone-${kind}-proposal`);
+
+/** The first proposal fence name that `prefix` starts (any case), or undefined when it starts none. */
+function completeProposalName(prefix: string): string | undefined {
+  const lower = prefix.toLowerCase();
+  return PROPOSAL_NAMES.find((name) => name.startsWith(lower) && name !== lower);
 }
 
 /** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
@@ -1594,12 +1655,20 @@ export function applyActionProposalDiscipline(params: {
     : undefined;
   const droppedText = persona && droppedComponents.length ? describeDroppedComponents(droppedComponents) : "";
   const extraBlocks = persona ? extracted.personaBlocksDropped ?? 0 : 0;
-  // A skill or persona block on a chat that can't propose one (a non-owner's turn, or a scoped one) is taken
-  // out and nothing is recorded, as before; the reply now says so rather than dropping it unsaid.
-  const notFromThisChat = (!params.allowSkill && Boolean(extracted.skill || extracted.skillProposalError))
-    || (!params.allowPersona && Boolean(extracted.persona || extracted.personaProposalError));
+  // A skill or persona block on a chat that can't propose that kind (a non-owner's turn: neither; an owner's App
+  // Engine run: no persona) is taken out and nothing is recorded for it, as before; the reply now says so, per
+  // kind refused, rather than dropping it unsaid.
+  const skillRefusedHere = !params.allowSkill && Boolean(extracted.skill || extracted.skillProposalError);
+  const personaRefusedHere = !params.allowPersona && Boolean(extracted.persona || extracted.personaProposalError);
+  const notFromThisChat = skillRefusedHere && personaRefusedHere
+    ? PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+    : skillRefusedHere
+      ? SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+      : personaRefusedHere
+        ? PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+        : "";
   const cappedNote = [
-    notFromThisChat ? PROPOSALS_NOT_FROM_THIS_CHAT_NOTE : "",
+    notFromThisChat,
     capped
       ? PERSONA_CAPPED_NOTE
       : refused

@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# Stopped-proposal smoke: a reply that is stopped, or broken off, while proposal text was held back from the
-# stream says so, and a proposal block on a chat that can't propose one is said too, never dropped unsaid.
+# Stopped-proposal smoke: a reply that is stopped (the client went away, or the turn was aborted) while it had
+# proposal text says so, and a proposal block on a chat that can't propose that kind is said too, never dropped
+# unsaid. A reply whose last model call broke off, after the turn finished, is decided as usual.
 #   - a streamed turn stopped mid-block (a skill block written on its text's line, the client gone): the
 #     stored reply is the shown text, then STOPPED_PROPOSAL_NOTE; nothing is put up for approval
-#   - a completed block, then more text, then the stop: the same note (the block was hidden, and a stopped
-#     reply is never put up for approval)
-#   - a stop after a proposal example shown as written (a quote), or after plain prose: no note
+#   - a completed block, then more text, then the stop: the same note (a stopped reply is never put up for
+#     approval); a stop before any text was shown, in a block: the note alone
+#   - a stop while a fence name is still being written ("```mindstone-ski", held): the status and the note
+#   - a stop after a proposal example shown as written (a quote), or after plain prose: no note; a stop while
+#     an example (a quote, an open code block) is still being written: no note, and "Still writing…"
+#   - a stop after a block read fail safe: the note
+#   - a turn aborted through POST /chat/abort mid-block (nothing stores its reply): the stream ends with the
+#     note, then the stopped line
 #   - a turn that isn't stopped, with a complete skill block: recorded, the approvals line, no stop note
 #     (the path before this change, unchanged)
 #   - a hold over a second on proposal text: one "reply_held" status, "Writing a proposal for your
-#     approval…"; a hold on a bare fence line (no proposal text): "Still writing…"
+#     approval…"; a hold on a bare fence line (no proposal text): "Still writing…"; a shown line that
+#     mentions a fence name and ends in a space, then a pause: no status
 #   - a reply whose last model call breaks off mid-block: the stream shows what the stored reply decided (its
-#     refusal note), then the stopped line; nothing is put up for approval
-#   - a stop while a proposal example (a quote, an open code block) is still being written: no note, and
-#     the hold says "Still writing…"; a stop after a block read fail safe: the note
-#   - a non-owner's turn with a skill block, one with a persona block, and a streamed one: the reply ends
-#     with PROPOSALS_NOT_FROM_THIS_CHAT_NOTE and nothing is recorded; an owner's turn has no such note
+#     refusal note), then the stopped line; after a complete block: recorded, the approvals line
+#   - a non-owner's turn with a skill block, a persona block, both, and a streamed one: the note for the
+#     kind(s) refused, nothing recorded; an owner's turn has no such note; an owner's App Engine run (a skill
+#     can be proposed, a persona can't): the persona note for a persona block, a skill block recorded
 # A stub OpenAI-compatible provider on base+128 writes each reply in timed pieces; the gateway is on base+127.
 # Synthetic text only.
 set -euo pipefail
@@ -90,6 +96,17 @@ const plans = {
   // Whole replies at once, for the non-owner and owner turns.
   "skill block": [[intro + " " + B + "mindstone-skill-proposal " + skill + "\n" + B + "\n\nThat is it.", 0]],
   "persona block": [["Here is the persona:\n\n" + B + "mindstone-persona-proposal\n" + persona + "\n" + B + "\n\nThat is it.", 0]],
+  "both blocks": [[intro + " " + B + "mindstone-skill-proposal " + skill + "\n" + B + "\n\nAnd the persona:\n\n" + B + "mindstone-persona-proposal\n" + persona + "\n" + B + "\n\nThat is it.", 0]],
+  // A slow skill block on its own lines, for a turn aborted through POST /chat/abort.
+  "abort mid block": [["Here it is:\n\n" + B + "mindstone-skill-proposal\n", 0], ...slowly(skill, 6, 120)],
+  // A complete block, then prose, then the model call breaks off: decided as usual (the block is recorded).
+  "break after block": [[intro + " " + B + "mindstone-skill-proposal " + skill + "\n" + B + "\n\n", 0], ...slowly("More words come here.", 4, 60)],
+  // The reply opens with a slow skill block: nothing is shown before the client goes away.
+  "stop before any text": [[B + "mindstone-skill-proposal\n", 0], ...slowly(skill, 6, 120)],
+  // A fence name still being written, held four seconds, then the client goes away.
+  "stop at partial opener": [["Here it is:\n\n" + B + "mindstone-ski", 0], ["", 4000], ["ll-proposal\n" + skill + "\n" + B + "\n", 0]],
+  // A shown line that mentions a fence name and ends in a space, then a pause: nothing is held.
+  "inline mention": [["Use `mindstone-skill-proposal` blocks for that. ", 0], ["", 1500], ["Done.", 0]],
 };
 require("http").createServer((req, res) => {
   let raw = "";
@@ -133,8 +150,10 @@ import path from "node:path";
 const core = await import(process.cwd() + "/packages/mindstone-core/dist/index.js");
 const { ApprovalStore } = core;
 // The approved texts, word for word.
-const STOPPED_PROPOSAL_NOTE = "(The reply was stopped while a proposal was still being written, so nothing was put up for approval.)";
-const PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill and persona proposals can't be made from this chat, so nothing was put up for approval.)";
+const STOPPED_PROPOSAL_NOTE = "(The reply was stopped, so its proposal wasn't put up for approval.)";
+const PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill and persona proposals can't be made from this chat, so neither was put up for approval.)";
+const SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill proposals can't be made from this chat, so the skill wasn't put up for approval.)";
+const PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Persona proposals can't be made from this chat, so the persona wasn't put up for approval.)";
 const failures = [];
 const check = async (name, fn) => {
   try { await fn(); console.log("PASS " + name); } catch (error) { failures.push(name); console.log("FAIL " + name + ": " + (error instanceof Unmet ? "" : "CRASH ") + (error instanceof Error ? error.message : String(error))); }
@@ -142,11 +161,13 @@ const check = async (name, fn) => {
 // An unmet check, as opposed to an exception thrown inside one (a crash, which never counts as a mutant's kill).
 class Unmet extends Error {}
 const ok = (condition, message) => { if (!condition) throw new Unmet(message); };
-await check("core has the two notes, word for word, among the exact notes a model can't write itself", async () => {
-  ok(core.STOPPED_PROPOSAL_NOTE === STOPPED_PROPOSAL_NOTE, "STOPPED_PROPOSAL_NOTE: " + JSON.stringify(core.STOPPED_PROPOSAL_NOTE));
-  ok(core.PROPOSALS_NOT_FROM_THIS_CHAT_NOTE === PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, "PROPOSALS_NOT_FROM_THIS_CHAT_NOTE: " + JSON.stringify(core.PROPOSALS_NOT_FROM_THIS_CHAT_NOTE));
-  const stripped = core.stripGatewayNotes("Words.\n\n" + STOPPED_PROPOSAL_NOTE + "\n\n" + PROPOSALS_NOT_FROM_THIS_CHAT_NOTE);
-  ok(stripped.trim() === "Words.", "a model-written copy is kept: " + JSON.stringify(stripped));
+await check("core has the notes, word for word, among the exact notes a model can't write itself", async () => {
+  const notes = { STOPPED_PROPOSAL_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE };
+  for (const [name, text] of Object.entries(notes)) {
+    ok(core[name] === text, "not word for word: " + name + ": " + JSON.stringify(core[name]));
+    const stripped = core.stripGatewayNotes("Words.\n\n" + text);
+    ok(stripped.trim() === "Words.", "a model-written copy is kept: " + name + ": " + JSON.stringify(stripped));
+  }
 });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const stubLog = () => fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -188,11 +209,12 @@ async function stoppedTurn(conversation, question, seen, waitMs) {
   const response = await request(conversation, question, { stream: true, signal: stop.signal });
   ok(response.status === 200, "status " + response.status);
   let timer;
-  const got = await readStream(response, (text) => { if (text.includes(seen) && !timer) timer = setTimeout(() => stop.abort(), waitMs); return false; }).catch((error) => {
+  const seenNow = typeof seen === "function" ? () => seen(partial) : () => partial.text.includes(seen);
+  const got = await readStream(response, () => { if (seenNow() && !timer) timer = setTimeout(() => stop.abort(), waitMs); return false; }).catch((error) => {
     if (stop.signal.aborted) return partial;
     throw error;
   });
-  ok(timer, "the stream ended before " + JSON.stringify(seen) + " was shown: " + JSON.stringify(got.text));
+  ok(timer, "the stream ended before " + (typeof seen === "function" ? "its cue" : JSON.stringify(seen)) + " was shown: " + JSON.stringify(got.text));
   ok(stop.signal.aborted, "the reply ended before the client left: " + JSON.stringify(got.text));
   const until = Date.now() + 8000;
   while (!stubLog().some((l) => l.asked === question && (l.at === "cut" || l.at === "done"))) { if (Date.now() > until) throw new Error("the provider never saw the stop"); await sleep(50); }
@@ -276,26 +298,90 @@ await check("a reply whose model call breaks off in the middle of a block: the s
   ok(!got.text.includes(STOPPED_PROPOSAL_NOTE), "the stream says nothing was put up, where the stored reply decided: " + JSON.stringify(got.text));
   ok(pendingFor("conv-break").length === 0, "something was put up for approval");
 });
-await check("a non-owner's turn with a skill block, and one with a persona block, and a streamed one: the reply says proposals can't be made from this chat; nothing is recorded", async () => {
-  for (const [conversation, question] of [["conv-user-skill", "skill block"], ["conv-user-persona", "persona block"]]) {
+await check("a reply whose model call breaks off after a complete block: decided as usual (recorded, the approvals line), then the stopped line; no stopped-proposal note", async () => {
+  const got = await readStream(await request("conv-break-after", "break after block", { stream: true }));
+  ok(got.text.includes(core.CONSOLE_APPROVALS_NOTE) && /\[The reply stopped here[^\]]*\]$/.test(got.text.trim()) && !got.text.includes(STOPPED_PROPOSAL_NOTE), "not decided as usual: " + JSON.stringify(got.text));
+  ok(pendingFor("conv-break-after").some((action) => action.kind === "skill_install"), "not decided as usual: the skill wasn't put up for approval");
+});
+await check("a turn stopped before any text was shown, in a skill block: the stored reply is the note alone", async () => {
+  await stoppedTurn("conv-first", "stop before any text", (got) => got.statuses.length > 0, 300);
+  const entry = stored("conv-first").at(-1);
+  ok(entry && entry.metadata?.stopped === true && entry.text === STOPPED_PROPOSAL_NOTE, "not the note alone: " + JSON.stringify(entry?.text));
+  ok(pendingFor("conv-first").length === 0, "something was put up for approval");
+});
+await check("a turn stopped while a fence name is still being written, held a while: it said a proposal was being written, and the stored reply ends with the note", async () => {
+  const got = await stoppedTurn("conv-opener", "stop at partial opener", "Here it is:", 1800);
+  const entry = stored("conv-opener").at(-1);
+  ok(entry && entry.metadata?.stopped === true && entry.text === "Here it is:\n\n" + STOPPED_PROPOSAL_NOTE, "no note after the partial opener: " + JSON.stringify(entry?.text));
+  ok(got.statuses.length === 1 && got.statuses[0].text === "Writing a proposal for your approval\u2026\n", "the statuses: " + JSON.stringify(got.statuses));
+});
+await check("a shown line that mentions a fence name and ends in a space, then a pause: no status (nothing is held)", async () => {
+  const got = await readStream(await request("conv-inline", "inline mention", { stream: true }));
+  ok(got.text.includes("blocks for that.") && got.text.includes("Done."), "control: the reply: " + JSON.stringify(got.text));
+  ok(got.statuses.length === 0, "a status with nothing held: " + JSON.stringify(got.statuses));
+});
+// The session key a conversation's turn runs in, read from its transcript (the user entry is written first).
+async function sessionKeyFor(conversation) {
+  const until = Date.now() + 8000;
+  for (;;) {
+    const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+    walk(process.env.TEMP_RUNTIME + "/mindstone");
+    for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      let e; try { e = JSON.parse(line); } catch { continue; }
+      if (typeof e.sessionKey === "string" && e.sessionKey.includes(conversation)) return e.sessionKey;
+    }
+    if (Date.now() > until) throw new Unmet("no session key found for " + conversation);
+    await sleep(100);
+  }
+}
+await check("a streamed turn aborted (POST /chat/abort) in the middle of a skill block: the stream ends with the note, then the stopped line; nothing is put up for approval", async () => {
+  const response = await request("conv-abort", "abort mid block", { stream: true });
+  ok(response.status === 200, "status " + response.status);
+  const reading = readStream(response);
+  const key = await sessionKeyFor("conv-abort");
+  await sleep(1800);
+  const abort = await fetch(process.env.URL + "/chat/abort", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionKey: key }) });
+  const abortBody = await abort.json().catch(() => ({}));
+  ok(abortBody.aborted === true, "control: the abort found no run: " + abort.status + " " + JSON.stringify(abortBody));
+  const got = await reading;
+  ok(got.text.includes("Here it is:") && !got.text.includes("mindstone-skill-proposal"), "control: the stream: " + JSON.stringify(got.text));
+  ok(got.text.includes("Here it is:\n\n" + STOPPED_PROPOSAL_NOTE + "\n\n[The reply stopped here"), "no note before the stopped line: " + JSON.stringify(got.text));
+  ok(pendingFor("conv-abort").length === 0, "something was put up for approval");
+});
+await check("a non-owner's turn with a skill block, one with a persona block, one with both, and a streamed one: the reply says that kind can't be made from this chat; nothing is recorded", async () => {
+  for (const [conversation, question, note] of [["conv-user-skill", "skill block", SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE], ["conv-user-persona", "persona block", PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE], ["conv-user-both", "both blocks", PROPOSALS_NOT_FROM_THIS_CHAT_NOTE]]) {
     const response = await request(conversation, question, { role: "user", user: "smoke-user" });
     const body = await response.json();
     ok(response.status === 200, conversation + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
     const reply = body.choices[0].message.content;
-    ok(reply.endsWith(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && reply.includes("That is it.") && !reply.includes("-proposal"), conversation + ": " + JSON.stringify(reply));
+    ok(reply.endsWith(note) && reply.includes("That is it.") && !reply.includes("-proposal"), "wrong note: " + conversation + ": " + JSON.stringify(reply));
     ok(pendingFor(conversation).length === 0, conversation + ": something was put up for approval");
   }
   // Streamed, the block is held back and the end of the stream carries the note.
   const streamed = await readStream(await request("conv-user-stream", "skill block", { role: "user", user: "smoke-user", stream: true }));
-  ok(streamed.text.endsWith(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && streamed.text.includes("That is it.") && !streamed.text.includes("-proposal"), "streamed: " + JSON.stringify(streamed.text));
+  ok(streamed.text.endsWith(SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && streamed.text.includes("That is it.") && !streamed.text.includes("-proposal"), "wrong note: streamed: " + JSON.stringify(streamed.text));
   ok(pendingFor("conv-user-stream").length === 0, "streamed: something was put up for approval");
 });
 await check("an owner's turn with the same skill block: recorded, and no can't-be-made note", async () => {
   const response = await request("conv-owner-skill", "skill block");
   const body = await response.json();
   const reply = body.choices[0].message.content;
-  ok(!reply.includes(PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && reply.endsWith(core.CONSOLE_APPROVALS_NOTE), "the reply: " + JSON.stringify(reply));
+  ok(!/can't be made from this chat/.test(reply) && reply.endsWith(core.CONSOLE_APPROVALS_NOTE), "a note on the owner's turn: " + JSON.stringify(reply));
   ok(pendingFor("conv-owner-skill").some((action) => action.kind === "skill_install"), "the skill wasn't put up for approval");
+});
+await check("an owner's App Engine run (POST /agents/default/runs, where a skill can be proposed and a persona can't): a persona block gets the persona note; a skill block is recorded with no note", async () => {
+  const run = async (input) => {
+    const response = await fetch(process.env.URL + "/agents/default/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input }) });
+    const body = await response.json();
+    ok(response.status === 200, "control: status " + response.status + " " + JSON.stringify(body).slice(0, 300));
+    return { text: body.entry?.text ?? "", sessionKey: body.sessionKey };
+  };
+  const persona = await run("persona block");
+  ok(persona.text.endsWith(PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) && !persona.text.includes("-proposal"), "wrong note: persona: " + JSON.stringify(persona.text));
+  const before = new ApprovalStore().pending().length;
+  const skill = await run("skill block");
+  ok(!/can't be made from this chat/.test(skill.text), "a note on the skill: " + JSON.stringify(skill.text));
+  ok(new ApprovalStore().pending().length > before, "the skill wasn't put up for approval");
 });
 
 if (failures.length) { console.log("Stopped-proposal smoke failed: " + failures.length + " check(s): " + failures.join("; ")); process.exit(1); }

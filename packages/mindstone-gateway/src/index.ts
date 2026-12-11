@@ -9932,6 +9932,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
+    // When this turn began: an approval this session recorded since then is this turn's (failStream's note).
+    const turnStartedAt = new Date().toISOString();
+    const recordedApprovalThisTurn = (): boolean => {
+      try {
+        return new ApprovalStore().pending().some((action) => action.sessionKey === sessionKey && (action.createdAt ?? "") >= turnStartedAt);
+      } catch {
+        // Unreadable: never claim that nothing was put up.
+        return true;
+      }
+    };
     // `stored`: the stored reply, when the route ran the proposal discipline on it (it finished, but its last
     // model call broke off); undefined when nothing stored the reply.
     const failStream = (failure?: unknown, stored?: string): void => {
@@ -9943,8 +9953,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         const rest = shown.finish(stored);
         live!.write(rest);
         wrote ||= rest !== "";
-      } else if (heldProposal) {
-        // Nothing stored the reply, so nothing in it was put up for approval: said, not left unsaid.
+      } else if (heldProposal && !recordedApprovalThisTurn()) {
+        // Nothing stored the reply (the turn was aborted, or failed after streaming), so its proposal wasn't put up
+        // for approval: said, not left unsaid. Not when this turn recorded an approval before it failed (a fault
+        // after the discipline ran): the line would be false there.
         live!.write(`${wrote ? "\n\n" : ""}${STOPPED_PROPOSAL_NOTE}`);
         wrote = true;
       }
