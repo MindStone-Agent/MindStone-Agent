@@ -9,7 +9,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agent-routes-mutation.XXXXXX")"
-trap 'rm -rf "${WORK}"' EXIT
+# The exit status survives the trap: macOS bash 3.2 exits 0 after an unbound-variable error in a script with an EXIT
+# trap (and $? reads 0 inside it), so a run that didn't reach its end is a failure here unless it exited non-zero itself.
+trap 'status=$?; rm -rf "${WORK}"; if [[ "${status}" -eq 0 && "${REACHED_END:-}" != "1" ]]; then echo "User agent routes mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 cd "${PROJECT_ROOT}"
 echo "== User agent routes mutation check =="
 
@@ -50,10 +52,11 @@ run_smoke() {
 # - the `claimsUserAgent(id) ?` guard and `|| !owned.record` on each agent route: turnAgentStore gives a User agent's
 #   store only with its record, and any other id has no record, so each is behind the other (U2, U3, U19, U19b, W1).
 # - the PATCH's IDENTITY.md write turned into a refusal when it fails: no write fails in this smoke.
-# - the recall index, re-embed and use check jobs inside inLiveStore: they run at once after a reply, before a removal
-#   can be sent, so a queued one isn't reachable here; they use the same wrapper as learning, which R3 to R5 mutate.
-# - the working note job inside inLiveStore: the stub's decisions keep nothing, so the note writes nothing a removal
-#   could race; learning (R4) is the job that writes after a reply here.
+# - the re-embed job inside inLiveStore: it runs only when an embedding provider is set and the agent has chunks from
+#   another embedding model (createMemoryEmbeddingProvider returns none here: this smoke sets no embedder, so
+#   queueMemoryReembed returns before any write); it uses the same wrapper as the four jobs H5 to H8 mutate.
+# - holdStoreFor's own check that the store is still live: a turn's owner check (turnAgentStore) reads the same index
+#   just before it, in the same tick, so a turn can't reach the hold for an agent already marked removed.
 # - the route's mapping of the writer's `record_invalid` to a 422: the model choices already keep to the same rule (U37),
 #   so the route never sends such a model to the writer; U38 tests the writer's own refusal.
 # - the approved memory folder's realpath check: each folder on the way is refused when it is a link (U20), so the
@@ -80,7 +83,7 @@ U19f a decision finds any proposal|packages/mindstone-gateway/src/user-api.ts|  
 W1 the routes are given a store resolver with no owner check|packages/mindstone-gateway/src/index.ts|    agentStore: turnAgentStore,|    agentStore: (agentId, config) => { const r = tryPathsForAgent(agentId, { config }); return r.ok ? { ...r, record: userAgentRecord(r.paths.dataDir, agentId) } : r; },|FAIL GR2: User 2 renaming User 1's agent
 U18 the 404 body says the agent exists|packages/mindstone-gateway/src/user-api.ts|    deps.sendJson(res, 404, deps.agentUnavailableBody);|    deps.sendJson(res, 404, readUserAgentIndex(paths.dataDir).agents.some((agent) => agent.id === agentId) ? { ...Object(deps.agentUnavailableBody), exists: true } : deps.agentUnavailableBody);|FAIL GR2: User 2 renaming User 1's agent
 U4 the owner taken from the body|packages/mindstone-gateway/src/user-api.ts|      created = createUserAgent(paths.dataDir, {\n        ownerKey,|      created = createUserAgent(paths.dataDir, {\n        ownerKey: typeof body.ownerKey === "string" ? body.ownerKey : ownerKey,|FAIL GR2: an owner key in the body was used
-U5 the cap dropped|packages/mindstone-core/src/paths/user-agent-index.ts|    if (owned.length >= input.maxPerOwner) return|    if (false) return|FAIL GR3: a sixth agent
+U5 the cap dropped|packages/mindstone-core/src/paths/user-agent-index.ts|    if (count >= input.maxPerOwner) return|    if (false) return|FAIL GR3: a sixth agent
 U5b the cap not read from the config|packages/mindstone-gateway/src/user-api.ts|        maxPerOwner: maxAgentsPerUser(config),|        maxPerOwner: 5,|FAIL GR3: multiUser.maxAgentsPerUser 2
 U5c the cap setting ignored|packages/mindstone-core/src/paths/user-agent-index.ts|  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_AGENTS_PER_USER_LIMIT ? value : DEFAULT_MAX_AGENTS_PER_USER;|  return DEFAULT_MAX_AGENTS_PER_USER;|FAIL UR4: the cap
 U5d the cap setting not validated|packages/mindstone-core/src/wizard/config.ts|    if (maxAgents !== undefined && (|    if (process.env.NEVER_MUT === "1" && (|FAIL UR4: multiUser.maxAgentsPerUser
@@ -116,8 +119,8 @@ U27 a PATCH with nothing to change|packages/mindstone-gateway/src/user-api.ts|  
 U15 an agent removed while it answers|packages/mindstone-gateway/src/user-api.ts|    if (deps.storeBusy(id)) return refuse(409,|    if (false) return refuse(409,|FAIL GR6: removing an agent while it answers
 U15b the running check asks by session key|packages/mindstone-gateway/src/index.ts|    storeBusy: (storeKey) => runManager.listActive(undefined, storeKey).length > 0,|    storeBusy: (storeKey) => runManager.listActive(storeKey).length > 0,|FAIL GR6: removing an agent while it answers
 U31 IDENTITY.md not rewritten on a purpose change|packages/mindstone-gateway/src/user-api.ts|        if (fields.includes("name") {PIPE}{PIPE} fields.includes("purpose")) {|        if (fields.includes("name")) {|FAIL GR1: a purpose change did not reach IDENTITY.md
-U32 the entry kept once the removal finished|packages/mindstone-gateway/src/user-api.ts|          return { result: undefined, write: true };|          return { result: undefined, write: false };|FAIL GR1: Writer's folder or record
-U33 the folder kept on removal|packages/mindstone-gateway/src/user-api.ts|        removeUserAgentFolder(paths.dataDir, agentId);|        void agentId;|FAIL GR1: removing Writer
+U32 the entry kept once the removal finished|packages/mindstone-gateway/src/user-api.ts|    return { result: undefined, write: true };|    return { result: undefined, write: false };|FAIL GR1: Writer's folder or record
+U33 the folder kept on removal|packages/mindstone-gateway/src/user-api.ts|    removeUserAgentFolder(dataDir, agentId);\n  } catch {|    void agentId;\n  } catch {|FAIL GR1: removing Writer
 U33b a removal follows a link in the agent's place|packages/mindstone-core/src/paths/user-agent-index.ts|  if (!stat.isDirectory()) {\n    unlinkSync(agentRoot);\n    return true;\n  }|  if (!stat.isDirectory()) return false;|FAIL UR2: removing an agent folder that is a link
 U33c a removal takes a folder of another case|packages/mindstone-core/src/paths/user-agent-index.ts|    if (realpathSync.native(agentRoot) !== join(realpathSync.native(agentsDir), id)) return false;\n  } catch {\n    return false;\n  }\n  rmSync|    if (process.env.NEVER_MUT === "1") return false;\n  } catch {\n    return false;\n  }\n  rmSync|FAIL UR2: removing an agent folder removed a folder of another case
 U12 a new id may be a config agent id|packages/mindstone-core/src/paths/user-agent-index.ts|  if (configAgentIds.some((key) => key.toLowerCase() === id)) return false;|  if (false) return false;|FAIL UR2: a new id took one already in use
@@ -148,7 +151,7 @@ U38 the writer writes a record its reader drops|packages/mindstone-core/src/path
 U5e the cap's upper limit ignored|packages/mindstone-core/src/paths/user-agent-index.ts|value >= 1 && value <= MAX_AGENTS_PER_USER_LIMIT ? value|value >= 1 ? value|FAIL UR4: the cap's upper limit
 U29d an index past 8 MiB read|packages/mindstone-core/src/paths/user-agent-index.ts|      if (total > INDEX_MAX_BYTES) throw|      if (false) throw|FAIL UR1: an index past 8 MiB was read
 U33d a removal takes an id that isn't a User agent's|packages/mindstone-core/src/paths/user-agent-index.ts|  if (!USER_AGENT_ID.test(id)) return false;|  if (process.env.NEVER_MUT === "1") return false;|FAIL UR2: removing an agent folder took a folder that isn't
-U33e a folder that can't be removed is a 500|packages/mindstone-gateway/src/user-api.ts|      try {\n        // Only its own folder, after the owner check: a link in its place is removed as a link; a folder that isn't where its id says is left.\n        removeUserAgentFolder(paths.dataDir, agentId);\n      } catch {\n        // Left for the retry (and the doctor names it).\n      }|      removeUserAgentFolder(paths.dataDir, agentId);|FAIL GR6c: a removal whose folder can't be removed
+U33e a folder that can't be removed is a 500|packages/mindstone-gateway/src/user-api.ts|  try {\n    removeUserAgentFolder(dataDir, agentId);\n  } catch {\n    // Left for the retry (and the doctor names it).\n  }|  removeUserAgentFolder(dataDir, agentId);|FAIL GR6c: a removal whose folder can't be removed
 U19g an install proposal visible to a User agent's owner|packages/mindstone-core/src/channels/approval-actions.ts|  if (action.ownerKey === undefined) return ownerKey === undefined {PIPE}{PIPE} !ownerKey.startsWith("console:");|  if (action.ownerKey === undefined) return true;|FAIL UR5: an install proposal is visible
 U42 the list shows an agent a turn can't use|packages/mindstone-gateway/src/user-api.ts|    .filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok)|    .filter((agent) => callerOwns(caller, agent))|FAIL GR9b: an agent whose folder is a link was listed
 U41 the doctor doesn't name a folder with no record|packages/mindstone-core/src/doctor/doctor.ts|      if (unlisted.length) check(|      if (false) check(|FAIL GR11: the doctor
@@ -156,8 +159,8 @@ R1 a removal doesn't mark the record removed first|packages/mindstone-gateway/sr
 R2 a removal doesn't wait for work running in the store|packages/mindstone-gateway/src/user-api.ts|    const drained = await deps.drainStore(agentId, REMOVAL_DRAIN_MS);|    const drained = true;|FAIL GR6b: background work running at the removal
 R3 work in a removed store still runs|packages/mindstone-gateway/src/store-work.ts|  return userAgentRecord(paths.dataDir, agent.agentId) !== undefined;|  return true;|FAIL GR6b: background work queued before the removal
 R4 learning runs outside its store's check|packages/mindstone-gateway/src/memory-learning.ts|        await (this.#deps.inStore ? this.#deps.inStore(turn.paths, run) : run()); // learning job|        await run(); // learning job|FAIL GR6b: background work queued before the removal
-R5 learning work not counted as running in its store|packages/mindstone-gateway/src/store-work.ts|  inFlight.set(key, (inFlight.get(key) ?? 0) + 1);|  inFlight.set(key, inFlight.get(key) ?? 0);|FAIL GR6b: background work running at the removal
-R6 pending proposals left with a removed agent|packages/mindstone-gateway/src/user-api.ts|      if (action.status !== "pending" {PIPE}{PIPE} action.ownerKey !== ownerKey {PIPE}{PIPE} action.agentId !== agentId) continue;|      if (true) continue;|FAIL GR6c: a removed agent's pending proposal was not withdrawn
+R5 learning work not counted as running in its store|packages/mindstone-gateway/src/store-work.ts|  const key = paths ? agentStoreKey(paths) : "default";\n  inFlight.set(key, (inFlight.get(key) ?? 0) + 1);|  const key = paths ? agentStoreKey(paths) : "default";\n  inFlight.set(key, inFlight.get(key) ?? 0);|FAIL GR6b: background work running at the removal
+R6 pending proposals left with a removed agent|packages/mindstone-gateway/src/user-api.ts|    if (action.status !== "pending" {PIPE}{PIPE} action.ownerKey !== ownerKey {PIPE}{PIPE} action.agentId !== agentId) continue;|    if (true) continue;|FAIL GR6c: a removed agent's pending proposal was not withdrawn
 R7 another User finishes someone's removal|packages/mindstone-gateway/src/user-api.ts|.removing.some((entry) => entry.id === id && entry.ownerKey === ownerKey);|.removing.some((entry) => entry.id === id);|FAIL GR6c: another User finishing someone's removal
 R8 the owner's retry doesn't finish a removal|packages/mindstone-gateway/src/user-api.ts|      if (!unfinished) return notFound(id);\n      return finishRemoval(id);|      return notFound(id);|FAIL GR6c: the owner's retry did not finish the removal
 N4a the list routes answer 405 without a sentence|packages/mindstone-gateway/src/user-api.ts|return refuse(405, { error: route === "/user/agents" ? "This route takes GET or POST." : "This route takes GET.", code: "method_not_allowed" });|return deps.sendJson(res, 405, { ok: false, error: "GET or POST" });|FAIL GR2: PUT on the agents list
@@ -165,6 +168,21 @@ N4b an agent route answers 405 without a sentence|packages/mindstone-gateway/src
 N4c an approvals route answers 405 without a sentence|packages/mindstone-gateway/src/user-api.ts|  if (approvals) return refuse(405, { error: approvalId ? "This route takes POST." : "This route takes GET.", code: "method_not_allowed" }, id);|  if (approvals) return deps.sendJson(res, 405, { ok: false, error: approvalId ? "POST" : "GET" });|FAIL GR2: GET on a decision
 N4d force as text refused without a sentence|packages/mindstone-gateway/src/user-api.ts|return refuse(400, { error: "Force is true or false.", code: "force_invalid", field: "force" }, id);|return refuse(400, { error: "force must be true or false", code: "invalid" }, id);|FAIL GR2: an approve with force as text
 N4e a bad note refused without a sentence|packages/mindstone-gateway/src/user-api.ts|return refuse(400, { error: "A note is text of at most 2000 characters.", code: "note_invalid", field: "note" }, id);|return refuse(400, { error: "note must be text of at most 2000 characters", code: "invalid" }, id);|FAIL GR2: a reject with a note that isn't text
+H1 a chat completions turn doesn't hold its store|packages/mindstone-gateway/src/index.ts|      if (!holdStoreFor(req, store.paths)) { // hold openai chat completions|      if (process.env.NEVER_MUT === "1" && !holdStoreFor(req, store.paths)) { // hold openai chat completions|FAIL GR6d: a chat completions turn past its owner check
+H2 a responses turn doesn't hold its store|packages/mindstone-gateway/src/index.ts|      if (!holdStoreFor(req, store.paths)) { // hold openai responses|      if (process.env.NEVER_MUT === "1" && !holdStoreFor(req, store.paths)) { // hold openai responses|FAIL GR6d: a responses turn past its owner check
+H3 a turn's hold never let go|packages/mindstone-gateway/src/index.ts|    }).finally(() => releaseHolds(req));|    }).finally(() => undefined);|FAIL GR6: removing it afterwards
+H4 a removal withdraws proposals before the turns end|packages/mindstone-gateway/src/user-api.ts|      const drained = await deps.drainStore(agentId, REMOVAL_DRAIN_MS);\n      const withdrawn = await withdrawProposals(agentId, ownerKey, deps.withWriteLock);|      const withdrawn = await withdrawProposals(agentId, ownerKey, deps.withWriteLock);\n      const drained = await deps.drainStore(agentId, REMOVAL_DRAIN_MS);|FAIL GR6d: a proposal from a turn that ended after the removal
+H5 the recall index job outside its store's check|packages/mindstone-gateway/src/index.ts|inLiveStore(paths, async () => { // recall index job|inLiveStore(undefined, async () => { // recall index job|FAIL GR6g: a recall index job wrote into a removed agent's folder
+H7 the use check job outside its store's check|packages/mindstone-gateway/src/experiential-weighting.ts|        await (this.#deps.inStore ? this.#deps.inStore(this.#pathsOf(turn), run) : run()); // use check job|        await run(); // use check job|FAIL GR6f: the use check's job wrote into a removed agent's folder
+H8 the working note job outside its store's check|packages/mindstone-gateway/src/working-note.ts|        await (this.#deps.inStore ? this.#deps.inStore(this.#pathsOf(job), run) : run()); // working note job|        await run(); // working note job|FAIL GR6e: the working note's job wrote into a removed agent's folder
+S1 an unfinished removal not listed for its owner|packages/mindstone-gateway/src/user-api.ts|    const removing = readUserAgentIndex(paths.dataDir).removing.filter((entry) => entry.ownerKey === ownerKey).map(|    const removing = readUserAgentIndex(paths.dataDir).removing.filter((entry) => entry.ownerKey === "nobody").map(|FAIL GR6c: an unfinished removal is not listed for its owner
+S1b someone else's unfinished removal listed|packages/mindstone-gateway/src/user-api.ts|    const removing = readUserAgentIndex(paths.dataDir).removing.filter((entry) => entry.ownerKey === ownerKey).map(|    const removing = readUserAgentIndex(paths.dataDir).removing.filter((entry) => entry.ownerKey !== "nobody").map(|FAIL GR6c: another User's listing shows someone's unfinished removal
+S2 an unfinished removal not counted at create|packages/mindstone-core/src/paths/user-agent-index.ts|    const count = owned.length + draft.removing.filter((entry) => entry.ownerKey === input.ownerKey).length;|    const count = owned.length;|FAIL GR6c: an unfinished removal doesn't count toward the cap
+S2b an unfinished removal not counted in the options|packages/mindstone-gateway/src/user-api.ts|    const count = index.agents.filter((agent) => agent.ownerKey === ownerKey).length + index.removing.filter((entry) => entry.ownerKey === ownerKey).length;|    const count = index.agents.filter((agent) => agent.ownerKey === ownerKey).length;|FAIL GR6c: the options don't count an unfinished removal
+S3 unfinished removals not finished at start|packages/mindstone-gateway/src/index.ts|  if (multiUserEnabled(loadGatewayConfig().config)) finishRemovalsAtStart(|  if (process.env.NEVER_MUT === "1") finishRemovalsAtStart(|FAIL GR12b: a restart did not finish an unfinished removal
+S3b the start keeps the folder|packages/mindstone-gateway/src/user-api.ts|          finished = removeFolderAndEntry(dataDir, entry.id);|          finished = false;|FAIL GR12b: a restart did not finish an unfinished removal
+D2 the doctor passes with the test turn pause set|packages/mindstone-core/src/doctor/doctor.ts|    if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(|    if (false) check(|FAIL GR11: the doctor doesn't fail while the test turn pause is set
+N3b a failed IDENTITY.md write reported as an unsafe folder|packages/mindstone-gateway/src/user-api.ts|    if (error instanceof UserAgentStoreError && error.code === "identity_unwritable") return refuse(503,|    if (false) return refuse(503,|FAIL GR4b: a failed IDENTITY.md write
 EOT
 
 # The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has
@@ -185,13 +203,14 @@ dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); pri
 [[ -z "${dupes}" ]] || { echo "SWEEP: mutant names used twice: ${dupes}"; sweep_bad=$((sweep_bad + 1)); }
 [[ ${sweep_bad} -eq 0 ]] || { echo "User agent routes mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
 echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
-[[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]] && exit 0
+if [[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]]; then REACHED_END=1; exit 0; fi
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
 killed=0
+ran=0
 survived=()
 broken=()
 wrong=()
@@ -199,6 +218,7 @@ while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
   if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
@@ -237,6 +257,8 @@ PY
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
@@ -244,4 +266,5 @@ if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; the
   echo "User agent routes mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} killed by another check."
   exit 1
 fi
+REACHED_END=1
 echo "User agent routes mutation check passed: all ${killed} mutants killed."

@@ -286,6 +286,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       const unlisted = unlistedUserAgentFolders(paths.dataDir, new Set(index.agents.map((agent) => agent.id)));
       if (unlisted.length) check(checks, "warn", "multiUser.unlistedFolders", `${unlisted.length} folder(s) under the agents folder have a User agent's id but no agent in the index (left by a removal); remove them on the gateway host once nothing needs them`, unlisted.join(", "));
     }
+    // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.
+    if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(checks, "fail", "multiUser.testTurnPause", "MINDSTONE_TEST_TURN_PAUSE_FILE is set: a test setting that pauses Users' agents' turns; unset it on the gateway host");
     // Who a request is for is read from headers the Console forwards, and they aren't signed yet (#394): any holder of
     // the service token can name any user. Users' agents must not be released before that is fixed.
     if (on) check(checks, "warn", "multiUser.identityUnsigned", "Users' agents are on, but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");

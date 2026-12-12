@@ -83,8 +83,8 @@ import {
   userAgentSessionKey,
   type TurnCaller,
 } from "./user-agents.js";
-import { handleUserRequest, type UserApiDeps } from "./user-api.js";
-import { drainStoreWork, inLiveStore } from "./store-work.js";
+import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
+import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -9909,6 +9909,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
     }
+    // A User agent's store is held until this request ends (#391 part b): a removal waits for this turn, and one that
+    // already marked the agent removed gives the same 404.
+    if (isUserAgentStore(store.paths)) {
+      if (!holdStoreFor(req, store.paths)) { // hold openai responses
+        sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+        return;
+      }
+      await testTurnPause();
+    }
     // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
     // answered in words, with nothing stored and no model asked.
     const responsesModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
@@ -10078,6 +10087,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (!store.ok) { // openai chat completions
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
+    }
+    // A User agent's store is held until this request ends (#391 part b): a removal waits for this turn, and one that
+    // already marked the agent removed gives the same 404.
+    if (isUserAgentStore(store.paths)) {
+      if (!holdStoreFor(req, store.paths)) { // hold openai chat completions
+        sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+        return;
+      }
+      await testTurnPause();
     }
     // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
     // answered in words, with nothing stored and no model asked.
@@ -11382,7 +11400,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     const forwarded = forwardedUser(req);
     void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
-    });
+    }).finally(() => releaseHolds(req));
   });
   server.on("upgrade", (req, socket) => {
     handleGatewayUpgrade(req, socket as Socket);
@@ -11397,6 +11415,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   recordGatewayStart(runtimePathsFromEnv());
   // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
   if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+  // Removals of User agents a previous run of the gateway couldn't finish (#391 part b): no work holds their stores now.
+  if (multiUserEnabled(loadGatewayConfig().config)) finishRemovalsAtStart(runtimePathsFromEnv().dataDir, (dataDir, event) => appendAdminAudit(dataDir, event));
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

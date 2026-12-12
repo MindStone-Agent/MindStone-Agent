@@ -233,6 +233,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   };
   /** An index or folder write that couldn't be made safely, or the index lock that couldn't be had: readable, never a host path. */
   const storeFailed = (error: unknown, agentId?: string): void => {
+    if (error instanceof UserAgentStoreError && error.code === "identity_unwritable") return refuse(503, { error: "This agent's files can't be changed right now. Ask your administrator to check the gateway host.", code: "agent_files_unavailable" }, agentId);
     if (error instanceof UserAgentStoreError) return refuse(503, { error: "Your agents can't be changed right now: the agents folder on the gateway host isn't as expected. Ask your administrator to check it.", code: "agents_unavailable" }, agentId);
     if (error instanceof Error && /is locked$/.test(error.message)) return refuse(503, { error: "Another change to the agents is in progress. Try again in a moment.", code: "busy" }, agentId);
     throw error;
@@ -244,42 +245,32 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
    * agent stays removed for everyone and the answer says to send the removal again.
    */
   const finishRemoval = async (agentId: string): Promise<void> => {
-    const store = new ApprovalStore();
-    let withdrawn = 0;
-    for (const action of store.list()) {
-      // Every pending proposal of this agent's (whatever its kind), its owner's.
-      if (action.status !== "pending" || action.ownerKey !== ownerKey || action.agentId !== agentId) continue;
-      try {
-        await deps.withWriteLock(() => rejectProposedAction(store, action.id, { decidedBy: "system:agent-removed", note: "its agent was removed", ownerKey }));
-        withdrawn += 1;
-      } catch {
-        // Decided meanwhile: nothing left to withdraw.
-      }
+    // One removal of an agent at a time: a second request for the same agent waits for the first's outcome.
+    const running = removalsRunning.get(agentId);
+    if (running) {
+      const finished = await running;
+      audit({ action: "user_agent_removed", agentId, finished, joined: true });
+      return finished ? deps.sendJson(res, 200, { ok: true, removed: agentId }) : deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: REMOVAL_UNFINISHED_TEXT });
     }
-    const drained = await deps.drainStore(agentId, REMOVAL_DRAIN_MS);
-    let folderGone = false;
-    if (drained) {
-      try {
-        // Only its own folder, after the owner check: a link in its place is removed as a link; a folder that isn't where its id says is left.
-        removeUserAgentFolder(paths.dataDir, agentId);
-      } catch {
-        // Left for the retry (and the doctor names it).
-      }
-      folderGone = !existsSync(join(paths.dataDir, "agents", agentId)) && !lstatQuiet(join(paths.dataDir, "agents", agentId));
+    const work = (async () => {
+      // The turns and background jobs already holding its store are waited for first; anything that starts now finds it gone.
+      const drained = await deps.drainStore(agentId, REMOVAL_DRAIN_MS);
+      const withdrawn = await withdrawProposals(agentId, ownerKey, deps.withWriteLock);
+      if (!drained) return { finished: false, withdrawn };
+      return { finished: removeFolderAndEntry(paths.dataDir, agentId), withdrawn };
+    })();
+    removalsRunning.set(agentId, work.then((outcome) => outcome.finished));
+    let outcome: { finished: boolean; withdrawn: number };
+    try {
+      outcome = await work;
+    } catch (error) {
+      return storeFailed(error, agentId);
+    } finally {
+      removalsRunning.delete(agentId);
     }
-    if (folderGone) {
-      try {
-        updateUserAgentIndex(paths.dataDir, (draft) => {
-          draft.entries = draft.entries.filter((entry) => (entry as { id?: unknown } | null)?.id !== agentId);
-          return { result: undefined, write: true };
-        });
-      } catch (error) {
-        return storeFailed(error, agentId);
-      }
-    }
-    audit({ action: "user_agent_removed", agentId, finished: folderGone, withdrawn });
-    if (!folderGone) {
-      deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: "The agent is removed, but its files couldn't all be removed yet. Send the removal again to finish it." });
+    audit({ action: "user_agent_removed", agentId, finished: outcome.finished, withdrawn: outcome.withdrawn });
+    if (!outcome.finished) {
+      deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: REMOVAL_UNFINISHED_TEXT });
       return;
     }
     deps.sendJson(res, 200, { ok: true, removed: agentId });
@@ -288,7 +279,9 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
 
   if (route === "/user/agents" && req.method === "GET") {
     const details = await deps.modelDetails(config);
-    deps.sendJson(res, 200, { ok: true, agents: ownedAgents(config, caller, paths.dataDir).map((agent) => viewOf(agent, details)) });
+    // The caller's removals that haven't finished, so they can be finished (DELETE again) after a reload.
+    const removing = readUserAgentIndex(paths.dataDir).removing.filter((entry) => entry.ownerKey === ownerKey).map((entry) => ({ id: entry.id, name: entry.name, status: "removing" as const }));
+    deps.sendJson(res, 200, { ok: true, agents: ownedAgents(config, caller, paths.dataDir).map((agent) => viewOf(agent, details)), removing });
     return;
   }
 
@@ -296,7 +289,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     const choices = await userModelChoices(config, installModelAllowlist(config), (model) => deps.modelAvailable(config, model));
     const details = await deps.modelDetails(config);
     const max = maxAgentsPerUser(config);
-    const count = readUserAgentIndex(paths.dataDir).agents.filter((agent) => agent.ownerKey === ownerKey).length;
+    const index = readUserAgentIndex(paths.dataDir);
+    const count = index.agents.filter((agent) => agent.ownerKey === ownerKey).length + index.removing.filter((entry) => entry.ownerKey === ownerKey).length;
     const remaining = Math.max(0, max - count);
     const models = choices.ok ? choices.models.map((id) => ({ id, provider: details.get(id)?.provider ?? id.split("/")[0]!, ...(details.get(id)?.contextWindowTokens ? { contextWindowTokens: details.get(id)!.contextWindowTokens } : {}) })) : [];
     const defaultModel = config?.routing?.defaultModel;
@@ -398,7 +392,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           try {
             writeUserAgentIdentity(owned.paths.agentRoot, name, description);
           } catch {
-            throw new UserAgentStoreError("folder_unsafe");
+            throw new UserAgentStoreError("identity_unwritable");
           }
         }
         // Only the fields a User sets change; every other field of the entry (the #395/#397/#398 lists) is kept.
@@ -541,5 +535,72 @@ function lstatQuiet(path: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+const REMOVAL_UNFINISHED_TEXT = "The agent is removed, but its files couldn't all be removed yet. Send the removal again to finish it.";
+
+/** The removals running in this process, by agent id: a second request for one waits for it (whether it finished). */
+const removalsRunning = new Map<string, Promise<boolean>>();
+
+/** Every pending proposal of this agent's (whatever its kind), its owner's, rejected with the reason. How many. */
+async function withdrawProposals(agentId: string, ownerKey: string, withWriteLock: UserApiDeps["withWriteLock"]): Promise<number> {
+  const store = new ApprovalStore();
+  let withdrawn = 0;
+  for (const action of store.list()) {
+    if (action.status !== "pending" || action.ownerKey !== ownerKey || action.agentId !== agentId) continue;
+    try {
+      await withWriteLock(() => rejectProposedAction(store, action.id, { decidedBy: "system:agent-removed", note: "its agent was removed", ownerKey }));
+      withdrawn += 1;
+    } catch {
+      // Decided meanwhile: nothing left to withdraw.
+    }
+  }
+  return withdrawn;
+}
+
+/**
+ * The agent's own folder removed (a link in its place as a link; a folder that isn't where its id says is left), then,
+ * once nothing is left in its place, its entry. Whether the removal finished. Throws only for the index's own errors.
+ */
+function removeFolderAndEntry(dataDir: string, agentId: string): boolean {
+  try {
+    removeUserAgentFolder(dataDir, agentId);
+  } catch {
+    // Left for the retry (and the doctor names it).
+  }
+  const place = join(dataDir, "agents", agentId);
+  if (existsSync(place) || lstatQuiet(place)) return false;
+  updateUserAgentIndex(dataDir, (draft) => {
+    draft.entries = draft.entries.filter((entry) => (entry as { id?: unknown } | null)?.id !== agentId);
+    return { result: undefined, write: true };
+  });
+  return true;
+}
+
+/**
+ * At gateway start (Users' agents on): every removal a previous run couldn't finish is finished, since no turn or job
+ * holds a store in a new process. Its pending proposals are withdrawn too. One that still can't finish is left for the
+ * owner's retry (and the doctor names its folder).
+ */
+export function finishRemovalsAtStart(dataDir: string, audit: (dataDir: string, event: Record<string, unknown>) => void): void {
+  let removing: ReadonlyArray<{ id: string; ownerKey: string }>;
+  try {
+    removing = readUserAgentIndex(dataDir).removing;
+  } catch {
+    return;
+  }
+  for (const entry of removing) {
+    void withdrawProposals(entry.id, entry.ownerKey, (work) => Promise.resolve(work()))
+      .catch(() => 0)
+      .then((withdrawn) => {
+        let finished = false;
+        try {
+          finished = removeFolderAndEntry(dataDir, entry.id);
+        } catch {
+          finished = false;
+        }
+        audit(dataDir, { action: "user_agent_removed", agentId: entry.id, ownerKey: entry.ownerKey, finished, withdrawn, atStart: true });
+      });
   }
 }

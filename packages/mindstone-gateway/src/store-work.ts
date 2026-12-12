@@ -1,13 +1,17 @@
 /**
- * Background work in a User agent's store, and removing that store (#391 part b).
+ * Work in a User agent's store, and removing that store (#391 part b).
  *
- * A turn's reply leaves work behind in its agent's store (the recall index, the working note, learning, the use check,
- * memory re-embedding), which runs after the run is over. Removing a User agent must not race it: the removal first
- * marks the agent removed in the index (every reader then treats it as gone), then waits for the work already running
- * in its store to finish, then removes its folder. Each piece of work checks the store when it starts: work for an agent
- * that is gone (removed, or marked removed) is dropped, never run, so nothing writes into the folder afterwards.
+ * A removal must not race what writes into the store: a turn (from its owner check to its end) and the background work
+ * a reply leaves (the recall index, the working note, learning, the use check, memory re-embedding). The removal first
+ * marks the agent removed in the index (every reader then treats it as gone, so a turn or job that starts after the
+ * mark is refused or dropped), then waits for the turns and jobs already holding the store, then removes its folder.
+ * Turns hold the store through holdStoreFor (released when their request ends); background jobs through inLiveStore.
  * Default-store work is never held or dropped.
+ *
+ * Not covered: a writer into an agent store that takes neither (none today; a new one must take one of them), and work
+ * that holds the store longer than the removal waits (the removal then answers 202 and the owner's retry finishes it).
  */
+import { existsSync, writeFileSync } from "node:fs";
 import { agentStoreKey, isUserAgentStore, userAgentRecord, type MindStoneRuntimePaths } from "@mindstone-agent/core";
 
 const inFlight = new Map<string, number>();
@@ -44,4 +48,41 @@ export async function drainStoreWork(storeKey: string, timeoutMs: number): Promi
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
   }
   return true;
+}
+
+/**
+ * Hold a store for a request's turn, from right after its owner check to the end of the request (releaseHolds): a
+ * removal waits for it. False, and nothing held, when the store is a User agent that is gone (the turn gets the 404).
+ */
+const requestHolds = new WeakMap<object, string[]>();
+export function holdStoreFor(request: object, paths: MindStoneRuntimePaths): boolean {
+  if (!storeLive(paths)) return false;
+  const key = agentStoreKey(paths);
+  inFlight.set(key, (inFlight.get(key) ?? 0) + 1);
+  requestHolds.set(request, [...(requestHolds.get(request) ?? []), key]);
+  return true;
+}
+
+/** Let go of every store this request holds (when it ends, whatever happened). */
+export function releaseHolds(request: object): void {
+  for (const key of requestHolds.get(request) ?? []) {
+    const left = (inFlight.get(key) ?? 1) - 1;
+    if (left > 0) inFlight.set(key, left);
+    else inFlight.delete(key);
+  }
+  requestHolds.delete(request);
+}
+
+/**
+ * Tests only: with MINDSTONE_TEST_TURN_PAUSE_FILE set in the gateway's environment, a User agent's turn that holds its
+ * store waits here while that file exists (at most 20 seconds), after writing `<file>.reached`, so a smoke can send a
+ * removal while a turn is past its owner check. The doctor fails while the variable is set.
+ */
+export const TEST_TURN_PAUSE_ENV = "MINDSTONE_TEST_TURN_PAUSE_FILE";
+export async function testTurnPause(): Promise<void> {
+  const file = process.env[TEST_TURN_PAUSE_ENV];
+  if (!file || !existsSync(file)) return;
+  writeFileSync(`${file}.reached`, "");
+  const until = Date.now() + 20_000;
+  while (existsSync(file) && Date.now() < until) await new Promise<void>((resolve) => setTimeout(resolve, 50));
 }

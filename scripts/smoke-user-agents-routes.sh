@@ -37,6 +37,12 @@ mkdir -p "${LOG_DIR}"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 130))"
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
+# Without MINDSTONE_SMOKE_PORT_BASE, refuse to start when something already listens on the default gateway port:
+# another smoke on the same default would take this one's requests, or this one would take its.
+if [[ -z "${MINDSTONE_SMOKE_PORT_BASE:-}" ]] && (exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}") 2>/dev/null; then
+  echo "FAIL: port ${GATEWAY_PORT} is already in use; set MINDSTONE_SMOKE_PORT_BASE to a free range" >&2
+  exit 1
+fi
 
 cleanup() {
   for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
@@ -137,7 +143,7 @@ for (const [label, text] of [["an unknown version", JSON.stringify({ version: 3,
   // A removal that started (removed: true): gone for everyone, listed as removing, its id still taken.
   writeFileSync(indexPath, JSON.stringify({ version: 2, agents: [record("ua-gone1", { removed: true }), record("ua-here1")] }));
   const index = core.readUserAgentIndex(D);
-  if (index.agents.map((a: { id: string }) => a.id).join() !== "ua-here1" || JSON.stringify(index.removing) !== JSON.stringify([{ id: "ua-gone1", ownerKey: "console:one" }]) || index.problems.length !== 0) F("UR1", `an agent marked removed: ${JSON.stringify(index)}`);
+  if (index.agents.map((a: { id: string }) => a.id).join() !== "ua-here1" || JSON.stringify(index.removing) !== JSON.stringify([{ id: "ua-gone1", ownerKey: "console:one", name: "Agent ua-gone1" }]) || index.problems.length !== 0) F("UR1", `an agent marked removed: ${JSON.stringify(index)}`);
   if (core.userAgentRecord(D, "ua-gone1")) F("UR1", "an agent marked removed still has a record");
   writeFileSync(indexPath, kept);
 }
@@ -255,13 +261,21 @@ cat >"${UNIT_DIR}/stub.mjs" <<'JS'
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 const { handleOllamaDecisionRoutes, defaultAnswer, workingNoteNeeds } = await import(process.env.PROJECT_ROOT + "/scripts/stub-systemone.mjs");
-// Decisions keep nothing, except about a message holding SLOW-MARK: that one is kept (learning then writes a memory and an
-// event into the agent's store), and its first request is answered after STUB_SLOW_MS (background work in flight).
+// Decisions keep nothing, except about a message holding a marker for that kind of job, which is kept (so the job writes
+// into the agent's store) and whose first request is answered after STUB_SLOW_MS (the job in flight):
+//   SLOW-MARK  learning (keep yes; the job writes a learned memory and an event)
+//   SLOW-NOTE  the working note (every message question yes; the job writes the note and an event)
+//   SLOW-USE   the use check (used yes; the job writes the memory's weight and an event)
+const SLOW_MS = Number(process.env.STUB_SLOW_MS ?? 4000);
+const kindOf = (questions) => ("keep" in questions ? "learning" : Object.keys(questions).some((id) => /^m\d+_/.test(id)) ? "note" : "used" in questions ? "use" : "other");
+const MARKER = { learning: "SLOW-MARK", note: "SLOW-NOTE", use: "SLOW-USE" };
+const marked = (questions, state) => Boolean(MARKER[kindOf(questions)]) && JSON.stringify(state).includes(MARKER[kindOf(questions)]);
+const USE_NEEDS = { used: ["owner_message", "memory", "reply"], depended: ["owner_message", "memory", "reply"], contradicted: ["owner_message", "memory"] };
 const decisions = {
-  needs: (id, state) => workingNoteNeeds(id, state),
-  answer: ({ question, state, id }) => (question.type === "noul" ? { noul: id !== "this_conversation_only" && JSON.stringify(state).includes("SLOW-MARK") ? 0.95 : 0.05 } : defaultAnswer({ question })),
-  delayMs: ({ state, questions }) => (state.probe !== true && "keep" in (questions ?? {}) && JSON.stringify(state).includes("SLOW-MARK") ? Number(process.env.STUB_SLOW_MS ?? 4000) : 0),
-  record: (entry) => { if (entry.route === "systemone" && entry.state?.probe !== true) appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "decision", slow: JSON.stringify(entry.state ?? {}).includes("SLOW-MARK"), at: Date.now() })}\n`); },
+  needs: (id, state) => USE_NEEDS[id] ?? workingNoteNeeds(id, state),
+  answer: ({ question, state, questions, id }) => (question.type === "noul" ? { noul: id !== "this_conversation_only" && !/^contradicted$|^depended$/.test(id) && marked(questions, state) ? 0.95 : 0.05 } : defaultAnswer({ question })),
+  delayMs: ({ state, questions }) => (state.probe !== true && marked(questions ?? {}, state) && ("keep" in questions || "used" in questions || "m1_rule" in questions || Object.keys(questions).some((id) => /^m1_/.test(id))) ? SLOW_MS : 0),
+  record: (entry) => { if (entry.route === "systemone" && entry.state?.probe !== true) appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "decision", kind: kindOf(entry.questions ?? {}), slow: marked(entry.questions ?? {}, entry.state ?? {}), at: Date.now() })}\n`); },
 };
 const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("") : "");
 const server = createServer((req, res) => {
@@ -282,7 +296,8 @@ const server = createServer((req, res) => {
     appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "chat", model: parsed.model, user: user.slice(-200), prompt, at: Date.now() })}\n`);
     const send = () => {
       const created = Math.floor(Date.now() / 1000);
-      const content = "STUB-REPLY-OK";
+      // PROPOSE-MARK: the reply proposes a memory write (a turn's proposal, recorded with its owner and agent).
+      const content = user.includes("PROPOSE-MARK") ? "Noted.\n\n```mindstone-memory-proposal\n{\"path\":\"notes/held.md\",\"content\":\"HELD-PROPOSAL a note.\"}\n```" : "STUB-REPLY-OK";
       if (parsed.stream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
         const base = { id: "c1", object: "chat.completion.chunk", created, model: parsed.model };
@@ -332,6 +347,7 @@ os.makedirs(d + "/agents/ua-legacy1", exist_ok=True)
 json.dump({"version": 1, "agents": [{"id": "ua-legacy1", "ownerKey": "console:user-one", "name": "Legacy", "createdAt": "2026-01-01T00:00:00Z"}, {"id": "Not-An-Id", "kept": True}]}, open(d + "/agents/index.json", "w"))
 PY
 
+export MINDSTONE_TEST_TURN_PAUSE_FILE="${UNIT_DIR}/turn-pause"
 start_gateway() {
   mkdir -p "${DATA}/gateway"
   ./scripts/start-gateway.sh >>"${DATA}/gateway/gateway.log" 2>&1 &
@@ -379,6 +395,13 @@ const remove = (user, id, etag, role) => call("DELETE", `/user/agents/${id}`, { 
 const chat = (user, model, text, role = "user", extra = {}) => call("POST", "/v1/chat/completions", { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": "c-" + model.slice(-6) }, { model, messages: [{ role: "user", content: text }], ...extra });
 const stubRecords = () => readFileSync(process.env.STUB_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const stubCalls = () => stubRecords().filter((r) => r.role === "chat");
+const slowCount = (kind) => stubRecords().filter((r) => r.role === "decision" && r.slow && (!kind || r.kind === kind)).length;
+const waitSlow = async (kind, before, group, what) => {
+  const until = Date.now() + 15_000;
+  while (slowCount(kind) === before && Date.now() < until) await sleep(50);
+  if (slowCount(kind) === before) F(group, `control: ${what} never started`);
+};
+const SLOW_MS = Number(process.env.STUB_SLOW_MS ?? 4000);
 // A raw request, for header bytes fetch won't send (a user id ending in 0xA0, which HTTP passes and trim() takes off).
 const rawCall = (method, path, headerLines, body) => new Promise((resolve, reject) => {
   const url = new URL(process.env.BASE);
@@ -647,6 +670,21 @@ await group("GR4", async () => {
   if (core.readUserAgentIndex(D).agents.some((x) => x.name === "None")) F("GR4", "an agent with no model was made");
 });
 
+await group("GR4b", async () => {
+  // A change whose IDENTITY.md can't be written is refused, with its own readable error, and the record is unchanged.
+  const agent = (await create("user-two", { name: "Fixed files", model: "stub/chat" })).json.agent;
+  const root = join(D, "agents", agent.id);
+  chmodSync(root, 0o500);
+  let refused;
+  try {
+    refused = await patch("user-two", agent.id, agent.etag, { purpose: "Never written" });
+  } finally {
+    chmodSync(root, 0o700);
+  }
+  if (refused.status !== 503 || refused.json?.code !== "agent_files_unavailable" || !/files/.test(refused.json?.error ?? "")) F("GR4b", `a failed IDENTITY.md write: ${refused.status} ${refused.text}`);
+  if ((await list("user-two")).find((x) => x.id === agent.id)?.purpose !== "") F("GR4b", "a refused change changed the record");
+});
+
 await group("GR5", async () => {
   const agentsDir = join(D, "agents");
   const index = join(agentsDir, "index.json");
@@ -708,14 +746,17 @@ await group("GR6b", async () => {
   await sleep(Number(process.env.STUB_SLOW_MS ?? 4000) * 2 + 4000);
   if (existsSync(join(D, "agents", q.id))) F("GR6b", `background work queued before the removal wrote into the removed agent's folder: ${walk(join(D, "agents", q.id)).map((f) => relative(D, f)).join(", ")}`);
   // Pace's own job running when it is removed: the removal waits for it, then nothing is left.
+  const thirdBefore = slowCount("learning");
   if ((await chat("user-eight", `mindstone/${p.id}`, "SLOW-MARK the third")).status !== 200) F("GR6b", "control: the third turn");
+  await waitSlow("learning", thirdBefore, "GR6b", "the third turn's learning job");
   const pNow = (await list("user-eight")).find((x) => x.id === p.id);
   const started = Date.now();
   const removedP = await remove("user-eight", p.id, pNow.etag);
   const waited = Date.now() - started;
-  await sleep(Number(process.env.STUB_SLOW_MS ?? 4000) + 3000);
+  await sleep(SLOW_MS + 3000);
   if (removedP.status !== 200 || existsSync(join(D, "agents", p.id))) F("GR6b", `background work running at the removal wrote into the removed agent's folder (the removal took ${waited} ms): ${removedP.status}`);
   if (core.readUserAgentIndex(D).removing.length !== 0 || JSON.stringify(JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8")).agents).includes(p.id)) F("GR6b", "a finished removal left its entry");
+  if (waited < SLOW_MS / 2) F("GR6b", `the removal did not wait for the running learning job (it took ${waited} ms)`);
 });
 
 await group("GR6c", async () => {
@@ -734,10 +775,21 @@ await group("GR6c", async () => {
   if (adminView.text.includes(pending.id)) F("GR6c", "the Admin's approvals show a removed agent's proposal");
   if (first.status !== 202 || first.json?.finished !== false || !/again/.test(first.json?.error ?? "")) F("GR6c", `a removal whose folder can't be removed: ${first.status} ${first.text}`);
   if ((await list("user-nine")).length !== 0 || (await chat("user-nine", `mindstone/${stuck.id}`, "hello")).text !== unknownChat) F("GR6c", "an agent whose removal hasn't finished is still listed or answers");
+  const listing = (await call("GET", "/user/agents", as("user-nine"))).json;
+  if (JSON.stringify(listing?.removing) !== JSON.stringify([{ id: stuck.id, name: "Stuck", status: "removing" }])) F("GR6c", `an unfinished removal is not listed for its owner: ${JSON.stringify(listing?.removing)}`);
+  if ((await call("GET", "/user/agents", as("user-two"))).json?.removing?.length !== 0) F("GR6c", "another User's listing shows someone's unfinished removal");
+  // It still counts toward the cap until its files are gone.
+  editConfig((c) => { c.multiUser.maxAgentsPerUser = 2; });
+  const remainingWhile = (await call("GET", "/user/agents/options", as("user-nine"))).json?.limits?.remaining;
+  const second = await create("user-nine", { name: "Second", model: "stub/chat" });
+  const third = await create("user-nine", { name: "Third", model: "stub/chat" });
+  editConfig((c) => { delete c.multiUser.maxAgentsPerUser; });
+  if (remainingWhile !== 1) F("GR6c", `the options don't count an unfinished removal toward the cap: ${remainingWhile} left`);
+  if (second.status !== 201 || third.status !== 409 || third.json?.code !== "limit_reached") F("GR6c", `an unfinished removal doesn't count toward the cap: ${second.status} ${third.status}`);
   const other = await remove("user-two", stuck.id, stuck.etag);
   if (other.status !== 404 || other.text !== unknownRoute) F("GR6c", `another User finishing someone's removal: ${other.status} ${other.text}`);
   chmodSync(locked, 0o700);
-  const retry = await remove("user-nine", stuck.id, undefined);
+  const retry = await remove("user-nine", listing.removing[0].id, undefined);
   if (retry.status !== 200 || existsSync(join(D, "agents", stuck.id)) || JSON.stringify(JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8")).agents).includes(stuck.id)) F("GR6c", `the owner's retry did not finish the removal: ${retry.status} ${retry.text}`);
   const again = await remove("user-nine", stuck.id, undefined);
   if (again.status !== 404 || again.text !== unknownRoute) F("GR6c", "a finished removal is not the unknown id's 404");
@@ -745,6 +797,119 @@ await group("GR6c", async () => {
   const racer = (await create("user-nine", { name: "Racer", model: "stub/chat" })).json.agent;
   const raced = await slowPatch("user-nine", racer.id, racer.etag, { name: "Too late" }, async () => { await sleep(300); await remove("user-nine", racer.id, racer.etag); });
   if (raced.status !== 404 || raced.text !== unknownRoute || existsSync(join(D, "agents", racer.id))) F("GR6c", `a change that arrived after the removal: ${raced.status} ${raced.text}`);
+});
+
+await group("GR6d", async () => {
+  // A turn past its owner check holds its agent's store: a removal waits for it, and nothing it writes lands after the
+  // removal. MINDSTONE_TEST_TURN_PAUSE_FILE holds the turn right after its owner check (store-work.ts).
+  const pause = process.env.MINDSTONE_TEST_TURN_PAUSE_FILE;
+  for (const surface of ["chat completions", "responses"]) {
+    const agent = (await create("user-twelve", { name: `Held ${surface}`, model: "stub/chat" })).json.agent;
+    rmSync(`${pause}.reached`, { force: true });
+    writeFileSync(pause, "");
+    const headers = { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-twelve", "x-mindstone-conversation-id": `held-${surface.length}` };
+    const turn = surface === "responses"
+      ? call("POST", "/v1/responses", headers, { model: `mindstone/${agent.id}`, input: "HELD-MARK hello" })
+      : call("POST", "/v1/chat/completions", headers, { model: `mindstone/${agent.id}`, messages: [{ role: "user", content: "HELD-MARK PROPOSE-MARK hello" }] });
+    const until = Date.now() + 10_000;
+    while (!existsSync(`${pause}.reached`) && Date.now() < until) await sleep(50);
+    if (!existsSync(`${pause}.reached`)) { rmSync(pause, { force: true }); F("GR6d", `control: the ${surface} turn never reached its pause`); }
+    const removal = remove("user-twelve", agent.id, agent.etag);
+    await sleep(800);
+    rmSync(pause, { force: true });
+    const [turned, removed] = await Promise.all([turn, removal]);
+    await sleep(2000);
+    if (removed.status !== 200 || existsSync(join(D, "agents", agent.id))) F("GR6d", `a ${surface} turn past its owner check wrote into a removed agent's folder (removal ${removed.status}, turn ${turned.status}): ${walk(join(D, "agents", agent.id)).map((f) => relative(D, f)).join(", ")}`);
+    if (turned.status >= 500) F("GR6d", `the ${surface} turn did not end cleanly: ${turned.status} ${turned.text.slice(0, 200)}`);
+    const left = new core.ApprovalStore({ paths: core.runtimePathsFromEnv() }).list().filter((a) => a.agentId === agent.id && a.status === "pending");
+    if (left.length) F("GR6d", `a proposal from a turn that ended after the removal is still pending (${surface})`);
+  }
+});
+
+await group("GR6e", async () => {
+  // The working note's job, running when its agent is removed: the removal waits for it, and nothing is left.
+  const agent = (await create("user-thirteen", { name: "Noter", model: "stub/chat" })).json.agent;
+  const before = slowCount("note");
+  // The note updates once every 6 owner messages in a conversation (WORKING_NOTE_TURNS_PER_UPDATE).
+  for (let i = 1; i <= 6; i += 1) if ((await chat("user-thirteen", `mindstone/${agent.id}`, `SLOW-NOTE item ${i}: remember to call the bank tomorrow`)).status !== 200) F("GR6e", `control: turn ${i}`);
+  await waitSlow("note", before, "GR6e", "the working note's job");
+  const now = (await list("user-thirteen")).find((x) => x.id === agent.id);
+  const started = Date.now();
+  const removed = await remove("user-thirteen", agent.id, now.etag);
+  const waited = Date.now() - started;
+  await sleep(SLOW_MS + 3000);
+  if (removed.status !== 200 || existsSync(join(D, "agents", agent.id))) F("GR6e", `the working note's job wrote into a removed agent's folder (the removal took ${waited} ms): ${walk(join(D, "agents", agent.id)).map((f) => relative(D, f)).join(", ")}`);
+  if (waited < SLOW_MS / 2) F("GR6e", `the removal did not wait for the working note's job (it took ${waited} ms)`);
+});
+
+await group("GR6f", async () => {
+  // The use check's job (opt-in), running when its agent is removed: the removal waits for it, and nothing is left.
+  editConfig((c) => { c.memory.experientialWeighting = { enabled: true }; });
+  try {
+    const agent = (await create("user-fourteen", { name: "User", model: "stub/chat" })).json.agent;
+    if ((await chat("user-fourteen", `mindstone/${agent.id}`, "my locker code is 5521-USECODE")).status !== 200) F("GR6f", "control: telling the fact");
+    const until = Date.now() + 30_000;
+    while (!indexed(agent.id, "5521-USECODE") && Date.now() < until) await sleep(250);
+    if (!indexed(agent.id, "5521-USECODE")) F("GR6f", "control: the fact was never indexed");
+    const before = slowCount("use");
+    const asked = await call("POST", "/v1/chat/completions", { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-fourteen", "x-mindstone-conversation-id": "use-c2" }, { model: `mindstone/${agent.id}`, messages: [{ role: "user", content: "SLOW-USE what is my locker code" }] });
+    if (asked.status !== 200) F("GR6f", "control: asking again");
+    await waitSlow("use", before, "GR6f", "the use check's job");
+    const now = (await list("user-fourteen")).find((x) => x.id === agent.id);
+    const started = Date.now();
+    const removed = await remove("user-fourteen", agent.id, now.etag);
+    const waited = Date.now() - started;
+    await sleep(SLOW_MS + 3000);
+    if (removed.status !== 200 || existsSync(join(D, "agents", agent.id))) F("GR6f", `the use check's job wrote into a removed agent's folder (the removal took ${waited} ms): ${walk(join(D, "agents", agent.id)).map((f) => relative(D, f)).join(", ")}`);
+    if (waited < SLOW_MS / 2) F("GR6f", `the removal did not wait for the use check's job (it took ${waited} ms)`);
+  } finally {
+    editConfig((c) => { delete c.memory.experientialWeighting; });
+  }
+});
+
+await group("GR6g", async () => {
+  // The recall index's jobs (one at a time per store): one held by a lock on the agent's index, the next queued behind
+  // it. The removal waits for the running one; the queued one is dropped; nothing is left.
+  const agent = (await create("user-fifteen", { name: "Indexer", model: "stub/chat", rankedRecall: false })).json.agent;
+  if ((await chat("user-fifteen", `mindstone/${agent.id}`, "INDEX-ONE first words")).status !== 200) F("GR6g", "control: the first turn");
+  const until = Date.now() + 30_000;
+  while (!indexed(agent.id, "INDEX-ONE") && Date.now() < until) await sleep(250);
+  if (!indexed(agent.id, "INDEX-ONE")) F("GR6g", "control: the first turn was never indexed");
+  await sleep(1500);
+  const lock = new DatabaseSync(join(D, "agents", agent.id, "vectors", "memory.sqlite"), { timeout: 5_000 });
+  lock.exec("BEGIN EXCLUSIVE");
+  let released = false;
+  const release = () => { if (released) return; released = true; lock.exec("ROLLBACK"); lock.close(); };
+  try {
+    if ((await chat("user-fifteen", `mindstone/${agent.id}`, "INDEX-TWO second words")).status !== 200) F("GR6g", "control: the second turn");
+    if ((await chat("user-fifteen", `mindstone/${agent.id}`, "INDEX-THREE third words")).status !== 200) F("GR6g", "control: the third turn");
+    await sleep(300);
+    const now = (await list("user-fifteen")).find((x) => x.id === agent.id);
+    const started = Date.now();
+    const removal = remove("user-fifteen", agent.id, now.etag);
+    await sleep(1500);
+    release();
+    const removed = await removal;
+    const waited = Date.now() - started;
+    await sleep(6000);
+    if (removed.status !== 200 || existsSync(join(D, "agents", agent.id))) F("GR6g", `a recall index job wrote into a removed agent's folder (the removal took ${waited} ms): ${walk(join(D, "agents", agent.id)).map((f) => relative(D, f)).join(", ")}`);
+    if (waited < 1200) F("GR6g", `the removal did not wait for the running recall index job (it took ${waited} ms)`);
+  } finally {
+    release();
+  }
+});
+
+await group("GR12a", async () => {
+  // A removal that can't finish, left for the next start of the gateway (GR12b checks it after a restart).
+  const agent = (await create("user-sixteen", { name: "Restarted", model: "stub/chat" })).json.agent;
+  const locked = join(D, "agents", agent.id, "files", "locked");
+  mkdirSync(locked, { recursive: true });
+  writeFileSync(join(locked, "x.txt"), "x");
+  chmodSync(locked, 0o500);
+  const first = await remove("user-sixteen", agent.id, agent.etag);
+  chmodSync(locked, 0o700);
+  if (first.status !== 202 || !core.readUserAgentIndex(D).removing.some((x) => x.id === agent.id)) F("GR12a", `control: an unfinished removal: ${first.status}`);
+  writeFileSync(join(process.env.UNIT_DIR, "restart-id"), agent.id);
 });
 
 await group("GR7", async () => {
@@ -856,6 +1021,8 @@ await group("GR11", async () => {
   const line = report.checks.find((c) => c.id === "multiUser.unlistedFolders");
   rmSync(join(D, "agents", "ua-orphanzz9q1"), { recursive: true });
   if (!line || line.severity !== "warn" || !String(line.detail ?? "").includes("ua-orphanzz9q1")) F("GR11", `the doctor's line for a folder with no record: ${JSON.stringify(line)}`);
+  const pauseLine = report.checks.find((c) => c.id === "multiUser.testTurnPause");
+  if (!pauseLine || pauseLine.severity !== "fail") F("GR11", `the doctor doesn't fail while the test turn pause is set: ${JSON.stringify(pauseLine)}`);
 });
 
 await group("GR10", async () => {
@@ -866,4 +1033,20 @@ await group("GR10", async () => {
 });
 JS
 node "${UNIT_DIR}/gateway.mjs"
+
+# --- GR12b: a restart finishes a removal the previous run couldn't ---
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 || break; sleep 0.25; done
+start_gateway GR12b
+node --input-type=module -e '
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const D = process.env.DATA;
+const id = readFileSync(join(process.env.UNIT_DIR, "restart-id"), "utf8");
+const until = Date.now() + 10_000;
+const index = () => readFileSync(join(D, "agents", "index.json"), "utf8");
+while ((existsSync(join(D, "agents", id)) || index().includes(id)) && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+if (existsSync(join(D, "agents", id)) || index().includes(id)) { console.error(`FAIL GR12b: a restart did not finish an unfinished removal (${id})`); process.exit(1); }
+console.log("GR12b ok");' || fail GR12b "a restart did not finish an unfinished removal"
 echo "User agent routes smoke test passed."

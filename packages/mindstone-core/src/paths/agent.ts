@@ -251,7 +251,7 @@ export type UserAgentIndex = {
    * Agents whose removal started and hasn't finished (version 2 `removed: true`): never used, listed or counted, and
    * only their owner's removal may finish them (#391 part b). Their ids stay taken until the entry goes.
    */
-  removing: Array<{ id: string; ownerKey: string }>;
+  removing: Array<{ id: string; ownerKey: string; name: string }>;
 };
 
 /** The version the index is written in. Version 1 (`id, ownerKey, name, createdAt`) is still read. */
@@ -315,7 +315,7 @@ export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "ag
     // A removal that started: the agent is gone for everyone; its owner's removal finishes it.
     if (v2 && entry.removed === true) {
       seen.add(entry.id);
-      removing.push({ id: entry.id, ownerKey: entry.ownerKey as string });
+      removing.push({ id: entry.id, ownerKey: entry.ownerKey as string, name: entry.name as string });
       return undefined;
     }
     if (v2) {

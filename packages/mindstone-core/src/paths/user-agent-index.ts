@@ -23,7 +23,7 @@ import { USER_AGENT_ID, USER_AGENT_ID_PREFIX, USER_AGENT_INDEX_VERSION, userAgen
  */
 
 /** Why a write to the agents folder was refused. The message names no path. */
-export type UserAgentStoreErrorCode = "agents_folder_unsafe" | "index_unsafe" | "index_unreadable" | "folder_unsafe" | "no_free_id";
+export type UserAgentStoreErrorCode = "agents_folder_unsafe" | "index_unsafe" | "index_unreadable" | "folder_unsafe" | "no_free_id" | "identity_unwritable";
 
 export class UserAgentStoreError extends Error {
   readonly code: UserAgentStoreErrorCode;
@@ -37,7 +37,9 @@ export class UserAgentStoreError extends Error {
             ? "the agent index isn't a version 1 or 2 index this build can rewrite"
             : code === "folder_unsafe"
               ? "a new agent's folder isn't where its id says"
-              : "no free agent id was found",
+              : code === "identity_unwritable"
+                ? "an agent's IDENTITY.md couldn't be written"
+                : "no free agent id was found",
     );
     this.name = "UserAgentStoreError";
     this.code = code;
@@ -91,6 +93,8 @@ export function userAgentsFolder(dataDir: string): string {
 export type UserAgentIndexDraft = {
   /** The entries that pass every check (readUserAgentIndex's view of the file). */
   readonly agents: readonly UserAgentRecord[];
+  /** Removals that started and haven't finished: still their owner's, and still counted toward the cap. */
+  readonly removing: ReadonlyArray<{ id: string; ownerKey: string; name: string }>;
   /** Every entry as it will be written; one the reader leaves out is kept as it is. */
   entries: unknown[];
 };
@@ -195,10 +199,10 @@ export function updateUserAgentIndex<T>(dataDir: string, change: (draft: UserAge
     }
     const file = parsed as { version?: unknown; agents?: unknown } | null;
     if (!file || typeof file !== "object" || Array.isArray(file) || (file.version !== 1 && file.version !== 2) || !Array.isArray(file.agents)) throw new UserAgentStoreError("index_unreadable");
-    const { agents } = userAgentIndexEntries(file);
+    const { agents, removing } = userAgentIndexEntries(file);
     const accepted = new Set(agents.map((agent) => agent.id));
     const entries = file.version === 1 ? file.agents.map((raw) => carriedFromVersion1(raw, accepted)) : [...file.agents];
-    const draft: UserAgentIndexDraft = { agents, entries };
+    const draft: UserAgentIndexDraft = { agents, removing, entries };
     const { result, write } = change(draft);
     if (write) writeIndexFile(agentsDir, path, draft.entries);
     return result;
@@ -275,7 +279,9 @@ export function createUserAgent(dataDir: string, input: CreateUserAgentInput): C
     const probe = userAgentIndexEntries({ version: USER_AGENT_INDEX_VERSION, agents: [userAgentIndexEntry({ id: "ua-check", ownerKey: input.ownerKey, name: input.name, description: input.description, model: input.model, rankedRecall: input.rankedRecall, createdAt: input.now ?? new Date().toISOString() })] });
     if (probe.agents.length !== 1) return { result: { ok: false, code: "record_invalid" }, write: false };
     const owned = draft.agents.filter((agent) => agent.ownerKey === input.ownerKey);
-    if (owned.length >= input.maxPerOwner) return { result: { ok: false, code: "limit_reached", count: owned.length }, write: false };
+    // An agent whose removal hasn't finished still counts (its files are still there).
+    const count = owned.length + draft.removing.filter((entry) => entry.ownerKey === input.ownerKey).length;
+    if (count >= input.maxPerOwner) return { result: { ok: false, code: "limit_reached", count }, write: false };
     if (owned.some((agent) => userAgentNameKey(agent.name) === userAgentNameKey(input.name))) return { result: { ok: false, code: "name_taken" }, write: false };
     const agentsDir = join(dataDir, "agents");
     const inIndex = indexIds(draft.entries);
