@@ -1,23 +1,31 @@
 #!/usr/bin/env bash
 # The gateway keeps the last config it read, and config writes are atomic.
-#   S. No gateway source calls loadMindStoneConfig( around the last-good reader.
-#   F. First start with no config, and with one that doesn't load: /health answers; the service-token routes (sessions,
-#      history, an owner chat turn, an admin route) and a WebSocket upgrade answer 503, with the token or without. A
-#      config written afterwards is read without a restart.
-#   L. A running gateway whose config.json then doesn't load (unparseable, a JSON number, removed). For each, without
-#      the token: /chat/history, /chat/sessions, an owner chat turn and an admin route (with the admin credential) are
-#      401, and a WebSocket upgrade is refused. With the token the gateway keeps serving on the last config:
+#   S. Every gateway decision reads through one reader: no gateway source calls loadMindStoneConfig( around it.
+#   F. First start with no config, and with one that doesn't load (unparseable, a JSON list): /health answers; the
+#      service-token routes (sessions, history, an owner chat turn, an admin route) and a WebSocket upgrade answer 503,
+#      with the token or without; the log says once why. A config written afterwards is read without a restart.
+#   L. A running gateway whose config.json then doesn't load (unparseable, a JSON number, a JSON list, removed). For
+#      each, without the token: /chat/history, /chat/sessions, an owner chat turn and an admin route (with the admin
+#      credential) are 401, and a WebSocket upgrade is refused. With the token the gateway keeps serving on the last
+#      config:
 #      - the history reads; the admin gate still holds (a USER role with the admin credential: 403);
-#      - a chat turn and the model list, which need the whole config (classification, routing.nonOwnerAgents), are
-#        refused (503 config_error), never run without those settings;
+#      - the OpenAI-compatible routes (a chat completion, the model list) are refused (503 config_error), never run
+#        without the whole config (classification, routing.nonOwnerAgents);
+#      - other turns (/chat/send, RPC chat.send, /agents/default/runs) run on the last config that loaded;
+#      - /status reports the file as it is (ok: false, with the config error);
 #      - the sandbox egress allow-list file keeps its list;
 #      - the provider key source policy still refuses the gateway's token variable;
 #      - the log says once that the file doesn't load (never its text), and once that it loads again.
+#      A config that loads replaces the last one (a new service token takes effect without a restart). The doctor
+#      names a config that isn't a JSON object as that.
+#   C. Data classification for a model call outside any turn's scope, in a gateway process whose file stops loading
+#      before any such call: still refused, on the last config that loaded.
 #   W. Atomic writes: a reader parses config.json in a loop while the CLI's writer (writeMindStoneConfig) rewrites it
-#      300 times and while admin config writes run; no read is ever a partial file. A config kept 0600 stays 0600 and
-#      one reached through a link keeps the link.
-# Binds gateway port base+141. SKIP_BUILD=1 skips the build. Every assertion prints "ok" or "FAIL"; the run goes on after
-# a failure and exits 1 at the end if any failed.
+#      300 times, while admin config writes run and while the approval egress writer adds and removes a domain; no read
+#      is ever a partial file. A config kept 0600 stays 0600, and one reached through a link keeps the link (the CLI
+#      writer and the Docker entrypoint).
+# Binds gateway ports base+141 and base+142. SKIP_BUILD=1 skips the build. Every assertion prints "ok" or "FAIL"; the
+# run goes on after a failure and exits 1 at the end if any failed.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -37,6 +45,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
 export CFG_SMOKE_TOKEN="config-read-smoke-service-token"
+export CFG_SMOKE_TOKEN_2="config-read-smoke-service-token-2"
 export CFG_SMOKE_ADMIN_TOKEN="config-read-smoke-admin-credential"
 export MINDSTONE_EGRESS_ALLOW_FILE="${TEMP_RUNTIME}/egress-allow.txt"
 export PROJECT_ROOT
@@ -53,8 +62,9 @@ failed=0
 block() { "$@" || failed=$((failed + 1)); }
 say() { if [[ "$1" == ok ]]; then echo "ok $2"; else echo "FAIL $2"; failed=$((failed + 1)); fi; }
 
-# S. Every config read in the gateway goes through the last-good reader (readGatewayConfigFile): no source file of the
-# gateway calls loadMindStoneConfig( itself (a new direct read, from a merge or a new route, fails here).
+# S. Every gateway decision reads through the last-good reader (readGatewayConfigFile): no source file of the gateway
+# calls loadMindStoneConfig( itself (a new direct read, from a merge or a new route, fails here). Status and doctor
+# report the file as it is, through core.
 direct="$(grep -n "loadMindStoneConfig(" packages/mindstone-gateway/src/*.ts packages/mindstone-gateway/src/connectors/*.ts || true)"
 [[ -z "${direct}" ]] && say ok "S no gateway source reads the config file around the last-good reader" || say fail "S no gateway source reads the config file around the last-good reader: ${direct}"
 
@@ -127,8 +137,14 @@ client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
 
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- F: first start with no config, then with one that doesn't load"
-for variant in missing unparseable; do
-  if [[ "${variant}" == missing ]]; then rm -f "${CONFIG}"; else printf '{ "gateway": ' >"${CONFIG}"; fi
+: >"${LOG}"
+for variant in missing unparseable array; do
+  case "${variant}" in
+    missing) rm -f "${CONFIG}" ;;
+    unparseable) printf '{ "gateway": ' >"${CONFIG}" ;;
+    array) printf '[]\n' >"${CONFIG}" ;;
+  esac
+  log_from="$(($(wc -l <"${LOG}") + 1))"
   start_gateway
   VARIANT="${variant}" block client <<'JS'
 import { ADMIN_CREDENTIAL, TOKEN, chatBody, check, finish, send, upgrade } from "./client.mjs";
@@ -148,6 +164,8 @@ for (const [label, headers] of [["without the token", {}], ["with the token", TO
 }
 finish();
 JS
+  before_first_load="$(tail -n +"${log_from}" "${LOG}" | grep -c "\[config\] .* doesn't load; requests behind the service-token check answer 503 until it does" || true)"
+  [[ "${before_first_load}" == 1 ]] && say ok "F ${variant}: the log says once why requests answer 503 before the first load" || say fail "F ${variant}: the log says once why requests answer 503 before the first load (${before_first_load} times)"
   cp "${GOOD}" "${CONFIG}"
   VARIANT="${variant}" block client <<'JS'
 import { TOKEN, check, finish, send } from "./client.mjs";
@@ -162,6 +180,7 @@ done
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- L: a running gateway whose config then doesn't load"
 cp "${GOOD}" "${CONFIG}"
+L_LOG_FROM="$(($(wc -l <"${LOG}") + 1))"
 start_gateway
 block client <<'JS'
 import { TOKEN, chatBody, check, finish, send } from "./client.mjs";
@@ -174,10 +193,11 @@ JS
 for _ in $(seq 1 20); do [[ -s "${MINDSTONE_EGRESS_ALLOW_FILE}" ]] && break; sleep 0.25; done
 grep -q "kept.example.com" "${MINDSTONE_EGRESS_ALLOW_FILE}" 2>/dev/null && say ok "L setup: the egress allow-list file has the domain" || say fail "L setup: the egress allow-list file has the domain"
 
-for variant in unparseable number missing; do
+for variant in unparseable number array missing; do
   case "${variant}" in
     unparseable) printf '{ "gateway": { "auth": ' >"${CONFIG}" ;;
     number) printf '5\n' >"${CONFIG}" ;;
+    array) printf '[]\n' >"${CONFIG}" ;;
     missing) rm -f "${CONFIG}" ;;
   esac
   VARIANT="${variant}" block client <<'JS'
@@ -205,6 +225,17 @@ const named = await send("POST", "/v1/chat/completions", { ...TOKEN, "x-mindston
 check(`L ${v}: a Console user's turn naming another agent is refused, never run without routing.nonOwnerAgents`, named.status === 503 && named.body.error?.code === "config_error", named);
 const models = await send("GET", "/v1/models", { ...TOKEN, "x-mindstone-user-id": "u1", "x-mindstone-user-role": "user" });
 check(`L ${v}: a Console user's model list is refused, never listed without routing.nonOwnerAgents`, models.status === 503, models);
+// Other turns run on the last config that loaded: its mock routing answers, and its classification labels the message.
+const ranOnLast = (r, body) => r.status === 200 && body?.ok === true && body?.provider === "mock" && body?.userEntry?.classification !== undefined;
+const chatSend = await send("POST", "/chat/send", TOKEN, { text: `chat send while ${v}` });
+check(`L ${v}: with the token, /chat/send runs on the last config that loaded`, ranOnLast(chatSend, chatSend.body), chatSend);
+const rpcSend = await send("POST", "/rpc", TOKEN, { jsonrpc: "2.0", id: 1, method: "chat.send", params: { message: `rpc chat.send while ${v}` } });
+check(`L ${v}: with the token, RPC chat.send runs on the last config that loaded`, ranOnLast(rpcSend, rpcSend.body?.result), rpcSend);
+const run = await send("POST", "/agents/default/runs", TOKEN, { input: `agent run while ${v}` });
+check(`L ${v}: with the token, /agents/default/runs runs on the last config that loaded`, ranOnLast(run, run.body), run);
+// Status reports the file as it is.
+const status = await send("GET", "/status", TOKEN);
+check(`L ${v}: /status reports the file as it is (ok: false, with the config error)`, status.body?.ok === false && typeof status.body?.config?.error === "string" && status.body.config.error.length > 0, { status: status.status, ok: status.body?.ok, config: status.body?.config });
 finish();
 JS
   grep -q "kept.example.com" "${MINDSTONE_EGRESS_ALLOW_FILE}" 2>/dev/null && say ok "L ${variant}: the egress allow-list keeps its domain" || say fail "L ${variant}: the egress allow-list keeps its domain"
@@ -227,11 +258,75 @@ for (const [v, write] of [["unparseable", () => writeFileSync(process.env.CONFIG
 }
 finish();
 JS
-stops="$(grep -c "\[config\] .* doesn't load; the gateway keeps the last config" "${LOG}" || true)"
-again="$(grep -c "\[config\] .* loads again" "${LOG}" || true)"
-[[ "${stops}" -ge 3 && "${stops}" == "${again}" ]] && say ok "L the log says when the file stops and starts loading (${stops} times each)" || say fail "L the log says when the file stops and starts loading (stops ${stops}, again ${again})"
+stops="$(tail -n +"${L_LOG_FROM}" "${LOG}" | grep -c "\[config\] .* doesn't load; the gateway keeps the last config" || true)"
+again="$(tail -n +"${L_LOG_FROM}" "${LOG}" | grep -c "\[config\] .* loads again" || true)"
+[[ "${stops}" -ge 4 && "${stops}" == "${again}" ]] && say ok "L the log says when the file stops and starts loading (${stops} times each)" || say fail "L the log says when the file stops and starts loading (stops ${stops}, again ${again})"
 grep -q '"auth": $\|{ "gateway"' "${LOG}" && say fail "L the log never holds the file's text" || say ok "L the log never holds the file's text"
+# A config that loads replaces the last one: a new service token takes effect without a restart.
+python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["CONFIG"]); c = json.loads(p.read_text())
+c["gateway"]["auth"] = {"mode": "token", "tokenEnv": "CFG_SMOKE_TOKEN_2"}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+block client <<'JS'
+import { TOKEN, check, finish, send } from "./client.mjs";
+const NEW = { authorization: `Bearer ${process.env.CFG_SMOKE_TOKEN_2}` };
+check("L a config that loads replaces the last one: the old token is refused", (await send("GET", "/chat/sessions", TOKEN)).status === 401);
+check("L a config that loads replaces the last one: the new token is accepted", (await send("GET", "/chat/sessions", NEW)).status === 200);
+finish();
+JS
+cp "${GOOD}" "${CONFIG}"
 stop_gateway
+# The doctor names a config that parses but isn't a JSON object as that, not as one that doesn't parse.
+printf '[]\n' >"${CONFIG}"
+block client <<'JS'
+import { check, finish } from "./client.mjs";
+const { getMindStoneDoctorReport } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const parse = getMindStoneDoctorReport().checks.find((c) => c.id === "config.parse");
+check("L array: the doctor says the config is not a JSON object", parse?.severity === "fail" && parse?.title === "Config is a JSON object", parse);
+finish();
+JS
+cp "${GOOD}" "${CONFIG}"
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- C: classification for a model call outside any turn's scope, while the file doesn't load"
+cp "${GOOD}" "${CONFIG}"
+# Run in a subshell: env.sh sets the runtime paths the gateway reads, as start-gateway.sh does.
+classification_phase() (
+  # shellcheck disable=SC1091
+  source ./scripts/env.sh
+  MINDSTONE_AGENT_GATEWAY_PORT="$((SMOKE_PORT_BASE + 142))" client
+)
+block classification_phase <<'JS'
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { check, finish } from "./client.mjs";
+const root = process.env.PROJECT_ROOT;
+const { startGateway } = await import(`${root}/packages/mindstone-gateway/dist/index.js`);
+const { checkClassifiedModelCall } = await import(`${root}/packages/mindstone-core/dist/index.js`);
+const good = readFileSync(process.env.CONFIG, "utf8");
+const gateway = await startGateway({ host: "127.0.0.1", port: Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT) });
+const refused = () => { try { checkClassifiedModelCall("openai/config-read-smoke"); return false; } catch { return true; } };
+try {
+  // The file stops loading before any out-of-scope call has been checked in this process.
+  rmSync(process.env.CONFIG);
+  check("C removed before any model call: an out-of-scope model call is still refused", refused());
+  writeFileSync(process.env.CONFIG, '{ "classification": ');
+  check("C unparseable before any model call: an out-of-scope model call is still refused", refused());
+  writeFileSync(process.env.CONFIG, good);
+  check("C control: with the file loading, an out-of-scope model call is refused", refused());
+  const off = JSON.parse(good); off.classification = { enabled: false };
+  writeFileSync(process.env.CONFIG, JSON.stringify(off, null, 2) + "\n");
+  check("C control: with classification off in the file, an out-of-scope model call is allowed", !refused());
+  rmSync(process.env.CONFIG);
+  check("C control: removed after classification was turned off, the last config that loaded still allows it", !refused());
+} finally {
+  writeFileSync(process.env.CONFIG, good);
+  await gateway.close();
+}
+finish();
+process.exit(0);
+JS
 
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- W: atomic writes"
@@ -286,6 +381,34 @@ touch "${TEMP_RUNTIME}/stop"; wait "${reader_pid}"
 ADMIN_READS="$(cat "${TEMP_RUNTIME}/reads-admin.json")"
 node -e 'const r = JSON.parse(process.argv[1]); process.exit(r.reads >= 50 && r.torn === 0 && r.missing === 0 ? 0 : 1)' "${ADMIN_READS}" && say ok "W concurrent reads never see a partial file (admin writer: ${ADMIN_READS})" || say fail "W concurrent reads never see a partial file (admin writer: ${ADMIN_READS})"
 stop_gateway
+# The approval egress writer (changeSandboxEgressDomain): 300 adds and removes of a domain in a large config.
+block client <<'JS'
+import { readFileSync } from "node:fs";
+import { check, finish } from "./client.mjs";
+const { writeMindStoneConfig } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const good = JSON.parse(readFileSync(process.env.GOOD, "utf8"));
+writeMindStoneConfig(process.env.CONFIG, { ...good, padding: { note: "x".repeat(400_000) } });
+check("W setup: a large config for the egress writer", readFileSync(process.env.CONFIG, "utf8").length > 400_000);
+finish();
+JS
+reader egress
+block client <<'JS'
+import { check, finish } from "./client.mjs";
+const { changeSandboxEgressDomain } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+let changed = 0;
+for (let i = 0; i < 150; i += 1) {
+  if (changeSandboxEgressDomain(process.env.CONFIG, "added.example.com", "add").changed) changed += 1;
+  if (changeSandboxEgressDomain(process.env.CONFIG, "added.example.com", "remove").changed) changed += 1;
+}
+check("W the egress writer finished 300 writes", changed === 300, `${changed} of 300`);
+finish();
+JS
+touch "${TEMP_RUNTIME}/stop"; wait "${reader_pid}"
+EGRESS_READS="$(cat "${TEMP_RUNTIME}/reads-egress.json")"
+node -e 'const r = JSON.parse(process.argv[1]); process.exit(r.reads >= 50 && r.torn === 0 && r.missing === 0 ? 0 : 1)' "${EGRESS_READS}" && say ok "W concurrent reads never see a partial file (approval egress writer: ${EGRESS_READS})" || say fail "W concurrent reads never see a partial file (approval egress writer: ${EGRESS_READS})"
+mode="$(stat -f %Lp "${CONFIG}" 2>/dev/null || stat -c %a "${CONFIG}")"
+[[ "${mode}" == 600 ]] && say ok "W a 0600 config stays 0600 after the egress writer" || say fail "W a 0600 config stays 0600 after the egress writer (now ${mode})"
+cp "${GOOD}" "${CONFIG}"
 # A config reached through a link keeps the link; the target gets the write.
 mv "${CONFIG}" "${TEMP_RUNTIME}/config.target.json"
 ln -s "${TEMP_RUNTIME}/config.target.json" "${CONFIG}"
@@ -296,6 +419,26 @@ const { writeMindStoneConfig } = await import(`${process.env.PROJECT_ROOT}/packa
 writeMindStoneConfig(process.env.CONFIG, { ...JSON.parse(readFileSync(process.env.GOOD, "utf8")), linked: true });
 check("W a linked config keeps its link", lstatSync(process.env.CONFIG).isSymbolicLink());
 check("W the link's target gets the write", JSON.parse(readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/config.target.json`, "utf8")).linked === true);
+finish();
+JS
+# The Docker entrypoint's merge (run here with a no-op command in place of the gateway) on a config reached through a
+# link: the link stays, its target gets the merge, and no temporary file is left.
+ENTRYPOINT_ADMIN_SHA="$(node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(process.argv[1]).digest("hex"))' "config-read-smoke-entrypoint-admin")"
+if MINDSTONE_AGENT_GATEWAY_TOKEN="config-read-smoke-entrypoint-token" MINDSTONE_ADMIN_TOKEN_SHA256="${ENTRYPOINT_ADMIN_SHA}" \
+  ./scripts/docker-gateway-entrypoint.sh true >"${TEMP_RUNTIME}/entrypoint.log" 2>&1 </dev/null; then
+  say ok "W setup: the Docker entrypoint ran"
+else
+  say fail "W setup: the Docker entrypoint ran: $(tail -n 5 "${TEMP_RUNTIME}/entrypoint.log")"
+fi
+block client <<'JS'
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { check, finish } from "./client.mjs";
+const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+check("W the Docker entrypoint keeps a linked config's link", lstatSync(process.env.CONFIG).isSymbolicLink());
+const target = JSON.parse(readFileSync(`${runtime}/config.target.json`, "utf8"));
+check("W the Docker entrypoint's merge lands in the link's target", target.gateway?.auth?.tokenFile === "secrets/gateway-token", target.gateway?.auth);
+const leftovers = [...readdirSync(runtime), ...readdirSync(`${runtime}/mindstone`)].filter((name) => name.includes(".entrypoint."));
+check("W the Docker entrypoint leaves no temporary file", leftovers.length === 0, leftovers);
 finish();
 JS
 

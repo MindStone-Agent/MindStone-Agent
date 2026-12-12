@@ -315,8 +315,8 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
 
 /** Writes the config whole (never partly written, for a reader at the same moment), through a link to its target, keeping its mode. */
 export function writeMindStoneConfig(configPath: string, config: MindStoneConfig): void {
-  const { target, mode } = configWriteTarget(configPath);
-  writeFileAtomicSync(target, stableJson(config), mode);
+  const { target, mode, owner } = configWriteTarget(configPath);
+  writeFileAtomicSync(target, stableJson(config), mode, owner);
 }
 
 function withDefaultOnboardingConfig(config: MindStoneConfig): MindStoneConfig {

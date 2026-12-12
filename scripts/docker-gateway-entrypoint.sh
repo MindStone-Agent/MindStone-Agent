@@ -57,17 +57,30 @@ try {
 if (!config || typeof config !== "object" || Array.isArray(config)) fail(`${configPath} is not a JSON object; it was left unchanged.`);
 
 const object = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
-// Whole or not at all: a temporary file in the same folder, flushed to disk, then renamed over the target.
+// Whole or not at all: a new temporary file in the same folder as the target (a file reached through a link is
+// written at the link's target, so the link stays), flushed to disk, renamed over the target, then the folder flushed.
+// The temporary file is removed if anything fails.
 const writeAtomic = (file, text, mode) => {
-  const tmp = `${file}.entrypoint.${process.pid}`;
-  const fd = fs.openSync(tmp, "w", mode);
+  let target = file;
+  try { target = fs.realpathSync(file); } catch { /* no file yet: written where it was named */ }
+  const tmp = `${target}.entrypoint.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  const fd = fs.openSync(tmp, "wx", mode);
   try {
-    fs.writeFileSync(fd, text);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
   }
-  fs.renameSync(tmp, file);
+  try {
+    const folder = fs.openSync(path.dirname(target), "r");
+    try { fs.fsyncSync(folder); } finally { fs.closeSync(folder); }
+  } catch { /* not every platform can flush a folder; the rename has still replaced the file whole */ }
 };
 
 // The service token, in a 600 file beside the config (relative paths are

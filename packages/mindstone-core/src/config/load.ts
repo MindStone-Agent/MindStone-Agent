@@ -21,6 +21,9 @@ export function resolveConfigPath(
   return resolve(env.MINDSTONE_AGENT_CONFIG ?? defaultConfigPath(paths));
 }
 
+/** The `error` of a config file that parses but isn't a JSON object (null, a number, a list). */
+export const CONFIG_NOT_AN_OBJECT = "the config must be a JSON object";
+
 export function loadMindStoneConfig(
   configPath = resolveConfigPath(),
 ): LoadedMindStoneConfig {
@@ -34,7 +37,7 @@ export function loadMindStoneConfig(
     const parsed: unknown = JSON.parse(raw);
     // A config is a JSON object; anything else (null, a number, a list) is read as a config that doesn't load.
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { path: resolvedPath, exists: true, error: "the config must be a JSON object" };
+      return { path: resolvedPath, exists: true, error: CONFIG_NOT_AN_OBJECT };
     }
     return { path: resolvedPath, exists: true, config: parsed as MindStoneConfig };
   } catch (error) {

@@ -560,10 +560,12 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
 }
 
 /**
- * Every config read in the gateway: the file as it loads now, or, when it doesn't (removed, unreadable, caught
+ * The one reader every gateway decision reads the config through (status and doctor report the file as it is, through
+ * core): the file as it loads now, or, when it doesn't (removed, unreadable, caught
  * mid-write, not a JSON object), the last config that loaded from the same path, with `error` set. So a read that fails
  * never changes what the gateway does, its checks included; a route that writes the config, or reports on it, still
- * refuses on `error`. Logged once each time the file stops or starts loading (never the file's text).
+ * refuses on `error`. Logged once each time the file stops or starts loading, and once before the first load when the
+ * file doesn't load at start (never the file's text). Every gateway decision reads through here, main.ts's included.
  */
 let configFallbackLogged = false;
 export function readGatewayConfigFile(configPath: string): ReturnType<typeof loadMindStoneConfigKeepingLast> {
@@ -571,6 +573,9 @@ export function readGatewayConfigFile(configPath: string): ReturnType<typeof loa
   if (loaded.lastGood && !configFallbackLogged) {
     configFallbackLogged = true;
     console.error(`[config] ${loaded.path} doesn't load; the gateway keeps the last config that loaded until it does. Run mindstone doctor on the gateway host.`);
+  } else if (!loaded.config && !configFallbackLogged) {
+    configFallbackLogged = true;
+    console.error(`[config] ${loaded.path} doesn't load; requests behind the service-token check answer 503 until it does. Run mindstone doctor on the gateway host.`);
   } else if (!loaded.lastGood && loaded.config && configFallbackLogged) {
     configFallbackLogged = false;
     console.log(`[config] ${loaded.path} loads again`);
@@ -11309,23 +11314,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.
-  // Cached by the file's size and change time, so a call doesn't read the config each time; a config that
-  // can't be read keeps the last one that could (a moment mid-edit never turns the check off).
+  // Cached by the file's size and change time, so a call doesn't read the config each time. While the file
+  // doesn't load (removed, unparseable, not a JSON object), the policy is the last config that loaded.
   {
     let cached: { stamp: string; loaded: ReturnType<typeof classificationPolicyFor> } | undefined;
     setClassificationConfigSource(() => {
+      const path = resolveConfigPath(process.env, runtimePathsFromEnv());
+      let stamp: string | undefined;
       try {
-        const path = resolveConfigPath(process.env, runtimePathsFromEnv());
         const stat = statSync(path);
-        const stamp = `${stat.size}:${stat.mtimeMs}`;
-        if (cached?.stamp === stamp) return cached.loaded;
-        const loaded = readGatewayConfigFile(path);
-        if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
-        cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
-        return cached.loaded;
+        stamp = `${stat.size}:${stat.mtimeMs}`;
       } catch {
-        return cached?.loaded ?? classificationPolicyFor(undefined);
+        stamp = undefined;
       }
+      if (stamp !== undefined && cached?.stamp === stamp) return cached.loaded;
+      // While the file doesn't load: the last config that loaded (readGatewayConfigFile).
+      const loaded = readGatewayConfigFile(path);
+      if (!loaded.config) return cached?.loaded ?? classificationPolicyFor(undefined);
+      const policy = classificationPolicyFor(loaded.config);
+      if (!loaded.error && stamp !== undefined) cached = { stamp, loaded: policy };
+      return policy;
     });
   }
   // The usage ledger (#323): every model call from here on is counted.
