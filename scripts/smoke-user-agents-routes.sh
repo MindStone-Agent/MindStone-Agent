@@ -255,11 +255,12 @@ cat >"${UNIT_DIR}/stub.mjs" <<'JS'
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 const { handleOllamaDecisionRoutes, defaultAnswer, workingNoteNeeds } = await import(process.env.PROJECT_ROOT + "/scripts/stub-systemone.mjs");
-// Decisions keep nothing; one about a message holding SLOW-MARK is answered after STUB_SLOW_MS (background work in flight).
+// Decisions keep nothing, except about a message holding SLOW-MARK: that one is kept (learning then writes a memory and an
+// event into the agent's store), and its first request is answered after STUB_SLOW_MS (background work in flight).
 const decisions = {
   needs: (id, state) => workingNoteNeeds(id, state),
-  answer: ({ question }) => (question.type === "noul" ? { noul: 0.05 } : defaultAnswer({ question })),
-  delayMs: ({ state }) => (state.probe !== true && JSON.stringify(state).includes("SLOW-MARK") ? Number(process.env.STUB_SLOW_MS ?? 4000) : 0),
+  answer: ({ question, state, id }) => (question.type === "noul" ? { noul: id !== "this_conversation_only" && JSON.stringify(state).includes("SLOW-MARK") ? 0.95 : 0.05 } : defaultAnswer({ question })),
+  delayMs: ({ state, questions }) => (state.probe !== true && "keep" in (questions ?? {}) && JSON.stringify(state).includes("SLOW-MARK") ? Number(process.env.STUB_SLOW_MS ?? 4000) : 0),
   record: (entry) => { if (entry.route === "systemone" && entry.state?.probe !== true) appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "decision", slow: JSON.stringify(entry.state ?? {}).includes("SLOW-MARK"), at: Date.now() })}\n`); },
 };
 const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("") : "");
