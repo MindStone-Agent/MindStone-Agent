@@ -730,9 +730,15 @@ A call: `{ id, at, userId, audience, agentId, personaId, conversationId, session
   browser. The gateway binds an entry only when a write adds it, changes its `schemaHash` or carries
   `allowAgain`; every other entry keeps its stored binding, so a save that resends an inert entry
   leaves it inert.
+- **Skill, persona and KB grants are bound to the item's install id** (design 5.1, "Grants follow
+  the item"). In a request body a list entry is an id, or `{ "id": "…", "allowAgain": true }`; in a
+  response it is `{ id, state }`, `state` being `granted` or the reason it is inert (the item was
+  replaced, or has no install id). The install id itself is never sent. A grant is re-bound only
+  when a write adds the id or carries `allowAgain`, which is classified like a new grant of that
+  kind.
 - **Keys** `__proto__`, `constructor` and `prototype` are refused anywhere in a body (`400`), as in
   the admin API's config merge.
-- **Etags:** one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`, and only Reset is accepted. Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's access routes and the skill, persona and KB removal
+- **Etags:** one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`: Reset is the only policy write accepted, and writes that don't touch the policy still proceed (a `model`-only `PATCH /admin/user-agents`, Agents page moves other than to Chosen, agent create and delete, and removals, which skip the tidy-up, since Reset writes no lists and the install-id rule covers the rest). Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's access routes and the skill, persona and KB removal
   routes change only their own entries, inside the lock, and take no policy etag.
 
 | Endpoint | What it does |
@@ -760,6 +766,7 @@ a grant nobody unlocked.
 |---|---|
 | Web search, web fetch, an MCP tool, delegation | Yes |
 | An MCP entry bound afresh (new, a changed `schemaHash`, or "Allow again") | Yes, whatever the before-and-after comparison shows |
+| A skill or KB grant bound afresh ("Allow again" after the item was replaced) | Yes; for a persona, no |
 | Memory beyond the agent's own (shared or Admin memory) | Yes; version 1 has no key for it |
 | `tools.memory` back on | No: it is the User default and reads only the agent's own memory; background learning follows the install's `memory.learning.enabled`, never `tools.memory` alone (#395 Q1) |
 | Admin skills, Admin KBs | Yes |

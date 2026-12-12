@@ -510,12 +510,12 @@ permission (`admin/permissions.json`).
   - the Agents page's access routes (#534), the only writers of `adminAgentAccess` ("Chosen Users",
     below the key table);
   - the admin API's routes that remove or uninstall a skill, persona or KB, which remove that id
-    from every list in the policy in the same locked write: ids only, always a narrowing, audited
-    ("Dangling ids", below).
+    from every list in the policy in the same locked write: ids only, always a narrowing, audited.
+    This is tidy-up; the control is the install id ("Grants follow the item", below).
 
   Every write happens under the admin write lock, reads the stored file inside the lock, checks the
   result's shape in full and each id it adds or changes, writes a temporary file and renames it
-  (mode 0600), and is audited. Etags: one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`, and only Reset is accepted. Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's access routes and the
+  (mode 0600), and is audited. Etags: one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`: Reset is the only policy write accepted, and writes that don't touch the policy still proceed (a `model`-only `PATCH /admin/user-agents`, Agents page moves other than to Chosen, agent create and delete, and removals, which skip the tidy-up, since Reset writes no lists and the install-id rule covers the rest). Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's access routes and the
   removal routes change only their own entries, inside the lock, and take no policy etag.
 - **A marker for "written before".** After the rename succeeds, a write also creates
   `admin/user-policy.written`, so a policy file that later goes missing reads as invalid, not as
@@ -574,11 +574,11 @@ permission (`admin/permissions.json`).
 | `tools.webSearch`, `tools.webFetch` | bool | Each web tool separately. |
 | `tools.mcp` | map of `"<server>/<tool>"` to a binding, or `false` | A grant per pinned MCP tool, never a wildcard. The binding is `{ schemaHash, url, secret, secretStamp, serverAddedAt }`: the pinned tool's hash, the server's address, the stored secret's name, a stamp of the secret file (its device, inode, size, modification time and change time, read with `fstat`, never its value) and the server entry's `addedAt`. The Console sends only `schemaHash`; the gateway computes the rest at write time. Any mismatch later (the tool re-pinned, the address or secret changed, the secret rewritten under the same name, the server removed and added back) makes the grant inert until the Admin allows it again. `false` is an explicit deny in an override. The gateway binds an entry only when a write adds it, changes its `schemaHash`, or carries `"allowAgain": true` (the Console's "Allow again"); every other entry in the result keeps its stored binding exactly, so a save that resends an inert entry leaves it inert. Any fresh binding is an MCP widening and needs the advanced-settings permission, whatever the before-and-after comparison shows. In a request body an entry is `false`, or an object holding `schemaHash` and, optionally, `allowAgain`; a `state` field is ignored, and any other field is `400`. A fresh binding's `schemaHash` must be the tool's current pin (`409`, `code: "tool_changed"`, otherwise, so the editor reloads). "Allow again" on the MCP page re-binds only the role levels' entries; a User's override entry for the tool is re-bound only on that User's page, and the MCP page's row says how many Users' overrides hold an inert entry for it. Responses show each entry as `{ schemaHash, state }`, where `state` is `granted` or the reason it is inert: never the address, the secret's name or the stamp. |
 | `tools.delegate.ownAgents` | bool | The agent may ask its Owner's other agents, and itself for a fresh start (5.3). Admin agents are never targets in #395. |
-| `skills.available` | list of Admin skill ids | Admin skills offered to User agents. Code-running skills can't be listed (below). |
+| `skills.available` | list of Admin skill ids, each stored with its install id | Admin skills offered to User agents. Code-running skills can't be listed (below). |
 | `skills.builder`, `skills.sharing` | bool | Read by #397 (Skill Builder in User mode; `skill_share`). Stored, validated and served by #395. |
-| `personas.available` | list of persona ids | Personas a User may enable on their agents (#398 reads it). |
+| `personas.available` | list of persona ids, each stored with its install id | Personas a User may enable on their agents (#398 reads it). |
 | `knowledgebases.documents` | bool | The agent's own Documents KB, in recall and `kb_search`. |
-| `knowledgebases.available` | list of install KB ids | Admin KBs added to the agent's recall and `kb_search`. The install's own `documents` KB can never be listed: it holds the Admin's uploads (4.1 row 10). |
+| `knowledgebases.available` | list of install KB ids, each stored with its install id | Admin KBs added to the agent's recall and `kb_search`. The install's own `documents` KB can never be listed: it holds the Admin's uploads (4.1 row 10). |
 | `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. When a write knows only the key (`PATCH /admin/user-agents` reads the owner from the agent's record), `userId` is the key decoded, for a key that isn't hashed; a hashed key's entry is listed by key until the per-User page names the id. A request body never names a key. An Admin's own `ua-` agents take overrides and per-agent entries the same way, under the Admin's key. |
 | `overrides.<userKey>.perAgent.<ua-id>` | narrowing keys | One agent's narrowing; the keys it may hold are listed under "How the levels compose". Kept apart from the role keys under `agents` (`create`, `max`), so the two never merge. The agent must be owned by that User. |
 | `overrides.<userKey>.perAgent.<ua-id>.rankedRecall` | `false` only | The Admin's per-agent Ranked Recall switch (#395 Q3). Kept here, not in the agent's record, so the Owner's switch can't undo it. Removing it (Ranked Recall back on) is free, and like the "off" it is Admin-only and audited. |
@@ -634,7 +634,8 @@ effective(A) = granted(A) + ownPrivateSkills(A)
   - The plan tool: `tools.todo.enabled`. `kb_search` and KBs: `tools.kbSearch.enabled` and
     `knowledgebases.recall.enabled`.
   - Skills: installed, not disabled, not code-running. Personas and KBs: loadable; never the
-    install's `documents` KB.
+    install's `documents` KB. For all three, the item's install id matches the one the grant
+    recorded ("Grants follow the item", below).
   - Models: the install's User choices (#391's rule over #546's list).
   - Background learning and the working note: `memory.learning.enabled` and
     `memory.workingNote.enabled` (turning either back on needs the advanced-settings permission, as
@@ -746,12 +747,35 @@ gateway's own writes are validated first.
 the admin API checks only an agent description a change sets. An id already stored that no longer
 names anything (a skill, persona or KB removed, an MCP tool unpinned, a model off the install's
 list, an agent deleted) grants nothing, is reported (`problems`, kind `dangling`; a doctor warning),
-and never blocks a write; removing it is free. A skill, persona or KB id can't come back to life
-through the admin API: the routes that remove or uninstall one also remove its id from the policy
-(the fourth writer). MCP needs no such step, since the binding won't match a different tool.
-**Residual:** an item removed on the host, outside the admin API, leaves its id listed, and an item
-created later under that id inherits the grant. That is host access (T20); the doctor's dangling
-warning names the id first.
+and never blocks a write; removing it is free.
+
+**Grants follow the item, not just its id.** A skill, persona or KB grant is bound to the item's
+install identity, checked where grants are read, as MCP grants are bound to the tool:
+- Every product path that installs or creates a skill, persona or KB (the admin API, the CLI, a
+  shared skill's approval, pack install) writes a random install id into a small file in the item's
+  folder, `.mindstone-install.json`, which goes when the folder goes.
+- The policy stores, beside each id it lists, the install id it was granted under. The gateway
+  records it when a write adds the id or carries "Allow again", first writing one for an item that
+  has none (one made by hand on the host).
+- At turn time a grant applies only when the item's current install id, read without following
+  links, matches the recorded one. An item removed by any path (the CLI's `mindstone skill
+  uninstall`, pack uninstall, the host) and created again under the same id has a new install id, or
+  none, so the old grant is inert: shown like an inert MCP grant, with "Allow again", which is
+  classified like a new grant of that kind (skills and KBs need the advanced-settings permission;
+  personas don't).
+- It fails closed: an item with no install id, or a different one, is never granted. An install path
+  that misses the file (a pack update that replaces the folder and can't keep it, say) can only hide
+  the item from Users until it is allowed again, never expose one.
+- Built-in skills come from code, not a folder, and have the fixed identity `builtin`; an installed
+  skill under a built-in's id has its own install id, so a grant of the built-in doesn't carry over.
+- Editing an item in place keeps its install id, which is right: it is the same item.
+- **Residual:** copying an item's whole folder on the host copies its install id (host access, T20).
+
+Why a new file: none of the existing metadata identifies one install. A skill's `createdAt` in
+`skill.json` is optional, and in a pack it is written by the pack's author, so a copy or a new skill
+can carry the same value. `kb.json` holds only `id`, `name` and `version`. A persona's
+`metadata.json` has a timestamp on some paths and none on others. A random id in its own file,
+written only at install, changes exactly when the item is replaced.
 
 **#288.** Its per-tool "allow for all users" on the MCP page writes `users.tools.mcp` entries.
 
