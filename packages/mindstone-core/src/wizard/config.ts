@@ -44,6 +44,7 @@ import {
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 import { agentDelegationIssues } from "../config/agent-entry.js";
+import { modelAllowlistProblem } from "../config/model-allowlist.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -259,6 +260,16 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     if (value !== undefined && (typeof value !== "string" || !/^[^/\s]+\/\S+$/.test(value) || value.length > 200)) {
       issues.push(`routing.${key} must be a model named as provider/model (one line, at most 200 characters)`);
     }
+  }
+
+  // The models agents may use (#538): a non-empty list of provider/model ids, or unset. Only a value the write
+  // changes is checked: one already stored (hand-edited) never blocks an unrelated save, as with ids, and the
+  // doctor warns about it. Clearing it is always accepted.
+  if (config.routing?.availableModels !== undefined) {
+    const stored = (options.before as MindStoneConfig | undefined)?.routing?.availableModels;
+    const changed = options.before === undefined || JSON.stringify(stored) !== JSON.stringify(config.routing.availableModels);
+    const problem = modelAllowlistProblem(config.routing.availableModels);
+    if (problem && changed) issues.push(`routing.availableModels ${problem}`);
   }
 
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
