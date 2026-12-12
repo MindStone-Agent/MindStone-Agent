@@ -9,7 +9,7 @@
  * - Ownership is by owner key (`console:<user part>`), never by role: an Admin who owns a User agent reaches it, and no
  *   one reaches someone else's. The install caller owns none.
  */
-import { agentStoreKey, consoleSessionKeyPart, consoleUserOwnerKey, isUserAgentStore, multiUserEnabled, todoSettings, type AgentPaths, type MindStoneConfig } from "@mindstone-agent/core";
+import { agentStoreKey, consoleSessionKeyPart, consoleUserOwnerKey, isUserAgentStore, multiUserEnabled, type AgentPaths, type MindStoneConfig } from "@mindstone-agent/core";
 
 /** Who a request is for. */
 export type TurnCaller = {
@@ -52,16 +52,22 @@ export const USER_AGENT_SESSION_PREFIX = "user:";
 
 /**
  * A User agent's conversation (#391): `user:<user part>:<agent id>:<conversation part>`. One per user, agent and
- * Console conversation; `no-conversation` when the Console sends none. Never the install's single session.
+ * Console conversation; `%no-conversation` when the Console sends none, which no conversation id can encode to
+ * (consoleSessionKeyPart never writes "%n"). Never the install's single session.
  */
+export const NO_CONVERSATION_PART = "%no-conversation";
 export function userAgentSessionKey(caller: TurnCaller, agentId: string, conversationId: string | undefined): string {
   if (!caller.userKey) throw new Error("a User agent's session needs the caller's user id");
-  return [USER_AGENT_SESSION_PREFIX.slice(0, -1), caller.userKey, agentId, conversationId ? consoleSessionKeyPart(conversationId) : "no-conversation"].join(":");
+  return [USER_AGENT_SESSION_PREFIX.slice(0, -1), caller.userKey, agentId, conversationId ? consoleSessionKeyPart(conversationId) : NO_CONVERSATION_PART].join(":");
 }
 
-/** Whether a session key a caller names is one kept for User agents (the prefix in any case), with Users' agents on. */
+/**
+ * Whether a session key a caller names is one kept for User agents, with Users' agents on: the prefix in any case,
+ * full-width or other compatibility forms (NFKC), and with spaces, control and invisible format characters taken out.
+ */
 export function reservedSessionKey(config: MindStoneConfig | undefined, sessionKey: unknown): boolean {
-  return multiUserEnabled(config) && typeof sessionKey === "string" && sessionKey.trim().toLowerCase().startsWith(USER_AGENT_SESSION_PREFIX);
+  if (!multiUserEnabled(config) || typeof sessionKey !== "string") return false;
+  return sessionKey.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase().startsWith(USER_AGENT_SESSION_PREFIX);
 }
 
 /** The refusal for a session key kept for User agents: the same for every surface. */
@@ -78,48 +84,42 @@ export function storeSessionKey(paths: AgentPaths, sessionKey: string): string {
 }
 
 /**
- * What a User agent's own turn may use (design §5.3, Q6 A): its own memory (search and read, the save tools,
- * memory_feedback, learning, the working note, its MEMORY.md and its own invariants), the todo tool and kb_search on its
- * own Documents; no web, MCP, delegation, sandbox, built-in tools, skills, personas or persona/skill/network proposals.
- * Undefined for every other turn: nothing about it changes. #395 makes these grants the Admin's policy.
+ * What a User agent's own turn opens or keeps closed through this object (design §5.3, Q6 A), each field read where it
+ * gates: Ranked Recall from the agent's record, and the web tools and delegation, which the install's settings could
+ * otherwise offer a User agent (tools.web.audiences, routing.delegation.nonOwner). Everything else a User agent's turn
+ * lacks (MCP tools, the sandbox, built-in tools, skills, a persona, persona, skill and network proposals) is closed by
+ * its audience, `agent_owner`, which every owner check refuses; what it has (its own memory, todo, kb_search on its own
+ * Documents) is opened by name at each tool's own gate. Undefined for every other turn: nothing about it changes. #395
+ * adds a field here for each grant it makes the Admin's, and reads it at that gate.
  */
 export type TurnCapabilities = {
-  memory: true;
-  todo: boolean;
-  kbSearch: true;
   /** Ranked Recall, from the agent's record. */
-  rankedRecall: boolean;
-  web: false;
-  mcp: false;
-  delegate: false;
-  sandbox: false;
-  builtinTools: false;
-  skills: false;
-  personas: false;
-  proposeComponents: false;
+  readonly rankedRecall: boolean;
+  /** The web tools: off (a policy grant with #395). */
+  readonly web: false;
+  /** Delegation: off (later work, design §5.3). */
+  readonly delegate: false;
 };
 
-export function capabilitiesForTurn(config: MindStoneConfig | undefined, paths: AgentPaths, record: { rankedRecall: boolean } | undefined): TurnCapabilities | undefined {
+export function capabilitiesForTurn(_config: MindStoneConfig | undefined, paths: AgentPaths, record: { rankedRecall: boolean } | undefined): TurnCapabilities | undefined {
   if (!isUserAgentStore(paths)) return undefined;
-  return {
-    memory: true,
-    todo: todoSettings(config).enabled,
-    kbSearch: true,
-    rankedRecall: record?.rankedRecall === true,
-    web: false,
-    mcp: false,
-    delegate: false,
-    sandbox: false,
-    builtinTools: false,
-    skills: false,
-    personas: false,
-    proposeComponents: false,
-  };
+  return { rankedRecall: record?.rankedRecall === true, web: false, delegate: false };
 }
+
+/**
+ * A User agent's turn components (#391): no skills and no knowledge base lists at all. An absent list means "every
+ * one", so a turn without a persona would otherwise allow every installed skill and global KB to whatever reads them.
+ */
+export const USER_AGENT_TURN_COMPONENTS: Readonly<{ skills: string[]; globalKnowledgebases: string[]; stepKnowledgebases: string[] }> = Object.freeze({ skills: [], globalKnowledgebases: [], stepKnowledgebases: [] });
 
 /** The readable answer for a request that names another model for a User agent (#417): the model is fixed. */
 export function lockedModelRefusalText(model: string): string {
   return `This agent uses ${model}, chosen when it was created. To use a different model, create a new agent.`;
+}
+
+/** The readable answer when a User agent's model is one the install doesn't have (any more): never another model. */
+export function unavailableUserAgentModelText(model: string): string {
+  return `This agent's model, ${model}, isn't available on this install. Ask your administrator.`;
 }
 
 /** The readable answer when a User agent has no model to run on: never Pi's default. */

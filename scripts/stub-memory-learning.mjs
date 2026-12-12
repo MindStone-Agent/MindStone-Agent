@@ -155,6 +155,9 @@ const server = createServer((req, res) => {
     // LEARN-MUTATE: the reply proposes a calendar change through a connector (the user-agents smoke checks a User
     // agent's turn records none).
     if (role === "chat" && marker === "LEARN-MUTATE") return respond(res, parsed, "Scheduled.\n\n```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"title\":\"MUTATE-MARK\"}}\n```");
+    // LEARN-SKILL and LEARN-PERSONA: the reply proposes a skill or a persona (a User agent's turn records neither).
+    if (role === "chat" && marker === "LEARN-SKILL") return respond(res, parsed, "A skill.\n\n```mindstone-skill-proposal\n{\"id\":\"ua-probe-skill\",\"label\":\"Probe skill\",\"description\":\"A probe skill.\",\"whenToUse\":[\"probing\"],\"outputs\":[\"a probe\"],\"safetyNotes\":[\"none\"]}\n```");
+    if (role === "chat" && marker === "LEARN-PERSONA") return respond(res, parsed, "A persona.\n\n```mindstone-persona-proposal\n{\"id\":\"ua-probe-persona\",\"name\":\"Probe\",\"voice\":\"Plain.\"}\n```");
     if (role === "chat" && marker === "LEARN-PROPOSE") return respond(res, parsed, "Noted.\n\n```mindstone-memory-proposal\n{\"path\":\"notes/ua-private.md\",\"content\":\"PROPOSE-MARK a private note.\"}\n```");
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
     if (role === "writer" && marker === "LEARN-MIXED") {

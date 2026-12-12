@@ -128,17 +128,29 @@ for (const caller of [ONE, ADMIN_ONE]) {
   if (!got.ok || got.paths.store !== "user" || got.record?.ownerKey !== "console:one") F("UA2", `its owner (${caller.role}) has no store of its own`);
 }
 if (store("ua-zzz9", on, ONE).ok || store("ua-a1", off, ONE).ok) F("UA2", "an unlisted agent, or one with Users' agents off, got a store");
+// A user id in another case is another owner (owner keys keep case).
+if (store("ua-a1", on, ua.turnCallerOf({ userId: "ONE", userRole: "user" }, true)).ok) F("UA2", "an owner key in another case owns the agent");
 for (const id of ["default", "helper", "someone"]) if (store(id, on, INSTALL).paths?.store !== "default") F("UA2", `${id} is not the default store`);
 if (gw.agentIdFromModel(on, "mindstone/ua-a1", undefined, "non_owner") !== "ua-a1") F("UA2", "a User agent model fell back to default with Users' agents on");
 if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "UA-a1") F("UA2", "the prefix in another case fell back to default with Users' agents on");
 if (gw.agentIdFromModel(off, "mindstone/ua-a1", undefined, "non_owner") !== "default") F("UA2", "with Users' agents off a ua- model no longer falls back as before");
+// A model that looks like a User agent but isn't written exactly is refused (never the default agent) with them on.
+for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1"]) {
+  const id = gw.agentIdFromModel(on, model, undefined, "non_owner");
+  if (id === "default" || store(id, on, ONE).ok) F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}`);
+  if (gw.agentIdFromModel(off, model, undefined, "non_owner") !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} no longer falls back as before`);
+}
 console.log("UA2 ok");
 
 // UA3: session keys and per-store state keys.
 if (ua.userAgentSessionKey(ONE, "ua-a1", "conv 1") !== "user:one:ua-a1:conv%201") F("UA3", `the key: ${ua.userAgentSessionKey(ONE, "ua-a1", "conv 1")}`);
-if (ua.userAgentSessionKey(ONE, "ua-a1", undefined) !== "user:one:ua-a1:no-conversation") F("UA3", "the key with no conversation");
+if (ua.userAgentSessionKey(ONE, "ua-a1", undefined) !== "user:one:ua-a1:%no-conversation") F("UA3", "the key with no conversation");
+if (ua.userAgentSessionKey(ONE, "ua-a1", "no-conversation") === ua.userAgentSessionKey(ONE, "ua-a1", undefined) || ua.userAgentSessionKey(ONE, "ua-a1", "%no-conversation") === ua.userAgentSessionKey(ONE, "ua-a1", undefined)) F("UA3", "a conversation id shares the no-conversation session");
 if (ua.userAgentSessionKey(ONE, "ua-a1", "c") === ua.userAgentSessionKey(ONE, "ua-a2", "c")) F("UA3", "two agents of one User share a key in one conversation");
 if (!ua.reservedSessionKey(on, "user:one:ua-a1:c") || !ua.reservedSessionKey(on, " USER:x") || ua.reservedSessionKey(on, "agent:default:main") || ua.reservedSessionKey(off, "user:x")) F("UA3", "the user: prefix");
+for (const lookalike of ["\uff55\uff53\uff45\uff52\uff1ax", "\u200buser:x", "us\u200ber:x", "user\u0000:x", "user :x"]) {
+  if (!ua.reservedSessionKey(on, lookalike)) F("UA3", `a look-alike user: prefix passed: ${JSON.stringify(lookalike)}`);
+}
 const userPaths = store("ua-a1", on, ONE).paths;
 const otherPaths = store("ua-b1", on, TWO).paths;
 if (ua.storeSessionKey(userPaths, "k") === ua.storeSessionKey(otherPaths, "k") || ua.storeSessionKey(userPaths, "k") === ua.storeSessionKey(core.defaultAgentPaths(), "k")) F("UA3", "two stores share a per-session state key");
@@ -150,7 +162,9 @@ console.log("UA3 ok");
 
 // UA4: what a User agent turn may use.
 const caps = ua.capabilitiesForTurn(on, userPaths, { rankedRecall: true });
-if (!caps || caps.web || caps.mcp || caps.delegate || caps.sandbox || caps.builtinTools || caps.skills || caps.personas || caps.proposeComponents || !caps.memory || !caps.kbSearch || !caps.rankedRecall) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
+if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || Object.keys(caps).length !== 3) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
+const comps = ua.USER_AGENT_TURN_COMPONENTS;
+if (!Array.isArray(comps.skills) || comps.skills.length || !Array.isArray(comps.globalKnowledgebases) || comps.globalKnowledgebases.length || !Array.isArray(comps.stepKnowledgebases) || comps.stepKnowledgebases.length) F("UA4", `a User agent turn components are not empty lists: ${JSON.stringify(comps)}`);
 if (ua.capabilitiesForTurn(on, userPaths, { rankedRecall: false })?.rankedRecall !== false) F("UA4", "Ranked Recall is not the record's");
 if (ua.capabilitiesForTurn(on, core.defaultAgentPaths(), undefined) !== undefined) F("UA4", "the default store has capabilities");
 const piConfig = { ...on, routing: { mode: "pi-session", pi: { gatewayBuiltinTools: ["bash"] } }, sandbox: { enabled: true } };
@@ -201,6 +215,16 @@ const mutateReply = "ok\n\n```mindstone-calendar-proposal\n{\"operation\":\"crea
 const noMutation = core.applyActionProposalDiscipline({ replyText: mutateReply, origin: "openai", agentId: "ua-a1", ownerKey: "console:one", allowConnectorMutations: false, store: approvals, paths: userPaths });
 if (noMutation.proposals.length || noMutation.text.includes("mindstone-calendar-proposal")) F("UA5", "a connector mutation was proposed (or left in the reply) with mutations not allowed");
 if (core.applyActionProposalDiscipline({ replyText: mutateReply, origin: "openai", agentId: "default", store: approvals }).proposals[0]?.kind !== "connector_mutation") F("UA5", "control: an install turn cannot propose a connector mutation");
+// A hidden proposal never makes a prefix lookup ambiguous (nor answers for one).
+const prefixPath = join(base, "prefix.json");
+writeFileSync(prefixPath, JSON.stringify({ actions: [
+  { id: "aaaaaaaa-1111-4000-8000-000000000001", kind: "memory_write", connectorId: "openai", agentId: "ua-a1", ownerKey: "console:one", summary: "OWNED", status: "pending", memory: { path: "o.md", content: "o" } },
+  { id: "aaaaaaaa-2222-4000-8000-000000000002", kind: "memory_write", connectorId: "openai", agentId: "default", summary: "INSTALL", status: "pending", memory: { path: "i.md", content: "i" } },
+] }));
+const prefixStore = new core.ApprovalStore({ path: prefixPath });
+let prefixFound = "";
+try { prefixFound = (core.checkApprovable(prefixStore, "aaaaaaaa") as { action?: { id?: string } }).action?.id ?? "(no action)"; } catch (error) { prefixFound = `refused ${(error as { code?: string }).code}`; }
+if (prefixFound !== "aaaaaaaa-2222-4000-8000-000000000002") F("UA5", `a hidden proposal changed a prefix lookup: ${prefixFound}`);
 // The CLI on the gateway host neither lists nor shows a User agent proposal.
 const { execFileSync } = await import("node:child_process");
 const hostStore = new core.ApprovalStore();
@@ -220,7 +244,7 @@ const installKbs = base + "/kbs";
 const ownKbs = join(userPaths.agentRoot, "knowledgebases");
 for (const [root, id, mark] of [[installKbs, "documents", "INSTALL-DOCS-MARK"], [installKbs, "notes", "INSTALL-NOTES-MARK"], [ownKbs, "documents", "OWN-DOCS-MARK"], [ownKbs, "extra", "OWN-EXTRA-MARK"]]) {
   mkdirSync(join(root, id, "sources"), { recursive: true });
-  writeFileSync(join(root, id, "kb.json"), JSON.stringify({ name: id }));
+  writeFileSync(join(root, id, "kb.json"), JSON.stringify({ name: `${root === installKbs ? "INSTALL-NAME" : "OWN-NAME"} ${id}`, description: `${root === installKbs ? "INSTALL-DESC" : "OWN-DESC"} ${id}` }));
   writeFileSync(join(root, id, "sources", "s.md"), `# ${id}\n\nThe heron plan is ${mark}.\n`);
   const done = await core.ingestMindStoneKnowledgebase(root, id, {});
   if (!done.ok) F("UA6", `control: ${id} did not ingest: ${done.error}`);
@@ -230,6 +254,11 @@ const userKb = JSON.stringify(core.discoverKnowledgebaseRecall({ config: kbConfi
 if (!userKb.includes("OWN-DOCS-MARK")) F("UA6", "a User agent does not read its own Documents");
 if (userKb.includes("INSTALL-DOCS-MARK") || userKb.includes("INSTALL-NOTES-MARK")) F("UA6", "a User agent reads the install knowledge bases");
 if (userKb.includes("OWN-EXTRA-MARK")) F("UA6", "a User agent reads a knowledge base in its folder other than Documents");
+// kb_search names only the agent's own Documents knowledge base in its description, never an install KB's name.
+const kbTools = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
+const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: { ...kbConfig, routing: { mode: "pi-session" } }, audience: "agent_owner", components: {}, paths: userPaths });
+if (/INSTALL-NAME|INSTALL-DESC/.test(userKbTool?.description ?? "")) F("UA6", `kb_search names an install knowledge base for a User agent: ${userKbTool.description}`);
+if (!userKbTool || !userKbTool.description.includes("OWN-NAME documents")) F("UA6", `control: kb_search does not name the agent's own Documents: ${userKbTool?.description ?? "(no tool)"}`);
 const installKb = JSON.stringify(core.discoverKnowledgebaseRecall({ config: kbConfig }).documents);
 if (!installKb.includes("INSTALL-DOCS-MARK") || installKb.includes("OWN-DOCS-MARK")) F("UA6", "control: the default store reads the install knowledge bases only");
 console.log("UA6 ok");
@@ -266,6 +295,9 @@ for (const [label, agentId, agentPaths, audience] of [["a User agent store as th
   const routed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId, agentPaths, audience, config: on });
   if (routed.status !== 404) F("UA10", `${label}: ${routed.status}`);
 }
+// A User agent's store with another agent's id: refused (its identity and record are the named agent's only).
+const crossed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-b1", agentPaths: userPaths, audience: "agent_owner", config: on });
+if (crossed.status !== 404) F("UA10", `a User agent store ran for another agent (${crossed.status})`);
 // With no store given, the turn resolves one as the install's own client, which owns no User agent.
 const noStore = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-a1", audience: "agent_owner", config: on });
 if (noStore.status !== 404) F("UA10", `no store given: a User agent turn ran for the install (${noStore.status})`);
@@ -334,8 +366,9 @@ json.dump({"version": 2, "agents": [
   rec("ua-a3", "console:user-one", "Cinder", rr=False),
   rec("ua-b1", "console:user-two", "Delta"),
   rec("ua-l1", "console:user-one", "Linked"),
+  rec("ua-m1", "console:user-one", "Missing", "stub/missing"),
 ]}, open(d + "/agents/index.json", "w"))
-for i in ["ua-a1", "ua-a2", "ua-a3", "ua-b1", "ua-l1"]:
+for i in ["ua-a1", "ua-a2", "ua-a3", "ua-b1", "ua-l1", "ua-m1"]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
 open(d + "/agents/ua-a1/IDENTITY.md", "w").write("# Atlas\n\nIDENT-A1-MARK: Atlas keeps notes.\n")
 open(d + "/agents/ua-a1/USER.md", "w").write("USER-A1-MARK: the owner of Atlas.\n")
@@ -485,6 +518,12 @@ if (asked.status !== 200 || !asked.text.includes("This agent uses stub/other, ch
 if (asked.made.length || transcriptLines("ua-a1") !== linesBefore) F("GU5", "a request naming another model was run or stored");
 const askedResp = await post("/v1/responses", { model: "mindstone/ua-a1", metadata: { model: "stub/chat" }, input: "LEARN-NONE use another model" }, who("user", "user-one", "a1-c4"));
 if (askedResp.status !== 200 || !askedResp.text.includes("This agent uses stub/other")) F("GU5", `responses, another model named: ${askedResp.status} ${askedResp.text.slice(0, 300)}`);
+// A record model the install doesn't have (Pi doesn't know it): answered in words, never run on another model.
+const missing = await chat("user", "user-one", "mindstone/ua-m1", "m1-c1", "LEARN-NONE hello");
+if (missing.status !== 200 || !missing.text.includes("isn't available on this install")) F("GU5", `a model Pi doesn't know: ${missing.status} ${missing.text.slice(0, 300)}`);
+if (missing.made.length || existsSync(join(D, "agents", "ua-m1", "transcripts"))) F("GU5", "a model Pi doesn't know ran on another model, or stored the message");
+const missingResp = await post("/v1/responses", { model: "mindstone/ua-m1", input: "LEARN-NONE hello" }, who("user", "user-one", "m1-c2"));
+if (missingResp.status !== 200 || !missingResp.text.includes("isn't available on this install")) F("GU5", `responses, a model Pi doesn't know: ${missingResp.status} ${missingResp.text.slice(0, 300)}`);
 const own = await chat("user", "user-one", "mindstone/ua-a1", "a1-c5", "LEARN-NONE same model", { metadata: { model: "stub/other" } });
 if (own.status !== 200 || own.last?.model !== "other") F("GU5", "control: naming the agent's own model was refused");
 console.log("GU5 ok");
@@ -504,6 +543,9 @@ const oaiCases = [
   ["an Admin naming Atlas in metadata", { model: "mindstone/default", metadata: { agentId: "ua-a1" } }, who("admin", "user-admin", "r1")],
   ["the install naming Atlas in metadata", { model: "mindstone/default", metadata: { agentId: "ua-a1" } }, {}],
   ["User 1 naming an agent whose folder holds a link", { model: "mindstone/ua-l1" }, who("user", "user-one", "r1")],
+  ["User 2 naming Atlas with the prefix in another case", { model: "MindStone/ua-a1" }, who("user", "user-two", "r1")],
+  ["User 2 naming Atlas with a trailing space", { model: "mindstone/ua-a1 " }, who("user", "user-two", "r1")],
+  ["User 1 naming Atlas not written exactly", { model: "MindStone/ua-a1" }, who("user", "user-one", "r1")],
 ];
 for (const [label, body, headers] of oaiCases) {
   const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "REFUSED-PROBE" }] }, headers);
@@ -543,7 +585,7 @@ await chat("user", "user-one", "mindstone/ua-a2", "shared-c", "LEARN-NONE two");
 if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:shared-c") || !transcriptKeys("ua-a2").includes("user:user-one:ua-a2:shared-c")) F("GU3", `the session keys: ${JSON.stringify([transcriptKeys("ua-a1"), transcriptKeys("ua-a2")])}`);
 if (transcriptKeys("ua-a1").some((k) => !k.startsWith("user:user-one:ua-a1:"))) F("GU3", `a key in Atlas store is not its own: ${transcriptKeys("ua-a1").join(", ")}`);
 await chat("user", "user-one", "mindstone/ua-a1", undefined, "LEARN-NONE no conversation");
-if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:no-conversation")) F("GU3", `with no conversation id (single-session mode): ${transcriptKeys("ua-a1").join(", ")}`);
+if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:%no-conversation")) F("GU3", `with no conversation id (single-session mode): ${transcriptKeys("ua-a1").join(", ")}`);
 const reserved = [
   ["the Admin metadata", () => post("/v1/chat/completions", { model: "mindstone/default", metadata: { sessionKey: "user:user-one:ua-a1:a1-c1" }, messages: [{ role: "user", content: "x" }] }, who("admin", "user-admin", "r2"))],
   ["REST chat/send", () => post("/chat/send", { text: "x", sessionKey: "user:user-one:ua-a1:a1-c1" })],
@@ -584,6 +626,14 @@ for (const decision of ["approve", "reject"]) {
   const u = await post(`/admin/approvals/${fake}/${decision}`, {}, adminHeaders);
   if (r.status !== 404 || r.text.replace(mine.id, "ID") !== u.text.replace(fake, "ID")) F("GU6", `the Admin can ${decision} a User agent proposal: ${r.status} ${r.text.slice(0, 200)}`);
 }
+// Skill and persona proposals from a User agent turn are never recorded; the Admin turn's are (control).
+for (const [marker, kind] of [["LEARN-SKILL", "skill_install"], ["LEARN-PERSONA", "persona_create"]]) {
+  await chat("user", "user-one", "mindstone/ua-a1", `a1-${marker}`, `${marker} please`);
+  await chat("admin", "user-admin", "mindstone/default", `adm-${marker}`, `${marker} please`);
+  const recorded = JSON.parse(readFileSync(join(D, "approvals", "actions.json"), "utf8")).actions.filter((a) => a.kind === kind);
+  if (!recorded.some((a) => a.agentId === "default")) F("GU6", `control: the Admin turn recorded no ${kind}`);
+  if (recorded.some((a) => a.agentId === "ua-a1")) F("GU6", `a User agent turn recorded a ${kind}`);
+}
 // A connector mutation (a calendar change) from a User agent turn is never recorded; the Admin turn's is (control).
 await chat("user", "user-one", "mindstone/ua-a1", "a1-c7", "LEARN-MUTATE schedule it");
 await chat("admin", "user-admin", "mindstone/default", "adm-c7", "LEARN-MUTATE schedule it");
@@ -600,7 +650,7 @@ await group("GU7", async () => {
 const models = async (headers) => JSON.parse((await get("/v1/models", headers)).text).data;
 const one = await models(who("user", "user-one"));
 const names = Object.fromEntries(one.filter((m) => m.id.startsWith("mindstone/ua-")).map((m) => [m.id, m.name]));
-if (JSON.stringify(names) !== JSON.stringify({ "mindstone/ua-a1": "Atlas", "mindstone/ua-a2": "Beacon", "mindstone/ua-a3": "Cinder" })) F("GU7", `User 1 models: ${JSON.stringify(names)}`);
+if (JSON.stringify(names) !== JSON.stringify({ "mindstone/ua-a1": "Atlas", "mindstone/ua-a2": "Beacon", "mindstone/ua-a3": "Cinder", "mindstone/ua-m1": "Missing" })) F("GU7", `User 1 models: ${JSON.stringify(names)}`);
 const two = (await models(who("user", "user-two"))).filter((m) => m.id.startsWith("mindstone/ua-")).map((m) => m.id);
 if (JSON.stringify(two) !== JSON.stringify(["mindstone/ua-b1"])) F("GU7", `User 2 models: ${JSON.stringify(two)}`);
 for (const [label, headers] of [["the Admin", who("admin", "user-admin")], ["the install", {}]]) {

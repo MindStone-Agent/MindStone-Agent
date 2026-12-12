@@ -161,8 +161,8 @@ const USER_AGENT_STORE_ENTRIES = [
  * case on a case-insensitive disk, is refused. Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must
  * be that entry itself, not a link; anything below them isn't checked. Checked when the store is resolved: a link
  * someone with write access to the host's data folder plants below the top level, or afterwards, isn't caught (the
- * host's data folder is the trust boundary). The files the gateway itself creates or reads by name in a User agent's
- * folder (IDENTITY.md, USER.md, an approved memory file) are opened without following links.
+ * host's data folder is the trust boundary). The files the gateway reads by name in a User agent's folder (IDENTITY.md
+ * and USER.md) are opened without following links.
  */
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;

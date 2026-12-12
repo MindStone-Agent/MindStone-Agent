@@ -69,6 +69,8 @@ import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVis
 import {
   INSTALL_CALLER,
   NO_USER_AGENT_MODEL_TEXT,
+  USER_AGENT_TURN_COMPONENTS,
+  unavailableUserAgentModelText,
   RESERVED_SESSION_KEY_CODE,
   RESERVED_SESSION_KEY_TEXT,
   callerOwns,
@@ -1105,15 +1107,30 @@ function userAgentModel(config: MindStoneConfig | undefined, record: UserAgentRe
 }
 
 /**
- * A User agent's owner naming a model in the request's metadata (#417): the model is fixed, so a model other than the
- * agent's (or this agent's own alias) gets the readable answer instead of a turn. Undefined: no such request.
+ * Whether a User agent's model is one Pi knows, on the Pi routes (#391): Pi would run an id it doesn't know on another
+ * model (the install default, or the first it has), and a User agent's model is fixed. Other routes have no model list.
  */
-function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): string | undefined {
+async function userAgentModelAvailable(config: MindStoneConfig | undefined, model: string): Promise<boolean> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return true;
+  try {
+    return await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).hasModel(model);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The answer a User agent's turn gets in place of running (#417): its model is fixed, so a request naming another model
+ * (other than this agent's own alias) is refused readably, and so is an agent with no model, or one whose model the
+ * install no longer has. Undefined: the turn may run.
+ */
+async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): Promise<string | undefined> {
   const locked = userAgentModel(config, record);
   if (!locked) return NO_USER_AGENT_MODEL_TEXT;
-  if (typeof requested !== "string" || !requested.trim()) return undefined;
-  if (requested === locked || requested === `mindstone/${agentId}`) return undefined;
-  return lockedModelRefusalText(locked);
+  if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);
+  if (!(await userAgentModelAvailable(config, locked))) return unavailableUserAgentModelText(locked);
+  return undefined;
 }
 
 function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
@@ -1732,10 +1749,20 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
   // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
-  // resolved (turnAgentStore), and anyone else is refused.
+  // resolved (turnAgentStore), and anyone else is refused. A model that looks like one but isn't written exactly
+  // `mindstone/<id>` (another case, spaces, no "mindstone/") is refused too: never the default agent.
   if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
+  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   return "default";
+}
+
+/** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
+const NOT_A_USER_AGENT_ID = "ua-";
+
+/** A model id that looks like a User agent's, in any case or spacing, with or without "mindstone/". */
+function looksLikeUserAgentModel(model: string): boolean {
+  return /^(mindstone\/)?ua-/.test(model.trim().toLowerCase());
 }
 
 /**
@@ -3095,6 +3122,8 @@ async function runConfiguredRouteUncounted(input: {
   // A User agent's store holds only its owner's own turns, and "agent_owner" is only ever such a turn (#391): anything
   // else is refused as an agent this request can't use.
   if (isUserAgentStore(agentPaths) !== (input.audience === "agent_owner")) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // A User agent's store is that agent's only: its identity, record and files are read for the agent the turn names.
+  if (isUserAgentStore(agentPaths) && agentPaths.agentId !== input.agentId) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   // What a User agent's turn may use (design §5.3); undefined for every other turn, which nothing below changes.
   const agentRecord = isUserAgentStore(agentPaths) ? userAgentRecord(agentPaths.dataDir, input.agentId) : undefined;
   const capabilities = capabilitiesForTurn(input.config, agentPaths, agentRecord);
@@ -3344,7 +3373,9 @@ async function runConfiguredRouteUncounted(input: {
     // The answering persona's skills and knowledge bases (#125).
     // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
     // step from the task's words, so nothing is worked out again for it.
-    const turnComponents = input.componentBounds ?? resolveTurnComponents({
+    // A User agent's turn: no skills and no knowledge base lists at all (an absent list means "every one"), so no
+    // consumer can reach the install's skills or KBs through a gate it forgets (#391).
+    const turnComponents = capabilities ? { ...USER_AGENT_TURN_COMPONENTS } : input.componentBounds ?? resolveTurnComponents({
       persona: personaResult.persona,
       failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
       decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
@@ -5145,9 +5176,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   const approvalMatch = APPROVAL_PATH.exec(url.pathname);
   if (req.method === "GET" && approvalMatch && !approvalMatch[2]) {
-    const action = new ApprovalStore().get(approvalMatch[1]!);
-    // A User agent's proposal is the same "no match" as one that doesn't exist (#391).
-    if (!action || !approvalVisibleTo(action, undefined)) {
+    // A User agent's proposal is the same "no match" as one that doesn't exist (#391), and never makes a prefix ambiguous.
+    const action = new ApprovalStore().get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined));
+    if (!action) {
       sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"` });
       return;
     }
@@ -6151,13 +6182,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     };
     // Installing a skill changes what the agent is told on every turn, so it
     // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
     // Letting the sandbox reach a domain opens it to the internet there, so it needs the
     // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
@@ -9821,7 +9852,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
     // answered in words, with nothing stored and no model asked.
-    const responsesModelRefusal = audience === "agent_owner" ? userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    const responsesModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
     if (responsesModelRefusal) {
       sendJson(res, 200, {
         id: `resp_notice_${Date.now().toString(36)}`,
@@ -9991,7 +10022,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
     // answered in words, with nothing stored and no model asked.
-    const chatModelRefusal = audience === "agent_owner" ? userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    const chatModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
     if (chatModelRefusal) {
       const id = `chatcmpl-notice-${Date.now().toString(36)}`;
       if (input.stream === true) {

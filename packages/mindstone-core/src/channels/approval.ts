@@ -285,9 +285,10 @@ export class ApprovalStore {
     return this.#read().actions.filter((action) => action.status === "pending");
   }
 
-  get(id: string): ProposedAction | undefined {
-    // Full ids match exactly; short prefixes (>= 8 chars) match uniquely.
-    const actions = this.#read().actions;
+  get(id: string, visible?: (action: ProposedAction) => boolean): ProposedAction | undefined {
+    // Full ids match exactly; short prefixes (>= 8 chars) match uniquely. With `visible` (#391), only the actions the
+    // caller may see are matched, so a hidden one never makes a prefix ambiguous or answers for an id.
+    const actions = visible ? this.#read().actions.filter(visible) : this.#read().actions;
     const exact = actions.find((action) => action.id === id);
     if (exact) return exact;
     if (id.length < 8) return undefined;

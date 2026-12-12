@@ -1967,8 +1967,8 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
 
   const id = argv[4];
   if (!id || id.startsWith("--")) throw new Error(`approvals ${subcommand} requires an action id (see: mindstone approvals list)`);
-  const action = store.get(id);
-  if (!action || !approvalVisibleTo(action, undefined)) throw new Error(`no proposed action matches id "${id}"`);
+  const action = store.get(id, (entry) => approvalVisibleTo(entry, undefined));
+  if (!action) throw new Error(`no proposed action matches id "${id}"`);
 
   if (subcommand === "show") {
     output.write(`${gold(action.id)}\n`);
