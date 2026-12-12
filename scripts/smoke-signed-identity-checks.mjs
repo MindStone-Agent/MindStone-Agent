@@ -15,8 +15,8 @@
 //   E1  enforcement: off with no key and the flag off (headers trusted, unsigned); on with a key; on with the flag;
 //       locked out with the flag and no key (every identity-bearing request refused); a missing signature refused, never
 //       the install caller; a request with no identity is the install caller
-//   M1  the model rule: equal; a title or summary request exempt; a different model, and a null model on a turn, refused
-//   D1  the User-session check: a User's Console key, a case variant of it, and a malformed % sequence refused; the
+//   MR1 the model rule: equal; a title or summary request exempt; a different model, and a null model on a turn, refused
+//   SK1 the User-session check: a User's Console key, a case variant of it, and a malformed % sequence refused; the
 //       Admin's own Console key and the default session not
 //   C1  config: a third key, a malformed key and a defaultSessionKey naming a User's conversation (enforcement on) refused
 //   U1  the readers (forwardedUserOf, roleHeaderSentOf, requestAudienceOf, usageAttributionOf, decideAdminAccess) given
@@ -162,6 +162,11 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
 {
   const now = START + 100;
   const signB = signer("B");
+  // A configured key's signature made over another key id (in the message and the header): the id picks the key.
+  const lib = await import(new URL("scripts/lib/sign-identity.mjs", root));
+  const otherKid = fakeRequest({ method: "POST", url: "/v1/chat/completions", headers: { ...USER, [id.IDENTITY_SIGNATURE_HEADER]: lib.signIdentity({ privateKey: KEYS.A.privateKey, kid: KEYS.unknown.kid, ts: now, scope: "chat", model: "mindstone/default", headers: USER }) } });
+  const otherKidResult = await checkAt(now).check(otherKid, config("A"));
+  expect("K1 a configured key's signature under an unknown key id refused", otherKidResult?.code === "identity_signature_invalid", JSON.stringify(otherKidResult));
   const withB = await checkAt(now).check(signedChat({ ts: now, sign: signB }), config("A", "B"));
   expect("K1 the second key verifies", withB === undefined, JSON.stringify(withB));
   const onlyA = await checkAt(now).check(signedChat({ ts: now, sign: signB }), config("A"));
@@ -262,21 +267,21 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   expect("E1 status of an unsigned request", JSON.stringify(id.identityStatusOf(off)) === JSON.stringify({ signed: false, verified: false, kid: null }), JSON.stringify(id.identityStatusOf(off)));
 }
 
-// --- M1: the model rule
+// --- MR1: the model rule
 {
   const signed = (model) => ({ state: "signed", scope: "chat", kid: KEYS.A.kid, model, headers: fullHeaders(USER) });
-  expect("M1 model rule: equal accepted", id.signedModelAllowed(signed("mindstone/default"), "mindstone/default", false), "refused");
-  expect("M1 model rule: a different model refused", !id.signedModelAllowed(signed("mindstone/default"), "mindstone/research", false), "accepted");
-  expect("M1 model rule: a null model on a turn refused", !id.signedModelAllowed(signed(null), "mindstone/default", false) && !id.signedModelAllowed(signed(null), undefined, false), "accepted");
-  expect("M1 model rule: a title or summary request exempt", id.signedModelAllowed(signed("mindstone/default"), "mindstone/title", true) && id.signedModelAllowed(signed(null), "mindstone/summary", true), "refused");
-  expect("M1 model rule: unsigned requests untouched", id.signedModelAllowed({ state: "unsigned", headers: fullHeaders(USER), signatureSent: false }, "x", false), "refused");
+  expect("MR1 model rule: equal accepted", id.signedModelAllowed(signed("mindstone/default"), "mindstone/default", false), "refused");
+  expect("MR1 model rule: a different model refused", !id.signedModelAllowed(signed("mindstone/default"), "mindstone/research", false), "accepted");
+  expect("MR1 model rule: a null model on a turn refused", !id.signedModelAllowed(signed(null), "mindstone/default", false) && !id.signedModelAllowed(signed(null), undefined, false), "accepted");
+  expect("MR1 model rule: a title or summary request exempt", id.signedModelAllowed(signed("mindstone/default"), "mindstone/title", true) && id.signedModelAllowed(signed(null), "mindstone/summary", true), "refused");
+  expect("MR1 model rule: unsigned requests untouched", id.signedModelAllowed({ state: "unsigned", headers: fullHeaders(USER), signatureSent: false }, "x", false), "refused");
 }
 
-// --- D1: the User-session check
+// --- SK1: the User-session check
 {
   const userKey = "agent:console:console:non-owner%3A6650f1c2a9b3e4d5f6a7b8ca:c0ffee00-0000-4000-8000-000000000001";
-  expect("D1 a User's Console key refused", core.namesUserConsoleSession(userKey), "not refused");
-  expect("D1 a hashed long User key refused", core.namesUserConsoleSession("agent:console:console:non-owner%3Ah-0123456789abcdef0123456789abcdef:conv"), "not refused");
+  expect("SK1 a User's Console key refused", core.namesUserConsoleSession(userKey), "not refused");
+  expect("SK1 a hashed long User key refused", core.namesUserConsoleSession("agent:console:console:non-owner%3Ah-0123456789abcdef0123456789abcdef:conv"), "not refused");
   // A case variant: another key whose stored file name differs from the User's only in letter case.
   const name = Buffer.from(userKey, "utf8").toString("base64url");
   let variant;
@@ -288,11 +293,11 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
     const text = bytes.toString("utf8");
     if (Buffer.from(text, "utf8").equals(bytes) && text !== userKey) variant = text;
   }
-  expect("D1 a case variant of a User's key exists for the test", variant !== undefined && !variant.startsWith("agent:console:console:non-owner"), `variant ${JSON.stringify(variant)}`);
-  expect("D1 a case variant of a User's key refused", variant !== undefined && core.namesUserConsoleSession(variant), `not refused: ${JSON.stringify(variant)}`);
-  expect("D1 a malformed % sequence refused", core.namesUserConsoleSession("agent:default:100%zz"), "not refused");
-  expect("D1 the Admin's own Console key not refused", !core.namesUserConsoleSession("agent:console:console:6650f1c2a9b3e4d5f6a7b8c9:c0ffee00-0000-4000-8000-000000000001"), "refused");
-  expect("D1 the default session not refused", !core.namesUserConsoleSession("agent:default:main") && !core.namesUserConsoleSession(undefined), "refused");
+  expect("SK1 a case variant of a User's key exists for the test", variant !== undefined && !variant.startsWith("agent:console:console:non-owner"), `variant ${JSON.stringify(variant)}`);
+  expect("SK1 a case variant of a User's key refused", variant !== undefined && core.namesUserConsoleSession(variant), `not refused: ${JSON.stringify(variant)}`);
+  expect("SK1 a malformed % sequence refused", core.namesUserConsoleSession("agent:default:100%zz"), "not refused");
+  expect("SK1 the Admin's own Console key not refused", !core.namesUserConsoleSession("agent:console:console:6650f1c2a9b3e4d5f6a7b8c9:c0ffee00-0000-4000-8000-000000000001"), "refused");
+  expect("SK1 the default session not refused", !core.namesUserConsoleSession("agent:default:main") && !core.namesUserConsoleSession(undefined), "refused");
 }
 
 // --- C1: config validation

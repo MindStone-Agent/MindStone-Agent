@@ -406,6 +406,8 @@ This is the current functional backlog for making MindStone-Agent feel like Mind
   - WebSocket/REST status
   - user-facing connection instructions
 - [ ] Preserve WebChat as an internal Gateway surface, not a deliverable outbound channel, while still making it first-class in setup.
+- [ ] Signed forwarded identity from the Console (#394): the contract and vectors (`docs/gateway/SIGNED_IDENTITY.md`, `scripts/fixtures/identity-signature-vectors.json`) and the gateway's verification (`packages/mindstone-gateway/src/identity-signature.ts`; `npm run smoke:signed-identity`, `npm run smoke:signed-identity-mutation`) are built; key provisioning (installers, entrypoint, doctor key checks, rotation steps) and the Console's signing are next.
+  - **Note:** Every identity reader goes through `forwardedIdentityOf(req)` (recorded once after the service-token check); a request the check never saw (a connector's own route) is the install caller. `request`-scope signatures dated at or before the process start plus 2 s are refused by design, so a smoke must wait about 3 s after the gateway answers `/health` before sending one. The check reads a `request`-scope body before the route does and stashes it; `readJsonBody` and `readBodyCapped` take the stash first, so a new body reader must too. `publicKeys` is masked in `GET /admin/config` and an admin write adding a key is refused by the secret-name rule before the host-only rule, so the host-only rule is shown by removing the block. The User-agent cases wait for #552 (Users' agents); `multiUser.enabled` is read loosely in core's `console-identity.ts` until then.
 
 ### Provider/routing validation
 

@@ -50,6 +50,8 @@
     "smoke:pi-provider-config": "./scripts/smoke-pi-provider-config.sh",
     "smoke:provider-key-sources": "./scripts/smoke-provider-key-sources.sh",
     "smoke:provider-key-sources-mutation": "./scripts/smoke-provider-key-sources-mutation.sh",
+    "smoke:signed-identity": "./scripts/smoke-signed-identity.sh",
+    "smoke:signed-identity-mutation": "./scripts/smoke-signed-identity-mutation.sh",
     "smoke:config-wizard": "./scripts/smoke-config-wizard.sh",
     "smoke:config-sections": "./scripts/smoke-config-sections.sh",
     "smoke:onboard": "./scripts/smoke-onboard.sh",

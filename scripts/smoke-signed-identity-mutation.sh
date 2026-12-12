@@ -3,7 +3,10 @@
 # with the named assertion. A mutant that doesn't build, doesn't reach the built files, or crashes the run (the smoke
 # doesn't reach its last line, or the gateway stops answering the bare token's control turn) is an error here, never a
 # kill. Run it alone: it rewrites source files for a moment and puts every one back (checked by checksum) when it ends,
-# however it ends. A mutant marked "module" runs the module checks only (they cover it); the rest run the whole smoke.
+# however it ends. ONLY=<regex of mutant ids> runs just those. A mutant marked "module" runs the module checks only (they cover it); the rest run the whole smoke.
+# A mutant that changes the signed message on the gateway's side alone (M2-M6, M9, M20, M24) is killed by the vectors:
+# the message must be the contract's byte for byte. The whole smoke fails on those too (every signed control turn is
+# refused), but that is not the named kill.
 #   M1 verification always succeeds                     M2-M6 the message drops the user id, role, conversation, model, ts
 #   M7 future skew unchecked                            M8 the past window unchecked
 #   M9 method and target dropped                        M10 the body isn't read before verifying (signed as none)
@@ -25,6 +28,8 @@
 #   M50 the check after the service token removed       M51, M52 a route reads the stream, not the checked body
 #   M53 refusals not logged                             M54 the refusal log names the user id
 #   M55-M58 header strictness: model spelling, signature spelling, nonce on chat, model on request
+#   M59 signed values the gateway would change are accepted; M60-M62 one part of that rule removed (NFKC, trim, the
+#       whitespace, control and format characters)
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -94,6 +99,8 @@ killed=0
 killed_ids=()
 run_mutant() {
   local id="$1" expected="$2" scope="${3:-full}"
+  # ONLY=<regex of ids> runs just those (while fixing one); the evidence is a run without it.
+  if [[ -n "${ONLY:-}" ]] && ! grep -Eq "^(${ONLY})$" <<<"${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
   local out status=0
@@ -123,21 +130,22 @@ run_mutant() {
 }
 
 # --- The signature and the message
-mutate "${MODULE}" 'verified = verify(null, Buffer.from(message, "utf8"), key, parsed.signature);' 'verified = true || verify(null, Buffer.from(message, "utf8"), key, parsed.signature);'
+mutate "${MODULE}" '  if (!verified) return { ok: false, code: "identity_signature_invalid" };
+' ''
 run_mutant M1 "3 tampered userId: 401"
-for spec in "M2|x-mindstone-user-id|3 tampered userId: 401" "M3|x-mindstone-user-role|3 tampered userRole: 401" "M4|x-mindstone-conversation-id|3 tampered conversationId: 401"; do
-  IFS='|' read -r mid header expected <<<"${spec}"
+for spec in "M2|x-mindstone-user-id" "M3|x-mindstone-user-role" "M4|x-mindstone-conversation-id"; do
+  IFS='|' read -r mid header <<<"${spec}"
   mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' "...FORWARDED_IDENTITY_HEADERS.map((name) => (name === \"${header}\" ? null : fields.headers[name])),"
-  run_mutant "${mid}" "${expected}"
+  run_mutant "${mid}" "V1 chat-admin-turn message" module
 done
 mutate "${MODULE}" '    fields.model,
     ...FORWARDED_IDENTITY_HEADERS' '    null,
     ...FORWARDED_IDENTITY_HEADERS'
-run_mutant M5 "3 tampered model in header and body: 401"
+run_mutant M5 "V1 chat-admin-turn message" module
 mutate "${MODULE}" '    fields.ts,
 ' '    0,
 '
-run_mutant M6 "3 re-dated ts: 401"
+run_mutant M6 "V1 chat-admin-turn message" module
 mutate "${MODULE}" ' || parsed.ts > input.now + window.ahead)' ')'
 run_mutant M7 "3 future-skewed: 401"
 mutate "${MODULE}" 'if (parsed.ts < input.now - window.back || ' 'if ('
@@ -145,8 +153,8 @@ run_mutant M8 "3 expired: 401"
 mutate "${MODULE}" '    method: request ? input.method : null,
     target: request ? input.target : null,' '    method: null,
     target: null,'
-run_mutant M9 "4 tampered method: 401"
-mutate "${MODULE}" 'if (parsed.scope === "request" && readBody) {' 'if (false) {'
+run_mutant M9 "V1 request-admin-status verifies" module
+mutate "${MODULE}" 'if (parsed.scope === "request" && readBody) {' 'if (parsed.scope === "request" && !readBody) {'
 run_mutant M10 "B1 a signature with no body refuses a request with one" module
 mutate "${MODULE}" '    if (!signatureSent) return refuse("identity_signature_required");' '    if (!signatureSent) { recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent }); return undefined; }'
 run_mutant M11 "2 unsigned claim on chat: 401"
@@ -155,13 +163,13 @@ run_mutant M12 "15 an unsigned role admin claim: 401"
 mutate "${MODULE}" '    if (!scopes[parsed.scope]) return refuse("identity_signature_scope", parsed.kid);' ''
 run_mutant M13 "5 a chat signature on /admin/status: 403"
 mutate "${MODULE}" 'const key = input.keys.get(parsed.kid);' 'const key = input.keys.get(parsed.kid) ?? [...input.keys.values()][0];'
-run_mutant M17 "V3 unknown-kid" module
+run_mutant M17 "K1 a configured key's signature under an unknown key id refused" module
 mutate "${GATEWAY}" '/^gateway\.(auth|admin|consoleIdentity)(\.|$)/,' '/^gateway\.(auth|admin)(\.|$)/,'
 run_mutant M18 "9 an admin write removing the keys: 422"
 mutate "${GATEWAY}" '  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {' '  if (false) {'
 run_mutant M19 "3 tampered model: 401"
 mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' '...FORWARDED_IDENTITY_HEADERS.map((name) => (name === "x-mindstone-history" || name === "x-mindstone-parent-message-id" ? null : fields.headers[name])),'
-run_mutant M20 "3 tampered history: 401"
+run_mutant M20 "V1 chat-admin-turn message" module
 mutate "${GATEWAY}" '  return consoleIdentityEnforced(config) && sessionKeys.some((key) => namesUserConsoleSession(key));' '  return false;'
 run_mutant M21 "12 HTTP history \(key\): 403"
 mutate "${GATEWAY}" 'const metadata0 = audience === "owner" && identity.state !== "signed"' 'const metadata0 = audience === "owner"'
@@ -169,7 +177,7 @@ run_mutant M22 "3b metadata can't move an Admin's signed turn"
 mutate "${GATEWAY}" 'signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))' 'signedModelAllowed(identity, input.model, input.model === "mindstone/title" || input.model === "mindstone/summary")'
 run_mutant M23 "13 with an agent named title"
 mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name] || null),'
-run_mutant M24 "3c a signed blank role with the header removed: 401"
+run_mutant M24 "V1 chat-blank-role message" module
 mutate "${MODULE}" 'return identity.model !== null && identity.model === bodyModel;' 'return identity.model === null || identity.model === bodyModel;'
 run_mutant M25 "13 a null model on a chat POST: 401"
 mutate "${MODULE}" 'const used = this.replay.use(parsed.kid, parsed.nonce!, parsed.ts, now);' 'const used = "ok" as string;'
@@ -194,7 +202,7 @@ mutate "${GATEWAY}" '  logConsoleIdentityAtStart(loadGatewayConfig().config);
 ' ''
 run_mutant M33 "16 no start log line"
 mutate "${GATEWAY}" '      identity: identityStatusOf(req),' '      identity: { signed: false, verified: false, kid: null },'
-run_mutant M34 "D12 /admin/status: signed and verified"
+run_mutant M34 "17 /admin/status: signed and verified"
 mutate "${GATEWAY}" '  return consoleIdentityEnforced(config) ? sessions.filter((session) => !namesUserConsoleSession(session.sessionKey)) : sessions;' '  return sessions;'
 run_mutant M35 "12 HTTP sessions list leaves out the User's session"
 mutate "${GATEWAY}" '  void forwardedIdentityCheck.checkUpgrade(req, loadGatewayConfig().config).then((refusal) => {' '  void Promise.resolve(undefined as IdentityRefusal | undefined).then((refusal) => {'
@@ -233,11 +241,15 @@ done
 # --- The check itself, the stashed body, logging, header strictness
 mutate "${GATEWAY}" '  const identityRefusal = await forwardedIdentityCheck.check(req, loadGatewayConfig().config);' '  const identityRefusal = undefined as IdentityRefusal | undefined;'
 run_mutant M50 "2 unsigned claim on chat: 401"
-mutate "${GATEWAY}" '  if (stashed) {
-    if (stashed.byteLength > maxBytes) throw new Error("request body too large");' '  if (false) {
+mutate "${GATEWAY}" '  const stashed = stashedRequestBody(req);
+  if (stashed) {
+    if (stashed.byteLength > maxBytes) throw new Error("request body too large");' '  const stashed = undefined as Buffer | undefined;
+  if (stashed) {
     if (stashed.byteLength > maxBytes) throw new Error("request body too large");'
 run_mutant M51 "4 control: the signed write is applied"
-mutate "${GATEWAY}" '  if (stashed) return Promise.resolve(stashed.byteLength > maxBytes ? "too_large" : stashed);' ''
+mutate "${GATEWAY}" '  const stashed = stashedRequestBody(req);
+  if (stashed) return Promise.resolve(' '  const stashed = undefined as Buffer | undefined;
+  if (stashed) return Promise.resolve('
 run_mutant M52 "4 a signed upload's body reaches the route"
 mutate "${MODULE}" '      this.logRefusal(code, req, kid, headers["x-mindstone-user-id"]);' ''
 run_mutant M53 "11 the gateway log records refusals"
@@ -252,6 +264,17 @@ run_mutant M57 "V3 nonce-on-chat" module
 mutate "${MODULE}" '    if (scope !== "chat") return undefined;
 ' ''
 run_mutant M58 "V3 model-on-request" module
+
+# --- Signed values the gateway would change before acting on them
+mutate "${MODULE}" '  if (!identityValuesAsActedOn(input.headers)) return { ok: false, code: "identity_signature_invalid" };
+' ''
+run_mutant M59 "3d a signed user id with a trailing no-break space: 401"
+mutate "${MODULE}" 'value !== value.normalize("NFKC") || ' ''
+run_mutant M60 "V3 signed-user-id-full-width" module
+mutate "${MODULE}" '    if (value !== null && value !== value.trim()) return false;' '    if (value !== null && false) return false;'
+run_mutant M61 "V3 signed-conversation-trailing-nbsp" module
+mutate "${MODULE}" ' || NORMALISED_AWAY.test(value)' ''
+run_mutant M62 "V3 signed-user-id-zero-width" module
 
 # --- The readers
 mutate "${MODULE}" '  const headers = recordedHeaders(req);

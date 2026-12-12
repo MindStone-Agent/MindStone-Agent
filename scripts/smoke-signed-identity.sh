@@ -13,6 +13,8 @@
 #     3b. An Admin's chat signature with metadata.agentId and metadata.sessionKey changed: the turn lands in the signed
 #        agent and conversation, never the named ones.
 #     3c. A signed blank role with the role header then removed: 401.
+#     3d. A signed user id with a trailing no-break space or a superscript digit, and a signed conversation id with a
+#        trailing no-break space: 401 (the gateway would trim or normalise them); the plain id chats.
 #     4. Request scope: tampered method, path, query and one body byte: 401 each, nothing written; the control writes;
 #        a signed document upload's body reaches the route.
 #     4b. The same request signature twice: the second 401 identity_signature_replayed. After a restart, a signature
@@ -24,7 +26,8 @@
 #     7. The bare token: the Admin agent answers.
 #     8. A signed USER with the admin credential: 403 on admin routes and the price table; usage scope "own", and
 #        another user's usage 403. A signed Admin: scope "all".
-#     9. A signed Admin's config write adding a public key, or removing the keys: refused, nothing changed.
+#     9. With the advanced-settings permission on, a signed Admin's config write adding a public key, or removing the
+#        keys: refused, nothing changed.
 #     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash.
 #     12. Admin surfaces must not serve Users' chats: the bare token can't list, read, inject into, send to, abort or
 #        continue (owner metadata.sessionKey) a User's Console session, or a case variant of its key, over HTTP, RPC
@@ -34,7 +37,7 @@
 #        title exception holds; a null-model signature on a chat POST: 401.
 #     14. A request signature on POST /v1/chat/completions: 403.
 #     15. An unsigned role "admin" claim: 401; the bare token's turn is the install caller's, not the claimed Admin's.
-#     D12. /admin/status says whether the asking request's signature verified, and with which key.
+#     17. /admin/status says whether the asking request's signature verified, and with which key.
 #     WS. A WebSocket upgrade with an unsigned claim: 401; with the bare token: accepted.
 #   Mode "key, flag on": Users and the Admin signed; unsigned refused; the bare token answers; the doctor has no
 #     identity failure. Pending until #552 merges (Users' agents): the owner's agent answers its owner only, the bare
@@ -308,6 +311,18 @@ const { "x-mindstone-user-role": _dropped, ...withoutRole } = blank;
 const stripped = await chat({ identity: blank, sendHeaders: withoutRole });
 check("3c a signed blank role with the header removed: 401", stripped.status === 401 && stripped.body.code === "identity_signature_invalid", stripped);
 
+// 3d. A signed value the gateway would change before acting on it never authenticates as the plain value.
+const plainId = USER1["x-mindstone-user-id"];
+for (const [label, variant] of [["a trailing no-break space", `${plainId}\u00a0`], ["a superscript digit NFKC folds", `${plainId.slice(0, -1)}\u00b2`]]) {
+  const identity = { ...USER1, "x-mindstone-user-id": variant, "x-mindstone-conversation-id": "c-3d" };
+  const turn = await chat({ identity });
+  check(`3d a signed user id with ${label}: 401`, turn.status === 401 && turn.body.code === "identity_signature_invalid", turn);
+}
+const nbspConversation = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "c-3d\u00a0" } });
+check("3d a signed conversation id with a trailing no-break space: 401", nbspConversation.status === 401 && nbspConversation.body.code === "identity_signature_invalid", nbspConversation);
+const plainTurn = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "c-3d" } });
+check("3d control: the plain id chats", plainTurn.status === 200, plainTurn);
+
 // 4. Request scope binds method, path, query and body.
 const patch = { default: { description: "signed write 4" } };
 const descriptionNow = async () => (await call("GET", "/admin/config", { identity: ADMIN })).body.config?.agents?.default?.description;
@@ -367,6 +382,10 @@ const otherUsage = await call("GET", "/admin/usage/summary?user=6650f1c2a9b3e4d5
 check("8 a signed USER can't read another user's usage", otherUsage.status === 403, otherUsage);
 const adminUsage = await call("GET", "/admin/usage/summary", { identity: ADMIN });
 check("8 control: a signed Admin's usage is everyone's", adminUsage.status === 200 && adminUsage.body.scope === "all", adminUsage);
+
+// With the advanced-settings permission on, so only the rules under test refuse the writes below (9, 12).
+const granted = await call("POST", "/admin/permissions/advanced", { identity: ADMIN, body: { enabled: true, confirm: "enable advanced settings" } });
+check("9 setup: the advanced-settings permission granted", granted.status === 200, granted);
 
 // 9. The key setting is host-only: an Admin can't add a key (and sign as anyone) or remove it (and turn enforcement off).
 const storedKeys = () => JSON.parse(readFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), "utf8")).gateway?.consoleIdentity?.publicKeys;
@@ -446,9 +465,9 @@ const claim = await chat({ identity: { "x-mindstone-user-id": "6650f1c2a9b3e4d5f
 check("15 an unsigned role admin claim: 401", claim.status === 401 && claim.body.code === "identity_signature_required", claim);
 check("15 the bare token's turn is the install caller's, not the claimed Admin's", bareTurn.body.mindstone?.sessionKey === "agent:default:main", bareTurn.body.mindstone?.sessionKey);
 
-// D12. /admin/status reports this request's verification.
+// 17. /admin/status reports this request's verification.
 const verified = await call("GET", "/admin/status", { identity: ADMIN });
-check("D12 /admin/status: signed and verified, with the key id", verified.status === 200 && JSON.stringify(verified.body.identity) === JSON.stringify({ signed: true, verified: true, kid: process.env.SMOKE_KID }), verified.body.identity);
+check("17 /admin/status: signed and verified, with the key id", verified.status === 200 && JSON.stringify(verified.body.identity) === JSON.stringify({ signed: true, verified: true, kid: process.env.SMOKE_KID }), verified.body.identity);
 
 // WS. Upgrades are checked too.
 const upgrade = (headers) => new Promise((resolve) => {

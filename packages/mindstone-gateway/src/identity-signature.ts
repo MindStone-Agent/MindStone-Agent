@@ -146,6 +146,28 @@ export function identityMessage(fields: {
   ]);
 }
 
+/** Whitespace, control and format characters: what the gateway takes out of a user id before comparing ids. */
+const NORMALISED_AWAY = /[\s\p{Cc}\p{Cf}]/u;
+
+/**
+ * Whether the signed values are the ones the gateway acts on (section 2). The gateway trims every forwarded value, and
+ * normalises a user id further (NFKC, whitespace, control and format characters taken out) where it compares ids. A
+ * signature covers the bytes as sent, so a value those steps would change is refused rather than verified in one form
+ * and used in another: every value equals itself trimmed, and the user id and role are NFKC-stable and hold none of
+ * those characters.
+ */
+export function identityValuesAsActedOn(headers: ForwardedIdentityHeaders): boolean {
+  for (const name of FORWARDED_IDENTITY_HEADERS) {
+    const value = headers[name];
+    if (value !== null && value !== value.trim()) return false;
+  }
+  for (const name of ["x-mindstone-user-id", "x-mindstone-user-role"] as const) {
+    const value = headers[name];
+    if (value !== null && (value !== value.normalize("NFKC") || NORMALISED_AWAY.test(value))) return false;
+  }
+  return true;
+}
+
 /** The hex SHA-256 of a body, or null for none (no body, or zero bytes). */
 export function identityBodyDigest(body: Buffer | null): string | null {
   return body && body.length > 0 ? createHash("sha256").update(body).digest("hex") : null;
@@ -176,7 +198,8 @@ export function consoleIdentityKeys(config: MindStoneConfig | undefined): Map<st
 }
 
 /**
- * Verifies a signature header against a request (sections 2 to 4): its format, its key, the signature over the
+ * Verifies a signature header against a request (sections 2 to 4): its format, the values as the gateway acts on them,
+ * its key, the signature over the
  * request's method, target, body, model and headers, and its scope's window at `now` (whole seconds). Route scope,
  * the nonce set and the restart rule are the caller's (they need the route and the process's state).
  */
@@ -191,6 +214,7 @@ export function verifyIdentitySignature(input: {
 }): { ok: true; signature: ParsedIdentitySignature } | { ok: false; code: "identity_signature_invalid" | "identity_signature_expired" } {
   const parsed = parseIdentitySignature(input.header);
   if (!parsed) return { ok: false, code: "identity_signature_invalid" };
+  if (!identityValuesAsActedOn(input.headers)) return { ok: false, code: "identity_signature_invalid" };
   const key = input.keys.get(parsed.kid);
   if (!key) return { ok: false, code: "identity_signature_invalid" };
   const request = parsed.scope === "request";
