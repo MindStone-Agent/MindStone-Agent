@@ -26,6 +26,7 @@ import type {
   MindStoneWorkStyle,
 } from "../config/types.js";
 import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/index.js";
+import { subscriptionSignInOffered } from "../provider/subscription-sign-in.js";
 import {
   LOCAL_PROVIDER_PRESETS,
   readIsolatedModelsConfig,
@@ -505,8 +506,8 @@ async function configureGateway(config: MindStoneConfig, prompter: MindStoneProm
 }
 
 function providerAuthMethod(providerId: string): string {
-  if (["openai-codex", "github-copilot"].includes(providerId)) return "subscription/OAuth";
-  if (providerId === "anthropic") return "Claude subscription OAuth or API key";
+  if (subscriptionSignInOffered(providerId)) return "ChatGPT Plus/Pro sign-in";
+  if (providerId === "anthropic") return "API key";
   return "API key/env/auth file";
 }
 
@@ -554,8 +555,9 @@ function defaultProviderEnvVar(providerId: string): string {
   return map[providerId] ?? `${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
 }
 
+/** Only the sign-ins MindStone offers (#497): ChatGPT Plus/Pro for now. */
 function supportsSubscriptionLogin(providerId: string): boolean {
-  return ["openai-codex", "anthropic", "github-copilot"].includes(providerId);
+  return subscriptionSignInOffered(providerId);
 }
 
 async function maybeSetupProviderAuth(params: {
@@ -581,7 +583,7 @@ async function maybeSetupProviderAuth(params: {
     { value: "skip", label: "Skip account connection for now", hint: "you can still choose a model; live calls will fail until auth exists" },
   ];
   if (supportsSubscriptionLogin(params.provider.id)) {
-    authOptions.push({ value: "login", label: "Use subscription/OAuth login", hint: "ChatGPT Plus/Pro, Claude Pro/Max, or Copilot; MindStone connects it here" });
+    authOptions.push({ value: "login", label: "Use subscription/OAuth login", hint: "ChatGPT Plus/Pro; MindStone connects it here" });
   }
   authOptions.push(
     { value: "env", label: "Use an environment variable", hint: `stores $${defaultProviderEnvVar(params.provider.id)} in isolated auth.json` },
