@@ -25,6 +25,8 @@
 //   C1  config: a third key, a malformed key and a defaultSessionKey naming a User's conversation (enforcement on) refused
 //   U1  the readers (forwardedUserOf, roleHeaderSentOf, requestAudienceOf, usageAttributionOf, decideAdminAccess) given
 //       a request whose raw headers differ from its record return the record
+//   MK1 a private key is never shown by the admin config view; C2 the doctor's reads (a stored private key by place, a
+//       misnamed block); SK3 the Pi adapter's default session goes through the same rule
 //   B1  a request signature's body is read once, stashed for the route, and bound (one byte changed is refused); a
 //       body over 12 MiB is refused with 413
 import { createPrivateKey, sign } from "node:crypto";
@@ -281,7 +283,7 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   const sigOnlyResult = await checkAt(now).check(sigOnly, config("A"));
   expect("E1 a signature header alone is checked", sigOnlyResult?.code === "identity_signature_invalid", JSON.stringify(sigOnlyResult));
   // The key setting in any form but an empty list turns enforcement on; one that can't be read as keys verifies nothing.
-  for (const [label, block] of [["a string publicKeys", { publicKeys: KEYS.A.publicKey }], ["a misspelled publicKey", { publicKey: [KEYS.A.publicKey] }], ["an empty object", {}], ["a number", 5], ["a list in place of the object", [KEYS.A.publicKey]]]) {
+  for (const [label, block] of [["a null block", null], ["a string publicKeys", { publicKeys: KEYS.A.publicKey }], ["a misspelled publicKey", { publicKey: [KEYS.A.publicKey] }], ["an empty object", {}], ["a number", 5], ["a list in place of the object", [KEYS.A.publicKey]]]) {
     const cfg = { gateway: { consoleIdentity: block } };
     const unsigned = await checkAt(now).check(unsignedClaim(), cfg);
     const signedResult = await checkAt(now).check(signedChat({ ts: now }), cfg);
@@ -423,6 +425,53 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
     expect("B1 a sender past 12 MiB is refused and its connection closes within 2 s", refused?.status === 413 && endless.destroyed === true, `${JSON.stringify(refused)} destroyed=${endless.destroyed}`);
   }
   expect("B1 a body over 12 MiB: 413", tooLarge?.status === 413 && tooLarge.code === "request_too_large" && id.SIGNED_REQUEST_BODY_MAX_BYTES === 12 * 1024 * 1024, JSON.stringify(tooLarge));
+}
+
+// --- MK1: a private key is never shown by the admin config view, whatever its setting's name
+{
+  const view = admin.maskConfig({ gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey, KEYS.B.privateKey] } }, tools: { notes: `pasted ${KEYS.B.privateKey}` }, other: { privateKey: KEYS.A.privateKey, description: KEYS.A.privateKey } });
+  const text = JSON.stringify(view);
+  expect("MK1 a private key in publicKeys is masked, the public key beside it shown", !text.includes(KEYS.B.privateKey) && !text.includes("ed25519-priv:") && view.gateway.consoleIdentity.publicKeys[0] === KEYS.A.publicKey, text);
+  expect("MK1 a private key under any other name is masked", view.other.privateKey?.set === true && view.other.description?.set === true && view.tools.notes?.set === true, text);
+}
+
+// --- C2: what the doctor reads about the key setting
+{
+  const stored = { gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey, KEYS.B.privateKey] } } };
+  const issues = core.consoleIdentityConfigIssues(stored);
+  expect("C2 a stored private key is a problem, named by place, never by value", issues.length === 1 && /publicKeys\[1\]/.test(issues[0]) && !issues[0].includes(KEYS.B.privateKey.slice(13)), issues.join("; "));
+  expect("C2 a misnamed block is found", JSON.stringify(core.consoleIdentityMisnamedBlocks({ gateway: { consoleidentity: {}, consoleIdentity: { publicKeys: [] } }, consoleIdentity: {} })) === JSON.stringify(["gateway.consoleidentity", "consoleIdentity"]), JSON.stringify(core.consoleIdentityMisnamedBlocks({ gateway: { consoleidentity: {} }, consoleIdentity: {} })));
+}
+
+// --- SK3: the Pi adapter's default session goes through the same rule (its transcript status tool)
+{
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const runtime = mkdtempSync(join(tmpdir(), "signed-identity-pi-"));
+  mkdirSync(join(runtime, "mindstone"), { recursive: true });
+  const userKey = "agent:console:console:non-owner%3A6650f1c2a9b3e4d5f6a7b8ca:c0ffee00-0000-4000-8000-000000000001";
+  const saved = { runtime: process.env.MINDSTONE_AGENT_RUNTIME_DIR, data: process.env.MINDSTONE_AGENT_DATA_DIR, config: process.env.MINDSTONE_AGENT_CONFIG };
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = runtime;
+  delete process.env.MINDSTONE_AGENT_DATA_DIR;
+  delete process.env.MINDSTONE_AGENT_CONFIG;
+  const tools = {};
+  const pi = new Proxy({}, { get: (_target, name) => (name === "registerTool" ? (tool) => { tools[tool.name] = tool; } : () => undefined) });
+  (await import(new URL("packages/mindstone-pi-adapter/dist/index.js", root))).default(pi);
+  const sessionShown = async (config) => {
+    writeFileSync(join(runtime, "mindstone", "config.json"), JSON.stringify(config));
+    const result = await tools.mindstone_transcript_status.execute("t", {});
+    return /Session: (\S+)/.exec(result.content?.[0]?.text ?? "")?.[1];
+  };
+  const enforced = await sessionShown({ gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey] } }, session: { mode: "single", defaultSessionKey: userKey } });
+  const control = await sessionShown({ session: { mode: "single", defaultSessionKey: userKey } });
+  expect("SK3 the Pi adapter's default session ignores a stored User conversation where enforced", enforced === "agent:default:main", enforced);
+  expect("SK3 control: without enforcement the Pi adapter uses the stored default", control === userKey, control);
+  for (const [name, value] of [["MINDSTONE_AGENT_RUNTIME_DIR", saved.runtime], ["MINDSTONE_AGENT_DATA_DIR", saved.data], ["MINDSTONE_AGENT_CONFIG", saved.config]]) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(runtime, { recursive: true, force: true });
 }
 
 if (failed) {

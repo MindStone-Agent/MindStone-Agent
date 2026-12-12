@@ -4605,7 +4605,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    // The Console's key ids beside the config (#394): which keys verify, without the config having to carry them.
+    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})), consoleIdentity: { keyIds: [...consoleIdentityKeys(gateConfig.config).keys()] } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/config/classification") {

@@ -1,4 +1,5 @@
 import {
+  storedDefaultSessionKey,
   appendTranscriptEntry,
   classificationPolicyFor,
   labelEntry,
@@ -235,7 +236,8 @@ function defaultAgentAndSession() {
   const { loaded } = loadedRuntimeConfig();
   const config = loaded.config;
   const agentId = config?.routing?.defaultAgentId ?? "default";
-  const sessionKey = config?.session?.defaultSessionKey ?? "agent:default:main";
+  // The stored default through core's rule (#394: one that names a User's Console conversation is ignored).
+  const sessionKey = storedDefaultSessionKey(config) ?? "agent:default:main";
   return { loaded, config, agentId, sessionKey };
 }
 

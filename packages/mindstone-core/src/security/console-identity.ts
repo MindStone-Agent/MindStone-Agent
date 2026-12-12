@@ -34,9 +34,12 @@ function multiUserOn(config: MindStoneConfig | undefined): boolean {
  * enforcement on with no usable key (every identity-bearing request refused), never off.
  */
 export function consoleIdentitySet(config: MindStoneConfig | undefined): boolean {
-  const block: unknown = (config?.gateway as { consoleIdentity?: unknown } | undefined)?.consoleIdentity;
-  if (block === undefined || block === null) return false;
-  if (typeof block !== "object" || Array.isArray(block)) return true;
+  const gateway = config?.gateway as Record<string, unknown> | undefined;
+  // Present, even as null, is set: only a missing key, or an empty key list, leaves enforcement to the flag.
+  if (!gateway || typeof gateway !== "object" || !Object.hasOwn(gateway, "consoleIdentity")) return false;
+  const block: unknown = gateway.consoleIdentity;
+  if (block === undefined) return false;
+  if (block === null || typeof block !== "object" || Array.isArray(block)) return true;
   const fields = Object.keys(block);
   const keys = (block as { publicKeys?: unknown }).publicKeys;
   return !(fields.length === 1 && Array.isArray(keys) && keys.length === 0);
@@ -76,6 +79,20 @@ export function consoleIdentityRawKey(entry: unknown): Buffer | undefined {
 /** A key's id: the first 8 bytes of SHA-256 over its raw 32 bytes, as 16 lowercase hex characters. */
 export function consoleIdentityKeyId(raw: Buffer): string {
   return createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+/**
+ * Names that look like the key setting but aren't it (a misspelled block under `gateway`, or the block at the top
+ * level), which the gateway doesn't read: for a doctor warning.
+ */
+export function consoleIdentityMisnamedBlocks(config: MindStoneConfig | undefined): string[] {
+  const names: string[] = [];
+  const gateway = config?.gateway as Record<string, unknown> | undefined;
+  if (gateway && typeof gateway === "object") {
+    for (const key of Object.keys(gateway)) if (key !== "consoleIdentity" && /identity/i.test(key)) names.push(`gateway.${key}`);
+  }
+  if (config && Object.hasOwn(config, "consoleIdentity")) names.push("consoleIdentity");
+  return names;
 }
 
 /** Problems with `gateway.consoleIdentity`, for a config write; a setting the write doesn't change is not checked. */

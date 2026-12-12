@@ -26,6 +26,8 @@
 #     7. The bare token: the Admin agent answers.
 #     8. A signed USER with the admin credential: 403 on admin routes and the price table; usage scope "own", and
 #        another user's usage 403. A signed Admin: scope "all".
+#     9b. A private key pasted on the host into publicKeys beside the good key: GET /admin/config never shows it; the
+#        doctor fails, naming its place.
 #     9. With the advanced-settings permission on, a signed Admin's config write adding a public key, or removing the
 #        keys: refused, nothing changed.
 #     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash.
@@ -45,8 +47,9 @@
 #   Mode "key, flag on": Users and the Admin signed; 19. a model-rule refusal is logged; unsigned refused; the bare token answers; the doctor has no
 #     identity failure. Pending until #552 merges (Users' agents): the owner's agent answers its owner only, the bare
 #     token can't reach a User agent, and /v1/models lists a User agent to its owner only.
-#   Mode "key setting not readable as keys" (18): publicKeys as a string, then a misspelled publicKey: an unsigned and a
-#     signed claim are refused, the bare token answers, the doctor fails, the start log says no key is usable.
+#   Mode "key setting not readable as keys" (18): publicKeys as a string, a misspelled publicKey, then null: an
+#     unsigned and a signed claim are refused, the bare token answers, the doctor fails, the start log says no key is
+#     usable; a block under a misspelled name: the doctor warns and names it.
 #   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
 #     Admin agent; the doctor fails (identity.consoleKey); the start log says so.
 # Binds gateway port base+140. SKIP_BUILD=1 skips the build; SMOKE_MODULE_ONLY=1 runs the module checks only. Every assertion prints "ok" or "FAIL"; the run goes on
@@ -61,11 +64,19 @@ stop_gateway() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
   gateway_pid=""
 }
+# The run's status survives the cleanup, and a run that stops before its last line (an unbound variable, say, which
+# bash 3.2 reports to an EXIT trap as status 0) fails: only reaching the end sets `completed`.
+completed=""
 cleanup() {
+  local status=$?
   stop_gateway
   rm -rf "${TEMP_RUNTIME}"
+  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the smoke stopped before its end" >&2; status=1; fi
+  exit "${status}"
 }
 trap cleanup EXIT
+# SMOKE_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
+if [[ "${SMOKE_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${SMOKE_SELFTEST_NOT_SET}"; fi
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
@@ -89,6 +100,7 @@ block node scripts/smoke-signed-identity-checks.mjs
 if [[ "${SMOKE_MODULE_ONLY:-}" == "1" ]]; then
   if [[ "${failed_blocks}" -gt 0 ]]; then echo "Signed forwarded identity smoke test: module checks failed"; exit 1; fi
   echo "Signed forwarded identity smoke test: module checks passed (module checks only)."
+  completed=1
   exit 0
 fi
 
@@ -400,6 +412,18 @@ const removeKeys = await call("PATCH", "/admin/config/gateway", { identity: ADMI
 check("9 an admin write removing the keys: 422 (set on the gateway host)", removeKeys.status === 422 && JSON.stringify(removeKeys.body.errors ?? []).includes("gateway.consoleIdentity"), removeKeys);
 check("9 the keys are unchanged", JSON.stringify(storedKeys()) === JSON.stringify([process.env.SMOKE_PUBLIC_KEY]), storedKeys());
 
+// 9b. A private key pasted on the host beside the good public key is never shown by GET /admin/config; the good key
+// still verifies (the doctor's failure is checked after this block).
+{
+  const stored = JSON.parse(readFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), "utf8"));
+  stored.gateway.consoleIdentity = { publicKeys: [process.env.SMOKE_PUBLIC_KEY, process.env.OTHER_PRIVATE_KEY] };
+  writeFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), JSON.stringify(stored, null, 2));
+  const view = await call("GET", "/admin/config", { identity: ADMIN });
+  const text = JSON.stringify(view.body);
+  check("9b GET /admin/config shows no private key", view.status === 200 && !text.includes("ed25519-priv:") && !text.includes(process.env.OTHER_PRIVATE_KEY.slice(13)) && text.includes(process.env.SMOKE_PUBLIC_KEY), view.status);
+  check("9b GET /admin/config lists the key ids that verify", JSON.stringify(view.body.consoleIdentity?.keyIds) === JSON.stringify([process.env.SMOKE_KID]), view.body.consoleIdentity);
+}
+
 // 12. Admin surfaces must not serve Users' chats.
 const transcriptDir = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "transcripts");
 const transcriptLines = () => readFileSync(join(transcriptDir, `${Buffer.from(userKey, "utf8").toString("base64url")}.jsonl`), "utf8").split("\n").filter(Boolean).length;
@@ -509,6 +533,10 @@ check("11 no claimed user id in the refusal lines", !gatewayLog().split("\n").fi
 finish();
 JS
 
+# 9b, continued: the doctor fails on the stored private key, naming its place.
+doctor_9b="$(./scripts/mindstone doctor 2>&1 || true)"
+if grep -q "fail.*identity.consoleKey.entries" <<<"${doctor_9b}" && grep -q "publicKeys\[1\]" <<<"${doctor_9b}" && ! grep -q "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a stored private key, by place"; else echo "FAIL 9b the doctor fails on a stored private key, by place"; failed_blocks=$((failed_blocks + 1)); fi
+
 # 12b, continued: the doctor names the stored default.
 if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*session.defaultSessionKey"; then echo "ok 12b the doctor fails on the stored default"; else echo "FAIL 12b the doctor fails on the stored default"; failed_blocks=$((failed_blocks + 1)); fi
 
@@ -569,14 +597,20 @@ set_identity_block() {
 import json, os, pathlib
 p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
 c = json.loads(p.read_text())
-c["gateway"]["consoleIdentity"] = {"string": {"publicKeys": os.environ["SMOKE_PUBLIC_KEY"]}, "misspelled": {"publicKey": [os.environ["SMOKE_PUBLIC_KEY"]]}}[os.environ["SMOKE_BLOCK"]]
+block = os.environ["SMOKE_BLOCK"]
+c["gateway"].pop("consoleIdentity", None)
+c["gateway"].pop("consoleidentity", None)
+if block == "misnamed":
+    c["gateway"]["consoleidentity"] = {"publicKeys": [os.environ["SMOKE_PUBLIC_KEY"]]}
+else:
+    c["gateway"]["consoleIdentity"] = {"string": {"publicKeys": os.environ["SMOKE_PUBLIC_KEY"]}, "misspelled": {"publicKey": [os.environ["SMOKE_PUBLIC_KEY"]]}, "null": None}[block]
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 }
 set_identity_block string
 start_gateway
 if grep -q "\[identity\] gateway.consoleIdentity is set but holds no usable ed25519 public key" "${GATEWAY_LOG}"; then echo "ok 18 the start log says no key is usable"; else echo "FAIL 18 the start log says no key is usable"; failed_blocks=$((failed_blocks + 1)); fi
-for form in string misspelled; do
+for form in string misspelled null; do
   set_identity_block "${form}"
   if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*identity.consoleKey"; then echo "ok 18 ${form} key setting: the doctor fails"; else echo "FAIL 18 ${form} key setting: the doctor fails"; failed_blocks=$((failed_blocks + 1)); fi
   FORM="${form}" block client <<'JS'
@@ -591,6 +625,9 @@ check(`18 ${form} key setting: the bare token answers on the Admin agent`, bareT
 finish();
 JS
 done
+# A block under another name isn't read: the doctor warns and names it.
+set_identity_block misnamed
+if ./scripts/mindstone doctor 2>&1 | grep -A1 "\[warn\] identity.consoleKey.name" | grep -q "gateway.consoleidentity"; then echo "ok 18 a misnamed block: the doctor warns and names it"; else echo "FAIL 18 a misnamed block: the doctor warns and names it"; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -623,3 +660,4 @@ if [[ "${failed_blocks}" -gt 0 ]]; then
   exit 1
 fi
 echo "Signed forwarded identity smoke test passed."
+completed=1

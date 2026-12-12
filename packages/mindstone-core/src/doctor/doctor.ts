@@ -4,7 +4,7 @@ import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
 import { configIdIssues } from "../security/config-ids.js";
-import { consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -265,6 +265,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)
       ? "gateway.consoleIdentity is set but holds no usable ed25519 public key (publicKeys: one or two ed25519:<base64> strings), so every Console request that names a user is refused. Fix it on the gateway host"
       : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Configure the Console's key on the gateway host, or turn multiUser.enabled off");
+  }
+  // Every stored key entry must be a public key; never the Console's private key (#394). Named by place, never value.
+  {
+    const entryIssues = consoleIdentitySet(config) ? consoleIdentityConfigIssues(config) : [];
+    if (entryIssues.length) check(checks, "fail", "identity.consoleKey.entries", "gateway.consoleIdentity holds something that isn't an ed25519 public key (never put the Console's private key here). Fix it on the gateway host", entryIssues.join("; "));
+    const misnamed = consoleIdentityMisnamedBlocks(config);
+    if (misnamed.length) check(checks, "warn", "identity.consoleKey.name", "A setting named like the Console's key isn't read: only gateway.consoleIdentity is", misnamed.join(", "));
   }
   // Admin surfaces must not serve Users' chats (#394): a stored default session that names one is ignored where
   // signed identity is enforced, and said here.

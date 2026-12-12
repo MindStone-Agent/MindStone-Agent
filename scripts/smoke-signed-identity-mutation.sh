@@ -37,6 +37,9 @@
 #       held only to ts+1   M72 a malformed % in a session key not refused   M73 the restart rule one second short
 #       M74 the past window one second short   M75 the doctor and lockout read the key list only   M76 a refusal's text
 #       says the install has no key   M77 a sender past the body limit can hold the connection open
+#   M78 a private key shown by the config view   M79 the doctor silent on a stored non-public-key entry   M80 a null
+#       key setting leaves enforcement off   M81 no doctor warning for a misnamed block   M82 the Pi adapter reads the
+#       stored default session around the rule   M83 GET /admin/config doesn't list the key ids
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -52,7 +55,7 @@ ADMIN_API="packages/mindstone-gateway/src/admin-api.ts"
 CORE_IDENTITY="packages/mindstone-core/src/security/console-identity.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 VALIDATION="packages/mindstone-core/src/wizard/config.ts"
-FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "packages/mindstone-core/src/routing/session.ts")
+FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -64,13 +67,21 @@ restore() {
   for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
   if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
 }
+# The run's status survives the cleanup, and a run that stops before its last line (an unbound variable, say, which
+# bash 3.2 reports to an EXIT trap as status 0) fails: only reaching the end sets `completed`.
+completed=""
 cleanup() {
+  local status=$?
   restore
   build >/dev/null
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
+  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
+  exit "${status}"
 }
 trap cleanup EXIT
+# MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
+if [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 # Replace the Nth (default: the only) occurrence of $2 with $3 in $1; an error when it isn't there exactly as asked.
 mutate() {
@@ -294,11 +305,8 @@ run_mutant M62 "V3 signed-user-id-zero-width" module
 SESSION_RESOLVER="packages/mindstone-core/src/routing/session.ts"
 mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserOn(config);' '  return consoleIdentityKeyEntries(config).length > 0 || multiUserOn(config);'
 run_mutant M63 "18 string key setting: an unsigned Admin claim 401"
-mutate "${SESSION_RESOLVER}" '  if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof configured === "string" ? configured.trim() : configured)) {
-    return buildAgentMainSessionKey(agentId);
-  }' '  if (false) {
-    return buildAgentMainSessionKey(agentId);
-  }'
+mutate "${SESSION_RESOLVER}" '  if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof configured === "string" ? configured.trim() : configured)) return undefined;
+' ''
 run_mutant M64 "12b a stored default naming a User's conversation is ignored"
 mutate "${DOCTOR}" '      check(checks, "fail", "session.defaultSessionKey",' '      if (false) check(checks, "fail", "session.defaultSessionKey",'
 run_mutant M65 "12b the doctor fails on the stored default"
@@ -338,6 +346,24 @@ mutate "${MODULE}" '      setTimeout(() => req.destroy(), 2000).unref();
 ' ''
 run_mutant M77 "B1 a sender past 12 MiB is refused and its connection closes within 2 s" module
 
+# --- Round 2: a private key in the config view, the doctor's entry and name checks, null, the Pi adapter's default
+PI_ADAPTER="packages/mindstone-pi-adapter/src/index.ts"
+mutate "${ADMIN_API}" '  if (typeof value === "string" && PRIVATE_KEY_TEXT.test(value)) return { set: true };
+' ''
+mutate "${ADMIN_API}" ' || PRIVATE_KEY_TEXT.test(item)) return { set: true };' ') return { set: true };'
+run_mutant M78 "9b GET /admin/config shows no private key && MK1 a private key in publicKeys is masked"
+mutate "${DOCTOR}" '    if (entryIssues.length) check(checks, "fail", "identity.consoleKey.entries",' '    if (false) check(checks, "fail", "identity.consoleKey.entries",'
+run_mutant M79 "9b the doctor fails on a stored private key, by place"
+mutate "${CORE_IDENTITY}" '  if (block === null || typeof block !== "object" || Array.isArray(block)) return true;' '  if (block === null) return false;
+  if (typeof block !== "object" || Array.isArray(block)) return true;'
+run_mutant M80 "18 null key setting: an unsigned Admin claim 401 && E1 a null block: enforced with no usable key"
+mutate "${DOCTOR}" '    if (misnamed.length) check(' '    if (false) check('
+run_mutant M81 "18 a misnamed block: the doctor warns and names it"
+mutate "${PI_ADAPTER}" '  const sessionKey = storedDefaultSessionKey(config) ?? "agent:default:main";' '  const sessionKey = config?.session?.defaultSessionKey ?? "agent:default:main";'
+run_mutant M82 "SK3 the Pi adapter's default session ignores a stored User conversation where enforced" module
+mutate "${GATEWAY}" 'consoleIdentity: { keyIds: [...consoleIdentityKeys(gateConfig.config).keys()] }' 'consoleIdentity: { keyIds: [] as string[] }'
+run_mutant M83 "9b GET /admin/config lists the key ids that verify"
+
 # --- The readers
 mutate "${MODULE}" '  const headers = recordedHeaders(req);
   if (!headers) return {};' '  const headers = Object.fromEntries(FORWARDED_IDENTITY_HEADERS.map((name) => [name, (req.headers[name] as string | undefined) ?? null])) as ForwardedIdentityHeaders;
@@ -351,4 +377,12 @@ mutate "${MODULE}" '  const user = forwardedUserOf(req);
   return { userId: user.userId, conversationId: user.conversationId };' '  return { userId: req.headers["x-mindstone-user-id"] as string | undefined, conversationId: req.headers["x-mindstone-conversation-id"] as string | undefined };'
 run_mutant UM16 "U1 usageAttributionOf reads the record" module
 
-echo "Signed forwarded identity mutation check passed: ${killed} mutants killed by name (${killed_ids[*]})."
+# Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
+# the count for a filtered run (the harness self-test).
+EXPECTED_MUTANTS=84
+if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
+expected_count="${MUTATION_EXPECT:-}"
+if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi
+if [[ -n "${expected_count}" && "${killed}" -ne "${expected_count}" ]]; then echo "ERROR: ${killed} of ${expected_count} mutants ran" >&2; exit 1; fi
+echo "Signed forwarded identity mutation check passed: ${killed} mutants killed by name (${killed_ids[*]+${killed_ids[*]}})."
+completed=1
