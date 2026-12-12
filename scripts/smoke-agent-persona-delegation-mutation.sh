@@ -156,4 +156,5 @@ if [[ -n "${survived[*]+x}" || -n "${broken[*]+x}" ]]; then
   for item in ${broken[@]+"${broken[@]}"}; do echo "broken: ${item}" >&2; done
   exit 1
 fi
+if [[ ${total} -eq 0 ]]; then echo "no mutants ran"; exit 1; fi
 echo "PASS: every mutant builds and is killed by the check named for it (${killed}/${total})"

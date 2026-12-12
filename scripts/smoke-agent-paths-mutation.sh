@@ -37,7 +37,7 @@ build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.lo
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
-# Retired with MSA-2 (#391), with reasons:
+# Retired with #391's second slice, with reasons:
 # - "P3 the test switch not reported by the doctor" and "P6 the blanket refusal of User agents dropped": the test switch
 #   and the blanket refusal are gone; the owner check replaces them (its mutants are in smoke-user-agents-mutation.sh;
 #   "P6 the removed test switch's variable bypasses the owner check" and "P3 the unsigned identity warning dropped" here).

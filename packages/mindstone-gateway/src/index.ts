@@ -3952,7 +3952,7 @@ async function runConfiguredRouteUncounted(input: {
           ...(report.refusals.length ? { refusals: report.refusals.map((line) => line.slice(0, 200)) } : {}),
           ...(report.failure ? { failure: report.failure.slice(0, 200) } : {}),
         },
-      });
+      }, { paths: agentPaths });
       console.info(`[mindstone] proposal repair ${outcome} (${report.kinds.join(", ")}) in run ${run.id}`);
     };
     if (repairCandidates.length > 0) {

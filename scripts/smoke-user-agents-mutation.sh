@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mutation check for Users' agents at turn time (#391, MSA-2 part a): each refusal and check is turned off in a copy of
+# Mutation check for Users' agents at turn time (#391, second slice, part a): each refusal and check is turned off in a copy of
 # the tree, the copy is built, and scripts/smoke-user-agents.sh must fail on the check named for that mutant (its first FAIL line must contain the
 # mutant's expected text). A mutant that leaves the smoke green, or that fails some other check first, fails this check.
 # Every mutant must build (a mutant that doesn't compile is a failure of this check, never a kill). The working tree is
@@ -148,6 +148,7 @@ N8c two slashes not folded|packages/mindstone-gateway/src/index.ts|  return /^(m
 N9 the no-conversation part a conversation id can spell|packages/mindstone-gateway/src/user-agents.ts|export const NO_CONVERSATION_PART = "%no-conversation";|export const NO_CONVERSATION_PART = "no-conversation";|FAIL UA3: the key with no conversation
 N11 approval lookups match hidden proposals|packages/mindstone-core/src/channels/approval.ts|    const actions = visible ? this.#read().actions.filter(visible) : this.#read().actions;|    const actions = this.#read().actions;|FAIL UA5: deciding a User agent proposal
 L4b the turn runs a model Pi doesn't know|packages/mindstone-gateway/src/index.ts|  if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return|  if (capabilities && lockedModel && process.env.NEVER_MUT === "1") return|FAIL GU11: a model Pi doesn't know, called directly
+L5 a classification route skipped on a User agent's turn|packages/mindstone-gateway/src/index.ts|  if (classified?.outcome.outcome === "route") model = { ...model, id: classified.outcome.model };|  if (classified?.outcome.outcome === "route" && !capabilities) model = { ...model, id: classified.outcome.model };|FAIL GU12: gu12-card: want one call on other
 L4 a model Pi doesn't know runs on another model|packages/mindstone-gateway/src/index.ts|  if (!(await userAgentModelAvailable(config, locked))) return unavailableUserAgentModelText(locked);|  if (process.env.NEVER_MUT === "1") return unavailableUserAgentModelText(locked);|FAIL GU5: a model Pi doesn't know
 M1 /v1/models lists other owners' agents|packages/mindstone-gateway/src/index.ts|agents.filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok)|agents.filter((agent) => tryPathsForAgent(agent.id, { config }).ok)|FAIL UA9: control: other callers
 M2 /v1/models lists an agent that can't be used|packages/mindstone-gateway/src/index.ts|agents.filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok)|agents.filter((agent) => callerOwns(caller, agent))|FAIL GU7: User 1 models

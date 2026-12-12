@@ -354,6 +354,11 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
     model not on the allowlist at creation, is refused with a human-readable message in the reply
     ("This agent uses <model>, chosen when it was created. To use a different model, create a new
     agent."), never a bare 403.
+  - **Data classification still decides** (#324): a User agent's turn runs on the agent's model on
+    every turn, except where a data-classification route sends restricted content to its configured
+    model (content above the agent's model's clearance, under a level whose outcome is `route`). That
+    turn runs on the route's model, as any other turn would, and the agent's record keeps its model.
+    The data-protection rule wins over the lock.
   - **Admin override** (Q21, decided): if the Admin changes a locked agent's model, for example when a
     model is retired, the Console shows the new model's context size, warns if the conversation is
     longer than the new window, applies the change from the next message, and audits it. This is
