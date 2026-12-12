@@ -8,6 +8,8 @@
 #   - control: a turn whose model call finished is finish_reason "stop" with no mindstone.cutOff, both ways
 #   - control: a turn whose earlier model call failed and whose last one finished is a finished turn too
 #   - a streamed turn stopped from another surface before it wrote anything still ends with the stopped line
+#   - /agents/<id>/runs: a cut-off turn carries cutOff: true beside an assistant entry; a turn whose model
+#     never answered is ok: false with code "model_call_failed" and no cutOff
 # Synthetic text only. The gateway is on base+130, the stub on base+131.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,7 +58,8 @@ PY
 # it is the turn's last model call: it answers 500, or (flag "plain") a finished answer. With flag
 # "failOnce" the call after the tool answers the 500 once and its retry (a call of its own) answers, so an
 # earlier model call of the turn failed and the last one finished. With flag "hold" its first call never
-# answers, so the turn can be stopped from another surface before it wrote anything.
+# answers, so the turn can be stopped from another surface before it wrote anything. With flag "failFirst"
+# its first call answers 500, so the turn fails before it wrote anything.
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" WORK="${WORK}" node -e '
 const fs = require("fs");
 const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
@@ -76,6 +79,8 @@ require("http").createServer((req, res) => {
     // The first model call of the turn, with "hold": it never answers, so the turn is stopped from another
     // surface before it wrote anything.
     if (!afterTool && flag("hold")) return;
+    // The first model call of the turn fails, before the turn wrote anything at all: a failed turn, not a cut-off one.
+    if (!afterTool && flag("failFirst")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
     // The last model call of the turn, after the tool ran: the provider is down (for one attempt, with "failOnce").
     if (afterTool && flag("failOnce") && !flag("failed-once")) { fs.writeFileSync(process.env.STUB_FLAGS + "/failed-once", "1"); res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
     if (afterTool && !flag("plain") && !flag("failOnce")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
@@ -131,6 +136,18 @@ plain() {
 }
 check() { node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const bad = []; new Function("r", "bad", process.argv[2])(r, bad); if (bad.length) { console.error(bad.join("; ") + "\n" + JSON.stringify(r).slice(0, 1200)); process.exit(1); }' "${OUT}/$1.json" "$2"; }
 status_of() { cat "${OUT}/$1.status"; }
+# runs NAME TEXT: an App Engine run on /agents/<id>/runs, the answer kept in ${OUT}/NAME.json. The run gets a
+# session of its own: the default one is shared with the turns above, and a turn that starts on the leftover
+# tool call of one of them is not a first call.
+runs() {
+  local code
+  code="$(curl -s --max-time 120 -o "${OUT}/$1.json" -w '%{http_code}' -X POST \
+    -H 'content-type: application/json' \
+    --data-binary "$(URL="${URL}" node -e 'process.stdout.write(JSON.stringify({ input: process.argv[2], sessionKey: "agent:default:" + process.argv[1] }))' "$1" "$2")" \
+    "${URL}/agents/default/runs")"
+  printf '%s' "${code}" >"${OUT}/$1.status"
+  printf '%s' "${code}"
+}
 
 # 1. The turn's last model call fails after text was written. Streamed, the client sees the text and a line saying it stopped (#147, as before).
 stream cut-stream conv-cut-stream "What does the note say?"
@@ -246,6 +263,27 @@ check cut-send '
 if (r.cutOff !== true) bad.push("/chat/send does not say the turn was cut off: " + JSON.stringify(r.cutOff));
 if (r.entry?.text !== "Let me read the note first.") bad.push("/chat/send answers with " + JSON.stringify(r.entry?.text));
 ' || fail "/chat/send does not answer a cut-off turn with the flag beside the reply"
+
+# 9. The same turn on `/agents/<id>/runs`, which answers with the run's own result: the cut-off flag rides
+# on it beside the reply. A turn whose model never answered is not that shape: it keeps answering with an
+# error status, `ok: false` and `code: "model_call_failed"`, and carries no cut-off flag.
+[[ "$(runs cut-runs "What does the note say?")" == "200" ]] || fail "/agents/<id>/runs: a cut-off turn was answered $(status_of cut-runs): $(head -c 300 "${OUT}/cut-runs.json")"
+check cut-runs '
+if (r.ok !== true) bad.push("the run does not say it succeeded: " + JSON.stringify(r.ok));
+if (r.cutOff !== true) bad.push("the run does not say the turn was cut off: " + JSON.stringify(r.cutOff));
+if (r.entry?.role !== "assistant") bad.push("the run answers with no assistant entry: " + JSON.stringify(r.entry?.role));
+if (r.entry?.text !== "Let me read the note first.") bad.push("the run\u0027s assistant entry is " + JSON.stringify(r.entry?.text));
+' || fail "/agents/<id>/runs does not answer a cut-off turn with the flag beside the reply"
+touch "${STUB_FLAGS}/failFirst"
+runs_code="$(runs failed-runs "What does the note say?")"
+rm "${STUB_FLAGS}/failFirst"
+[[ "${runs_code}" != "200" ]] || fail "/agents/<id>/runs answered a turn whose model never answered $(status_of failed-runs), not an error status: $(head -c 300 "${OUT}/failed-runs.json")"
+check failed-runs '
+if (r.ok !== false) bad.push("the failed run says ok is " + JSON.stringify(r.ok));
+if (r.code !== "model_call_failed") bad.push("the failed run does not say why: " + JSON.stringify(r.code));
+if (r.cutOff !== undefined) bad.push("the failed run says it was cut off: " + JSON.stringify(r.cutOff));
+if (r.entry?.role === "assistant") bad.push("the failed run answers with an assistant entry");
+' || fail "/agents/<id>/runs no longer answers a turn whose model never answered with code model_call_failed (#147)"
 
 # The cut-off turn's reply is stored as what the turn wrote, with no line of the gateway's (#147): the
 # streamed line and the cut-off field are for the client, not part of the reply.

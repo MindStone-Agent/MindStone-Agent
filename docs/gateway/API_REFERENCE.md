@@ -297,6 +297,7 @@ Behavior:
 - In configured routed modes, returns routed assistant output and appends assistant metadata.
 - When the turn records a proposal for approval, the reply's text ends with ``(Waiting for your approval: run `mindstone approvals list`, or open Approvals in the MindStone Console.)`` (#298).
 - A turn whose last model call failed after it had written something answers with the text it had written and `cutOff: true` beside the run's result (#551): the reply stops where the turn did, and the result is still the answer this route gave it. The flag rides on that result, so an `/agents/<id>/runs` answer and RPC `chat.send` (over `/rpc` or `/ws`), which answer with it, carry it too. A turn that failed before writing anything is the other shape: an error status with `code: "model_call_failed"` (and `reason: "no_text"` when the model finished without text), as before (#147).
+- A turn that failed before writing anything is the other shape on that route too: an `/agents/<id>/runs` answer is an error status (`500`) with `ok: false` and `code: "model_call_failed"` (and `reason: "no_text"` for a model that finished without text), never with `cutOff`, as before (#147).
 - Without a configured provider, records a `routing_not_implemented` event and returns `501` with `persisted: true`.
 
 Example:
