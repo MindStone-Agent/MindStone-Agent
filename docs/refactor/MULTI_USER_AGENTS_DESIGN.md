@@ -441,8 +441,9 @@ agent's transcripts. They are never indexed or learned from, and no Admin route 
 | Personas | enablement per agent | definitions through availability |
 | Sandbox workspace | yes (section 8) | none |
 
-**Persona private KBs are Admin content.** They reach the Admin's own agents with their persona and
-never a User's agent: on a User's agent a persona brings only its text (5.1, amended 2026-12-12).
+**Persona private KBs are Admin content.** They reach configured Admin agents with their persona,
+and never a `ua-` agent, whether a User's or an Admin's own: there a persona brings only its text
+(5.1, amended 2026-12-12).
 The persona's availability control says what it brings.
 
 ### 4.4 What an Admin can and cannot see
@@ -501,20 +502,21 @@ permission (`admin/permissions.json`).
   `PATCH /admin/config/<section>` can reach it, so no setting #395 adds can be typed into JSON from
   the Console. Like the advanced-settings permission, it is runtime state, so a config patch can't
   grant it.
-- **Writers.** Three, and no others:
+- **Writers.** Four, and no others:
   - the `/admin/user-policy` routes;
   - `PATCH /admin/user-agents/<ua-id>`, which writes only
     `overrides.<owner>.perAgent.<ua-id>.rankedRecall` in the policy (its model override writes the
     agent's record);
   - the Agents page's access routes (#534), the only writers of `adminAgentAccess` ("Chosen Users",
-    below the key table).
+    below the key table);
+  - the admin API's routes that remove or uninstall a skill, persona or KB, which remove that id
+    from every list in the policy in the same locked write: ids only, always a narrowing, audited
+    ("Dangling ids", below).
 
   Every write happens under the admin write lock, reads the stored file inside the lock, checks the
-  result's shape in full and each id it adds or changes ("Dangling ids", below), writes a temporary
-  file and renames it (mode 0600), and is audited. The `/admin/user-policy` routes and
-  `PATCH /admin/user-agents/<ua-id>` take the policy's etag (`If-Match`); the Agents page's access
-  routes change only that agent's entry, inside the lock. Every write returns the policy's new
-  etag.
+  result's shape in full and each id it adds or changes, writes a temporary file and renames it
+  (mode 0600), and is audited. Etags: one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`, and only Reset is accepted. Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's access routes and the
+  removal routes change only their own entries, inside the lock, and take no policy etag.
 - **A marker for "written before".** After the rename succeeds, a write also creates
   `admin/user-policy.written`, so a policy file that later goes missing reads as invalid, not as
   "use the defaults". A crash between the two leaves a valid file and no marker, never a marker with
@@ -570,14 +572,14 @@ permission (`admin/permissions.json`).
 | `tools.memory` | bool | The agent's own memory: memory search and read, saves (with the scoring done when a memory is saved), `memory_feedback`, MEMORY.md, the agent's own invariants and Ranked Recall. It never turns on background learning or the working note by itself ("Own memory, and the background models", below). |
 | `tools.todo`, `tools.kbSearch` | bool | The plan tool; `kb_search`. |
 | `tools.webSearch`, `tools.webFetch` | bool | Each web tool separately. |
-| `tools.mcp` | map of `"<server>/<tool>"` to a binding, or `false` | A grant per pinned MCP tool, never a wildcard. The binding is `{ schemaHash, url, secret, secretStamp, serverAddedAt }`: the pinned tool's hash, the server's address, the stored secret's name, a stamp of the secret file (its device, inode, size, modification time and change time, read with `fstat`, never its value) and the server entry's `addedAt`. The Console sends only `schemaHash`; the gateway computes the rest at write time. Any mismatch later (the tool re-pinned, the address or secret changed, the secret rewritten under the same name, the server removed and added back) makes the grant inert until the Admin allows it again. `false` is an explicit deny in an override. The gateway binds an entry only when a write adds it, changes its `schemaHash`, or carries `"allowAgain": true` (the Console's "Allow again"); every other entry in the result keeps its stored binding exactly, so a save that resends an inert entry leaves it inert. Any fresh binding is an MCP widening and needs the advanced-settings permission, whatever the before-and-after comparison shows. In a request body an entry is `false`, or an object holding only `schemaHash` and, optionally, `allowAgain` (`400` otherwise). Responses show each entry as `{ schemaHash, state }`, where `state` is `granted` or the reason it is inert: never the address, the secret's name or the stamp. |
+| `tools.mcp` | map of `"<server>/<tool>"` to a binding, or `false` | A grant per pinned MCP tool, never a wildcard. The binding is `{ schemaHash, url, secret, secretStamp, serverAddedAt }`: the pinned tool's hash, the server's address, the stored secret's name, a stamp of the secret file (its device, inode, size, modification time and change time, read with `fstat`, never its value) and the server entry's `addedAt`. The Console sends only `schemaHash`; the gateway computes the rest at write time. Any mismatch later (the tool re-pinned, the address or secret changed, the secret rewritten under the same name, the server removed and added back) makes the grant inert until the Admin allows it again. `false` is an explicit deny in an override. The gateway binds an entry only when a write adds it, changes its `schemaHash`, or carries `"allowAgain": true` (the Console's "Allow again"); every other entry in the result keeps its stored binding exactly, so a save that resends an inert entry leaves it inert. Any fresh binding is an MCP widening and needs the advanced-settings permission, whatever the before-and-after comparison shows. In a request body an entry is `false`, or an object holding `schemaHash` and, optionally, `allowAgain`; a `state` field is ignored, and any other field is `400`. A fresh binding's `schemaHash` must be the tool's current pin (`409`, `code: "tool_changed"`, otherwise, so the editor reloads). "Allow again" on the MCP page re-binds only the role levels' entries; a User's override entry for the tool is re-bound only on that User's page, and the MCP page's row says how many Users' overrides hold an inert entry for it. Responses show each entry as `{ schemaHash, state }`, where `state` is `granted` or the reason it is inert: never the address, the secret's name or the stamp. |
 | `tools.delegate.ownAgents` | bool | The agent may ask its Owner's other agents, and itself for a fresh start (5.3). Admin agents are never targets in #395. |
 | `skills.available` | list of Admin skill ids | Admin skills offered to User agents. Code-running skills can't be listed (below). |
 | `skills.builder`, `skills.sharing` | bool | Read by #397 (Skill Builder in User mode; `skill_share`). Stored, validated and served by #395. |
 | `personas.available` | list of persona ids | Personas a User may enable on their agents (#398 reads it). |
 | `knowledgebases.documents` | bool | The agent's own Documents KB, in recall and `kb_search`. |
 | `knowledgebases.available` | list of install KB ids | Admin KBs added to the agent's recall and `kb_search`. The install's own `documents` KB can never be listed: it holds the Admin's uploads (4.1 row 10). |
-| `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. A request body never names a key. An Admin's own `ua-` agents take overrides and per-agent entries the same way, under the Admin's key. |
+| `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. When a write knows only the key (`PATCH /admin/user-agents` reads the owner from the agent's record), `userId` is the key decoded, for a key that isn't hashed; a hashed key's entry is listed by key until the per-User page names the id. A request body never names a key. An Admin's own `ua-` agents take overrides and per-agent entries the same way, under the Admin's key. |
 | `overrides.<userKey>.perAgent.<ua-id>` | narrowing keys | One agent's narrowing; the keys it may hold are listed under "How the levels compose". Kept apart from the role keys under `agents` (`create`, `max`), so the two never merge. The agent must be owned by that User. |
 | `overrides.<userKey>.perAgent.<ua-id>.rankedRecall` | `false` only | The Admin's per-agent Ranked Recall switch (#395 Q3). Kept here, not in the agent's record, so the Owner's switch can't undo it. Removing it (Ranked Recall back on) is free, and like the "off" it is Admin-only and audited. |
 | `adminAgentAccess.<id>.users` | list of userKeys | "Chosen Users" for a configured Admin agent (#534): the Users who may chat with it beyond `routing.nonOwnerAgents`. A chosen chat is plain chat (Q3 A), still `non_owner`. Written only by the Agents page's access routes, in the order under "Chosen Users" below. `default` can't be chosen (it is always addressable). The reader ignores an entry whose agent isn't configured. |
@@ -594,8 +596,11 @@ Admin agent wider than that page shows:
   agent, and remove this id. A crash between the two leaves the agent no wider than it was.
 - **Deleting an agent** clears its entry in the same locked write, before the config change.
   **Creating one** clears any entry for its id first, so a recreated id starts with no Chosen Users.
-- **While the policy file is invalid,** an access write is refused (`409`, `policy_invalid`): the
-  stored list can't be read, so it can't be changed safely.
+- **While the policy file is invalid,** the list can't be read. A move to Chosen is refused
+  (`409`, `policy_invalid`). A move to Admins only or Everyone, and creating or deleting an agent,
+  change only `config.json`, so narrowing still works. Reset, the only way out of an invalid file,
+  writes no list, so no old entry survives, except where the host repairs the file by hand (host
+  access, T20).
 - **The policy routes carry the stored list over.** A body that omits `adminAgentAccess` keeps it
   (`PUT` and Reset included); a body that names it with another value, or `null`, gets `422`,
   `use_agents_page`. From an invalid file the list can't be read, and `config.json` doesn't record
@@ -675,10 +680,16 @@ beyond the User level".)
 **Own memory, and the background models (#395 Q1, ruled 2026-12-12).**
 - `tools.memory` on gives a User's agent the memory tools and the scoring done when a memory is
   saved, over its own memory only.
-- Background learning on a User's turn needs the install's `memory.learning.enabled` (in the
-  envelope above) as well as `tools.memory`; `tools.memory` alone never turns it on. The working
-  note follows `memory.workingNote.enabled` the same way. Test requirement: with the install's
-  learning off and the policy's `tools.memory` on, no User turn reaches the learning model.
+- Every path that sends a User's turn to a background model follows an install switch (in the
+  envelope above) as well as the policy; `tools.memory` alone never turns one on:
+  - background learning follows `memory.learning.enabled`;
+  - the working note follows `memory.workingNote.enabled`;
+  - the recall check follows `memory.recallCheck.enabled` and a decision model being set, as it
+    does today for a User agent's own turn, and runs only while Ranked Recall is on for that agent.
+- Test requirement, one case per path: with the install's learning off and the policy's
+  `tools.memory` on, no User turn reaches the learning model; with the install's working note off
+  and `tools.memory` on, no User turn reaches the working-note model; with the recall check off and
+  `tools.memory` on, no User turn reaches the decision model for a recall check.
 - **Turning own memory back on is not a memory widening.** When the Admin turns `tools.memory` back
   on, or removes their per-agent Ranked Recall "off", the agent returns to the approved default
   (both are on for Users' agents) and reads only its own memory and Documents, plus Admin KBs the
@@ -711,7 +722,8 @@ code-running:
 #403's checks for skill files live in `core/skills/code.ts`, and any code keeping or serving skill
 files outside the skill's folder calls them. The drop lifts only when #396 gives each agent its own
 sandbox **and** #403's mount shows each agent only the files of the skills it is granted. Built-in
-skills are text-only. The Admin's own agents load code-running skills as today. A pack skill with
+skills are text-only. Configured Admin agents load code-running skills as today; an Admin's own `ua-` agents follow
+the User rule. A pack skill with
 other data files (YAML, CSV or HTML, say) is hidden from Users, and the refusal names the file.
 
 **Fail-safe reading.** "Never more" means: nothing a User agent gets can exceed what a valid policy,
@@ -734,7 +746,12 @@ gateway's own writes are validated first.
 the admin API checks only an agent description a change sets. An id already stored that no longer
 names anything (a skill, persona or KB removed, an MCP tool unpinned, a model off the install's
 list, an agent deleted) grants nothing, is reported (`problems`, kind `dangling`; a doctor warning),
-and never blocks a write; removing it is free.
+and never blocks a write; removing it is free. A skill, persona or KB id can't come back to life
+through the admin API: the routes that remove or uninstall one also remove its id from the policy
+(the fourth writer). MCP needs no such step, since the binding won't match a different tool.
+**Residual:** an item removed on the host, outside the admin API, leaves its id listed, and an item
+created later under that id inherits the grant. That is host access (T20); the doctor's dangling
+warning names the id first.
 
 **#288.** Its per-tool "allow for all users" on the MCP page writes `users.tools.mcp` entries.
 
