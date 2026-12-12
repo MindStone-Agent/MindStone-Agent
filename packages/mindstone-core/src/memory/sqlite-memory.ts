@@ -6,6 +6,7 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 import { estimatePromptTokens } from "../context/index.js";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir } from "../paths/agent.js";
 import { SCOPE_DIMENSIONS as RECALL_SCOPE_DIMENSIONS, scopeMatchesRecallFilter } from "../app-engine/types.js";
 import { connectorOwnerSenders, isOwnerDirectMessage } from "../channels/session.js";
 import type { TranscriptEntry } from "../transcript/index.js";
@@ -957,7 +958,7 @@ function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNon
         title: `${entry.sessionKey} ${entry.role} ${entry.timestamp}`,
         timestamp: entry.timestamp,
         metadata: {
-          relativePath: relative(paths.dataDir, path),
+          relativePath: relative(agentDataDir(paths), path),
           file: basename(path),
           line: index + 1,
           role: entry.role,
@@ -1370,7 +1371,7 @@ export function indexSqliteMemorySources(options: {
         const deleteChunks = db.prepare("DELETE FROM memory_chunks WHERE source_id = ?");
         const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
         for (const file of gone) {
-          const fromData = relative(paths.dataDir, file);
+          const fromData = relative(agentDataDir(paths), file);
           for (const row of removedIds.all(`learned:${fromData}`, `memory:${fromData}`, file) as Array<{ id: string }>) {
             deleteChunks.run(row.id);
             deleteSource.run(row.id);

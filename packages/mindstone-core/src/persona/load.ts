@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { agentPersonaId } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import type {
@@ -115,6 +116,35 @@ export function loadMindStonePersona(personasDir: string, personaId: string): Lo
   };
 }
 
+/**
+ * The persona folder's name as it is on disk, when the file system finds a folder for `personaId` under
+ * another name; undefined when the names match exactly or there is no such folder (#534). A file
+ * system that folds names (macOS and Windows: "PQ" finds "pq"; APFS also folds some non-ASCII letters,
+ * such as a long s, to ASCII) and one that doesn't (Linux) would otherwise read different personas for
+ * the same id, and private knowledge bases are used only under the name on disk. Persona ids are ASCII
+ * (loadMindStonePersona's pattern), so an exact entry in the listing is the only match that agrees
+ * everywhere. The folded name is found by Unicode compatibility form and lower case; when the file
+ * system folds some other way, the folder is still refused, with a placeholder name.
+ */
+export function personaFolderCaseMismatch(personasDir: string, personaId: string): string | undefined {
+  let names: string[];
+  try {
+    names = readdirSync(personasDir);
+  } catch {
+    return undefined;
+  }
+  if (names.includes(personaId)) return undefined;
+  const key = (name: string): string => name.normalize("NFKC").toLowerCase();
+  const folded = names.find((name) => key(name) === key(personaId));
+  if (folded !== undefined) return folded;
+  return existsSync(join(personasDir, personaId, "PERSONA.md")) ? "(a folder with another name)" : undefined;
+}
+
+/** A folder name for a message: quoted, with characters outside printable ASCII written as \\u escapes. */
+export function personaFolderNameForMessage(name: string): string {
+  return JSON.stringify(name).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export function discoverMindStonePersonas(personasDir: string): MindStonePersonaSummary[] {
   if (!existsSync(personasDir)) return [];
   const summaries: MindStonePersonaSummary[] = [];
@@ -151,15 +181,22 @@ export function discoverMindStonePersonas(personasDir: string): MindStonePersona
 }
 
 /**
- * Deterministic persona resolution: first matching route rule wins, then the
- * statically configured `personas.active`, otherwise none.
+ * Deterministic persona resolution, below a persona the request names and a
+ * workflow step's (the callers check those first): the agent's own persona
+ * (`agents.<id>.persona`, #534), then the first matching route rule, then the
+ * statically configured `personas.active`, otherwise none. Route rules and
+ * `active` apply only to an agent with no persona of its own.
  */
 export function resolveMindStonePersona(params: {
   config: MindStoneConfig | undefined;
+  /** The agent the turn runs as; its own persona comes before the route rules. */
+  agentId: string | undefined;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;
 }): MindStonePersonaResolution | undefined {
+  const agentPersona = agentPersonaId(params.config, params.agentId);
+  if (agentPersona) return { personaId: agentPersona, reason: `agent:${params.agentId}` };
   const personas = params.config?.personas;
   if (!personas) return undefined;
   for (const rule of personas.routes ?? []) {
@@ -236,6 +273,7 @@ export function loadRoutePersonaContextById(params: {
 export function resolveRoutePersonaContext(params: {
   config: MindStoneConfig | undefined;
   paths?: MindStoneRuntimePaths;
+  agentId: string | undefined;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;

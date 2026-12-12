@@ -89,6 +89,8 @@ function bootstrapMindStoneEnv() {
   if (process.env.MSA_ALLOW_HOST_PROVIDER_ENV !== "1") {
     for (const name of [
       "ANTHROPIC_API_KEY",
+      "ANTHROPIC_OAUTH_TOKEN",
+      "ANTHROPIC_AUTH_TOKEN",
       "OPENAI_API_KEY",
       "AZURE_OPENAI_API_KEY",
       "AZURE_OPENAI_BASE_URL",
@@ -107,6 +109,8 @@ function bootstrapMindStoneEnv() {
       "AWS_ACCESS_KEY_ID",
       "AWS_SECRET_ACCESS_KEY",
       "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_SESSION_TOKEN",
+      "HF_TOKEN",
     ]) {
       delete process.env[name];
     }

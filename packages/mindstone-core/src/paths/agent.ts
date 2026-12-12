@@ -1,0 +1,362 @@
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import type { MindStoneConfig } from "../config/types.js";
+import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "./runtime.js";
+import { isInsideFolder } from "../security/config-ids.js";
+
+/**
+ * Where an agent's own data lives (#391, MULTI_USER_AGENTS_DESIGN.md §4.3).
+ *
+ * - The default store: the install's data as it is today. "default" and every other agent id that isn't a listed User
+ *   agent resolve here, `config.agents` included (§13 step 2), with every path exactly as runtimePathsFromEnv and the
+ *   config overrides (memory.files, knowledgebases.dir) give it. No file moves.
+ * - A User agent's store: an id matching USER_AGENT_ID, listed in `<dataDir>/agents/index.json`, with
+ *   `multiUser.enabled` on. Everything it keeps is under one root, `<dataDir>/agents/<id>/`. The env and config path
+ *   overrides apply to the default store only.
+ * - Anything else that claims to be a User agent (an id starting "ua-") is refused with an AgentPathsError, never sent
+ *   to the default store. The one exception: while `multiUser.enabled` is off, a `config.agents` key that already
+ *   starts "ua-" is a configured agent as before (the doctor warns; a new one can't be saved).
+ *
+ * An AgentPaths object keeps the install's fields (`root`, `runtimeDir`, `dataDir`, `tokenDir`, `piAgentDir`), so one
+ * handed to an install helper (the config, approvals, the admin audit) still reaches the install's files. The
+ * per-agent fields (`memoryDir`, `journalDir`, `logPath`, `memoryIndexPath`, `vectorDir`, `transcriptDir`,
+ * `piSessionDir`) are the agent's, and every other per-agent file is under agentDataDir().
+ */
+export type AgentPaths = MindStoneRuntimePaths & {
+  /** The id asked for, or "default" for the default store when none was given. */
+  agentId: string;
+  /** "user": a User agent's store under `<dataDir>/agents/<id>/`. "default": the install's data. */
+  store: "default" | "user";
+  /** The folder the agent's own files are under: the install's data folder for the default store. */
+  agentRoot: string;
+  /** The install's own paths, as runtimePathsFromEnv gave them (the default store's per-agent fields included). */
+  install: MindStoneRuntimePaths;
+};
+
+/** The default store's id. */
+export const DEFAULT_AGENT_ID = "default";
+/** A User agent's id (§4.2): opaque, prefixed so it can't be a `config.agents` key. */
+export const USER_AGENT_ID = /^ua-[a-z0-9]+$/;
+/** The prefix every User agent id starts with; a `config.agents` key may not take it (configReservedAgentIdIssues). */
+export const USER_AGENT_ID_PREFIX = "ua-";
+
+/**
+ * Test only (#504 review): with this set to "1" in the gateway's environment, a listed User agent's turn runs, though
+ * no caller is checked against an agent's owner yet (turnAgentStore refuses every User agent otherwise). Only
+ * scripts/smoke-agent-paths.sh sets it, to show a User agent's turn keeps to its own store. The gateway logs a warning
+ * at start while it is set, and `mindstone doctor` fails (`multiUser.testTurns`). Never set it on an install. It is
+ * deleted in the PR that adds the owner check (MSA-2): from then on the smoke runs User turns as their owners.
+ */
+export const USER_AGENT_TURNS_TEST_ENV = "MINDSTONE_TEST_USER_AGENT_TURNS";
+
+/** Why an id has no store, for a caller to turn into a refusal (MSA-2's routes); never a crash. */
+export type AgentPathsErrorCode = "invalid_agent_id" | "unknown_agent" | "multi_user_off" | "not_allowed" | "store_outside";
+
+/** A typed refusal: an id that claims to be a User agent but has no store. The message names no path. */
+export class AgentPathsError extends Error {
+  readonly code: AgentPathsErrorCode;
+  readonly agentId: string;
+  constructor(code: AgentPathsErrorCode, agentId: string) {
+    super(
+      code === "invalid_agent_id"
+        ? "that agent id isn't a User agent id (ua- followed by lower-case letters and digits)"
+        : code === "unknown_agent"
+          ? "there is no User agent with that id"
+          : code === "multi_user_off"
+            ? "User agents are off on this install (multiUser.enabled)"
+            : code === "store_outside"
+              ? "that agent's folder isn't inside the agents folder"
+              : "that agent isn't available to this caller",
+    );
+    this.name = "AgentPathsError";
+    this.code = code;
+    this.agentId = agentId;
+  }
+}
+
+/** Whether multi-user agents are on: `multiUser.enabled` true in the config, set on the gateway host. Off by default. */
+export function multiUserEnabled(config: MindStoneConfig | undefined): boolean {
+  return config?.multiUser?.enabled === true;
+}
+
+/** The default store: today's paths, exactly. */
+export function defaultAgentPaths(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): AgentPaths {
+  if (isAgentPaths(paths) && paths.store === "default") return paths;
+  const base = installPathsOf(paths);
+  return { ...base, agentId: DEFAULT_AGENT_ID, store: "default", agentRoot: base.dataDir, install: base };
+}
+
+/** A paths object as an AgentPaths: an AgentPaths as it is, plain runtime paths as the default store. */
+export function agentPathsOf(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): AgentPaths {
+  return isAgentPaths(paths) ? paths : defaultAgentPaths(paths);
+}
+
+export function isAgentPaths(paths: MindStoneRuntimePaths): paths is AgentPaths {
+  const candidate = paths as Partial<AgentPaths>;
+  return (candidate.store === "default" || candidate.store === "user") && typeof candidate.agentRoot === "string" && typeof candidate.agentId === "string" && typeof candidate.install === "object" && candidate.install !== null;
+}
+
+/** Whether these paths are a User agent's store, where the install's path overrides (memory.files, knowledgebases.dir) don't apply. */
+export function isUserAgentStore(paths: MindStoneRuntimePaths | undefined): boolean {
+  return paths !== undefined && isAgentPaths(paths) && paths.store === "user";
+}
+
+/** One key per store: "default" for the default store (whichever configured agent), the agent's id for a User agent. */
+export function agentStoreKey(paths: MindStoneRuntimePaths): string {
+  const agent = agentPathsOf(paths);
+  return agent.store === "user" ? agent.agentId : DEFAULT_AGENT_ID;
+}
+
+/**
+ * The folder an agent's per-agent files go under (working notes, todos, files, weights, logs, the Console's
+ * conversation paths, the classification sidecar): the install's data folder for the default store, so every one of
+ * those paths is today's, and `<dataDir>/agents/<id>/` for a User agent.
+ */
+export function agentDataDir(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
+  return agentPathsOf(paths).agentRoot;
+}
+
+/**
+ * The paths for an agent's store (the rules at the top of this file). Throws AgentPathsError for an id starting "ua-"
+ * that has no store; tryPathsForAgent returns it instead.
+ */
+export function pathsForAgent(agentId: string | undefined, options: { config?: MindStoneConfig; paths?: MindStoneRuntimePaths } = {}): AgentPaths {
+  const resolved = tryPathsForAgent(agentId, options);
+  if (!resolved.ok) throw resolved.error;
+  return resolved.paths;
+}
+
+/** pathsForAgent, with a refusal as a value: `{ ok: false, error }` for an id starting "ua-" that has no store. */
+export function tryPathsForAgent(
+  agentId: string | undefined,
+  options: { config?: MindStoneConfig; paths?: MindStoneRuntimePaths } = {},
+): { ok: true; paths: AgentPaths } | { ok: false; error: AgentPathsError } {
+  const base = installPathsOf(options.paths ?? runtimePathsFromEnv());
+  const id = agentId ?? DEFAULT_AGENT_ID;
+  const on = multiUserEnabled(options.config);
+  // With User agents on, the prefix in another case ("UA-abc1") is refused too: on a case-insensitive disk its folder is
+  // a User agent's. Off, such an id runs as today.
+  if (on && hasReservedPrefix(id) && !id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
+  if (!id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };
+  // A `config.agents` key that already starts "ua-" keeps working while User agents are off (F3: the doctor warns).
+  // With them on, the prefix means a User agent only.
+  if (!on && isConfiguredAgentId(options.config, id)) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };
+  if (!USER_AGENT_ID.test(id)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
+  if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };
+  if (!readUserAgentIndex(base.dataDir).agents.some((agent) => agent.id === id)) return { ok: false, error: new AgentPathsError("unknown_agent", id) };
+  const paths = userAgentPaths(base, id);
+  // One confinement root, checked as the store is resolved (storeStaysInPlace): the folder and each top-level store
+  // entry in it that exists are themselves, not links. A deeper or later link needs write access to the host's data folder.
+  if (!storeStaysInPlace(join(base.dataDir, "agents"), paths.agentRoot, id)) return { ok: false, error: new AgentPathsError("store_outside", id) };
+  return { ok: true, paths };
+}
+
+function isConfiguredAgentId(config: MindStoneConfig | undefined, id: string): boolean {
+  const agents = config?.agents;
+  return Boolean(agents && typeof agents === "object" && !Array.isArray(agents) && Object.hasOwn(agents, id));
+}
+
+/** The entries under a User agent's folder the gateway reads and writes (#391): each must be a real folder or file there. */
+const USER_AGENT_STORE_ENTRIES = [
+  "memory", "memory/learned", "journals", "LOG.md", "vectors", "transcripts", "pi-sessions", "memory-weights", "logs", "working-notes",
+  "todos", "files", "console", "console/paths", "classification", "knowledgebases", "knowledgebases/documents", "agent-saves",
+];
+
+/**
+ * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
+ * yet counts by the nearest one that is) and, when it exists, exactly `<agentsDir>/<id>` there in the case it has on
+ * disk (realpathSync.native), so a link to another agent's folder, or a configured agent's folder that differs only in
+ * case on a case-insensitive disk, is refused. Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must
+ * be that entry itself, not a link; anything below them isn't checked. Checked when the store is resolved: a link
+ * someone with write access to the host's data folder plants below the top level, or afterwards, isn't caught (the
+ * host's data folder is the trust boundary; opening files without following links is MSA-2's).
+ */
+function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
+  if (!isInsideFolder(agentsDir, agentRoot)) return false;
+  try {
+    lstatSync(agentRoot);
+  } catch {
+    return true; // Nothing in its place yet (not even a link).
+  }
+  let root: string;
+  try {
+    root = realpathSync.native(agentRoot);
+    if (root !== join(realpathSync.native(agentsDir), id)) return false;
+  } catch {
+    return false; // A link that leads nowhere.
+  }
+  for (const entry of USER_AGENT_STORE_ENTRIES) {
+    const at = join(agentRoot, entry);
+    let link: boolean;
+    try {
+      link = lstatSync(at).isSymbolicLink();
+    } catch {
+      continue; // Not made yet.
+    }
+    if (link) return false;
+    try {
+      if (realpathSync.native(at) !== join(root, entry)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A listed User agent's paths: everything under `<dataDir>/agents/<id>/`. The id must already be checked. */
+function userAgentPaths(base: MindStoneRuntimePaths, id: string): AgentPaths {
+  const agentRoot = join(base.dataDir, "agents", id);
+  return {
+    ...base,
+    vectorDir: join(agentRoot, "vectors"),
+    transcriptDir: join(agentRoot, "transcripts"),
+    piSessionDir: join(agentRoot, "pi-sessions"),
+    memoryDir: join(agentRoot, "memory"),
+    journalDir: join(agentRoot, "journals"),
+    logPath: join(agentRoot, "LOG.md"),
+    memoryIndexPath: join(agentRoot, "memory", "MEMORY.md"),
+    agentId: id,
+    store: "user",
+    agentRoot,
+    install: base,
+  };
+}
+
+/** Plain runtime paths: the install's own, without the agent fields an AgentPaths carries. */
+export function installPathsOf(paths: MindStoneRuntimePaths): MindStoneRuntimePaths {
+  const source = isAgentPaths(paths) ? paths.install : paths;
+  const { root, runtimeDir, piAgentDir, piSessionDir, dataDir, tokenDir, vectorDir, transcriptDir, memoryDir, journalDir, logPath, memoryIndexPath } = source;
+  return { root, runtimeDir, piAgentDir, piSessionDir, dataDir, tokenDir, vectorDir, transcriptDir, memoryDir, journalDir, logPath, memoryIndexPath };
+}
+
+// --- The agent index (§4.2): `<dataDir>/agents/index.json`. Read and checked here; nothing in MSA-1 writes it.
+
+export type UserAgentRecord = { id: string; ownerKey: string; name: string; createdAt: string };
+export type UserAgentIndex = {
+  /** Whether the file exists. */
+  exists: boolean;
+  /** The entries that pass every check. */
+  agents: UserAgentRecord[];
+  /** Each entry or file problem, by place and reason; never a value. */
+  problems: Array<{ place: string; reason: string }>;
+};
+
+export const USER_AGENT_INDEX_VERSION = 1;
+
+export function userAgentIndexPath(dataDir: string): string {
+  return join(dataDir, "agents", "index.json");
+}
+
+/**
+ * The User agents listed in `<dataDir>/agents/index.json` (version 1: `{ version, agents: [{ id, ownerKey, name,
+ * createdAt }] }`). An entry with a bad id, a repeated id or a missing field is left out and named in `problems`; a
+ * file that isn't readable or isn't version 1 lists no agents.
+ */
+export function readUserAgentIndex(dataDir: string): UserAgentIndex {
+  const path = userAgentIndexPath(dataDir);
+  if (!existsSync(path)) return { exists: false, agents: [], problems: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch {
+    return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }] };
+  }
+  const file = parsed as { version?: unknown; agents?: unknown } | null;
+  if (!file || typeof file !== "object" || Array.isArray(file) || file.version !== USER_AGENT_INDEX_VERSION || !Array.isArray(file.agents)) {
+    return { exists: true, agents: [], problems: [{ place: "the file", reason: `it isn't a version ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
+  }
+  const agents: UserAgentRecord[] = [];
+  const problems: UserAgentIndex["problems"] = [];
+  const seen = new Set<string>();
+  file.agents.forEach((raw, index) => {
+    const place = `entry ${index + 1}`;
+    const entry = raw as Record<string, unknown> | null;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return problems.push({ place, reason: "it isn't an object" });
+    if (typeof entry.id !== "string" || !USER_AGENT_ID.test(entry.id)) return problems.push({ place, reason: "its id isn't ua- followed by lower-case letters and digits" });
+    if (seen.has(entry.id)) return problems.push({ place, reason: "its id is listed more than once" });
+    for (const field of ["ownerKey", "name", "createdAt"] as const) {
+      if (typeof entry[field] !== "string" || !(entry[field] as string).trim()) return problems.push({ place, reason: `it has no ${field}` });
+    }
+    seen.add(entry.id);
+    agents.push({ id: entry.id, ownerKey: entry.ownerKey as string, name: entry.name as string, createdAt: entry.createdAt as string });
+    return undefined;
+  });
+  return { exists: true, agents, problems };
+}
+
+// --- The migration marker (§13): `<dataDir>/admin/multi-user-migration.json`. Read only in MSA-1; the migration PR
+// writes it when it performs the steps.
+
+export const MULTI_USER_MIGRATION_VERSION = 1;
+
+/** The marker, version 1: `{ version: 1, steps: { <step name>: <ISO time it ran> } }`. */
+export type MultiUserMigrationMarker = { version: number; steps: Record<string, string> };
+
+export function multiUserMigrationMarkerPath(dataDir: string): string {
+  return join(dataDir, "admin", "multi-user-migration.json");
+}
+
+/** The marker's state: absent, read (version 1, its steps), or bad (unreadable, or a version this build doesn't know). */
+export function readMultiUserMigrationMarker(dataDir: string): { state: "absent" } | { state: "ok"; marker: MultiUserMigrationMarker } | { state: "bad"; reason: string } {
+  const path = multiUserMigrationMarkerPath(dataDir);
+  if (!existsSync(path)) return { state: "absent" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch {
+    return { state: "bad", reason: "it isn't readable JSON" };
+  }
+  const marker = parsed as { version?: unknown; steps?: unknown } | null;
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) return { state: "bad", reason: "it isn't an object" };
+  if (marker.version !== MULTI_USER_MIGRATION_VERSION) return { state: "bad", reason: `its version isn't ${MULTI_USER_MIGRATION_VERSION}` };
+  const steps = marker.steps;
+  if (!steps || typeof steps !== "object" || Array.isArray(steps) || Object.values(steps).some((value) => typeof value !== "string")) {
+    return { state: "bad", reason: "its steps aren't a list of step names and times" };
+  }
+  return { state: "ok", marker: { version: MULTI_USER_MIGRATION_VERSION, steps: { ...(steps as Record<string, string>) } } };
+}
+
+// --- Reserved agent ids (F3): a new `config.agents` key may not start with "ua-".
+
+const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}" (in any case), which is kept for Users' agents`;
+
+/**
+ * Whether an id starts with the User agent prefix in any case: a configured agent's identity folder is
+ * `<dataDir>/agents/<key>/`, and on a case-insensitive disk "UA-abc1" is the folder of User agent "ua-abc1".
+ */
+function hasReservedPrefix(id: string): boolean {
+  return id.toLowerCase().startsWith(USER_AGENT_ID_PREFIX);
+}
+
+/**
+ * A `config.agents` key starting "ua-": with `before` (the config a write starts from), only a key the write adds
+ * counts, so one already in the config never blocks a save (the doctor warns about it instead). Names no value.
+ */
+export function configReservedAgentIdIssues(config: unknown, before?: unknown): string[] {
+  const issues: string[] = [];
+  const checkAll = before === undefined;
+  const agents = (config as { agents?: unknown } | undefined)?.agents;
+  if (agents && typeof agents === "object" && !Array.isArray(agents)) {
+    const had = (before as { agents?: unknown } | undefined)?.agents;
+    const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+    if (Object.keys(agents).some((key) => hasReservedPrefix(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
+    }
+  }
+  // The default agent's id too: connectors and the Console fall back to it, and its identity folder is
+  // `<dataDir>/agents/<id>/`, where a User agent's store would be. One already in the config never blocks a save.
+  const defaultId = (config as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  if (typeof defaultId === "string" && hasReservedPrefix(defaultId) && (checkAll || defaultId !== hadDefault)) {
+    issues.push(`routing.defaultAgentId ${RESERVED_AGENT_ID_RULE}`);
+  }
+  return issues;
+}
+
+/** How many agent ids in the config start with "ua-": `config.agents` keys and `routing.defaultAgentId` (the doctor's warning). */
+export function reservedConfigAgentIdCount(config: MindStoneConfig | undefined): number {
+  const agents = config?.agents;
+  const keys = agents && typeof agents === "object" ? Object.keys(agents).filter(hasReservedPrefix) : [];
+  const defaultId = config?.routing?.defaultAgentId;
+  return keys.length + (typeof defaultId === "string" && hasReservedPrefix(defaultId) && !keys.includes(defaultId) ? 1 : 0);
+}

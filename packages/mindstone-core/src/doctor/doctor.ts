@@ -11,8 +11,9 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { USER_AGENT_ID_PREFIX, USER_AGENT_TURNS_TEST_ENV, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
-import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
+import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
@@ -31,16 +32,19 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, findStoredCredentialCopies, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenInEnvIsUsed, anthropicSignInTokenStoredAsKey, anthropicStoredKeyUnresolved, anthropicStoredKeyUnresolvedWarning } from "../provider/subscription-sign-in.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import { agentDescriptionProblem } from "../config/agent-description.js";
+import { agentDelegationIssues } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { classificationDoctorChecks } from "../classification/doctor.js";
 import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../mcp/address.js";
-import { resolveAgentModelId } from "../chat/run.js";
+import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
+import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
 
 /**
@@ -258,6 +262,35 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   {
     const idIssues = configIdIssues(config);
     check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
+  // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
+  {
+    const reserved = reservedConfigAgentIdCount(config);
+    const on = multiUserEnabled(config);
+    if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case, which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
+    if (reserved > 0 && on) check(checks, "fail", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case: with multiUser on none of them runs (the prefix, in any case, means a User's agent), and on a case-insensitive disk each one's folder is a User agent's; rename them on the gateway host`);
+    // Off, the agent index isn't opened at all (as at run time).
+    const index = on ? readUserAgentIndex(paths.dataDir) : undefined;
+    if (!index) {
+      check(checks, "pass", "multiUser.agents", "Users' agents are off (multiUser.enabled); the agent index isn't read");
+    } else if (!index.exists) {
+      check(checks, "pass", "multiUser.agents", "Users' agents are on; no User agent is listed yet");
+    } else {
+      check(
+        checks,
+        index.problems.length ? "warn" : "pass",
+        "multiUser.agents",
+        index.problems.length ? `The agent index has ${index.problems.length} problem(s); the entries named aren't used` : `Users' agents are on; ${index.agents.length} User agent(s) listed`,
+        index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
+      );
+    }
+    // The test-only switch that lets a listed User agent's turn run with no owner check (#504 review): never on an install.
+    if (env[USER_AGENT_TURNS_TEST_ENV] === "1") check(checks, "fail", "multiUser.testTurns", `${USER_AGENT_TURNS_TEST_ENV} is set: User agents' turns run with no owner check; it is for the agent-paths smoke only, so unset it and restart the gateway`);
+    const marker = readMultiUserMigrationMarker(paths.dataDir);
+    if (marker.state === "bad") check(checks, "fail", "multiUser.migration", "The multi-user migration marker can't be read", `${multiUserMigrationMarkerPath(paths.dataDir)}: ${marker.reason}`);
+    else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");
+    else if (marker.state === "absent") check(checks, "warn", "multiUser.migration", "Users' agents are on, but the multi-user migration hasn't run on this install", multiUserMigrationMarkerPath(paths.dataDir));
+    else check(checks, "pass", "multiUser.migration", `The multi-user migration marker is version ${marker.marker.version}`, Object.keys(marker.marker.steps).join(", ") || undefined);
   }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];
@@ -624,6 +657,39 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
   }
 
+  // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list
+  // keeps working. No line at all while the list is unset, so an install without one reads as before.
+  {
+    const allowlist = modelAllowlist(config);
+    if (allowlist.kind === "invalid") {
+      check(checks, "warn", "routing.availableModels", "routing.availableModels is ignored", `${allowlist.problem}; until it is fixed every model counts as allowed`);
+    } else if (allowlist.kind === "list") {
+      const defaultAgentId = config?.routing?.defaultAgentId ?? "default";
+      const outside: string[] = [];
+      const unchecked: string[] = [];
+      // Only the Pi routes run the models the list names (the mock and placeholder routes have their own).
+      const modelRoute = routingMode === "pi" || routingMode === "pi-session";
+      for (const id of modelRoute ? [...new Set([defaultAgentId, ...Object.keys(config?.agents ?? {})])] : []) {
+        const model = resolveAgentModelId({ config, agentId: id });
+        // An alias here means neither the agent nor the install names a model, so the turn runs on Pi's own
+        // default (its settings, or the first available model), which this check can't see.
+        if (isAgentModelAlias(model, config)) unchecked.push(id);
+        else if (!modelAllowed(allowlist, model)) outside.push(`${id} (${model}${model.includes("/") ? "" : ", no provider named"})`);
+      }
+      const notes = [
+        ...(outside.length > 0 ? [`${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`] : []),
+        ...(unchecked.length > 0 ? [`no model is set for ${unchecked.map((id) => `agent ${id}`).join(", ")} (no defaultModel of its own, and routing.defaultModel is unset or an agent alias), so ${unchecked.length === 1 ? "it runs" : "they run"} on Pi's own default model, which the list can't check; set routing.defaultModel to a model in the list, or give ${unchecked.length === 1 ? "the agent" : "each agent"} its own`] : []),
+      ];
+      if (!modelRoute) {
+        check(checks, "info", "routing.availableModels", "Agents' models aren't checked on this route", `routing.mode is ${routingMode}; the list is checked on the pi and pi-session routes`);
+      } else if (notes.length > 0) {
+        check(checks, "warn", "routing.availableModels", "Some agents may use a model outside routing.availableModels", notes.join(". "));
+      } else {
+        check(checks, "pass", "routing.availableModels", "Every agent uses a model in routing.availableModels", `${allowlist.ids.size} model${allowlist.ids.size === 1 ? "" : "s"} allowed`);
+      }
+    }
+  }
+
   const piSessionSafety = getPiSessionSafetyStatus({
     config,
     piAgentDir: paths.piAgentDir,
@@ -660,6 +726,28 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Pi-session compaction reserve floor is at least 20k tokens",
       String(piSessionSafety.compaction.reserveTokensFloor),
     );
+    // routing.pi.compaction.enabled: false (#507): no summary as a conversation nears the limit. What is left is the
+    // sliding window and one overflow retry; in auto_compact mode, the retry alone.
+    check(
+      checks,
+      piSessionSafety.compaction.thresholdCompactionOff ? "warn" : "pass",
+      "piSession.thresholdCompaction",
+      "Pi-session threshold compaction is on",
+      piSessionSafety.compaction.thresholdCompactionOff
+        ? piSessionSafety.compaction.contextMode === "auto_compact"
+          ? "off (routing.pi.compaction.enabled: false) with no sliding window (auto_compact): every long conversation reaches the model's limit and relies on one overflow retry; a request still too long after it is not recovered (#522)"
+          : "off (routing.pi.compaction.enabled: false): long conversations rely on the sliding window and one overflow retry"
+        : "on",
+    );
+    if (piSessionSafety.compaction.thresholdCompactionIgnored) {
+      check(
+        checks,
+        "info",
+        "piSession.thresholdCompactionIgnored",
+        "routing.pi.compaction.enabled: false has no effect with routing.pi.noExtensions",
+        "threshold compaction stays on: the extension that turns it off doesn't load without MindStone's extensions",
+      );
+    }
     check(
       checks,
       piSessionSafety.compaction.safeguardFallback ? "pass" : "info",
@@ -828,6 +916,27 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "No custom local/cloud providers in isolated models.json",
       "use onboarding or `mindstone config --section routing` to register Ollama/LM Studio/Ollama Cloud",
     );
+  }
+
+  // A Claude subscription sign-in stored before #497: it keeps working until replaced, but is no longer offered.
+  {
+    const configuredDir = typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? resolvePath(paths.root, config.routing.pi.agentDir) : undefined;
+    const signInDir = configuredDir ?? paths.piAgentDir;
+    if (anthropicSignInStored(signInDir)) {
+      check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);
+    }
+    if (anthropicSignInTokenStoredAsKey(signInDir, env)) {
+      check(checks, "warn", "provider.anthropicSignInAsKey", "An Anthropic sign-in token is stored as an API key", ANTHROPIC_SIGN_IN_AS_KEY_WARNING);
+    }
+    // A stored Anthropic API key that resolves to nothing here: Pi then reads the environment instead (variable names only).
+    const unresolvedKey = anthropicStoredKeyUnresolved(signInDir, env);
+    if (unresolvedKey) {
+      check(checks, "warn", "provider.anthropicKeyUnresolved", "The stored Anthropic API key resolves to nothing", anthropicStoredKeyUnresolvedWarning(unresolvedKey.unsetNames));
+    }
+    // ANTHROPIC_OAUTH_TOKEN, which Pi also reads: whether it is set, never its value.
+    if (anthropicSignInTokenInEnv(env)) {
+      check(checks, "warn", "provider.anthropicSignInEnv", "A Claude subscription sign-in token is set in the environment", anthropicSignInTokenInEnvIsUsed(signInDir, env) ? ANTHROPIC_SIGN_IN_ENV_WARNING : ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING);
+    }
   }
 
   // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.
@@ -1219,6 +1328,44 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       check(checks, "warn", "agents.description", "Agent descriptions follow the Console's rule", `${bad.join(" · ")}. Edit it in config.json, or in MindStone settings > Agent descriptions when the agent is listed there`);
     } else if (described.length) {
       check(checks, "pass", "agents.description", "Agent descriptions follow the Console's rule", `${described.length} set`);
+    }
+  }
+
+  // Each agent's own persona (#534): it answers the agent's turns, and one that doesn't load fails them
+  // closed (no skills, no knowledge bases). Only when an agent sets one.
+  {
+    const withPersona = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "persona") && (agent as { persona?: unknown }).persona !== null && (agent as { persona?: unknown }).persona !== undefined && (agent as { persona?: unknown }).persona !== "");
+    if (withPersona.length) {
+      const personasDir = personasDirFromConfig(config, paths);
+      const bad = withPersona.flatMap(([id, agent]) => {
+        const value = (agent as { persona?: unknown }).persona;
+        if (typeof value !== "string") return [`agents.${id}.persona is not a persona id`];
+        if (!value.trim()) return [`agents.${id}.persona is only spaces (use null or "" for no persona)`];
+        const loaded = loadMindStonePersona(personasDir, value);
+        if (!loaded.ok) return [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} doesn't load: ${loaded.error}`];
+        const onDisk = personaFolderCaseMismatch(personasDir, value);
+        return onDisk ? [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} differs in letter case from its folder ${personaFolderNameForMessage(onDisk)}`] : [];
+      });
+      if (bad.length) {
+        check(checks, "warn", "agents.persona", "Agents' own personas load", `${bad.join(" · ")}. An agent whose persona doesn't load answers with no skills and no knowledge bases until it is fixed: change or clear agents.<id>.persona. A persona can't be created under an id the config already uses; if you add that folder by hand, the agent answers with it at once`);
+      } else {
+        check(checks, "pass", "agents.persona", "Agents' own personas load", withPersona.map(([id, agent]) => `${id}: ${String((agent as { persona?: unknown }).persona)}`).join(", "));
+      }
+    }
+  }
+
+  // Each agent's delegation switches (#534): the same rules the admin API checks, on the file as it is.
+  {
+    const withDelegation = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "delegation") && (agent as { delegation?: unknown }).delegation !== null && (agent as { delegation?: unknown }).delegation !== undefined);
+    if (withDelegation.length) {
+      const issues = agentDelegationIssues(config);
+      if (issues.length) {
+        check(checks, "warn", "agents.delegation", "Agents' delegation switches are valid", `${issues.join(" · ")}. A switch that isn't valid narrows delegation (the agent may be hidden or ask no one); fix it in config.json`);
+      } else {
+        check(checks, "pass", "agents.delegation", "Agents' delegation switches are valid", `${withDelegation.length} set`);
+      }
     }
   }
 

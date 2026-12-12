@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -237,6 +237,41 @@ export function removeIsolatedProvider(agentDir: string, providerId: string): { 
   return { path: current.path, removed: true };
 }
 
+/**
+ * Records what each model takes (`input`) for models that have no `input` yet
+ * (#296, #498). models.json is read now, so whatever changed in it since the
+ * caller looked (a provider added, a model removed, a value set on the host)
+ * is kept: only the `input` of a model still listed without one is set. A
+ * model with an `input` keeps it. Writes nothing when nothing changes, and
+ * refuses to rewrite a file that can't be parsed, or one that is a link (the
+ * write renames a new file over it, which would replace the link unasked).
+ */
+export function recordIsolatedModelInputs(
+  agentDir: string,
+  providerId: string,
+  inputs: ReadonlyMap<string, Array<"text" | "image">>,
+): { path: string; recorded: string[]; error?: string } {
+  const current = readIsolatedModelsConfig(agentDir);
+  if (current.error) return { path: current.path, recorded: [], error: current.error };
+  try {
+    if (lstatSync(current.path).isSymbolicLink()) return { path: current.path, recorded: [], error: "models.json is a link" };
+  } catch {
+    return { path: current.path, recorded: [], error: "models.json can't be read" };
+  }
+  const provider = Object.hasOwn(current.config.providers, providerId) ? current.config.providers[providerId] : undefined;
+  if (!provider || !Array.isArray(provider.models)) return { path: current.path, recorded: [] };
+  const recorded: string[] = [];
+  const models = provider.models.map((model) => {
+    const input = model && typeof model === "object" && model.input === undefined ? inputs.get(model.id) : undefined;
+    if (!input) return model;
+    recorded.push(model.id);
+    return { ...model, input: [...input] };
+  });
+  if (recorded.length === 0) return { path: current.path, recorded };
+  writeIsolatedModelsConfig(agentDir, current.path, { providers: { ...current.config.providers, [providerId]: { ...provider, models } } });
+  return { path: current.path, recorded };
+}
+
 function writeIsolatedModelsConfig(agentDir: string, path: string, nextConfig: IsolatedModelsConfig): void {
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   // Written to a new 0600 file and renamed over the old one, so a crash can't
@@ -284,7 +319,20 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * are registered as reading images, so a turn's images go to them. `noVision`
  * lists the kept ids Ollama answered for without "vision": registered as text
  * only, so a model that no longer reads images stops being sent them. A model
- * with no answer is in neither, and keeps what was stored.
+ * with no answer is in neither, and keeps what was stored: a lookup that fails
+ * (an error status, no answer in time, a body that isn't JSON, a redirect) says
+ * nothing about the model.
+ * Every lookup is sent with no key: Ollama Cloud answers `/api/show` without
+ * one, as a local Ollama does (#498). `retryKey` is the one exception: a model
+ * whose keyless lookup answers 401 or 403 is asked once more with that key, at
+ * the same address, still refusing redirects, with its own per-request limit.
+ * Once a keyed retry is itself refused (401 or 403) before any keyed retry
+ * succeeded, no other model is retried with the key; after a success, a 401 or
+ * 403 refuses only that model. Only Ollama Cloud's registration and start-up
+ * check pass it, for its fixed address. It is called at most once, only when such an answer
+ * comes, and inside the shared limit; `keyed` lists the models that answered
+ * only then. `notChat` lists the models that answered without "completion"
+ * (embedding models), whether or not they are dropped.
  */
 export async function ollamaChatModelIds(params: {
   /** The OpenAI-compatible base URL, ending in /v1. */
@@ -292,10 +340,14 @@ export async function ollamaChatModelIds(params: {
   ids: string[];
   /** For all the lookups together: registration answers inside the Console proxy's 15 seconds. */
   timeoutMs?: number;
+  /** For each lookup on its own; without it, only the shared limit applies. */
+  requestTimeoutMs?: number;
+  /** The key for the single retry after a 401 or 403; undefined: no retry. Never logged or returned. */
+  retryKey?: () => Promise<string | undefined>;
   fetchImpl?: typeof fetch;
-}): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[] }> {
+}): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[]; keyed: string[]; notChat: string[] }> {
   const base = normalizeBaseUrl(params.baseUrl);
-  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [], noVision: [] };
+  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [], noVision: [], keyed: [], notChat: [] };
   const root = base.slice(0, -"/v1".length);
   const fetchImpl = params.fetchImpl ?? fetch;
   // One deadline for every lookup: a server that stops answering costs this long, once.
@@ -303,16 +355,71 @@ export async function ollamaChatModelIds(params: {
   const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 6_000);
   const vision = new Set<string>();
   const noVision = new Set<string>();
+  const keyed = new Set<string>();
+  const notChat = new Set<string>();
+  const ask = (id: string, key?: string): Promise<Response> =>
+    fetchImpl(`${root}/api/show`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify({ model: id }),
+      redirect: "error",
+      signal: params.requestTimeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(params.requestTimeoutMs)]) : controller.signal,
+    });
+  let retryKey: Promise<string | undefined> | undefined;
+  const keyOnce = (): Promise<string | undefined> => (retryKey ??= params.retryKey ? params.retryKey().catch(() => undefined) : Promise.resolve(undefined));
+  // Resolving the key counts against the shared limit: when it ends, the retry is given up.
+  const stopped = new Promise<undefined>((resolve) => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+  // The key's verdict. Until a keyed retry succeeds or the key is refused, keyed retries go one at a time, so a key
+  // the service refuses is sent once, not once for each model waiting in a batch: refused (401 or 403
+  // before any keyed success), it isn't sent again; accepted (a keyed retry answered with success), the rest go
+  // without waiting for each other. A 401 or 403 after the key was accepted refuses only that model.
+  let keyRefused = false;
+  let keyAccepted = false;
+  let deciding = false;
+  const waiting: Array<() => void> = [];
+  const wake = (all: boolean) => {
+    for (const resolve of all ? waiting.splice(0) : waiting.splice(0, 1)) resolve();
+  };
+  void stopped.then(() => wake(true));
+  const sendKeyed = async (id: string): Promise<Response | undefined> => {
+    const key = await Promise.race([keyOnce(), stopped]);
+    if (!key || keyRefused || controller.signal.aborted) return undefined;
+    const keyedResponse = await ask(id, key);
+    if (keyedResponse.status === 401 || keyedResponse.status === 403) {
+      if (!keyAccepted) keyRefused = true;
+    } else if (keyedResponse.ok) keyAccepted = true;
+    return keyedResponse;
+  };
+  const askWithKey = async (id: string): Promise<Response | undefined> => {
+    for (;;) {
+      if (keyRefused || controller.signal.aborted) return undefined;
+      if (keyAccepted) return sendKeyed(id);
+      if (!deciding) {
+        deciding = true;
+        try {
+          return await sendKeyed(id);
+        } finally {
+          deciding = false;
+          // A verdict releases everyone waiting; no verdict (an error, a redirect, no answer) lets the next one try.
+          wake(keyAccepted || keyRefused);
+        }
+      }
+      await Promise.race([new Promise<void>((resolve) => waiting.push(resolve)), stopped]);
+    }
+  };
   const cannotChat = async (id: string): Promise<boolean> => {
     if (controller.signal.aborted) return false;
     try {
-      const response = await fetchImpl(`${root}/api/show`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: id }),
-        redirect: "error",
-        signal: controller.signal,
-      });
+      let response = await ask(id);
+      let withKey = false;
+      // Only a refusal for want of a key is asked again, once; any other failure is final.
+      if ((response.status === 401 || response.status === 403) && params.retryKey && !keyRefused) {
+        await response.body?.cancel().catch(() => undefined);
+        const keyedResponse = await askWithKey(id);
+        if (!keyedResponse) return false;
+        response = keyedResponse;
+        withKey = true;
+      }
       if (!response.ok) return false;
       // A model's description is small. Reading stops at the cap, so a server that
       // never stops sending can't fill the gateway's memory.
@@ -333,7 +440,10 @@ export async function ollamaChatModelIds(params: {
       const text = Buffer.concat(chunks).toString("utf-8");
       const body = JSON.parse(text) as { capabilities?: unknown };
       const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
-      if (capabilities.includes("completion")) (capabilities.includes("vision") ? vision : noVision).add(id);
+      if (capabilities.includes("completion")) {
+        (capabilities.includes("vision") ? vision : noVision).add(id);
+        if (withKey) keyed.add(id);
+      } else if (capabilities.length > 0) notChat.add(id);
       return capabilities.length > 0 && !capabilities.includes("completion");
     } catch {
       return false;
@@ -351,8 +461,8 @@ export async function ollamaChatModelIds(params: {
     clearTimeout(timeout);
   }
   const ids = params.ids.filter((id) => !dropped.has(id));
-  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)), noVision: params.ids.filter((id) => noVision.has(id)) };
-  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)), noVision: ids.filter((id) => noVision.has(id)) };
+  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)), noVision: params.ids.filter((id) => noVision.has(id)), keyed: params.ids.filter((id) => keyed.has(id)), notChat: params.ids.filter((id) => notChat.has(id)) };
+  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)), noVision: ids.filter((id) => noVision.has(id)), keyed: ids.filter((id) => keyed.has(id)), notChat: params.ids.filter((id) => notChat.has(id)) };
 }
 
 /**

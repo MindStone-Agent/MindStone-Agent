@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir } from "../paths/agent.js";
 import { redactSecrets } from "../memory/redact.js";
 
 export const TODO_TOOL_NAME = "todo";
@@ -75,7 +76,7 @@ export function todoConfigIssues(tools: unknown): string[] {
 }
 
 function todoDir(paths: MindStoneRuntimePaths): string {
-  return join(paths.dataDir, "todos");
+  return join(agentDataDir(paths), "todos");
 }
 
 export function todoFile(sessionKey: string, paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
