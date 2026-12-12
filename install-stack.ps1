@@ -110,7 +110,7 @@ function Install-MindStoneStack {
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = '' }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null }
 
     # -------------------------------------------------------------------------
     # Output
@@ -126,6 +126,7 @@ function Install-MindStoneStack {
     }
 
     function Exit-Install([string]$Message) {
+        if ($S.RollbackArmed) { Undo-RefusedBuild }
         $exception = New-Object System.Exception $Message
         $exception.Data['MindStoneInstallError'] = $true
         throw $exception
@@ -791,6 +792,11 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
                 Exit-Install "The Console at $GitRef is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."
             }
         }
+        # Signed identity (#394): a Console that can't sign, with Users' agents on, is refused before it replaces the stack's.
+        # (Refused or not decides whether the fetched files go: with Users' agents off, they replace the stack's as usual.)
+        if ((Test-ConsoleSignsIdentity $next) -eq 'no') {
+            try { Stop-ConsoleLockout } catch { Clear-Tree $next; throw }
+        }
         Clear-Tree $dir
         if ((Get-PathKind $dir).Kind -ne 'missing') {
             Clear-Tree $next
@@ -1025,22 +1031,33 @@ try {
 }
 '@
     # Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether
-    # Users' agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet) or unknown.
+    # Users' agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet), or
+    # "unknown: " and why.
     $UsersAgentsJs = @'
 const fs = require("fs");
 let text;
 try {
   text = fs.readFileSync("/v/data/config.json", "utf8");
 } catch (error) {
-  console.log(error && error.code === "ENOENT" ? "off" : "unknown");
+  console.log(error && error.code === "ENOENT" ? "off" : "unknown: it couldn't be opened (" + ((error && error.code) || "error") + ")");
   process.exit(0);
 }
+let config;
 try {
-  const config = JSON.parse(text.replace(/^﻿/, ""));
-  console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+  config = JSON.parse(text.replace(/^\uFEFF/, ""));
 } catch {
-  console.log("unknown");
+  console.log("unknown: it doesn't parse as JSON");
+  process.exit(0);
 }
+console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+'@
+
+    # Run with node in the MindStone-Agent image just built, in its working folder: whether it carries the gateway's
+    # verifier (signed identity's code, packages/mindstone-gateway/dist/identity-signature.js). Prints HAS_VERIFIER or
+    # NO_VERIFIER. This covers a build context or a compose.override.yml that the files' marker can't speak for.
+    $GatewayVerifierJs = @'
+const fs = require("fs");
+console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js") ? "HAS_VERIFIER" : "NO_VERIFIER");
 '@
 
     # $Bytes bytes of randomness, as base64.
@@ -1094,7 +1111,8 @@ try {
         return $null
     }
 
-    # Whether Users' agents are on in this install's gateway: on, off or unknown. Off when it has no data volume yet.
+    # Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data
+    # volume yet (a fresh install has no flag).
     # Read with its own gateway image (the one its containers use, else the one compose built), without network.
     function Get-UsersAgentsState {
         $volume = "$($S.Project)_gateway-runtime"
@@ -1109,12 +1127,29 @@ try {
             $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
             if ($named.ExitCode -eq 0) { $image = "$($S.Project)-gateway" }
         }
-        if (-not $image) { return 'unknown' }
+        if (-not $image) { return 'unknown: there is no gateway image to read it with' }
         $read = Invoke-Native -FilePath $S.Docker -ArgumentList @('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', "${volume}:/v:ro", $image, '-') -Capture -InputText $UsersAgentsJs
-        if ($read.ExitCode -ne 0) { return 'unknown' }
-        $answer = $read.Output.Trim()
-        if ($answer -ceq 'on' -or $answer -ceq 'off') { return $answer }
-        return 'unknown'
+        $answer = ''
+        if ($read.ExitCode -eq 0) { $answer = $read.Output.Trim() }
+        if ($answer -ceq 'on' -or $answer -ceq 'off' -or $answer.StartsWith('unknown: ', [StringComparison]::Ordinal)) { return $answer }
+        return "unknown: the gateway image couldn't read the volume"
+    }
+
+    # A refusal after the build (#394): the stack's images go back to the ids they had before it (a tag the build added
+    # is taken off) and .env to what it was, so a later `docker compose up` starts what was running, never what was
+    # refused. The install records them before the build and arms this until the stack starts.
+    function Undo-RefusedBuild {
+        $S.RollbackArmed = $false
+        foreach ($entry in @($S.RollbackImages)) {
+            if ($entry.Id) {
+                $tagged = Invoke-Native -FilePath $S.Docker -ArgumentList @('tag', $entry.Id, $entry.Name) -Capture
+                if ($tagged.ExitCode -ne 0) { Write-InstallWarning "The image $($entry.Name) couldn't be put back to $($entry.Id): tag it back before the next docker compose up." }
+            } else {
+                [void](Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'rm', $entry.Name) -Capture)
+            }
+        }
+        if ($null -ne $S.RollbackEnvText -and [IO.File]::Exists($S.EnvFile)) { [IO.File]::WriteAllText($S.EnvFile, $S.RollbackEnvText, $Utf8NoBom) }
+        Write-InstallLog "Nothing was stopped or started: the stack's images and .env are as they were before this run."
     }
 
     # =========================================================================
@@ -1462,10 +1497,15 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consoleOtherContext) { $consoleGitRef = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
         # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
         # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
-        if ($consoleClone) { $null = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
-        # Signed identity (#394): whether the MindStone-Agent being installed verifies it. While Users' agents are on, one
-        # that doesn't would let anyone with the gateway token act as any User, so it isn't installed. Checked before
-        # anything is written.
+        $consoleRefCheck = ''
+        if ($consoleClone) { $consoleRefCheck = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
+        # Signed identity (#394): whether the MindStone-Agent being installed verifies it, which Users' agents need.
+        # Checked here on its files, before anything is written, and again on the image built (after the build, before
+        # anything stops or starts), which a build context or compose.override.yml can change.
+        # A refusal when Users' agents can't be read: Stop-UnreadableFlag STATE WHAT WAY_OUT.
+        function Stop-UnreadableFlag([string]$State, [string]$What, [string]$WayOut) {
+            Exit-Install "Whether Users' agents are on couldn't be read from the gateway's config.json (data/config.json in the $($S.Project)_gateway-runtime volume): $($State.Substring('unknown: '.Length)). $What, which Users' agents need. Fix config.json (the gateway's mindstone doctor names the problem; if its image is gone, start the stack once), or $WayOut, then re-run."
+        }
         $identityFiles = "$RawMsa/$agentGitRef"
         if ($msaCheckout) { $identityFiles = $msaCheckout }
         $gatewayVerifies = Test-GatewayVerifiesIdentity $identityFiles
@@ -1473,29 +1513,31 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($gatewayVerifies -ne 'yes') {
             $usersAgents = Get-UsersAgentsState
             if ($usersAgents -eq 'on') {
-                Exit-Install "Users' agents are on in this install (multiUser.enabled), and MindStone-Agent at $agentRefName doesn't verify the Console's signed identity (it has no $GatewayIdentityMarker): it would let anyone with the gateway token act as any User. Turn Users' agents off first (multiUser.enabled false in the gateway's config.json), or install a version that has signed identity. Nothing was changed."
+                Exit-Install "MindStone-Agent at $agentRefName predates signed identity (it has no $GatewayIdentityMarker), which Users' agents need: install a version that has it, or turn multiUser.enabled off first. Nothing was changed."
             } elseif ($usersAgents -ne 'off') {
-                Exit-Install "MindStone-Agent at $agentRefName doesn't verify the Console's signed identity (it has no $GatewayIdentityMarker), and whether Users' agents are on in this install couldn't be read. If they are, that version would let anyone with the gateway token act as any User. Start the stack once (Set-Location -LiteralPath $dirQ; docker compose up -d) and run this again, or install a version that has signed identity. Nothing was changed."
+                Stop-UnreadableFlag $usersAgents "MindStone-Agent at $agentRefName predates signed identity" 'install a version that has it'
             }
             $S.UsersAgents = $usersAgents
         }
         # A Console that can't sign, while Users' agents are on: the gateway would have no Console key and refuse every
         # Console request that names a user. Refused, never installed with enforcement quietly off (#394). Checked as
-        # early as the Console's files can be read (here for a checkout or GitHub files, right after the clone for a
-        # clone), and in every case again in the Console image, before anything is stopped or started.
+        # early as the Console's files can be read (a checkout here; a clone here on GitHub at its pinned commit, then its
+        # files before they replace the stack's), and in every case again in the Console image, before anything is
+        # stopped or started. A Console built from a git URL (CONSOLE_BUILD_CONTEXT in .env) is checked in its image
+        # only: GitHub's files at its ref aren't what compose builds there, so its build comes first.
         function Stop-ConsoleLockout {
             if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
             if ($S.UsersAgents -eq 'on') {
                 Exit-Install "Users' agents are on, but this Console can't sign requests: update the Console (-ConsoleRef) or turn multiUser.enabled off, then re-run."
             } elseif ($S.UsersAgents -ne 'off') {
-                Exit-Install "Whether Users' agents are on in this install couldn't be read, and this Console can't sign requests: if they are, every Console request that names a user would be refused. Start the stack once (Set-Location -LiteralPath $dirQ; docker compose up -d) and re-run, or update the Console (-ConsoleRef)."
+                Stop-UnreadableFlag $S.UsersAgents "This Console can't sign requests" 'install a Console release that signs (-ConsoleRef)'
             }
         }
         $consoleSigns = ''
         if ($consoleCheckout) {
             $consoleSigns = Test-ConsoleSignsIdentity $consoleCheckout
-        } elseif ($consoleOtherContext) {
-            $consoleSigns = Test-ConsoleSignsIdentity "$RawConsole/$consoleGitRef"
+        } elseif ($consoleClone) {
+            $consoleSigns = Test-ConsoleSignsIdentity "$RawConsole/$consoleRefCheck"
             if ($null -eq $consoleSigns) { Exit-Install "github.com/$ConsoleRepo couldn't be reached to check the MindStone Console at $consoleRefName. Check this machine's internet connection and run this again." }
         }
         if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }
@@ -1599,6 +1641,15 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         if (-not [IO.File]::Exists($S.EnvFile)) { [IO.File]::WriteAllText($S.EnvFile, '', $Utf8NoBom) }
         Protect-Path $S.EnvFile
+        # .env as it was, for a refusal after the build (Undo-RefusedBuild). It holds no secrets.
+        $S.RollbackEnvText = [IO.File]::ReadAllText($S.EnvFile)
+        # The Console's clone (#174), before .env is written: its files are checked before they replace the stack's (#394).
+        $consoleCommit = ''
+        if ($consoleClone) {
+            Write-InstallLog "Cloning the Console at $consoleRefName..."
+            $consoleCommit = Sync-ConsoleClone $consoleRefName
+            Write-InstallLog "MindStone Console:  commit $consoleCommit"
+        }
 
         # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
         Write-EnvValue $S.EnvFile 'COMPOSE_PROJECT_NAME' $S.Project
@@ -1623,13 +1674,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         } elseif ($FromGitHub) {
             Clear-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT'
         }
-        $consoleCommit = ''
         if ($consoleClone) {
-            Write-InstallLog "Cloning the Console at $consoleRefName..."
-            $consoleCommit = Sync-ConsoleClone $consoleRefName
-            # Before .env names the new Console: one that can't sign, with Users' agents on, is refused here (#394).
-            if ((Test-ConsoleSignsIdentity $cloneDir) -eq 'no') { Stop-ConsoleLockout }
-            Write-InstallLog "MindStone Console:  commit $consoleCommit"
             # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
             $consoleGitRef = $consoleCommit
             Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
@@ -1774,15 +1819,44 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # ---------------------------------------------------------------------
         # Build and start
         Write-InstallLog 'Building and starting the stack. The first build takes several minutes...'
+        # The stack's images before the build (#394): a refusal after it puts them back (Undo-RefusedBuild).
+        $S.RollbackImages = @()
+        foreach ($service in @('gateway', 'console')) {
+            $named = Invoke-Compose -Capture -ArgumentList @('config', '--images', $service)
+            $imageName = ''
+            if ($named.ExitCode -eq 0) { $imageName = @($named.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
+            if (-not $imageName) { continue }
+            $imageId = ''
+            $inspected = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', '-f', '{{.Id}}', $imageName) -Capture
+            if ($inspected.ExitCode -eq 0) { $imageId = $inspected.Output.Trim() }
+            $S.RollbackImages += @([pscustomobject]@{ Name = $imageName; Id = $imageId })
+        }
         $code = Invoke-Compose -ArgumentList @('build')
         if ($code -ne 0) { Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again." }
+        $S.RollbackArmed = $true
+        # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
+        # Users' agents on (or unreadable), refused here, before anything stops or starts.
+        $gatewayBuilt = ''
+        $built = Invoke-Compose -Capture -InputText $GatewayVerifierJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', '-')
+        $builtLines = @($built.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        if ($built.ExitCode -eq 0 -and $builtLines -ccontains 'HAS_VERIFIER') { $gatewayBuilt = 'yes' }
+        elseif ($built.ExitCode -eq 0 -and $builtLines -ccontains 'NO_VERIFIER') { $gatewayBuilt = 'no' }
+        else { Exit-Install "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above). Run this again." }
+        if ($gatewayBuilt -ne 'yes') {
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -eq 'on') {
+                Exit-Install "The MindStone-Agent image just built predates signed identity, which Users' agents need: build a version that has it (check MINDSTONE_BUILD_CONTEXT in .env and compose.override.yml), or turn multiUser.enabled off first."
+            } elseif ($S.UsersAgents -ne 'off') {
+                Stop-UnreadableFlag $S.UsersAgents 'The MindStone-Agent image just built predates signed identity' 'build a version that has it (MINDSTONE_BUILD_CONTEXT in .env, compose.override.yml)'
+            }
+        }
         # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up
-        # only when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed
+        # only when that Console signs (its image carries the signer's marker) and the gateway image just built
         # verifies. Otherwise gateway.env's MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS is left empty, and the gateway's
         # entrypoint removes any key it had. Only the public key leaves the Console's container.
         $identityPublicKey = ''
         $identityNote = ''
-        if ($gatewayVerifies -eq 'yes') {
+        if ($gatewayBuilt -eq 'yes') {
             $derived = Invoke-Compose -Capture -InputText $DeriveConsoleKeyJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'console', '-')
             if ($derived.ExitCode -ne 0) { Exit-Install "The Console's public key couldn't be read from its image (docker compose run console failed: $($derived.Errors.Trim())). The stack wasn't restarted; run this again." }
             $derivedLines = @($derived.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
@@ -1801,7 +1875,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
             $derived = $null
         } else {
-            Write-InstallLog "Signed identity: MindStone-Agent at $agentRefName doesn't verify it, so no Console key is set up."
+            Write-InstallLog "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
         }
         Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
         # Nothing is stopped or started before the checks above.
@@ -1809,6 +1883,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
             [void](Invoke-Compose -Capture -ArgumentList @('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama'))
         }
+        $S.RollbackArmed = $false
         $code = Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')
         if ($code -ne 0) { Exit-Install "docker compose up failed (exit code $code). See the output above; then run this again." }
 

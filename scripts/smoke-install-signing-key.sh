@@ -21,6 +21,9 @@
 #   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
 #             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
 #   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
+#   (clone) (fork) (verifier) (flag) (rollback): a cloned Console checked before anything is written; a git-URL Console
+#             and the gateway image checked after the build; a refusal after the build puts back the stack's images
+#             and .env; Users' agents read as on, off, or unreadable with the reason
 # CONSOLE_GIT_DIR=<a mindstone-console clone>: the Console trees come from its refs (CONSOLE_OLD_REF, default
 # origin/main; CONSOLE_NEW_REF, default origin/feat/394-console-signing) instead of made-up ones.
 # INSTALLER (default install-stack.sh), ENTRYPOINT_ROOT (a folder with scripts/docker-gateway-entrypoint.sh, env.sh
@@ -59,7 +62,9 @@ in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 CPORT=$((BASE + 11))
 GPORT=$((BASE + 12))
-for port in "${CPORT}" "${GPORT}"; do
+# A port a refused run asks for, which must not reach .env.
+OTHER_PORT=$((BASE + 13))
+for port in "${CPORT}" "${GPORT}" "${OTHER_PORT}"; do
   if in_use "${port}"; then echo "SKIP: port ${port} is in use on this machine; nothing was checked." >&2; completed=1; exit 2; fi
 done
 [[ -f packages/mindstone-gateway/dist/identity-signature.js && -f packages/mindstone-core/dist/index.js ]] || { echo "Build first: npm run build:mindstone" >&2; exit 1; }
@@ -78,8 +83,10 @@ NETDOWN="${TMP_DIR}/netdown"
 DERIVE_NO_ENV="${TMP_DIR}/derive-no-env"
 # While this file exists, the derive step answers NO_SIGNER whatever the Console tree holds (an image that can't sign).
 DERIVE_NO_SIGNER="${TMP_DIR}/derive-no-signer"
+IMAGE_IDS="${TMP_DIR}/image-ids"; : >"${IMAGE_IDS}"
+OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
-export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER
+export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "curl $*" >>"${CALLS}"
@@ -97,6 +104,13 @@ if [[ "${url}" == "${prefix}"* && -f "${GH}/${url#"${prefix}"}" ]]; then
   [[ -z "${out}" ]] || cp "${GH}/${url#"${prefix}"}" "${out}"
   [[ -z "${fmt}" ]] || printf '200'
   exit 0
+fi
+# The Console on GitHub: CONSOLE_GH_FROM's files (default CLONE_FROM's) at any ref.
+cprefix="https://raw.githubusercontent.com/MindStone-Agent/mindstone-console/"
+ctree="${CONSOLE_GH_FROM:-${CLONE_FROM:-}}"
+if [[ "${url}" == "${cprefix}"* && -n "${ctree}" ]]; then
+  rest="${url#"${cprefix}"}"; rest="${rest#*/}"
+  if [[ -f "${ctree}/${rest}" ]]; then [[ -z "${out}" ]] || cp "${ctree}/${rest}" "${out}"; [[ -z "${fmt}" ]] || printf '200'; exit 0; fi
 fi
 [[ -z "${fmt}" ]] || printf '404'
 if [[ "${fail_flag}" == 1 ]]; then exit 22; fi
@@ -127,6 +141,10 @@ case "$*" in
   info*) exit 0 ;;
   "compose version --short") echo 2.33.1; exit 0 ;;
   "volume inspect "*) grep -qxF "$3" "${VOLUMES}"; exit $? ;;
+  # The stack's image tags: IMAGE_IDS holds "name id" lines; a build gives each built service a new id.
+  "image inspect -f {{.Id}} "*) awk -v n="$5" '$1 == n { print $2; f = 1 } END { exit !f }' "${IMAGE_IDS}"; exit $? ;;
+  "tag "*) { grep -v "^$3 " "${IMAGE_IDS}"; echo "$3 $2"; } >"${IMAGE_IDS}.new"; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"; exit 0 ;;
+  "image rm "*) grep -v "^$3 " "${IMAGE_IDS}" >"${IMAGE_IDS}.new" || true; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"; exit 0 ;;
   "image inspect "*) grep -qxF "$3" "${IMAGES}"; exit $? ;;
   ps\ *) cat "${PS_OUT}"; exit 0 ;;
 esac
@@ -141,11 +159,42 @@ fi
 [[ "$1" == "compose" ]] || exit 0
 dir=""; prev=""
 for a in "$@"; do [[ "${prev}" != "--project-directory" ]] || dir="${a}"; prev="${a}"; done
+# A service's image name: compose.override.yml's "image:" for the gateway, else <project>-<service>.
+image_name() {
+  local over="${dir}/compose.override.yml"
+  if [[ "$1" == gateway && -f "${over}" ]] && grep -q "image: " "${over}"; then sed -n 's/^ *image: *//p' "${over}" | head -n 1; return; fi
+  printf '%s-%s\n' "$(env_value "${dir}/.env" COMPOSE_PROJECT_NAME)" "$1"
+}
+# What the gateway image is built from: an override's image or a git URL at v0.3.9-beta is the release before
+# signed identity (OLD_GATEWAY_TREE); a checkout is itself; GitHub at MINDSTONE_REF is GH's tree for it.
+gateway_tree() {
+  local ctx
+  if [[ -f "${dir}/compose.override.yml" ]] && grep -q "image: " "${dir}/compose.override.yml"; then printf '%s' "${OLD_GATEWAY_TREE}"; return; fi
+  ctx="$(env_value "${dir}/.env" MINDSTONE_BUILD_CONTEXT)"
+  case "${ctx}" in
+    /*) printf '%s' "${ctx}" ;;
+    "") printf '%s/%s' "${GH}" "$(env_value "${dir}/.env" MINDSTONE_REF)" ;;
+    *) printf '%s' "${OLD_GATEWAY_TREE}" ;;
+  esac
+}
 case "$*" in
+  *" config --images "*) image_name "${@: -1}"; exit 0 ;;
+  *" build")
+    for svc in gateway console; do
+      n="$(image_name "${svc}")"
+      { grep -v "^${n} " "${IMAGE_IDS}"; echo "${n} sha256:built$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"; } >"${IMAGE_IDS}.new"; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"
+    done
+    exit 0 ;;
+  *" run --rm --no-deps -T --entrypoint node gateway -")
+    # The check of the gateway image just built: its node, in its working folder.
+    script="$(cat)"
+    cd "$(gateway_tree)" && exec env -i PATH="${PATH}" node -e "${script}" ;;
   *" images -q gateway") if grep -qxF gateway "${IMAGES}"; then echo "sha256:5ab1e"; fi; exit 0 ;;
   *" run --rm --no-deps -T --entrypoint node console -")
     # The derive step: the Console image (the tree compose builds from) with console.env as its environment.
     ctx="$(env_value "${dir}/.env" CONSOLE_BUILD_CONTEXT)"
+    # A git URL context: a fork that signs (#signing) or one that doesn't.
+    case "${ctx}" in /*) ;; *"#signing") ctx="${CON_NEW}" ;; *) ctx="${CON_OLD}" ;; esac
     script="$(cat)"
     script="${script//\/app\//${ctx}/}"
     vars=()
@@ -180,6 +229,7 @@ unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTON
 # --- Console trees ---------------------------------------------------------------------------------------------------
 # NEW signs (it carries packages/api/markers/signed-identity-signer-v1); OLD doesn't (Console main before #394).
 CON_NEW="${TMP_DIR}/console-new"; CON_OLD="${TMP_DIR}/console-old"
+export CON_NEW CON_OLD
 console_tree() { # console_tree DIR GITREF: the files the installer and the derive step read, from a Console clone
   local dir="$1" ref="$2" file
   mkdir -p "${dir}/mindstone"
@@ -212,6 +262,8 @@ NEW_SHA=2222222222222222222222222222222222222222
 OLD_SHA=3333333333333333333333333333333333333333
 mkdir -p "${GH}/${NEW_SHA}/deploy/docker" "${GH}/${NEW_SHA}/deploy/markers" "${GH}/${OLD_SHA}/deploy/docker"
 cp deploy/docker/compose.yml "${GH}/${NEW_SHA}/deploy/docker/compose.yml"
+# GH's trees also stand for the images built from them: NEW_SHA's carries the gateway's verifier, OLD_SHA's doesn't.
+mkdir -p "${GH}/${NEW_SHA}/packages/mindstone-gateway/dist"; : >"${GH}/${NEW_SHA}/packages/mindstone-gateway/dist/identity-signature.js"
 cp deploy/markers/signed-identity-v1 "${GH}/${NEW_SHA}/deploy/markers/signed-identity-v1"
 git show v0.3.9-beta:deploy/docker/compose.yml >"${GH}/${OLD_SHA}/deploy/docker/compose.yml"
 # A local checkout without the marker (--source), for the guard: this checkout's files, minus the marker.
@@ -420,28 +472,105 @@ env_before="$(digest "${OF}/.env")"; genv_before="$(digest "${OF}/gateway.env")"
 run "${OF}" olderflagproj --console-source "${CON_OLD}"
 check "(lockout) Users' agents on, a Console checkout that can't sign: refused with the message, exit non-zero" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]]'
 check "(lockout) refused before the build: the stack untouched (no build, stop, restart or up), .env and gateway.env as they were" 'untouched && [[ "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" ]]'
-# The backstop: the Console's files look like a Console that signs, but its image can't (NO_SIGNER).
+# A refusal after the build puts back the stack's images (their ids from the docker stub) and .env.
+images_of() { grep -E "^($1-gateway|$1-console|stub-old-gateway) " "${IMAGE_IDS}" | LC_ALL=C sort || true; }
+tree_digest() { if [[ -d "$1" ]]; then (cd "$1" && find . -type f | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256; else echo none; fi; }
+no_stop_or_start() { ! grep -qE "compose.* (stop|restart|down|up|rm)( |$)" "${CALLS}"; }
+# The backstop: the Console's files look like a Console that signs, but its image can't (NO_SIGNER). The refused run
+# also asks for another Console port, which must not reach .env.
+imgs_before="$(images_of olderflagproj)"; env_before="$(digest "${OF}/.env")"; genv_before="$(digest "${OF}/gateway.env")"
 touch "${DERIVE_NO_SIGNER}"
-run "${OF}" olderflagproj --console-source "${CON_NEW}"
+run "${OF}" olderflagproj --console-source "${CON_NEW}" --console-port "${OTHER_PORT}"
 rm -f "${DERIVE_NO_SIGNER}"
-check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* (stop|restart|down|up|rm)( |$)" "${CALLS}"'
-# The Console cloned at its ref (the default): refused right after the clone, before .env names it.
+check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(rollback) the image path: the stack's console and gateway image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" && "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
+
+echo "== (clone) the Console cloned at its ref, Users' agents on =="
 CL="${TMP_DIR}/clone-flag"
 CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj --ref "${NEW_SHA}"
-check "(lockout) setup: the cloned Console that signs installs with a key" '[[ "${rc}" == 0 && "$(value "${CL}/.env" CONSOLE_BUILD_CONTEXT)" == "${CL}/console-src" ]] && pub_format "${CL}/gateway.env"'
-echo "cloneflagproj_gateway-runtime" >>"${VOLUMES}"
+check "(clone) setup: the cloned Console that signs installs with a key" '[[ "${rc}" == 0 && "$(value "${CL}/.env" CONSOLE_BUILD_CONTEXT)" == "${CL}/console-src" ]] && pub_format "${CL}/gateway.env"'
+echo "cloneflagproj_gateway-runtime" >>"${VOLUMES}"; echo gateway >"${IMAGES}"
 mkdir -p "${VOLROOT}/cloneflagproj_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/cloneflagproj_gateway-runtime/data/config.json"
 CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj
-check "(lockout) Users' agents on, the cloned Console signs: a re-run isn't refused" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* ]]'
-env_before="$(digest "${CL}/.env")"
+check "(clone) Users' agents on, the cloned Console signs: a re-run isn't refused" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* ]]'
+src_before="$(tree_digest "${CL}/console-src")"; env_before="$(digest "${CL}/.env")"; genv_before="$(digest "${CL}/gateway.env")"
+CLONE_FROM="${CON_OLD}" run "${CL}" cloneflagproj --console-port "${OTHER_PORT}"
+check "(clone) GitHub at the pinned commit says it can't sign: refused before the fetch and before anything is written" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && untouched && ! grep -q " fetch -q " "${CALLS}"'
+check "(clone) after that refusal: console-src byte-identical, the new Console port not in .env, .env and gateway.env unchanged" '[[ "$(tree_digest "${CL}/console-src")" == "${src_before}" && "$(value "${CL}/.env" CONSOLE_PORT)" == "${CPORT}" && "$(digest "${CL}/.env")" == "${env_before}" && "$(digest "${CL}/gateway.env")" == "${genv_before}" ]]'
+CONSOLE_GH_FROM="${CON_NEW}" CLONE_FROM="${CON_OLD}" run "${CL}" cloneflagproj --console-port "${OTHER_PORT}"
+check "(clone) GitHub says it signs but the files fetched don't: refused before they replace console-src or anything is written" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && untouched && grep -q " fetch -q " "${CALLS}" && [[ ! -e "${CL}/console-src.new" ]]'
+check "(clone) after that refusal too: console-src byte-identical, the new Console port not in .env, .env and gateway.env unchanged" '[[ "$(tree_digest "${CL}/console-src")" == "${src_before}" && "$(value "${CL}/.env" CONSOLE_PORT)" == "${CPORT}" && "$(digest "${CL}/.env")" == "${env_before}" && "$(digest "${CL}/gateway.env")" == "${genv_before}" ]]'
+printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/cloneflagproj_gateway-runtime/data/config.json"
 CLONE_FROM="${CON_OLD}" run "${CL}" cloneflagproj
-check "(lockout) Users' agents on, the Console cloned at a ref that can't sign: refused right after the clone, before .env names it or anything is built" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && untouched && [[ "$(digest "${CL}/.env")" == "${env_before}" ]]'
-# Users' agents can't be read (no gateway image) and the Console can't sign: refused too.
+check "(clone) Users' agents off, a cloned Console that can't sign: installs with no key, its files in console-src" '[[ "${rc}" == 0 && "${out}" == *"enforcement stays off until it is updated."* && ! -e "${CL}/console-src/packages/api/markers/signed-identity-signer-v1" && ! -e "${CL}/console-src.new" ]] && [[ -z "$(value "${CL}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]]'
+CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj
+printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/cloneflagproj_gateway-runtime/data/config.json"
+src_before="$(tree_digest "${CL}/console-src")"
+touch "${NETDOWN}"
+CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj --source "${ROOT}"
+rm -f "${NETDOWN}"
+check "(clone) GitHub unreachable for the Console's check: stops, saying so, before the fetch, untouched" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be reached to check the MindStone Console"* ]] && untouched && ! grep -q " fetch -q " "${CALLS}" && [[ "$(tree_digest "${CL}/console-src")" == "${src_before}" ]]'
+
+echo "== (fork) a Console built from a git URL, Users' agents on =="
+# Its files on GitHub (CONSOLE_GH_FROM) are upstream's, not the fork's: the image decides, after the build.
+printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
+printf 'CONSOLE_BUILD_CONTEXT=https://github.com/example/mindstone-console.git#signing\n' >>"${OF}/.env"
+CONSOLE_GH_FROM="${CON_OLD}" run "${OF}" olderflagproj
+check "(fork) a fork that signs, upstream without the marker: not refused, the key set up from its image" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* ]] && pub_format "${OF}/gateway.env" && ! grep -q "mindstone-console/.*signed-identity-signer-v1" "${CALLS}"'
+grep -v '^CONSOLE_BUILD_CONTEXT=' "${OF}/.env" >"${OF}/.env.tmp"; printf 'CONSOLE_BUILD_CONTEXT=https://github.com/example/mindstone-console.git#older\n' >>"${OF}/.env.tmp"; cat "${OF}/.env.tmp" >"${OF}/.env"; rm -f "${OF}/.env.tmp"
+imgs_before="$(images_of olderflagproj)"; env_before="$(digest "${OF}/.env")"; genv_before="$(digest "${OF}/gateway.env")"
+CONSOLE_GH_FROM="${CON_NEW}" run "${OF}" olderflagproj --console-port "${OTHER_PORT}"
+check "(fork) a fork that can't sign, upstream with the marker: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(rollback) the fork path: the stack's console and gateway image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" && "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
+grep -v '^CONSOLE_BUILD_CONTEXT=' "${OF}/.env" >"${OF}/.env.tmp"; cat "${OF}/.env.tmp" >"${OF}/.env"; rm -f "${OF}/.env.tmp"
+
+echo "== (verifier) the MindStone-Agent image built, Users' agents on =="
+GW="${TMP_DIR}/gateway-image"
+run "${GW}" gwimgproj --ref "${NEW_SHA}" --console-source "${CON_NEW}"
+check "(verifier) setup: an install from a ref with the verifier, with a key, says the gateway verifies" '[[ "${rc}" == 0 && "${out}" == *"Signed identity: the gateway verifies the Console'"'"'s key"* ]] && pub_format "${GW}/gateway.env"'
+echo "gwimgproj_gateway-runtime" >>"${VOLUMES}"
+mkdir -p "${VOLROOT}/gwimgproj_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
+printf 'MINDSTONE_BUILD_CONTEXT=https://github.com/MindStone-Agent/MindStone-Agent.git#v0.3.9-beta\n' >>"${GW}/.env"
+imgs_before="$(images_of gwimgproj)"; env_before="$(digest "${GW}/.env")"; genv_before="$(digest "${GW}/gateway.env")"
+run "${GW}" gwimgproj --ref "${NEW_SHA}" --console-port "${OTHER_PORT}"
+check "(verifier) a git-URL build context without the verifier: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"The MindStone-Agent image just built predates signed identity, which Users'"'"' agents need"* && "${out}" != *"Signed identity: the gateway verifies"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(rollback) the gateway-verifier path: the stack's console and gateway image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" && "$(images_of gwimgproj)" == "${imgs_before}" && "$(digest "${GW}/.env")" == "${env_before}" && "$(digest "${GW}/gateway.env")" == "${genv_before}" ]]'
+grep -v '^MINDSTONE_BUILD_CONTEXT=' "${GW}/.env" >"${GW}/.env.tmp"; cat "${GW}/.env.tmp" >"${GW}/.env"; rm -f "${GW}/.env.tmp"
+printf 'services:\n  gateway:\n    image: stub-old-gateway\n' >"${GW}/compose.override.yml"
+imgs_before="$(images_of gwimgproj)"; env_before="$(digest "${GW}/.env")"; genv_before="$(digest "${GW}/gateway.env")"
+run "${GW}" gwimgproj --ref "${NEW_SHA}" --console-port "${OTHER_PORT}"
+check "(verifier) a compose.override.yml image without the verifier: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"The MindStone-Agent image just built predates signed identity"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(rollback) the override path: image ids (the override's tag taken off), .env and gateway.env as before the run" '[[ "$(images_of gwimgproj)" == "${imgs_before}" && "$(digest "${GW}/.env")" == "${env_before}" && "$(digest "${GW}/gateway.env")" == "${genv_before}" ]]'
+rm -f "${GW}/compose.override.yml"
+printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
+printf 'MINDSTONE_BUILD_CONTEXT=https://github.com/MindStone-Agent/MindStone-Agent.git#v0.3.9-beta\n' >>"${GW}/.env"
+run "${GW}" gwimgproj --ref "${NEW_SHA}"
+check "(verifier) Users' agents off, a built gateway without the verifier: installs with no key, and never says the gateway verifies" '[[ "${rc}" == 0 && -z "$(value "${GW}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" && "${out}" != *"Signed identity: the gateway verifies"* && "${out}" == *"the MindStone-Agent image just built doesn'"'"'t verify it, so no Console key is set up."* ]]'
+grep -v '^MINDSTONE_BUILD_CONTEXT=' "${GW}/.env" >"${GW}/.env.tmp"; cat "${GW}/.env.tmp" >"${GW}/.env"; rm -f "${GW}/.env.tmp"
+
+echo "== (flag) reading Users' agents =="
+FLAGCFG="${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
+UNREADABLE="couldn't be read from the gateway's config.json (data/config.json in the olderflagproj_gateway-runtime volume)"
+printf '{not json\n' >"${FLAGCFG}"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(flag) a config.json that doesn't parse, a Console that can't sign: refused, naming the file, why, and both ways out" '[[ "${rc}" != 0 && "${out}" == *"${UNREADABLE}: it doesn'"'"'t parse as JSON. This Console can'"'"'t sign requests, which Users'"'"' agents need. Fix config.json (the gateway'"'"'s mindstone doctor names the problem"*"or install a Console release that signs (CONSOLE_REF), then re-run."* ]] && untouched'
+run "${OF}" olderflagproj --console-source "${CON_NEW}"
+check "(flag) a config.json that doesn't parse, a Console that signs: proceeds, and the flag is never read" '[[ "${rc}" == 0 ]] && ! grep -q "docker run --rm -i --network none" "${CALLS}"'
+rm -f "${FLAGCFG}"; mkdir -p "${FLAGCFG}"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(flag) a config.json that can't be opened (a folder), a Console that can't sign: refused, saying why" '[[ "${rc}" != 0 && "${out}" == *"${UNREADABLE}: it couldn'"'"'t be opened (EISDIR)."* ]] && untouched'
+rmdir "${FLAGCFG}"; printf '{"multiUser":{"enabled":true}}\n' >"${FLAGCFG}"
 : >"${IMAGES}"
 run "${OF}" olderflagproj --console-source "${CON_OLD}"
-check "(lockout) Users' agents unreadable, a Console that can't sign: refused, untouched" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be read, and this Console can'"'"'t sign requests"* ]] && untouched'
+check "(flag) no gateway image to read it with, a Console that can't sign: refused, saying why, untouched" '[[ "${rc}" != 0 && "${out}" == *"${UNREADABLE}: there is no gateway image to read it with."* ]] && untouched'
+echo "olderflagproj-gateway" >"${IMAGES}"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(flag) read with the image compose built (<project>-gateway) when no container has one: on, so refused with the lockout message" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -q "docker run --rm -i --network none --entrypoint node -v olderflagproj_gateway-runtime:/v:ro olderflagproj-gateway -" "${CALLS}"'
 echo gateway >"${IMAGES}"
-printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
+FV="${TMP_DIR}/fresh-older"
+run "${FV}" fresholderproj --source "${ROOT}" --console-source "${CON_OLD}"
+check "(flag) a fresh install (no volume), a Console that can't sign: proceeds with no key, the flag never read" '[[ "${rc}" == 0 && "${out}" == *"enforcement stays off until it is updated."* ]] && ! grep -q "docker run --rm -i --network none" "${CALLS}"'
+printf '{"multiUser":{"enabled":false}}\n' >"${FLAGCFG}"
 run "${OF}" olderflagproj --console-source "${CON_OLD}"
 check "(lockout) Users' agents off, a Console that can't sign: proceeds with no key, saying enforcement stays off" '[[ "${rc}" == 0 && "${out}" == *"enforcement stays off until it is updated."* && -z "$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
 check "(lockout) nothing stops before the checks: the Ollama stop comes after the build and the derive" '[[ "$(grep -nE "compose.* build$" "${CALLS}" | cut -d: -f1)" -lt "$(grep -nE "compose.* rm --stop --force ollama$" "${CALLS}" | cut -d: -f1)" ]]'
@@ -457,7 +586,7 @@ echo "guardproj_gateway-runtime" >>"${VOLUMES}"; echo gateway >"${IMAGES}"
 env_before="$(digest "${GD}/.env")"; genv_before="$(digest "${GD}/gateway.env")"
 printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/guardproj_gateway-runtime/data/config.json"
 run "${GD}" guardproj --ref "${OLD_SHA}"
-check "(guard) Users' agents on, --ref to a gateway without the marker: refused, naming the setting" '[[ "${rc}" != 0 && "${out}" == *"Users'"'"' agents are on in this install (multiUser.enabled)"* && "${out}" == *"Turn Users'"'"' agents off first"* ]]'
+check "(guard) Users' agents on, --ref to a gateway without the marker: refused, naming the setting, with no claim about that version" '[[ "${rc}" != 0 && "${out}" == *"predates signed identity (it has no deploy/markers/signed-identity-v1), which Users'"'"' agents need: install a version that has it, or turn multiUser.enabled off first."* && "${out}" != *"would let"* ]]'
 check "(guard) refused before anything changed: no build, .env and gateway.env as they were" '! grep -qE "compose.* (build|up)" "${CALLS}" && [[ "$(digest "${GD}/.env")" == "${env_before}" && "$(digest "${GD}/gateway.env")" == "${genv_before}" ]]'
 check "(guard) the flag was read from the install's volume with its gateway image, without network" 'grep -q "docker run --rm -i --network none --entrypoint node -v guardproj_gateway-runtime:/v:ro sha256:5ab1e -" "${CALLS}"'
 MINDSTONE_REF="${OLD_SHA}" run "${GD}" guardproj
@@ -466,7 +595,7 @@ run "${GD}" guardproj --source "${OLD_CHECKOUT}"
 check "(guard) the same with a --source checkout without the marker: refused" '[[ "${rc}" != 0 && "${out}" == *"multiUser.enabled"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
 : >"${IMAGES}"
 run "${GD}" guardproj --ref "${OLD_SHA}"
-check "(guard) Users' agents can't be read (no gateway image): refused" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be read"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
+check "(guard) Users' agents can't be read (no gateway image): refused, naming the file and why" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be read from the gateway'"'"'s config.json (data/config.json in the guardproj_gateway-runtime volume): there is no gateway image to read it with."* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
 echo gateway >"${IMAGES}"
 run "${GD}" guardproj --ref "${NEW_SHA}"
 check "(guard) Users' agents on, a ref with the marker: installs" '[[ "${rc}" == 0 ]] && pub_format "${GD}/gateway.env"'
@@ -513,12 +642,15 @@ no_var_doctor="$(doctor "${ER}" "${TMP_DIR}/entry.env")"
 with_keys ""
 entry "${ER}" "${TMP_DIR}/entry.env"
 check "(entry) the variable empty: the key setting is removed" '[[ "${erc}" == 0 && "$(config_keys "${ER}")" == absent ]]'
-for bad in "${PRIV}" "${PUB1},${PUB2},${PUB3}" "${PUB1},${PUB1}" "ed25519:not-a-key" "${PUB1};${PUB2}"; do
+# The same 32 bytes in a non-canonical spelling: the last character's unused low bits set.
+NONCANON="$(node -e 'const k = process.argv[1], a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; console.log(k.slice(0, 50) + a[a.indexOf(k[50]) | 1] + "=")' "${PUB1}")"
+check "(entry) setup: the non-canonical spelling decodes to the same key" '[[ "${NONCANON}" != "${PUB1}" && "$(node -e "console.log(Buffer.from(process.argv[1].slice(8), \"base64\").equals(Buffer.from(process.argv[2].slice(8), \"base64\")))" "${NONCANON}" "${PUB1}")" == true ]]'
+for bad in "${PRIV}" "${PUB1},${PUB2},${PUB3}" "${PUB1},${PUB1}" "ed25519:not-a-key" "${PUB1};${PUB2}" "," "   " "${PUB1}," "${NONCANON}"; do
   cp "${ER}/data/config.json" "${TMP_DIR}/entry-config-before.json"
   with_keys "${bad}"
   entry "${ER}" "${TMP_DIR}/entry.env"
   check "(entry) a malformed value (${#bad} characters) stops the start, config.json unchanged" '[[ "${erc}" != 0 && "${eout}" == *"MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be one or two different ed25519:<base64> public keys"* ]] && cmp -s "${ER}/data/config.json" "${TMP_DIR}/entry-config-before.json"'
-  check "(entry) the malformed value isn't shown" '[[ "${eout}" != *"${bad}"* && "${eout}" != *"ed25519-priv:"* ]]'
+  check "(entry) the malformed value isn't shown" '[[ ( ${#bad} -lt 8 || "${eout}" != *"${bad}"* ) && "${eout}" != *"ed25519-priv:"* ]]'
 done
 
 echo "== (doctor) the other cases =="
@@ -532,7 +664,7 @@ check "(doctor) Users' agents on and no key, not a stack: fails, naming both fix
 check "(doctor) with the variable absent, the key set: passes naming the key id (the doctor reads config, not the variable)" '[[ "${no_var_doctor}" == *"[pass] identity.consoleKey: Signed identity is enforced with 1 Console key"* ]]'
 
 echo "== (readme) README B5 step 7, run as written, with its rotation =="
-# The step's bash blocks, in order: 1 the key, 2 the public key into config.json, 3 the key into the Console's .env,
+# The step's bash blocks, in order: 1 the key, 2 the key into the Console's .env, 3 the public key into config.json,
 # 4 the rotation's new key. <checkout> and <console checkout> are this run's folders, and HOME a folder of its own.
 README_DIR="${TMP_DIR}/readme"; mkdir -p "${README_DIR}/home" "${README_DIR}/checkout/.runtime/mindstone/data" "${README_DIR}/console/mindstone"
 python3 - "${README_FILE}" "${README_DIR}" <<'PY'
@@ -562,11 +694,11 @@ check "(readme) the Console's key verifies against the gateway's config" '[[ "$(
 cp "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env"
 readme_ok=1
 readme_run "${README_DIR}/block4.sh" || readme_ok=0
-readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
 readme_config
 two_keys="$(config_keys "${README_RT}")"
-readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
-ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
 mv "${README_DIR}/home/.mindstone-console-signing-key.new" "${README_DIR}/home/.mindstone-console-signing-key"
 readme_config
 check "(readme) rotation as written: two keys while both are accepted, then only the new one" '[[ "${readme_ok}" == 1 && "${two_keys}" =~ ^\[\"ed25519:[^\"]+\",\"ed25519:[^\"]+\"\]$ && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'

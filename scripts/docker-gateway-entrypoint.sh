@@ -58,14 +58,15 @@ if (digest === sha256(token)) fail("the admin credential must differ from the ga
 const consoleKeysVar = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS;
 let consoleKeys; // undefined: leave the setting as it is; []: remove it; otherwise: set it.
 if (consoleKeysVar !== undefined) {
-  const entries = consoleKeysVar.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
+  // Only an empty value means no key. An empty item (a lone comma, spaces only, a trailing comma) is malformed.
+  const entries = consoleKeysVar === "" ? [] : consoleKeysVar.split(",").map((entry) => entry.trim());
   const publicKey = (entry) => {
     const match = /^ed25519:([A-Za-z0-9+/]{43}=)$/.exec(entry);
     if (!match) return false;
     const raw = Buffer.from(match[1], "base64");
     return raw.length === 32 && raw.toString("base64") === match[1];
   };
-  if (entries.length > 2 || new Set(entries).size !== entries.length || !entries.every(publicKey)) {
+  if (entries.length > 2 || entries.some((entry) => entry === "") || new Set(entries).size !== entries.length || !entries.every(publicKey)) {
     fail("MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be one or two different ed25519:<base64> public keys, separated by a comma (its value isn't shown). Check gateway.env: the installer writes it.");
   }
   consoleKeys = entries;

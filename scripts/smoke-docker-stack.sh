@@ -143,6 +143,8 @@ case "$*" in
   "compose version --short") echo "${STUB_COMPOSE_VERSION:-2.33.1}" ;;
   # The derive step (#394): the fixture Console has no signer's marker, so its image answers as an older Console does.
   *" run --rm --no-deps -T --entrypoint node console -") echo NO_SIGNER ;;
+  # The gateway image just built (#394): this checkout's, which carries the verifier.
+  *" run --rm --no-deps -T --entrypoint node gateway -") echo HAS_VERIFIER ;;
   # The installer's read of multiUser.enabled from the gateway volume (#394): never turned on in these installs.
   "run --rm -i --network none --entrypoint node "*) echo off ;;
   ps\ *) exit 0 ;;

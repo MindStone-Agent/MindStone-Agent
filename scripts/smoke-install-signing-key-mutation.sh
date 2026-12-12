@@ -19,9 +19,21 @@
 #   K19 the doctor doesn't name the key ids               K20 the doctor's older-Console note missing
 #   K21 README B5 step 7.2 drops the key already there (rotation would refuse the Console in between)
 #   K22 the lockout checks before the build removed, and the Ollama stop back before the build (the check after a stop)
-#   K23 the image's lockout check (the backstop) removed  K24 the clone's lockout check removed
+#   K23 the image's lockout check (the backstop) removed  K24 the clone's files check (before the swap) removed
 #   K25 Users' agents that can't be read let a Console that can't sign through
 #   K26 the Console signer's marker check says yes for a checkout or GitHub files without it
+#   R1  a config.json that doesn't parse read as off     R2  any read error read as off (not only a missing file)
+#   R3  the <project>-gateway fallback image never used R4  a git-URL Console's image check forced to "signs"
+#   R4b a git-URL Console judged by GitHub's files (upstream without the marker)
+#   R5  GitHub unreachable for the clone's Console check ignored
+#   S3a the clone's GitHub check (before anything is written) removed
+#   S3b the clone's files checked after they replace console-src
+#   G1  the gateway image check only with a compose.override.yml  G2  only with a git-URL build context
+#   G3  the key set up (and "the gateway verifies" said) from the files' marker, not the image built
+#   RB1 a refusal after the build doesn't put the images back      RB2 nor .env
+#   RB3 the rollback never armed after the build
+#   N1  the entrypoint's empty items dropped (a lone comma read as no key)
+#   E1  the entrypoint's canonical base64 check removed
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
@@ -140,7 +152,6 @@ installer_mutant K5 secrets '  fill_signing_key_if_empty "${console_env}"
 '
 entrypoint_mutant K6 entry 'if (consoleKeys !== undefined && consoleKeys.length > 0) gateway.consoleIdentity = { publicKeys: consoleKeys };' 'if (false) gateway.consoleIdentity = { publicKeys: consoleKeys };'
 entrypoint_mutant K7 older 'else if (consoleKeys !== undefined) delete gateway.consoleIdentity;' 'else if (false) delete gateway.consoleIdentity;'
-entrypoint_mutant K8 entry '  if (entries.length > 2 || new Set(entries).size !== entries.length || !entries.every(publicKey)) {' '  if (false) {'
 installer_mutant K9 guard '"${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" || code=""
   case "${code}" in
     200) printf yes ;;
@@ -148,7 +159,6 @@ installer_mutant K9 guard '"${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" |
   case "${code}" in
     200 | 404) printf yes ;;'
 installer_mutant K10 guard '    if [[ -f "${files}/${GATEWAY_IDENTITY_MARKER}" ]]; then printf yes; else printf no; fi' '    printf yes'
-installer_mutant K11 guard "      on) fail \"Users' agents are on in this install" "      on) : \"Users' agents are on in this install"
 installer_mutant K12 guard 'config.multiUser.enabled === true ? "on" : "off"' 'false ? "on" : "off"'
 installer_mutant K13 guard '
     users_agents="$(users_agents_state)"
@@ -156,18 +166,29 @@ installer_mutant K13 guard '
       off) ;;' '
     users_agents="$(users_agents_state)"
     case "${users_agents}" in
-      off | unknown) ;;'
+      off | unknown*) ;;'
 entrypoint_mutant K14 entry 'fail("MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be' 'fail(consoleKeysVar + ": MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be'
-installer_mutant K15 guard '  if [[ "${gateway_verifies}" == "yes" ]]; then
-    derived=' '  if true; then
-    derived='
 installer_mutant K16 lockout "      on) fail \"Users' agents are on, but this Console can't sign requests" "      on) : \"Users' agents are on, but this Console can't sign requests"
 installer_mutant K17 fresh '      fail "The Console in this stack signs identity, but its key in' '      : "The Console in this stack signs identity, but its key in'
 entrypoint_mutant K18 entry 'const consoleKeysVar = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS;' 'const consoleKeysVar = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS ?? "";'
-# The checks before the build gone, and the stop back before the build: the image's check then comes after the stop.
+installer_mutant K23 lockout '      refuse_console_lockout
+      identity_note=' '      identity_note='
+installer_mutant K26 lockout '"${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;' '"${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200 | 404) printf yes ;;' '    if [[ -f "${files}/${CONSOLE_SIGNER_MARKER}" ]]; then printf yes; else printf no; fi' '    printf yes'
+entrypoint_mutant K8 entry '  if (entries.length > 2 || entries.some((entry) => entry === "") || new Set(entries).size !== entries.length || !entries.every(publicKey)) {' '  if (false) {'
+installer_mutant K11 guard '      on) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity' '      on) : "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity'
+installer_mutant K15 guard '  if [[ "${gateway_built}" == "yes" ]]; then
+    derived=' '  if true; then
+    derived='
 installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
 ' '  :
-' '    [[ "$(console_signs_identity "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}")" != "no" ]] || refuse_console_lockout
+' '  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
+    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
+  fi
 ' '' '  # Nothing is stopped or started before the checks above.
   if [[ -z "${profiles}" ]]; then
     # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
@@ -179,23 +200,59 @@ installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_conso
   fi
   dc build
 '
-installer_mutant K23 lockout '      refuse_console_lockout
-      identity_note=' '      identity_note='
-installer_mutant K24 lockout '    [[ "$(console_signs_identity "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}")" != "no" ]] || refuse_console_lockout
+installer_mutant K24 clone '  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
+    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
+  fi
 ' ''
-installer_mutant K25 lockout "      *) fail \"Whether Users' agents are on in this install couldn't be read, and this Console" "      *) : \"Whether Users' agents are on in this install couldn't be read, and this Console"
-installer_mutant K26 lockout '"${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
-  case "${code}" in
-    200) printf yes ;;
-    404) printf no ;;' '"${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
-  case "${code}" in
-    200 | 404) printf yes ;;' '    if [[ -f "${files}/${CONSOLE_SIGNER_MARKER}" ]]; then printf yes; else printf no; fi' '    printf yes'
+installer_mutant K25 flag '      *) refuse_unreadable_flag "${users_agents}" "This Console can'"'"'t sign requests" "install a Console release that signs (CONSOLE_REF)" ;;' '      *) ;;'
+installer_mutant R1 flag '  console.log("unknown: it doesn'"'"'t parse as JSON");' '  console.log("off");'
+installer_mutant R2 flag '  console.log(error && error.code === "ENOENT" ? "off" : "unknown: it couldn'"'"'t be opened (" + ((error && error.code) || "error") + ")");' '  console.log("off");'
+installer_mutant R3 flag '  if [[ -z "${image}" ]] && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then' '  if false && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then'
+installer_mutant R4 fork '      # The backstop: a Console image that can'"'"'t sign, with Users'"'"' agents on, is refused before anything stops.
+      refuse_console_lockout
+' '      [[ -n "${console_other_context}" ]] || refuse_console_lockout
+'
+installer_mutant R4b fork '  elif [[ "${console_clone}" == "1" ]]; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail' '  elif [[ -n "${console_other_context}" ]]; then
+    console_signs="no"
+  elif [[ "${console_clone}" == "1" ]]; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail'
+installer_mutant R5 clone '    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail "github.com/${CONSOLE_REPO}' '    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || : "github.com/${CONSOLE_REPO}'
+installer_mutant S3a clone '  elif [[ "${console_clone}" == "1" ]]; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail' '  elif false; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail'
+installer_mutant S3b clone '  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
+    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
+  fi
+' '' '  [[ "$(sgit -C "${dir}" rev-parse HEAD 2>/dev/null)" == "${commit}" ]] || fail "The Console'"'"'s clone in ${dir} is not at ${commit}."
+' '  [[ "$(sgit -C "${dir}" rev-parse HEAD 2>/dev/null)" == "${commit}" ]] || fail "The Console'"'"'s clone in ${dir} is not at ${commit}."
+  [[ "$(console_signs_identity "${dir}")" != "no" ]] || refuse_console_lockout
+'
+installer_mutant G1 verifier '  if [[ "${gateway_built}" != "yes" ]]; then
+    [[ -n "${users_agents}" ]]' '  if [[ "${gateway_built}" != "yes" && -f "${INSTALL_DIR}/compose.override.yml" ]]; then
+    [[ -n "${users_agents}" ]]'
+installer_mutant G2 verifier '  if [[ "${gateway_built}" != "yes" ]]; then
+    [[ -n "${users_agents}" ]]' '  if [[ "${gateway_built}" != "yes" && -n "${msa_other_context}" ]]; then
+    [[ -n "${users_agents}" ]]'
+installer_mutant G3 verifier '  if [[ "${gateway_built}" == "yes" ]]; then
+    derived=' '  if [[ "${gateway_verifies}" == "yes" ]]; then
+    derived='
+installer_mutant RB1 rollback '      docker tag "${id}" "${name}" >/dev/null 2>&1 ||' '      : "${id}" "${name}" ||'
+installer_mutant RB2 rollback '    if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '"'"'%s\n'"'"' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}"; else : >"${ENV_FILE}"; fi
+' '    :
+'
+installer_mutant RB3 rollback '  dc build
+  ROLLBACK_ARMED=1
+' '  dc build
+'
+entrypoint_mutant N1 entry '  const entries = consoleKeysVar === "" ? [] : consoleKeysVar.split(",").map((entry) => entry.trim());' '  const entries = consoleKeysVar.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");'
+entrypoint_mutant E1 entry '    return raw.length === 32 && raw.toString("base64") === match[1];' '    return raw.length === 32;'
 readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);' 'const keys = [];'
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=26
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=42
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

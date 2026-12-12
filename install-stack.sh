@@ -105,7 +105,30 @@ log() { printf '\033[38;5;214m[MindStone]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[MindStone warning]\033[0m %s\n' "$*" >&2; }
 fail() {
   printf '\033[31m[MindStone install error]\033[0m %s\n' "$*" >&2
+  [[ -z "${ROLLBACK_ARMED}" ]] || rollback_refused_build
   exit 1
+}
+# A refusal after the build (#394): the stack's images go back to the ids they had before it (a tag the build added is
+# taken off) and .env to what it was, so a later `docker compose up` starts what was running, never what was refused.
+# main records them before the build and arms this until the stack starts.
+ROLLBACK_ARMED=""
+ROLLBACK_IMAGES=""
+ROLLBACK_ENV_TEXT=""
+rollback_refused_build() {
+  local name id
+  ROLLBACK_ARMED=""
+  while read -r name id; do
+    [[ -n "${name}" ]] || continue
+    if [[ -n "${id}" ]]; then
+      docker tag "${id}" "${name}" >/dev/null 2>&1 || printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be put back to ${id}: tag it back before the next docker compose up." >&2
+    else
+      docker image rm "${name}" >/dev/null 2>&1 || true
+    fi
+  done <<<"${ROLLBACK_IMAGES}"
+  if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" ]]; then
+    if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}"; else : >"${ENV_FILE}"; fi
+  fi
+  printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images and .env are as they were before this run." >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -195,22 +218,31 @@ try {
 }
 JS
 # Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether Users'
-# agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet) or unknown.
+# agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet), or "unknown: " and why.
 read -r -d '' USERS_AGENTS_JS <<'JS' || true
 const fs = require("fs");
 let text;
 try {
   text = fs.readFileSync("/v/data/config.json", "utf8");
 } catch (error) {
-  console.log(error && error.code === "ENOENT" ? "off" : "unknown");
+  console.log(error && error.code === "ENOENT" ? "off" : "unknown: it couldn't be opened (" + ((error && error.code) || "error") + ")");
   process.exit(0);
 }
+let config;
 try {
-  const config = JSON.parse(text.replace(/^﻿/, ""));
-  console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+  config = JSON.parse(text.replace(/^\uFEFF/, ""));
 } catch {
-  console.log("unknown");
+  console.log("unknown: it doesn't parse as JSON");
+  process.exit(0);
 }
+console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+JS
+# Run with node in the MindStone-Agent image just built, in its working folder: whether it carries the gateway's
+# verifier (signed identity's code, packages/mindstone-gateway/dist/identity-signature.js). Prints HAS_VERIFIER or
+# NO_VERIFIER. This covers a build context or a compose.override.yml that the files' marker can't speak for.
+read -r -d '' GATEWAY_VERIFIER_JS <<'JS' || true
+const fs = require("fs");
+console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js") ? "HAS_VERIFIER" : "NO_VERIFIER");
 JS
 
 # Whether the MindStone-Agent being installed verifies signed identity: its files (a local checkout, or GitHub at the
@@ -246,18 +278,19 @@ console_signs_identity() {
   esac
 }
 
-# Whether Users' agents are on in this install's gateway: on, off or unknown. Off when it has no data volume yet.
+# Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data volume
+# yet (a fresh install has no flag).
 # Read with its own gateway image (the one its containers use, else the one compose built), without network.
 users_agents_state() {
   local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
   docker volume inspect "${volume}" >/dev/null 2>&1 || { printf off; return 0; }
   [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
   if [[ -z "${image}" ]] && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then image="${COMPOSE_PROJECT_NAME}-gateway"; fi
-  [[ -n "${image}" ]] || { printf unknown; return 0; }
+  [[ -n "${image}" ]] || { printf 'unknown: there is no gateway image to read it with'; return 0; }
   out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${USERS_AGENTS_JS}" 2>/dev/null)" || out=""
   case "${out}" in
-    on | off) printf '%s' "${out}" ;;
-    *) printf unknown ;;
+    on | off | "unknown: "*) printf '%s' "${out}" ;;
+    *) printf "unknown: the gateway image couldn't read the volume" ;;
   esac
 }
 
@@ -410,6 +443,11 @@ clone_console() {
   sgit -C "${next}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || { rm -rf "${next}"; fail "The Console at ${ref} could not be checked out."; }
   commit="$(sgit -C "${next}" rev-parse HEAD)"
   [[ -f "${next}/Dockerfile" && -f "${next}/mindstone/librechat.yaml" && -f "${next}/mindstone/.env.example" ]] || { rm -rf "${next}"; fail "The Console at ${ref} is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."; }
+  # Signed identity (#394): a Console that can't sign, with Users' agents on, is refused before it replaces the stack's.
+  # (Refused or not decides whether the fetched files go: with Users' agents off, they replace the stack's as usual.)
+  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
+    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
+  fi
   rm -rf "${dir}"
   [[ ! -e "${dir}" ]] || { rm -rf "${next}"; fail "${dir} could not be replaced (a folder you can't delete, from an earlier run as another user?). Remove it and run this again."; }
   mv "${next}" "${dir}" || fail "The Console's clone could not be moved into ${dir}."
@@ -988,10 +1026,14 @@ MSG
   if [[ "${console_clone}" == "1" ]]; then
     console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
   fi
-  # Signed identity (#394): whether the MindStone-Agent being installed verifies it. While Users' agents are on, one
-  # that doesn't would let anyone with the gateway token act as any User, so it isn't installed. Checked before
-  # anything is written.
+  # Signed identity (#394): whether the MindStone-Agent being installed verifies it, which Users' agents need. Checked
+  # here on its files, before anything is written, and again on the image built (after the build, before anything
+  # stops or starts), which a build context or compose.override.yml can change.
   local gateway_verifies="" users_agents=""
+  # A refusal when Users' agents can't be read: refuse_unreadable_flag STATE WHAT WAY_OUT.
+  refuse_unreadable_flag() {
+    fail "Whether Users' agents are on couldn't be read from the gateway's config.json (data/config.json in the ${COMPOSE_PROJECT_NAME}_gateway-runtime volume): ${1#unknown: }. $2, which Users' agents need. Fix config.json (the gateway's mindstone doctor names the problem; if its image is gone, start the stack once), or $3, then re-run."
+  }
   local identity_files="${RAW_MSA}/${MINDSTONE_REF}"
   [[ -z "${MINDSTONE_SOURCE}" ]] || identity_files="${MINDSTONE_SOURCE}"
   gateway_verifies="$(gateway_verifies_identity "${identity_files}")" || fail "github.com/${MSA_REPO} couldn't be reached to check MindStone-Agent at ${MINDSTONE_REF_NAME}. Check this machine's internet connection and run this again."
@@ -999,27 +1041,29 @@ MSG
     users_agents="$(users_agents_state)"
     case "${users_agents}" in
       off) ;;
-      on) fail "Users' agents are on in this install (multiUser.enabled), and MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify the Console's signed identity (it has no ${GATEWAY_IDENTITY_MARKER}): it would let anyone with the gateway token act as any User. Turn Users' agents off first (multiUser.enabled false in the gateway's config.json), or install a version that has signed identity. Nothing was changed." ;;
-      *) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify the Console's signed identity (it has no ${GATEWAY_IDENTITY_MARKER}), and whether Users' agents are on in this install couldn't be read. If they are, that version would let anyone with the gateway token act as any User. Start the stack once (cd \"${INSTALL_DIR}\" && docker compose up -d) and run this again, or install a version that has signed identity. Nothing was changed." ;;
+      on) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity (it has no ${GATEWAY_IDENTITY_MARKER}), which Users' agents need: install a version that has it, or turn multiUser.enabled off first. Nothing was changed." ;;
+      *) refuse_unreadable_flag "${users_agents}" "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity" "install a version that has it" ;;
     esac
   fi
   # A Console that can't sign, while Users' agents are on: the gateway would have no Console key and refuse every
   # Console request that names a user. Refused, never installed with enforcement quietly off (#394). Checked as early
-  # as the Console's files can be read (here for a checkout or GitHub files, right after the clone for a clone), and
-  # in every case again in the Console image, before anything is stopped or started.
+  # as the Console's files can be read (a checkout here; a clone here on GitHub at its pinned commit, then its files
+  # before they replace the stack's), and in every case again in the Console image, before anything is stopped or
+  # started. A Console built from a git URL (CONSOLE_BUILD_CONTEXT in .env) is checked in its image only: GitHub's files
+  # at CONSOLE_REF aren't what compose builds there, so its build comes first.
   refuse_console_lockout() {
     [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
     case "${users_agents}" in
       off) ;;
       on) fail "Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run." ;;
-      *) fail "Whether Users' agents are on in this install couldn't be read, and this Console can't sign requests: if they are, every Console request that names a user would be refused. Start the stack once (cd \"${INSTALL_DIR}\" && docker compose up -d) and re-run, or update the Console (CONSOLE_REF)." ;;
+      *) refuse_unreadable_flag "${users_agents}" "This Console can't sign requests" "install a Console release that signs (CONSOLE_REF)" ;;
     esac
   }
   local console_signs=""
   if [[ -n "${CONSOLE_SOURCE}" ]]; then
     console_signs="$(console_signs_identity "${CONSOLE_SOURCE}")"
-  elif [[ -n "${console_other_context}" ]]; then
-    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${CONSOLE_REF}")" || fail "github.com/${CONSOLE_REPO} couldn't be reached to check the MindStone Console at ${CONSOLE_REF_NAME}. Check this machine's internet connection and run this again."
+  elif [[ "${console_clone}" == "1" ]]; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail "github.com/${CONSOLE_REPO} couldn't be reached to check the MindStone Console at ${CONSOLE_REF_NAME}. Check this machine's internet connection and run this again."
   fi
   [[ "${console_signs}" != "no" ]] || refuse_console_lockout
   # The address the gateway container uses for Ollama.
@@ -1112,6 +1156,16 @@ MSG
   [[ -f "${ENV_FILE}" ]] || { (umask 077; : >"${ENV_FILE}"); }
   chmod 600 "${ENV_FILE}"
 
+  # .env as it was, for a refusal after the build (rollback_refused_build). It holds no secrets.
+  ROLLBACK_ENV_TEXT="$(cat "${ENV_FILE}")"
+  # The Console's clone (#174), before .env is written: its files are checked before they replace the stack's (#394).
+  local console_commit=""
+  if [[ "${console_clone}" == "1" ]]; then
+    log "Cloning the Console at ${CONSOLE_REF_NAME}..."
+    console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
+    log "MindStone Console:  commit ${console_commit}"
+  fi
+
   # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
   env_set "${ENV_FILE}" COMPOSE_PROJECT_NAME <<<"${COMPOSE_PROJECT_NAME}"
   # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
@@ -1138,13 +1192,7 @@ MSG
   elif [[ "${from_github}" == "1" ]]; then
     env_unset "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT
   fi
-  local console_commit=""
   if [[ "${console_clone}" == "1" ]]; then
-    log "Cloning the Console at ${CONSOLE_REF_NAME}..."
-    console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
-    log "MindStone Console:  commit ${console_commit}"
-    # Before .env names the new Console: one that can't sign, with Users' agents on, is refused here (#394).
-    [[ "$(console_signs_identity "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}")" != "no" ]] || refuse_console_lockout
     # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
     CONSOLE_REF="${console_commit}"
     env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
@@ -1305,13 +1353,38 @@ MSG
   # -------------------------------------------------------------------------
   # Build and start
   log "Building and starting the stack. The first build takes several minutes..."
+  # The stack's images before the build (#394): a refusal after it puts them back (rollback_refused_build).
+  local service image_name
+  ROLLBACK_IMAGES=""
+  for service in gateway console; do
+    image_name="$(dc config --images "${service}" 2>/dev/null | head -n 1)" || image_name=""
+    [[ -n "${image_name}" ]] || continue
+    ROLLBACK_IMAGES+="${image_name} $(docker image inspect -f '{{.Id}}' "${image_name}" 2>/dev/null || true)"$'\n'
+  done
   dc build
+  ROLLBACK_ARMED=1
+  # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
+  # Users' agents on (or unreadable), refused here, before anything stops or starts.
+  local gateway_built="" built=""
+  built="$(dc run --rm --no-deps -T --entrypoint node gateway - <<<"${GATEWAY_VERIFIER_JS}")" || built=""
+  if grep -qx "HAS_VERIFIER" <<<"${built}"; then gateway_built=yes
+  elif grep -qx "NO_VERIFIER" <<<"${built}"; then gateway_built=no
+  else fail "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above). Run this again."
+  fi
+  if [[ "${gateway_built}" != "yes" ]]; then
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "The MindStone-Agent image just built predates signed identity, which Users' agents need: build a version that has it (check MINDSTONE_BUILD_CONTEXT in .env and compose.override.yml), or turn multiUser.enabled off first." ;;
+      *) refuse_unreadable_flag "${users_agents}" "The MindStone-Agent image just built predates signed identity" "build a version that has it (MINDSTONE_BUILD_CONTEXT in .env, compose.override.yml)" ;;
+    esac
+  fi
   # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up only
-  # when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed verifies.
+  # when that Console signs (its image carries the signer's marker) and the gateway image just built verifies.
   # Otherwise gateway.env's MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS is left empty, and the gateway's entrypoint removes
   # any key it had. Only the public key leaves the Console's container.
   local identity_public_key="" identity_key_id="" identity_note="" derived=""
-  if [[ "${gateway_verifies}" == "yes" ]]; then
+  if [[ "${gateway_built}" == "yes" ]]; then
     derived="$(dc run --rm --no-deps -T --entrypoint node console - <<<"${DERIVE_CONSOLE_KEY_JS}")" || fail "The Console's public key couldn't be read from its image (docker compose run console failed; see above). The stack wasn't restarted; run this again."
     identity_public_key="$(sed -n 's|^PUBLIC_KEY=\(ed25519:[A-Za-z0-9+/]\{43\}=\)$|\1|p' <<<"${derived}" | tail -n 1)"
     identity_key_id="$(sed -n 's|^KEY_ID=\([0-9a-f]\{16\}\)$|\1|p' <<<"${derived}" | tail -n 1)"
@@ -1328,7 +1401,7 @@ MSG
     fi
     derived=""
   else
-    log "Signed identity: MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify it, so no Console key is set up."
+    log "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
   fi
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
   # Nothing is stopped or started before the checks above.
@@ -1336,6 +1409,7 @@ MSG
     # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
     dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
   fi
+  ROLLBACK_ARMED=""
   dc up -d --remove-orphans
 
   wait_for() {
