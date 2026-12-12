@@ -275,9 +275,18 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
   } catch {
     return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }] };
   }
+  return { exists: true, ...userAgentIndexEntries(parsed) };
+}
+
+/**
+ * The checked entries of a parsed agent index (readUserAgentIndex's rules), for the reader and for the writer, which
+ * reads the file itself without following a link. In version 2, `model: null` is an agent carried forward from version
+ * 1 by the writer: it follows the install's routing.defaultModel, as a version 1 entry does.
+ */
+export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "agents" | "problems"> {
   const file = parsed as { version?: unknown; agents?: unknown } | null;
   if (!file || typeof file !== "object" || Array.isArray(file) || !USER_AGENT_INDEX_VERSIONS_READ.includes(file.version as number) || !Array.isArray(file.agents)) {
-    return { exists: true, agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
+    return { agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
   }
   const v2 = file.version === 2;
   const agents: UserAgentRecord[] = [];
@@ -293,7 +302,8 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
       if (typeof entry[field] !== "string" || !(entry[field] as string).trim()) return problems.push({ place, reason: `it has no ${field}` });
     }
     if (v2) {
-      if (typeof entry.model !== "string" || entry.model.length > 200 || !RECORD_MODEL_ID.test(entry.model)) return problems.push({ place, reason: "its model isn't a model id written as provider/model" });
+      // null: carried forward from version 1 (the install's default model); anything else must be a model id.
+      if (entry.model !== null && (typeof entry.model !== "string" || entry.model.length > 200 || !RECORD_MODEL_ID.test(entry.model))) return problems.push({ place, reason: "its model isn't a model id written as provider/model (or null, for an agent carried forward from version 1)" });
       if (typeof entry.rankedRecall !== "boolean") return problems.push({ place, reason: "its rankedRecall isn't true or false" });
       if (entry.description !== undefined && typeof entry.description !== "string") return problems.push({ place, reason: "its description isn't text" });
     }
@@ -304,13 +314,13 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
       name: entry.name as string,
       createdAt: entry.createdAt as string,
       description: v2 && typeof entry.description === "string" ? entry.description : "",
-      model: v2 ? (entry.model as string) : null,
+      model: v2 ? (entry.model as string | null) : null,
       rankedRecall: v2 ? (entry.rankedRecall as boolean) : true,
       ...(typeof entry.updatedAt === "string" ? { updatedAt: entry.updatedAt } : {}),
     });
     return undefined;
   });
-  return { exists: true, agents, problems };
+  return { agents, problems };
 }
 
 /** One listed User agent's record, or undefined. */

@@ -1,0 +1,473 @@
+/**
+ * A User's own agents (#391, MSA-2 part b; MULTI_USER_AGENTS_DESIGN.md §4.1 to §4.4): `/user/agents` to list, create,
+ * rename, describe, switch Ranked Recall for and remove them, the options the creation form needs, and the owner's
+ * approvals queue for an agent's memory proposals.
+ *
+ * - Behind `multiUser.enabled` (host-only): off, every `/user/*` path is the gateway's plain "not found".
+ * - The Console server calls these with the admin credential and forwards who is asking (`x-mindstone-user-id`,
+ *   `x-mindstone-user-role`); any role passes, an Admin included (an Admin may own User agents too). The owner is
+ *   always the forwarded user's owner key, never anything in the body. Those headers aren't signed until #394, so the
+ *   flag must not be released before it.
+ * - Every route that names an agent resolves it through the turn's owner check (turnAgentStore): an agent of someone
+ *   else, an unknown id, a removed one and a malformed one all get the same 404 bytes as a turn does, and nothing is
+ *   stored.
+ * - The model is chosen at creation from the models Users may use, then fixed: a change is refused readably.
+ */
+import { createHash } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  ApprovalActionError,
+  ApprovalStore,
+  UserAgentStoreError,
+  agentDescriptionProblem,
+  appendTranscriptEntry,
+  approveProposedAction,
+  checkApprovable,
+  createUserAgent,
+  isAgentModelAlias,
+  isAutoRecallEnabled,
+  loadMindStoneConfig,
+  maxAgentsPerUser,
+  multiUserEnabled,
+  readUserAgentIndex,
+  rejectProposedAction,
+  removeUserAgentFolder,
+  resolveConfigPath,
+  retitleUserAgentIdentity,
+  runtimePathsFromEnv,
+  tryPathsForAgent,
+  updateUserAgentIndex,
+  userAgentNameKey,
+  type AgentPaths,
+  type MindStoneConfig,
+  type ProposedAction,
+  type UserAgentRecord,
+} from "@mindstone-agent/core";
+import { decideAdminAccess } from "./admin-api.js";
+import { callerOwns, claimsUserAgent, turnCallerOf, type TurnCaller } from "./user-agents.js";
+
+/** What the routes take from the gateway (index.ts), so this module never imports it. */
+export type UserApiDeps = {
+  sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+  readBody: (req: IncomingMessage, res: ServerResponse) => Promise<Record<string, unknown> | undefined>;
+  audit: (dataDir: string, event: Record<string, unknown>) => void;
+  /** The turn's owner check (turnAgentStore, #391 part a). */
+  agentStore: (agentId: string, config: MindStoneConfig | undefined, caller: TurnCaller) => { ok: true; paths: AgentPaths; record?: UserAgentRecord } | { ok: false; error: unknown };
+  /** The turn's refusal for an agent this request can't use: the same bytes here. */
+  agentUnavailableBody: unknown;
+  /** Whether the install can run this model (a model Pi knows, on the Pi routes). */
+  modelAvailable: (config: MindStoneConfig | undefined, model: string) => Promise<boolean>;
+  /** What Pi says about each model it lists (provider, context window), for the form; empty off the Pi routes. */
+  modelDetails: (config: MindStoneConfig | undefined) => Promise<ReadonlyMap<string, { provider: string; contextWindowTokens?: number }>>;
+  /** Whether a run is going on in this agent store. */
+  storeBusy: (storeKey: string) => boolean;
+  /** The admin write lock (approvals are decided under it, as on the admin route). */
+  withWriteLock: <T>(work: () => T | Promise<T>) => Promise<T>;
+  indexMemoryNow: (config: MindStoneConfig | undefined, paths: AgentPaths) => void;
+};
+
+// --- Models Users may choose (D6: a minimal list) ---
+
+/**
+ * The install's list of models agents may use, in the shape `modelAllowlist` (core/config/model-allowlist.ts, #546)
+ * returns. #546 isn't merged into this branch yet, so the list reads as unset and Users get routing.defaultModel only
+ * (the minimal choice). When #546 is merged in, this returns `modelAllowlist(config)` and nothing else changes.
+ */
+export type InstallModelAllowlist = { kind: "unset" } | { kind: "list"; ids: ReadonlySet<string> } | { kind: "invalid"; problem: string };
+export function installModelAllowlist(_config: MindStoneConfig | undefined): InstallModelAllowlist {
+  return { kind: "unset" };
+}
+
+export const NO_MODELS_TEXT = "There is no model to choose for a new agent. Ask your administrator to set a default model (routing.defaultModel) or a list of available models.";
+export const MODEL_LIST_INVALID_TEXT = "The install's list of available models can't be read, so no model can be chosen for a new agent. Ask your administrator to fix it.";
+
+/**
+ * The models a User may choose for a new agent: the install's list (its members the install can run), or with no
+ * list, routing.defaultModel alone. Never every model: a list that can't be read gives none, and so does neither being
+ * set, with a readable reason. A User agent never falls back to Pi's own default.
+ */
+export async function userModelChoices(
+  config: MindStoneConfig | undefined,
+  allowlist: InstallModelAllowlist,
+  available: (model: string) => Promise<boolean>,
+): Promise<{ ok: true; models: string[] } | { ok: false; code: "no_models" | "model_list_invalid"; error: string }> {
+  if (allowlist.kind === "invalid") return { ok: false, code: "model_list_invalid", error: MODEL_LIST_INVALID_TEXT };
+  const fallback = config?.routing?.defaultModel;
+  const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback && !isAgentModelAlias(fallback, config) ? [fallback] : [];
+  const models: string[] = [];
+  for (const model of candidates) if (await available(model)) models.push(model);
+  return models.length ? { ok: true, models } : { ok: false, code: "no_models", error: NO_MODELS_TEXT };
+}
+
+// --- Fields ---
+
+export const USER_AGENT_NAME_MAX_CHARS = 60;
+export const USER_AGENT_NAME_RULE = `1 to ${USER_AGENT_NAME_MAX_CHARS} characters of plain text on one line`;
+/** What a name may not hold: line breaks and other control characters, format (zero-width, bidi) and invisible characters. */
+const NAME_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}͏ᅟᅠㅤﾠ⠀]|\p{M}{5,}/u;
+
+/** Why a name can't be used, in words a User can act on, or undefined when it can. */
+export function userAgentNameProblem(value: unknown): string | undefined {
+  if (typeof value !== "string") return `The name must be text: ${USER_AGENT_NAME_RULE}.`;
+  if (NAME_REFUSED.test(value)) return `The name has a line break or a character that isn't plain text: ${USER_AGENT_NAME_RULE}.`;
+  const length = [...value.trim()].length;
+  if (length === 0) return `The name is empty: ${USER_AGENT_NAME_RULE}.`;
+  if (length > USER_AGENT_NAME_MAX_CHARS) return `The name is ${length} characters: ${USER_AGENT_NAME_RULE}.`;
+  return undefined;
+}
+
+/** A record's etag: it changes with every field a User sees or sets. */
+export function userAgentEtag(record: UserAgentRecord): string {
+  const fields = [record.id, record.ownerKey, record.name, record.description, record.model, record.rankedRecall, record.createdAt, record.updatedAt ?? ""];
+  return `"${createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 32)}"`;
+}
+
+/** One agent as its owner sees it (plan §3.2's AgentView, in User scope). */
+export type UserAgentView = {
+  id: string;
+  kind: "owned";
+  owner: "you";
+  name: string;
+  purpose: string;
+  /** `follows: "install-default"`: an agent from a version 1 index, which runs on routing.defaultModel. */
+  model: { id: string | null; provider: string | null; follows: "own" | "install-default"; contextWindowTokens?: number };
+  rankedRecall: boolean;
+  createdAt: string;
+  updatedAt: string;
+  etag: string;
+  persona: null;
+};
+
+function viewOf(record: UserAgentRecord, details: ReadonlyMap<string, { provider: string; contextWindowTokens?: number }>): UserAgentView {
+  const detail = record.model ? details.get(record.model) : undefined;
+  return {
+    id: record.id,
+    kind: "owned",
+    owner: "you",
+    name: record.name,
+    purpose: record.description,
+    model: {
+      id: record.model,
+      provider: record.model ? detail?.provider ?? record.model.split("/")[0]! : null,
+      follows: record.model ? "own" : "install-default",
+      ...(detail?.contextWindowTokens ? { contextWindowTokens: detail.contextWindowTokens } : {}),
+    },
+    rankedRecall: record.rankedRecall,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt ?? record.createdAt,
+    etag: userAgentEtag(record),
+    persona: null,
+  };
+}
+
+export const MODEL_FIXED_TEXT = "This agent's model was chosen when it was created and stays fixed, so the agent keeps a consistent memory window and behaviour. To use a different model, create a new agent.";
+const ADMIN_ONLY_TEXT = "Only an administrator can change an agent's model.";
+const NOT_FOUND = { ok: false, error: "not found" } as const;
+const APPROVAL_UNAVAILABLE = { ok: false, error: "there is no proposed action with that id for this agent", code: "approval_unavailable" } as const;
+
+function limitText(count: number): string {
+  return `You have ${count} agent${count === 1 ? "" : "s"}, the most allowed. Remove one to create another.`;
+}
+
+function modelNotAllowedText(models: readonly string[]): string {
+  return `That model isn't one you can choose for a new agent. Choose one of: ${models.join(", ")}.`;
+}
+
+function header(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  const text = Array.isArray(value) ? value[0] : value;
+  return text && text.trim() ? text.trim() : undefined;
+}
+
+/** The strong etag a PATCH or DELETE was sent with; undefined when it is missing, "*", or weak. */
+function strongIfMatch(req: IncomingMessage): string | undefined {
+  const value = header(req, "if-match");
+  if (!value || value === "*" || /(^|,)\s*W\//i.test(value)) return undefined;
+  return value;
+}
+
+/** The agent ids the config uses, which a new id never takes (in any case). */
+function configAgentIds(config: MindStoneConfig | undefined): string[] {
+  const ids = Object.keys(config?.agents ?? {});
+  const defaultId = config?.routing?.defaultAgentId;
+  return typeof defaultId === "string" ? [...ids, defaultId] : ids;
+}
+
+/** The owner's agents a turn can use (the /v1/models rule), newest first. */
+function ownedAgents(config: MindStoneConfig | undefined, caller: TurnCaller, dataDir: string): UserAgentRecord[] {
+  return readUserAgentIndex(dataDir).agents
+    .filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/** The /user/* routes. Answers every request it is given (the gateway sends it every path under /user). */
+export async function handleUserRequest(req: IncomingMessage, res: ServerResponse, url: URL, deps: UserApiDeps): Promise<void> {
+  const paths = runtimePathsFromEnv();
+  const configPath = resolveConfigPath(process.env, paths);
+  const config = loadMindStoneConfig(configPath).config;
+  // Off (or a config that can't be read): the routes don't exist, byte for byte the gateway's own "not found".
+  if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);
+  const gate = decideAdminAccess({ config, configPath, headers: req.headers, anyRole: true });
+  if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
+  const caller = turnCallerOf({ userId: header(req, "x-mindstone-user-id"), userRole: header(req, "x-mindstone-user-role") }, req.headers["x-mindstone-user-role"] !== undefined);
+  if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "a User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role)", code: "user_required" });
+  const ownerKey = caller.ownerKey;
+  // Ids and the owner key only, never a name, a purpose or a memory (design §4.4).
+  const audit = (event: Record<string, unknown>) => deps.audit(paths.dataDir, { userId: caller.userId, ownerKey, ...event });
+  const refuse = (status: number, body: { error: string; code: string; field?: string }, agentId?: string): void => {
+    audit({ action: "refused", status, reason: body.code, method: req.method, ...(agentId ? { agentId } : {}) });
+    deps.sendJson(res, status, { ok: false, ...body });
+  };
+  const notFound = (agentId: string): void => {
+    audit({ action: "refused", status: 404, reason: "agent_unavailable", method: req.method, agentId: agentId.slice(0, 64) });
+    deps.sendJson(res, 404, deps.agentUnavailableBody);
+  };
+  /** An index or folder write that couldn't be made safely, or the index lock that couldn't be had: readable, never a host path. */
+  const storeFailed = (error: unknown, agentId?: string): void => {
+    if (error instanceof UserAgentStoreError) return refuse(503, { error: "Your agents can't be changed right now: the agents folder on the gateway host isn't as expected. Ask your administrator to check it.", code: "agents_unavailable" }, agentId);
+    if (error instanceof Error && /is locked$/.test(error.message)) return refuse(503, { error: "Another change to the agents is in progress. Try again in a moment.", code: "busy" }, agentId);
+    throw error;
+  };
+  const route = url.pathname;
+
+  if (route === "/user/agents" && req.method === "GET") {
+    const details = await deps.modelDetails(config);
+    deps.sendJson(res, 200, { ok: true, agents: ownedAgents(config, caller, paths.dataDir).map((agent) => viewOf(agent, details)) });
+    return;
+  }
+
+  if (route === "/user/agents/options" && req.method === "GET") {
+    const choices = await userModelChoices(config, installModelAllowlist(config), (model) => deps.modelAvailable(config, model));
+    const details = await deps.modelDetails(config);
+    const max = maxAgentsPerUser(config);
+    const count = readUserAgentIndex(paths.dataDir).agents.filter((agent) => agent.ownerKey === ownerKey).length;
+    const remaining = Math.max(0, max - count);
+    const models = choices.ok ? choices.models.map((id) => ({ id, provider: details.get(id)?.provider ?? id.split("/")[0]!, ...(details.get(id)?.contextWindowTokens ? { contextWindowTokens: details.get(id)!.contextWindowTokens } : {}) })) : [];
+    const defaultModel = config?.routing?.defaultModel;
+    deps.sendJson(res, 200, {
+      ok: true,
+      models,
+      defaultModelForNew: choices.ok ? (defaultModel && choices.models.includes(defaultModel) ? defaultModel : choices.models[0]) : null,
+      rankedRecallDefault: isAutoRecallEnabled(config),
+      limits: { max, remaining },
+      canCreate: choices.ok && remaining > 0,
+      ...(!choices.ok ? { reason: choices.error, code: choices.code } : remaining === 0 ? { reason: limitText(count), code: "limit_reached" } : {}),
+      nameRule: USER_AGENT_NAME_RULE,
+      modelNote: "This choice is permanent for this agent.",
+    });
+    return;
+  }
+
+  if (route === "/user/agents" && req.method === "POST") {
+    const body = await deps.readBody(req, res);
+    if (!body) return;
+    const nameProblem = userAgentNameProblem(body.name);
+    if (nameProblem) return refuse(422, { error: nameProblem, code: "name_invalid", field: "name" });
+    const purpose = body.purpose ?? "";
+    const purposeProblem = agentDescriptionProblem(purpose);
+    if (purposeProblem) return refuse(422, { error: `The purpose ${purposeProblem}.`, code: "purpose_invalid", field: "purpose" });
+    if (body.rankedRecall !== undefined && typeof body.rankedRecall !== "boolean") return refuse(422, { error: "Ranked Recall is on or off (true or false).", code: "ranked_recall_invalid", field: "rankedRecall" });
+    const choices = await userModelChoices(config, installModelAllowlist(config), (model) => deps.modelAvailable(config, model));
+    if (!choices.ok) return refuse(503, { error: choices.error, code: choices.code, field: "model" });
+    if (typeof body.model !== "string" || !choices.models.includes(body.model)) return refuse(422, { error: modelNotAllowedText(choices.models), code: "model_not_allowed", field: "model" });
+    let created;
+    try {
+      created = createUserAgent(paths.dataDir, {
+        ownerKey,
+        name: (body.name as string).trim(),
+        description: (purpose as string).trim(),
+        model: body.model,
+        // Ranked Recall is on for every new agent unless the Admin turned auto recall off for the install (memory.autoRecall), or the owner says.
+        rankedRecall: typeof body.rankedRecall === "boolean" ? body.rankedRecall : isAutoRecallEnabled(config),
+        maxPerOwner: maxAgentsPerUser(config),
+        configAgentIds: configAgentIds(config),
+      });
+    } catch (error) {
+      return storeFailed(error);
+    }
+    if (!created.ok && created.code === "limit_reached") return refuse(409, { error: limitText(created.count), code: "limit_reached" });
+    if (!created.ok) return refuse(409, { error: "You already have an agent with that name. Choose another name.", code: "name_taken", field: "name" });
+    audit({ action: "user_agent_created", agentId: created.record.id });
+    deps.sendJson(res, 201, { ok: true, agent: viewOf(created.record, await deps.modelDetails(config)) });
+    return;
+  }
+
+  const match = /^\/user\/agents\/([^/]+)(?:\/(approvals)(?:\/([^/]+)\/(approve|reject))?)?$/.exec(route);
+  if (!match || route === "/user/agents/options") {
+    if (route === "/user/agents" || route === "/user/agents/options") return deps.sendJson(res, 405, { ok: false, error: route === "/user/agents" ? "GET or POST" : "GET" });
+    return deps.sendJson(res, 404, NOT_FOUND);
+  }
+  const id = match[1]!;
+  const approvals = match[2] === "approvals";
+  const approvalId = match[3];
+  const decision = match[4] as "approve" | "reject" | undefined;
+
+  if (!approvals && req.method === "PATCH") {
+    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // patch
+    if (!owned?.ok || !owned.record) return notFound(id);
+    const body = await deps.readBody(req, res);
+    if (!body) return;
+    if (Object.hasOwn(body, "model")) return refuse(403, { error: MODEL_FIXED_TEXT, code: "model_fixed", field: "model" }, id);
+    if (Object.hasOwn(body, "confirmModelChange")) return refuse(403, { error: ADMIN_ONLY_TEXT, code: "admin_only", field: "model" }, id);
+    const ifMatch = strongIfMatch(req);
+    if (!ifMatch) return refuse(428, { error: "Send the etag read with the agent (If-Match).", code: "etag_required" }, id);
+    if (body.name !== undefined) {
+      const problem = userAgentNameProblem(body.name);
+      if (problem) return refuse(422, { error: problem, code: "name_invalid", field: "name" }, id);
+    }
+    if (body.purpose !== undefined) {
+      const problem = agentDescriptionProblem(body.purpose);
+      if (problem) return refuse(422, { error: `The purpose ${problem}.`, code: "purpose_invalid", field: "purpose" }, id);
+    }
+    if (body.rankedRecall !== undefined && typeof body.rankedRecall !== "boolean") return refuse(422, { error: "Ranked Recall is on or off (true or false).", code: "ranked_recall_invalid", field: "rankedRecall" }, id);
+    if (body.name === undefined && body.purpose === undefined && body.rankedRecall === undefined) return refuse(422, { error: "Send what to change: name, purpose or rankedRecall.", code: "nothing_to_change" }, id);
+    type PatchOutcome = { kind: "gone" } | { kind: "stale" } | { kind: "name_taken" } | { kind: "updated"; record: UserAgentRecord; fields: string[] };
+    let outcome: PatchOutcome;
+    try {
+      // The agent is found again under the lock, by id: an id is its owner's for good (never given to another owner).
+      outcome = updateUserAgentIndex<PatchOutcome>(paths.dataDir, (draft) => {
+        const current = draft.agents.find((agent) => agent.id === id);
+        if (!current) return { result: { kind: "gone" as const }, write: false };
+        if (userAgentEtag(current) !== ifMatch) return { result: { kind: "stale" as const }, write: false };
+        const name = typeof body.name === "string" ? body.name.trim() : current.name;
+        if (name !== current.name && draft.agents.some((agent) => agent.id !== id && agent.ownerKey === current.ownerKey && userAgentNameKey(agent.name) === userAgentNameKey(name))) return { result: { kind: "name_taken" as const }, write: false };
+        const description = typeof body.purpose === "string" ? body.purpose.trim() : current.description;
+        const rankedRecall = typeof body.rankedRecall === "boolean" ? body.rankedRecall : current.rankedRecall;
+        const fields = [...(name !== current.name ? ["name"] : []), ...(description !== current.description ? ["purpose"] : []), ...(rankedRecall !== current.rankedRecall ? ["rankedRecall"] : [])];
+        const record: UserAgentRecord = { ...current, name, description, rankedRecall, updatedAt: new Date().toISOString() };
+        // Only the fields a User sets change; every other field of the entry (the #395/#397/#398 lists) is kept.
+        draft.entries = draft.entries.map((entry) => ((entry as { id?: unknown } | null)?.id === id ? { ...(entry as Record<string, unknown>), name, description, rankedRecall, updatedAt: record.updatedAt } : entry));
+        return { result: { kind: "updated" as const, record, fields }, write: true };
+      });
+    } catch (error) {
+      return storeFailed(error, id);
+    }
+    if (outcome.kind === "gone") return notFound(id);
+    if (outcome.kind === "stale") return refuse(412, { error: "The agent changed since you read it. Reload and try again.", code: "stale" }, id);
+    if (outcome.kind === "name_taken") return refuse(409, { error: "You already have an agent with that name. Choose another name.", code: "name_taken", field: "name" }, id);
+    if (outcome.fields.includes("name")) {
+      try {
+        retitleUserAgentIdentity(owned.paths.agentRoot, outcome.record.name);
+      } catch {
+        // The record has the new name (what the Console shows); the identity file keeps its old title until the next rename.
+        console.warn(`[mindstone] a User agent's IDENTITY.md title could not be rewritten (${id})`);
+      }
+    }
+    audit({ action: "user_agent_updated", agentId: id, fields: outcome.fields });
+    deps.sendJson(res, 200, { ok: true, agent: viewOf(outcome.record, await deps.modelDetails(config)) });
+    return;
+  }
+
+  if (!approvals && req.method === "DELETE") {
+    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // delete
+    if (!owned?.ok || !owned.record) return notFound(id);
+    const ifMatch = strongIfMatch(req);
+    if (!ifMatch) return refuse(428, { error: "Send the etag read with the agent (If-Match).", code: "etag_required" }, id);
+    if (deps.storeBusy(id)) return refuse(409, { error: "This agent is answering a message. Try again when it finishes.", code: "running" }, id);
+    let outcome: "gone" | "stale" | "removed";
+    try {
+      // The record goes first (turns for it then get the 404), then its folder.
+      outcome = updateUserAgentIndex<"gone" | "stale" | "removed">(paths.dataDir, (draft) => {
+        const current = draft.agents.find((agent) => agent.id === id);
+        if (!current) return { result: "gone" as const, write: false };
+        if (userAgentEtag(current) !== ifMatch) return { result: "stale" as const, write: false };
+        draft.entries = draft.entries.filter((entry) => (entry as { id?: unknown } | null)?.id !== id);
+        return { result: "removed" as const, write: true };
+      });
+    } catch (error) {
+      return storeFailed(error, id);
+    }
+    if (outcome === "gone") return notFound(id);
+    if (outcome === "stale") return refuse(412, { error: "The agent changed since you read it. Reload and try again.", code: "stale" }, id);
+    // Only its own folder, after the owner check: a link in its place is removed as a link; a folder that isn't where its id says is left for the doctor to name.
+    const folderRemoved = removeUserAgentFolder(paths.dataDir, id);
+    audit({ action: "user_agent_removed", agentId: id, folderRemoved });
+    deps.sendJson(res, 200, { ok: true, removed: id });
+    return;
+  }
+
+  if (approvals && !approvalId && req.method === "GET") {
+    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // approvals list
+    if (!owned?.ok || !owned.record) return notFound(id);
+    const all = url.searchParams.get("all") === "1";
+    // This agent's memory proposals, its owner's only (approval records carry both since part a).
+    const actions = new ApprovalStore().list().filter((action) => ownersApproval(action, ownerKey, id) && (all || action.status === "pending"));
+    deps.sendJson(res, 200, { ok: true, actions: actions.map(approvalView) });
+    return;
+  }
+
+  if (approvals && approvalId && decision && req.method === "POST") {
+    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // approvals decide
+    if (!owned?.ok || !owned.record) return notFound(id);
+    const body = await deps.readBody(req, res);
+    if (!body) return;
+    if (decision === "approve" && body.force !== undefined && typeof body.force !== "boolean") return refuse(400, { error: "force must be true or false", code: "invalid" }, id);
+    if (decision === "reject" && body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) return refuse(400, { error: "note must be text of at most 2000 characters", code: "invalid" }, id);
+    const store = new ApprovalStore();
+    const action = store.get(approvalId, (entry) => ownersApproval(entry, ownerKey, id));
+    if (!action) {
+      audit({ action: "refused", status: 404, reason: "approval_unavailable", method: req.method, agentId: id });
+      return deps.sendJson(res, 404, APPROVAL_UNAVAILABLE);
+    }
+    const onDecision = (decided: ProposedAction, outcome: "approved" | "rejected", detail: string) => {
+      // The note goes to the agent's own conversation, in its own store.
+      if (decided.sessionKey) {
+        appendTranscriptEntry({
+          sessionKey: decided.sessionKey,
+          agentId: id,
+          role: "event",
+          text: `approval ${outcome}: ${decided.kind} ${decided.id} — ${detail} (from the Console)`,
+          metadata: { event: "approval_decided", approvalId: decided.id, kind: decided.kind, decision: outcome },
+        }, { paths: owned.paths });
+      }
+      audit({ action: `user_approval_${outcome}`, agentId: id, approvalId: decided.id, kind: decided.kind });
+    };
+    try {
+      if (decision === "approve") {
+        const result = await deps.withWriteLock(() => approveProposedAction(store, checkApprovable(store, action.id, { ownerKey }), {
+          decidedBy: `console:${caller.userId}`,
+          // Into this agent's own memory folder, never through a link.
+          memoryDir: owned.paths.memoryDir,
+          memoryNoLinks: true,
+          force: body.force === true,
+          onDecision,
+        }));
+        // Searchable now, in the agent's own store.
+        if (result.kind === "memory_write" && result.outcome === "approved") deps.indexMemoryNow(config, owned.paths);
+        deps.sendJson(res, 200, { ok: true, result: { outcome: result.outcome, kind: result.kind } });
+      } else {
+        const rejected = await deps.withWriteLock(() => rejectProposedAction(store, action.id, {
+          decidedBy: `console:${caller.userId}`,
+          note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
+          onDecision,
+          ownerKey,
+        }));
+        deps.sendJson(res, 200, { ok: true, action: approvalView(rejected) });
+      }
+    } catch (error) {
+      if (!(error instanceof ApprovalActionError)) throw error;
+      refuse(error.status, { error: error.publicMessage, code: error.code }, id);
+    }
+    return;
+  }
+
+  if (approvals) return deps.sendJson(res, 405, { ok: false, error: approvalId ? "POST" : "GET" });
+  return deps.sendJson(res, 405, { ok: false, error: "PATCH or DELETE" });
+}
+
+/** A User agent's memory proposal, for its owner: this owner's, this agent's, a memory write. */
+function ownersApproval(action: ProposedAction, ownerKey: string, agentId: string): boolean {
+  return action.ownerKey === ownerKey && action.agentId === agentId && action.kind === "memory_write";
+}
+
+function approvalView(action: ProposedAction): Record<string, unknown> {
+  return {
+    id: action.id,
+    kind: action.kind,
+    status: action.status,
+    summary: action.summary,
+    ...(action.createdAt ? { createdAt: action.createdAt } : {}),
+    ...(action.decidedAt ? { decidedAt: action.decidedAt } : {}),
+    ...(action.memory ? { memory: { path: action.memory.path, content: action.memory.content } } : {}),
+  };
+}

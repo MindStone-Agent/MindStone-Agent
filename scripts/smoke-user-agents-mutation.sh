@@ -148,7 +148,7 @@ M2 /v1/models lists an agent that can't be used|packages/mindstone-gateway/src/i
 B1 briefs read a stored level for a User agent owner|packages/mindstone-gateway/src/index.ts|  return Boolean(conversationId) && ownedUserAgents(config, caller).length === 0;|  return Boolean(conversationId);|FAIL UA9: the owner of a User agent has a brief read at a stored level
 I1 version 1 index not read|packages/mindstone-core/src/paths/agent.ts|= [1, 2];|= [2];|FAIL UA1: a version 1 entry
 I2 a version 1 entry has Ranked Recall off|packages/mindstone-core/src/paths/agent.ts| : true,\n      ...(typeof entry.updatedAt| : false,\n      ...(typeof entry.updatedAt|FAIL UA1: a version 1 entry
-I3 a version 2 model not checked|packages/mindstone-core/src/paths/agent.ts|      if (typeof entry.model !== "string" {PIPE}{PIPE} entry.model.length > 200 {PIPE}{PIPE} !RECORD_MODEL_ID.test(entry.model)) return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
+I3 a version 2 model not checked|packages/mindstone-core/src/paths/agent.ts|      if (entry.model !== null && (typeof entry.model !== "string" {PIPE}{PIPE} entry.model.length > 200 {PIPE}{PIPE} !RECORD_MODEL_ID.test(entry.model))) return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
 I4 a version 2 Ranked Recall not checked|packages/mindstone-core/src/paths/agent.ts|      if (typeof entry.rankedRecall !== "boolean") return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
 EOT
 killed=0

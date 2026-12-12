@@ -83,6 +83,7 @@ import {
   userAgentSessionKey,
   type TurnCaller,
 } from "./user-agents.js";
+import { handleUserRequest, type UserApiDeps } from "./user-api.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -1118,6 +1119,34 @@ async function userAgentModelAvailable(config: MindStoneConfig | undefined, mode
   } catch {
     return false;
   }
+}
+
+/** What Pi lists about each model (provider, context window), on the Pi routes; empty elsewhere or when Pi can't list them. */
+async function piModelDetails(config: MindStoneConfig | undefined): Promise<ReadonlyMap<string, { provider: string; contextWindowTokens?: number }>> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return new Map();
+  try {
+    const models = await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).listModels();
+    return new Map(models.map((model) => [model.id, { provider: model.provider, ...(model.contextWindowTokens ? { contextWindowTokens: model.contextWindowTokens } : {}) }]));
+  } catch {
+    return new Map();
+  }
+}
+
+/** What the /user routes (user-api.ts) take from the gateway. */
+function userApiDeps(): UserApiDeps {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    audit: appendAdminAudit,
+    agentStore: turnAgentStore,
+    agentUnavailableBody: AGENT_UNAVAILABLE_BODY,
+    modelAvailable: userAgentModelAvailable,
+    modelDetails: piModelDetails,
+    storeBusy: (storeKey) => runManager.listActive(undefined, storeKey).length > 0,
+    withWriteLock: withAdminWriteLock,
+    indexMemoryNow,
+  };
 }
 
 /**
@@ -9439,6 +9468,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       // Never echo internal error text from the admin API.
       if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the admin API hit an internal error" });
+    }
+    return;
+  }
+
+  // A User's own agents (#391 part b): behind multiUser.enabled; off, every /user path is this gateway's "not found".
+  if (url.pathname === "/user" || url.pathname.startsWith("/user/")) {
+    try {
+      await handleUserRequest(req, res, url, userApiDeps());
+    } catch (error) {
+      try {
+        appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: forwardedUser(req).userId ?? null, action: "failed", status: 500, method: req.method, path: url.pathname.slice(0, 200), error: String(error).slice(0, 200) });
+      } catch {
+        // The audit itself failed; the response still goes out.
+      }
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the user API hit an internal error" });
     }
     return;
   }

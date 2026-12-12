@@ -43,6 +43,7 @@ import {
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 import { configReservedAgentIdIssues } from "../paths/agent.js";
+import { MAX_AGENTS_PER_USER_LIMIT } from "../paths/user-agent-index.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -268,6 +269,8 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     const multiUser: unknown = (config as { multiUser?: unknown }).multiUser;
     if (multiUser !== undefined && (!multiUser || typeof multiUser !== "object" || Array.isArray(multiUser))) issues.push("multiUser must be an object ({ enabled: true or false })");
     else if (multiUser !== undefined && (multiUser as { enabled?: unknown }).enabled !== undefined && typeof (multiUser as { enabled?: unknown }).enabled !== "boolean") issues.push("multiUser.enabled must be true or false");
+    const maxAgents: unknown = multiUser && typeof multiUser === "object" ? (multiUser as { maxAgentsPerUser?: unknown }).maxAgentsPerUser : undefined;
+    if (maxAgents !== undefined && (typeof maxAgents !== "number" || !Number.isInteger(maxAgents) || maxAgents < 1 || maxAgents > MAX_AGENTS_PER_USER_LIMIT)) issues.push(`multiUser.maxAgentsPerUser must be a whole number from 1 to ${MAX_AGENTS_PER_USER_LIMIT}`);
   }
 
   // The usage price table and retention (#323).
