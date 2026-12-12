@@ -26,6 +26,7 @@ import type {
   MindStoneWorkStyle,
 } from "../config/types.js";
 import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/index.js";
+import { subscriptionSignInOffered } from "../provider/subscription-sign-in.js";
 import {
   LOCAL_PROVIDER_PRESETS,
   readIsolatedModelsConfig,
@@ -42,6 +43,8 @@ import {
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
+import { agentDelegationIssues } from "../config/agent-entry.js";
+import { modelAllowlistProblem } from "../config/model-allowlist.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -259,8 +262,20 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     }
   }
 
+  // The models agents may use (#538): a non-empty list of provider/model ids, or unset. Only a value the write
+  // changes is checked: one already stored (hand-edited) never blocks an unrelated save, as with ids, and the
+  // doctor warns about it. Clearing it is always accepted.
+  if (config.routing?.availableModels !== undefined) {
+    const stored = (options.before as MindStoneConfig | undefined)?.routing?.availableModels;
+    const changed = options.before === undefined || JSON.stringify(stored) !== JSON.stringify(config.routing.availableModels);
+    const problem = modelAllowlistProblem(config.routing.availableModels);
+    if (problem && changed) issues.push(`routing.availableModels ${problem}`);
+  }
+
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
   issues.push(...configIdIssues(config, options.before));
+  // Each agent's delegation switches (#534): types, and mayAsk names configured agents.
+  issues.push(...agentDelegationIssues(config, options.before));
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));
@@ -505,8 +520,8 @@ async function configureGateway(config: MindStoneConfig, prompter: MindStoneProm
 }
 
 function providerAuthMethod(providerId: string): string {
-  if (["openai-codex", "github-copilot"].includes(providerId)) return "subscription/OAuth";
-  if (providerId === "anthropic") return "Claude subscription OAuth or API key";
+  if (subscriptionSignInOffered(providerId)) return "ChatGPT Plus/Pro sign-in";
+  if (providerId === "anthropic") return "API key";
   return "API key/env/auth file";
 }
 
@@ -554,8 +569,9 @@ function defaultProviderEnvVar(providerId: string): string {
   return map[providerId] ?? `${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
 }
 
+/** Only the sign-ins MindStone offers (#497): ChatGPT Plus/Pro for now. */
 function supportsSubscriptionLogin(providerId: string): boolean {
-  return ["openai-codex", "anthropic", "github-copilot"].includes(providerId);
+  return subscriptionSignInOffered(providerId);
 }
 
 async function maybeSetupProviderAuth(params: {
@@ -581,7 +597,7 @@ async function maybeSetupProviderAuth(params: {
     { value: "skip", label: "Skip account connection for now", hint: "you can still choose a model; live calls will fail until auth exists" },
   ];
   if (supportsSubscriptionLogin(params.provider.id)) {
-    authOptions.push({ value: "login", label: "Use subscription/OAuth login", hint: "ChatGPT Plus/Pro, Claude Pro/Max, or Copilot; MindStone connects it here" });
+    authOptions.push({ value: "login", label: "Use subscription/OAuth login", hint: "ChatGPT Plus/Pro; MindStone connects it here" });
   }
   authOptions.push(
     { value: "env", label: "Use an environment variable", hint: `stores $${defaultProviderEnvVar(params.provider.id)} in isolated auth.json` },

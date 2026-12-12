@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
-import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
+import { ANY_PROPOSAL_NAME, lastLineBreak, PROPOSAL_KIND_NAMES, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
 
 /** The stream's limits (#416 review), for the gateway's docs and the smokes. */
 export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
@@ -18,7 +18,10 @@ import {
   PERSONA_CAPPED_NOTE,
   PERSONA_DROPPED_NOTE_START,
   PERSONA_REFUSED_NOTE_START,
+  PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
+  PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_EXTRA_NOTE,
+  SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_NOTE,
   SKILL_REFUSED_NOTE_START,
   stripGatewayNotes,
@@ -266,7 +269,8 @@ export class ApprovalStore {
 
   propose(action: Omit<ProposedAction, "id" | "status">): ProposedAction {
     return this.#mutate((file) => {
-      const record: ProposedAction = { ...action, id: randomUUID(), status: "pending" };
+      // Every record has the time it was proposed (the gateway reads which ones a turn recorded).
+      const record: ProposedAction = { ...action, createdAt: action.createdAt ?? new Date().toISOString(), id: randomUUID(), status: "pending" };
       file.actions.push(record);
       return { result: record, write: true };
     });
@@ -1033,6 +1037,8 @@ export class ReplyStreamFilter {
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
     this.#raw = this.#raw.trimEnd();
+    // The trim may have rewritten the open line's end: it is looked at again from its start.
+    this.#resetOpenLine();
     if (!options.failed) this.#finishedChars = this.#raw.length;
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
@@ -1258,7 +1264,151 @@ export class ReplyStreamFilter {
   get holding(): boolean {
     return this.#capped || this.#readResult.held === true;
   }
+
+  /**
+   * The reply has proposal text: read as if it ended here (as the stored reply is read), a proposal block is
+   * cut out of it, or a fence name in it is read fail safe; a fence name still being written is read as the
+   * block it would open. A proposal block is never shown, so a reply stopped there says so
+   * (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for approval. A fence name in an example (a
+   * quote or a code block, shown or still being written, or inline code in single backticks) is no block and
+   * counts for nothing; a triple-backtick span still being written can't be told from a block until it closes.
+   * Parses the reply: for a stop, a failure, or a hold's one status, not every push.
+   */
+  get heldProposalText(): boolean {
+    const raw = this.#raw.trimEnd();
+    // A fence opener still being written ("```mindstone-ski"), held back: read as the proposal it would open, so
+    // the hold's status and a stop's note follow the same rule as a complete opener (an example stays one).
+    const opener = this.#unshownOpenerPrefix();
+    const read = (text: string) => {
+      if (!ANY_PROPOSAL_NAME.test(text)) return false;
+      const result = splitProposalBlocks(text);
+      return result.spans.length > 0 || result.unread === true;
+    };
+    return read(raw) || (opener !== undefined && read(`${raw.slice(0, raw.length - opener.length)}${completeProposalName(opener)}`));
+  }
+
+  /** The open line ends in a fence and the start of a proposal fence name, not shown: that name start. */
+  #unshownOpenerPrefix(): string | undefined {
+    this.#trackOpenLine();
+    // Only the line's end can hold an opener being written: the last OPENER_TAIL_WINDOW characters are scanned.
+    const tail = this.#raw.slice(Math.max(this.#openLineStart, this.#raw.length - OPENER_TAIL_WINDOW)).trimEnd();
+    const prefix = partialOpenerTail(tail);
+    if (!prefix || completeProposalName(prefix) === undefined) return undefined;
+    return this.#openLineShown() ? undefined : prefix;
+  }
+
+  /** Where the line still being written starts in #raw, how much of #raw was looked at, and a fence name seen in that line. */
+  #openLineStart = 0;
+  #openLineScanned = 0;
+  #openLineHasName = false;
+
+  /**
+   * Keeps the open line's start, and whether a fence name is in it, as #raw grows: only the text added since the
+   * last look is scanned (#416's bounded push), with an overlap so a name split across pushes is found. A trim at a
+   * segment break shrinks #raw: the open line is then looked at once again from its start.
+   */
+  #trackOpenLine(): void {
+    const raw = this.#raw;
+    if (raw.length < this.#openLineScanned) this.#resetOpenLine();
+    const from = this.#openLineScanned;
+    // A line break as lineStartOf reads one: a line feed, or a carriage return not followed by a line feed (one
+    // that ended the last look may be followed by one now, so the scan starts a character back).
+    for (let index = raw.length - 1; index >= Math.max(0, from - 1); index -= 1) {
+      const char = raw[index];
+      if (char === "\n" || (char === "\r" && raw[index + 1] !== "\n")) {
+        if (index + 1 !== this.#openLineStart) {
+          this.#openLineStart = index + 1;
+          this.#openLineHasName = false;
+        }
+        break;
+      }
+    }
+    if (!this.#openLineHasName) {
+      const windowStart = Math.max(this.#openLineStart, from - PROPOSAL_NAME_OVERLAP);
+      this.#openLineHasName = ANY_PROPOSAL_NAME.test(raw.slice(windowStart));
+    }
+    this.#openLineScanned = raw.length;
+  }
+
+  /** Looks at the open line again from its start (after #raw was trimmed). */
+  #resetOpenLine(): void {
+    this.#openLineStart = lineStartOf(this.#raw, this.#raw.length);
+    this.#openLineScanned = this.#openLineStart;
+    this.#openLineHasName = false;
+  }
+
+  /**
+   * The open line is shown in full (trimmed, as the shown text is). A line past OPEN_LINE_LIMIT is held whole until
+   * it ends, so it isn't; a shorter one is compared, at most OPEN_LINE_LIMIT characters.
+   */
+  #openLineShown(): boolean {
+    const length = this.#raw.length - this.#openLineStart;
+    if (length > OPEN_LINE_LIMIT) return false;
+    return this.#shown.endsWith(this.#raw.slice(this.#openLineStart).trimEnd());
+  }
+
+  /**
+   * The line still being written has a proposal fence name in it, or a fence and the start of one, that isn't
+   * shown: a block written on its text's line, held back as that line grows. Not a hold of the read
+   * (`holding`), but the reply is withholding text all the same; cheap enough for every push (the open line
+   * only, scanned linearly).
+   */
+  get holdingProposalLine(): boolean {
+    this.#trackOpenLine();
+    if (this.#raw.length === this.#openLineStart) return false;
+    // Trimmed as the shown text is (assistantPartText): a shown line that ends in a space is shown, not held.
+    return this.#openLineHasName ? !this.#openLineShown() : this.#unshownOpenerPrefix() !== undefined;
+  }
 }
+
+/**
+ * The name at the end of `line` when it follows a fence (``` or ~~~, three or more), with an optional language
+ * word between: "```mindstone-ski", "``` mindstone-sk", "```json mindstone-". A scan back from the end, linear in
+ * the line (it runs on every push; a pattern here backtracked on a long run of backticks).
+ */
+function partialOpenerTail(line: string): string | undefined {
+  const isNameChar = (c: string) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "-";
+  const isWordChar = (c: string) => isNameChar(c) || (c >= "0" && c <= "9") || c === "_" || c === "+";
+  const isSpace = (c: string) => c === " " || c === "\t";
+  const fenceEndsAt = (at: number) => {
+    const c = line[at - 1];
+    if (c !== "`" && c !== "~") return false;
+    let run = 0;
+    while (at - 1 - run >= 0 && line[at - 1 - run] === c) run += 1;
+    return run >= 3;
+  };
+  let nameStart = line.length;
+  while (nameStart > 0 && isNameChar(line[nameStart - 1]!)) nameStart -= 1;
+  const name = line.slice(nameStart);
+  if (name[0] !== "m" && name[0] !== "M") return undefined;
+  let beforeName = nameStart;
+  while (beforeName > 0 && isSpace(line[beforeName - 1]!)) beforeName -= 1;
+  if (fenceEndsAt(beforeName)) return name;
+  if (beforeName === nameStart) return undefined;
+  let wordStart = beforeName;
+  while (wordStart > 0 && isWordChar(line[wordStart - 1]!)) wordStart -= 1;
+  if (wordStart === beforeName) return undefined;
+  let beforeWord = wordStart;
+  while (beforeWord > 0 && isSpace(line[beforeWord - 1]!)) beforeWord -= 1;
+  return fenceEndsAt(beforeWord) ? name : undefined;
+}
+const PROPOSAL_NAMES = PROPOSAL_KIND_NAMES.map((kind) => `mindstone-${kind}-proposal`);
+
+/**
+ * The first proposal fence name that `prefix` starts (any case), or undefined when it starts none. The prefix must
+ * be at least MIN_OPENER_PREFIX characters ("mind"): a shorter one ("m", "mi") also starts a common fence language
+ * (markdown, mermaid, matlab, mips...), and counts for nothing.
+ */
+function completeProposalName(prefix: string): string | undefined {
+  if (prefix.length < MIN_OPENER_PREFIX) return undefined;
+  const lower = prefix.toLowerCase();
+  return PROPOSAL_NAMES.find((name) => name.startsWith(lower) && name !== lower);
+}
+const MIN_OPENER_PREFIX = 4;
+/** How much of the open line's end an opener being written can span (a fence, a language word, a name start). */
+const OPENER_TAIL_WINDOW = 200;
+/** Longer than any proposal fence name, so one split across two pushes is found in the overlap. */
+const PROPOSAL_NAME_OVERLAP = 40;
 
 /** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
 function lineStartOf(text: string, at: number): number {
@@ -1729,7 +1879,20 @@ export function applyActionProposalDiscipline(params: {
     : undefined;
   const droppedText = persona && droppedComponents.length ? describeDroppedComponents(droppedComponents) : "";
   const extraBlocks = persona ? extracted.personaBlocksDropped ?? 0 : 0;
+  // A skill or persona block on a chat that can't propose that kind (a non-owner's turn: neither; an owner's App
+  // Engine run: no persona) is taken out and nothing is recorded for it, as before; the reply now says so, per
+  // kind refused, rather than dropping it unsaid.
+  const skillRefusedHere = !params.allowSkill && Boolean(extracted.skill || extracted.skillProposalError);
+  const personaRefusedHere = !params.allowPersona && Boolean(extracted.persona || extracted.personaProposalError);
+  const notFromThisChat = skillRefusedHere && personaRefusedHere
+    ? PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+    : skillRefusedHere
+      ? SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+      : personaRefusedHere
+        ? PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+        : "";
   const cappedNote = [
+    notFromThisChat,
     capped
       ? PERSONA_CAPPED_NOTE
       : refused
