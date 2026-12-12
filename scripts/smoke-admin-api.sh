@@ -1166,9 +1166,9 @@ for (const bad of [{ ...ok, id: "Bad Id" }, { ...ok, instructions: "x".repeat(16
     }
   }
 }
-// A reply to anyone but the owner never proposes a skill; the block is still stripped.
+// A reply to anyone but the owner never proposes a skill; the block is still stripped, and the reply says why.
 const n = core.applyActionProposalDiscipline({ replyText: "Hi.\n" + block({ ...ok, id: "non-owner-skill" }), origin: "telegram" });
-if (n.proposals.length !== 0 || n.text !== "Hi.") { console.error("a non-owner reply should not propose a skill: " + JSON.stringify(n)); process.exit(1); }
+if (n.proposals.length !== 0 || n.text !== "Hi.\n\n" + core.SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE) { console.error("a non-owner reply should not propose a skill: " + JSON.stringify(n)); process.exit(1); }
 console.log(r.proposals[0].id);')" || exit 1
 [[ ! -e "${SKILLS}/chat-skill" && ! -e "${SKILLS}/drafts/chat-skill" ]] || { echo "a proposed skill was written before approval" >&2; exit 1; }
 expect "$(get "/admin/approvals/${CHAT_ID}")" 200 "showing a skill proposal"
