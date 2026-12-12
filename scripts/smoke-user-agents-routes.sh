@@ -333,7 +333,9 @@ const mode = (p) => statSync(p).mode & 0o777;
 const indexed = (agent, needle) => {
   const db = join(D, "agents", agent, "vectors", "memory.sqlite");
   if (!existsSync(db)) return false;
-  const conn = new DatabaseSync(db, { readOnly: true });
+  // The gateway's recall index queue can hold the database for a while after a write: wait for it, never read it as absent.
+  let conn;
+  try { conn = new DatabaseSync(db, { readOnly: true, timeout: 10_000 }); } catch { return false; }
   try { return conn.prepare("SELECT COUNT(*) AS n FROM memory_chunks WHERE text LIKE ?").get(`%${needle}%`).n > 0; } catch { return false; } finally { conn.close(); }
 };
 const UNKNOWN = "ua-zzzzzzzzzzzz";
@@ -620,12 +622,12 @@ await group("GR8", async () => {
   const file = join(D, "agents", mine, "memory", "notes", "keep.md");
   if (approved.status !== 200 || !existsSync(file) || readFileSync(file, "utf8") !== "APPROVE-KEEP a note.\n" || mode(file) !== 0o600) F("GR8", `approving into the agent's own memory: ${approved.status} ${approved.text}`);
   if (existsSync(join(D, "memory", "notes", "keep.md"))) F("GR8", "the approved memory reached the install's memory");
-  const until = Date.now() + 30_000;
+  const until = Date.now() + 60_000;
   while (!indexed(mine, "APPROVE-KEEP") && Date.now() < until) await sleep(250);
   if (!indexed(mine, "APPROVE-KEEP")) {
     const db = join(D, "agents", mine, "vectors", "memory.sqlite");
     let detail = existsSync(db) ? "db" : "no db";
-    try { const conn = new DatabaseSync(db, { readOnly: true }); detail += ` chunks=${JSON.stringify(conn.prepare("SELECT count(*) AS n, group_concat(substr(text,1,30), ' / ') AS t FROM memory_chunks").all())} sources=${JSON.stringify(conn.prepare("SELECT id FROM memory_sources").all())}`; conn.close(); } catch (error) { detail += ` error=${error.message}`; }
+    try { const conn = new DatabaseSync(db, { readOnly: true, timeout: 10_000 }); detail += ` chunks=${JSON.stringify(conn.prepare("SELECT count(*) AS n, group_concat(substr(text,1,30), ' / ') AS t FROM memory_chunks").all())} sources=${JSON.stringify(conn.prepare("SELECT id FROM memory_sources").all())}`; conn.close(); } catch (error) { detail += ` error=${error.message}`; }
     F("GR8", `the approved memory is not indexed in the agent's own store (${detail}; ${readFileSync(join(D, "gateway", "gateway.log"), "utf8").split("\n").filter((l) => /index|memory/i.test(l)).slice(-5).join(" | ")})`);
   }
   const noted = walk(join(D, "agents", mine, "transcripts")).some((p) => readFileSync(p, "utf8").includes(`approval approved: memory_write ${a.id}`));

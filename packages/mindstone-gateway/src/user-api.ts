@@ -418,7 +418,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           sessionKey: decided.sessionKey,
           agentId: id,
           role: "event",
-          text: `approval ${outcome}: ${decided.kind} ${decided.id} — ${detail} (from the Console)`,
+          text: `approval ${outcome}: ${decided.kind} ${decided.id}: ${detail} (from the Console)`,
           metadata: { event: "approval_decided", approvalId: decided.id, kind: decided.kind, decision: outcome },
         }, { paths: owned.paths });
       }
