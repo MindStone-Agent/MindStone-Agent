@@ -276,6 +276,7 @@ negatives.push(
   signedNegative("signed-role-trailing-nbsp", "A signed role with a trailing no-break space.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-user-role": "USER\u00a0" })),
   signedNegative("signed-role-full-width", "A signed role in full-width letters.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-user-role": "ＡＤＭＩＮ" })),
   signedNegative("signed-conversation-trailing-nbsp", "A signed conversation id with a trailing no-break space.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005\u00a0" })),
+  signedNegative("signed-user-id-without-role", "A signed user id with no role header: never the install caller acting for that user.", { ts: TS, scope: "chat", model: "mindstone/default", headers: { "x-mindstone-user-id": PLAIN, "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000006" } }),
   signedNegative("signed-history-leading-nbsp", "A signed history header with a leading no-break space.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-history": "\u00a0full" })),
 );
 
