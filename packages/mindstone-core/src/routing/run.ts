@@ -19,6 +19,7 @@ import type { MindStoneChatMessage, MindStoneChatResult, MindStoneModelInfo, Min
 import type { MindStoneRoutePersonaContext, MindStoneRoutePersonaContextSummary } from "../persona/types.js";
 import type { TranscriptEntry } from "../transcript/index.js";
 import type { MemoryRecallCheck } from "../memory/recall-check.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { stripGatewayNotes } from "../channels/gateway-notes.js";
 
 export type MindStoneHandoffReplay = {
@@ -82,6 +83,8 @@ export type MindStoneRouteInput = {
     excludeOwnerTranscripts?: boolean;
     /** The recall check (#317 PR C), when on for this turn: drops the memories the decision model is sure are not relevant. */
     check?: MemoryRecallCheck;
+    /** The turn's agent store (#391): the weights read live and the recall-usage log. Absent: the default store. */
+    paths?: MindStoneRuntimePaths;
   };
   /**
    * Always-in-force rules. Sourced from memory FILES rather than the vector
@@ -123,6 +126,8 @@ export type MindStoneRouteInput = {
      * offered skill_load (the gateway's pi-session turns); absent or false: every skill's full text.
      */
     loadOnDemand?: boolean;
+    /** What happened to the skill proposal in the agent's last reply (#448): `lastSkillProposalFeedback`'s line. */
+    lastProposalFeedback?: string;
   };
   signal?: AbortSignal;
   metadata?: Record<string, unknown>;
@@ -226,7 +231,7 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     : buildMemoryIndexPromptFromDocuments(input.memoryIndex.documents, {
         maxPromptTokens: input.memoryIndex.maxPromptTokens ?? defaultMemoryIndexBudgetTokens(contextWindowTokens),
       });
-  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true }) : undefined;
+  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true, lastProposalFeedback: input.skills.lastProposalFeedback }) : undefined;
   const workingNoteText = input.workingNote?.promptText?.trim() ? input.workingNote.promptText.trim() : undefined;
   const todoPlanText = input.todoPlan?.promptText?.trim() ? input.todoPlan.promptText.trim() : undefined;
   const promptWindow = buildPromptWindow({
@@ -339,6 +344,7 @@ export async function planMindStoneRoute(input: MindStoneRouteInput): Promise<Mi
         scope: input.memoryRecall.scope,
         excludeOwnerTranscripts: input.memoryRecall.excludeOwnerTranscripts,
         ...(input.memoryRecall.check ? { check: input.memoryRecall.check } : {}),
+        ...(input.memoryRecall.paths ? { paths: input.memoryRecall.paths } : {}),
       })
     : undefined;
   return buildMindStoneRoutePlan({ ...input, memoryRecall });
