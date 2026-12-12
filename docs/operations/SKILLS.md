@@ -279,7 +279,9 @@ admin API's upload, a draft's build, an install, the installed-skill writer,
 the loader's manifest check, the sandbox's copy (the `/skills` mount source),
 chat proposals and packs. `npm run smoke:skill-files` (F6) fails, naming the
 path, when one of them stops calling it or a new path handles skill files
-itself.
+itself. It denies by default: any path to a folder named `files` anywhere else
+in the packages fails until it calls `code.ts` or gets an allow-list entry in
+the smoke with the reason it isn't a skill's files.
 
 **From the CLI.** `mindstone skill build --from-dir <folder> [--id X]
 [--label ...] [--description ...] [--force]` drafts a skill from a folder, in

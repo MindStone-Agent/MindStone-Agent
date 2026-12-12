@@ -642,65 +642,59 @@ attempt("F6", () => {
   const walk = (dir) => { for (const e of readdirSync(join(ROOT, dir), { withFileTypes: true })) { const p = `${dir}/${e.name}`; if (e.isDirectory()) walk(p); else if (p.endsWith(".ts") && !p.endsWith(".d.ts")) sources.push(p); } };
   for (const pkg of ["mindstone-core", "mindstone-gateway", "mindstone-cli", "mindstone-pi-adapter"]) walk(`packages/${pkg}/src`);
   const inRegion = (file, index) => regions.some((r) => r.file === file && index >= r.from && index < r.to);
-  // The gateway's own file store (#219), a different thing called "files": not skill files.
-  const notSkills = new Set(["packages/mindstone-gateway/src/file-store.ts"]);
-  const strays = [];
-  let otherFilesPaths = 0;
+  // Deny by default. Every "files" path segment in the packages' code, bounded by a quote, a backtick or a
+  // slash ("files", "/files", "x/files/y", `${dir}/files`, "files/"), is a path to a "files" folder whatever
+  // builds it (join, resolve under any alias, path.posix.join, a template, concatenation, a constant). Outside
+  // code.ts and the listed paths above, each one fails F6 unless an entry below allows it: the file, a short
+  // code fragment on that line (not a line number, so unrelated edits don't break it) and the reason it is
+  // not a skill's files folder. A new "files" path that isn't a skill's needs an entry with its reason here.
+  const F6_ALLOW = [
+    ["packages/mindstone-gateway/src/file-store.ts", 'join(dataDir, "files")', "the gateway's own file store for share_file (#219), <dataDir>/files, not skill files"],
+    ["packages/mindstone-gateway/src/file-store.ts", "`/api/mindstone/files/${meta.id}/${name}`", "the Console's download URL for a stored file (#219), not a disk path"],
+    ["packages/mindstone-gateway/src/admin-api.ts", "const REFERENCE_SUFFIXES = [", "a config key suffix that marks a value as a reference (secrets redaction), not a path"],
+  ];
+  const FILES_SEGMENT = /[`"'/]files[`"'/]/g;
   // Comments blanked out (same length, so positions hold), so a comment never counts and never hides code.
   const withoutComments = (text) => text
     .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
     .replace(/(^|[^:"'`\\])\/\/[^\n]*/g, (m, lead) => lead + " ".repeat(m.length - lead.length));
-  // A path built to a "files" folder, whatever builds it: "files" as a path segment in code, bounded by a
-  // quote, a backtick or a slash ("files", "/files", "x/files/y", `${dir}/files`, "files/"), is the folder
-  // name for join, resolve (any alias), path.posix.join, a template or concatenation alike. No tokenizer, so
-  // a regex literal or a nested template can't hide one. It is a skill's files folder when the statement it
-  // is in names a skill; other code's "files" (the file store, URL routes) doesn't.
-  const FILES_SEGMENT = /[`"'/]files[`"'/]/g;
-  // The statement around a match: back to the previous ";" and on to the next one, at most 300 characters
-  // each way. Braces don't end it: `${skillDir}/files` has its own.
-  const statementAround = (text, index, length) => {
-    let from = index;
-    while (from > 0 && index - from < 300 && text[from - 1] !== ";") from -= 1;
-    let to = index + length;
-    while (to < text.length && to - index < 300 && text[to] !== ";") to += 1;
-    return text.slice(from, to);
-  };
-  for (const file of sources) {
-    if (file.endsWith("/skills/code.ts") || notSkills.has(file)) continue;
-    const raw = read(file);
+  const allowUsed = new Set();
+  /** The "files" paths in one source file that nothing allows: outside code.ts, the listed paths and F6_ALLOW. */
+  const unlistedFilesPaths = (file, raw) => {
     const text = withoutComments(raw);
+    const rawLines = raw.split("\n");
+    const out = [];
     const lineOf = (index) => text.slice(0, index).split("\n").length;
     const report = (index) => {
       const line = lineOf(index);
-      const where = `${file}:${line}: ${raw.split("\n")[line - 1].trim().slice(0, 110)}`;
-      if (!strays.includes(where)) strays.push(where);
+      const lineText = rawLines[line - 1];
+      const allowed = F6_ALLOW.findIndex(([f, fragment]) => f === file && lineText.includes(fragment));
+      if (allowed !== -1) { allowUsed.add(allowed); return; }
+      const where = `${file}:${line}: ${lineText.trim().slice(0, 110)}`;
+      if (!out.includes(where)) out.push(where);
     };
     for (const pattern of [/SKILL_FILES_DIRNAME/g, /skillFilesDirOf\(/g]) {
       for (const m of text.matchAll(pattern)) {
-        const lineText = text.split("\n")[lineOf(m.index) - 1];
-        if (/^\s*(import\b|[A-Za-z_]+,?\s*$)/.test(lineText)) continue; // an import
+        if (/^\s*(import\b|[A-Za-z_]+,?\s*$)/.test(text.split("\n")[lineOf(m.index) - 1])) continue; // an import
         if (!inRegion(file, m.index)) report(m.index);
       }
     }
-    for (const m of text.matchAll(FILES_SEGMENT)) {
-      if (inRegion(file, m.index)) continue;
-      if (!/skill/i.test(statementAround(text, m.index, m[0].length))) { otherFilesPaths += 1; continue; }
-      report(m.index);
-    }
+    for (const m of text.matchAll(FILES_SEGMENT)) if (!inRegion(file, m.index)) report(m.index);
+    return out;
+  };
+  const strays = [];
+  for (const file of sources) {
+    if (file.endsWith("/skills/code.ts")) continue;
+    strays.push(...unlistedFilesPaths(file, read(file)));
   }
-  // In the skill modules, any "files" path at all outside the listed paths is a second path.
-  for (const file of [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/files-mirror.ts`, `${CORE}/skills/load-tool.ts`, `${CORE}/skills/prompt.ts`, "packages/mindstone-gateway/src/skill-files-sync.ts", "packages/mindstone-gateway/src/skill-tool.ts"]) {
-    const text = withoutComments(read(file));
-    for (const m of text.matchAll(/[`"'/]files[`"'/]/g)) {
-      if (inRegion(file, m.index)) continue;
-      const line = text.slice(0, m.index).split("\n").length;
-      const where = `${file}:${line}: ${read(file).split("\n")[line - 1].trim().slice(0, 110)}`;
-      if (!strays.includes(where)) strays.push(where);
-    }
-  }
-  check("F6 nothing outside the listed paths touches a skill's files folder", strays.length === 0, strays.join(" | "));
-  // Control: the scan does see other code's "files" paths (URL routes and the like), and leaves them be.
-  check("F6 control: other code's \"files\" paths are seen and not taken for skill files", otherFilesPaths > 0, `${otherFilesPaths}`);
+  const howToFix = "if this is a skill's files, call packages/mindstone-core/src/skills/code.ts (and list the path in F6's PATHS); if it is not a skill's files folder, add an F6_ALLOW entry in scripts/smoke-skill-files-core.mjs (file, a code fragment from the line, and the reason)";
+  check("F6 nothing outside the listed paths touches a skill's files folder", strays.length === 0, `${strays.length} unlisted "files" path(s): ${strays.join(" | ")}`);
+  if (strays.length > 0) console.log(`  ${howToFix}`);
+  const stale = F6_ALLOW.filter((_, i) => !allowUsed.has(i)).map(([f, fragment]) => `${f}: ${fragment}`);
+  check("F6 every allow-list entry still matches code", stale.length === 0, `stale entries widen the allow-list for nothing; remove them: ${stale.join(" | ")}`);
+  // Control: a new, unlisted "files" path that has nothing to do with skills still fails (the intended friction).
+  const control = unlistedFilesPaths("packages/mindstone-gateway/src/control-uploads.ts", 'import { readdirSync } from "node:fs";\nimport { join } from "node:path";\nexport function listUploads(dir: string): string[] {\n  return readdirSync(join(dir, "files"));\n}\n');
+  check("F6 control: a new non-skill \"files\" path fails until it has an allow-list entry", control.length === 1 && control[0].startsWith("packages/mindstone-gateway/src/control-uploads.ts:4:"), JSON.stringify(control));
   const ruleTokens = [/isSymbolicLink\(/, /\.nlink\b/, /O_NOFOLLOW/, /opendirSync\(/, /copyFileSync\(/, /cpSync\(/, /createReadStream\(/, /fstatSync\(/, /createHash\(/, /SKILL_FILES_LIMITS\.max(?!RequestBytes)/];
   const skillModules = [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/files-mirror.ts`, `${CORE}/skills/load-tool.ts`, `${CORE}/skills/prompt.ts`, "packages/mindstone-gateway/src/skill-files-sync.ts", "packages/mindstone-gateway/src/skill-tool.ts"];
   const copies = [];
