@@ -69,6 +69,8 @@
     "smoke:install-ports-mutation": "./scripts/smoke-install-ports-mutation.sh",
     "smoke:local-route": "./scripts/smoke-local-route.sh",
     "smoke:persona": "./scripts/smoke-persona.sh",
+    "smoke:agent-persona-delegation": "./scripts/smoke-agent-persona-delegation.sh",
+    "smoke:agent-persona-delegation-mutation": "./scripts/smoke-agent-persona-delegation-mutation.sh",
     "smoke:workflow": "./scripts/smoke-workflow.sh",
     "smoke:qa-skill": "./scripts/smoke-qa-skill.sh",
     "smoke:skill-disable": "./scripts/smoke-skill-disable.sh",

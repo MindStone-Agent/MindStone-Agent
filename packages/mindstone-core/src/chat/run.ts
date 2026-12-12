@@ -591,13 +591,14 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: input.source?.channel,
       sourceSubstrate: input.source?.substrate,
       messageText: [...entries].reverse().find((entry) => entry.role === "user")?.text,
     },
   });
-  // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
+  // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona > config rules/active.
   const personaResolution = input.route?.personaId
     ? loadRoutePersonaContextById({
         config: input.config,
@@ -612,6 +613,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : resolveRoutePersonaContext({
         config: input.config,
+        agentId: input.agentId,
         sessionKey: input.sessionKey,
         sourceChannel: input.source?.channel,
         sourceSubstrate: input.source?.substrate,
