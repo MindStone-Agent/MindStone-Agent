@@ -167,7 +167,11 @@ const overflowStats = capPiSessionManagerOnLoad(overflowManager, resolvePiSessio
 const overflowCompaction = overflowManager.byId.get('o-compact');
 if (!overflowCompaction) throw new Error(`#517: the compaction after an overflow recovery was dropped with its refused reply: ${JSON.stringify(overflowStats)}`);
 if (overflowCompaction.firstKeptEntryId !== 'o-compact') throw new Error(`#517: the compaction should keep from itself once the refused reply is dropped, got ${overflowCompaction.firstKeptEntryId}`);
-if (overflowManager.byId.has('o-err') || overflowManager.byId.has('o-edit')) throw new Error('#517: the refused reply and the context_edit aimed at it should be dropped');
+// What is loaded is byId.get() and fileEntries. byId.has() also answers for an id the cap dropped: it stays taken,
+// so no new entry reuses one (#521).
+const overflowLoaded = (id) => Boolean(overflowManager.byId.get(id)) || overflowManager.fileEntries.some((entry) => entry.id === id);
+if (overflowLoaded('o-err') || overflowLoaded('o-edit')) throw new Error('#517: the refused reply and the context_edit aimed at it should be dropped');
+if (!overflowManager.byId.has('o-err') || !overflowManager.byId.has('o-edit')) throw new Error('#521: the ids of the dropped refused reply and its context_edit should stay taken');
 if (overflowCompaction.parentId !== 'o3') throw new Error(`#517: the compaction should hang off the entry before the dropped ones, got ${overflowCompaction.parentId}`);
 // With a surviving entry between the refused reply and the compaction, it keeps from that entry.
 const overflowKeepManager = createFakeSessionManager([
