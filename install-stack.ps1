@@ -1151,17 +1151,59 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
                 [void](Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'rm', $entry.Name) -Capture)
             }
         }
-        if ($null -ne $S.RollbackEnvText -and [IO.File]::Exists($S.EnvFile)) { [IO.File]::WriteAllText($S.EnvFile, $S.RollbackEnvText, $Utf8NoBom) }
-        # The files the run downloaded: copied back in place (librechat.yaml is mounted into the running Console), or
-        # taken out when there was none before.
+        # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old
+        # one or the run's, never part of one (a full disk). A file that can't be put back doesn't stop the others; then
+        # the saved copies (.env's among them) are kept and named.
+        $failed = ''
+        if ($null -ne $S.RollbackEnvText -and [IO.File]::Exists($S.EnvFile)) {
+            try {
+                [IO.File]::WriteAllText("$($S.EnvFile).rollback", $S.RollbackEnvText, $Utf8NoBom)
+                Move-RollbackFile "$($S.EnvFile).rollback" $S.EnvFile
+            } catch {
+                try { [IO.File]::Delete("$($S.EnvFile).rollback") } catch { Write-Verbose 'The partial copy could not be removed.' }
+                $failed += ' .env'
+            }
+        }
         if ($S.RollbackFilesDir -and $S.InstallDir) {
             foreach ($file in $RollbackFiles) {
                 $kept = [IO.Path]::Combine($S.RollbackFilesDir, $file)
                 $target = [IO.Path]::Combine($S.InstallDir, $file)
-                if ([IO.File]::Exists($kept)) { [IO.File]::Copy($kept, $target, $true) } elseif ([IO.File]::Exists($target)) { [IO.File]::Delete($target) }
+                try {
+                    if ([IO.File]::Exists($kept)) {
+                        [IO.File]::Copy($kept, "$target.rollback", $true)
+                        Move-RollbackFile "$target.rollback" $target
+                    } elseif ([IO.File]::Exists($target)) {
+                        [IO.File]::Delete($target)
+                    }
+                } catch {
+                    try { [IO.File]::Delete("$target.rollback") } catch { Write-Verbose 'The partial copy could not be removed.' }
+                    $failed += " $file"
+                }
             }
         }
-        Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run."
+        if ($failed) {
+            Write-Host '[MindStone install error] ' -ForegroundColor Red -NoNewline
+            Write-Host "Nothing was stopped or started, but$failed couldn't be put back: the copies from before this run are in $($S.RollbackFilesDir). Copy them into $($S.InstallDir) before the next docker compose up or Console restart."
+            # Kept: the finally removes the folder only while this names it.
+            $S.RollbackFilesDir = ''
+        } else {
+            Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run."
+        }
+    }
+
+    # Renames a rollback copy over its target. A target Docker Desktop holds open (librechat.yaml, shared with the
+    # running Console) can't be replaced: it is then written in place from the complete copy, as Save-Download does.
+    function Move-RollbackFile([string]$Copy, [string]$Target) {
+        if ([IO.File]::Exists($Target)) {
+            try {
+                [IO.File]::Replace($Copy, $Target, [NullString]::Value)
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                [IO.File]::WriteAllBytes($Target, [IO.File]::ReadAllBytes($Copy))
+                [IO.File]::Delete($Copy)
+            }
+        } else {
+            [IO.File]::Move($Copy, $Target)
+        }
     }
 
     # =========================================================================
@@ -1742,6 +1784,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # The files below as they were, for a rollback (Undo-RefusedBuild).
         $S.RollbackFilesDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), "mindstone-install-files.$(Get-RandomHex 6)")
         [void][IO.Directory]::CreateDirectory($S.RollbackFilesDir)
+        # .env as it was too, so a copy is kept if it can't be put back.
+        [IO.File]::WriteAllText([IO.Path]::Combine($S.RollbackFilesDir, '.env'), $S.RollbackEnvText, $Utf8NoBom)
         foreach ($keptFile in $RollbackFiles) {
             $source = [IO.Path]::Combine($S.InstallDir, $keptFile)
             if ([IO.File]::Exists($source)) { [IO.File]::Copy($source, [IO.Path]::Combine($S.RollbackFilesDir, $keptFile), $true) }

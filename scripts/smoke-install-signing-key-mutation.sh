@@ -37,6 +37,8 @@
 #   S2  a service Compose names no image for left out           F1  compose.yml and librechat.yaml not put back
 #   R6  NO_SIGNER matched anywhere in a line                     X7  a gateway check that can't run taken as a verifier
 #   X13 .env not put back when it was empty before the run
+#   C1  the copy-back written in place (a failure leaves part of a file)
+#   C2  the copy-back stops at the first file that fails     C3  the saved copies deleted after a failure
 #   N1  the entrypoint's empty items dropped (a lone comma read as no key)
 #   E1  the entrypoint's canonical base64 check removed
 set -euo pipefail
@@ -227,9 +229,6 @@ installer_mutant G3 verifier '  if [[ "${gateway_built}" == "yes" ]]; then
     derived=' '  if [[ "${gateway_verifies}" == "yes" ]]; then
     derived='
 installer_mutant RB1 rollback '      docker tag "${id}" "${name}" >/dev/null 2>&1 ||' '      : "${id}" "${name}" ||'
-installer_mutant RB2 rollback '    if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '"'"'%s\n'"'"' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}"; else : >"${ENV_FILE}"; fi
-' '    :
-'
 entrypoint_mutant N1 entry '  const entries = consoleKeysVar === "" ? [] : consoleKeysVar.split(",").map((entry) => entry.trim());' '  const entries = consoleKeysVar.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");'
 entrypoint_mutant E1 entry '    return raw.length === 32 && raw.toString("base64") === match[1];' '    return raw.length === 32;'
 installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
@@ -270,13 +269,23 @@ installer_mutant R6 stop '    elif grep -qx "NO_SIGNER" <<<"${derived}"; then' '
 installer_mutant X7 unchecked '  else gateway_built=unchecked
 ' '  else gateway_built=yes
 '
-installer_mutant X13 unchecked 'else : >"${ENV_FILE}"; fi' 'else :; fi'
+installer_mutant RB2 rollback '    if (umask 077; if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '"'"'%s\n'"'"' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
+    else rm -f "${ENV_FILE}.rollback"; failed+=" .env"; fi
+' '    :
+'
+installer_mutant X13 unchecked 'else : >"${ENV_FILE}.rollback"; fi)' 'else :; fi)'
+installer_mutant C1 copyback '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :' '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; then :'
+installer_mutant C2 copyback '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi' '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; break; fi'
+installer_mutant C3 copyback '    # Kept: on_exit_rollback removes the folder only while this names it.
+    ROLLBACK_FILES_DIR=""
+' '    :
+'
 readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);' 'const keys = [];'
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=50
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=53
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

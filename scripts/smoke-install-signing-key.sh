@@ -21,6 +21,7 @@
 #   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
 #             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
 #   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
+#   (copyback): a file that can't be put back leaves no part-written file, doesn't stop the rest, and its copies are kept
 #   (stop) (unchecked): a half-failed build, a crash, an interrupt, a gateway check that can't run: all put back
 #   (clone) (fork) (verifier) (flag) (rollback): a cloned Console checked before anything is written; a git-URL Console
 #             and the gateway image checked after the build; a refusal after the build puts back the stack's images
@@ -89,11 +90,11 @@ IMAGE_IDS="${TMP_DIR}/image-ids"; : >"${IMAGE_IDS}"
 CONFIG_IMAGES_EMPTY="${TMP_DIR}/config-images-empty"; BUILD_HALF_FAIL="${TMP_DIR}/build-half-fail"
 CRASH_AFTER_BUILD="${TMP_DIR}/crash-after-build"; MKTEMP_FAIL_GATEWAY_ENV="${TMP_DIR}/mktemp-fail-gateway-env"
 GATEWAY_CHECK_FAIL="${TMP_DIR}/gateway-check-fail"; INT_AT_CHECK="${TMP_DIR}/int-at-check"
-INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"
+INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"; CP_FAIL_LIBRECHAT="${TMP_DIR}/cp-fail-librechat"
 OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
 export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
-export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD
+export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD CP_FAIL_LIBRECHAT
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "curl $*" >>"${CALLS}"
@@ -230,6 +231,14 @@ esac
 exit 0
 EOF
 for tool in launchctl systemctl loginctl; do printf '#!/usr/bin/env bash\nexit 1\n' >"${STUB}/${tool}"; done
+# cp: the real one, except that with CP_FAIL_LIBRECHAT the rollback's copy of librechat.yaml fails part-way, as on a
+# full disk: the target gets 5 bytes and cp exits 1.
+REAL_CP="$(command -v cp)"
+cat >"${STUB}/cp" <<EOF
+#!/usr/bin/env bash
+if [[ -e "\${CP_FAIL_LIBRECHAT}" && "\${1:-}" == */mindstone-install-files.*/librechat.yaml ]]; then printf 'versi' >"\${2}"; echo "cp: No space left on device" >&2; exit 1; fi
+exec "${REAL_CP}" "\$@"
+EOF
 # mktemp: the real one, except that it fails for gateway.env once MKTEMP_FAIL_GATEWAY_ENV exists (a full disk).
 REAL_MKTEMP="$(command -v mktemp)"
 cat >"${STUB}/mktemp" <<EOF
@@ -586,9 +595,9 @@ grep -v '^MINDSTONE_BUILD_CONTEXT=' "${GW}/.env" >"${GW}/.env.tmp"; cat "${GW}/.
 echo "== (stop) a run that stops between the start of the build and the stack's start =="
 files_digest() { local f; for f in compose.yml librechat.yaml console.env.example; do if [[ -f "$1/${f}" ]]; then shasum -a 256 <"$1/${f}"; else echo none; fi; done | shasum -a 256; }
 state_of() { printf '%s|%s|%s|%s' "$(images_of "$2")" "$(digest "$1/.env")" "$(digest "$1/gateway.env")" "$(files_digest "$1")"; }
-# The run's downloads differ from the stack's: a Console tree with another librechat.yaml, and compose.yml changed
-# upstream. Each run also asks for another Console port.
-CON_ALT="${TMP_DIR}/console-alt"; mkdir -p "${CON_ALT}"; cp -R "${CON_NEW}/." "${CON_ALT}/"; printf '# changed\n' >>"${CON_ALT}/mindstone/librechat.yaml"
+# The run's downloads differ from the stack's: a Console tree with another librechat.yaml and console.env.example, and
+# compose.yml changed upstream. Each run also asks for another Console port.
+CON_ALT="${TMP_DIR}/console-alt"; mkdir -p "${CON_ALT}"; cp -R "${CON_NEW}/." "${CON_ALT}/"; printf '# changed\n' >>"${CON_ALT}/mindstone/librechat.yaml"; printf '# changed\n' >>"${CON_ALT}/mindstone/.env.example"
 cp "${GH}/${NEW_SHA}/deploy/docker/compose.yml" "${TMP_DIR}/compose-upstream.yml"; printf '# changed upstream\n' >>"${GH}/${NEW_SHA}/deploy/docker/compose.yml"
 GW_ARGS=(--ref "${NEW_SHA}" --console-source "${CON_ALT}" --console-port "${OTHER_PORT}")
 state_before="$(state_of "${GW}" gwimgproj)"
@@ -611,6 +620,19 @@ touch "${DERIVE_ODD}"
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
 rm -f "${DERIVE_ODD}"
 check "(stop) a derive line that only contains NO_SIGNER isn't the answer: refused as an unreadable key, put back" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* && "${out}" != *"enforcement stays off"* && "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+# A copy-back that fails part-way (a full disk on librechat.yaml).
+file_sum() { if [[ -f "$1" ]]; then shasum -a 256 <"$1"; else echo none; fi; }
+cp "${GW}/librechat.yaml" "${TMP_DIR}/librechat-before.yaml"
+lib_before="$(file_sum "${GW}/librechat.yaml")"; compose_before="$(file_sum "${GW}/compose.yml")"
+example_before="$(file_sum "${GW}/console.env.example")"; env_before="$(digest "${GW}/.env")"
+touch "${CP_FAIL_LIBRECHAT}" "${BUILD_HALF_FAIL}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${CP_FAIL_LIBRECHAT}" "${BUILD_HALF_FAIL}"
+kept_dir="$(sed -n 's/.*the copies from before this run are in \([^ ]*\)\. Copy them.*/\1/p' <<<"${out}" | head -n 1)"
+check "(copyback) a copy-back that fails part-way: librechat.yaml whole (the run's, never part of one); compose.yml, console.env.example and .env still put back" '[[ "${rc}" != 0 ]] && { cmp -s "${GW}/librechat.yaml" "${CON_ALT}/mindstone/librechat.yaml" || [[ "$(file_sum "${GW}/librechat.yaml")" == "${lib_before}" ]]; } && [[ "$(file_sum "${GW}/compose.yml")" == "${compose_before}" && "$(file_sum "${GW}/console.env.example")" == "${example_before}" && "$(digest "${GW}/.env")" == "${env_before}" && ! -e "${GW}/librechat.yaml.rollback" ]]'
+check "(copyback) and the saved copies are kept and named, with the file that failed" '[[ "${out}" == *"but librechat.yaml couldn'"'"'t be put back: the copies from before this run are in "* && -n "${kept_dir}" && -d "${kept_dir}" && -f "${kept_dir}/.env" ]] && cmp -s "${kept_dir}/librechat.yaml" "${TMP_DIR}/librechat-before.yaml"'
+[[ -z "${kept_dir}" || ! -d "${kept_dir}" ]] || rm -rf "${kept_dir}"
+cp "${TMP_DIR}/librechat-before.yaml" "${GW}/librechat.yaml"
 # The gateway image check can't run (X7): never counted as a verifier.
 printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
 touch "${GATEWAY_CHECK_FAIL}"

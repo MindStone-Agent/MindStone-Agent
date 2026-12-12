@@ -129,18 +129,31 @@ rollback_refused_build() {
       docker image rm "${name}" >/dev/null 2>&1 || true
     fi
   done <<<"${ROLLBACK_IMAGES}"
+  # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old one or
+  # the run's, never part of one (a full disk). A file that can't be put back doesn't stop the others; then the saved
+  # copies (.env's among them) are kept and named.
+  local file failed=""
   if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" ]]; then
-    if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}"; else : >"${ENV_FILE}"; fi
+    if (umask 077; if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
+    else rm -f "${ENV_FILE}.rollback"; failed+=" .env"; fi
   fi
-  # The files the run downloaded: copied back in place (librechat.yaml is mounted into the running Console), or taken
-  # out when there was none before.
-  local file
   if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then
     for file in "${ROLLBACK_FILES[@]}"; do
-      if [[ -f "${ROLLBACK_FILES_DIR}/${file}" ]]; then cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; else rm -f "${INSTALL_DIR}/${file}"; fi
+      if [[ -f "${ROLLBACK_FILES_DIR}/${file}" ]]; then
+        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :
+        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi
+      else
+        rm -f "${INSTALL_DIR}/${file}" || failed+=" ${file}"
+      fi
     done
   fi
-  printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
+  if [[ -n "${failed}" ]]; then
+    printf '\033[31m[MindStone install error]\033[0m %s\n' "Nothing was stopped or started, but${failed} couldn't be put back: the copies from before this run are in ${ROLLBACK_FILES_DIR:-(none)}. Copy them into ${INSTALL_DIR:-the install folder} before the next docker compose up or Console restart." >&2
+    # Kept: on_exit_rollback removes the folder only while this names it.
+    ROLLBACK_FILES_DIR=""
+  else
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
+  fi
 }
 # Armed means the build has started and the stack hasn't: however the run ends (a crash under set -e or set -u, an
 # interrupt, a kill), the rollback runs. Decided by ROLLBACK_ARMED, never by $?: bash 3.2 gives an EXIT trap status 0
@@ -1255,6 +1268,8 @@ MSG
   log "Getting the stack's files..."
   # The files below as they were, for a rollback (rollback_refused_build).
   ROLLBACK_FILES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-files.XXXXXX")"
+  # .env as it was too, so a copy is kept if it can't be put back.
+  if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ROLLBACK_FILES_DIR}/.env"; else : >"${ROLLBACK_FILES_DIR}/.env"; fi
   local kept_file
   for kept_file in "${ROLLBACK_FILES[@]}"; do
     [[ ! -f "${INSTALL_DIR}/${kept_file}" ]] || cp -p "${INSTALL_DIR}/${kept_file}" "${ROLLBACK_FILES_DIR}/${kept_file}"
