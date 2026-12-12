@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { AgentPathsError, defaultAgentPaths, tryPathsForAgent } from "../paths/agent.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { buildPromptWindow } from "../context/index.js";
 import type { MindStoneConfig } from "../config/index.js";
 import { loadMindStoneIdentity } from "../identity/index.js";
@@ -62,7 +64,7 @@ import {
   type TranscriptEntry,
   type TranscriptSource,
 } from "../transcript/index.js";
-import { applyActionProposalDiscipline, lastPersonaProposalFeedback } from "../channels/approval.js";
+import { applyActionProposalDiscipline, lastPersonaProposalFeedback, lastSkillProposalFeedback } from "../channels/approval.js";
 import { skillsDirFromConfig } from "../skills/artifacts.js";
 
 export type MindStoneRunnerStreamTranscriptOptions = {
@@ -394,6 +396,7 @@ function runnerStreamEventMetadata(event: AgentRunStreamEvent): Record<string, u
 }
 
 function appendRunnerStreamTranscriptEvents(input: {
+  paths: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   runId: string;
@@ -415,7 +418,7 @@ function appendRunnerStreamTranscriptEvents(input: {
     runId: input.runId,
     source: input.source,
     metadata: runnerStreamEventMetadata(event),
-  }));
+  }, { paths: input.paths }));
 }
 
 function loadRouteIdentityContext(input: { agentId: string; config?: MindStoneConfig; configPath?: string }) {
@@ -433,6 +436,7 @@ function loadRouteIdentityContext(input: { agentId: string; config?: MindStoneCo
 }
 
 function appendPromptWindowEvents(input: {
+  paths: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   runId: string;
@@ -449,7 +453,7 @@ function appendPromptWindowEvents(input: {
       runId: input.runId,
       source: input.source,
       metadata: input.route.promptWindow.pruneEvent,
-    }));
+    }, { paths: input.paths }));
   }
   if (input.route.promptWindow.autoCompactEvent) {
     const event = input.route.promptWindow.autoCompactEvent;
@@ -463,12 +467,18 @@ function appendPromptWindowEvents(input: {
       runId: input.runId,
       source: input.source,
       metadata: event,
-    }));
+    }, { paths: input.paths }));
   }
   return events;
 }
 
 export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promise<MindStoneChatTurnResult> {
+  // The core chat turn (the terminal's, and the in-process App Engine API's) runs in the default store only (#391). A
+  // User agent's id is refused before anything is read or written: this turn doesn't take an agent store yet.
+  const resolved = tryPathsForAgent(input.agentId, { config: input.config });
+  if (!resolved.ok) throw resolved.error;
+  if (resolved.paths.store === "user") throw new AgentPathsError("not_allowed", input.agentId);
+  const paths = defaultAgentPaths();
   const message = input.message.trim();
   if (!message) throw new Error("chat message is required");
 
@@ -591,13 +601,14 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: input.source?.channel,
       sourceSubstrate: input.source?.substrate,
       messageText: [...entries].reverse().find((entry) => entry.role === "user")?.text,
     },
   });
-  // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
+  // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona > config rules/active.
   const personaResolution = input.route?.personaId
     ? loadRoutePersonaContextById({
         config: input.config,
@@ -612,6 +623,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : resolveRoutePersonaContext({
         config: input.config,
+        agentId: input.agentId,
         sessionKey: input.sessionKey,
         sourceChannel: input.source?.channel,
         sourceSubstrate: input.source?.substrate,
@@ -688,6 +700,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
           // An App Engine run that isn't the owner's never gets the owner's chats,
           // even when its recall scope comes out empty (#106 review).
           excludeOwnerTranscripts: !ownerContext,
+          paths,
         },
         invariants: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
@@ -703,7 +716,8 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         },
         // Installed skills, and how to propose one (#104): the owner's turns only. In full: a CLI chat runs no
         // gateway tools, so it has no skill_load to load a catalog's skills with (#342 item 5).
-        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false },
+        // What happened to the skill proposal in the agent's last reply (#448), as on the gateway.
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false, lastProposalFeedback: ownerContext ? lastSkillProposalFeedback(entries) : undefined },
         signal: input.signal,
         // With classification on, the Pi provider's last check on the model it actually resolved.
         metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,
@@ -809,6 +823,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   }
 
   events.push(...appendPromptWindowEvents({
+    paths,
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     runId,
@@ -885,6 +900,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   }
 
   const runnerStreamTranscriptEvents = appendRunnerStreamTranscriptEvents({
+    paths,
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     runId,

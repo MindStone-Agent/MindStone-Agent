@@ -144,6 +144,40 @@ export function resolveTurnComponents(params: {
   };
 }
 
+/** A list capped by another; an absent list means "everything" on either side. */
+function capList(own: string[] | undefined, cap: string[] | undefined): string[] | undefined {
+  if (!cap) return own;
+  if (!own) return [...cap];
+  return own.filter((id) => cap.includes(id));
+}
+
+/**
+ * A delegated child's components when its agent has a persona of its own (#534): that
+ * persona's skills and knowledge bases, never more than the asking turn had.
+ * - Skills and global KBs: the child persona's list narrowed to the parent's (absent: everything).
+ * - A workflow step's KB list on the parent turn narrows the child too.
+ * - Private KBs: only when the parent turn searched the same persona's private KBs; another
+ *   persona's private KBs are never reachable from the parent turn, so the child gets none.
+ * - A child persona that failed to load gets nothing (as resolveTurnComponents gives it).
+ */
+export function capTurnComponents(own: MindStoneTurnComponents, parent: MindStoneTurnComponents): MindStoneTurnComponents {
+  if (own.loadFailed) return own;
+  const skills = capList(own.skills, parent.skills);
+  const globalKnowledgebases = capList(own.globalKnowledgebases, parent.globalKnowledgebases);
+  const privateKnowledgebases = own.privateKnowledgebases
+    && parent.privateKnowledgebases?.personaId === own.privateKnowledgebases.personaId
+    && parent.privateKnowledgebases.dir === own.privateKnowledgebases.dir
+    ? own.privateKnowledgebases
+    : undefined;
+  return {
+    ...(own.personaId ? { personaId: own.personaId } : {}),
+    ...(skills ? { skills } : {}),
+    ...(globalKnowledgebases ? { globalKnowledgebases } : {}),
+    ...(parent.stepKnowledgebases ? { stepKnowledgebases: [...parent.stepKnowledgebases] } : {}),
+    ...(privateKnowledgebases ? { privateKnowledgebases } : {}),
+  };
+}
+
 /**
  * The workflow decision that applies to the answering persona. A persona
  * named by the request answers even when a workflow step routed elsewhere;

@@ -5,7 +5,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import { makeTerminalPrompter } from "./terminal-prompter.js";
-import { piLoginInteraction, providerLoginRuntime } from "./pi-login.js";
+import { setupProviderAuth } from "./provider-auth.js";
 import { createInterface } from "node:readline/promises";
 import {
   classificationPiResourceOverrides,
@@ -79,6 +79,8 @@ import {
   runMindStoneConfigWizard,
   runMindStoneOnboardingWizard,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   synthesizeMindStoneIdentityActivation,
   type AgentRunner,
   type MindStoneConfig,
@@ -95,13 +97,16 @@ import {
   type MindStoneDoctorReport,
   type MindStoneModelInfo,
   type MindStoneConfigWizardSection,
-  type MindStoneProviderAuthSetupRequest,
   type MindStoneProviderInfo,
   type MindStonePrompter,
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
   ollamaDecisionSetupOptions,
   DECISION_PROBE_TIMEOUT_MS,
+  ANTHROPIC_SIGN_IN_AS_KEY_WARNING,
+  ANTHROPIC_SIGN_IN_WARNING,
+  anthropicSignInStored,
+  anthropicSignInTokenStoredAsKey,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -124,8 +129,8 @@ function usage(): string {
     "                         Configure MindStone-Agent runtime settings or one section",
     "  mindstone onboard      First-run onboarding with risk notice, config, and identity/user scaffold",
     "  mindstone reset        Reset the isolated local runtime after typed destructive confirmation",
-    "  mindstone auth login <provider> [--dry-run]",
-    "                         Connect a subscription/OAuth provider through MindStone's isolated auth flow",
+    "  mindstone auth login openai-codex [--dry-run]",
+    "                         Sign in with a ChatGPT Plus/Pro plan through MindStone's isolated auth flow",
     "  mindstone gateway [status|run|start|stop|restart|logs|install|uninstall]",
     "                         Manage the local MindStone Gateway process/service",
     "  mindstone identity activate [--agent ID] [--dry-run] [--force] [--yes] [--json]",
@@ -187,87 +192,12 @@ async function discoverPiModels(): Promise<{ models: MindStoneModelInfo[]; provi
 }
 
 
-function openAuthUrl(url: string): boolean {
-  if (!url) return false;
-  try {
-    const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-    const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-    const child = spawn(command, args, { detached: true, stdio: "ignore" });
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function runProviderOAuthLogin(prompter: MindStonePrompter, providerId: string): Promise<string> {
-  if (!input.isTTY || !output.isTTY) {
-    throw new Error("Provider OAuth login requires an interactive terminal. For automated setup, use env-var or API-key auth.");
-  }
-
-  const paths = runtimePathsFromEnv();
-  const authPath = join(paths.piAgentDir, "auth.json");
-  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
-
-  // Under the gateway's provider key source policy (GHSA-95v5-rhf2-g45c), like every other Pi runtime.
-  const runtime = await providerLoginRuntime(paths.root, paths.piAgentDir);
-
-  await prompter.note(
-    [
-      `MindStone will connect ${providerId} now using the embedded Pi OAuth provider.`,
-      `Credential target: ${authPath}`,
-      "This does not use your global Pi auth file.",
-    ].join("\n"),
-    "Connect account",
-  );
-
-  await runtime.login(providerId, "oauth", piLoginInteraction(prompter, { write: (text) => output.write(text), openUrl: openAuthUrl }));
-
-  return `Connected ${providerId}. Credentials saved in isolated auth file: ${authPath}`;
-}
-
-async function setupProviderAuth(
-  prompter: MindStonePrompter,
-  request: MindStoneProviderAuthSetupRequest,
-  options: { dryRun?: boolean } = {},
-): Promise<string | undefined> {
-  const paths = runtimePathsFromEnv();
-  const authPath = join(paths.piAgentDir, "auth.json");
-
-  if (request.mode === "login") {
-    if (options.dryRun) {
-      return [
-        `MindStone would start embedded subscription/OAuth login for ${request.providerId}.`,
-        `Credential target: ${authPath}`,
-        "Global Pi auth is not used.",
-      ].join("\n");
-    }
-    return runProviderOAuthLogin(prompter, request.providerId);
-  }
-
-  if (options.dryRun) {
-    return request.mode === "env"
-      ? `MindStone would store ${request.providerId} auth reference in isolated auth.json: $${request.envVar}`
-      : `MindStone would store ${request.providerId} API key in isolated auth.json.`;
-  }
-
-  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
-  const existing = existsSync(authPath) ? JSON.parse(readFileSync(authPath, "utf-8")) as Record<string, unknown> : {};
-  existing[request.providerId] = request.mode === "env"
-    ? { type: "api_key", key: `$${request.envVar}` }
-    : { type: "api_key", key: request.apiKey };
-  writeFileSync(authPath, `${JSON.stringify(existing, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
-  return request.mode === "env"
-    ? `Stored ${request.providerId} auth reference in isolated auth.json: $${request.envVar}`
-    : `Stored ${request.providerId} API key in isolated auth.json.`;
-}
-
 function printJson(value: unknown): void {
   output.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
 function printMemoryStatus(options: { json?: boolean } = {}): void {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const stats = getSqliteMemoryIndexStats(paths);
   // For the configured embedding model: how many chunks it refused MEMORY_EMBED_SKIP_AFTER times, skipped
   // for now and found by their words (#170). Left out when no model is configured.
@@ -343,7 +273,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     return;
   }
   if (subcommand === "backfill") {
-    const paths = runtimePathsFromEnv();
+    const paths = pathsForAgent(DEFAULT_AGENT_ID);
     const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
     if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
     const embed = argv.includes("--embed");
@@ -396,7 +326,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
   }
   if (subcommand === "rebuild") {
     // The index is rebuilt from the permanent record: memory files and transcripts (#317).
-    const paths = runtimePathsFromEnv();
+    const paths = pathsForAgent(DEFAULT_AGENT_ID);
     const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
     if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
     const result = await rebuildSqliteMemoryIndex({ config: loaded.config, paths });
@@ -423,7 +353,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     return;
   }
   if (subcommand === "maintain") {
-    const paths = runtimePathsFromEnv();
+    const paths = pathsForAgent(DEFAULT_AGENT_ID);
     const result = maintainSqliteMemoryIndex({
       paths,
       dryRun: argv.includes("--dry-run"),
@@ -519,7 +449,7 @@ async function ensureChatRoutingConfigured(argv: string[], loaded: ReturnType<ty
 
 function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["config"]): MockMindStoneProvider | PiMindStoneProvider | PiSessionMindStoneProvider {
   const mode = config?.routing?.mode ?? "placeholder";
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   if (mode === "mock") return new MockMindStoneProvider(config?.routing?.mock);
   if (mode === "pi-session") {
     return new PiSessionMindStoneProvider({
@@ -558,7 +488,7 @@ function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["con
 function resolveChatRunner(config: ReturnType<typeof loadMindStoneConfig>["config"], provider: MockMindStoneProvider | PiMindStoneProvider | PiSessionMindStoneProvider): AgentRunner | undefined {
   if (config?.routing?.mode !== "pi-session") return undefined;
   void provider;
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   return new PiSessionAgentRunner({
     projectRoot: paths.root,
     agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
@@ -685,7 +615,7 @@ async function runResetCommand(argv: string[]): Promise<void> {
     return;
   }
 
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const root = resolve(paths.root);
   const runtimeDir = resolve(paths.runtimeDir);
   const dryRun = hasOption(argv, "--dry-run");
@@ -749,7 +679,7 @@ async function runResetCommand(argv: string[]): Promise<void> {
 }
 
 async function runChatCommand(argv: string[]): Promise<void> {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   let loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
   if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
   const once = optionValue(argv, "--once") ?? optionValue(argv, "--message");
@@ -827,7 +757,7 @@ function printChannels(json = false): void {
 }
 
 function printStatus(json = false): void {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const configPath = resolveConfigPath();
   const loaded = loadMindStoneConfig(configPath);
   const handoff = getCurrentHandoffStatus(paths);
@@ -1364,7 +1294,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
       draft: skills.filter((skill) => skill.source === "draft" && !skill.error).length,
     };
     const sessionKey = resolveConfiguredSessionKey(skillConfig, { agentId: skillConfig.routing?.defaultAgentId ?? "default" });
-    const personaResolution = resolveMindStonePersona({ config: skillConfig, sessionKey });
+    const personaResolution = resolveMindStonePersona({ config: skillConfig, agentId: skillConfig.routing?.defaultAgentId ?? "default", sessionKey });
     let personaRefs: { personaId: string; skills: Array<{ id: string; status: string }>; knowledgebases: Array<{ id: string; status: string }> } | undefined;
     if (personaResolution) {
       const persona = loadMindStonePersona(personasDirFromConfig(skillConfig, skillPaths), personaResolution.personaId);
@@ -1728,13 +1658,13 @@ async function runAuthCommand(argv: string[]): Promise<void> {
         gold("🔶 MindStone auth"),
         "",
         "Usage:",
-        "  mindstone auth login <provider> [--dry-run]",
+        "  mindstone auth login openai-codex [--dry-run]",
         "",
-        "Examples:",
+        "Example:",
         "  mindstone auth login openai-codex",
-        "  mindstone auth login anthropic",
         "",
         "Notes:",
+        "  Only ChatGPT Plus/Pro sign-in (openai-codex) is offered. For other providers, use an API key.",
         "  Credentials are stored in MindStone-Agent's isolated .runtime/pi-agent/auth.json.",
         "  Global Pi auth is not used.",
       ].join("\n"),
@@ -1802,7 +1732,7 @@ async function runPersonaCommand(argv: string[]): Promise<void> {
 
   if (sub === "status") {
     const sessionKey = resolveConfiguredSessionKey(config, { agentId: config.routing?.defaultAgentId ?? "default" });
-    const resolution = resolveMindStonePersona({ config, sessionKey });
+    const resolution = resolveMindStonePersona({ config, agentId: config.routing?.defaultAgentId ?? "default", sessionKey });
     const active = resolution ? loadMindStonePersona(personasDir, resolution.personaId) : undefined;
     emit(
       {
@@ -2099,7 +2029,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
     const cliConfig = loadMindStoneConfig(cliConfigPath).config;
     const result = approveProposedAction(store, check, {
       decidedBy: process.env.USER ?? "cli",
-      memoryDir: runtimePathsFromEnv().memoryDir,
+      memoryDir: pathsForAgent(DEFAULT_AGENT_ID).memoryDir,
       skillsDir: skillsDirFromConfig(cliConfig, runtimePathsFromEnv()),
       force: hasOption(argv, "--force"),
       onDecision: appendApprovalAuditEvent,
@@ -2149,7 +2079,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
       // Searchable by its words now (#317); a running gateway embeds it with its next update.
       if (cliConfig?.memory?.vectorStore === "sqlite-vec") {
         try {
-          indexSqliteMemorySources({ config: cliConfig });
+          indexSqliteMemorySources({ config: cliConfig, paths: pathsForAgent(DEFAULT_AGENT_ID) });
         } catch (error) {
           output.write(`It is indexed with the next turn (indexing it now failed: ${error instanceof Error ? error.message : String(error)}).\n`);
         }
@@ -2229,6 +2159,18 @@ async function runCalendarCommand(argv: string[]): Promise<void> {
   }
 }
 
+/**
+ * A Claude subscription sign-in stored before #497 keeps working until it is
+ * replaced; the CLI says so on start (stderr, so `chat --once` output is unchanged).
+ */
+function warnStoredAnthropicSignIn(): void {
+  const paths = runtimePathsFromEnv();
+  const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+  const agentDir = resolve(paths.root, loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+  if (anthropicSignInStored(agentDir)) process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_WARNING}\n`);
+  if (anthropicSignInTokenStoredAsKey(agentDir)) process.stderr.write(`WARNING: ${ANTHROPIC_SIGN_IN_AS_KEY_WARNING}\n`);
+}
+
 async function main(): Promise<void> {
   const command = parseCommand(process.argv);
   if (command === "help") {
@@ -2288,6 +2230,7 @@ async function main(): Promise<void> {
     await runGatewayCommand(process.argv);
     return;
   }
+  if (command === "chat" || command === "tui") warnStoredAnthropicSignIn();
   if (command === "chat") {
     await runChatCommand(process.argv);
     return;

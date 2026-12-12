@@ -574,7 +574,7 @@ export function approveProposedAction(
     // behind and an approval never exists without its files (#105).
     if (!options.personasDir) throw new ApprovalActionError("approving a persona needs the personas directory", "no_personas_dir", 422);
     const personaId = action.persona.id;
-    // An id the config already uses (active, a route rule, a workflow step)
+    // An id the config already uses (active, a route rule, an agent's own persona, a workflow step)
     // would answer as soon as it's saved, with no switch (#105 review).
     if (!options.referencedPersonaIds) throw new ApprovalActionError("approving a persona needs the persona ids the config uses", "no_persona_references", 422);
     if (options.referencedPersonaIds.has(personaId.toLowerCase())) {

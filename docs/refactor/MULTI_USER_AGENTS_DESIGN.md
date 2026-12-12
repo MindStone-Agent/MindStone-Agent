@@ -371,8 +371,39 @@ Each agent gets a folder, `<dataDir>/agents/<agentId>/`, holding:
 - `memory-weights/state.json` and `logs/memory-weights.jsonl`;
 - `USER.md` and `IDENTITY.md`.
 
-Transcripts go under `<transcriptDir>/agents/<agentId>/`, and Pi sessions under
-`<piSessionDir>/agents/<agentId>/`. The agent's sandbox workspace is in section 8.
+Transcripts go under `<dataDir>/agents/<agentId>/transcripts/`, and Pi sessions under
+`<dataDir>/agents/<agentId>/pi-sessions/`. The agent's sandbox workspace is in section 8.
+
+**One root per User agent (amended in #391's first slice).** Everything a User's agent keeps is
+under `<dataDir>/agents/<agentId>/`: memory, journals, LOG.md, vectors, transcripts (with the
+handoff), Pi sessions, weights and their log, the recall-usage log, working notes, plans, the agent-saves ledger,
+files out, the Console's conversation paths, the classification sidecar and the Documents KB. The
+`MINDSTONE_AGENT_*` and `PI_CODING_AGENT_SESSION_DIR` settings and the config's `memory.files`
+and `knowledgebases.dir` settings apply to the default store only. Earlier drafts put transcripts
+and Pi sessions under their own override folders; one root is one place to confine and check, a
+smaller surface for the isolation tests. The cost: an install that keeps transcripts or Pi
+sessions on a separate volume through those settings gets a User agent's under `<dataDir>`
+(a known limit until #394).
+
+**The default store.** `default`, every configured agent and any id without the `ua-` prefix keep
+today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `^ua-[a-z0-9]+$`,
+is listed in `<dataDir>/agents/index.json` and `multiUser.enabled` is on; any other `ua-` id is
+refused (a typed error, never the default store). So is a listed id whose folder isn't itself:
+when the store is resolved, `<dataDir>/agents/<id>` must be exactly that folder inside
+`<dataDir>/agents` (links followed, compared in the case it has on disk), and each top-level store
+entry inside it (the store's folders and LOG.md) that exists must be that entry, not a link. Links
+below the top level aren't checked, nor is a link planted after the check: both need write access to
+the host's data folder, which is the trust boundary (opening files without following links is
+MSA-2's). A
+`config.agents` key (or `routing.defaultAgentId`) that already starts with `ua-`, in any case, keeps working while
+`multiUser.enabled` is off; a new one can't be saved. The core chat turn (the terminal's, and the
+in-process App Engine API) is default-store only for now and refuses a User agent's id. Every gateway
+entry point resolves the store once and
+uses it for the message it stores and for the turn.
+
+Unchanged by the slice, and still the install's: IDENTITY.md and USER.md, the identity-formation
+marker, approvals, the usage ledger, the admin audit and update state, and every knowledge base
+other than Documents.
 
 **Why a database per agent.** A query can never reach another agent's rows, whatever its filter
 says. #71 found the shared index ignored the `agentId` it was given. The cost is one SQLite file

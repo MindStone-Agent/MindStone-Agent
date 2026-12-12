@@ -38,6 +38,7 @@ export const USAGE_PURPOSES = [
   "vision_describe",
   "provider_test",
   "skill_builder",
+  "proposal_repair",
 ] as const;
 export type UsagePurpose = (typeof USAGE_PURPOSES)[number];
 

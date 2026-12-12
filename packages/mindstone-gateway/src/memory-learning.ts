@@ -50,6 +50,7 @@ import {
   withUsagePurpose,
   type DecisionModelTarget,
   type MemoryDecision,
+  type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 import { DecisionModelRefusedError, type DecideResult, type DecisionCall } from "./decision-model.js";
 import { PiMindStoneProvider } from "./pi-provider.js";
@@ -82,6 +83,8 @@ export type BackgroundCall = (input: {
 
 export type LearningTurn = {
   config: MindStoneConfig | undefined;
+  /** The turn's agent store (#391): where the learned memory is written, indexed and the decision recorded. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   runId: string;
@@ -107,9 +110,9 @@ export type LearningDeps = {
   /** The decision: a Definition run on the decision model (DecisionModelGate.decide). */
   decide: DecisionCall;
   /** Appends an event to the turn's transcript. */
-  appendEvent: (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown> }) => void;
-  /** Indexes memory files just written (the one indexing entry point). */
-  indexWritten: (config: MindStoneConfig | undefined) => void;
+  appendEvent: (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown>; paths?: MindStoneRuntimePaths }) => void;
+  /** Indexes memory files just written (the one indexing entry point), in the turn's agent store. */
+  indexWritten: (config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths) => void;
   /** The config as it is when the decision runs (the gateway's loader); absent: the turn's. */
   liveConfig?: () => MindStoneConfig | undefined;
   now?: () => number;
@@ -269,6 +272,7 @@ export class MemoryLearningQueue {
         source: turn.source,
         text,
         metadata: { event: "memory_decision", outcome, calibration: DECISION_NOT_CALIBRATED, turnId: turn.assistantEntry.id, ...detail },
+        ...(turn.paths ? { paths: turn.paths } : {}),
       });
     } catch (error) {
       console.warn(`[mindstone] the memory decision could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
@@ -407,6 +411,7 @@ export class MemoryLearningQueue {
         agentId: turn.agentId,
         decisionModel: run.model,
         writerModel: written.model,
+        ...(turn.paths ? { paths: turn.paths } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -414,7 +419,7 @@ export class MemoryLearningQueue {
       this.#record(turn, "write_failed", { ...decisionCall, decision, writer: writerCall, error: message.slice(0, 300) });
       return;
     }
-    this.#deps.indexWritten(turn.config);
+    this.#deps.indexWritten(turn.config, turn.paths);
     this.#record(turn, "kept", { ...decisionCall, decision, writer: writerCall, learnedId: learned.id });
   }
 }
