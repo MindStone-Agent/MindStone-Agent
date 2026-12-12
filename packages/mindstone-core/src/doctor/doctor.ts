@@ -4,6 +4,7 @@ import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
 import { configIdIssues } from "../security/config-ids.js";
+import { consoleIdentityLockedOut } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -258,6 +259,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   {
     const idIssues = configIdIssues(config);
     check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
+  // Signed forwarded identity (#394): Users' agents on with no Console key refuses every request that names a user.
+  if (consoleIdentityLockedOut(config)) {
+    check(checks, "fail", "identity.consoleKey", "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Configure the Console's key on the gateway host, or turn multiUser.enabled off");
   }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];

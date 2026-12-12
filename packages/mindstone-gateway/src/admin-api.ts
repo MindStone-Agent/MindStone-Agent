@@ -79,11 +79,15 @@ function matchesDigest(value: string, digest: Buffer): boolean {
  * required (the Console server holds it, and it forwards who is asking), but
  * any forwarded role passes; `admin` says whether it was the admin role, and
  * the caller holds a non-admin to their own data.
+ *
+ * `userRole` is the forwarded role as the identity check recorded it (#394): signed where signing is enforced. The
+ * gate never reads the role header itself.
  */
 export function decideAdminAccess(input: {
   config: MindStoneConfig | undefined;
   configPath: string;
   headers: IncomingMessage["headers"];
+  userRole: string | undefined;
   anyRole?: boolean;
 }): AdminGateDecision {
   const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway" };
@@ -99,7 +103,7 @@ export function decideAdminAccess(input: {
   if (!presented || !matchesDigest(presented, adminDigest)) {
     return { allowed: false, status: 401, error: "the admin API needs the admin credential" };
   }
-  const admin = headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() === "admin";
+  const admin = input.userRole?.trim().toLowerCase() === "admin";
   if (!admin && !input.anyRole) {
     return { allowed: false, status: 403, error: "the admin API needs the admin role" };
   }

@@ -42,6 +42,7 @@ import {
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -261,6 +262,16 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
 
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
   issues.push(...configIdIssues(config, options.before));
+
+  // Signed forwarded identity (#394): the Console's public keys, and, where it is enforced, a default session that
+  // would open a User's Console conversation (only when this write sets or changes it).
+  issues.push(...consoleIdentityConfigIssues(config, options.before));
+  const defaultSessionKey: unknown = typeof config.session?.defaultSessionKey === "string" ? config.session.defaultSessionKey.trim() : config.session?.defaultSessionKey;
+  const storedDefault: unknown = (options.before as MindStoneConfig | undefined)?.session?.defaultSessionKey;
+  const beforeDefault: unknown = typeof storedDefault === "string" ? storedDefault.trim() : storedDefault;
+  if (consoleIdentityEnforced(config) && defaultSessionKey !== beforeDefault && namesUserConsoleSession(defaultSessionKey)) {
+    issues.push("session.defaultSessionKey can't be a User's Console conversation");
+  }
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));
