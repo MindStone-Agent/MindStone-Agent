@@ -75,6 +75,8 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  */
 
 const PROPOSAL_KINDS = "memory|calendar|persona|skill|network";
+/** The proposal kinds, as a list. */
+export const PROPOSAL_KIND_NAMES: readonly string[] = PROPOSAL_KINDS.split("|");
 /** The kind's name after a fence run: an optional space (SP1) and an optional language word before it. */
 const NAME = `[ \\t]*(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-`;
 const KIND_INFO = new RegExp(`^(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-(${PROPOSAL_KINDS})-proposal$`, "i");

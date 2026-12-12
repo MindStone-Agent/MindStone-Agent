@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Users' agents at turn time (#391, MSA-2 part a). Non-live: a local model stub, no model is ever called.
+# Users' agents at turn time (#391, second slice, part a). Non-live: a local model stub, no model is ever called.
 #   UA1 the agent index: version 1 still read (no model, Ranked Recall on), version 2 read, bad entries left out
 #   UA2 the owner check: turnAgentStore for the install, an Admin, the owner and another User; agentIdFromModel never
 #       turns a "ua-" model into "default" with Users' agents on, and is unchanged with them off
@@ -29,6 +29,8 @@ set -euo pipefail
 #        reaches its prompt (the Admin's turn, called the same way, is offered it)
 #   GU11 the turn checks a User agent's model itself: called directly, a model Pi doesn't know is answered readably and
 #        no model is asked
+#   GU12 data classification still decides a User agent's turn: a card number routes it to the policy's cleared model,
+#        a plain turn runs on the agent's own, and the record keeps its model
 #       on Pi's default
 #   Binds gateway port base+120 (serialize per smoke protocol); starts a local model stub on a free port.
 
@@ -763,6 +765,42 @@ console.log("GU11 ok");
 process.exit(0);
 JS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/model.mjs" || echo "FAIL GU11: (see above)" >&2; else node "${UNIT_DIR}/model.mjs" || fail GU11 "the model check in the turn (see above)"; fi
+
+# GU12: data classification still decides a User agent's turn. The agent's model is fixed, except where a
+# classification route sends restricted content to its configured model: a turn holding a card number (Confidential,
+# above the agent's model's clearance) runs on the route's model; a plain turn runs on the agent's own; the record keeps
+# its model.
+cat >"${UNIT_DIR}/classified.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const { appendTranscriptEntry } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const { runConfiguredRoute, turnAgentStore } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
+const { turnCallerOf } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/user-agents.js`);
+const F = (what) => { console.error(`FAIL GU12: ${what}`); process.exit(1); };
+const base = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+const config = { ...base, classification: {
+  enabled: true,
+  models: { clearance: [{ match: "stub/other", level: "restricted" }, { match: "*", level: "internal" }] },
+  outcomes: { confidential: { uncleared: "route", routeTo: ["stub/other"] } },
+} };
+const chatsWith = (probe) => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat" && r.prompt?.includes(probe));
+const one = turnCallerOf({ userId: "user-one", userRole: "user" }, true);
+const store = turnAgentStore("ua-a2", config, one);
+if (!store.ok) F("ua-a2: no store");
+// The plain turn first: a later turn in this agent can recall the card turn, which raises its level too.
+for (const [conversation, text, probe, want] of [["gu12-plain", "LEARN-NONE a plain question", "GU12-PLAIN-PROBE", "chat"], ["gu12-card", "LEARN-NONE pay with 4111 1111 1111 1111", "GU12-CARD-PROBE", "other"]]) {
+  const sessionKey = `user:user-one:ua-a2:${conversation}`;
+  appendTranscriptEntry({ sessionKey, agentId: "ua-a2", role: "user", text: `${text} ${probe}`, source: "smoke" }, { paths: store.paths });
+  const routed = await runConfiguredRoute({ sessionKey, agentId: "ua-a2", agentPaths: store.paths, audience: "agent_owner", config });
+  const ran = chatsWith(probe).map((r) => r.model);
+  if (routed.status !== 200 || ran.length !== 1 || ran[0] !== want) F(`${conversation}: want one call on ${want}, got ${routed.status} on [${ran.join(", ")}] ${JSON.stringify(routed.body).slice(0, 200)}`);
+}
+const record = JSON.parse(readFileSync(join(process.env.DATA, "agents", "index.json"), "utf8")).agents.find((a) => a.id === "ua-a2");
+if (record?.model !== "stub/chat") F(`the route changed the agent's model: ${record?.model}`);
+console.log("GU12 ok");
+process.exit(0);
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/classified.mjs" || echo "FAIL GU12: (see above)" >&2; else node "${UNIT_DIR}/classified.mjs" || fail GU12 "a classification route on a User agent's turn (see above)"; fi
 
 # --- GU9: no model to run on (a version 1 record, no routing.defaultModel) ---
 kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid

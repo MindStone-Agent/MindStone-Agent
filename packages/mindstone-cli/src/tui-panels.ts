@@ -366,7 +366,7 @@ export function buildTuiPersonaPanel(params: {
 }): string {
   const personasDir = personasDirFromConfig(params.config);
   const personas = discoverMindStonePersonas(personasDir);
-  const resolution = resolveMindStonePersona({ config: params.config, sessionKey: params.ctx.sessionKey });
+  const resolution = resolveMindStonePersona({ config: params.config, agentId: params.ctx.agentId, sessionKey: params.ctx.sessionKey });
   const active = resolution ? loadMindStonePersona(personasDir, resolution.personaId) : undefined;
   return [
     `- personas dir: \`${personasDir}\``,

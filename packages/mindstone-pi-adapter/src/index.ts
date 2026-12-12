@@ -12,7 +12,9 @@ import {
   listTranscriptSessions,
   loadMindStoneConfig,
   logRecallUsage,
-  neutralizeProviderPayload,
+  neutralizeProviderPayloadReport,
+  restoreFileToolArguments,
+  type ModelControlTokenScope,
   loadMindStoneIdentity,
   loadMindStoneSkillArtifact,
   recallMindStoneMemory,
@@ -121,6 +123,7 @@ type PiExtensionApi = {
   on(event: "session_tree", handler: (event: PiSessionTreeEvent, ctx: unknown) => Promise<void> | void): void;
   on(event: "before_agent_start", handler: (event: PiBeforeAgentStartEvent, ctx: unknown) => Promise<PiBeforeAgentStartResult | void> | PiBeforeAgentStartResult | void): void;
   on(event: "before_provider_request", handler: (event: { type: "before_provider_request"; payload: unknown }, ctx: unknown) => Promise<unknown> | unknown): void;
+  on(event: "tool_call", handler: (event: { type: "tool_call"; toolName: string; toolCallId: string; input: Record<string, unknown> }, ctx: unknown) => Promise<{ block?: boolean; reason?: string } | void> | { block?: boolean; reason?: string } | void): void;
   registerCommand(
     name: string,
     command: {
@@ -669,9 +672,21 @@ async function runConfigWizardCommand(args: string, ctx: PiCommandContext): Prom
 export default function mindstoneAgentPiAdapter(pi: PiExtensionApi): void {
   pi.on("before_agent_start", async (event) => injectPiAdapterPromptContext(event));
 
-  // Media-placeholder tokens in text plus an image in the request fail it with a 500 on some
-  // providers (core: provider/model-control-tokens.ts). The returned payload is what Pi sends.
-  pi.on("before_provider_request", async (event) => neutralizeProviderPayload(event.payload));
+  // Media-placeholder tokens in text fail a request with a 500 on some providers: with an image, and
+  // on deepseek-v4.1-flash:cloud without one (#549; core: provider/model-control-tokens.ts). Only
+  // what was measured is rewritten. The returned payload is what Pi sends.
+  let lastRewrite: ModelControlTokenScope = "none";
+  pi.on("before_provider_request", async (event, ctx) => {
+    const report = neutralizeProviderPayloadReport(event.payload, (ctx as { model?: unknown } | undefined)?.model);
+    lastRewrite = report.scope;
+    return report.payload;
+  });
+  // The way back: the model saw what the latest request rewrote in full-width form, so Pi's edit and
+  // write tools get that form back to raw in their file content before they run (Pi: mutate
+  // event.input). Nothing rewritten, nothing restored.
+  pi.on("tool_call", async (event) => {
+    restoreFileToolArguments(event.toolName, event.input, lastRewrite);
+  });
 
   pi.on("session_shutdown", async (event) => {
     recordPiAdapterShutdown(event);

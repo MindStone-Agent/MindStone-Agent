@@ -41,7 +41,7 @@ Run from a checkout without `--source` (or `-Source`), the installer still insta
 
 ## 3. Serve it over HTTPS
 
-Both ports are published on `127.0.0.1` only: the Console on 3080 and the gateway on 19789. Put a reverse proxy with TLS on the same host in front of the Console, and leave the gateway port unexposed. The Console reaches the gateway over the stack's own network, and the host port is only there for the CLI and checks.
+Both ports are published on `127.0.0.1` only: the Console on 3080 and the gateway on 19789 by default (the installer's summary, and `CONSOLE_PORT` and `MINDSTONE_GATEWAY_PORT` in `<install dir>/.env`, say which ports this install uses; use the Console's in place of 3080 below). Put a reverse proxy with TLS on the same host in front of the Console, and leave the gateway port unexposed. The Console reaches the gateway over the stack's own network, and the host port is only there for the CLI and checks.
 
 **HTTPS is needed to sign in.** The Console runs in production mode, so its session cookies are marked `Secure` unless `DOMAIN_SERVER` is a localhost address. Browsers drop `Secure` cookies on plain HTTP at any address other than localhost, so sign-in fails without an error message. For a short plain-HTTP trial on a private network only, set `SESSION_COOKIE_SECURE=false` in `console.env`.
 

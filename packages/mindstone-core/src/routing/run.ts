@@ -126,6 +126,8 @@ export type MindStoneRouteInput = {
      * offered skill_load (the gateway's pi-session turns); absent or false: every skill's full text.
      */
     loadOnDemand?: boolean;
+    /** What happened to the skill proposal in the agent's last reply (#448): `lastSkillProposalFeedback`'s line. */
+    lastProposalFeedback?: string;
   };
   signal?: AbortSignal;
   metadata?: Record<string, unknown>;
@@ -229,7 +231,7 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     : buildMemoryIndexPromptFromDocuments(input.memoryIndex.documents, {
         maxPromptTokens: input.memoryIndex.maxPromptTokens ?? defaultMemoryIndexBudgetTokens(contextWindowTokens),
       });
-  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true }) : undefined;
+  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true, lastProposalFeedback: input.skills.lastProposalFeedback }) : undefined;
   const workingNoteText = input.workingNote?.promptText?.trim() ? input.workingNote.promptText.trim() : undefined;
   const todoPlanText = input.todoPlan?.promptText?.trim() ? input.todoPlan.promptText.trim() : undefined;
   const promptWindow = buildPromptWindow({

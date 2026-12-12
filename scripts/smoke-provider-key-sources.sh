@@ -48,6 +48,8 @@ export SMOKE_VAL_12="Bearer ${SMOKE_FILE_TOKEN}"
 SMOKE_VAL_13="Basic $(printf '%s' "user:${SMOKE_GW_TOKEN}" | base64)"; export SMOKE_VAL_13
 export SMOKE_VAL_14="adm:${SMOKE_ADMIN_TOKEN}"
 SMOKE_VAL_15="$(node -e 'process.stdout.write(Buffer.from("ab" + process.env.SMOKE_GW_TOKEN).toString("base64url"))')"; export SMOKE_VAL_15
+# A connector's token variable (step 7) holding a value with the service token in it.
+export SMOKE_CONN_TOKEN="conn-${SMOKE_GW_TOKEN}"
 export SMOKE_VAL_2_API_KEY="${SMOKE_VAL_2}"
 export SMOKE_VAL_8_API_KEY="${SMOKE_VAL_8}"
 export SMOKE_VAL_10_API_KEY="${SMOKE_VAL_10}"
@@ -128,6 +130,8 @@ providers = {
     "p-dup": provider("p-dup", apiKey=sentinel("dup-key"), headers=header(sentinel("dup-header"))),
     "p-dup (2)": provider("p-dup-2", apiKey=sentinel("dup-2")),
     "p-ok": provider("p-ok", apiKey="stub-key"),
+    # A literal key stored before such values were refused: the doctor reports it.
+    "p-literal": provider("p-literal", apiKey="Bearer " + os.environ["SMOKE_GW_TOKEN"]),
 }
 d.mkdir(parents=True, exist_ok=True)
 (d / "models.json").write_text(json.dumps({"providers": providers}, indent=2) + "\n")
@@ -136,6 +140,7 @@ auth = {
     "openai": {"type": "api_key", "key": sentinel("builtin")},
     "p-shadow": {"type": "api_key", "key": "stub-key"},
     "p-cred-9": {"type": "api_key", "key": "stub-key", "env": {"SMOKE_VAL_9": os.environ["SMOKE_GW_TOKEN"]}},
+    "p-literal-auth": {"type": "api_key", "key": "Bearer " + os.environ["SMOKE_GW_TOKEN"]},
 }
 (d / "auth.json").write_text(json.dumps(auth, indent=2) + "\n")
 os.chmod(d / "models.json", 0o600); os.chmod(d / "auth.json", 0o600)
@@ -241,6 +246,10 @@ const doctor = JSON.parse(doctorText).report.checks;
 const ids = doctor.map((check) => check.id);
 const repeated = ids.filter((id, index) => ids.indexOf(id) !== index);
 if (repeated.length) fail(`the doctor repeats a line id: ${[...new Set(repeated)].join(", ")}`);
+// Literal keys stored before such values were refused are reported (with or without the flag), naming only the provider.
+for (const [id, field] of [["p-literal", "API key"], ["p-literal-auth", "stored API key"]]) {
+  if (!doctor.some((check) => check.severity === "warn" && check.id.startsWith(`provider.storedKey.${id}`) && check.title === `Provider ${id}: its ${field} holds the gateway's own credential`)) fail(`the doctor doesn't report ${id}'s stored key holding the gateway's credential`);
+}
 const flagLine = doctor.find((check) => check.id === "provider.keySources" && check.severity === "warn");
 if (on && !flagLine) fail(`the doctor has no line saying the flag is on: ${JSON.stringify(doctor.filter((c) => c.id.startsWith("provider.key")))}`);
 if (on && flagLine && !/MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1/.test(flagLine.title)) fail(`the doctor's flag line doesn't name the flag: ${flagLine.title}`);
@@ -513,6 +522,130 @@ console.log("ok: a gateway on a Pi base without the hook logs why at start");
 process.exit(0);
 TS
 
+# 7. Connector and stored secrets: a connector's token setting (a file, then a variable), and a stored secret
+#    named as an MCP server's token, as the web search key, as a hosted provider's API key or in a local
+#    provider's registration are refused when the value holds a gateway credential inside a longer value.
+#    The connector is the loopback one (no network);
+#    the web search provider's address is answered in the gateway's process by a stand-in, so nothing leaves.
+SECRETS_DIR="${TEMP_RUNTIME}/mindstone/secrets"
+mkdir -p "${SECRETS_DIR}"
+printf '%s\n' "conn-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-conn.secret"
+printf '%s\n' "web-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-web.secret"
+export SMOKE_SEARCH_LOG="${TEMP_RUNTIME}/search.log"
+: >"${SMOKE_SEARCH_LOG}"
+cat >"${TEMP_RUNTIME}/search-stand-in.mjs" <<'MJS'
+import { appendFileSync, writeFileSync } from "node:fs";
+writeFileSync(`${process.env.SMOKE_SEARCH_LOG}.loaded`, "loaded\n");
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (new URL(url).hostname === "api.search.brave.com") {
+    appendFileSync(process.env.SMOKE_SEARCH_LOG, `${url}\n`);
+    return new Response(JSON.stringify({ web: { results: [] } }), { status: 200, headers: { "content-type": "application/json" } });
+  }
+  return realFetch(input, init);
+};
+MJS
+# $1: "file" or "env" (how the loopback connector names its token).
+configure_secrets() {
+  CONN_MODE="$1" python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+loopback = {"enabled": True}
+if os.environ["CONN_MODE"] == "file":
+    loopback["tokenFile"] = "secrets/ks-conn.secret"
+else:
+    loopback["tokenEnv"] = "SMOKE_CONN_TOKEN"
+c["channels"] = {"loopback": loopback}
+c.setdefault("tools", {})["web"] = {"search": {"provider": "brave", "tokenFile": "secrets/ks-web.secret"}}
+# A configured admin token file that doesn't exist (yet): a stored secret linked to it is still the gateway's.
+c["gateway"]["admin"]["tokenFile"] = str(root / "mindstone" / "missing-admin-token")
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+}
+# The loopback connector's status once the gateway has started its connectors.
+connector_status() {
+  local path="${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
+  for _ in $(seq 1 40); do [[ -s "${path}" ]] && break; sleep 0.25; done
+  cat "${path}" 2>/dev/null | tr -d '\n' || true
+}
+failures_before_secrets="${failures}"
+configure isolated
+configure_secrets file
+NODE_OPTIONS="--import=file://${TEMP_RUNTIME}/search-stand-in.mjs" start_gateway off
+status="$(connector_status)"
+echo "connector (token file): $(cut -c1-200 <<<"${status}")"
+[[ "${status}" == *'"state": "error"'* && "${status}" == *"credential refused: a credential setting names a gateway credential"* ]] || fail "the connector's token file holding a gateway credential was not refused: ${status}"
+doctor="$(curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
+search_line="$(node -e 'const r = JSON.parse(process.argv[1]); const c = (r.report?.checks ?? []).find((x) => x.id === "tools.web.search.live"); process.stdout.write(c ? `${c.severity} ${c.detail}` : "none")' "${doctor}")"
+echo "web search: ${search_line}"
+[[ "${search_line}" == "warn brave: the key can't be read: that is a gateway credential and can't be used as a provider key" ]] || fail "the web search key holding a gateway credential was not refused: ${search_line}"
+[[ -f "${SMOKE_SEARCH_LOG}.loaded" ]] || fail "the web search stand-in didn't load in the gateway"
+[[ ! -s "${SMOKE_SEARCH_LOG}" ]] || fail "the web search provider was asked with the refused key"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp.secret" -d "{\"value\":\"mcp-${SMOKE_GW_TOKEN}\"}")"
+echo "secret ks-mcp.secret: $(tr -d '\n' <<<"${answer}" | cut -c1-120)"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp.secret"}')"
+echo "MCP server with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "a stored secret holding a gateway credential was accepted as an MCP server's token: ${answer}"
+# The API key route and local provider registration read a stored secret through the same guards.
+for pair in "ks-auth.secret=x-${SMOKE_GW_TOKEN}" "ks-reg.secret=Bearer ${SMOKE_GW_TOKEN}"; do
+  name="${pair%%=*}"
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/${name}" -d "{\"value\":\"${pair#*=}\"}")"
+  [[ "${answer}" == *"(200)" ]] || fail "the stored secret ${name} could not be set up: ${answer}"
+done
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/auth/openai" -d '{"secret":"ks-auth.secret"}')"
+echo "API key route with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "the API key route accepted a stored secret holding a gateway credential: ${answer}"
+[[ "${answer}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "the API key route's answer echoes the value"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"secret\":\"ks-reg.secret\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-secret/v1\"}")"
+echo "provider registration with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "provider registration accepted a stored secret holding a gateway credential: ${answer}"
+[[ "${answer}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "provider registration's answer echoes the value"
+! grep -q "/reg-secret/" "${STUB_LOG}" || fail "provider registration reached the address given with that secret"
+# A stored secret that links to the gateway's admin token file, which doesn't exist: refused as the gateway's.
+ln -s "${TEMP_RUNTIME}/mindstone/missing-admin-token" "${SECRETS_DIR}/ks-dangle.secret"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/auth/openai" -d '{"secret":"ks-dangle.secret"}')"
+echo "API key route with a link to the missing admin token file: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "a stored secret linking to the missing admin token file was not refused as the gateway's: ${answer}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"secret\":\"ks-dangle.secret\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-dangle/v1\"}")"
+echo "provider registration with that link: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "provider registration didn't refuse a stored secret linking to the missing admin token file as the gateway's: ${answer}"
+# An MCP server saved with a clean token whose stored secret later holds the gateway's credential (as one saved
+# before such values were refused): the doctor reports it, naming only the server.
+attempt -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp2.secret" -d '{"value":"clean-mcp-token-5521"}')"
+[[ "${answer}" == *"(200)" ]] || fail "the stored secret ks-mcp2.secret could not be set up: ${answer}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp2" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp2.secret"}')"
+[[ "${answer}" == *"(200)" ]] || fail "the MCP server ks-mcp2 could not be set up: ${answer}"
+printf '%s\n' "mcp-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-mcp2.secret"
+doctor="$(curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
+mcp_line="$(node -e 'const r = JSON.parse(process.argv[1]); const c = (r.report?.checks ?? []).find((x) => x.id === "mcp.storedSecret.ks-mcp2"); process.stdout.write(c ? `${c.severity} ${c.title}` : "none")' "${doctor}")"
+echo "doctor, MCP server: ${mcp_line}"
+[[ "${mcp_line}" == "warn MCP server ks-mcp2: its stored token holds the gateway's own credential" ]] || fail "the doctor doesn't report the MCP server's stored token holding the gateway's credential: ${mcp_line}"
+[[ "${doctor}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "the doctor's answer echoes the value"
+# An MCP server list that can't be read: GET /admin/mcp reports it, and the doctor still answers.
+MCP_LIST="${TEMP_RUNTIME}/mindstone/mcp/servers.json"
+[[ -f "${MCP_LIST}" ]] || fail "the MCP server list isn't at ${MCP_LIST}"
+cp -p "${MCP_LIST}" "${MCP_LIST}.smoke-saved"
+printf '%s' '{not json' >"${MCP_LIST}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" "${BASE}/admin/mcp")"
+echo "MCP list, broken: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(409)" ]] || fail "the broken MCP server list was not reported by GET /admin/mcp: ${answer}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
+echo "doctor, MCP list broken: $(tr -d '\n' <<<"${answer}" | tail -c 120)"
+[[ "${answer}" == *"(200)" ]] || fail "the doctor doesn't answer when the MCP server list can't be read: $(tr -d '\n' <<<"${answer}" | cut -c1-200)"
+mv "${MCP_LIST}.smoke-saved" "${MCP_LIST}"
+configure_secrets env
+rm -f "${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
+start_gateway off
+status="$(connector_status)"
+echo "connector (token variable): $(cut -c1-200 <<<"${status}")"
+[[ "${status}" == *'"state": "error"'* && "${status}" == *"credential refused: a credential setting names a gateway credential"* ]] || fail "the connector's token variable holding a gateway credential was not refused: ${status}"
+stop_gateway
+[[ "${failures}" == "${failures_before_secrets}" ]] && echo "ok: connector and stored secrets holding a gateway credential are refused"
+
 # 8. One reader of the flag, and no admin route or config schema names it.
 # Code (not comments) naming the flag: only its one definition.
 named="$(grep -rnE "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" packages/*/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";' || true)"
@@ -520,6 +653,11 @@ named="$(grep -rnE "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" packages/*/src | grep 
 grep -n "process.env\[PROVIDER_KEY_SOURCES_ENV\]" packages/mindstone-core/src/provider/key-sources.ts >/dev/null || fail "key-sources.ts no longer reads the flag from the process environment"
 [[ "$(grep -rn "PROVIDER_KEY_SOURCES_ENV\]" packages/*/src | wc -l | tr -d ' ')" == "1" ]] || fail "the flag is read in more than one place"
 grep -q "setConfigValuePolicy" vendor/pi/packages/coding-agent/src/core/resolve-config-value.ts || fail "the vendored resolver lost the provider key source patch"
+# The gateway's credential files have one rule: core's gatewayCredentialFiles.
+grep -q "return gatewayCredentialFiles(config, configPath);" packages/mindstone-gateway/src/gateway-credentials.ts || fail "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
+! grep -qE '(auth|admin)\?\.tokenFile' packages/mindstone-gateway/src/gateway-credentials.ts || fail "gateway-credentials.ts has its own copy of the credential file rule"
+# Every stored-secret read goes through readProviderSecret: no route compares a value to the gateway's credentials itself.
+! grep -qE '(holdsGatewayCredential|isGatewayCredentialValue)[[:space:]]*\(|import [^;]*(holdsGatewayCredential|isGatewayCredentialValue)[^;]*from "\./gateway-credentials\.js"' packages/mindstone-gateway/src/index.ts || fail "a route compares a stored secret to the gateway's credentials itself"
 
 [[ "${failures}" == "0" ]] || { echo "FAIL: ${failures} failing step(s)" >&2; exit 1; }
 echo "== Provider key sources smoke test passed =="

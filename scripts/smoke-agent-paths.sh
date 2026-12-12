@@ -22,7 +22,7 @@ set -euo pipefail
 #      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
-#   G3 (#504 review) a listed User agent's own turn, sent by its owner (MSA-2's owner check): every write in its store,
+#   G3 (#504 review) a listed User agent's own turn, sent by its owner (#391's second slice: the owner check): every write in its store,
 #      no delegation offered, the default store unchanged
 #   G4 (#504 review) a not-routed turn's prompt window and event in the turn's store; a connector whose default agent
 #      can't be used stores nothing
@@ -342,7 +342,7 @@ if (sev(doctorFor((c, data) => { c.multiUser = { enabled: true }; writeFileSync(
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; }), "config.agentIds.reserved") !== "warn") F("an existing ua- key with multiUser off is not a warning");
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; c.multiUser = { enabled: true }; }), "config.agentIds.reserved") !== "fail") F("a ua- key with multiUser on does not fail");
 if (sev(doctorFor((c) => { c.routing = { ...c.routing, defaultAgentId: "ua-x1" }; }), "config.agentIds.reserved") !== "warn") F("a ua- default agent id with multiUser off is not a warning");
-// The test-only switch is gone (MSA-2): setting its old variable adds no doctor line. With User agents on, the
+// The test-only switch is gone (#391, second slice): setting its old variable adds no doctor line. With User agents on, the
 // doctor warns that the forwarded user is not signed yet (#394).
 if (doctorFor(undefined, { MINDSTONE_TEST_USER_AGENT_TURNS: "1" }).line("multiUser.testTurns")) F("the doctor still has a line for the removed test switch");
 if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identityUnsigned") !== "warn") F("on: no warning that the forwarded user is not signed");
@@ -765,7 +765,7 @@ if grep -rq "C1-MARKER" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then
 echo "G4 ok"
 
 # --- G5. A connector whose default agent is a listed User agent: refused too (a connector has no User) ---
-# Before MSA-2 a test-only switch let this run (and its session rotation was read from the agent's store). With the
+# Before #391's second slice a test-only switch let this run (and its session rotation was read from the agent's store). With the
 # owner check, a connector owns no User agent: the message is neither stored nor answered, in any store.
 for pid in ${gateway_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
 unset gateway_pid

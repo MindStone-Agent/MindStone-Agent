@@ -131,7 +131,7 @@ Entra ID sign-in is planned (#393), and keyless workload identity for model endp
 - content packs — Phase 1 signed local pack lifecycle: `build` / `inspect` / `install` / `verify` / `remove` / `status` / `keygen` / `trust-add`, ed25519-signed `.mspack` bundles with a shipped-publisher trust seed, an extraction guard (path traversal refused), a prompt-surface integrity gate, and a knowledgebase whitelist (`smoke:packs` — green **2026-07-14**);
 - channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / Synapse / email / calendar / Microsoft Teams connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:synapse`, `smoke:email`, `smoke:calendar`, `smoke:teams`); Teams receives on a Gateway route (`/api/messages`) that verifies every Bot Connector token itself, against a local stub Bot Connector and test signing keys;
 - App Engine / Agent Mesh v1 scaffold — in-process `runMindStone()` runtime and logically-isolated multi-agent mode (`smoke:app-engine`);
-- the newest features, each with its own smoke, non-live: the sandboxed shell and its owner-approved network access (`scripts/smoke-sandbox.sh`, `smoke:egress-proxy`, `smoke:egress-approval`), files the agent hands the user (`scripts/smoke-files.sh`), MCP tools, the deck service and stack MCP add-ons (`smoke:mcp`, `smoke:decks`, `smoke:stack-mcp-urls`), delegation (`scripts/smoke-delegate.sh`), images in a chat turn (`scripts/smoke-chat-vision.sh`), and document upload into knowledge bases (`smoke:kb-upload`).
+- the newest features, each with its own smoke, non-live: the sandboxed shell and its owner-approved network access (`scripts/smoke-sandbox.sh`, `smoke:egress-proxy`, `smoke:egress-approval`), files the agent hands the user (`scripts/smoke-files.sh`), MCP tools, the deck service and stack MCP add-ons (`smoke:mcp`, `smoke:decks`, `smoke:stack-mcp-urls`), delegation (`scripts/smoke-delegate.sh`), each agent's own persona and delegation switches (`smoke:agent-persona-delegation`, with its mutation check `smoke:agent-persona-delegation-mutation`), images in a chat turn (`scripts/smoke-chat-vision.sh`), and document upload into knowledge bases (`smoke:kb-upload`).
 
 **Live-validated (2026-07-01):**
 
@@ -170,7 +170,7 @@ The gateway, the web Console and its database, all in Docker. You need Docker wi
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | bash
 ```
 
-The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. For memory, setup finishes after an embedding test passes, or when you choose **Skip memory for now** (recall then works by words only); Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
+The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080` (if 3080 is in use it asks for another port first). Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. For memory, setup finishes after an embedding test passes, or when you choose **Skip memory for now** (recall then works by words only); Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
 
 Don't run it with `sudo`: on Linux, add your user to the `docker` group instead.
 
@@ -242,7 +242,7 @@ We recommend a model from the Qwen, DeepSeek, GLM, Kimi or MiniMax families, run
 These are in the Console, signed in as an admin, from the **MindStone** section of the left sidebar. Changes marked "advanced" need advanced settings turned on first (MindStone settings, **Advanced settings**; it lasts one hour).
 
 - **Documents.** On the **Documents** page, add a `.md` or `.txt` file. The agent then recalls it in chat and cites it by its file name. A persona can have documents of its own, added on the **Personas** page. See [docs/operations/KNOWLEDGEBASES.md](docs/operations/KNOWLEDGEBASES.md).
-- **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's Ollama setup records this for a local Ollama model that Ollama says has vision), or else described by the **Vision model** chosen on the **Models** page. Models set up through Ollama Cloud are not recorded as reading images, so with one of them, choose a vision model. With neither, the agent is told it can't see the image and where a vision model is set.
+- **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's setup records this for a local Ollama or Ollama Cloud model that Ollama says has vision, and the gateway records it at start for a model set up before that), or else described by the **Vision model** chosen on the **Models** page. With neither, the agent is told it can't see the image and where a vision model is set.
 - **The sandbox and network approvals.** Turn on the sandboxed shell (advanced): in MindStone settings, choose the config section `sandbox` and save `{ "enabled": true }`. The agent's shell and file tools then run in the stack's `sandbox` container, which reaches no network until you approve a domain. When a task needs one (a package index, say), the agent asks, and you approve (advanced) or reject the card on the **Approvals** page. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md); files the agent hands you are in [docs/operations/FILES.md](docs/operations/FILES.md).
 - **Web search and reading pages.** The owner's turns have `web_fetch` (read a public page) by default, and `web_search` once a search provider (SearXNG or Brave) is set; Settings has the switch to turn them off. See [docs/operations/WEB_TOOLS.md](docs/operations/WEB_TOOLS.md).
 - **A plan for multi-step work.** The owner's turns have `todo`: the agent writes the steps of a longer request, keeps them current, and marks them done before it says the work is done. The Console shows the plan beside the chat; edits and regenerates take it back. See [docs/operations/TODO_TOOL.md](docs/operations/TODO_TOOL.md).
@@ -279,7 +279,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19789/health
 ```
 
-The first prints `Docker Compose version` and a version of 2 or newer (for example `v2.33.1`, or `5.3.1` on current Docker Desktop); 1.x is too old. The other two print `000`: nothing is using port 3080 or port 19789 yet. A native MindStone gateway (path B) uses 19789; stop it, or choose other ports in step A1. The installer checks both ports too, and stops with a clear message if either is taken.
+The first prints `Docker Compose version` and a version of 2 or newer (for example `v2.33.1`, or `5.3.1` on current Docker Desktop); 1.x is too old. The other two print `000`: nothing is using port 3080 or port 19789 yet. A native MindStone gateway (path B) uses 19789; stop it, or choose other ports in step A1. The installer checks both ports first too: if a default is taken it asks for another (or picks one when there is no terminal), and if a port you gave with `--console-port` or `--gateway-port` is taken it stops with a clear message.
 
 #### A1. Install
 
@@ -299,18 +299,21 @@ Options go after `bash -s --`:
 - `--ref <git ref>` and `--console-ref <git ref>`: the MindStone-Agent and Console versions to build, `main` by default: a branch, a tag or a full commit. The Console is fetched at its ref as a shallow clone into `console-src` in the install folder and built from there; the installer prints the commit and keeps it in `.env` as `CONSOLE_COMMIT`. Each run fetches it again at the ref it is given.
 - `--source <path>` and `--console-source <path>`: build from local checkouts instead, such as a fork or a private copy cloned with your own credentials. The compose file and the Console's config come from the checkouts too, and `.env` keeps both paths for later runs; `--from-github` goes back to GitHub. To serve the stack to other people (HTTPS, accounts, branding, a cloud provider), see [docs/operations/STACK_DEPLOYMENT.md](docs/operations/STACK_DEPLOYMENT.md).
 - `--admin-name <name>`.
+- `--console-port <n>` and `--gateway-port <n>`: the Console's and the gateway's ports on 127.0.0.1 (3080 and 19789 by default). The installer checks both first, before it downloads or builds anything. A port you give is never changed: if it is in use, the run stops and names the flag. When you don't give one and the default is in use, a person at a terminal is asked (`Port 3080 is in use. Port for the Console [3081]:`, with the next free port offered and the answer checked); with no terminal, the installer takes the next free port (Console 3081 to 3099, gateway 19790 to 19809) and says so, in the output and at the end. A re-run keeps the ports saved in `.env`; if another program has taken one since, it is changed the same way and the summary says the address changed.
 - `--with-ollama` runs Ollama in the stack too, and `--without-ollama` goes back to Ollama on this machine. If you switch after setup is done, also change the Ollama provider's address in the Console (Settings, **Your setup**, model provider): chat keeps the address it was set up with, while memory follows the new one, because memory embeddings take the first address set in this order: `EMBEDDER_BASE_URL` (or `OLLAMA_EMBEDDER_BASE_URL`), then `OLLAMA_BASE_URL` (the stack sets it), then the first Ollama provider in models.json (the one the Console's provider step saves), then `http://127.0.0.1:11434/v1`.
 - **The host updater is on by default** (macOS and Linux): an Admin can install a newer release from the Console (MindStone settings > Updates). It runs every minute but acts only when an Admin presses Update there, and it backs up first (the Console's database included), checks health and rolls back. `--without-updater` turns it off, and the choice is remembered; `--with-updater` turns it back on. Upgrading an install whose updater was left off without a choice turns it on, and the summary says so. It needs `python3` and launchd or a systemd user session; without them the installer goes on without it and says why. See [docs/operations/UPDATES.md](docs/operations/UPDATES.md).
 - `--ollama-url <url>`: Ollama as the gateway container sees it, ending in `/v1`. Inside the container `localhost` is the container itself, so the installer warns about it. For Ollama on another machine, give its fully qualified name or its address: the gateway's resolver doesn't add your host's search domain to a short name.
 
-Ports and the Compose project name (`mindstone-stack` by default) are environment variables, set on `bash` (not on `curl`). The installer reads only its own variables from your shell (`CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT`, `MINDSTONE_PROJECT`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_OLLAMA_BASE_URL`, `MINDSTONE_DIR`), and runs its own `docker compose` commands with every `COMPOSE_*` variable and every variable `compose.yml` reads unset, so those come from `.env`:
+The Compose project name (`mindstone-stack` by default) is an environment variable, and so are the ports (the flags above win over them). Set them on `bash` (not on `curl`). The installer reads only its own variables from your shell (`CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT`, `MINDSTONE_PROJECT`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_OLLAMA_BASE_URL`, `MINDSTONE_DIR`), and runs its own `docker compose` commands with every `COMPOSE_*` variable and every variable `compose.yml` reads unset, so those come from `.env`. Ports are chosen in this order: the flag, then the variable, then the value saved in `.env`, then the default. A port given by a variable is a choice you made, so the installer stops if it is in use, as it does for a flag:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | \
-  CONSOLE_PORT=3090 MINDSTONE_GATEWAY_PORT=19790 bash -s -- --admin-email <email>
+  bash -s -- --console-port 3090 --gateway-port 19790 --admin-email <email>
 ```
 
-If you change them, use your ports in place of 3080 and 19789 in the checks below. The installer saves them in `~/.mindstone-stack/.env`, so later runs and `docker compose` commands use them too.
+Flags and variables accept any port from 1 to 65535, as before; the questions the installer asks accept 1024 to 65535.
+
+If the installer chose or you gave other ports, use them in place of 3080 and 19789 in the checks below (the summary says which). The installer saves them in `~/.mindstone-stack/.env`, so later runs and `docker compose` commands use them too.
 
 What it does:
 - checks Docker and Compose v2 or newer;
@@ -318,9 +321,9 @@ What it does:
 - generates every secret into two 600 files, `gateway.env` and `console.env`. The admin credential's plaintext is only in `console.env`; the gateway gets its sha256;
 - builds and starts the stack (`docker compose up -d --build`) and waits until the gateway and the Console answer;
 - creates the Console admin account;
-- prints `Open http://localhost:3080`, and how to stop, update and uninstall.
+- prints `Open http://localhost:<the Console's port>` (3080 unless another was chosen), and how to stop, update and uninstall.
 
-**Check:** the installer exits 0 and prints `Open http://localhost:3080`. Then:
+**Check:** the installer exits 0 and prints `Open http://localhost:3080` (or the Console port it says it chose). Then:
 
 ```bash
 cd ~/.mindstone-stack && docker compose ps --format '{{.Service}} {{.Status}}'
@@ -366,7 +369,7 @@ Tell the person where the password file is. They should sign in once, store the 
 
 #### A4. Finish setup in the Console
 
-Setup is done in the Console, in a browser: skip `mindstone onboard`, and don't set `routing` yourself. The person signs in at <http://localhost:3080>. Until setup is finished, an admin sees a **Set up MindStone** banner; the same setup is at <http://localhost:3080/mindstone/onboarding>. It chooses the model provider, the model and the persona, then sets up memory (an embedding model with a live check; with Ollama the Console can download it; or **Skip memory for now**, so recall finds memories by their words until memory is set up in Settings), optional chat connectors, and a short **About you** step. Its first step asks the person to type `enable advanced settings`.
+Setup is done in the Console, in a browser: skip `mindstone onboard`, and don't set `routing` yourself. The person signs in at <http://localhost:3080> (or the Console port the installer's summary gave). Until setup is finished, an admin sees a **Set up MindStone** banner; the same setup is at <http://localhost:3080/mindstone/onboarding>. It chooses the model provider, the model and the persona, then sets up memory (an embedding model with a live check; with Ollama the Console can download it; or **Skip memory for now**, so recall finds memories by their words until memory is set up in Settings), optional chat connectors, and a short **About you** step. Its first step asks the person to type `enable advanced settings`.
 
 Ollama on this machine is reached from the gateway container as `http://host.docker.internal:11434/v1`: the Ollama choice in setup is already filled in with it. To check the container reaches it:
 
@@ -463,7 +466,7 @@ powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleS
 
 The images are then built from the checkouts as they are, and the compose file and the Console's config come from them, as with `--source` in A1. The paths are kept in `.env`, so updating is a `git pull` in the checkouts and the same command again; `-FromGitHub` goes back to GitHub. A checkout's path may hold letters, digits, spaces and `. _ \ @ + -`, and must be on this computer (not a network folder). A checkout whose files have Windows (CRLF) line endings, from git's `core.autocrlf`, is refused with the commands that check it out again with LF: its shell scripts would fail in the Linux containers. This repository sets LF itself (`.gitattributes`), so a fresh clone is fine.
 
-The parameters match the bash options: `-Dir`, `-Ref`, `-ConsoleRef`, `-Source`, `-ConsoleSource`, `-FromGitHub`, `-AdminEmail`, `-AdminName`, `-WithOllama`, `-WithoutOllama`, `-OllamaUrl`, `-WithUpdater`, `-WithoutUpdater`, `-Uninstall` and `-Help`. The host updater isn't available on Windows yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` says so, and the install goes on without it; `-WithoutUpdater` is accepted too, and has nothing to remove. Their environment variables are `MINDSTONE_DIR`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_ADMIN_EMAIL`, `MINDSTONE_ADMIN_NAME`, `MINDSTONE_WITH_OLLAMA=1`, `MINDSTONE_WITHOUT_OLLAMA=1`, `MINDSTONE_OLLAMA_BASE_URL` and `MINDSTONE_UNINSTALL=1`; ports and the project name are `CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT` and `MINDSTONE_PROJECT`, as in A1. A `$env:` variable lasts until the PowerShell window closes and applies to every run in it, so remove one you no longer want (`Remove-Item Env:\MINDSTONE_UNINSTALL`). A person at the console can leave out the email and answer the prompts; the password isn't shown.
+The parameters match the bash options: `-Dir`, `-Ref`, `-ConsoleRef`, `-Source`, `-ConsoleSource`, `-FromGitHub`, `-AdminEmail`, `-AdminName`, `-ConsolePort`, `-GatewayPort`, `-WithOllama`, `-WithoutOllama`, `-OllamaUrl`, `-WithUpdater`, `-WithoutUpdater`, `-Uninstall` and `-Help`. The host updater isn't available on Windows yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` says so, and the install goes on without it; `-WithoutUpdater` is accepted too, and has nothing to remove. Their environment variables are `MINDSTONE_DIR`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_ADMIN_EMAIL`, `MINDSTONE_ADMIN_NAME`, `MINDSTONE_WITH_OLLAMA=1`, `MINDSTONE_WITHOUT_OLLAMA=1`, `MINDSTONE_OLLAMA_BASE_URL` and `MINDSTONE_UNINSTALL=1`; ports and the project name are `CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT` and `MINDSTONE_PROJECT`, as in A1. A `$env:` variable lasts until the PowerShell window closes and applies to every run in it, so remove one you no longer want (`Remove-Item Env:\MINDSTONE_UNINSTALL`). A person at the console can leave out the email and answer the prompts; the password isn't shown.
 
 What differs from the bash installer:
 - The install folder is `%USERPROFILE%\.mindstone-stack` (`$HOME\.mindstone-stack`). The folder, the secrets files and `admin-password` can be read only by you (and SYSTEM): the Windows equivalent of modes 700 and 600, set with `icacls` and checked. The installer refuses a symbolic link or junction as the folder, your home folder, a drive's root, a folder that contains your home folder, and a network folder.
@@ -551,7 +554,7 @@ Choose **one** path.
 
 ##### B2(a). In a terminal: `mindstone onboard`
 
-`mindstone onboard` and `mindstone auth login <provider>` are **interactive**: they need a real terminal (TTY), and an OAuth login opens a browser. If you are an agent without a TTY, either ask the human to run this in the checkout folder, or use path B2(b):
+`mindstone onboard` and `mindstone auth login openai-codex` are **interactive**: they need a real terminal (TTY), and an OAuth login opens a browser. If you are an agent without a TTY, either ask the human to run this in the checkout folder, or use path B2(b):
 
 ```bash
 mindstone onboard
@@ -675,7 +678,7 @@ Onboarding walks through:
 - risk notice and runtime isolation;
 - QuickStart vs manual setup;
 - provider-first model/account setup;
-- optional embedded OAuth login through isolated Pi auth;
+- optional ChatGPT Plus/Pro sign-in (embedded OAuth) through isolated Pi auth;
 - profile selection;
 - collaboration preferences;
 - memory/checkpoint preferences;
@@ -689,13 +692,15 @@ mindstone config --section routing
 mindstone config --sections gateway,memory
 ```
 
-Connect a provider account through MindStone’s isolated auth path:
+Sign in with a ChatGPT Plus/Pro plan through MindStone’s isolated auth path:
 
 ```bash
 mindstone auth login openai-codex
 ```
 
 MindStone-Agent does not require or use your global Pi auth directory for its normal runtime. Credentials are stored under the project/runtime isolation path.
+
+**Subscription sign-in is ChatGPT Plus/Pro only.** MindStone no longer offers Claude subscription (Claude Pro/Max) sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. For Claude models, use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry. A Claude sign-in stored before this change keeps working until an Admin replaces it; `mindstone doctor`, the CLI and the gateway warn about it, and an Admin can replace it with an API key on the Console's Model providers page. Doctor and the gateway's startup log also warn when `ANTHROPIC_OAUTH_TOKEN` is set in the gateway's environment, for example in `.runtime/env.local` (they check only that it is set, never its value), and when a sign-in token was stored as the Anthropic API key (directly or through a variable). The setup wizard refuses a sign-in token pasted as an API key, and for a key's variable takes one variable name and refuses `ANTHROPIC_OAUTH_TOKEN` or any variable that holds a sign-in token. Other subscription sign-ins (GitHub Copilot, Kimi, xAI, Meta, Google AI Ultra) are offered only after their terms are checked; a sign-in already stored keeps working.
 
 ## Runtime isolation
 
@@ -721,6 +726,8 @@ For development, use the project wrapper instead of bare global Pi:
 ```bash
 ./scripts/pi-agent
 ```
+
+Its `/login` list offers only ChatGPT Plus/Pro sign-in, like the rest of MindStone: the wrapper loads `scripts/pi-sign-in-filter.ts`, which takes Pi's sign-in method off every other provider (API keys still work). A Claude sign-in stored earlier isn't used by Pi run this way; the gateway, `mindstone chat` and the TUI keep using it until it is replaced.
 
 ## CLI commands
 

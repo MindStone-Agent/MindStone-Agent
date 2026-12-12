@@ -37,7 +37,7 @@ build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.lo
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
-# Retired with MSA-2 (#391), with reasons:
+# Retired with #391's second slice, with reasons:
 # - "P3 the test switch not reported by the doctor" and "P6 the blanket refusal of User agents dropped": the test switch
 #   and the blanket refusal are gone; the owner check replaces them (its mutants are in smoke-user-agents-mutation.sh;
 #   "P6 the removed test switch's variable bypasses the owner check" and "P3 the unsigned identity warning dropped" here).
@@ -91,7 +91,7 @@ C1 a connector skips the refusal|packages/mindstone-gateway/src/index.ts|  const
 PW the prompt window reads the default store|packages/mindstone-gateway/src/index.ts|  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: input.paths });|  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: defaultAgentPaths() });|FAIL G4: the prompt window was read from another store
 S2-1 the core chat turn runs a User agent id|packages/mindstone-core/src/chat/run.ts|  if (resolved.paths.store === "user") throw new AgentPathsError("not_allowed", input.agentId);|  void resolved;|FAIL U7: the core chat turn ran for
 S2-1 the core chat turn runs an unlisted ua- id|packages/mindstone-core/src/chat/run.ts|  if (!resolved.ok) throw resolved.error;\n  if (resolved.paths.store === "user")|  if (!resolved.ok && process.env.NEVER_MUT === "1") throw resolved.error;\n  if (resolved.ok && resolved.paths.store === "user")|FAIL U7: the core chat turn ran for
-S2-2 proposal events written to the default store|packages/mindstone-gateway/src/index.ts|      paths: agentPaths,\n      replyText: route.result.text,|      replyText: route.result.text,|FAIL G3: the User agent store has no approval proposed event
+S2-2 proposal events written to the default store|packages/mindstone-gateway/src/index.ts|      paths: agentPaths,\n      replyText,|      replyText,|FAIL G3: the User agent store has no approval proposed event
 P2 the prefix in another case not refused with multiUser on|packages/mindstone-core/src/paths/agent.ts|  if (on && hasReservedPrefix(id) && !id.startsWith(USER_AGENT_ID_PREFIX)) return|  if (false) return|FAIL U2: UA-abc1 with multiUser on was not refused
 M1 the web tools refusal event named by the default store key|packages/mindstone-gateway/src/web-tools.ts|conversationHmac(input.sessionKey, input.paths ? { paths: input.paths } : {})|conversationHmac(input.sessionKey)|FAIL U6: a User agent turn made the default store conversation key
 M2 the kb_search line written to the default store|packages/mindstone-gateway/src/kb-search-tool.ts|      logRecallUsage("manual", query, hits.slice(0, shown), new Set(), turn.paths);|      logRecallUsage("manual", query, hits.slice(0, shown), new Set());|FAIL U8: the kb_search line is not in the turn store

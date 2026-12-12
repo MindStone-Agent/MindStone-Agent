@@ -176,7 +176,7 @@ export async function setPiProviderCredential(agentDir: string, provider: string
   else await storage.delete(provider);
 }
 
-export type PiApiKeyChange = "stored" | "removed" | "not_api_key" | "not_found" | "unreadable";
+export type PiApiKeyChange = "stored" | "replaced_sign_in" | "removed" | "not_api_key" | "not_found" | "unreadable";
 
 /** How long a key change waits for Pi's lock on auth.json before it gives up: under the Console proxy's own limit. */
 export const PI_AUTH_LOCK_WAIT_MS = 8_000;
@@ -184,7 +184,9 @@ export const PI_AUTH_LOCK_WAIT_MS = 8_000;
 /**
  * Sets (or, with undefined, removes) a provider's API key in the isolated Pi
  * auth.json, but only where the provider has an API key or nothing: a sign-in
- * made on the host (OAuth) is never replaced or removed. The read, the check
+ * made on the host (OAuth) is never replaced or removed, except that with
+ * `replaceSignIn` a key replaces a sign-in (#497: an Admin replacing a Claude
+ * subscription sign-in; the caller decides which provider). The read, the check
  * and the write happen under Pi's own lock on the file, the one a token
  * refresh holds, so neither can write over the other. The wait for that
  * lock is bounded (`lockWaitMs`): past it this throws, and nothing is
@@ -192,7 +194,7 @@ export const PI_AUTH_LOCK_WAIT_MS = 8_000;
  * auth.json keys as templates). auth.json that is a symlink, or isn't a JSON
  * object, is left alone.
  */
-export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string, lockWaitMs = PI_AUTH_LOCK_WAIT_MS): Promise<PiApiKeyChange> {
+export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string, lockWaitMs = PI_AUTH_LOCK_WAIT_MS, options: { replaceSignIn?: boolean } = {}): Promise<PiApiKeyChange> {
   const modules = await loadPiProviderModules(resolve(projectRoot ?? projectRootFromEnv()));
   const path = join(resolve(agentDir), "auth.json");
   const unsafe = (): boolean => {
@@ -217,6 +219,10 @@ export async function changePiProviderApiKey(agentDir: string, provider: string,
       return { result: "unreadable" };
     }
     const current = Object.hasOwn(data, provider) ? (data[provider] as { type?: unknown } | undefined) : undefined;
+    // A sign-in is replaced only by a key, only when the caller allows it; it is never removed here.
+    if (options.replaceSignIn === true && key !== undefined && current !== null && typeof current === "object" && current.type === "oauth") {
+      return { result: "replaced_sign_in", next: JSON.stringify({ ...data, [provider]: { type: "api_key", key } }, null, 2) };
+    }
     if (current !== undefined && (current === null || typeof current !== "object" || current.type !== "api_key")) return { result: "not_api_key" };
     if (key === undefined) {
       if (current === undefined) return { result: "not_found" };
@@ -444,6 +450,23 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
   }
 
   /**
+   * A provider's API key as Pi resolves it for a call, with the provider key
+   * source policy applied (a refused provider gets its refusal, never a key),
+   * for the gateway's own lookups to that provider (#498). The key is never
+   * logged; a refusal names the field, not the value.
+   */
+  async providerApiKey(provider: string): Promise<{ ok: true; apiKey?: string; baseUrl?: string } | { ok: false; error: string }> {
+    const { registry } = await this.#load();
+    const piModel = registry.getAll().find((model) => model.provider === provider);
+    if (!piModel) return { ok: false, error: `${provider} has no registered model` };
+    const refusal = providerKeySourceRefusal(this.#agentDir, provider, piModel.id);
+    if (refusal) return { ok: false, error: refusal };
+    const auth = await registry.getApiKeyAndHeaders(piModel);
+    if (!auth.ok) return { ok: false, error: auth.error };
+    return { ok: true, ...(auth.apiKey ? { apiKey: auth.apiKey } : {}), ...(auth.baseUrl ? { baseUrl: auth.baseUrl } : {}) };
+  }
+
+  /**
    * One short answer to one prompt from the routing model, with no tools, no
    * session and nothing stored: a conversation title (#205). The model is
    * resolved as a chat's is (the named one, else the configured default).
@@ -468,7 +491,12 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         systemPrompt: input.system,
         messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
         tools: [],
-      }, { signal: controller.signal, maxTokens: input.maxTokens });
+      }, {
+        signal: controller.signal,
+        maxTokens: input.maxTokens,
+        // The conversation's text is in the prompt, so its media-placeholder tokens go out neutralized (#549).
+        onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model),
+      });
       // The caller names the purpose (a title, a summary) with withUsagePurpose.
       recordPiModelCall(piModel, assistant, "summary", { sent: [input.system, input.user], startedAt: started });
       const record = (assistant ?? {}) as { stopReason?: unknown };
@@ -531,13 +559,14 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         }, {
           signal: controller.signal,
           maxTokens: input.maxTokens,
-          ...(structured && input.jsonSchema
-            ? {
-                onPayload: (payload: unknown) => payload && typeof payload === "object"
-                  ? { ...(payload as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema!.name, strict: true, schema: input.jsonSchema!.schema } } }
-                  : undefined,
-              }
-            : {}),
+          // The owner's turn is in the prompt, so its media-placeholder tokens go out neutralized (#549).
+          // The response schema is added after, so it is sent as given.
+          onPayload: (payload: unknown, model: unknown) => {
+            const neutralized = neutralizeProviderPayload(payload, model);
+            return structured && input.jsonSchema && neutralized && typeof neutralized === "object"
+              ? { ...(neutralized as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema.name, strict: true, schema: input.jsonSchema.schema } } }
+              : neutralized;
+          },
         });
         // The caller names the purpose (the decision, the writer) with withUsagePurpose.
         recordPiModelCall(piModel, assistant, "memory_decision", { sent: [input.system, input.user], startedAt: started });
@@ -637,9 +666,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
-      // A request that carries an image goes out with media-placeholder tokens neutralized, as on the
-      // session route (guardPiSessionProviderPayloads); one with no image is sent as it is.
-      onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
+      // Media-placeholder tokens go out neutralized as on the session route (guardPiSessionProviderPayloads):
+      // both shapes with an image, DeepSeek's form to a DeepSeek model without one (#549).
+      onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model),
     });
     // Pi reports provider failures as a message with stopReason "error" rather
     // than throwing. Passing that through as an empty reply hides the failure.

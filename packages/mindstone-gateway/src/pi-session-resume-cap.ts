@@ -1,4 +1,5 @@
 import type { MindStonePiResumeCapConfig } from "@mindstone-agent/core";
+import { reservePiSessionIds } from "./pi-session-tree-repair.js";
 
 const DEFAULT_PI_SESSION_RESUME_CAP_MAX_ENTRIES = 800;
 const MESSAGE_EMITTER_TYPES = new Set(["message", "custom_message", "branch_summary", "compaction"]);
@@ -163,9 +164,20 @@ export function capPiSessionManagerOnLoad(sessionManager: unknown, options: PiSe
       }
     }
     if (droppedIds.size > 0) {
+      // A label or a context_edit aimed at a dropped turn goes with it (Pi marks a refused reply left out with a context_edit).
       for (const entry of branch) {
-        if (entry.type === "label" && entry.targetId && droppedIds.has(entry.targetId)) droppedIds.add(entry.id);
+        if ((entry.type === "label" || entry.type === "context_edit") && entry.targetId && droppedIds.has(entry.targetId)) droppedIds.add(entry.id);
       }
+      // A compaction that keeps from a dropped entry keeps from the next entry that survives before it, or from
+      // itself (Pi's own value when nothing is kept): its summary stays (#517). Pi's overflow recovery of a turn
+      // bigger than keepRecentTokens keeps from the refused reply, which is dropped here; the compaction used to
+      // be dropped with everything before it on the next load.
+      branch.forEach((entry, index) => {
+        if (entry.type !== "compaction" || !entry.firstKeptEntryId || !droppedIds.has(entry.firstKeptEntryId)) return;
+        const keptFrom = branch.findIndex((candidate) => candidate.id === entry.firstKeptEntryId);
+        const next = keptFrom === -1 ? undefined : branch.slice(keptFrom + 1, index).find((candidate) => !droppedIds.has(candidate.id));
+        entry.firstKeptEntryId = next?.id ?? entry.id;
+      });
       const droppedIdToParent = new Map<string, string | null>();
       for (const entry of branch) {
         if (droppedIds.has(entry.id)) droppedIdToParent.set(entry.id, entry.parentId ?? null);
@@ -283,6 +295,9 @@ export function capPiSessionManagerOnLoad(sessionManager: unknown, options: PiSe
   }
 
   if (keptEntries[0]) keptEntries[0].parentId = null;
+  // The dropped entries are still in the file: their ids stay taken, so no new entry reuses one (#521).
+  const keptIds = new Set(keptEntries.map((entry) => entry.id));
+  reservePiSessionIds(sm, (sm.fileEntries ?? []).flatMap((entry) => (entry.type !== "session" && typeof entry.id === "string" && !keptIds.has(entry.id) ? [entry.id] : [])));
   rebuildSessionManagerInternals(sm, keptEntries);
 
   return {

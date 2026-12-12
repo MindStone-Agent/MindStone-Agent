@@ -372,11 +372,12 @@ if grep -q 'mindstone/approvals' "${OUT}/json"; then fail "a reply with no propo
 rm "${STUB_FLAGS}/plain"
 
 # A hold of over a second (a proposal block written slowly) is said once, as a "reply_held" status beside
-# the reply (#416): the chunk carries reasoning_content "Still writing…\n" and "mindstone": {"status": "reply_held"}.
+# the reply (#416): the chunk carries reasoning_content "Writing a proposal for your approval…\n" (proposal
+# text is held; any other hold says "Still writing…\n") and "mindstone": {"status": "reply_held"}.
 touch "${STUB_FLAGS}/slow-block"
 stream held conv-stream-held "Save something slowly."
 check held '
-if (r.statuses.length !== 1 || r.statuses[0].status !== "reply_held" || r.statuses[0].text !== "Still writing\u2026\n") bad.push("no single reply_held status: " + JSON.stringify(r.statuses));
+if (r.statuses.length !== 1 || r.statuses[0].status !== "reply_held" || r.statuses[0].text !== "Writing a proposal for your approval\u2026\n") bad.push("no single reply_held status: " + JSON.stringify(r.statuses));
 else if (r.statuses[0].after !== "Here it is:") bad.push("the status came at the wrong place: " + JSON.stringify(r.statuses[0]));
 if (r.text.includes("HELD-BODY") || r.text.includes("mindstone-memory-proposal")) bad.push("the held block was shown");
 if (!r.text.startsWith("Here it is:") || !r.text.includes("Done.")) bad.push("the reply is " + JSON.stringify(r.text));

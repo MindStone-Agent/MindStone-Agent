@@ -6,8 +6,8 @@
  * that both decide the same on a shared set of entries, when the core build is present.
  */
 
-import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { writeFileAtomicSync } from "../config/write.js";
 import { domainToUnicode } from "node:url";
 import type { MindStoneConfig } from "../config/types.js";
 
@@ -79,8 +79,9 @@ export function sandboxEgressAllowList(config: MindStoneConfig | undefined): { a
  * Change one domain in `sandbox.egress.allow` in the config file (#220): add it (an approved network
  * proposal) or take it out again (undoing that add when the approval can't be recorded). Only that
  * array changes; the rest of the file is written back as it was read. The write goes through a
- * symlinked config to its target, keeps the file's mode, and is atomic (a temporary file renamed
- * over it), so the gateway's allow-list sync never reads half a file. A config that can't be read,
+ * symlinked config to its target, keeps the file's mode, and is atomic (writeFileAtomicSync: a
+ * temporary file, flushed, renamed over it, the folder flushed), so the gateway's allow-list sync
+ * never reads half a file. A config that can't be read,
  * or whose `sandbox`, `sandbox.egress` or `sandbox.egress.allow` is the wrong type, is refused with
  * nothing written. The caller holds whatever lock its other config writes hold.
  */
@@ -116,14 +117,6 @@ export function changeSandboxEgressDomain(configPath: string, domain: string, ch
   const updated = { ...config, sandbox: { ...sandbox, egress: { ...egress, allow: next } } };
   let mode = 0o600;
   try { mode = statSync(target).mode & 0o777; } catch { /* keep 0600 */ }
-  const temporary = `${target}.tmp-${randomBytes(4).toString("hex")}`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify(updated, null, 2)}\n`, { mode });
-    chmodSync(temporary, mode);
-    renameSync(temporary, target);
-  } catch (error) {
-    try { unlinkSync(temporary); } catch { /* never written */ }
-    throw error;
-  }
+  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, mode);
   return { changed: true };
 }

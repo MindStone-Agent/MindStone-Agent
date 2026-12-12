@@ -39,6 +39,8 @@ function Install-MindStoneStack {
         [switch]$FromGitHub,
         [string]$AdminEmail,
         [string]$AdminName,
+        [string]$ConsolePort,
+        [string]$GatewayPort,
         [switch]$WithOllama,
         [switch]$WithoutOllama,
         [string]$OllamaUrl,
@@ -161,6 +163,12 @@ Options:
   -AdminEmail EMAIL   Create the Console admin without prompts: the password is
                       generated into <dir>\admin-password (this user only), never printed
   -AdminName NAME     The admin's display name, 3 to 80 characters. Default: Admin
+  -ConsolePort N      The Console's port on 127.0.0.1. Default: 3080. A port you give is
+                      never changed: if it is in use the installer stops. Without one, a
+                      busy default is replaced by a free port (you are asked in a console;
+                      otherwise the next free one, 3081 to 3099)
+  -GatewayPort N      The gateway's port on 127.0.0.1. Default: 19789. The same way
+                      (otherwise the next free one, 19790 to 19809)
   -WithOllama         Also run Ollama in a container (no Ollama on this machine)
   -WithoutOllama      Go back to Ollama on this machine (undoes -WithOllama)
   -OllamaUrl URL      Ollama as the gateway container sees it, ending in /v1.
@@ -176,8 +184,8 @@ Environment (only these names are read; COMPOSE_* and the other variables
 compose.yml uses come from <dir>\.env only, and are removed for the installer's
 own docker compose commands). With irm | iex, set them first:
   MINDSTONE_DIR, MINDSTONE_REF, CONSOLE_REF
-  CONSOLE_PORT               the Console's port on 127.0.0.1. Default: 3080
-  MINDSTONE_GATEWAY_PORT     the gateway's port on 127.0.0.1. Default: 19789
+  CONSOLE_PORT               same as -ConsolePort (the parameter wins). Default: 3080
+  MINDSTONE_GATEWAY_PORT     same as -GatewayPort (the parameter wins). Default: 19789
   MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack
   MINDSTONE_OLLAMA_BASE_URL  same as -OllamaUrl
   MINDSTONE_ADMIN_EMAIL, MINDSTONE_ADMIN_NAME   same as -AdminEmail, -AdminName
@@ -1208,9 +1216,96 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 Exit-Install "$($S.InstallDir): the install folder's path may hold only letters, digits, spaces and . _ / @ + - (and \ on Windows) for the Console to be built there. Choose another -Dir."
             }
         }
-        $consolePort = Get-Setting 'CONSOLE_PORT' '' 'CONSOLE_PORT' '3080'
-        $gatewayPort = Get-Setting 'MINDSTONE_GATEWAY_PORT' '' 'MINDSTONE_GATEWAY_PORT' '19789'
         $S.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'
+
+        # ---------------------------------------------------------------------
+        # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.
+        # A port given by a parameter or by CONSOLE_PORT / MINDSTONE_GATEWAY_PORT is the person's
+        # choice and is never changed: if it is in use, the run stops. A port nobody chose (the
+        # default, or the one .env kept) that is in use is replaced: in a console the person is
+        # asked, otherwise the next free port in a small range is taken and said so. A port this
+        # stack's own containers publish is free (a re-run).
+        $portNotes = New-Object System.Collections.Generic.List[string]
+        function Test-PortNumber([string]$Text) {
+            return ($Text -cmatch '\A[0-9]{1,5}\z' -and [int]$Text -ge 1 -and [int]$Text -le 65535)
+        }
+        # Free, or published by this stack already; or, when nothing answers, one Windows lets Docker listen on.
+        function Test-PortUsable([int]$Port) {
+            if (Test-PortInUse $Port) { return (Test-PortOwnedByStack $Port) }
+            return (Test-PortBindable $Port)
+        }
+        # The first free port from START up, then from LOW; 0 when none.
+        function Get-NextFreePort([int]$Low, [int]$High, [int]$Start, [int]$Avoid) {
+            if ($Start -lt $Low -or $Start -gt $High) { $Start = $Low }
+            $candidates = @($Start..$High) + @(if ($Start -gt $Low) { $Low..($Start - 1) })
+            foreach ($candidate in $candidates) {
+                if ($candidate -ne $Avoid -and -not (Test-PortInUse $candidate) -and (Test-PortBindable $candidate)) { return $candidate }
+            }
+            return 0
+        }
+        function Select-Port([string]$Label, [string]$Flag, [string]$EnvName, [string]$Given, [string]$Default, [int]$Low, [int]$High, [int]$Other, [string]$OtherLabel, [bool]$OtherExplicit) {
+            $explicitVia = ''
+            if ($Given) { $explicitVia = $Flag } elseif ([Environment]::GetEnvironmentVariable($EnvName)) { $explicitVia = $EnvName }
+            $text = Get-Setting $EnvName $Given $EnvName $Default
+            if (-not (Test-PortNumber $text)) {
+                $via = ''
+                if ($explicitVia) { $via = " ($explicitVia)" }
+                Exit-Install "Not a port number: $text$via"
+            }
+            $value = [int]$text
+            if ($explicitVia) {
+                # Both ports given, and the same: the only conflict that stops the run. A port given alone
+                # that is the other one's default moves the other one.
+                if ($value -eq $Other -and $OtherExplicit) { Exit-Install "The Console and the gateway can not share port $value ($explicitVia). Choose another with $Flag <port>." }
+                if (-not (Test-PortInUse $value) -and -not (Test-PortBindable $value)) {
+                    Exit-Install "Port $value on 127.0.0.1 can't be used ($explicitVia), though nothing answers on it: Windows may reserve it (see: netsh interface ipv4 show excludedportrange protocol=tcp). Choose another port with $Flag <port>."
+                }
+                if (-not (Test-PortUsable $value)) {
+                    Exit-Install "Port $value on 127.0.0.1 is already in use ($explicitVia). Stop what uses it, or choose another port with $Flag <port>."
+                }
+                return $value
+            }
+            if ($value -ne $Other -and (Test-PortUsable $value)) { return $value }
+            $stored = $value
+            if ($value -eq $Other) {
+                $reason = "$stored is the $OtherLabel's port"
+                $heading = "Port $stored is the $OtherLabel's port."
+            } else {
+                $reason = "$stored is in use"
+                $heading = "Port $stored is in use."
+            }
+            $suggestion = Get-NextFreePort $Low $High ($value + 1) $Other
+            if (Test-Interactive) {
+                while ($true) {
+                    if ($suggestion -ne 0) { $promptText = "$heading Port for the $Label [$suggestion]" } else { $promptText = "$heading Port for the $Label" }
+                    $answer = Read-Host -Prompt $promptText
+                    if ($null -eq $answer) { Exit-Install "No answer for the $Label port. Choose one with $Flag <port>." }
+                    if (-not $answer -and $suggestion -ne 0) { $answer = [string]$suggestion }
+                    if (-not $answer) { Write-Host 'Enter a port number.' }
+                    elseif ($answer -cnotmatch '\A[0-9]{1,5}\z') { Write-Host 'That is not a port number.' }
+                    elseif ([int]$answer -lt 1024 -or [int]$answer -gt 65535) { Write-Host 'The port must be from 1024 to 65535.' }
+                    elseif ([int]$answer -eq $Other) { Write-Host "That is the other port the stack uses ($Other)." }
+                    elseif (-not (Test-PortUsable ([int]$answer))) { Write-Host "Port $([int]$answer) is in use too." }
+                    else { $suggestion = [int]$answer; break }
+                }
+            } elseif ($suggestion -eq 0) {
+                Exit-Install "$heading No port from $Low to $High is free. Stop what uses it, or choose a port with $Flag <port>."
+            }
+            $note = "$($Label.Substring(0, 1).ToUpperInvariant())$($Label.Substring(1)) port changed from $stored to $suggestion because $reason."
+            $portNotes.Add($note)
+            Write-InstallLog $note
+            return $suggestion
+        }
+        $gatewayFirst = Get-Setting 'MINDSTONE_GATEWAY_PORT' $GatewayPort 'MINDSTONE_GATEWAY_PORT' '19789'
+        $gatewayGiven = [bool]($GatewayPort -or [Environment]::GetEnvironmentVariable('MINDSTONE_GATEWAY_PORT'))
+        $consoleGiven = [bool]($ConsolePort -or [Environment]::GetEnvironmentVariable('CONSOLE_PORT'))
+        if (-not (Test-PortNumber $gatewayFirst)) {
+            $gatewayVia = ''
+            if ($GatewayPort) { $gatewayVia = ' (-GatewayPort)' } elseif ($gatewayGiven) { $gatewayVia = ' (MINDSTONE_GATEWAY_PORT)' }
+            Exit-Install "Not a port number: $gatewayFirst$gatewayVia"
+        }
+        $consolePort = Select-Port 'Console' '-ConsolePort' 'CONSOLE_PORT' $ConsolePort '3080' 3081 3099 ([int]$gatewayFirst) 'gateway' $gatewayGiven
+        $gatewayPort = Select-Port 'gateway' '-GatewayPort' 'MINDSTONE_GATEWAY_PORT' $GatewayPort '19789' 19790 19809 $consolePort 'Console' $consoleGiven
         $profiles = Get-EnvValue $S.EnvFile 'COMPOSE_PROFILES'
         $gatewayOllamaUrl = ''
         if ($ollamaMode -eq 'stack') { $profiles = 'ollama'; $gatewayOllamaUrl = $StackOllamaUrl }
@@ -1219,10 +1314,6 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         $previousOllamaUrl = Get-EnvValue $S.EnvFile 'OLLAMA_BASE_URL'
         $gatewayOllamaUrl = Get-Setting 'OLLAMA_BASE_URL' $gatewayOllamaUrl 'MINDSTONE_OLLAMA_BASE_URL' $HostOllamaUrl
 
-        foreach ($port in @($consolePort, $gatewayPort)) {
-            if ($port -cnotmatch '\A[0-9]{1,5}\z' -or [int]$port -lt 1 -or [int]$port -gt 65535) { Exit-Install "Not a port number: $port" }
-        }
-        if ($consolePort -eq $gatewayPort) { Exit-Install 'CONSOLE_PORT and MINDSTONE_GATEWAY_PORT must differ.' }
         if ($S.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _.' }
         foreach ($gitRef in @($agentGitRef, $consoleGitRef)) {
             if (-not (Test-GitRef $gitRef)) { Exit-Install "Not a git ref: $gitRef" }
@@ -1339,18 +1430,6 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         Write-InstallLog "Console port:      127.0.0.1:$consolePort   gateway port: 127.0.0.1:$gatewayPort"
         Write-InstallLog "Compose project:    $($S.Project)"
-
-        # Both ports must be free, or held by this stack already (a re-run).
-        foreach ($entry in @(@('CONSOLE_PORT', $consolePort), @('MINDSTONE_GATEWAY_PORT', $gatewayPort))) {
-            $name = $entry[0]
-            $port = [int]$entry[1]
-            if ((Test-PortInUse $port) -and -not (Test-PortOwnedByStack $port)) {
-                Exit-Install "Port $port on 127.0.0.1 is already in use ($name). Stop what uses it (a native MindStone gateway uses 19789), or choose another port: `$env:$name = '<port>' before running the installer."
-            }
-            if (-not (Test-PortInUse $port) -and -not (Test-PortBindable $port)) {
-                Exit-Install "Port $port on 127.0.0.1 can't be used ($name), though nothing answers on it: Windows may reserve it (see: netsh interface ipv4 show excludedportrange protocol=tcp). Choose another port: `$env:$name = '<port>' before running the installer."
-            }
-        }
 
         Initialize-InstallDir
         Protect-Path $S.InstallDir -Directory
@@ -1611,6 +1690,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-Host 'MindStone is running.'
         Write-Host ''
         Write-Host "  Open http://localhost:$consolePort"
+        foreach ($note in $portNotes) { Write-Host "  $note" }
         switch ($adminStatus) {
             'generated' {
                 Write-Host "  Sign in as $AdminEmail. The password is in $passwordFile (readable by you only)."

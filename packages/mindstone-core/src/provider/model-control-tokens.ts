@@ -3,22 +3,47 @@
  *
  * Text an agent sends (a fetched web page, a file, a tool result) can contain a model's own
  * special-token strings. A Hugging Face model card quotes its chat template, for example, and
- * DeepSeek's template contains `<｜deepseek_image｜>`. When a request also carries an image, the
- * provider counts the image-placeholder tokens in the text against the images attached, finds a
- * mismatch and fails the whole request with a bare 500. Every later turn then fails the same way,
+ * DeepSeek's template contains `<｜deepseek_image｜>`; so does MSA's own CHANGELOG.md. Some
+ * providers then fail the whole request with a bare 500. Every later turn fails the same way,
  * because the text stays in the session.
  *
  * Measured against Ollama cloud (`/api/chat` and `/v1/chat/completions`) on 2026-10-28, with one
- * image attached:
+ * image attached (the provider counts the image-placeholder tokens in the text against the images
+ * attached and finds a mismatch):
  * - deepseek-v4.1-flash:1017-cloud fails on `<｜deepseek_image｜>`
  * - gemma4:31b-cloud fails on `<|image|>`
- * The same requests pass with no image, and with the angle brackets swapped for full-width ones.
+ * Then, the same requests passed with no image.
  *
- * Media-placeholder tokens in both shapes are rewritten: `<｜…image…｜>` (DeepSeek) and `<|…image…|>`
- * (Gemma, Qwen and others), also `img`, `vision`, `video` and `audio`. Only the outer angle brackets
- * change, to `＜` and `＞`, so the text still reads the same to the model but no longer matches a
- * tokenizer's special token. Other control tokens (`<|im_end|>`, `<｜tool▁calls▁begin｜>`) are left
- * alone: they don't break image requests, and agents copy them into files.
+ * Measured on `/v1/chat/completions` on 2026-12-11 (#549), with no image: deepseek-v4.1-flash:cloud
+ * answers 500 to `<｜deepseek_image｜>` in a user message, and in a tool result with a tool defined.
+ * deepseek-v4-pro:cloud and glm-5.3-flash:cloud accept it. `<|image|>`, `<|im_end|>` and
+ * `<｜tool▁calls▁begin｜>` in a tool result pass on deepseek-v4.1-flash:cloud. Every failing request
+ * passes with the angle brackets swapped for full-width ones.
+ *
+ * Only what was measured to fail is rewritten (neutralizeProviderPayloadReport):
+ * - A request that carries an image, to any model: media-placeholder tokens in both shapes,
+ *   `<｜…image…｜>` (DeepSeek) and `<|…image…|>` (Gemma, Qwen and others).
+ * - A request with no image to a DeepSeek model (a model id matching /deepseek/i): only the
+ *   full-width-bar form `<｜…image…｜>`. The ASCII form `<|…image…|>` goes out as it is.
+ * - Any other request (no image, not DeepSeek: Claude, GPT, GLM and the rest) goes out exactly as
+ *   given.
+ * The names are those containing `image`, `img`, `vision`, `video` or `audio`. Only the outer angle
+ * brackets change, to `＜` and `＞`, so the text still reads the same to the model but no longer
+ * matches a tokenizer's special token. Other control tokens (`<|im_end|>`, `<｜tool▁calls▁begin｜>`)
+ * are left alone: they don't break requests, and agents copy them into files.
+ *
+ * What this means for files. The model sees what was rewritten in full-width form and can copy that
+ * into an edit or a write. Before Pi's `edit` or `write` tool runs, its file content gets the raw form
+ * back (restoreFileToolArguments; the gateway's session guard and the Pi adapter's tool_call hook),
+ * for exactly the scope the request the model answered had rewritten, and nothing when it rewrote
+ * nothing. Without that, Pi's fuzzy edit match (NFKC folds `＜` to `<` and `｜` to `|`) matched the
+ * copied text and wrote it full-width (measured 2026-12-11).
+ * - A session whose requests weren't rewritten writes exactly what the model wrote, so a file that
+ *   truly holds the full-width form (text about this rewrite, such as this comment) keeps it.
+ * - Where a rewrite happened, a full-width token of that scope in an edit or write is taken as the
+ *   rewrite's artifact, so such a file is saved with the raw form when the agent edits those lines.
+ * - `bash` is not restored: a DeepSeek-model session that read `<｜…image…｜>` and writes it back with
+ *   a shell command saves `＜｜…image…｜＞`, and so does any session with an image for either shape.
  *
  * Deliberately not rewritten:
  * - Gemma 4's one-sided tokens (`<|image>`, `<image|>`, `<|turn>`): measured with a photo attached
@@ -28,16 +53,74 @@
  */
 
 // Only media-placeholder names (image, img, vision, video, audio) are rewritten. Those are the ones
-// measured to fail a request that carries an image. Rewriting every control token would also hit
-// tokens like <|im_end|> that agents read from and edit back into files, and a fuzzy edit match
-// (NFKC folds ＜ back to <) would then write the full-width form to disk.
+// measured to fail a request. Rewriting every control token would also hit tokens like <|im_end|>
+// that agents read from and edit back into files, and a fuzzy edit match (NFKC folds ＜ back to <)
+// would then write the full-width form to disk.
 const MEDIA = "[^｜|<>\\s]{0,40}(?:image|img|vision|video|audio)[^｜|<>\\s]{0,40}";
 const FULLWIDTH_BAR_TOKEN = new RegExp(`<｜(${MEDIA})｜>`, "gi");
 const ASCII_BAR_TOKEN = new RegExp(`<\\|(${MEDIA})\\|>`, "gi");
 
-export function neutralizeModelControlTokens(text: string): string {
-  if (!text.includes("<")) return text;
-  return text.replace(FULLWIDTH_BAR_TOKEN, "＜｜$1｜＞").replace(ASCII_BAR_TOKEN, "＜|$1|＞");
+// The neutralized forms, for the way back (restoreModelControlTokens): the same names, full-width brackets.
+const FULLWIDTH_BAR_NEUTRALIZED = new RegExp(`＜｜(${MEDIA})｜＞`, "gi");
+const ASCII_BAR_NEUTRALIZED = new RegExp(`＜\\|(${MEDIA})\\|＞`, "gi");
+
+/**
+ * What a request had rewritten: "all" is both token shapes (a request with an image), "deepseek" is
+ * only DeepSeek's full-width-bar form `<｜…image…｜>` (a request with no image to a DeepSeek model),
+ * "none" is nothing.
+ */
+export type ModelControlTokenScope = "none" | "deepseek" | "all";
+
+export function neutralizeModelControlTokens(text: string, scope: ModelControlTokenScope = "all"): string {
+  if (scope === "none" || !text.includes("<")) return text;
+  const fullwidth = text.replace(FULLWIDTH_BAR_TOKEN, "＜｜$1｜＞");
+  return scope === "all" ? fullwidth.replace(ASCII_BAR_TOKEN, "＜|$1|＞") : fullwidth;
+}
+
+/**
+ * The inverse of {@link neutralizeModelControlTokens} for the same scope and the same
+ * media-placeholder names: `＜｜…image…｜＞` becomes `<｜…image…｜>`, and with "all" also `＜|…image…|＞`
+ * becomes `<|…image…|>`. Text that genuinely holds the full-width form is turned into the raw form too.
+ */
+export function restoreModelControlTokens(text: string, scope: ModelControlTokenScope = "all"): string {
+  if (scope === "none" || !text.includes("＜")) return text;
+  const fullwidth = text.replace(FULLWIDTH_BAR_NEUTRALIZED, "<｜$1｜>");
+  return scope === "all" ? fullwidth.replace(ASCII_BAR_NEUTRALIZED, "<|$1|>") : fullwidth;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function restoreStringField(owner: Record<string, unknown>, key: string, scope: ModelControlTokenScope): void {
+  const value = owner[key];
+  if (typeof value === "string") owner[key] = restoreModelControlTokens(value, scope);
+}
+
+/**
+ * Before Pi's `edit` or `write` tool runs, turn the full-width media-placeholder tokens the request
+ * rewrite produced back into the raw form, in place: write's `content`, edit's `edits[].oldText` and
+ * `newText` (and the single `oldText` / `newText` form). `scope` is what the request the model
+ * answered had rewritten ({@link neutralizeProviderPayloadReport}); with "none" nothing is touched, so
+ * a session whose requests were sent as they are writes exactly what the model wrote. The model saw
+ * that form only because of the rewrite, so a full-width token of that scope in these arguments is
+ * taken as the rewrite's artifact. Paths and other tools' arguments (bash) are not touched.
+ */
+export function restoreFileToolArguments(toolName: unknown, args: unknown, scope: ModelControlTokenScope): void {
+  if (scope === "none" || (toolName !== "edit" && toolName !== "write") || !isRecord(args)) return;
+  if (toolName === "write") {
+    restoreStringField(args, "content", scope);
+    return;
+  }
+  restoreStringField(args, "oldText", scope);
+  restoreStringField(args, "newText", scope);
+  if (Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (!isRecord(edit)) continue;
+      restoreStringField(edit, "oldText", scope);
+      restoreStringField(edit, "newText", scope);
+    }
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -60,20 +143,32 @@ function isSignedBlock(value: Record<string, unknown>): boolean {
     || (typeof value.type === "string" && value.type.startsWith("reasoning.") && typeof value.signature === "string"); // OpenRouter reasoning_details
 }
 
-/**
- * Apply {@link neutralizeModelControlTokens} to every string inside plain objects and arrays.
- * Signed blocks, byte arrays (Bedrock's image bytes) and class instances are kept as they are,
- * and the input is never modified.
- */
-export function neutralizeModelControlTokensDeep<T>(value: T): T {
-  if (typeof value === "string") return neutralizeModelControlTokens(value) as T;
-  if (Array.isArray(value)) return value.map((item) => neutralizeModelControlTokensDeep(item)) as T;
+type Rewrite = { scope: ModelControlTokenScope; changed: boolean };
+
+function rewriteString(text: string, rewrite: Rewrite): string {
+  const out = neutralizeModelControlTokens(text, rewrite.scope);
+  if (out !== text) rewrite.changed = true;
+  return out;
+}
+
+function deepWith<T>(value: T, rewrite: Rewrite): T {
+  if (typeof value === "string") return rewriteString(value, rewrite) as T;
+  if (Array.isArray(value)) return value.map((item) => deepWith(item, rewrite)) as T;
   if (isPlainObject(value)) {
     if (isSignedBlock(value)) return value;
     // fromEntries defines keys, so a "__proto__" key in tool arguments is kept rather than dropped.
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, neutralizeModelControlTokensDeep(item)])) as T;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, deepWith(item, rewrite)])) as T;
   }
   return value;
+}
+
+/**
+ * Apply {@link neutralizeModelControlTokens} (both shapes) to every string inside plain objects and
+ * arrays. Signed blocks, byte arrays (Bedrock's image bytes) and class instances are kept as they
+ * are, and the input is never modified.
+ */
+export function neutralizeModelControlTokensDeep<T>(value: T): T {
+  return deepWith(value, { scope: "all", changed: false });
 }
 
 /**
@@ -108,29 +203,52 @@ function isToolDefinitionEntry(owner: Record<string, unknown>, key: string, topL
   return owner.role === "system" || (typeof owner.type === "string" && TOOL_DEFINITION_ITEMS.has(owner.type));
 }
 
-function neutralizePayloadEntries(value: Record<string, unknown>, topLevel: boolean): Record<string, unknown> {
+function neutralizePayloadEntries(value: Record<string, unknown>, topLevel: boolean, rewrite: Rewrite): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => {
     if (isToolDefinitionEntry(value, key, topLevel)) return [key, item];
-    if (topLevel && TOOL_DEFINITION_CONTAINERS.has(key) && isPlainObject(item)) return [key, neutralizePayloadEntries(item, true)];
-    return [key, neutralizePayloadValue(item)];
+    if (topLevel && TOOL_DEFINITION_CONTAINERS.has(key) && isPlainObject(item)) return [key, neutralizePayloadEntries(item, true, rewrite)];
+    return [key, neutralizePayloadValue(item, rewrite)];
   }));
 }
 
-function neutralizePayloadValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => neutralizePayloadValue(item));
-  if (isPlainObject(value) && !isSignedBlock(value)) return neutralizePayloadEntries(value, false);
-  return neutralizeModelControlTokensDeep(value);
+function neutralizePayloadValue(value: unknown, rewrite: Rewrite): unknown {
+  if (Array.isArray(value)) return value.map((item) => neutralizePayloadValue(item, rewrite));
+  if (isPlainObject(value) && !isSignedBlock(value)) return neutralizePayloadEntries(value, false, rewrite);
+  return deepWith(value, rewrite);
+}
+
+const DEEPSEEK_MODEL = /deepseek/i;
+
+/**
+ * Whether a request goes to a DeepSeek model: the model id in the payload (`model` for OpenAI,
+ * Anthropic, Google, Mistral and pi-messages; `modelId` for Bedrock), else the id of the model Pi
+ * hands its onPayload hook.
+ */
+export function payloadTargetsDeepSeek(payload: unknown, model?: unknown): boolean {
+  const record = isPlainObject(payload) ? payload : {};
+  const ids = [record.model, record.modelId, (model as { id?: unknown } | undefined)?.id];
+  return ids.some((id) => typeof id === "string" && DEEPSEEK_MODEL.test(id));
 }
 
 /**
- * A Pi `onPayload` / `before_provider_request` hook. A request that carries an image goes out with
- * media-placeholder tokens neutralized in its system prompt, messages, tool results and tool-call
- * arguments; tool definitions and signed blocks are left alone. A request with no image is
- * returned as it is. The session's stored text is not changed, but the model sees the rewritten
- * form.
+ * A Pi `onPayload` / `before_provider_request` hook that also says what it rewrote. Only what was
+ * measured to fail is rewritten:
+ * - a request that carries an image: media-placeholder tokens in both shapes, for every provider;
+ * - a request with no image to a DeepSeek model: only the full-width-bar form `<｜…image…｜>`;
+ * - any other request: nothing; it goes out exactly as given (the same object).
+ * The rewrite covers the system prompt, messages, tool results and tool-call arguments; tool
+ * definitions and signed blocks are left alone. The session's stored text is not changed. `scope` is
+ * what was actually changed ("none" when the request held no such token).
  */
-export function neutralizeProviderPayload(payload: unknown): unknown {
-  if (!payloadCarriesImage(payload)) return payload;
-  if (!isPlainObject(payload)) return neutralizePayloadValue(payload);
-  return neutralizePayloadEntries(payload, true);
+export function neutralizeProviderPayloadReport(payload: unknown, model?: unknown): { payload: unknown; scope: ModelControlTokenScope } {
+  const mode: ModelControlTokenScope = payloadCarriesImage(payload) ? "all" : payloadTargetsDeepSeek(payload, model) ? "deepseek" : "none";
+  if (mode === "none") return { payload, scope: "none" };
+  const rewrite: Rewrite = { scope: mode, changed: false };
+  const out = isPlainObject(payload) ? neutralizePayloadEntries(payload, true, rewrite) : neutralizePayloadValue(payload, rewrite);
+  return rewrite.changed ? { payload: out, scope: mode } : { payload, scope: "none" };
+}
+
+/** {@link neutralizeProviderPayloadReport}, returning only the payload. */
+export function neutralizeProviderPayload(payload: unknown, model?: unknown): unknown {
+  return neutralizeProviderPayloadReport(payload, model).payload;
 }

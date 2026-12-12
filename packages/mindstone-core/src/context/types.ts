@@ -14,9 +14,14 @@ export type AutoCompactContextPolicy = {
 
 export type SlidingWindowContextPolicy = {
   mode: "sliding_window";
-  /** Fire pruning when utilization reaches this percent of the current model context window. */
+  /**
+   * Fire pruning when utilization reaches this percent of the current model context window. On the pi-session route
+   * utilization counts everything the provider counts: the system prompt, the tool schemas and the messages
+   * (characters / 4, times a margin calibrated from the provider's usage), plus the reply's reservation and Pi's own
+   * 4,096 (#509).
+   */
   ceilingPercent?: number;
-  /** Prune down toward this percent of the current model context window. */
+  /** Prune down toward this percent of the current model context window, measured the same way. */
   floorPercent?: number;
   /** Never prune below this many recent prompt-window messages, even if the floor target would. */
   minRecentMessages?: number;
