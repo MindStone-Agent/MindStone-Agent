@@ -2,6 +2,7 @@ import { estimatePromptTokens } from "../context/index.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { discoverMindStoneSkills, loadMindStoneSkillArtifact, skillOutlineMarkdown, validateSkillId, type MindStoneSkillArtifact, type MindStoneSkillSummary } from "./artifacts.js";
 import { readDisabledMindStoneSkills } from "./disabled.js";
+import { PROPOSAL_SHAPES } from "../channels/proposal-repair.js";
 
 /**
  * Installed skills in the owner's prompt (#104), in one of two forms:
@@ -194,7 +195,11 @@ export function skillsConfigIssues(skills: unknown): string[] {
  * `loadOnDemand` gives the catalog form (#342 item 5); pass it only for a turn
  * that is also offered skill_load.
  */
-export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?: number; only?: string[]; loadOnDemand?: boolean } = {}): MindStoneSkillsPromptResult {
+export function buildMindStoneSkillsPrompt(
+  skillsDir: string,
+  /** `lastProposalFeedback`: what happened to the skill proposal in the agent's last reply (#448), said after the instructions. */
+  options: { budget?: number; only?: string[]; loadOnDemand?: boolean; lastProposalFeedback?: string } = {},
+): MindStoneSkillsPromptResult {
   const budget = options.budget ?? SKILLS_PROMPT_BUDGET;
   const mode: MindStoneSkillsPromptMode = options.loadOnDemand === true ? "catalog" : "full";
   // Nothing here may fail an owner's turn: an unreadable skills directory
@@ -260,13 +265,16 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
     );
   }
   lines.push(
-    "When the owner asks you to create a skill, draft it and propose it for install by ending your reply with one fenced block, with the closing ``` on its own line:",
+    "When the owner asks you to create a skill, draft it and propose it for install by ending your reply with one fenced block, with the closing ``` on its own line, like this one:",
     "```mindstone-skill-proposal",
-    '{"id":"lowercase-with-hyphens","label":"Short name","description":"What it does","goal":"What it is for","whenToUse":["..."],"outputs":["..."],"safetyNotes":["..."],"instructions":"The skill\'s instructions, in markdown"}',
+    PROPOSAL_SHAPES.skill.example,
     "```",
+    // Each field's exact shape, lists included (#448: a well-formed block with a wrong field is refused).
+    `The JSON is ${PROPOSAL_SHAPES.skill.shape.replace(/^One JSON object: /, "one object: ")}`,
     "Before the block, tell the owner in a sentence or two what the skill does. Don't say yourself that it is waiting for approval or where to approve it: where the owner reads your reply, that is added for them.",
     "The block itself is never shown to the owner: it is taken out of your reply and becomes the proposal. So don't mention the block, don't say it is below, and don't say you can't tell whether it arrived.",
     "Only propose a skill when the owner asks for one. It is held for the owner's approval and does nothing until then.",
+    ...(options.lastProposalFeedback?.trim() ? [options.lastProposalFeedback.trim()] : []),
     "</mindstone-skills>",
   );
   const promptText = lines.join("\n");

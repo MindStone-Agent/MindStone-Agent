@@ -49,6 +49,7 @@ import {
   normalizeQuoteText,
   quotableOwnerText,
   readAgentSaveLedger,
+  agentStoreKey,
   recordAgentSaveOwnerMessage,
   saveAgentMemory,
   type AgentMemorySaveKind,
@@ -68,7 +69,7 @@ import { workingNoteRewindChange } from "./working-note-rewind.js";
  */
 export const AGENT_SAVE_STAND_INS: ReadonlyArray<string | RegExp> = [IMAGE_NOTE_PATTERN, ATTACHMENT_NOT_READ_NOTE];
 
-export type AgentSaveAppendEvent = (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown> }) => void;
+export type AgentSaveAppendEvent = (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown>; paths?: MindStoneRuntimePaths }) => void;
 
 export type AgentSaveTurn = {
   config: MindStoneConfig | undefined;
@@ -137,7 +138,7 @@ export function forgetTakenBackOwnerMessages(turn: Pick<AgentSaveTurn, "entries"
     // Fails closed: the ledger could be neither rewritten nor removed, so it may still hold a message taken back.
     // Nothing earlier in this conversation is quotable from now on: in this process (the set), and after a restart
     // (an event in the conversation's transcript, a different file from the ledger; #408 security review L2).
-    LEDGER_CLEANUP_FAILED.add(turn.sessionKey);
+    LEDGER_CLEANUP_FAILED.add(ledgerKey(turn.sessionKey, paths));
     console.warn(`[mindstone] the owner messages an edit took back could not be taken out of the save ledger, so nothing earlier in this conversation can be quoted: ${error instanceof Error ? error.message : String(error)}`);
     try {
       appendEvent?.({ sessionKey: turn.sessionKey, agentId: turn.agentId ?? "", runId: turn.runId ?? "", source: turn.source, text: "The save ledger could not be cleaned after an edit; earlier messages can't be quoted in this conversation.", metadata: { event: AGENT_SAVE_LEDGER_UNTRUSTED } });
@@ -147,15 +148,22 @@ export function forgetTakenBackOwnerMessages(turn: Pick<AgentSaveTurn, "entries"
   }
 }
 
-/** Conversations whose ledger cleanup failed in this process: their ledger is not trusted (N2 of #408's review). */
+/**
+ * Conversations whose ledger cleanup failed in this process: their ledger is not trusted (N2 of #408's review). Keyed
+ * by agent store and session key (#391): the same session key in two stores is two conversations.
+ */
 const LEDGER_CLEANUP_FAILED = new Set<string>();
+
+function ledgerKey(sessionKey: string, paths: MindStoneRuntimePaths | undefined): string {
+  return `${paths ? agentStoreKey(paths) : "default"}\u0000${sessionKey}`;
+}
 
 /** The transcript event that marks a conversation's ledger as not trusted, read again after a restart. */
 export const AGENT_SAVE_LEDGER_UNTRUSTED = "agent_save_ledger_untrusted";
 
 /** Whether this conversation's ledger is not trusted: its cleanup failed in this process, or the transcript says it did. */
-export function agentSaveLedgerUntrusted(sessionKey: string, entries: readonly TranscriptEntry[]): boolean {
-  return LEDGER_CLEANUP_FAILED.has(sessionKey) || entries.some((entry) => entry.role === "event" && entry.metadata?.event === AGENT_SAVE_LEDGER_UNTRUSTED);
+export function agentSaveLedgerUntrusted(sessionKey: string, entries: readonly TranscriptEntry[], paths?: MindStoneRuntimePaths): boolean {
+  return LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) || entries.some((entry) => entry.role === "event" && entry.metadata?.event === AGENT_SAVE_LEDGER_UNTRUSTED);
 }
 
 /**
@@ -292,7 +300,7 @@ export function agentSaveToolsForTurn(turn: AgentSaveTurn, deps: AgentSaveDeps):
   // a restart (fails closed).
   let earlier: QuotableMessage[] | undefined;
   const earlierMessages = (): QuotableMessage[] => {
-    if (agentSaveLedgerUntrusted(turn.sessionKey, turn.entries)) return [];
+    if (agentSaveLedgerUntrusted(turn.sessionKey, turn.entries, deps.paths)) return [];
     earlier ??= earlierQuotableOwnerMessages(turn.entries, owner, readAgentSaveLedger(turn.sessionKey, deps.paths), deps.earlierMax ?? AGENT_SAVE_EARLIER_MAX);
     return earlier;
   };
