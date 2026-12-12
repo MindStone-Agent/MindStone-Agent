@@ -134,6 +134,8 @@ services:
       MINDSTONE_SANDBOX_EGRESS_PROXY: http://egress:3128
     volumes:
       - sandbox-token:/run/mindstone-sandbox:ro
+      # Read-only, and it must stay so: the gateway and the sandbox are both uid 1000, so the files'
+      # owner is the sandbox's own user and :ro is the only barrier. Never mount it into another sandbox (#396).
       - skill-files:/skills:ro
 
   # The sandbox's egress proxy (#220): its only way out. It lets HTTPS tunnels (port 443) and plain
