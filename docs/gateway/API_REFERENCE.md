@@ -720,15 +720,26 @@ A call: `{ id, at, userId, audience, agentId, personaId, conversationId, session
   key and stores the override under it, keeping the id in the entry's `userId`; a body never names a
   key. In `policy` objects sent and returned by these routes, `overrides` is keyed by Console user
   id. Agents are named by their `ua-` id, never their name.
+- **MCP grants are never sent whole.** In a request body a `tools.mcp` entry is `false`, or an
+  object holding only `schemaHash` and, optionally, `"allowAgain": true` (`400` otherwise). In a
+  response each entry is `{ schemaHash, state }`, `state` being `granted` or the reason it is inert.
+  The binding (the server's address, the secret's name and the secret file's stamp) never reaches a
+  browser. The gateway binds an entry only when a write adds it, changes its `schemaHash` or carries
+  `allowAgain`; every other entry keeps its stored binding, so a save that resends an inert entry
+  leaves it inert.
+- **Keys** `__proto__`, `constructor` and `prototype` are refused anywhere in a body (`400`), as in
+  the admin API's config merge.
+- **Etags.** Every write returns the policy's new `etag`. While the file is missing, `GET` returns
+  the etag `"missing"`, and the first write sends it. `If-Match: *` is accepted only on Reset.
 
 | Endpoint | What it does |
 |---|---|
-| `GET /admin/user-policy` | `{ ok, policy, etag, effectiveDefaults, problems }`. `policy` is the stored policy (with `overrides` keyed by Console user id), or `null` when the file is missing or invalid. `etag` is also the `ETag` header. `effectiveDefaults` is the `users` and `admins` levels as they apply now: the stored values over the defaults, with the agent caps from `multiUser.maxAgentsPerUser` while the policy doesn't set them. `problems: [{ kind, path?, error }]`, where `kind` is `invalid` (the file is invalid, so Users' agents are chat only; the Console shows the banner and "Reset to defaults"), `unknown_key` (ignored, never grants) or `has_no_effect` (a per-agent key that would widen, ignored). |
-| `PATCH /admin/user-policy` | A JSON merge patch (RFC 7396) on the policy object; `null` removes a key. `If-Match` is required (`428` without one; `412`, `code: "stale"`, when the policy changed since it was read). The whole result is validated before anything is written (`422`, below), classified for widening (below), written atomically and audited. `200` with `{ ok, policy, etag }`. |
-| `PUT /admin/user-policy` | Replaces the policy whole, with the same checks. "Reset to defaults" is `PUT` with the body `{}` and `If-Match: *`; it is classified like any write, so it needs the advanced-settings permission whenever it widens, and from an invalid file (chat only) it always does. `200` with `{ ok, policy, etag }`. |
-| `GET /admin/user-policy/options` | Everything the Admin can choose from, for the editor: `{ ok, models, mcpTools, skills, personas, knowledgebases }`. `models`: the install's User choices with context size. `mcpTools`: each pinned tool with its server, name, the first line of its pinned description, `schemaHash`, and its binding state for Users (`granted`, `not_granted`, or the reason a grant is inert: the tool's text changed, or the server's address or credential changed). `skills`: each Admin skill with `runsCode`, and for a code-running one the file that makes it so. `personas`: each persona with what it would bring to a User's agent (the skills and KBs it lists that the User's grants also allow; "none" when it lists none). `knowledgebases`: the install's KBs, never the install's own `documents` KB. |
-| `GET /admin/user-policy/users/<userId>` | One User's view: `{ ok, override, effective, agents: [{ id, createdAt, model, override, effective }] }`. `override` is that User's stored override (or `null`), `effective` the User's grants after the role level and the override (5.1, without any one agent's narrowing). `agents` are the User's agents, by id, creation date and model; the Owner is the User in the path. **No agent names**, ever (Q10 A, #395 Q2). A user id with no override and no agents gets `override: null` and an empty `agents` list (the gateway keeps no list of Users). |
-| `PATCH /admin/user-agents/<ua-id>` | The Admin's actions on one User's agent (#395 Q3). Body: `rankedRecall` and/or `model`, nothing else (`400`). `rankedRecall: false` writes the Admin's per-agent "off" into the policy (`overrides.<owner>.perAgent.<ua-id>.rankedRecall`), which the Owner's own switch can't undo; `rankedRecall: true` removes it (the Owner's switch then decides again); that is free, since it returns the agent to the default and reads only its own memory (#395 Q1). Both are Admin-only and audited. `model` is the Q21 override: one of the install's User choices (`422`, `code: "model_not_allowed"`, otherwise); it changes the agent's locked model from the next message, is audited with the agent id and both models, and the Owner sees the warning on the agent's settings and as a line in the next reply. An id that isn't a User's agent gets the same `404` as one that doesn't exist. `200` with `{ ok }`. |
+| `GET /admin/user-policy` | `{ ok, policy, etag, effectiveDefaults, problems }`. `policy` is the stored policy (with `overrides` keyed by Console user id, and each `tools.mcp` entry shown as `{ schemaHash, state }`), or `null` when the file is missing or invalid. `etag` is also the `ETag` header: `"missing"` for a missing file, `null` for an invalid one. `effectiveDefaults` is the `users` and `admins` levels as they apply now: the stored values over the defaults, with the agent caps from `multiUser.maxAgentsPerUser` while the policy doesn't set them. `problems: [{ kind, path?, error }]`, where `kind` is `invalid` (the file is invalid, so Users' agents are chat only; the Console shows the banner and "Reset to defaults"), `unknown_key` (ignored, never grants), `has_no_effect` (a per-agent key that would widen, ignored) or `dangling` (an id that names nothing any more: it grants nothing, never blocks a write, and removing it is free). |
+| `PATCH /admin/user-policy` | A JSON merge patch (RFC 7396) on the policy object; `null` removes a key. `If-Match` is required, with the `GET`'s etag (`428` without one or with `*`; `412`, `code: "stale"`, when the policy changed since it was read). While the file is invalid there is nothing to patch: `409`, `code: "policy_invalid"`; only Reset replaces it. The result's shape is checked in full and each id the patch adds or changes is checked (`422`, below); ids already stored aren't, so a removed skill or agent never blocks a save. Then the write is classified for widening (below), written atomically and audited. `200` with `{ ok, policy, etag }`. |
+| `PUT /admin/user-policy` | Replaces the policy whole, with the same checks and the `GET`'s etag; while the file is invalid, only Reset is accepted (`409`, `code: "policy_invalid"`). A body that omits `adminAgentAccess` keeps the stored list. "Reset to defaults" is `PUT` with the body `{ "version": 1 }` and `If-Match: *` (or the `GET`'s etag). It keeps the stored `adminAgentAccess`; from an invalid file the list can't be read, so it writes none, and each formerly Chosen agent stays Admins only. It is classified like any write, measured from chat only when the file is invalid; with version 1's defaults it never needs the advanced-settings permission. `200` with `{ ok, policy, etag }`. |
+| `GET /admin/user-policy/options` | Everything the Admin can choose from, for the editor: `{ ok, models, mcpTools, skills, personas, knowledgebases }`. `models`: the install's User choices with context size. `mcpTools`: each pinned tool with its server, name, the first line of its pinned description, `schemaHash`, and its binding state for Users (`granted`, `not_granted`, or the reason a grant is inert: the tool's text changed, or the server's address or credential changed). `skills`: each Admin skill with `runsCode`, and for a code-running one the file that makes it so. `personas`: each persona with what it would bring to a User's agent (the skills and KBs it lists that the `users` level allows, the per-User page applying that User's override; "none" when it lists none). `knowledgebases`: the install's KBs, never the install's own `documents` KB. |
+| `GET /admin/user-policy/users/<userId>` | One User's view: `{ ok, override, effective: { user, admin }, agents: [{ id, createdAt, model, override, effective: { user, admin } }] }`. `override` is that User's stored override (or `null`). `effective` is the User's grants after the role level and the override (5.1, without any one agent's narrowing), computed under both roles: the gateway keeps no list of Users or their roles, and computes both for the widening check anyway, so the Console shows the one matching the role it shows for that account. Each agent's `effective` adds that agent's narrowing, under both roles. `agents` are the User's agents, by id, creation date and model; the Owner is the User in the path. **No agent names**, ever (Q10 A, #395 Q2). A user id with no override and no agents gets `override: null` and an empty `agents` list (the gateway keeps no list of Users). |
+| `PATCH /admin/user-agents/<ua-id>` | The Admin's actions on one User's agent, or on an Admin's own `ua-` agent (#395 Q3). Body: `rankedRecall` and/or `model`, nothing else (`400`). `If-Match` with the policy's etag (`428` without; `412`, `stale`). `rankedRecall: false` writes the Admin's per-agent "off" into the policy (`overrides.<owner>.perAgent.<ua-id>.rankedRecall`), which the Owner's own switch can't undo; `rankedRecall: true` removes it (the Owner's switch then decides again); that is free, since it returns the agent to the default and reads only its own memory and Documents, plus Admin KBs the policy already grants (#395 Q1). Both are Admin-only and audited. `model` is the Q21 override: one of the install's User choices (`422`, `code: "model_not_allowed"`, otherwise); it changes the agent's locked model from the next message, is audited with the agent id and both models, and the Owner sees the warning on the agent's settings and as a line in the next reply. A configured agent's id gets the same `404` as one that doesn't exist. `200` with `{ ok, etag }`, the policy's new etag. |
 | `GET /user/capabilities` | What the caller's agents may do, for the Console's User pages: `UserCapabilities` (below), for the caller's role and override. Display only; the gateway enforces on every turn and write. |
 | `GET /user/agents/<ua-id>/capabilities` | The same for one of the caller's own agents, with that agent's narrowing and its record applied. Another user's agent, and an id that doesn't exist, get the same `404`, byte for byte. |
 
@@ -744,10 +755,13 @@ a grant nobody unlocked.
 
 | Widening of | Needs the advanced-settings permission |
 |---|---|
-| Web search, web fetch, an MCP tool, delegation, memory | Yes |
+| Web search, web fetch, an MCP tool, delegation | Yes |
+| An MCP entry bound afresh (new, a changed `schemaHash`, or "Allow again") | Yes, whatever the before-and-after comparison shows |
+| Memory beyond the agent's own (shared or Admin memory) | Yes; version 1 has no key for it |
+| `tools.memory` back on | No: it is the User default and reads only the agent's own memory; background learning follows the install's `memory.learning.enabled`, never `tools.memory` alone (#395 Q1) |
 | Admin skills, Admin KBs | Yes |
 | Personas | No: a persona's skill and KB lists are intersected with the User's grants, so it brings only its text (#395 Q1) |
-| The Admin's per-agent Ranked Recall switch back on | No: it returns the agent to the default and reads only the agent's own memory (#395 Q1) |
+| The Admin's per-agent Ranked Recall switch back on | No: it returns the agent to the default and reads only its own memory and Documents, plus Admin KBs the policy already grants (#395 Q1) |
 | The plan tool, `kb_search`, the agent's own Documents | No |
 | `agents.create`, `agents.max`, `models.from` | No |
 | `skills.builder`, `skills.sharing` | No |
@@ -762,11 +776,12 @@ and, where one field is at fault, `field`. Nothing is written when a write is re
 
 | `code` | Status | When |
 |---|---|---|
-| `would_widen` | `422` | A per-agent key that would widen: a boolean other than `false`, or `rankedRecall` other than `false`. (A per-agent list is intersected with the User level's, so it can't widen.) |
+| `would_widen` | `422` | A per-agent key outside the per-agent set (design 5.1), or a per-agent value that would widen: a boolean, `tools.mcp` entry or `rankedRecall` other than `false`. (A per-agent list is intersected with the User level's, so it can't widen.) |
 | `skill_runs_code` | `422` | A code-running skill in `skills.available`. `error` names the file, for example "This skill holds a file that isn't text (scripts/run.py), which needs a sandbox for each agent. That isn't available for Users' agents yet." |
-| `unknown_id` | `422` | An id that names no installed skill, persona, KB, model or pinned MCP tool; a `perAgent` id that isn't an agent of the User whose override names it. |
+| `unknown_id` | `422` | An id the write adds or changes that names no installed skill, persona, KB, model or pinned MCP tool, or a `perAgent` id that isn't an agent of the User whose override names it. Ids already stored are reported as `dangling` instead. |
 | `reserved_kb` | `422` | The install's own `documents` KB in `knowledgebases.available`. |
-| `use_agents_page` | `422` | A body whose `adminAgentAccess` differs from the stored one. The policy routes carry it over unchanged; Chosen Users are set on the Agents page (#534). |
+| `use_agents_page` | `422` | A body that names `adminAgentAccess` with a value other than the stored one, or `null`. A body that omits it keeps the stored list; Chosen Users are set on the Agents page (#534), in the order design 5.1 gives. |
+| `policy_invalid` | `409` | The policy file is invalid: a `PATCH`, a `PUT` other than Reset, or an Agents page access write. |
 | `always_addressable` | `422` | `default` chosen for Chosen Users (the Agents page's routes). |
 | `multi_user_off` | `409` | Chosen Users set while `multiUser.enabled` is off (the Agents page's routes). |
 | `advanced` | `403` | A widening without the advanced-settings permission. |
@@ -793,8 +808,11 @@ and new grant state (on or off, or ids), never any other content; a refused writ
   "knowledgebases": { "documents": { "on": true }, "available": [{ "id": "…", "name": "…" }] } }
 ```
 
+- **Per agent,** `GET /user/agents/<ua-id>/capabilities` also carries
+  `"rankedRecall": { "on": false, "reason": "off_by_admin" }` when the Admin turned it off, so the
+  Owner's own switch is never a setting that silently does nothing.
 - **Reasons are codes:** `not_granted`, `off_at_install`, `not_available`, `at_cap`,
-  `creation_off`, `policy_unreadable`, `needs_agent_sandbox`. The Console turns each into a sentence;
+  `creation_off`, `policy_unreadable`, `needs_agent_sandbox`, `off_by_admin`. The Console turns each into a sentence;
   it never shows a bare disabled control.
 - **Only granted items are named.** MCP tools, skills, KBs and personas appear by name only when
   granted. Ungranted ones are the Admin's information, so only the category's state shows.

@@ -375,7 +375,7 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
     model outside the allowlist can't be chosen, and that a direct API attempt to change or override
     an agent's model gets the readable refusal.
 - **Persona toggles from the header,** under the agent's name: the agent's `enabledPersonas` (9.4),
-  each with a switch, plus "Request a persona" (9.3).
+  one active at a time (Q4 A), plus "Request a persona" (9.3).
 
 ### 4.3 Data isolation
 
@@ -435,14 +435,15 @@ agent's transcripts. They are never indexed or learned from, and no Admin route 
 |---|---|---|
 | Memory, MEMORY.md, journals, learned, handoff | yes | Admin memory reaches Users' agents only per Q1 |
 | Recall index, transcripts, Pi sessions, weights | yes | none |
-| Documents | yes | Admin shared KBs only through `knowledgebases.available` or an enabled persona |
+| Documents | yes | Admin shared KBs only through `knowledgebases.available`; an enabled persona's KB lists are intersected with it (5.1) |
 | Working note, plan, files out | yes | none |
 | Skills | private skills per User; each agent chooses which | Admin and shared skills through the policy |
 | Personas | enablement per agent | definitions through availability |
 | Sandbox workspace | yes (section 8) | none |
 
-**Persona private KBs are Admin content.** A User who enables the persona gets that content in
-recall, and the persona's availability control says so.
+**Persona private KBs are Admin content.** They reach the Admin's own agents with their persona and
+never a User's agent: on a User's agent a persona brings only its text (5.1, amended 2026-12-12).
+The persona's availability control says what it brings.
 
 ### 4.4 What an Admin can and cannot see
 
@@ -500,21 +501,32 @@ permission (`admin/permissions.json`).
   `PATCH /admin/config/<section>` can reach it, so no setting #395 adds can be typed into JSON from
   the Console. Like the advanced-settings permission, it is runtime state, so a config patch can't
   grant it.
-- **Writers.** Only the `/admin/user-policy` routes, plus the Agents page's access routes (#534),
-  which are the only writers of `adminAgentAccess`. Every write happens under the admin write lock,
-  validates the whole result before writing, writes a temporary file and renames it (mode 0600),
-  takes an etag (`If-Match`), and is audited.
+- **Writers.** Three, and no others:
+  - the `/admin/user-policy` routes;
+  - `PATCH /admin/user-agents/<ua-id>`, which writes only
+    `overrides.<owner>.perAgent.<ua-id>.rankedRecall` in the policy (its model override writes the
+    agent's record);
+  - the Agents page's access routes (#534), the only writers of `adminAgentAccess` ("Chosen Users",
+    below the key table).
+
+  Every write happens under the admin write lock, reads the stored file inside the lock, checks the
+  result's shape in full and each id it adds or changes ("Dangling ids", below), writes a temporary
+  file and renames it (mode 0600), and is audited. The `/admin/user-policy` routes and
+  `PATCH /admin/user-agents/<ua-id>` take the policy's etag (`If-Match`); the Agents page's access
+  routes change only that agent's entry, inside the lock. Every write returns the policy's new
+  etag.
 - **A marker for "written before".** After the rename succeeds, a write also creates
   `admin/user-policy.written`, so a policy file that later goes missing reads as invalid, not as
   "use the defaults". A crash between the two leaves a valid file and no marker, never a marker with
   no file. Deleting both on the host gives the defaults: host access is the trust boundary (T20).
-- **Reading.** Fresh on every User-agent turn and every User write, with no cache. The file is
+- **Reading.** Fresh on every User-agent turn, every User write, and every User's chat with an
+  Admin agent (which reads only `adminAgentAccess`), with no cache. The file is
   opened without following links, must be a regular file with exactly one name (one hard link), and
   its size is checked on the open file (at most 256 KB) before it is read, as USER.md is read since
   the #140 review. Any refusal reads as invalid (the fail-safe table below).
 - **The agent cap moves here.** #391's host-only `multiUser.maxAgentsPerUser` seeds both
-  `users.agents.max` and `admins.agents.max` while the policy doesn't set them. The first save from
-  the Console writes the values the Admin saw. `mindstone doctor` then says the config key is
+  `users.agents.max` and `admins.agents.max` while the policy doesn't set them. The first write puts both
+  caps into the file (the seeded values, unless that write sets them). `mindstone doctor` then says the config key is
   ignored and can be removed, and config validation keeps accepting it, so an install mid-upgrade
   doesn't fail. Nothing else #395 adds lives in config.
 
@@ -554,21 +566,43 @@ permission (`admin/permissions.json`).
 |---|---|---|
 | `*.agents.create` | bool | May this role or User create agents (`POST /user/agents`). |
 | `*.agents.max` | int 1 to 50 | Cap on agents owned, counted under the agent index's lock. To stop creation, use `create: false`. |
-| `*.models.from` | `"install"` or `{ "only": [ids] }` | The models offered at creation: the install's User choices (`routing.availableModels`, else only `routing.defaultModel`; #546), or a subset of them. |
-| `tools.memory` | bool | One switch for memory search and read, saves, `memory_feedback`, learning, the working note, MEMORY.md and the agent's own invariants. |
+| `*.models.from` | `"install"` or `{ "only": [ids] }` | The models offered at creation: the install's User choices (#391's rule over #546's list: `routing.availableModels` when it is set, else only `routing.defaultModel`), or a subset of them. |
+| `tools.memory` | bool | The agent's own memory: memory search and read, saves (with the scoring done when a memory is saved), `memory_feedback`, MEMORY.md, the agent's own invariants and Ranked Recall. It never turns on background learning or the working note by itself ("Own memory, and the background models", below). |
 | `tools.todo`, `tools.kbSearch` | bool | The plan tool; `kb_search`. |
 | `tools.webSearch`, `tools.webFetch` | bool | Each web tool separately. |
-| `tools.mcp` | map of `"<server>/<tool>"` to a binding, or `false` | A grant per pinned MCP tool, never a wildcard. The binding is `{ schemaHash, url, secret, secretStamp, serverAddedAt }`: the pinned tool's hash, the server's address, the stored secret's name, a stamp of the secret file (its device, inode, size, modification time and change time, read with `fstat`, never its value) and the server entry's `addedAt`. The Console sends only `schemaHash`; the gateway computes the rest at write time. Any mismatch later (the tool re-pinned, the address or secret changed, the secret rewritten under the same name, the server removed and added back) makes the grant inert until the Admin allows it again. `false` is an explicit deny in an override. |
+| `tools.mcp` | map of `"<server>/<tool>"` to a binding, or `false` | A grant per pinned MCP tool, never a wildcard. The binding is `{ schemaHash, url, secret, secretStamp, serverAddedAt }`: the pinned tool's hash, the server's address, the stored secret's name, a stamp of the secret file (its device, inode, size, modification time and change time, read with `fstat`, never its value) and the server entry's `addedAt`. The Console sends only `schemaHash`; the gateway computes the rest at write time. Any mismatch later (the tool re-pinned, the address or secret changed, the secret rewritten under the same name, the server removed and added back) makes the grant inert until the Admin allows it again. `false` is an explicit deny in an override. The gateway binds an entry only when a write adds it, changes its `schemaHash`, or carries `"allowAgain": true` (the Console's "Allow again"); every other entry in the result keeps its stored binding exactly, so a save that resends an inert entry leaves it inert. Any fresh binding is an MCP widening and needs the advanced-settings permission, whatever the before-and-after comparison shows. In a request body an entry is `false`, or an object holding only `schemaHash` and, optionally, `allowAgain` (`400` otherwise). Responses show each entry as `{ schemaHash, state }`, where `state` is `granted` or the reason it is inert: never the address, the secret's name or the stamp. |
 | `tools.delegate.ownAgents` | bool | The agent may ask its Owner's other agents, and itself for a fresh start (5.3). Admin agents are never targets in #395. |
 | `skills.available` | list of Admin skill ids | Admin skills offered to User agents. Code-running skills can't be listed (below). |
 | `skills.builder`, `skills.sharing` | bool | Read by #397 (Skill Builder in User mode; `skill_share`). Stored, validated and served by #395. |
 | `personas.available` | list of persona ids | Personas a User may enable on their agents (#398 reads it). |
 | `knowledgebases.documents` | bool | The agent's own Documents KB, in recall and `kb_search`. |
 | `knowledgebases.available` | list of install KB ids | Admin KBs added to the agent's recall and `kb_search`. The install's own `documents` KB can never be listed: it holds the Admin's uploads (4.1 row 10). |
-| `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. A request body never names a key. |
-| `overrides.<userKey>.perAgent.<ua-id>` | narrowing keys | One agent's narrowing. Kept apart from the role keys under `agents` (`create`, `max`), so the two never merge. The agent must be owned by that User. |
+| `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. A request body never names a key. An Admin's own `ua-` agents take overrides and per-agent entries the same way, under the Admin's key. |
+| `overrides.<userKey>.perAgent.<ua-id>` | narrowing keys | One agent's narrowing; the keys it may hold are listed under "How the levels compose". Kept apart from the role keys under `agents` (`create`, `max`), so the two never merge. The agent must be owned by that User. |
 | `overrides.<userKey>.perAgent.<ua-id>.rankedRecall` | `false` only | The Admin's per-agent Ranked Recall switch (#395 Q3). Kept here, not in the agent's record, so the Owner's switch can't undo it. Removing it (Ranked Recall back on) is free, and like the "off" it is Admin-only and audited. |
-| `adminAgentAccess.<id>.users` | list of userKeys | "Chosen Users" for a configured Admin agent (#534): the Users who may chat with it beyond `routing.nonOwnerAgents`. A chosen chat is plain chat (Q3 A), still `non_owner`. Written only by the Agents page's access routes, in an order that never leaves an Admin agent wider than that page shows; the policy routes carry it over unchanged and refuse a different value. `default` can't be chosen (it is always addressable). The reader ignores an entry whose agent isn't configured. |
+| `adminAgentAccess.<id>.users` | list of userKeys | "Chosen Users" for a configured Admin agent (#534): the Users who may chat with it beyond `routing.nonOwnerAgents`. A chosen chat is plain chat (Q3 A), still `non_owner`. Written only by the Agents page's access routes, in the order under "Chosen Users" below. `default` can't be chosen (it is always addressable). The reader ignores an entry whose agent isn't configured. |
+
+**Chosen Users: one writer, and the order of its writes.** `adminAgentAccess` is written only by
+the Agents page's access routes (#534), under the admin write lock, in an order that never leaves an
+Admin agent wider than that page shows:
+- **To Chosen:** in `config.json`, if `routing.nonOwnerAgents` is unset, set it to every configured
+  agent except this one; otherwise remove this id from it. Then write the agent's entry. If the
+  policy write fails, the agent is left Admins only, never Everyone, and the response says so.
+- **To Everyone** (from Chosen): add the id to `routing.nonOwnerAgents`, then clear the entry.
+- **To Admins only** (from Chosen or Everyone): clear the entry first; then, if
+  `routing.nonOwnerAgents` is unset (which makes every agent addressable), set it to every configured
+  agent, and remove this id. A crash between the two leaves the agent no wider than it was.
+- **Deleting an agent** clears its entry in the same locked write, before the config change.
+  **Creating one** clears any entry for its id first, so a recreated id starts with no Chosen Users.
+- **While the policy file is invalid,** an access write is refused (`409`, `policy_invalid`): the
+  stored list can't be read, so it can't be changed safely.
+- **The policy routes carry the stored list over.** A body that omits `adminAgentAccess` keeps it
+  (`PUT` and Reset included); a body that names it with another value, or `null`, gets `422`,
+  `use_agents_page`. From an invalid file the list can't be read, and `config.json` doesn't record
+  who was chosen, so Reset writes none: each formerly Chosen agent stays Admins only (its id is
+  already out of `routing.nonOwnerAgents`), and the banner says so before the Admin confirms.
+- **Residual:** an entry left by a crash after the first step of "To Everyone" is cleared by the
+  next access write for that agent. Until then it only covers an agent that is already Everyone.
 
 **Not in version 1, on purpose:** `sandbox`, its limits, and `computerUse`. Each would be a
 setting that does nothing until #396 or #399. #396 adds `sandbox` as an optional key in the same
@@ -596,7 +630,10 @@ effective(A) = granted(A) + ownPrivateSkills(A)
     `knowledgebases.recall.enabled`.
   - Skills: installed, not disabled, not code-running. Personas and KBs: loadable; never the
     install's `documents` KB.
-  - Models: the install's User choices (#546).
+  - Models: the install's User choices (#391's rule over #546's list).
+  - Background learning and the working note: `memory.learning.enabled` and
+    `memory.workingNote.enabled` (turning either back on needs the advanced-settings permission, as
+    it does today).
   - Delegation: `routing.mode` is `pi-session`, no `routing.pi.noExtensions`, and
     `routing.delegation.enabled` is not false. The install's other delegation settings
     (`routing.delegation.nonOwner`, `routing.delegation.agents`, and each configured agent's own
@@ -613,11 +650,16 @@ effective(A) = granted(A) + ownPrivateSkills(A)
   - nested objects (`tools`, `skills`, `agents`, `knowledgebases`) merge per key down to those
     leaves;
   - `perAgent` is never merged into the role object.
-- **`overrides[U].perAgent[A]`:** narrowing only. A boolean may only be `false`, a list is
-  intersected, and `rankedRecall` may only be `false`. A key that would widen is refused when written
-  (`422`, `would_widen`); one edited in by hand is ignored, and `mindstone doctor` names it.
+- **`overrides[U].perAgent[A]`:** narrowing only. The keys it may hold: the `tools` booleans
+  (`tools.delegate.ownAgents` included) and `tools.mcp` entries, `false` only; `skills.available`,
+  `personas.available` and `knowledgebases.available`, each intersected with the User level;
+  `knowledgebases.documents`, `false` only; and `rankedRecall`, `false` only. A key not set leaves
+  the User level as it is, so an empty `tools.mcp` narrows nothing. Any other key, or a value that
+  would widen, is refused when written (`422`, `would_widen`); one edited in by hand is ignored,
+  and `mindstone doctor` names it.
 - **`narrowing(record(A))`:** the agent's own record narrows. Ranked Recall is on only when the
-  record **and** the policy allow it; from #398, `enabledPersonas` too.
+  record allows it, the Admin's per-agent switch isn't `false`, and `tools.memory` holds; from #398,
+  `enabledPersonas` narrows too.
 - **`ownPrivateSkills(A)`, added after the intersection:** #397's per-agent choice of the Owner's
   private skills (9.1). They live in the User's own folder, outside the install, so they are not
   intersected with it. They are added only while `skills.builder` holds, and only after the
@@ -630,17 +672,30 @@ User. Even that stays inside the install envelope: no level grants what the inst
 or has turned off. (This replaces the draft's "the most specific level wins, but it can never grant
 beyond the User level".)
 
-**Ranked Recall back on is not a memory widening.** When the Admin removes their per-agent "off",
-the agent returns to the approved default (Ranked Recall is on for Users' agents) and reads only its
-own memory, so it needs no advanced settings; #395 Q1's memory widening means memory beyond the
-agent's own (shared or Admin memory), and that still needs them.
+**Own memory, and the background models (#395 Q1, ruled 2026-12-12).**
+- `tools.memory` on gives a User's agent the memory tools and the scoring done when a memory is
+  saved, over its own memory only.
+- Background learning on a User's turn needs the install's `memory.learning.enabled` (in the
+  envelope above) as well as `tools.memory`; `tools.memory` alone never turns it on. The working
+  note follows `memory.workingNote.enabled` the same way. Test requirement: with the install's
+  learning off and the policy's `tools.memory` on, no User turn reaches the learning model.
+- **Turning own memory back on is not a memory widening.** When the Admin turns `tools.memory` back
+  on, or removes their per-agent Ranked Recall "off", the agent returns to the approved default
+  (both are on for Users' agents) and reads only its own memory and Documents, plus Admin KBs the
+  policy already grants, so it grants nothing new and needs no advanced settings. Both switches stay
+  Admin-only and audited. #395 Q1's memory widening means memory beyond the agent's own (shared or
+  Admin memory); version 1 has no key for it, and a key that adds it will need the permission.
 
 **Personas bring only their text (#395 Q1).** On a User's agent, a persona's own lists (its
 `skills`, its `knowledgebases` and its workflow steps' KB lists) are intersected with the User's
 skill and KB grants, and a persona that lists none brings none, never "every installed". Personas
 list no tools. So a persona adds its text and nothing the User's other grants don't already allow;
 its private knowledge bases, which no grant can name, don't reach a User's agent. That is why
-granting a persona needs no advanced settings.
+granting a persona needs no advanced settings. On a User's agent the answering persona can only be
+the one the agent has enabled (9.4) that the User's grants still allow (`personas.available`). A
+persona named by the request, a workflow step, a route rule or `personas.active` that isn't that one
+is not loaded: the enabled persona answers, or none does. Every list a persona or a workflow step
+carries (skills and KBs) is intersected with the User's grants.
 
 **Code-running skills stay away from Users' agents until #396.** A skill is text-only only when
 `skill.json` and `SKILL.md` are present and readable, every other entry under its folder (at any
@@ -665,14 +720,21 @@ as the Admin last set it, grants.
 | State of the file | Effective policy | Console | Doctor |
 |---|---|---|---|
 | Missing, and the marker is absent (never written) | The defaults (5.3) | Normal page | Nothing |
-| Missing but the marker is present; unreadable; not JSON; over 256 KB; a link; more than one name; `version` not 1; or any known key of the wrong type | **Chat only.** No tools, no learning, no working note, no Ranked Recall, no skills, no Admin KBs, no new agents. Existing agents still answer. Chosen Users can't be read either, so each Admin agent falls back to its `routing.nonOwnerAgents` access. | A banner naming the problem, and "Reset to defaults" (needs the advanced-settings permission) | Error `userPolicy.invalid` |
+| Missing but the marker is present; unreadable; not JSON; over 256 KB; a link; more than one name; `version` not 1; or any known key of the wrong type | **Chat only.** No tools, no learning, no working note, no Ranked Recall, no skills, no Admin KBs, no new agents. Existing agents still answer. Chosen Users can't be read either, so each Admin agent falls back to its `routing.nonOwnerAgents` access. | A banner naming the problem, and "Reset to defaults" (classified like any write, measured from chat only; with version 1's defaults it needs no permission) | Error `userPolicy.invalid` |
 | Unknown keys, known version | Known keys read; unknown ones ignored (they never grant) | A note listing them | Warning |
 | A per-agent key that would widen | Ignored | Shown as "has no effect" | Warning |
+| An id that names nothing any more ("Dangling ids") | That grant is ignored | Listed as dangling | Warning |
 
 Chat only is below every valid policy, because a valid policy can only add to it. So an invalid
 file can't bring back a grant the Admin removed, such as memory turned off to keep User turns away
 from the background decision model. The file only becomes invalid through the host (T20); the
 gateway's own writes are validated first.
+
+**Dangling ids.** Ids are checked only where a write adds or changes them (`422`, `unknown_id`), as
+the admin API checks only an agent description a change sets. An id already stored that no longer
+names anything (a skill, persona or KB removed, an MCP tool unpinned, a model off the install's
+list, an agent deleted) grants nothing, is reported (`problems`, kind `dangling`; a doctor warning),
+and never blocks a write; removing it is free.
 
 **#288.** Its per-tool "allow for all users" on the MCP page writes `users.tools.mcp` entries.
 
@@ -699,14 +761,16 @@ names; read them through this table.
   turn and passed to every surface: tools, skills, personas, KBs, delegation and Ranked Recall.
   Ungranted tools are never offered, so a call is Pi's unknown-tool error, the mechanism the save
   tools use (`agent-saves.ts:13-14`). A User agent's turn always carries explicit skill and KB
-  lists (`[]` when nothing is granted), never "absent means every one". Admin agents' turns don't
-  read the policy and are unchanged.
+  lists (`[]` when nothing is granted), never "absent means every one". An Admin agent's turn
+  takes no capabilities from the policy and is unchanged; a User's chat with an Admin agent reads
+  only `adminAgentAccess`, to decide whether that User may address it.
 - **Only owned agents in a User's store.** A User's store runs only `ua-` agents whose record its
   owner owns. A configured agent's id there gets the same 404 as an id that doesn't exist.
 - **An unsigned caller.** Until #394 the forwarded user isn't signed. #394 makes Users' agents
   answer only signed requests, and #395 must not merge before #394 does (16). As a second guard, an
   unsigned caller gets the effective policy intersected with the fixed minimum of #391's second
-  slice (own memory, `todo` and `kb_search` on the agent's own Documents), never more.
+  slice (own memory and Ranked Recall from the record, `todo`, and `kb_search` on the agent's own
+  Documents), never more.
 - **Every user route.** `/user/*` routes check ownership and the policy (for example
   `agents.create`, `agents.max` and the model choices on create).
 - **Never only in the UI.** The Console reads `GET /user/capabilities` to hide what is not
@@ -726,8 +790,8 @@ These apply when the policy file is missing (and was never written) and to any k
 |---|---|---|
 | Users can create agents | on, up to 5 each | The spec, with many agents per User. The cap guards disk and index count (Q5). |
 | Admins can create agents | on, up to 10 each | The draft's `admins.maxAgents`. #391's plan caps every owner at 5, so this is the one default that differs from #391's. With `multiUser.maxAgentsPerUser` set, it seeds both caps (5.1). |
-| Models | the install's User choices | `routing.availableModels`, else only `routing.defaultModel` (#546; Q19). |
-| Memory tools on own agent | on | Own memory. |
+| Models | the install's User choices | #391's rule: `routing.availableModels` (#546) when it is set, else only `routing.defaultModel` (Q19). #546 alone reads an unset list as every model. |
+| Memory tools on own agent | on | Own memory. Background learning and the working note also need the install's switches (5.1). |
 | `todo`, `kb_search`, own Documents | on | Touch only the User's own agent. |
 | Ranked Recall | on, per agent | The agent's own switch (4.2). The Admin's per-agent "off" is an exception, not the default (#395 Q3). |
 | `webSearch`, `webFetch` | off | #288 opt-in; `owner`-only today (`web-tools.ts:4`). |
@@ -1132,7 +1196,8 @@ The host agent (7.3) is not used here, because a start must take seconds, not up
 
 ### 8.4 Resource limits and egress approvals
 
-- **Limits.** The policy sets them per User and per agent (5.1): memory, CPUs, pids, workspace
+- **Limits.** The policy sets them per User and per agent (5.1; from #396, which adds `sandbox`
+  to the policy, not in version 1): memory, CPUs, pids, workspace
   size and a command timeout (today `sandbox.commandTimeoutSeconds`, `index.ts:1200-1205`). The
   manager applies them at container creation.
 - **How many run at once.** `sandbox.maxRunning` (proposal: 8, kept below the network pool,
@@ -1610,7 +1675,7 @@ an agent the Admin publishes, is #553.
 | B. A plus web tools | What a Copilot-style user expects. |
 | C. All off until granted | Plain chat to start. |
 
-**Recommended:** A, because it matches #288's opt-in, and the Admin can widen it per User or per agent.
+**Recommended:** A, because it matches #288's opt-in, and the Admin can widen it per User, and narrow it per agent.
 
 **Q7. Sandbox isolation mechanism** (8.3).
 
@@ -1780,10 +1845,13 @@ they don't collide with the numbering above. Section 5 is amended to match.
 memory, Admin skills or Admin KBs needs it. Everything else is free, and narrowing is always free.
 Granting personas is free, on one condition: on a User's agent, a persona's own skill and KB lists
 are intersected with the User's grants, so a persona brings only its text (5.1). The memory
-widening that needs the permission is memory beyond the agent's own (shared or Admin memory).
-Turning the Admin's per-agent Ranked Recall switch back on is free: it returns the agent to the
-approved default and reads only the agent's own memory. Like the "off", it is Admin-only and
-audited.
+widening that needs the permission is memory beyond the agent's own (shared or Admin memory);
+version 1 has no key for it. Turning `tools.memory`, or the Admin's per-agent Ranked Recall switch,
+back on after an Admin "off" is free: each returns the agent to the User default and reads only the
+agent's own memory and Documents, plus Admin KBs the policy already grants. Both stay Admin-only and
+audited. `tools.memory` gives the memory tools and the scoring done when a memory is saved;
+background learning on a User's turn follows the install's learning switch (which needs the
+permission to turn back on), never `tools.memory` alone.
 
 **#395 Q2. Can the Admin see agent names on the per-agent permissions view?** No. Per-agent rows
 show the creation date, the model and the Owner, never the agent's name, as Q10 A decided. To be
