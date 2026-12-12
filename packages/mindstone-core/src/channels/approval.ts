@@ -481,7 +481,8 @@ function hasUnsafeText(value: unknown): boolean {
 }
 
 /** A proposed skill (#104), or undefined when any field is missing, malformed or too large. */
-export function parseSkillProposal(parsed: unknown): SkillInstallPayload | undefined {
+/** `instructionsMax`: a skill read from a folder by the CLI (#403, skills/code.ts) takes a longer SKILL.md; everything else keeps 16,000. */
+export function parseSkillProposal(parsed: unknown, options: { instructionsMax?: number } = {}): SkillInstallPayload | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   const record = parsed as Record<string, unknown>;
   // Nothing that acts on a terminal, reorders or hides text in any field
@@ -500,7 +501,7 @@ export function parseSkillProposal(parsed: unknown): SkillInstallPayload | undef
   const whenToUse = boundedList(record.whenToUse);
   const outputs = boundedList(record.outputs);
   const safetyNotes = boundedList(record.safetyNotes);
-  const instructions = record.instructions === undefined ? undefined : boundedText(record.instructions, SKILL_PROPOSAL_LIMITS.instructions);
+  const instructions = record.instructions === undefined ? undefined : boundedText(record.instructions, options.instructionsMax ?? SKILL_PROPOSAL_LIMITS.instructions);
   if (!id || !label || !description || !whenToUse || !outputs || !safetyNotes) return undefined;
   if (record.goal !== undefined && goal === undefined) return undefined;
   if (record.instructions !== undefined && instructions === undefined) return undefined;
