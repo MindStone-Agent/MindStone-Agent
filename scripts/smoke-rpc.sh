@@ -51,8 +51,8 @@ async function rpc(id, method, params, expectedStatus = 200) {
 const injected = await rpc("1", "chat.inject", { message: "operator note", label: "note" });
 if (!injected.ok || injected.result.entry.role !== "assistant" || injected.result.entry.sessionKey !== sessionKey) process.exit(1);
 
-const sent = await rpc("2", "chat.send", { message: "route this later" });
-if (!sent.ok || sent.result.code !== "not_implemented" || sent.result.persisted !== true) process.exit(1);
+const sent = await rpc("2", "chat.send", { message: "route this later" }, 503);
+if (sent.ok !== false || sent.error?.code !== "setup_incomplete" || sent.persisted !== true) process.exit(1);
 
 const aborted = await rpc("3", "chat.abort", { runId: "rpc-run" });
 if (!aborted.ok || aborted.result.aborted !== false) process.exit(1);
@@ -64,7 +64,7 @@ const history = await rpc("5", "chat.history", {});
 if (history.result.sessionKey !== sessionKey) process.exit(1);
 if (!Array.isArray(history.result.entries) || history.result.entries.length !== 4) process.exit(1);
 if (history.result.entries[0].text !== "[note]\n\noperator note") process.exit(1);
-if (history.result.entries[2].metadata?.event !== "routing_not_implemented") process.exit(1);
+if (history.result.entries[2].metadata?.event !== "setup_incomplete") process.exit(1);
 if (history.result.entries[3].metadata?.event !== "abort_requested") process.exit(1);
 
 const missing = await rpc("6", "chat.nope", {}, 404);

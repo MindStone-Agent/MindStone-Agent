@@ -720,7 +720,7 @@ gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
 DEFAULT_BEFORE="$(transcripts)"
-[[ "$(post /chat/send '{"text":"PW-MARKER for the prompt window","agentId":"ua-abc1","sessionKey":"agent:ua-abc1:pw"}')" == 501 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+[[ "$(post /chat/send '{"text":"PW-MARKER for the prompt window","agentId":"ua-abc1","sessionKey":"agent:ua-abc1:pw"}')" == 503 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 BODY_FILE="${LOG_DIR}/body" node -e '
 const fs = require("node:fs");
 const path = require("node:path");
@@ -730,7 +730,7 @@ if (!(b.promptWindow?.promptEntries >= 1)) fail(`the prompt window was read from
 const dir = path.join(process.env.DATA, "agents", "ua-abc1", "transcripts");
 const lines = fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((f) => fs.readFileSync(path.join(dir, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))) : [];
 if (!lines.some((e) => e.role === "user" && String(e.text).includes("PW-MARKER"))) fail("the message is not in the User agent store");
-if (!lines.some((e) => e.metadata?.event === "routing_not_implemented")) fail("the not-routed event is not in the User agent store");
+if (!lines.some((e) => e.metadata?.event === "setup_incomplete")) fail("the not-routed event is not in the User agent store");
 ' || exit 1
 # The connector: its default agent (ua-x1) is unlisted, so the message is neither stored nor answered.
 mkdir -p "${DATA}/connectors/loopback"

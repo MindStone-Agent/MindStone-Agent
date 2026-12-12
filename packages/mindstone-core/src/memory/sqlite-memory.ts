@@ -843,6 +843,7 @@ const BOOKKEEPING_EVENTS = new Set([
   "context_window_pruned",
   "auto_compact_warning",
   "routing_not_implemented",
+  "setup_incomplete",
   "routing_failed",
   "abort_requested",
   "persona_proposal_dropped",

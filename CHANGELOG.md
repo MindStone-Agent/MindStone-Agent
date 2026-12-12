@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Before you upgrade
+- **A direct API call on an install with no model set up now gets `503 setup_incomplete`, not `501 not_implemented`** (#561). It applies to `/v1/chat/completions`, `/v1/responses`, RPC and WebSocket `chat.send`, `POST /chat/send` and `POST /agents/<id>/runs`, and the transcript event is now `setup_incomplete` (it was `routing_not_implemented`). The answer carries `x-should-retry: false`. If a script or monitor reads the old status, code or event name, change it. `mindstone doctor` now reports that install as a failure, so a check that expects `Result: ok` on a fresh install will see `failed` until setup is finished.
+
+### Fixed
+- **A chat on an install that isn't set up no longer says the model provider failed** (#561). The Console showed "The model provider could not complete this request (status 501)" for every message, though the gateway never reached a provider. An install is not set up when `routing.mode` is unset or `placeholder`. The Console's chat now gets the answer as the assistant's reply: an Admin reads "MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone to finish.", and anyone else reads "MindStone isn't set up yet. Ask your Admin to finish setup.", with no word on where setup is. Teams, Telegram, Slack, Discord, Synapse and email messages get the same line as a reply (an email sender whose address can't be verified always gets the second). Other callers get `503 setup_incomplete` (see above), documented in `docs/gateway/API_REFERENCE.md`. `mindstone doctor` reports "No model configured" as a failure with the same fix. The Console's own chat answers `200` rather than `503` because it shows any error status as a provider failure and never reads the body; once it reads the code, the gateway can answer it with the `503` too. `npm run smoke:setup-incomplete`, `npm run smoke:setup-incomplete-connectors`, `npm run smoke:setup-incomplete-mutation`.
+
 ## [0.3.9-beta] - 2026-12-12
 
 Tested with **MindStone Console 0.2.7-beta**.

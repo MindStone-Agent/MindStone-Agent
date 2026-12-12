@@ -67,6 +67,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AgentPathsError, USER_AGENT_TURNS_TEST_ENV, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
@@ -2882,6 +2883,36 @@ function classificationRefused(body: unknown): boolean {
   return field?.outcome === "refuse";
 }
 
+/** A turn the gateway answered itself with the setup-incomplete line (#561): no model was asked, so it never reaches the session. */
+function setupIncompleteAnswered(body: unknown): boolean {
+  return (body as { setupIncomplete?: unknown } | undefined)?.setupIncomplete === true;
+}
+
+/** A turn that asked no model and wrote nothing into the session: classification refused it, or setup isn't finished. */
+function turnNotAsked(body: unknown): boolean {
+  return classificationRefused(body) || setupIncompleteAnswered(body);
+}
+
+/**
+ * The answer on an install with no model or routing set up (#561), for a caller that is not the Console's chat:
+ * a 503 `setup_incomplete`, never a 501 or anything a provider could have said. `x-should-retry: false` keeps an
+ * OpenAI client from retrying it. The text is the same on every surface; a regular User's never names where setup is.
+ */
+const SETUP_INCOMPLETE_HEADERS = { "x-should-retry": "false" };
+
+/** Records the setup-incomplete line as a transcript event, and returns it (its text is what a chat shows). */
+function recordSetupIncomplete(params: { sessionKey: string; agentId: string; audience: RouteAudience; source: TranscriptEntry["source"]; parentId?: string; paths?: AgentPaths; metadata: Record<string, unknown> }): TranscriptEntry {
+  return appendTranscriptEntry({
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+    role: "event",
+    text: setupIncompleteText(params.audience === "owner" ? "owner" : "non_owner"),
+    ...(params.parentId ? { parentId: params.parentId } : {}),
+    source: params.source,
+    metadata: { event: "setup_incomplete", ...params.metadata },
+  }, params.paths ? { paths: params.paths } : undefined);
+}
+
 /**
  * When each turn being answered now started: a background KB re-embed waits
  * while any runs (#156 review), unless it has run so long it may never end (#158).
@@ -3013,8 +3044,10 @@ async function runConfiguredRouteUncounted(input: {
   const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config);
   if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   const agentPaths = store.paths;
+  // No model or routing set up (#561): the placeholder path. isSetupIncomplete names exactly the modes resolveProvider has no provider for.
+  if (isSetupIncomplete(input.config)) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
   const provider = resolveProvider(input.config, agentPaths);
-  if (!provider) return { routed: false, status: 501, body: undefined };
+  if (!provider) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
 
   let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
   const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
@@ -4184,20 +4217,11 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner", paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) } });
     return {
-      status: 200,
-      body: rpcSuccess(id, {
-        ok: false,
-        code: "not_implemented",
+      status: SETUP_INCOMPLETE_STATUS,
+      body: {
+        ...(rpcError(id, SETUP_INCOMPLETE_CODE, setupIncompleteText("owner")) as Record<string, unknown>),
         persisted: true,
         promptWindow: {
           mode: promptWindow.policy.mode,
@@ -4209,7 +4233,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
           autoCompact: promptWindow.autoCompactEvent,
         },
         entries: [userEntry, eventEntry],
-      }),
+      },
     };
   }
 
@@ -9572,16 +9596,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }
-    sendJson(res, 501, {
+    const runEventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-app-engine", memoryScope } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "No routable provider configured for App Engine runs (routing.mode placeholder)",
-      code: "not_implemented",
+      error: setupIncompleteText(scope.appId || scope.tenantId || scope.userId ? "non_owner" : "owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       scope,
       memoryScope,
       sessionKey,
-      entries: [userEntry],
-    });
+      entries: [userEntry, runEventEntry],
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9634,19 +9659,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rest", threadId: stringParam(input.threadId) },
-    }, { paths: store.paths });
-    sendJson(res, 501, {
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rest", threadId: stringParam(input.threadId) } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "MindStone routing is not implemented yet",
-      code: "not_implemented",
+      error: setupIncompleteText("owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       promptWindow: {
         mode: promptWindow.policy.mode,
@@ -9658,7 +9675,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         autoCompact: promptWindow.autoCompactEvent,
       },
       entries: [userEntry, eventEntry],
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9877,21 +9894,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenResponses-compatible responses are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-responses", model },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-responses", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenResponses-compatible responses are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -9906,7 +9912,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10424,10 +10430,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    if (!routed.routed && roleHeaderSent) {
+      // No model or routing set up (#561), asked by the Console (it forwards the user's role): the Console shows
+      // any non-2xx answer as a model provider failure, so this one is the assistant's reply, in the chat itself.
+      routed = {
+        routed: true,
+        status: 200,
+        body: { ok: true, setupIncomplete: true, provider: "placeholder", model, entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } }) },
+      };
+    }
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
-    if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
+    if (identityFormation && !(routed.routed && routed.status === 200 && !turnNotAsked(routed.body))) releaseIdentityFormation(agentId);
     // (A route that came back whole stored its own reply: nothing is kept on top of it.)
     if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
@@ -10435,7 +10450,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     // A turn data classification refused never reached the session: the path isn't moved on, so it
     // keeps agreeing with the session (an edit afterwards then matches what the session holds).
-    if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
+    if (!turnNotAsked(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
@@ -10488,21 +10503,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenAI-compatible chat completions are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-chat-completions", model },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenAI-compatible chat completions are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -10517,7 +10521,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10951,10 +10955,12 @@ async function handleConnectorInbound(params: {
   } else {
     const routed = outcome.routed;
     if (!routed.routed) {
-      // No model provider is configured, so nothing ran.
-      recordFailure("an inbound message was not answered: no model provider is configured");
-      if (!answerEveryTrigger) return;
-      replyText = noAnswer("no model provider is configured");
+      // No model or routing is set up, so nothing ran (#561). Never silence, never a provider error: the sender
+      // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
+      recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
+      replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
+      recordSetupIncomplete({ sessionKey, agentId, audience: ownerTurn ? "owner" : "non_owner", source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
       // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.

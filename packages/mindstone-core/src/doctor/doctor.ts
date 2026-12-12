@@ -13,6 +13,7 @@ import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexS
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, USER_AGENT_TURNS_TEST_ENV, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
+import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
@@ -637,8 +638,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const routingMode = config?.routing?.mode ?? "placeholder";
   if (!(["placeholder", "mock", "pi", "pi-session"] as string[]).includes(routingMode)) {
     check(checks, "fail", "routing.mode", "Routing mode is valid", routingMode);
+  } else if (isSetupIncomplete(config)) {
+    // No model or routing set up (#561): every chat is answered that setup isn't finished, so this is a failure.
+    check(checks, "fail", "routing.mode", "No model configured", `routing.mode is ${routingMode}, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX} (or run \`mindstone onboard\`)`);
   } else {
-    check(checks, routingMode === "placeholder" ? "warn" : "pass", "routing.mode", "Routing mode is configured", routingMode);
+    check(checks, "pass", "routing.mode", "Routing mode is configured", routingMode);
   }
   if ((routingMode === "pi" || routingMode === "pi-session") && !config?.routing?.defaultModel) {
     check(checks, "warn", "routing.model", "Pi routing default model is configured", "routing.defaultModel is unset");
