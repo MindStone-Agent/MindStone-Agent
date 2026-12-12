@@ -386,6 +386,8 @@ import {
   resolveConnectorCredential,
   shouldTriggerConnectorReply,
   isConnectorOwnerTurn,
+  isOwnerDirectMessage,
+  connectorOwnerSenders,
   isConnectorToolSender,
   trustConnectorContextForToolTurn,
   formatConnectorContextBlock,
@@ -4125,6 +4127,8 @@ async function runConfiguredRouteUncounted(input: {
 type GatewayRpcExecution = {
   status: number;
   body: unknown;
+  /** Extra response headers (HTTP only; a WebSocket frame has none). */
+  headers?: Record<string, string>;
 };
 
 async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExecution> {
@@ -4220,6 +4224,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) } });
     return {
       status: SETUP_INCOMPLETE_STATUS,
+      headers: SETUP_INCOMPLETE_HEADERS,
       body: {
         ...(rpcError(id, SETUP_INCOMPLETE_CODE, setupIncompleteText("owner")) as Record<string, unknown>),
         persisted: true,
@@ -4276,7 +4281,7 @@ async function handleGatewayRpc(req: IncomingMessage, res: ServerResponse): Prom
   }
 
   const result = await executeGatewayRpc(body as GatewayRpcRequest);
-  sendJson(res, result.status, result.body);
+  sendJson(res, result.status, result.body, result.headers ?? {});
 }
 
 function writeWebSocketFrame(socket: Socket, opcode: number, payload: Buffer): void {
@@ -10958,9 +10963,11 @@ async function handleConnectorInbound(params: {
       // No model or routing is set up, so nothing ran (#561). Never silence, never a provider error: the sender
       // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
       recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
-      replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");
+      // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
+      const setupAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      replyText = setupIncompleteText(setupAudience);
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
-      recordSetupIncomplete({ sessionKey, agentId, audience: ownerTurn ? "owner" : "non_owner", source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
+      recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
       // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.

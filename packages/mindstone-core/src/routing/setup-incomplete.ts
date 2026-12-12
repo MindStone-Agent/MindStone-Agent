@@ -24,8 +24,8 @@ export const SETUP_INCOMPLETE_CODE = "setup_incomplete";
 /** What a regular User (who can't run setup) is told: exactly this, and never where setup is. */
 export const SETUP_INCOMPLETE_USER_TEXT = "MindStone isn't set up yet. Ask your Admin to finish setup.";
 
-/** Where an Admin finishes setup: the Console's settings page holds the Set up MindStone entry the banner opens. */
-export const SETUP_INCOMPLETE_FIX = "Open MindStone settings in the Console and choose Set up MindStone to finish.";
+/** Where an Admin finishes setup: the Console's settings page holds the Set up MindStone entry the banner opens; `mindstone onboard` is the CLI's. */
+export const SETUP_INCOMPLETE_FIX = "Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host.";
 
 /** What an Admin (or the owner's own client) is told. */
 export const SETUP_INCOMPLETE_ADMIN_TEXT = `MindStone isn't set up yet. ${SETUP_INCOMPLETE_FIX}`;

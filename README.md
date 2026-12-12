@@ -379,7 +379,7 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 
 **Check:**
 - that prints `200` (only if you use Ollama on this machine);
-- before setup, `docker compose exec gateway ./scripts/mindstone doctor` ends with `Result: ok`. Its two warnings are expected until setup finishes: `routing.mode` shows `placeholder`, and `memory.sqlite` has no index yet;
+- before setup, `docker compose exec gateway ./scripts/mindstone doctor` ends with `Result: failed`, and its one failure is `routing.mode: No model configured`, with the fix (expected until setup finishes); `memory.sqlite` warns that it has no index yet;
 - once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer; the doctor still ends with `Result: ok`, and its `piSession.isolation` line passes with a note: the agent dir is `/home/node/.pi/agent`, but in the container that is the stack's own `pi-agent` volume (#242).
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
@@ -580,7 +580,7 @@ This path needs no interactive terminal (TTY): steps B3 and B5 are still shell c
 
 Until then the gateway reports itself as not onboarded, and the Console shows a **Set up MindStone** banner.
 
-**Check:** `mindstone doctor` ends with `Result: ok`. Its `routing.mode` line is a warning showing `placeholder`, which is expected until the Console's guided setup finishes.
+**Check:** `mindstone doctor` ends with `Result: failed` and one failure, `routing.mode: No model configured`. That is expected until the Console's guided setup finishes; any other failure is not.
 
 #### B3. Start the gateway
 
@@ -641,7 +641,7 @@ The gateway side works on either path from step B2: after `mindstone onboard` (B
    On Linux, use `sha256sum` in place of `shasum -a 256`. Don't add a `routing` section: onboarding (B2(a)) or the Console's guided setup (B2(b)) sets it.
 4. **Check the route.** Run `mindstone doctor` and find the `routing.mode` line.
    - **Console-first install (B2(b)):** `placeholder` is expected. The Console's guided setup sets the route, so go on to B5.5. Console chat works once guided setup finishes.
-   - **After `mindstone onboard` (B2(a)):** it should be `pi-session`. If it shows `placeholder`, onboarding didn't set a route: run `mindstone config --section routing` in a terminal, or finish setup in the Console instead. Without a route, Console chat fails.
+   - **After `mindstone onboard` (B2(a)):** it should be `pi-session`. If it shows `placeholder`, onboarding didn't set a route: run `mindstone config --section routing` in a terminal, or finish setup in the Console instead. Without a route, Console chat answers that MindStone isn't set up yet.
 5. **Let the Console's container reach the gateway.** The gateway listens on `127.0.0.1:19789`. The address and port it listens on come from environment variables, not from config (see "Using another port" in step B3).
    - **Docker Desktop (macOS):** it reaches the gateway as `host.docker.internal`, so nothing needs to change.
    - **Linux:** a container can't reach the host's loopback. Start the gateway bound to the Docker bridge address, and use the same variable on every restart:

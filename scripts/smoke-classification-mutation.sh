@@ -74,7 +74,7 @@ the last check on the model Pi resolved (pi-session)|packages/mindstone-gateway/
 the last check counts a level risen since preflight|packages/mindstone-core/src/classification/turn.ts|      if (now) levels.push(now.level);|      void now;
 a turn records only what it adds|packages/mindstone-core/src/classification/turn.ts|      level: classified.ledger.added.level,|      level: classified.ledger.level,
 a late refusal drops the turn's raise|packages/mindstone-gateway/src/index.ts|        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken }, { paths: agentPaths });|        void raiseToken;
-a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!classificationRefused(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
+a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!turnNotAsked(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
 the last check on the model Pi resolved (pi route)|packages/mindstone-gateway/src/pi-provider.ts|    if (typeof classificationCheck === "function") (classificationCheck|    if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
 a handoff is recorded at the level of its whole tail|packages/mindstone-core/src/classification/ledger.ts|  return maxLevel(policy.order, entries.filter((entry) => entry.role !== "event").map((entry) => ledgerEntryLabel(policy, entry).level), turnLevel);|  return maxLevel(policy.order, [], turnLevel);
 an unreadable raise makes the sidecar unreadable|packages/mindstone-core/src/classification/sidecar.ts|    if (raises.length !== parsed.raises.length) return undefined;|    void raises;

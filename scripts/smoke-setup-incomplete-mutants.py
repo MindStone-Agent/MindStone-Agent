@@ -17,7 +17,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE_DETECT = "packages/mindstone-core/dist/routing/setup-incomplete.js"
 CORE_DOCTOR = "packages/mindstone-core/dist/doctor/doctor.js"
 GATEWAY = "packages/mindstone-gateway/dist/index.js"
-FILES = [CORE_DETECT, CORE_DOCTOR, GATEWAY]
+CORE_MEMORY = "packages/mindstone-core/dist/memory/sqlite-memory.js"
+WEBCHAT = "packages/mindstone-gateway/dist/webchat-ui.js"
+FILES = [CORE_DETECT, CORE_DOCTOR, CORE_MEMORY, WEBCHAT, GATEWAY]
 HTTP = "scripts/smoke-setup-incomplete.sh"
 CONN = "scripts/smoke-setup-incomplete-connectors.sh"
 ALL_CONNECTORS = "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS,C_SYNAPSE,C_EMAIL"
@@ -40,13 +42,30 @@ MUTANTS = {
     "rpc-not-implemented-code": (GATEWAY, "function rpcError(", "", "", HTTP, ""),  # replaced below
     "rest-send-501": (GATEWAY, 'metadata: { source: "gateway-rest", threadId', "sendJson(res, SETUP_INCOMPLETE_STATUS, {", "sendJson(res, 501, {", HTTP, "E_REST"),
     "rest-runs-501": (GATEWAY, 'metadata: { source: "gateway-app-engine", memoryScope } });', "sendJson(res, SETUP_INCOMPLETE_STATUS, {", "sendJson(res, 501, {", HTTP, "E_RUNS,E_RUNS_USER"),
+    # the retry header, on every entry point that sends it
+    "rpc-no-retry-header": (GATEWAY, "headers: SETUP_INCOMPLETE_HEADERS,", "headers: SETUP_INCOMPLETE_HEADERS,", "", HTTP, "E_RPC_RETRY"),
+    "rest-send-no-retry-header": (GATEWAY, 'metadata: { source: "gateway-rest", threadId', "}, SETUP_INCOMPLETE_HEADERS);", "});", HTTP, "E_REST_RETRY"),
+    "rest-runs-no-retry-header": (GATEWAY, "entries: [userEntry, runEventEntry],", "}, SETUP_INCOMPLETE_HEADERS);", "});", HTTP, "E_RUNS_RETRY"),
+    # what the Console's 200 answer leaves behind
+    "console-answer-not-recorded": (GATEWAY, "body: { ok: true, setupIncomplete: true", 'entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } })', 'entry: { role: "event", sessionKey, agentId, text: setupIncompleteText(audience === "owner" ? "owner" : "non_owner") }', HTTP, "E_CONSOLE_EVENT"),
+    "turn-not-asked-ignores-setup": (GATEWAY, "function turnNotAsked(body)", "return classificationRefused(body) || setupIncompleteAnswered(body);", "return classificationRefused(body);", HTTP, "E_CONSOLE_PATH"),
+    # memory: the event is never recalled
+    "bookkeeping-forgets-setup-event": (CORE_MEMORY, "const BOOKKEEPING_EVENTS = new Set", '    "setup_incomplete",\n', "", HTTP, "M_BOOKKEEPING"),
+    # the gateway's own WebChat
+    "webchat-reads-501": (WEBCHAT, "A message sent while no model is set up", "response.status === 503", "response.status === 501", HTTP, "W_WEBCHAT"),
+    # the Admin's text says where, on the Console and on a connector
+    "admin-text-no-where": (CORE_DETECT, "export const SETUP_INCOMPLETE_FIX", "Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host.", "Finish setup.", HTTP, "E_CHAT,E_CONSOLE_ADMIN,E_RPC"),
     # connectors (one shared path: every connector's reply goes through it)
-    "connector-silent": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");', "if (!answerEveryTrigger) return; replyText = noAnswer(\"no model provider is configured\");", CONN, ALL_CONNECTORS),
-    "connector-owner-gets-user-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");', 'replyText = setupIncompleteText("non_owner");', CONN, "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS,C_SYNAPSE"),
-    "connector-user-gets-admin-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");', 'replyText = setupIncompleteText("owner");', CONN, ALL_CONNECTORS),
+    "connector-silent": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(setupAudience);', "if (!answerEveryTrigger) return; replyText = noAnswer(\"no model provider is configured\");", CONN, ALL_CONNECTORS),
+    "connector-owner-gets-user-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(setupAudience);', 'replyText = setupIncompleteText("non_owner");', CONN, "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS"),
+    "connector-user-gets-admin-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(setupAudience);', 'replyText = setupIncompleteText("owner");', CONN, ALL_CONNECTORS),
+    "connector-event-not-recorded": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", "recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience,", "void ({ sessionKey, agentId, audience: setupAudience,", CONN, "C_EVENTS"),
+    "connector-channel-gets-admin-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", "ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId))", "ownerTurn", CONN, "C_SYNAPSE"),
+    # the setup line sits after the access filter: a sender the policy rejects gets nothing (the mutant lets them through the filter)
+    "connector-setup-before-access-filter": (GATEWAY, "evaluateConnectorAccess(connectorAccessPolicyFromChannelConfig(channelConfig), message)", "if (!access.allowed) {", "if (!access.allowed && !isSetupIncomplete(ctx.config)) {", CONN, "C_TELEGRAM_DENIED,C_SLACK_DENIED,C_DISCORD_DENIED,C_TEAMS_DENIED,C_SYNAPSE_DENIED,C_EMAIL_DENIED"),
     # the doctor line
     "doctor-warns": (CORE_DOCTOR, "isSetupIncomplete(config)", 'check(checks, "fail", "routing.mode", "No model configured"', 'check(checks, "warn", "routing.mode", "No model configured"', HTTP, "DOC_LINE,DOC_RC"),
-    "doctor-no-fix": (CORE_DOCTOR, "isSetupIncomplete(config)", "(or run \\`mindstone onboard\\`)", "", HTTP, "DOC_FIX"),
+    "doctor-no-fix": (CORE_DOCTOR, "isSetupIncomplete(config)", "Fix: ${SETUP_INCOMPLETE_FIX}", "Fix: see the documentation", HTTP, "DOC_FIX"),
 }
 
 

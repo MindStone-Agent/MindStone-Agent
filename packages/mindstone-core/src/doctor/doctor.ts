@@ -637,10 +637,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   const routingMode = config?.routing?.mode ?? "placeholder";
   if (!(["placeholder", "mock", "pi", "pi-session"] as string[]).includes(routingMode)) {
-    check(checks, "fail", "routing.mode", "Routing mode is valid", routingMode);
+    check(checks, "fail", "routing.mode", "Routing mode is valid", `${routingMode} is not a routing mode, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX}`);
   } else if (isSetupIncomplete(config)) {
     // No model or routing set up (#561): every chat is answered that setup isn't finished, so this is a failure.
-    check(checks, "fail", "routing.mode", "No model configured", `routing.mode is ${routingMode}, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX} (or run \`mindstone onboard\`)`);
+    check(checks, "fail", "routing.mode", "No model configured", `routing.mode is ${routingMode}, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX}`);
   } else {
     check(checks, "pass", "routing.mode", "Routing mode is configured", routingMode);
   }

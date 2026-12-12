@@ -7,7 +7,7 @@
 // OBSERVED lines say what each entry point answered, for a run on the base and a run after the fix to be read side by side.
 const base = process.env.GATEWAY_URL;
 const phase = process.env.PHASE;
-const ADMIN = "MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone to finish.";
+const ADMIN = "MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host.";
 const USER = "MindStone isn't set up yet. Ask your Admin to finish setup.";
 
 let count = 0;
@@ -62,6 +62,15 @@ if (phase === "unconfigured") {
   const admin = await chat("hello console admin", consoleHeaders("admin"));
   observe("chat-completions/console-admin", admin);
   check("E_CONSOLE_ADMIN", admin.status === 200 && admin.json?.choices?.[0]?.message?.content === ADMIN && admin.json?.error === undefined, `console admin: ${admin.status} ${short(admin.json)}`);
+  // The Console's 200 answer is stored as the setup_incomplete event, never as an assistant reply, and the conversation's
+  // path is not moved on by it (no model was asked, so nothing reached the session).
+  const adminSession = admin.json?.mindstone?.sessionKey;
+  const adminHistory = adminSession ? await (await fetch(`${base}/chat/history?sessionKey=${encodeURIComponent(adminSession)}`)).json() : { entries: [] };
+  const adminEntries = adminHistory.entries ?? [];
+  check("E_CONSOLE_EVENT", adminEntries.some((e) => e.role === "event" && e.metadata?.event === "setup_incomplete") && !adminEntries.some((e) => e.role === "assistant"), `console conversation entries: ${short(adminEntries.map((e) => [e.role, e.metadata?.event]))}`);
+  const { existsSync, readdirSync } = await import("node:fs");
+  const pathsDir = `${process.env.DATA_DIR}/console/paths`;
+  check("E_CONSOLE_PATH", !existsSync(pathsDir) || readdirSync(pathsDir).length === 0, `the setup answer moved the conversation's path on: ${existsSync(pathsDir) ? readdirSync(pathsDir) : "-"}`);
   const user = await chat("hello console user", consoleHeaders("user"));
   observe("chat-completions/console-user", user);
   check("E_CONSOLE_USER", user.status === 200 && user.json?.choices?.[0]?.message?.content === USER, `console user: ${user.status} ${short(user.json)}`);
@@ -80,18 +89,33 @@ if (phase === "unconfigured") {
   check("E_RESP_USER", respUser.status === 503 && respUser.json?.error?.code === "setup_incomplete" && respUser.json?.error?.message === USER, `responses as a User: ${respUser.status} ${short(respUser.json)}`);
 
   const rpc = await rpcSend("hello rpc");
+  check("E_RPC_RETRY", rpc.headers.get("x-should-retry") === "false", `x-should-retry on rpc: ${rpc.headers.get("x-should-retry")}`);
   console.log(`OBSERVED rpc/chat.send: status=${rpc.status} code=${rpc.json?.error?.code ?? rpc.json?.result?.code ?? "-"} text=${short(rpc.json?.error?.message ?? rpc.json?.result?.entries?.[1]?.text)}`);
   check("E_RPC", rpc.status === 503 && rpc.json?.ok === false && rpc.json?.error?.code === "setup_incomplete" && rpc.json?.error?.message === ADMIN && rpc.json?.persisted === true, `rpc: ${rpc.status} ${short(rpc.json)}`);
 
   const rest = await restSend("hello rest");
+  check("E_REST_RETRY", rest.headers.get("x-should-retry") === "false", `x-should-retry on /chat/send: ${rest.headers.get("x-should-retry")}`);
   observe("rest/chat-send", rest);
   check("E_REST", rest.status === 503 && rest.json?.code === "setup_incomplete" && rest.json?.error === ADMIN && rest.json?.persisted === true, `rest chat/send: ${rest.status} ${short(rest.json)}`);
 
   const runs = await run("hello run");
+  check("E_RUNS_RETRY", runs.headers.get("x-should-retry") === "false", `x-should-retry on /agents/<id>/runs: ${runs.headers.get("x-should-retry")}`);
   observe("rest/agent-runs", runs);
   check("E_RUNS", runs.status === 503 && runs.json?.code === "setup_incomplete" && runs.json?.error === ADMIN, `rest runs: ${runs.status} ${short(runs.json)}`);
   const runsUser = await run("hello run tenant", { tenantId: "t1", userId: "u1" });
   check("E_RUNS_USER", runsUser.status === 503 && runsUser.json?.code === "setup_incomplete" && runsUser.json?.error === USER, `rest runs as a tenant user: ${runsUser.status} ${short(runsUser.json)}`);
+
+  // The gateway's own WebChat page: a stored send answered 503 setup_incomplete is not a failed send, and it says why.
+  const page = await (await fetch(`${base}/webchat`)).text();
+  const script = /<script>([\s\S]*?)<\/script>/.exec(page)?.[1] ?? "";
+  const apiSource = script.slice(script.indexOf("async function api("), script.indexOf("\n}\n", script.indexOf("async function api(")) + 2);
+  const makeApi = () => new Function("state", "headers", "fetch", `${apiSource}; return api;`);
+  const fake = (status, body) => async () => ({ ok: false, status, statusText: "x", text: async () => JSON.stringify(body) });
+  const asSetup = { ok: false, code: "setup_incomplete", error: ADMIN, persisted: true };
+  const accepted = await makeApi()({ baseUrl: "" }, () => ({}), fake(503, asSetup))("/chat/send").then((r) => r.status === 503, () => false);
+  const refusedOther = await makeApi()({ baseUrl: "" }, () => ({}), fake(503, { ...asSetup, code: "other" }))("/chat/send").then(() => false, () => true);
+  const refusedUnstored = await makeApi()({ baseUrl: "" }, () => ({}), fake(503, { ...asSetup, persisted: false }))("/chat/send").then(() => false, () => true);
+  check("W_WEBCHAT", apiSource.length > 40 && accepted && refusedOther && refusedUnstored && /sent\.body\.code === "setup_incomplete"/.test(script), `webchat: setup answer accepted=${accepted}, other 503 refused=${refusedOther}, unstored refused=${refusedUnstored}`);
 
   // The transcript says why, under the new event name, and nothing says routing is not implemented.
   const history = await (await fetch(`${base}/chat/history`)).json();
@@ -128,8 +152,22 @@ if (phase === "unconfigured") {
   }
   check("D_DETECT", core.isSetupIncomplete(undefined) === true && core.isSetupIncomplete({}) === true, "no config at all is not set up");
   check("D_TEXT", core.setupIncompleteText("owner") === ADMIN && core.setupIncompleteText("non_owner") === USER && core.SETUP_INCOMPLETE_STATUS === 503 && core.SETUP_INCOMPLETE_CODE === "setup_incomplete", "the texts, status or code changed");
-  const { readFileSync } = await import("node:fs");
+  const { readFileSync, mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  // The memory index never takes the setup event in: recall would feed it back into a chat. A control entry shows the check can see a document.
+  const memoryDocs = (entry) => {
+    const root = mkdtempSync(`${tmpdir()}/setup-memory-`);
+    const paths = core.runtimePathsFromEnv({ MINDSTONE_AGENT_RUNTIME_DIR: root });
+    mkdirSync(paths.transcriptDir, { recursive: true });
+    writeFileSync(`${paths.transcriptDir}/t.jsonl`, `${JSON.stringify({ id: "e1", timestamp: new Date().toISOString(), sessionKey: "agent:default:main", agentId: "default", ...entry })}\n`);
+    return core.backfillSqliteMemoryIndex({ paths, config: {}, includeFileMemory: false }).transcriptDocuments;
+  };
+  check("M_BOOKKEEPING", memoryDocs({ role: "assistant", text: "an ordinary reply" }) === 1, "control: an assistant reply should be one transcript document");
+  check("M_BOOKKEEPING", memoryDocs({ role: "event", text: ADMIN, metadata: { event: "setup_incomplete" } }) === 0, "a setup_incomplete event reached the memory index");
   const source = readFileSync(process.env.GATEWAY_SRC, "utf8");
+  // resolveRoutingMode must stay the identity on routing.mode (or the doctor and the gateway could disagree): read its body too.
+  const rrm = source.slice(source.indexOf("function resolveRoutingMode("), source.indexOf("\n}\n", source.indexOf("function resolveRoutingMode(")));
+  check("D_DERIVED", /return config\?\.routing\?\.mode \?\? "placeholder";/.test(rrm), `resolveRoutingMode is no longer the identity on routing.mode: ${short(rrm)}`);
   const start = source.indexOf("function resolveProvider(");
   const body = source.slice(start, source.indexOf("\n}\n", start));
   const built = [...body.matchAll(/mode === "([a-z-]+)"/g)].map((m) => m[1]).sort();
@@ -141,7 +179,7 @@ if (phase === "unconfigured") {
   const rc = Number(process.env.DOCTOR_RC);
   if (process.env.MODE === "unconfigured") {
     check("DOC_LINE", /\[fail\] routing\.mode: No model configured/.test(out), `no failure line for routing.mode: ${short(out.split("\n").filter((l) => /routing\.mode/.test(l)))}`);
-    check("DOC_FIX", out.includes("Open MindStone settings in the Console and choose Set up MindStone to finish.") && out.includes("mindstone onboard"), "the failure does not carry the fix");
+    check("DOC_FIX", out.includes("Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host."), "the failure does not carry the fix");
     check("DOC_RC", rc !== 0 && /Result: failed/.test(out), `doctor exit ${rc}`);
   } else {
     check("CTL_DOCTOR", !out.includes("No model configured") && /\[pass\] routing\.mode/.test(out), `a configured install's doctor: ${short(out.split("\n").filter((l) => /routing\.mode|No model/.test(l)))}`);

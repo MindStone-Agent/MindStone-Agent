@@ -95,8 +95,8 @@ POST /agents/:agentId/runs
 ```
 
 Responses echo `scope`, `memoryScope`, and the derived `sessionKey` alongside
-the standard run body. Invalid input/memoryScope returns 400; an unroutable
-provider configuration returns 501 with the message persisted.
+the standard run body. Invalid input/memoryScope returns 400; an install with
+no model or routing set up returns 503 `setup_incomplete` with the message persisted (see API_REFERENCE, Setup incomplete).
 
 ## Isolation tiers (optional by design)
 

@@ -9,9 +9,10 @@
 #   - fails on another rule's check only.
 # Refuses to run, with a non-zero exit, unless both smokes pass whole on the unmutated build first. A selection that
 # matches zero mutants is a failure, and this harness proves that refusal first (MUTATION_SELFTEST=0 skips it).
-# The last line is always the marker `SETUP_INCOMPLETE_MUTATION_DONE killed=<n> total=<n>`, printed after the trap has
-# restored the build; a caller checks the marker and that both numbers equal the number selected (macOS bash 3.2 can
-# lose an exit status through an EXIT trap, so the status alone is not trusted).
+# The last line is always the marker `SETUP_INCOMPLETE_MUTATION_DONE killed=<n> total=<n> selected=<n>`, printed after the
+# trap has restored the build; a caller checks the marker and that all three numbers are equal (macOS bash 3.2 can lose an
+# exit status through an EXIT trap, so the status alone is not trusted). A run that stops early (fewer mutants run than
+# selected) or counts short fails, and the harness proves both refusals, and the zero-mutant one, before it mutates.
 #   MUTANTS=name1,name2   run only those (names from `python3 scripts/smoke-setup-incomplete-mutants.py list`)
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,10 +30,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+SELECTED_FOR_MARKER=0
 finish() { # finish <killed> <total> <exit code>: prints the marker last
   cleanup
   trap - EXIT
-  echo "SETUP_INCOMPLETE_MUTATION_DONE killed=$1 total=$2"
+  echo "SETUP_INCOMPLETE_MUTATION_DONE killed=$1 total=$2 selected=${SELECTED_FOR_MARKER}"
   exit "$3"
 }
 
@@ -45,26 +47,53 @@ for name in ${all_names}; do
     selected_count=$((selected_count + 1))
   fi
 done
+SELECTED_FOR_MARKER="${selected_count}"
 if [[ "${selected_count}" == 0 ]]; then
   echo "ZERO MUTANTS matched MUTANTS='${MUTANTS:-}': a run that mutates nothing proves nothing. Known: $(tr '\n' ' ' <<<"${all_names}")" >&2
   finish 0 0 3
 fi
 
-if [[ "${MUTATION_SELFTEST:-1}" == 1 ]]; then
-  st_rc=0
-  st_out="$(MUTATION_SELFTEST=0 MUTANTS=no-such-mutant "${BASH}" "${BASH_SOURCE[0]}" 2>&1)" || st_rc=$?
-  last_line="$(tail -n 1 <<<"${st_out}")"
-  if [[ "${st_rc}" == 0 || "${st_out}" != *"ZERO MUTANTS"* || "${last_line}" != "SETUP_INCOMPLETE_MUTATION_DONE killed=0 total=0" ]]; then
-    echo "SELFTEST FAILED: a run matching no mutant exited ${st_rc} with last line '${last_line}'; it must refuse and exit non-zero" >&2
-    finish 0 "${selected_count}" 1
-  fi
-  echo "selftest: a selection matching no mutant is refused (exit ${st_rc}, marker line present)"
+if [[ "${MUTATION_SELFTEST:-1}" == 1 && "${MUTATION_DRY:-0}" != 1 ]]; then
+  # Three refusals, each run in a child under "${BASH}": no mutant matched, a run that stopped early, a run that counted short.
+  # MUTATION_DRY=1 skips the build, the smokes and the mutating: only the counting is real.
+  first="$(sed -n 1p <<<"${all_names}")"
+  second="$(sed -n 2p <<<"${all_names}")"
+  selftest() { # selftest <label> <expected exit: zero|nonzero> <expected marker> <env...>
+    local label="$1" want="$2" marker="$3" st_rc=0 st_out last
+    shift 3
+    st_out="$(env MUTATION_SELFTEST=0 "$@" "${BASH}" "${BASH_SOURCE[0]}" 2>&1)" || st_rc=$?
+    last="$(tail -n 1 <<<"${st_out}")"
+    if [[ "${last}" != "${marker}" ]] || { [[ "${want}" == zero && "${st_rc}" != 0 ]]; } || { [[ "${want}" == nonzero && "${st_rc}" == 0 ]]; }; then
+      echo "SELFTEST FAILED (${label}): exit ${st_rc}, last line '${last}', wanted exit ${want} and '${marker}'" >&2
+      finish 0 "${selected_count}" 1
+    fi
+    echo "selftest: ${label} (exit ${st_rc}, '${last}')"
+  }
+  selftest "a selection matching no mutant is refused" nonzero "SETUP_INCOMPLETE_MUTATION_DONE killed=0 total=0 selected=0" MUTANTS=no-such-mutant
+  selftest "a counted run of two passes (control)" zero "SETUP_INCOMPLETE_MUTATION_DONE killed=2 total=2 selected=2" MUTATION_DRY=1 "MUTANTS=${first},${second}"
+  selftest "a run that stops early is refused" nonzero "SETUP_INCOMPLETE_MUTATION_DONE killed=1 total=1 selected=2" MUTATION_DRY=1 MUTATION_TEST_STOP_AFTER=1 "MUTANTS=${first},${second}"
+  selftest "a run that counts one short is refused" nonzero "SETUP_INCOMPLETE_MUTATION_DONE killed=1 total=1 selected=2" MUTATION_DRY=1 "MUTATION_TEST_SKIP=${first}" "MUTANTS=${first},${second}"
 fi
 
 run_smoke() { # run_smoke <script> -> output in ${OUT}, status in ${RC}
   RC=0
-  OUT="$(MINDSTONE_SMOKE_NO_BUILD=1 "${BASH}" "$1" </dev/null 2>&1)" || RC=$?
+  # A mutated run waits at most 5 s for a reply that should already be there (the real run keeps the smoke's own 20 s).
+  OUT="$(MINDSTONE_SMOKE_NO_BUILD=1 SETUP_REPLY_BUDGET_MS="${MUTANT_REPLY_BUDGET_MS:-5000}" "${BASH}" "$1" </dev/null 2>&1)" || RC=$?
 }
+
+if [[ "${MUTATION_DRY:-0}" == 1 ]]; then
+  # Counting only: no build, no smokes, no mutating. Each selected mutant counts as killed, so a refusal can only come from the count.
+  total=0
+  killed=0
+  for name in ${selected}; do
+    if [[ "${MUTATION_TEST_SKIP:-}" == "${name}" ]]; then continue; fi
+    total=$((total + 1))
+    killed=$((killed + 1))
+    if [[ -n "${MUTATION_TEST_STOP_AFTER:-}" && "${total}" -ge "${MUTATION_TEST_STOP_AFTER}" ]]; then break; fi
+  done
+  if [[ "${killed}" == "${total}" && "${total}" == "${selected_count}" ]]; then finish "${killed}" "${total}" 0; fi
+  finish "${killed}" "${total}" 1
+fi
 
 if [[ "${MINDSTONE_SMOKE_NO_BUILD:-0}" != 1 ]]; then npm run build:mindstone >/dev/null || { echo "REFUSED: the build failed" >&2; finish 0 "${selected_count}" 1; }; fi
 for smoke in scripts/smoke-setup-incomplete.sh scripts/smoke-setup-incomplete-connectors.sh; do
@@ -82,6 +111,7 @@ backed_up=1
 killed=0
 total=0
 for name in ${selected}; do
+  if [[ "${MUTATION_TEST_SKIP:-}" == "${name}" ]]; then continue; fi
   total=$((total + 1))
   info="$(python3 "${MUTANTS_PY}" info "${name}")"
   smoke="$(sed -n 1p <<<"${info}")"

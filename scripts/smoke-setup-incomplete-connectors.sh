@@ -59,6 +59,7 @@ export TEAMS_SERVICE_URL="${TEAMS_STUB_URL}/teams/"
 export TEAMS_BOT_ID="28:${TEAMS_SMOKE_APP_ID}"
 export TEAMS_OWNER_AAD="0f0f0f0f-1111-2222-3333-444444444444"
 export TEAMS_USER_AAD="9e9e9e9e-5555-6666-7777-888888888888"
+export TEAMS_STRANGER_AAD="77777777-8888-9999-aaaa-bbbbbbbbbbbb"
 SYNAPSE_TOKEN="smoke-synapse-token-${RAND}"
 export STUB_SYNAPSE_TOKEN="${SYNAPSE_TOKEN}"
 export STUB_SYNAPSE_HANDLE="assistant"
@@ -70,6 +71,7 @@ if [[ "${MINDSTONE_SMOKE_NO_BUILD:-0}" != 1 ]]; then npm run build:mindstone >/d
 ./scripts/init-runtime.sh >/dev/null
 
 RUNTIME_DATA="${TEMP_RUNTIME}/mindstone"
+export DATA_DIR="${RUNTIME_DATA}"
 mkdir -p "${RUNTIME_DATA}/secrets"
 printf '%s\n' "${SYNAPSE_TOKEN}" >"${RUNTIME_DATA}/secrets/synapse.token"
 chmod 600 "${RUNTIME_DATA}/secrets/synapse.token"
@@ -141,8 +143,8 @@ done
 rc=0
 out="$(node scripts/smoke-setup-incomplete-connectors-checks.mjs 2>&1)" || rc=$?
 printf '%s\n' "${out}"
-if ! grep -q "^CHECKS_DONE phase=connectors count=13 " <<<"${out}"; then
-  echo "SMOKE FAILED: the connector checks did not finish with 13 checks" >&2
+if ! grep -q "^CHECKS_DONE phase=connectors count=25 " <<<"${out}"; then
+  echo "SMOKE FAILED: the connector checks did not finish with 25 checks" >&2
   exit 1
 fi
 if [[ "${rc}" != 0 ]]; then

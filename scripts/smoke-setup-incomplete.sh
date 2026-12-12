@@ -33,6 +33,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT}"
 export ROOT="${PROJECT_ROOT}"
+export DATA_DIR="${TEMP_RUNTIME}/mindstone"
 export GATEWAY_SRC="${PROJECT_ROOT}/packages/mindstone-gateway/src/index.ts"
 LOG="${TEMP_RUNTIME}/smoke.log"
 : >"${LOG}"
@@ -106,14 +107,14 @@ run_doctor() { # run_doctor <unconfigured|configured> <expected count>
 }
 
 if [[ "${SHOW_ONLY}" != 1 ]]; then
-  expect_run "detection and texts" 9 PHASE=unit
+  expect_run "detection, texts and memory" 12 PHASE=unit
 fi
 
 for mode in placeholder unset; do
   echo "-- routing.mode ${mode} (no model or routing set up)"
   write_config "${mode}"
   start_gateway
-  expect_run "unconfigured (${mode})" 16 PHASE=unconfigured
+  expect_run "unconfigured (${mode})" 22 PHASE=unconfigured
   stop_gateway
   run_doctor unconfigured 3
   # The state each phase starts from: a fresh runtime, so one phase's transcript is not the next's.
