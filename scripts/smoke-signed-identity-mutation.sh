@@ -179,7 +179,7 @@ mutate "${MODULE}" 'const key = input.keys.get(parsed.kid);' 'const key = input.
 run_mutant M17 "K1 a configured key's signature under an unknown key id refused" module
 mutate "${GATEWAY}" '/^gateway\.(auth|admin|consoleIdentity)(\.|$)/,' '/^gateway\.(auth|admin)(\.|$)/,'
 run_mutant M18 "9 an admin write adding a public key: 422 && 9 an admin write removing the keys: 422"
-mutate "${GATEWAY}" '  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {' '  if (false) {'
+mutate "${GATEWAY}" '  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {' '  if (!signedModelAllowed(identity, input.model, true)) {'
 run_mutant M19 "3 tampered model: 401"
 mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' '...FORWARDED_IDENTITY_HEADERS.map((name) => (name === "x-mindstone-history" || name === "x-mindstone-parent-message-id" ? null : fields.headers[name])),'
 run_mutant M20 "V1 chat-admin-turn message" module
