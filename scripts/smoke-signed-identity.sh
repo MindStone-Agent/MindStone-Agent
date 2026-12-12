@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+# Signed forwarded identity (#394, docs/gateway/SIGNED_IDENTITY.md): a real gateway (mock routing, no model provider)
+# in four modes, with Console requests signed by a key pair this run makes (scripts/lib/sign-identity.mjs).
+#   Module checks: scripts/smoke-signed-identity-checks.mjs (the vectors, windows, restart rule, keys, scope table,
+#   nonce set, enforcement, model rule, the User-session check, config validation, the readers).
+#   Mode "no key, flag off" (enforcement off): today's behaviour. An unsigned Admin or User claim answers; a signature
+#     header is ignored; /admin/status says nothing verified; the bare token still reads a User's session.
+#   Mode "key, flag off" (enforcement on):
+#     1. A signed User and a signed Admin chat; /v1/models answers a signed User (chat and request scope).
+#     2. An unsigned claim: 401 identity_signature_required on chat, /v1/models, plan and usage.
+#     3. Expired, future-skewed, the wrong key, and a tampered user id, role, conversation, model, history and parent
+#        id: 401 each.
+#     3b. An Admin's chat signature with metadata.agentId and metadata.sessionKey changed: the turn lands in the signed
+#        agent and conversation, never the named ones.
+#     3c. A signed blank role with the role header then removed: 401.
+#     4. Request scope: tampered method, path, query and one body byte: 401 each, nothing written; the control writes;
+#        a signed document upload's body reaches the route.
+#     4b. The same request signature twice: the second 401 identity_signature_replayed. After a restart, a signature
+#        dated the second before the new process launched: 401 identity_signature_before_restart (the smoke fails if
+#        the restart takes too long to tell that from an expiry).
+#     5. A chat signature on /admin/status: 403 identity_signature_scope.
+#     6. One chat signature on three chat calls: all accepted. 6b. Dated 299 s back accepted, 301 s back refused with
+#        the "send it again" text.
+#     7. The bare token: the Admin agent answers.
+#     8. A signed USER with the admin credential: 403 on admin routes and the price table; usage scope "own", and
+#        another user's usage 403. A signed Admin: scope "all".
+#     9. A signed Admin's config write adding a public key, or removing the keys: refused, nothing changed.
+#     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash.
+#     12. Admin surfaces must not serve Users' chats: the bare token can't list, read, inject into, send to, abort or
+#        continue (owner metadata.sessionKey) a User's Console session, or a case variant of its key, over HTTP, RPC
+#        over HTTP, RPC over WebSocket and the REST runs route; the session's transcript is unchanged; a signed Admin's
+#        write setting session.defaultSessionKey to it: 422.
+#     13. With an agent named "title", a null-model signature on POST with model mindstone/title: 401; without it, the
+#        title exception holds; a null-model signature on a chat POST: 401.
+#     14. A request signature on POST /v1/chat/completions: 403.
+#     15. An unsigned role "admin" claim: 401; the bare token's turn is the install caller's, not the claimed Admin's.
+#     D12. /admin/status says whether the asking request's signature verified, and with which key.
+#     WS. A WebSocket upgrade with an unsigned claim: 401; with the bare token: accepted.
+#   Mode "key, flag on": Users and the Admin signed; unsigned refused; the bare token answers; the doctor has no
+#     identity failure. Pending until #552 merges (Users' agents): the owner's agent answers its owner only, the bare
+#     token can't reach a User agent, and /v1/models lists a User agent to its owner only.
+#   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
+#     Admin agent; the doctor fails (identity.consoleKey); the start log says so.
+# Binds gateway port base+140. SKIP_BUILD=1 skips the build; SMOKE_MODULE_ONLY=1 runs the module checks only. Every assertion prints "ok" or "FAIL"; the run goes on
+# after a failure and exits 1 at the end if any failed.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-signed-identity-smoke.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 140))"
+stop_gateway() {
+  if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
+  gateway_pid=""
+}
+cleanup() {
+  stop_gateway
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+export SIGNED_SMOKE_TOKEN="signed-identity-smoke-service-token"
+export SIGNED_SMOKE_ADMIN_TOKEN="signed-identity-smoke-admin-credential"
+export PROJECT_ROOT
+GATEWAY_LOG="${TEMP_RUNTIME}/mindstone/gateway/gateway.log"
+export GATEWAY_LOG
+cd "${PROJECT_ROOT}"
+echo "== Signed forwarded identity smoke test =="
+if [[ "${SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+mkdir -p "$(dirname "${GATEWAY_LOG}")"
+
+failed_blocks=0
+block() { "$@" || failed_blocks=$((failed_blocks + 1)); }
+
+echo "-- module checks"
+block node scripts/smoke-signed-identity-checks.mjs
+# SMOKE_MODULE_ONLY=1 (the mutation script, for a mutant the module checks cover): stop here.
+if [[ "${SMOKE_MODULE_ONLY:-}" == "1" ]]; then
+  if [[ "${failed_blocks}" -gt 0 ]]; then echo "Signed forwarded identity smoke test: module checks failed"; exit 1; fi
+  echo "Signed forwarded identity smoke test: module checks passed (module checks only)."
+  exit 0
+fi
+
+# Two key pairs made here: the Console's (configured) and another (never configured).
+eval "$(node --input-type=module -e '
+import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs";
+const key = generateIdentityKeys(), other = generateIdentityKeys();
+console.log(`export SMOKE_PRIVATE_KEY="${key.privateKey}" SMOKE_PUBLIC_KEY="${key.publicKey}" SMOKE_KID="${key.kid}" OTHER_PRIVATE_KEY="${other.privateKey}" OTHER_PUBLIC_KEY="${other.publicKey}"`);
+')"
+
+# The client every Node block below imports.
+cat >"${TEMP_RUNTIME}/client.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+import { SIGNATURE_HEADER, randomNonce, signIdentity, signedHeaders } from "./lib/sign-identity.mjs";
+export { SIGNATURE_HEADER, randomNonce, signIdentity, signedHeaders };
+export const base = `http://127.0.0.1:${process.env.MINDSTONE_AGENT_GATEWAY_PORT}`;
+export const TOKEN = { authorization: `Bearer ${process.env.SIGNED_SMOKE_TOKEN}` };
+export const ADMIN_CREDENTIAL = { "x-mindstone-admin-token": process.env.SIGNED_SMOKE_ADMIN_TOKEN };
+export const KEY = process.env.SMOKE_PRIVATE_KEY;
+export const OTHER_KEY = process.env.OTHER_PRIVATE_KEY;
+export const ADMIN = { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b801", "x-mindstone-user-role": "ADMIN" };
+export const USER1 = { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b802", "x-mindstone-user-role": "USER" };
+export const USER2 = { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b803", "x-mindstone-user-role": "USER" };
+export const NO_PARENT = "00000000-0000-0000-0000-000000000000";
+let failures = 0;
+export function check(name, condition, detail = "") {
+  if (condition) console.log(`ok ${name}`);
+  else {
+    failures += 1;
+    console.log(`FAIL ${name}: ${typeof detail === "string" ? detail : JSON.stringify(detail)}`.slice(0, 600));
+  }
+}
+export function finish() {
+  if (failures) process.exit(1);
+}
+export const now = () => Math.floor(Date.now() / 1000);
+async function send(method, path, headers, body) {
+  let response;
+  try {
+    response = await fetch(`${base}${path}`, { method, headers: { ...TOKEN, ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers }, body, signal: AbortSignal.timeout(10_000) });
+  } catch (error) {
+    return { status: 0, body: { error: `no answer: ${error.message}` } };
+  }
+  const text = await response.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = { text }; }
+  return { status: response.status, body: json };
+}
+/** A chat turn. `identity` signed with `key` unless `signature` is given (null: no signature). */
+export async function chat({ identity = {}, key = KEY, ts = now(), model = "mindstone/default", signedModel = model, text = "hello", messages, metadata, signature, path = "/v1/chat/completions", sendHeaders } = {}) {
+  const sig = signature !== undefined ? signature : signIdentity({ privateKey: key, ts, scope: "chat", model: signedModel, headers: identity });
+  const headers = { ...(sendHeaders ?? identity), ...(sig ? { [SIGNATURE_HEADER]: sig } : {}) };
+  const body = path === "/v1/responses"
+    ? { model, input: text, ...(metadata ? { metadata } : {}) }
+    : { model, messages: messages ?? [{ role: "user", content: text }], ...(metadata ? { metadata } : {}) };
+  return send("POST", path, headers, JSON.stringify(body));
+}
+/** A request-scope call. `sign` false sends the identity unsigned; `as` overrides what is sent after signing. */
+export async function call(method, path, { identity = {}, key = KEY, ts = now(), body, admin = true, sign = true, nonce, as = {}, headers = {} } = {}) {
+  const text = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
+  const sig = sign ? signIdentity({ privateKey: key, ts, scope: "request", nonce, method, target: path, body: text ?? null, headers: identity }) : undefined;
+  const sent = { ...(as.identity ?? identity), ...(sig ? { [SIGNATURE_HEADER]: as.signature ?? sig } : {}), ...(admin ? ADMIN_CREDENTIAL : {}), ...headers };
+  return send(as.method ?? method, as.path ?? path, sent, as.body !== undefined ? as.body : text);
+}
+/** The bare service token: no identity, no signature. */
+export const bare = (method, path, body) => send(method, path, {}, body === undefined ? undefined : JSON.stringify(body));
+export const raw = send;
+export const gatewayLog = () => { try { return readFileSync(process.env.GATEWAY_LOG, "utf8"); } catch { return ""; } };
+/** A key whose stored file name differs from `key`'s only in letter case. */
+export function caseVariant(key) {
+  const name = Buffer.from(key, "utf8").toString("base64url");
+  for (let i = 0; i < 45; i += 1) {
+    const c = name[i];
+    const flipped = c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase();
+    if (flipped === c) continue;
+    const bytes = Buffer.from(name.slice(0, i) + flipped + name.slice(i + 1), "base64url");
+    const text = bytes.toString("utf8");
+    if (Buffer.from(text, "utf8").equals(bytes) && text !== key) return text;
+  }
+  return undefined;
+}
+JS
+mkdir -p "${TEMP_RUNTIME}/lib"
+cp scripts/lib/sign-identity.mjs "${TEMP_RUNTIME}/lib/sign-identity.mjs"
+
+# configure <key|none> <flag on|off>: token auth, the admin credential, mock routing, both OpenAI surfaces.
+configure() {
+  SMOKE_KEY_MODE="$1" SMOKE_FLAG="$2" python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+gw = c.setdefault("gateway", {})
+gw["auth"] = {"mode": "token", "tokenEnv": "SIGNED_SMOKE_TOKEN"}
+gw["admin"] = {"tokenEnv": "SIGNED_SMOKE_ADMIN_TOKEN"}
+gw["http"] = {"chatCompletions": {"enabled": True}, "responses": {"enabled": True}}
+gw.pop("consoleIdentity", None)
+if os.environ["SMOKE_KEY_MODE"] == "key":
+    gw["consoleIdentity"] = {"publicKeys": [os.environ["SMOKE_PUBLIC_KEY"]]}
+c.pop("multiUser", None)
+if os.environ["SMOKE_FLAG"] == "on":
+    c["multiUser"] = {"enabled": True}
+c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "signed-identity-smoke"}}
+c.setdefault("agents", {})["research"] = {**c["agents"]["default"], "id": "research"}
+c["agents"].pop("title", None)
+c["session"] = {"mode": "single", "defaultSessionKey": "agent:default:main"}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+}
+# Starts the gateway and waits until it answers and the restart rule's first seconds have passed (a request signature
+# dated at or before the process start plus 2 s is refused by design).
+start_gateway() {
+  local launched
+  launched="$(date +%s)"
+  echo "--- gateway start ${launched}" >>"${GATEWAY_LOG}"
+  ./scripts/start-gateway.sh >>"${GATEWAY_LOG}" 2>&1 &
+  gateway_pid=$!
+  local up=""
+  for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.25; done
+  if [[ -z "${up}" ]]; then echo "FAIL the gateway did not start"; tail -n 30 "${GATEWAY_LOG}"; exit 1; fi
+  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi
+}
+client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
+doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep "identity.consoleKey" || true; }
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- mode: no key, flag off (enforcement off)"
+configure none off
+start_gateway
+block client <<'JS'
+import { ADMIN, USER1, base, bare, call, chat, check, finish, SIGNATURE_HEADER } from "./client.mjs";
+const admin = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "off-admin" }, signature: null });
+check("off: an unsigned Admin claim answers", admin.status === 200 && admin.body.mindstone?.sessionKey === "agent:console:console:6650f1c2a9b3e4d5f6a7b801:off-admin", admin);
+const user = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "off-user" }, signature: null });
+check("off: an unsigned User claim answers", user.status === 200, user);
+const garbage = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "off-user" }, signature: "v1;garbage" });
+check("off: a signature header is ignored", garbage.status === 200, garbage);
+const status = await call("GET", "/admin/status", { identity: { "x-mindstone-user-id": "console", "x-mindstone-user-role": "admin" }, sign: false });
+check("off: /admin/status says nothing verified", status.status === 200 && JSON.stringify(status.body.identity) === JSON.stringify({ signed: false, verified: false, kid: null }), status.body.identity);
+const key = user.body.mindstone?.sessionKey;
+const history = await bare("GET", `/chat/history?sessionKey=${encodeURIComponent(key)}`);
+check("off: the bare token still reads a User's session (enforcement off)", history.status === 200 && history.body.entries?.length > 0, history.status);
+finish();
+JS
+doctor_off="$(doctor_identity)"
+if [[ -z "${doctor_off}" ]]; then echo "ok off: the doctor has no identity failure"; else echo "FAIL off: the doctor reports ${doctor_off}"; failed_blocks=$((failed_blocks + 1)); fi
+stop_gateway
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- mode: key, flag off (enforcement on)"
+configure key off
+start_gateway
+if grep -q "\[identity\] Console identity is enforced with 1 key(s)" "${GATEWAY_LOG}"; then echo "ok key: the start log says identity is enforced"; else echo "FAIL key: no start log line for enforcement"; failed_blocks=$((failed_blocks + 1)); fi
+block client <<'JS'
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ADMIN, ADMIN_CREDENTIAL, KEY, NO_PARENT, OTHER_KEY, SIGNATURE_HEADER, TOKEN, USER1, USER2, bare, base, call, caseVariant, chat, check, finish, gatewayLog, now, raw, signIdentity } from "./client.mjs";
+
+// 1. Signed callers answer.
+const userConv = { ...USER1, "x-mindstone-conversation-id": "c-user1", "x-mindstone-history": "full", "x-mindstone-parent-message-id": NO_PARENT };
+const user = await chat({ identity: userConv });
+check("1 a signed User chats", user.status === 200, user);
+const userKey = user.body.mindstone?.sessionKey;
+check("1 the User's turn is in their own non-owner session", typeof userKey === "string" && userKey.startsWith("agent:console:console:non-owner%3A6650f1c2a9b3e4d5f6a7b802:"), userKey);
+const adminTurn = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "c-admin" } });
+check("1 a signed Admin chats", adminTurn.status === 200 && adminTurn.body.mindstone?.sessionKey === "agent:console:console:6650f1c2a9b3e4d5f6a7b801:c-admin", adminTurn);
+const responses = await chat({ identity: { ...USER2, "x-mindstone-conversation-id": "c-user2" }, path: "/v1/responses" });
+check("1 a signed User on /v1/responses", responses.status === 200, responses);
+const models = await raw("GET", "/v1/models", { ...USER1, [SIGNATURE_HEADER]: signIdentity({ privateKey: KEY, scope: "chat", model: null, headers: USER1 }) });
+check("1 /v1/models answers a signed User (chat scope)", models.status === 200 && models.body.data?.some((m) => m.id === "mindstone/default"), models);
+const modelsRequest = await call("GET", "/v1/models", { identity: USER1, admin: false });
+check("1 /v1/models answers a signed User (request scope)", modelsRequest.status === 200, modelsRequest);
+
+// 2. Unsigned claims.
+const unsignedChat = await chat({ identity: userConv, signature: null });
+check("2 unsigned claim on chat: 401", unsignedChat.status === 401 && unsignedChat.body.code === "identity_signature_required", unsignedChat);
+const unsignedModels = await raw("GET", "/v1/models", USER1);
+check("2 unsigned claim on /v1/models: 401", unsignedModels.status === 401 && unsignedModels.body.code === "identity_signature_required", unsignedModels);
+const unsignedPlan = await call("GET", "/admin/conversations/c-user1/plan", { identity: USER1, sign: false });
+check("2 unsigned claim on plan: 401", unsignedPlan.status === 401 && unsignedPlan.body.code === "identity_signature_required", unsignedPlan);
+const unsignedUsage = await call("GET", "/admin/usage/summary", { identity: USER1, sign: false });
+check("2 unsigned claim on usage: 401", unsignedUsage.status === 401 && unsignedUsage.body.code === "identity_signature_required", unsignedUsage);
+
+// 3. Expired, skewed, wrong key, tampered.
+const expired = await chat({ identity: userConv, ts: now() - 301 });
+check("3 expired: 401", expired.status === 401 && expired.body.code === "identity_signature_expired", expired);
+const future = await chat({ identity: userConv, ts: now() + 31 });
+check("3 future-skewed: 401", future.status === 401 && future.body.code === "identity_signature_expired", future);
+const wrongKey = await chat({ identity: userConv, key: OTHER_KEY });
+check("3 wrong key: 401", wrongKey.status === 401 && wrongKey.body.code === "identity_signature_invalid", wrongKey);
+const tampers = {
+  userId: { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b803" },
+  userRole: { "x-mindstone-user-role": "ADMIN" },
+  conversationId: { "x-mindstone-conversation-id": "c-other" },
+  history: { "x-mindstone-history": "partial" },
+  parentMessageId: { "x-mindstone-parent-message-id": "9b8a7c6d-1111-4222-8333-444455556666" },
+};
+for (const [field, change] of Object.entries(tampers)) {
+  const tampered = await chat({ identity: userConv, sendHeaders: { ...userConv, ...change } });
+  check(`3 tampered ${field}: 401`, tampered.status === 401 && tampered.body.code === "identity_signature_invalid", tampered);
+}
+const tamperedModel = await chat({ identity: userConv, signedModel: "mindstone/default", model: "mindstone/research" });
+check("3 tampered model: 401", tamperedModel.status === 401 && tamperedModel.body.code === "identity_signature_invalid", tamperedModel);
+// The model changed in the header and the body together: only the signature can tell.
+const signedForDefault = signIdentity({ privateKey: KEY, scope: "chat", model: "mindstone/default", headers: userConv });
+const bothChanged = await chat({ identity: userConv, model: "mindstone/research", signature: signedForDefault.replace("model=mindstone%2Fdefault", "model=mindstone%2Fresearch") });
+check("3 tampered model in header and body: 401", bothChanged.status === 401 && bothChanged.body.code === "identity_signature_invalid", bothChanged);
+// An expired signature re-dated to now.
+const stale = signIdentity({ privateKey: KEY, scope: "chat", model: "mindstone/default", headers: userConv, ts: now() - 400 });
+const redated = await chat({ identity: userConv, signature: stale.replace(/;ts=[0-9]+;/, `;ts=${now()};`) });
+check("3 re-dated ts: 401", redated.status === 401 && redated.body.code === "identity_signature_invalid", redated);
+
+// 3b. Body metadata can't move a signed turn.
+const moved = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "c-3b" }, metadata: { agentId: "research", sessionKey: "agent:research:moved-here" } });
+check("3b metadata can't move an Admin's signed turn", moved.status === 200 && moved.body.mindstone?.sessionKey === "agent:console:console:6650f1c2a9b3e4d5f6a7b801:c-3b", moved.body.mindstone?.sessionKey ?? moved);
+const movedAgents = (moved.body.mindstone?.entries ?? []).map((e) => e.agentId);
+check("3b the signed model decides the agent", movedAgents.length > 0 && movedAgents.every((a) => a === "default"), movedAgents);
+const movedHistory = await bare("GET", `/chat/history?sessionKey=${encodeURIComponent("agent:research:moved-here")}`);
+check("3b nothing in the named session", movedHistory.status === 200 && (movedHistory.body.entries ?? []).length === 0, movedHistory.body.entries?.length);
+
+// 3c. A signed blank role, the header then removed.
+const blank = { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b804", "x-mindstone-user-role": "", "x-mindstone-conversation-id": "c-blank" };
+const blankKept = await chat({ identity: blank });
+check("3c control: a signed blank role chats as a User", blankKept.status === 200 && blankKept.body.mindstone?.sessionKey?.includes("non-owner"), blankKept.body.mindstone?.sessionKey ?? blankKept);
+const { "x-mindstone-user-role": _dropped, ...withoutRole } = blank;
+const stripped = await chat({ identity: blank, sendHeaders: withoutRole });
+check("3c a signed blank role with the header removed: 401", stripped.status === 401 && stripped.body.code === "identity_signature_invalid", stripped);
+
+// 4. Request scope binds method, path, query and body.
+const patch = { default: { description: "signed write 4" } };
+const descriptionNow = async () => (await call("GET", "/admin/config", { identity: ADMIN })).body.config?.agents?.default?.description;
+const before = await descriptionNow();
+const asPut = await call("PATCH", "/admin/config/agents", { identity: ADMIN, body: patch, as: { method: "PUT" } });
+check("4 tampered method: 401", asPut.status === 401 && asPut.body.code === "identity_signature_invalid", asPut);
+const asOtherPath = await call("PATCH", "/admin/config/agents", { identity: ADMIN, body: patch, as: { path: "/admin/config/channels" } });
+check("4 tampered path: 401", asOtherPath.status === 401 && asOtherPath.body.code === "identity_signature_invalid", asOtherPath);
+const query = await call("GET", "/admin/usage/summary?groupBy=day", { identity: USER1, as: { path: "/admin/usage/summary?groupBy=model" } });
+check("4 tampered query: 401", query.status === 401 && query.body.code === "identity_signature_invalid", query);
+const text = JSON.stringify(patch);
+const byte = await call("PATCH", "/admin/config/agents", { identity: ADMIN, body: text, as: { body: text.replace("write 4", "write 5") } });
+check("4 one body byte changed: 401", byte.status === 401 && byte.body.code === "identity_signature_invalid", byte);
+check("4 nothing written by the refused writes", (await descriptionNow()) === before, await descriptionNow());
+const written = await call("PATCH", "/admin/config/agents", { identity: ADMIN, body: patch });
+check("4 control: the signed write is applied", written.status === 200 && (await descriptionNow()) === "signed write 4", written);
+
+// 4. The body a route reads after the check is the one that was signed (the KB document upload's reader).
+const upload = await call("POST", "/admin/knowledgebases/documents/sources", { identity: ADMIN, body: { kind: "link", url: "https://example.com" } });
+check("4 a signed upload's body reaches the route", upload.status === 400 && upload.body.code === "unsupported_kind", upload);
+
+// 4b. Single use.
+const nonce = "c2luZ2xlLXVzZS1ub25jZQ";
+const ts4b = now();
+const firstUse = await call("GET", "/admin/status", { identity: ADMIN, nonce, ts: ts4b });
+const secondUse = await call("GET", "/admin/status", { identity: ADMIN, nonce, ts: ts4b });
+check("4b the first use of a request signature: 200", firstUse.status === 200, firstUse.status);
+check("4b the same request signature again: 401 replayed", secondUse.status === 401 && secondUse.body.code === "identity_signature_replayed", secondUse);
+
+// 5. Scope.
+const chatOnAdmin = await raw("GET", "/admin/status", { ...ADMIN, ...ADMIN_CREDENTIAL, [SIGNATURE_HEADER]: signIdentity({ privateKey: KEY, scope: "chat", model: null, headers: ADMIN }) });
+check("5 a chat signature on /admin/status: 403", chatOnAdmin.status === 403 && chatOnAdmin.body.code === "identity_signature_scope", chatOnAdmin);
+
+// 6. One chat signature, three calls.
+const conv6 = { ...USER1, "x-mindstone-conversation-id": "c-6" };
+const sig6 = signIdentity({ privateKey: KEY, scope: "chat", model: "mindstone/default", headers: conv6 });
+const three = [];
+for (let i = 0; i < 3; i += 1) three.push((await chat({ identity: conv6, signature: sig6, text: `call ${i}` })).status);
+check("6 one chat signature on three calls", three.every((s) => s === 200), three);
+const old299 = await chat({ identity: conv6, ts: now() - 299 });
+check("6b a chat signature 299 s old is accepted", old299.status === 200, old299);
+const old301 = await chat({ identity: conv6, ts: now() - 301 });
+check("6b a chat signature 301 s old is refused with 'send it again'", old301.status === 401 && old301.body.code === "identity_signature_expired" && /send it again/.test(old301.body.error), old301);
+
+// 7. The bare token on the Admin agent.
+const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
+check("7 the bare token: the Admin agent answers", bareTurn.status === 200, bareTurn);
+
+// 8. A signed USER with the admin credential.
+const userStatus = await call("GET", "/admin/status", { identity: USER1 });
+check("8 a signed USER on /admin/status: 403", userStatus.status === 403, userStatus);
+const userPrices = await call("GET", "/admin/usage/prices", { identity: USER1 });
+check("8 a signed USER on the price table: 403", userPrices.status === 403, userPrices);
+const userUsage = await call("GET", "/admin/usage/summary", { identity: USER1 });
+check("8 a signed USER's usage is their own", userUsage.status === 200 && userUsage.body.scope === "own", userUsage);
+const otherUsage = await call("GET", "/admin/usage/summary?user=6650f1c2a9b3e4d5f6a7b803", { identity: USER1 });
+check("8 a signed USER can't read another user's usage", otherUsage.status === 403, otherUsage);
+const adminUsage = await call("GET", "/admin/usage/summary", { identity: ADMIN });
+check("8 control: a signed Admin's usage is everyone's", adminUsage.status === 200 && adminUsage.body.scope === "all", adminUsage);
+
+// 9. The key setting is host-only: an Admin can't add a key (and sign as anyone) or remove it (and turn enforcement off).
+const storedKeys = () => JSON.parse(readFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), "utf8")).gateway?.consoleIdentity?.publicKeys;
+const addKey = await call("PATCH", "/admin/config/gateway", { identity: ADMIN, body: { consoleIdentity: { publicKeys: [process.env.SMOKE_PUBLIC_KEY, process.env.OTHER_PUBLIC_KEY] } } });
+check("9 an admin write adding a public key is refused", addKey.status === 400 || addKey.status === 422, addKey);
+const removeKeys = await call("PATCH", "/admin/config/gateway", { identity: ADMIN, body: { consoleIdentity: null } });
+check("9 an admin write removing the keys: 422 (set on the gateway host)", removeKeys.status === 422 && JSON.stringify(removeKeys.body.errors ?? []).includes("gateway.consoleIdentity"), removeKeys);
+check("9 the keys are unchanged", JSON.stringify(storedKeys()) === JSON.stringify([process.env.SMOKE_PUBLIC_KEY]), storedKeys());
+
+// 12. Admin surfaces must not serve Users' chats.
+const transcriptDir = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "transcripts");
+const transcriptLines = () => readFileSync(join(transcriptDir, `${Buffer.from(userKey, "utf8").toString("base64url")}.jsonl`), "utf8").split("\n").filter(Boolean).length;
+const linesBefore = transcriptLines();
+const variant = caseVariant(userKey);
+check("12 a case variant of the User's key exists for the test", typeof variant === "string" && variant !== userKey, variant);
+const refused = (r) => r.status === 403 && (r.body.code === "session_not_available" || r.body.error?.code === "session_not_available");
+const listed = await bare("GET", "/chat/sessions");
+check("12 HTTP sessions list leaves out the User's session", listed.status === 200 && !listed.body.sessions.some((s) => s.sessionKey === userKey) && listed.body.sessions.length > 0, listed.body.sessions?.map((s) => s.sessionKey));
+for (const [label, key] of [["key", userKey], ["case variant", variant]]) {
+  check(`12 HTTP history (${label}): 403`, refused(await bare("GET", `/chat/history?sessionKey=${encodeURIComponent(key)}`)));
+  check(`12 HTTP inject (${label}): 403`, refused(await bare("POST", "/chat/inject", { sessionKey: key, role: "assistant", text: "injected" })));
+  check(`12 HTTP send (${label}): 403`, refused(await bare("POST", "/chat/send", { sessionKey: key, text: "sent" })));
+  check(`12 HTTP abort (${label}): 403`, refused(await bare("POST", "/chat/abort", { sessionKey: key })));
+  for (const method of ["chat.history", "chat.inject", "chat.send", "chat.abort"]) {
+    const rpc = await bare("POST", "/rpc", { id: 1, method, params: { sessionKey: key, message: "rpc" } });
+    check(`12 RPC over HTTP ${method} (${label}): 403`, rpc.status === 403 && rpc.body.error?.code === "session_not_available", rpc);
+  }
+  check(`12 REST runs route (${label}): 403`, refused(await bare("POST", "/agents/default/runs", { input: "run", sessionKey: key })));
+  const continued = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "continue" }], metadata: { sessionKey: key } });
+  check(`12 owner metadata.sessionKey (${label}): 403`, refused(continued), continued);
+}
+const rpcList = await bare("POST", "/rpc", { id: 2, method: "chat.sessions" });
+check("12 RPC over HTTP chat.sessions leaves it out", rpcList.status === 200 && !rpcList.body.result.sessions.some((s) => s.sessionKey === userKey), rpcList.status);
+// RPC over WebSocket.
+const ws = new WebSocket(`${base.replace("http", "ws")}/rpc`, { headers: TOKEN });
+await new Promise((resolve, reject) => { ws.addEventListener("open", resolve, { once: true }); ws.addEventListener("error", () => reject(new Error("ws open failed")), { once: true }); });
+const wsCall = (id, method, params) => new Promise((resolve) => {
+  const onMessage = (event) => { const body = JSON.parse(String(event.data)); if (body.id !== id) return; ws.removeEventListener("message", onMessage); resolve(body); };
+  ws.addEventListener("message", onMessage);
+  ws.send(JSON.stringify({ id, method, params }));
+});
+let wsId = 10;
+for (const method of ["chat.history", "chat.inject", "chat.send", "chat.abort"]) {
+  const answer = await wsCall(wsId++, method, { sessionKey: userKey, message: "ws" });
+  check(`12 RPC over WebSocket ${method}: refused`, answer.error?.code === "session_not_available", answer);
+}
+const wsList = await wsCall(wsId++, "chat.sessions", {});
+check("12 RPC over WebSocket chat.sessions leaves it out", Array.isArray(wsList.result?.sessions) && !wsList.result.sessions.some((s) => s.sessionKey === userKey), wsList);
+ws.close();
+check("12 the User's transcript is unchanged", transcriptLines() === linesBefore, `${linesBefore} -> ${transcriptLines()}`);
+const defaultWrite = await call("PATCH", "/admin/config/session", { identity: ADMIN, body: { defaultSessionKey: userKey } });
+check("12 session.defaultSessionKey set to a User's conversation: 422", defaultWrite.status === 422, defaultWrite);
+const ownSession = await bare("GET", `/chat/history?sessionKey=${encodeURIComponent("agent:default:main")}`);
+check("12 control: the install caller's own session reads", ownSession.status === 200, ownSession);
+
+// 13. The model rule's exception goes by the gateway's predicates.
+const configPath = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json");
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+const titleMessages = [{ role: "user", content: "name this conversation" }];
+const titleControl = await chat({ identity: conv6, model: "mindstone/title", signedModel: null, messages: titleMessages });
+check("13 control: a null-model signature on a title request passes the identity check", titleControl.status !== 401 && !String(titleControl.body.code ?? "").startsWith("identity_"), titleControl);
+const titleChatModel = await chat({ identity: conv6, model: "mindstone/title", signedModel: "mindstone/default", messages: titleMessages });
+check("13 control: a title request signed with the chat's model passes", titleChatModel.status !== 401, titleChatModel);
+writeFileSync(configPath, JSON.stringify({ ...config, agents: { ...config.agents, title: { ...config.agents.default, id: "title" } } }, null, 2));
+const titleAgent = await chat({ identity: conv6, model: "mindstone/title", signedModel: null, messages: titleMessages });
+check("13 with an agent named title, a null-model signature on its POST: 401", titleAgent.status === 401 && titleAgent.body.code === "identity_signature_invalid", titleAgent);
+writeFileSync(configPath, JSON.stringify(config, null, 2));
+const nullModel = await chat({ identity: conv6, signedModel: null });
+check("13 a null model on a chat POST: 401", nullModel.status === 401 && nullModel.body.code === "identity_signature_invalid", nullModel);
+
+// 14. No request scope on the turn routes.
+const requestOnChat = await call("POST", "/v1/chat/completions", { identity: USER1, admin: false, body: { model: "mindstone/default", messages: [{ role: "user", content: "x" }] } });
+check("14 a request signature on POST /v1/chat/completions: 403", requestOnChat.status === 403 && requestOnChat.body.code === "identity_signature_scope", requestOnChat);
+
+// 15. An unsigned Admin claim, and the bare token.
+const claim = await chat({ identity: { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b801", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "c-15" }, signature: null });
+check("15 an unsigned role admin claim: 401", claim.status === 401 && claim.body.code === "identity_signature_required", claim);
+check("15 the bare token's turn is the install caller's, not the claimed Admin's", bareTurn.body.mindstone?.sessionKey === "agent:default:main", bareTurn.body.mindstone?.sessionKey);
+
+// D12. /admin/status reports this request's verification.
+const verified = await call("GET", "/admin/status", { identity: ADMIN });
+check("D12 /admin/status: signed and verified, with the key id", verified.status === 200 && JSON.stringify(verified.body.identity) === JSON.stringify({ signed: true, verified: true, kid: process.env.SMOKE_KID }), verified.body.identity);
+
+// WS. Upgrades are checked too.
+const upgrade = (headers) => new Promise((resolve) => {
+  const socket = new WebSocket(`${base.replace("http", "ws")}/rpc`, { headers: { ...TOKEN, ...headers } });
+  socket.addEventListener("open", () => { socket.close(); resolve("open"); }, { once: true });
+  socket.addEventListener("error", () => resolve("refused"), { once: true });
+});
+check("WS an upgrade with an unsigned claim is refused", (await upgrade(USER1)) === "refused");
+check("WS control: the bare token upgrades", (await upgrade({})) === "open");
+
+// 11. Logs.
+const logs = await call("GET", "/admin/logs?lines=500", { identity: ADMIN });
+const logText = gatewayLog() + JSON.stringify(logs.body.lines ?? []);
+const seed = process.env.SMOKE_PRIVATE_KEY.slice("ed25519-priv:".length);
+check("11 the gateway log records refusals", /\[identity\] refused identity_signature_required: POST \/v1\/chat\/completions kid=- user=[0-9a-f]{8}/.test(gatewayLog()), gatewayLog().split("\n").filter((l) => l.includes("[identity]")).slice(0, 5));
+check("11 no private key in the logs", !logText.includes(seed), "the seed appears");
+check("11 no signature in the logs", !logText.includes(sig6.slice(sig6.indexOf("sig=") + 4)) && !/sig=[A-Za-z0-9_-]{20}/.test(logText), "a signature appears");
+check("11 no signed message in the logs", !logText.includes("mindstone-identity-v1"), "a message appears");
+check("11 no claimed user id in the refusal lines", !gatewayLog().split("\n").filter((l) => l.includes("[identity]")).some((l) => l.includes("6650f1c2a9b3e4d5f6a7b8")), "a user id appears");
+finish();
+JS
+
+# 4b, continued: the restart rule.
+stop_gateway
+launched="$(date +%s)"
+export RESTART_TS="$((launched - 1))"
+start_gateway --no-wait
+block client <<'JS'
+import { ADMIN, call, check, finish, now } from "./client.mjs";
+const ts = Number(process.env.RESTART_TS);
+const elapsed = now() - ts;
+check("4b the restart was quick enough to tell the restart rule from an expiry", elapsed <= 29, `${elapsed} s`);
+const before = await call("GET", "/admin/status", { identity: ADMIN, ts });
+check("4b a request signature from before the restart: 401 identity_signature_before_restart", before.status === 401 && before.body.code === "identity_signature_before_restart", before);
+let after;
+for (let i = 0; i < 24; i += 1) {
+  after = await call("GET", "/admin/status", { identity: ADMIN });
+  if (after.status === 200) break;
+  await new Promise((resolve) => setTimeout(resolve, 250));
+}
+check("4b control: a fresh signature after the restart is accepted", after.status === 200, after);
+finish();
+JS
+stop_gateway
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- mode: key, flag on"
+configure key on
+start_gateway
+block client <<'JS'
+import { ADMIN, USER1, USER2, bare, chat, check, finish } from "./client.mjs";
+for (const [name, identity] of [["the Admin", ADMIN], ["User 1", USER1], ["User 2", USER2]]) {
+  const turn = await chat({ identity: { ...identity, "x-mindstone-conversation-id": `on-${name}` } });
+  check(`on: ${name} signed chats`, turn.status === 200, turn);
+}
+const unsigned = await chat({ identity: USER1, signature: null });
+check("on: an unsigned claim is refused", unsigned.status === 401 && unsigned.body.code === "identity_signature_required", unsigned);
+const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
+check("on: the bare token answers on the Admin agent", bareTurn.status === 200, bareTurn);
+console.log("pending (after #552): the owner's User agent answers its owner only; the bare token can't reach a User agent; /v1/models lists a User agent to its owner only");
+finish();
+JS
+doctor_on="$(doctor_identity)"
+if [[ -z "${doctor_on}" ]]; then echo "ok on: the doctor has no identity failure"; else echo "FAIL on: the doctor reports ${doctor_on}"; failed_blocks=$((failed_blocks + 1)); fi
+stop_gateway
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- mode: no key, flag on (16)"
+configure none on
+start_gateway
+if grep -q "\[identity\] Users' agents are on (multiUser.enabled) but no Console public key is configured" "${GATEWAY_LOG}"; then echo "ok 16 the start log says every Console request naming a user is refused"; else echo "FAIL 16 no start log line for the flag on with no key"; failed_blocks=$((failed_blocks + 1)); fi
+block client <<'JS'
+import { ADMIN, SIGNATURE_HEADER, USER1, KEY, bare, call, chat, check, finish, raw, signIdentity } from "./client.mjs";
+const unsigned = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "lock" }, signature: null });
+check("16 unsigned Admin claim: 401", unsigned.status === 401 && unsigned.body.code === "identity_signature_required", unsigned);
+const signed = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "lock" } });
+check("16 a signed claim (no key to verify it): 401", signed.status === 401 && signed.body.code === "identity_signature_invalid", signed);
+const models = await raw("GET", "/v1/models", { ...USER1, [SIGNATURE_HEADER]: signIdentity({ privateKey: KEY, scope: "chat", model: null, headers: USER1 }) });
+check("16 /v1/models with identity: 401", models.status === 401, models);
+const status = await call("GET", "/admin/status", { identity: ADMIN });
+check("16 /admin/status with a signed Admin: 401", status.status === 401, status);
+const usage = await call("GET", "/admin/usage/summary", { identity: USER1, sign: false });
+check("16 usage with an unsigned User: 401", usage.status === 401, usage);
+const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
+check("16 the bare token still answers on the Admin agent", bareTurn.status === 200, bareTurn);
+finish();
+JS
+doctor_lock="$(doctor_identity)"
+if grep -q "fail.*identity.consoleKey" <<<"${doctor_lock}"; then echo "ok 16 the doctor fails: identity.consoleKey"; else echo "FAIL 16 the doctor doesn't fail on the flag with no key: '${doctor_lock}'"; failed_blocks=$((failed_blocks + 1)); fi
+stop_gateway
+
+if [[ "${failed_blocks}" -gt 0 ]]; then
+  echo "Signed forwarded identity smoke test: ${failed_blocks} block(s) failed"
+  exit 1
+fi
+echo "Signed forwarded identity smoke test passed."

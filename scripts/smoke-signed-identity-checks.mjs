@@ -3,7 +3,8 @@
 // scripts/smoke-signed-identity.sh runs this; each check prints "ok <id>" or "FAIL <id>: <why>", and any FAIL exits 1.
 //   V1  every vector in scripts/fixtures/identity-signature-vectors.json: the message rebuilt from its input, the header
 //       parsed, and the signature verified at now = ts; the key ids derived from the public keys
-//   V2  the window edges that must verify; V3 every negative returns its code
+//   V2  the window edges that must verify; V3 every negative returns its code; V4 the smokes' signer
+//       (scripts/lib/sign-identity.mjs) reproduces every vector's header
 //   W1  chat window: now-300 and now+30 accepted, now-301 and now+31 refused; W2 request: now-30 and now+2 accepted,
 //       now-31 and now+3 refused
 //   R1  restart rule: a request signature at floor(start)+2 refused (identity_signature_before_restart), +3 accepted
@@ -20,7 +21,8 @@
 //   C1  config: a third key, a malformed key and a defaultSessionKey naming a User's conversation (enforcement on) refused
 //   U1  the readers (forwardedUserOf, roleHeaderSentOf, requestAudienceOf, usageAttributionOf, decideAdminAccess) given
 //       a request whose raw headers differ from its record return the record
-//   B1  a request signature's body is read once, stashed for the route, and bound (one byte changed is refused)
+//   B1  a request signature's body is read once, stashed for the route, and bound (one byte changed is refused); a
+//       body over 12 MiB is refused with 413
 import { createPrivateKey, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -83,6 +85,17 @@ const requestOf = (v) => ({
     const result = id.verifyIdentitySignature({ header: r.header, method: r.method, target: r.target, body: bodyOf(r.bodyBase64), headers: r.headers, now: r.now, keys });
     expect(`V3 ${n.name}`, !result.ok && result.code === n.expect, `got ${JSON.stringify(result)}, want ${n.expect}`);
   }
+}
+
+// --- V4: the smokes' signer (scripts/lib/sign-identity.mjs) reproduces every vector's header byte for byte
+{
+  const lib = await import(new URL("scripts/lib/sign-identity.mjs", root));
+  for (const v of vectors.vectors) {
+    const header = lib.signIdentity({ privateKey: KEYS[v.key].privateKey, ts: v.input.ts, scope: v.input.scope, nonce: v.input.nonce, method: v.input.method, target: v.input.target, body: bodyOf(v.input.bodyBase64), model: v.input.model, headers: Object.fromEntries(Object.entries(v.input.headers).filter(([, value]) => value !== null)) });
+    expect(`V4 ${v.name} signer`, header === v.header, header);
+  }
+  const fresh = lib.generateIdentityKeys();
+  expect("V4 a fresh key pair loads", id.consoleIdentityKeys({ gateway: { consoleIdentity: { publicKeys: [fresh.publicKey] } } }).has(fresh.kid), fresh.kid);
 }
 
 // Signing here, with the vectors' key A, for the checks below.
@@ -291,6 +304,7 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   const bad = { gateway: { consoleIdentity: { publicKeys: [KEYS.A.privateKey] } } };
   expect("C1 a malformed key refused", core.consoleIdentityConfigIssues(bad).length === 1, core.consoleIdentityConfigIssues(bad).join("; "));
   expect("C1 an unchanged stored key not re-checked", core.consoleIdentityConfigIssues(bad, bad).length === 0, "re-checked");
+  expect("C1 config validation reports a malformed key", core.validateMindStoneConfig(bad, { before: {} }).some((i) => /consoleIdentity/.test(i)), core.validateMindStoneConfig(bad, { before: {} }).join("; "));
   const userKey = "agent:console:console:non-owner%3A6650f1c2a9b3e4d5f6a7b8ca:conv";
   const enforcedDefault = { ...base, session: { mode: "single", defaultSessionKey: userKey } };
   expect("C1 a default session naming a User's conversation refused", core.validateMindStoneConfig(enforcedDefault, { before: base }).some((i) => /defaultSessionKey/.test(i)), core.validateMindStoneConfig(enforcedDefault, { before: base }).join("; "));
@@ -338,6 +352,9 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   expect("B1 one body byte changed refused", tampered?.code === "identity_signature_invalid", JSON.stringify(tampered));
   const bodyless = await checkAt(now).check(fakeRequest({ method: "PATCH", url: "/admin/config/agents", body: Buffer.from("{}"), headers: { ...headers, [id.IDENTITY_SIGNATURE_HEADER]: signA({ ts: now, scope: "request", nonce: freshNonce(), method: "PATCH", target: "/admin/config/agents", body: null, headers }) } }), config("A"));
   expect("B1 a signature with no body refuses a request with one", bodyless?.code === "identity_signature_invalid", JSON.stringify(bodyless));
+  const huge = Buffer.alloc(id.SIGNED_REQUEST_BODY_MAX_BYTES + 1, 0x20);
+  const tooLarge = await checkAt(now).check(signedRequest({ ts: now, method: "POST", url: "/admin/knowledgebases/x/sources", body: huge, headers }), config("A"));
+  expect("B1 a body over 12 MiB: 413", tooLarge?.status === 413 && tooLarge.code === "request_too_large" && id.SIGNED_REQUEST_BODY_MAX_BYTES === 12 * 1024 * 1024, JSON.stringify(tooLarge));
 }
 
 if (failed) {

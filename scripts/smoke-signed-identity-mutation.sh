@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Mutation check for smoke:signed-identity (#394): each mutant breaks one check or refusal, and the smoke must fail on it
+# with the named assertion. A mutant that doesn't build, doesn't reach the built files, or crashes the run (the smoke
+# doesn't reach its last line, or the gateway stops answering the bare token's control turn) is an error here, never a
+# kill. Run it alone: it rewrites source files for a moment and puts every one back (checked by checksum) when it ends,
+# however it ends. A mutant marked "module" runs the module checks only (they cover it); the rest run the whole smoke.
+#   M1 verification always succeeds                     M2-M6 the message drops the user id, role, conversation, model, ts
+#   M7 future skew unchecked                            M8 the past window unchecked
+#   M9 method and target dropped                        M10 the body isn't read before verifying (signed as none)
+#   M11 a missing signature falls through to the claim  M12 a missing signature falls back to the install caller
+#   M13 scope not checked                               M17 any key id verifies with a configured key
+#   M18 the key setting's host-only rule removed        M19 the model rule removed
+#   M20 history and parent id dropped from the message  M21 the User-session check removed
+#   M22 owner metadata kept on signed requests          M23 the title/summary exception by model text
+#   M24 null and "" sign the same                       M25 a null model accepted on a turn
+#   M26 the nonce set removed                           M27 the restart rule removed
+#   M28 enforcement read from the key alone             M29 the User-session check on the decoded key text
+#   M30 a full nonce set accepts                        M31 no pre-read cap (no 413)
+#   M32 the doctor's flag-on-no-key line removed        M33 the start log line removed
+#   M34 /admin/status never reports verification        M35 session lists not filtered
+#   M36 WebSocket upgrades not checked                  M37 config validation lets the default session be a User's
+#   M38 config validation skips the key setting         M39 a third key no longer verifies nothing
+#   M40-M49 one site's User-session check removed (chat turn, REST runs, RPC history/inject/send/abort, HTTP
+#           history/send/abort/inject)
+#   M50 the check after the service token removed       M51, M52 a route reads the stream, not the checked body
+#   M53 refusals not logged                             M54 the refusal log names the user id
+#   M55-M58 header strictness: model spelling, signature spelling, nonce on chat, model on request
+#   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
+#   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-signed-identity-mutation.XXXXXX")"
+export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+
+MODULE="packages/mindstone-gateway/src/identity-signature.ts"
+GATEWAY="packages/mindstone-gateway/src/index.ts"
+ADMIN_API="packages/mindstone-gateway/src/admin-api.ts"
+CORE_IDENTITY="packages/mindstone-core/src/security/console-identity.ts"
+DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
+VALIDATION="packages/mindstone-core/src/wizard/config.ts"
+FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}")
+
+for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
+checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
+BEFORE="$(checksums)"
+# Every build is forced, so a restored file's built output is always the source's.
+build() { npx tsc -b --force packages/mindstone-core packages/mindstone-gateway packages/mindstone-pi-adapter packages/mindstone-cli; }
+built_sum() { find packages/*/dist -name '*.js' -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256; }
+restore() {
+  for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
+  if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
+}
+cleanup() {
+  restore
+  build >/dev/null
+  if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+
+# Replace the Nth (default: the only) occurrence of $2 with $3 in $1; an error when it isn't there exactly as asked.
+mutate() {
+  FILE="$1" OLD="$2" NEW="$3" NTH="${4:-0}" python3 - <<'PY'
+import os, sys
+path, old, new, nth = os.environ["FILE"], os.environ["OLD"], os.environ["NEW"], int(os.environ["NTH"])
+text = open(path).read()
+count = text.count(old)
+if nth == 0:
+    if count != 1:
+        sys.exit(f"mutation anchor found {count} times in {path}: {old!r}")
+    open(path, "w").write(text.replace(old, new))
+else:
+    if count < nth:
+        sys.exit(f"mutation anchor found {count} times in {path}, wanted occurrence {nth}: {old!r}")
+    at = -1
+    for _ in range(nth):
+        at = text.index(old, at + 1)
+    open(path, "w").write(text[:at] + new + text[at + len(old):])
+PY
+}
+
+echo "== Signed forwarded identity mutation check =="
+bash -n scripts/smoke-signed-identity.sh
+node --check scripts/smoke-signed-identity-checks.mjs
+node --check scripts/lib/sign-identity.mjs
+build >/dev/null
+CLEAN_BUILT="$(built_sum)"
+echo "-- unmutated: the smoke passes"
+SKIP_BUILD=1 ./scripts/smoke-signed-identity.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+
+killed=0
+killed_ids=()
+run_mutant() {
+  local id="$1" expected="$2" scope="${3:-full}"
+  build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
+  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  local out status=0
+  if [[ "${scope}" == "module" ]]; then
+    out="$(SKIP_BUILD=1 SMOKE_MODULE_ONLY=1 ./scripts/smoke-signed-identity.sh 2>&1)" || status=$?
+  else
+    out="$(SKIP_BUILD=1 ./scripts/smoke-signed-identity.sh 2>&1)" || status=$?
+  fi
+  if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
+  # A crash is not a kill: the run must reach its last line, and (whole smoke) the gateway must still serve the control.
+  grep -q "^Signed forwarded identity smoke test: " <<<"${out}" || { echo "ERROR ${id}: the smoke did not run to its end (a crash, not a kill)" >&2; tail -n 20 <<<"${out}" >&2; exit 1; }
+  grep -q "^signed identity module checks: " <<<"${out}" || { echo "ERROR ${id}: the module checks did not run to their end" >&2; exit 1; }
+  if [[ "${scope}" != "module" ]]; then
+    grep -q "^ok 7 the bare token: the Admin agent answers" <<<"${out}" || { echo "ERROR ${id}: the gateway's control turn failed (a broken gateway, not a kill)" >&2; grep -E "^FAIL" <<<"${out}" | head -5 >&2; exit 1; }
+  fi
+  if ! grep -Eq "^FAIL ${expected}" <<<"${out}"; then
+    echo "SURVIVED ${id}: the smoke failed, but not with the expected assertion /^FAIL ${expected}/" >&2
+    grep -E "^FAIL" <<<"${out}" | head -20 >&2
+    exit 1
+  fi
+  echo "killed ${id}: $(grep -Em1 "^FAIL ${expected}" <<<"${out}" | cut -c1-160)"
+  killed=$((killed + 1))
+  killed_ids+=("${id}")
+  restore
+  build >/dev/null
+  [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
+}
+
+# --- The signature and the message
+mutate "${MODULE}" 'verified = verify(null, Buffer.from(message, "utf8"), key, parsed.signature);' 'verified = true || verify(null, Buffer.from(message, "utf8"), key, parsed.signature);'
+run_mutant M1 "3 tampered userId: 401"
+for spec in "M2|x-mindstone-user-id|3 tampered userId: 401" "M3|x-mindstone-user-role|3 tampered userRole: 401" "M4|x-mindstone-conversation-id|3 tampered conversationId: 401"; do
+  IFS='|' read -r mid header expected <<<"${spec}"
+  mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' "...FORWARDED_IDENTITY_HEADERS.map((name) => (name === \"${header}\" ? null : fields.headers[name])),"
+  run_mutant "${mid}" "${expected}"
+done
+mutate "${MODULE}" '    fields.model,
+    ...FORWARDED_IDENTITY_HEADERS' '    null,
+    ...FORWARDED_IDENTITY_HEADERS'
+run_mutant M5 "3 tampered model in header and body: 401"
+mutate "${MODULE}" '    fields.ts,
+' '    0,
+'
+run_mutant M6 "3 re-dated ts: 401"
+mutate "${MODULE}" ' || parsed.ts > input.now + window.ahead)' ')'
+run_mutant M7 "3 future-skewed: 401"
+mutate "${MODULE}" 'if (parsed.ts < input.now - window.back || ' 'if ('
+run_mutant M8 "3 expired: 401"
+mutate "${MODULE}" '    method: request ? input.method : null,
+    target: request ? input.target : null,' '    method: null,
+    target: null,'
+run_mutant M9 "4 tampered method: 401"
+mutate "${MODULE}" 'if (parsed.scope === "request" && readBody) {' 'if (false) {'
+run_mutant M10 "B1 a signature with no body refuses a request with one" module
+mutate "${MODULE}" '    if (!signatureSent) return refuse("identity_signature_required");' '    if (!signatureSent) { recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent }); return undefined; }'
+run_mutant M11 "2 unsigned claim on chat: 401"
+mutate "${MODULE}" '    if (!signatureSent) return refuse("identity_signature_required");' '    if (!signatureSent) { recordForwardedIdentity(req, NO_IDENTITY); return undefined; }'
+run_mutant M12 "15 an unsigned role admin claim: 401"
+mutate "${MODULE}" '    if (!scopes[parsed.scope]) return refuse("identity_signature_scope", parsed.kid);' ''
+run_mutant M13 "5 a chat signature on /admin/status: 403"
+mutate "${MODULE}" 'const key = input.keys.get(parsed.kid);' 'const key = input.keys.get(parsed.kid) ?? [...input.keys.values()][0];'
+run_mutant M17 "V3 unknown-kid" module
+mutate "${GATEWAY}" '/^gateway\.(auth|admin|consoleIdentity)(\.|$)/,' '/^gateway\.(auth|admin)(\.|$)/,'
+run_mutant M18 "9 an admin write removing the keys: 422"
+mutate "${GATEWAY}" '  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {' '  if (false) {'
+run_mutant M19 "3 tampered model: 401"
+mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' '...FORWARDED_IDENTITY_HEADERS.map((name) => (name === "x-mindstone-history" || name === "x-mindstone-parent-message-id" ? null : fields.headers[name])),'
+run_mutant M20 "3 tampered history: 401"
+mutate "${GATEWAY}" '  return consoleIdentityEnforced(config) && sessionKeys.some((key) => namesUserConsoleSession(key));' '  return false;'
+run_mutant M21 "12 HTTP history \(key\): 403"
+mutate "${GATEWAY}" 'const metadata0 = audience === "owner" && identity.state !== "signed"' 'const metadata0 = audience === "owner"'
+run_mutant M22 "3b metadata can't move an Admin's signed turn"
+mutate "${GATEWAY}" 'signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))' 'signedModelAllowed(identity, input.model, input.model === "mindstone/title" || input.model === "mindstone/summary")'
+run_mutant M23 "13 with an agent named title"
+mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name] || null),'
+run_mutant M24 "3c a signed blank role with the header removed: 401"
+mutate "${MODULE}" 'return identity.model !== null && identity.model === bodyModel;' 'return identity.model === null || identity.model === bodyModel;'
+run_mutant M25 "13 a null model on a chat POST: 401"
+mutate "${MODULE}" 'const used = this.replay.use(parsed.kid, parsed.nonce!, parsed.ts, now);' 'const used = "ok" as string;'
+run_mutant M26 "4b the same request signature again: 401 replayed"
+mutate "${MODULE}" '      if (parsed.ts <= this.processStart + RESTART_MARGIN_SECONDS) return refuse("identity_signature_before_restart", parsed.kid);
+' ''
+run_mutant M27 "4b a request signature from before the restart"
+mutate "${CORE_IDENTITY}" 'return consoleIdentityKeyEntries(config).length > 0 || multiUserOn(config);' 'return consoleIdentityKeyEntries(config).length > 0;'
+run_mutant M28 "16 unsigned Admin claim: 401"
+mutate "${CORE_IDENTITY}" '  return Buffer.from(sessionKey, "utf8").toString("base64url").toLowerCase().startsWith(USER_CONSOLE_FILE_PREFIX);' '  return decodeURIComponent(sessionKey).startsWith("agent:console:console:non-owner:");'
+run_mutant M29 "12 HTTP history \(case variant\): 403"
+
+# --- The nonce set, the pre-read cap, the doctor, the start log, status, lists, upgrades, validation, keys
+mutate "${MODULE}" '    if (this.held.size >= this.max) return "full";
+' ''
+run_mutant M30 "N1 full set refused" module
+mutate "${MODULE}" 'const read = await readBodyUpTo(req, SIGNED_REQUEST_BODY_MAX_BYTES);' 'const read = await readBodyUpTo(req, Number.MAX_SAFE_INTEGER);'
+run_mutant M31 "B1 a body over 12 MiB: 413" module
+mutate "${DOCTOR}" '  if (consoleIdentityLockedOut(config)) {' '  if (false) {'
+run_mutant M32 "16 the doctor doesn't fail"
+mutate "${GATEWAY}" '  logConsoleIdentityAtStart(loadGatewayConfig().config);
+' ''
+run_mutant M33 "16 no start log line"
+mutate "${GATEWAY}" '      identity: identityStatusOf(req),' '      identity: { signed: false, verified: false, kid: null },'
+run_mutant M34 "D12 /admin/status: signed and verified"
+mutate "${GATEWAY}" '  return consoleIdentityEnforced(config) ? sessions.filter((session) => !namesUserConsoleSession(session.sessionKey)) : sessions;' '  return sessions;'
+run_mutant M35 "12 HTTP sessions list leaves out the User's session"
+mutate "${GATEWAY}" '  void forwardedIdentityCheck.checkUpgrade(req, loadGatewayConfig().config).then((refusal) => {' '  void Promise.resolve(undefined as IdentityRefusal | undefined).then((refusal) => {'
+run_mutant M36 "WS an upgrade with an unsigned claim is refused"
+mutate "${VALIDATION}" '  if (consoleIdentityEnforced(config) && defaultSessionKey !== beforeDefault && namesUserConsoleSession(defaultSessionKey)) {' '  if (false) {'
+run_mutant M37 "12 session.defaultSessionKey set to a User's conversation: 422"
+mutate "${VALIDATION}" '  issues.push(...consoleIdentityConfigIssues(config, options.before));
+' ''
+run_mutant M38 "C1 config validation reports a malformed key" module
+mutate "${MODULE}" '  if (entries.length > CONSOLE_IDENTITY_MAX_KEYS) return keys;
+' ''
+run_mutant M39 "K1 a third key verifies nothing" module
+
+# --- Each site's User-session check
+mutate "${GATEWAY}" '  if (audience === "owner" && refusesUserSession(config, metadata.sessionKey, sessionKey)) return' '  if (false) return'
+run_mutant M40 "12 owner metadata.sessionKey \(key\): 403"
+mutate "${GATEWAY}" '    if (refusesUserSession(loadGatewayConfig().config, input.sessionKey, sessionKey)) {' '    if (false) {'
+run_mutant M41 "12 REST runs route \(key\): 403"
+RPC_SITE='    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();'
+# The four RPC sites in file order: chat.history, chat.inject, chat.send, chat.abort.
+for spec in "M42|1|12 RPC over HTTP chat.history \(key\): 403" "M43|2|12 RPC over HTTP chat.inject \(key\): 403" "M44|3|12 RPC over HTTP chat.send \(key\): 403" "M45|4|12 RPC over HTTP chat.abort \(key\): 403"; do
+  IFS='|' read -r mid nth expected <<<"${spec}"
+  mutate "${GATEWAY}" "${RPC_SITE}" '' "${nth}"
+  run_mutant "${mid}" "${expected}"
+done
+mutate "${GATEWAY}" '    if (refusesUserSession(loadedConfig.config, url.searchParams.get("sessionKey"), sessionKey)) {' '    if (false) {'
+run_mutant M46 "12 HTTP history \(key\): 403"
+HTTP_SITE='    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {'
+# The three HTTP sites in file order: /chat/send, /chat/abort, /chat/inject.
+for spec in "M47|1|12 HTTP send \(key\): 403" "M48|2|12 HTTP abort \(key\): 403" "M49|3|12 HTTP inject \(key\): 403"; do
+  IFS='|' read -r mid nth expected <<<"${spec}"
+  mutate "${GATEWAY}" "${HTTP_SITE}" '    if (false) {' "${nth}"
+  run_mutant "${mid}" "${expected}"
+done
+
+# --- The check itself, the stashed body, logging, header strictness
+mutate "${GATEWAY}" '  const identityRefusal = await forwardedIdentityCheck.check(req, loadGatewayConfig().config);' '  const identityRefusal = undefined as IdentityRefusal | undefined;'
+run_mutant M50 "2 unsigned claim on chat: 401"
+mutate "${GATEWAY}" '  if (stashed) {
+    if (stashed.byteLength > maxBytes) throw new Error("request body too large");' '  if (false) {
+    if (stashed.byteLength > maxBytes) throw new Error("request body too large");'
+run_mutant M51 "4 control: the signed write is applied"
+mutate "${GATEWAY}" '  if (stashed) return Promise.resolve(stashed.byteLength > maxBytes ? "too_large" : stashed);' ''
+run_mutant M52 "4 a signed upload's body reaches the route"
+mutate "${MODULE}" '      this.logRefusal(code, req, kid, headers["x-mindstone-user-id"]);' ''
+run_mutant M53 "11 the gateway log records refusals"
+mutate "${MODULE}" '    const user = userId ? createHash("sha256").update(userId).digest("hex").slice(0, 8) : "-";' '    const user = userId ? userId : "-";'
+run_mutant M54 "11 no claimed user id in the refusal lines"
+mutate "${MODULE}" '    if (encodeURIComponent(model) !== modelText) return undefined;' ''
+run_mutant M55 "V3 model-not-canonical" module
+mutate "${MODULE}" 'if (signature.length !== 64 || signature.toString("base64url") !== sigText) return undefined;' 'if (signature.length !== 64) return undefined;'
+run_mutant M56 "V3 sig-not-canonical" module
+mutate "${MODULE}" 'if (scope === "chat" ? nonceText !== "" : !REQUEST_NONCE.test(nonceText)) return undefined;' 'if (scope !== "chat" && !REQUEST_NONCE.test(nonceText)) return undefined;'
+run_mutant M57 "V3 nonce-on-chat" module
+mutate "${MODULE}" '    if (scope !== "chat") return undefined;
+' ''
+run_mutant M58 "V3 model-on-request" module
+
+# --- The readers
+mutate "${MODULE}" '  const headers = recordedHeaders(req);
+  if (!headers) return {};' '  const headers = Object.fromEntries(FORWARDED_IDENTITY_HEADERS.map((name) => [name, (req.headers[name] as string | undefined) ?? null])) as ForwardedIdentityHeaders;
+  if (!headers) return {};'
+run_mutant UM14 "U1 forwardedUserOf reads the record" module
+mutate "${MODULE}" '  const role = recordedHeaders(req)?.["x-mindstone-user-role"];' '  const role = req.headers["x-mindstone-user-role"] as string | undefined;'
+run_mutant UM14b "U1 roleHeaderSentOf reads the record" module
+mutate "${ADMIN_API}" '  const admin = input.userRole?.trim().toLowerCase() === "admin";' '  const admin = headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() === "admin";'
+run_mutant UM15 "U1 decideAdminAccess reads the recorded role" module
+mutate "${MODULE}" '  const user = forwardedUserOf(req);
+  return { userId: user.userId, conversationId: user.conversationId };' '  return { userId: req.headers["x-mindstone-user-id"] as string | undefined, conversationId: req.headers["x-mindstone-conversation-id"] as string | undefined };'
+run_mutant UM16 "U1 usageAttributionOf reads the record" module
+
+echo "Signed forwarded identity mutation check passed: ${killed} mutants killed by name (${killed_ids[*]})."
