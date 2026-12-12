@@ -33,7 +33,7 @@ import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
-import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
 import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
@@ -4821,7 +4821,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const credentialConfigPath = resolveConfigPath(process.env, paths);
     const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
+    // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
+    // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
+    let mcpStoredSecretRefusals: string[] = [];
+    try {
+      mcpStoredSecretRefusals = readMcpRegistry(paths).servers
+        .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
+        .filter((server) => {
+          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths);
+          return "error" in read && read.reason === "host_only";
+        })
+        .map((server) => server.id);
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -6014,34 +6028,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: 'send { "secret": "<stored secret name>" }; the key itself is never sent here' }, { reason: "invalid", provider: providerId });
         return;
       }
-      const refuseHostCredential = () =>
-        refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: providerId });
       const refuseConnectorToken = () =>
         refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: providerId });
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token file).
+      const read = readProviderSecret(secret, loaded.config, configPath, paths);
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
       }
+      const value = read.value;
       const connectorFiles = connectorTokenFiles(loaded.config, configPath, paths);
-      if (connectorFiles.all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseConnectorToken();
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: refused below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
       // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
       // (The runtime looks for this in any provider's key that speaks Anthropic's API, so it is refused for all.)
       if (value.includes("sk-ant-oat")) {
@@ -6587,30 +6584,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const refuseHostCredential = () =>
       refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: presetId });
     if (parsed.secret) {
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, parsed.secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => sameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token).
+      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths);
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;
       }
-      // A connector's token belongs to that connector, not to a model provider.
-      if (connectorTokenFiles(loaded.config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: presetId });
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: handled below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${parsed.secret}; store it with POST /admin/secrets/${parsed.secret} first` }, { reason: "no_secret", provider: presetId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
+      const value = read.value;
       // Pi reads apiKey as a template ("!cmd" runs a command, "$VAR" reads the
       // environment), so the stored value is escaped to stay a literal key.
       apiKey = literalConfigValue(value);
@@ -7700,7 +7681,7 @@ const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["
 
 /**
  * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
- * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, carriesGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
  * never a value.
  */
@@ -7719,7 +7700,7 @@ function connectorCredentialProblem(
     if (/Env$/.test(key)) {
       if (gatewayEnvs.includes(value)) return "a gateway credential";
       const held = process.env[value]?.trim();
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     } else if (/File$/.test(key)) {
       const file = resolveConnectorSecretPath(value, paths);
       if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
@@ -7729,7 +7710,7 @@ function connectorCredentialProblem(
       } catch {
         // Missing: the connector reports it as unresolved.
       }
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     }
   }
   const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
@@ -7751,9 +7732,10 @@ const TEAMS_TEST_LIMIT = 5;
 const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
- * A stored secret for a model provider, with the guards every provider key
- * gets: a regular file (not a link), not a gateway credential, and not a
- * connector's token.
+ * A stored secret for a model provider, an MCP server or the web search key,
+ * with the guards every such read gets: a regular file (not a link), not a
+ * gateway credential (its file, or a value carrying one), and not a connector's
+ * token file. Every route that reads a stored secret as a key goes through it.
  */
 function readProviderSecret(
   name: string,
@@ -7762,7 +7744,7 @@ function readProviderSecret(
   paths: MindStoneRuntimePaths,
 ): { value: string; path: string } | { status: number; error: string; reason: string } {
   const secretPath = resolvePath(`${paths.dataDir}/secrets`, name);
-  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {
+  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   if (connectorTokenFiles(config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
@@ -7775,7 +7757,7 @@ function readProviderSecret(
     // Missing: handled below.
   }
   if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
-  if (holdsGatewayCredential(value, config, configPath)) {
+  if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   return { value, path: secretPath };
