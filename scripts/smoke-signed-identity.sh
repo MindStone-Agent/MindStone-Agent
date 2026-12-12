@@ -612,7 +612,7 @@ start_gateway
 if grep -q "\[identity\] gateway.consoleIdentity is set but holds no usable ed25519 public key" "${GATEWAY_LOG}"; then echo "ok 18 the start log says no key is usable"; else echo "FAIL 18 the start log says no key is usable"; failed_blocks=$((failed_blocks + 1)); fi
 for form in string misspelled null; do
   set_identity_block "${form}"
-  if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*identity.consoleKey"; then echo "ok 18 ${form} key setting: the doctor fails"; else echo "FAIL 18 ${form} key setting: the doctor fails"; failed_blocks=$((failed_blocks + 1)); fi
+  if ./scripts/mindstone doctor 2>&1 | grep -q "\[fail\] identity.consoleKey:"; then echo "ok 18 ${form} key setting: the doctor fails"; else echo "FAIL 18 ${form} key setting: the doctor fails"; failed_blocks=$((failed_blocks + 1)); fi
   FORM="${form}" block client <<'JS'
 import { ADMIN, bare, chat, check, finish } from "./client.mjs";
 const form = process.env.FORM;
@@ -652,7 +652,7 @@ check("16 the bare token still answers on the Admin agent", bareTurn.status === 
 finish();
 JS
 doctor_lock="$(doctor_identity)"
-if grep -q "fail.*identity.consoleKey" <<<"${doctor_lock}"; then echo "ok 16 the doctor fails: identity.consoleKey"; else echo "FAIL 16 the doctor doesn't fail on the flag with no key: '${doctor_lock}'"; failed_blocks=$((failed_blocks + 1)); fi
+if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_lock}"; then echo "ok 16 the doctor fails: identity.consoleKey"; else echo "FAIL 16 the doctor doesn't fail on the flag with no key: '${doctor_lock}'"; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 if [[ "${failed_blocks}" -gt 0 ]]; then
