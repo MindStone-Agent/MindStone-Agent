@@ -223,7 +223,8 @@ start_gateway() {
   if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi
 }
 client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
-doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep "identity.consoleKey" || true; }
+# Only a failure or a warning: the doctor also has a pass line for identity.consoleKey (#394 key provisioning).
+doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep -E "\[(fail|warn)\] identity\.consoleKey" || true; }
 
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- mode: no key, flag off (enforcement off)"

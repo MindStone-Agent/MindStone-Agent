@@ -154,6 +154,96 @@ random_hex() {
   fi
 }
 
+random_base64() {
+  # $1 bytes of randomness, as base64 on one line.
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 "$1"
+  else
+    head -c "$1" /dev/urandom | base64
+  fi | tr -d '\r\n'
+}
+
+# ---------------------------------------------------------------------------
+# Signed identity (#394, docs/gateway/SIGNED_IDENTITY.md). The Console signs the identity it forwards with a key only
+# it holds (console.env's MINDSTONE_IDENTITY_SIGNING_KEY); the gateway verifies with the public half. Both are set up
+# here, in one run, and only when the Console and the gateway being installed both support it.
+GATEWAY_IDENTITY_MARKER="deploy/markers/signed-identity-v1"
+# Run with node in the Console image just built, which reads console.env: prints NO_SIGNER when the image doesn't
+# carry the signer's marker (a Console older than signed identity), NO_KEY when console.env has no usable key, and
+# otherwise the public key and its id. Never the private key. install-stack.ps1 runs the same script.
+read -r -d '' DERIVE_CONSOLE_KEY_JS <<'JS' || true
+const fs = require("fs");
+const crypto = require("crypto");
+if (!fs.existsSync("/app/packages/api/markers/signed-identity-signer-v1")) {
+  console.log("NO_SIGNER");
+  process.exit(0);
+}
+const match = /^ed25519-priv:([A-Za-z0-9+/]{43}=)$/.exec(process.env.MINDSTONE_IDENTITY_SIGNING_KEY || "");
+const seed = match ? Buffer.from(match[1], "base64") : Buffer.alloc(0);
+if (seed.length !== 32) {
+  console.log("NO_KEY");
+  process.exit(0);
+}
+try {
+  const privateKey = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
+  const spki = crypto.createPublicKey(privateKey).export({ format: "der", type: "spki" });
+  const raw = spki.subarray(spki.length - 32);
+  console.log("PUBLIC_KEY=ed25519:" + raw.toString("base64"));
+  console.log("KEY_ID=" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16));
+} catch {
+  console.log("NO_KEY");
+}
+JS
+# Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether Users'
+# agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet) or unknown.
+read -r -d '' USERS_AGENTS_JS <<'JS' || true
+const fs = require("fs");
+let text;
+try {
+  text = fs.readFileSync("/v/data/config.json", "utf8");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "off" : "unknown");
+  process.exit(0);
+}
+try {
+  const config = JSON.parse(text.replace(/^﻿/, ""));
+  console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+} catch {
+  console.log("unknown");
+}
+JS
+
+# Whether the MindStone-Agent being installed verifies signed identity: its files (a local checkout, or GitHub at the
+# pinned ref) carry the marker. Prints yes or no; returns 1 when GitHub can't be reached.
+gateway_verifies_identity() {
+  local files="$1" code
+  if [[ "${files}" == /* ]]; then
+    if [[ -f "${files}/${GATEWAY_IDENTITY_MARKER}" ]]; then printf yes; else printf no; fi
+    return 0
+  fi
+  code="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' "${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether Users' agents are on in this install's gateway: on, off or unknown. Off when it has no data volume yet.
+# Read with its own gateway image (the one its containers use, else the one compose built), without network.
+users_agents_state() {
+  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
+  docker volume inspect "${volume}" >/dev/null 2>&1 || { printf off; return 0; }
+  [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
+  if [[ -z "${image}" ]] && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then image="${COMPOSE_PROJECT_NAME}-gateway"; fi
+  [[ -n "${image}" ]] || { printf unknown; return 0; }
+  out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${USERS_AGENTS_JS}" 2>/dev/null)" || out=""
+  case "${out}" in
+    on | off) printf '%s' "${out}" ;;
+    *) printf unknown ;;
+  esac
+}
+
 sha256_hex() {
   # The sha256 of stdin, as hex.
   if command -v sha256sum >/dev/null 2>&1; then
@@ -881,6 +971,21 @@ MSG
   if [[ "${console_clone}" == "1" ]]; then
     console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
   fi
+  # Signed identity (#394): whether the MindStone-Agent being installed verifies it. While Users' agents are on, one
+  # that doesn't would let anyone with the gateway token act as any User, so it isn't installed. Checked before
+  # anything is written.
+  local gateway_verifies="" users_agents=""
+  local identity_files="${RAW_MSA}/${MINDSTONE_REF}"
+  [[ -z "${MINDSTONE_SOURCE}" ]] || identity_files="${MINDSTONE_SOURCE}"
+  gateway_verifies="$(gateway_verifies_identity "${identity_files}")" || fail "github.com/${MSA_REPO} couldn't be reached to check MindStone-Agent at ${MINDSTONE_REF_NAME}. Check this machine's internet connection and run this again."
+  if [[ "${gateway_verifies}" != "yes" ]]; then
+    users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "Users' agents are on in this install (multiUser.enabled), and MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify the Console's signed identity (it has no ${GATEWAY_IDENTITY_MARKER}): it would let anyone with the gateway token act as any User. Turn Users' agents off first (multiUser.enabled false in the gateway's config.json), or install a version that has signed identity. Nothing was changed." ;;
+      *) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify the Console's signed identity (it has no ${GATEWAY_IDENTITY_MARKER}), and whether Users' agents are on in this install couldn't be read. If they are, that version would let anyone with the gateway token act as any User. Start the stack once (cd \"${INSTALL_DIR}\" && docker compose up -d) and run this again, or install a version that has signed identity. Nothing was changed." ;;
+    esac
+  fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -1112,6 +1217,18 @@ MSG
   fill_if_empty "${console_env}" MINDSTONE_ADMIN_TOKEN 32
   fill_if_empty "${console_env}" MEILI_MASTER_KEY 32
   fill_if_empty "${gateway_env}" MINDSTONE_AGENT_GATEWAY_TOKEN 32
+  fill_signing_key_if_empty() {
+    # fill_signing_key_if_empty FILE: the Console's identity signing key (#394), an Ed25519 seed written as
+    # ed25519-priv:<base64 of 32 bytes>, only when FILE has none. Only a whole key is written; the count below
+    # stops the run when there is none.
+    local seed
+    if [[ -z "$(env_get "$1" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]; then
+      seed="$(random_base64 32)"
+      [[ ! "${seed}" =~ ^[A-Za-z0-9+/]{43}=$ ]] || printf 'ed25519-priv:%s' "${seed}" | env_set "$1" MINDSTONE_IDENTITY_SIGNING_KEY
+      seed=""
+    fi
+  }
+  fill_signing_key_if_empty "${console_env}"
   # The search index's key is the same in both files: console.env holds it.
   local meili_key
   meili_key="$(env_get "${console_env}" MEILI_MASTER_KEY)"
@@ -1142,8 +1259,9 @@ MSG
   umask 022
 
   local secret_count
-  secret_count="$(grep -cE '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' "${console_env}" || true)"
-  [[ "${secret_count}" == "7" ]] || fail "console.env should have 7 secrets set; it has ${secret_count}."
+  # The signing key counts only in its own form (ed25519-priv:<base64 of 32 bytes>).
+  secret_count="$(grep -cE '^((CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+|MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:[A-Za-z0-9+/]{43}=)$' "${console_env}" || true)"
+  [[ "${secret_count}" == "8" ]] || fail "console.env should have 8 secrets set; it has ${secret_count}. A MINDSTONE_IDENTITY_SIGNING_KEY that isn't ed25519-priv:<base64 of 32 bytes> doesn't count: delete its line, and this run makes a new one."
   log "Secrets are in ${console_env}, ${gateway_env} and ${search_env} (mode 600)."
 
   # -------------------------------------------------------------------------
@@ -1153,7 +1271,34 @@ MSG
     # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
     dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
   fi
-  dc up -d --build --remove-orphans
+  dc build
+  # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up only
+  # when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed verifies.
+  # Otherwise gateway.env's MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS is left empty, and the gateway's entrypoint removes
+  # any key it had. Only the public key leaves the Console's container.
+  local identity_public_key="" identity_key_id="" identity_note="" derived=""
+  if [[ "${gateway_verifies}" == "yes" ]]; then
+    derived="$(dc run --rm --no-deps -T --entrypoint node console - <<<"${DERIVE_CONSOLE_KEY_JS}")" || fail "The Console's public key couldn't be read from its image (docker compose run console failed; see above). The stack wasn't restarted; run this again."
+    identity_public_key="$(sed -n 's|^PUBLIC_KEY=\(ed25519:[A-Za-z0-9+/]\{43\}=\)$|\1|p' <<<"${derived}" | tail -n 1)"
+    identity_key_id="$(sed -n 's|^KEY_ID=\([0-9a-f]\{16\}\)$|\1|p' <<<"${derived}" | tail -n 1)"
+    if [[ -n "${identity_public_key}" && -n "${identity_key_id}" ]]; then
+      log "Signed identity: the gateway verifies the Console's key (key id ${identity_key_id})."
+    elif grep -qx "NO_SIGNER" <<<"${derived}"; then
+      identity_public_key=""
+      case "$(users_agents_state)" in
+        on) identity_note="The Console in this stack is older than signed identity, and Users' agents are on (multiUser.enabled): every Console request that names a user is refused until the Console is updated. Update it with --console-ref, or turn Users' agents off." ;;
+        *) identity_note="The Console in this stack is older than signed identity; enforcement stays off until it is updated." ;;
+      esac
+      warn "${identity_note}"
+    else
+      fail "The Console in this stack signs identity, but its key in ${console_env} couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key."
+    fi
+    derived=""
+  else
+    log "Signed identity: MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify it, so no Console key is set up."
+  fi
+  printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
+  dc up -d --remove-orphans
 
   wait_for() {
     # wait_for NAME URL SECONDS
@@ -1293,6 +1438,7 @@ MindStone is running.
 MSG
   local note_index
   for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
+  [[ -z "${identity_note}" ]] || printf '  %s\n' "${identity_note}"
   case "${admin_status}" in
     generated)
       cat <<MSG

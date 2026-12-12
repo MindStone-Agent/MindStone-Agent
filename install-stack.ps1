@@ -993,6 +993,108 @@ leaves the folder, if you added files of your own such as compose.override.yml.)
         return ($null -ne $value -and $value -match '^(1|true|yes|on)$')
     }
 
+    # -------------------------------------------------------------------------
+    # Signed identity (#394, docs/gateway/SIGNED_IDENTITY.md). The Console signs the identity it forwards with a key
+    # only it holds (console.env's MINDSTONE_IDENTITY_SIGNING_KEY); the gateway verifies with the public half. Both
+    # are set up here, in one run, and only when the Console and the gateway being installed both support it.
+    $GatewayIdentityMarker = 'deploy/markers/signed-identity-v1'
+    # Run with node in the Console image just built, which reads console.env: prints NO_SIGNER when the image doesn't
+    # carry the signer's marker (a Console older than signed identity), NO_KEY when console.env has no usable key, and
+    # otherwise the public key and its id. Never the private key. install-stack.sh runs the same script.
+    $DeriveConsoleKeyJs = @'
+const fs = require("fs");
+const crypto = require("crypto");
+if (!fs.existsSync("/app/packages/api/markers/signed-identity-signer-v1")) {
+  console.log("NO_SIGNER");
+  process.exit(0);
+}
+const match = /^ed25519-priv:([A-Za-z0-9+/]{43}=)$/.exec(process.env.MINDSTONE_IDENTITY_SIGNING_KEY || "");
+const seed = match ? Buffer.from(match[1], "base64") : Buffer.alloc(0);
+if (seed.length !== 32) {
+  console.log("NO_KEY");
+  process.exit(0);
+}
+try {
+  const privateKey = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
+  const spki = crypto.createPublicKey(privateKey).export({ format: "der", type: "spki" });
+  const raw = spki.subarray(spki.length - 32);
+  console.log("PUBLIC_KEY=ed25519:" + raw.toString("base64"));
+  console.log("KEY_ID=" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16));
+} catch {
+  console.log("NO_KEY");
+}
+'@
+    # Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether
+    # Users' agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet) or unknown.
+    $UsersAgentsJs = @'
+const fs = require("fs");
+let text;
+try {
+  text = fs.readFileSync("/v/data/config.json", "utf8");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "off" : "unknown");
+  process.exit(0);
+}
+try {
+  const config = JSON.parse(text.replace(/^﻿/, ""));
+  console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+} catch {
+  console.log("unknown");
+}
+'@
+
+    # $Bytes bytes of randomness, as base64.
+    function Get-RandomBase64([int]$Bytes) {
+        $buffer = New-Object byte[] $Bytes
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($buffer) } finally { $rng.Dispose() }
+        return [Convert]::ToBase64String($buffer)
+    }
+
+    # Whether the MindStone-Agent being installed verifies signed identity: its files (a local checkout, or GitHub at
+    # the pinned ref) carry the marker. Returns 'yes' or 'no', or $null when GitHub can't be reached.
+    function Test-GatewayVerifiesIdentity([string]$Files) {
+        if ($Files -notmatch '^https?://') {
+            if ([IO.File]::Exists("$Files/$GatewayIdentityMarker")) { return 'yes' }
+            return 'no'
+        }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                [void](Invoke-WebRequest -Uri "$Files/$GatewayIdentityMarker" -UseBasicParsing -TimeoutSec 60)
+                return 'yes'
+            } catch {
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
+                if ($status -eq 404) { return 'no' }
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+            }
+        }
+        return $null
+    }
+
+    # Whether Users' agents are on in this install's gateway: on, off or unknown. Off when it has no data volume yet.
+    # Read with its own gateway image (the one its containers use, else the one compose built), without network.
+    function Get-UsersAgentsState {
+        $volume = "$($S.Project)_gateway-runtime"
+        $inspect = Invoke-Native -FilePath $S.Docker -ArgumentList @('volume', 'inspect', $volume) -Capture
+        if ($inspect.ExitCode -ne 0) { return 'off' }
+        $image = ''
+        if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
+            $images = Invoke-Compose -Capture -ArgumentList @('images', '-q', 'gateway')
+            if ($images.ExitCode -eq 0) { $image = @($images.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
+        }
+        if (-not $image) {
+            $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
+            if ($named.ExitCode -eq 0) { $image = "$($S.Project)-gateway" }
+        }
+        if (-not $image) { return 'unknown' }
+        $read = Invoke-Native -FilePath $S.Docker -ArgumentList @('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', "${volume}:/v:ro", $image, '-') -Capture -InputText $UsersAgentsJs
+        if ($read.ExitCode -ne 0) { return 'unknown' }
+        $answer = $read.Output.Trim()
+        if ($answer -ceq 'on' -or $answer -ceq 'off') { return $answer }
+        return 'unknown'
+    }
+
     # =========================================================================
 
     try {
@@ -1339,6 +1441,21 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
         # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
         if ($consoleClone) { $null = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
+        # Signed identity (#394): whether the MindStone-Agent being installed verifies it. While Users' agents are on, one
+        # that doesn't would let anyone with the gateway token act as any User, so it isn't installed. Checked before
+        # anything is written.
+        $identityFiles = "$RawMsa/$agentGitRef"
+        if ($msaCheckout) { $identityFiles = $msaCheckout }
+        $gatewayVerifies = Test-GatewayVerifiesIdentity $identityFiles
+        if ($null -eq $gatewayVerifies) { Exit-Install "github.com/$MsaRepo couldn't be reached to check MindStone-Agent at $agentRefName. Check this machine's internet connection and run this again." }
+        if ($gatewayVerifies -ne 'yes') {
+            $usersAgents = Get-UsersAgentsState
+            if ($usersAgents -eq 'on') {
+                Exit-Install "Users' agents are on in this install (multiUser.enabled), and MindStone-Agent at $agentRefName doesn't verify the Console's signed identity (it has no $GatewayIdentityMarker): it would let anyone with the gateway token act as any User. Turn Users' agents off first (multiUser.enabled false in the gateway's config.json), or install a version that has signed identity. Nothing was changed."
+            } elseif ($usersAgents -ne 'off') {
+                Exit-Install "MindStone-Agent at $agentRefName doesn't verify the Console's signed identity (it has no $GatewayIdentityMarker), and whether Users' agents are on in this install couldn't be read. If they are, that version would let anyone with the gateway token act as any User. Start the stack once (Set-Location -LiteralPath $dirQ; docker compose up -d) and run this again, or install a version that has signed identity. Nothing was changed."
+            }
+        }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'
@@ -1568,6 +1685,17 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
         }
 
+        # The Console's identity signing key (#394), an Ed25519 seed written as ed25519-priv:<base64 of 32 bytes>, only
+        # when console.env has none. Only a whole key is written; the count below stops the run when there is none.
+        function Add-SigningKeyIfEmpty([string]$Path) {
+            if (-not (Get-EnvValue $Path 'MINDSTONE_IDENTITY_SIGNING_KEY')) {
+                $seed = Get-RandomBase64 32
+                if ($seed -cmatch '\A[A-Za-z0-9+/]{43}=\z') { Write-EnvValue $Path 'MINDSTONE_IDENTITY_SIGNING_KEY' "ed25519-priv:$seed" }
+                $seed = $null
+            }
+        }
+        Add-SigningKeyIfEmpty $consoleEnv
+
         # The gateway token is the same in both files: gateway.env holds it.
         $gatewayToken = Get-EnvValue $gatewayEnv 'MINDSTONE_AGENT_GATEWAY_TOKEN'
         if ((Get-EnvValue $consoleEnv 'MINDSTONE_GATEWAY_TOKEN') -cne $gatewayToken) {
@@ -1593,8 +1721,9 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $consoleEnv 'ALLOW_ACCOUNT_DELETION' 'false'
         }
 
-        $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' }).Count
-        if ($secretCount -ne 7) { Exit-Install "console.env should have 7 secrets set; it has $secretCount." }
+        # The signing key counts only in its own form (ed25519-priv:<base64 of 32 bytes>).
+        $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^((CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+|MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:[A-Za-z0-9+/]{43}=)$' }).Count
+        if ($secretCount -ne 8) { Exit-Install "console.env should have 8 secrets set; it has $secretCount. A MINDSTONE_IDENTITY_SIGNING_KEY that isn't ed25519-priv:<base64 of 32 bytes> doesn't count: delete its line, and this run makes a new one." }
         Write-InstallLog "Secrets are in $consoleEnv, $gatewayEnv and $searchEnv (readable by you only)."
 
         # ---------------------------------------------------------------------
@@ -1604,7 +1733,39 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
             [void](Invoke-Compose -Capture -ArgumentList @('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama'))
         }
-        $code = Invoke-Compose -ArgumentList @('up', '-d', '--build', '--remove-orphans')
+        $code = Invoke-Compose -ArgumentList @('build')
+        if ($code -ne 0) { Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again." }
+        # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up
+        # only when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed
+        # verifies. Otherwise gateway.env's MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS is left empty, and the gateway's
+        # entrypoint removes any key it had. Only the public key leaves the Console's container.
+        $identityPublicKey = ''
+        $identityNote = ''
+        if ($gatewayVerifies -eq 'yes') {
+            $derived = Invoke-Compose -Capture -InputText $DeriveConsoleKeyJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'console', '-')
+            if ($derived.ExitCode -ne 0) { Exit-Install "The Console's public key couldn't be read from its image (docker compose run console failed: $($derived.Errors.Trim())). The stack wasn't restarted; run this again." }
+            $derivedLines = @($derived.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+            $publicLine = @($derivedLines | Where-Object { $_ -cmatch '\APUBLIC_KEY=ed25519:[A-Za-z0-9+/]{43}=\z' }) | Select-Object -Last 1
+            $keyIdLine = @($derivedLines | Where-Object { $_ -cmatch '\AKEY_ID=[0-9a-f]{16}\z' }) | Select-Object -Last 1
+            if ($publicLine -and $keyIdLine) {
+                $identityPublicKey = $publicLine.Substring('PUBLIC_KEY='.Length)
+                Write-InstallLog "Signed identity: the gateway verifies the Console's key (key id $($keyIdLine.Substring('KEY_ID='.Length)))."
+            } elseif ($derivedLines -ccontains 'NO_SIGNER') {
+                if ((Get-UsersAgentsState) -eq 'on') {
+                    $identityNote = "The Console in this stack is older than signed identity, and Users' agents are on (multiUser.enabled): every Console request that names a user is refused until the Console is updated. Update it with -ConsoleRef, or turn Users' agents off."
+                } else {
+                    $identityNote = 'The Console in this stack is older than signed identity; enforcement stays off until it is updated.'
+                }
+                Write-InstallWarning $identityNote
+            } else {
+                Exit-Install "The Console in this stack signs identity, but its key in $consoleEnv couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key."
+            }
+            $derived = $null
+        } else {
+            Write-InstallLog "Signed identity: MindStone-Agent at $agentRefName doesn't verify it, so no Console key is set up."
+        }
+        Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
+        $code = Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')
         if ($code -ne 0) { Exit-Install "docker compose up failed (exit code $code). See the output above; then run this again." }
 
         function Wait-ForService([string]$Name, [string]$Url, [int]$Seconds) {
@@ -1691,6 +1852,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-Host ''
         Write-Host "  Open http://localhost:$consolePort"
         foreach ($note in $portNotes) { Write-Host "  $note" }
+        if ($identityNote) { Write-Host "  $identityNote" }
         switch ($adminStatus) {
             'generated' {
                 Write-Host "  Sign in as $AdminEmail. The password is in $passwordFile (readable by you only)."
