@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.8-beta] - 2026-12-12
+
+Tested with **MindStone Console 0.2.6-beta**.
+
 ### Before you upgrade
 - **New saves of a key that contains the gateway's own credential are refused.** Before, only a value that was exactly a gateway credential was. This covers a connector's `…Env` or `…File` setting (the connector doesn't start, and its status says why), and a stored secret used as a hosted provider's API key (`POST /admin/auth/<provider>`), in a local provider's registration (`POST /admin/providers/<preset>`), as an enterprise provider's secret, or as an MCP server's token (refused with 422). A web search key is checked when it is used: searches report that the key can't be read, and the doctor flags it. A credential of 16 or more characters is found anywhere in a value, also base64-encoded; a shorter one only as the whole value or a separate word.
 - **Keys already stored before the upgrade are not checked again when they are used.** A hosted, local or enterprise provider's key saved this way is still sent. The doctor (**Diagnostics > Doctor**) now flags each one, naming only the provider; store a different key, or check `auth.json` and `models.json` on the gateway host.
@@ -19,6 +23,14 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - The same settings apply to the gateway's own compaction call (the one an emergency handoff makes).
   If your `config.json` sets anything under `routing.pi.compaction`, check it before upgrading. `npm run smoke:pi-compaction-settings`, `npm run smoke:pi-compaction-settings-mutation`.
 - **In the default sliding-window mode, a model's reply limit is now at most a quarter of its context window** (#509). This applies to every model: if a model's `maxTokens` is above a quarter of its window, the session now asks for a quarter instead, from the first turn, and a longer reply stops there. In Pi's model catalog that is 663 of 1,507 models. Claude Opus and Haiku 4.5 go from 64,000 to 50,000 tokens, and GPT-5 models with a 400,000-token window (gpt-5, gpt-5.1, gpt-5.2) from 128,000 to 100,000. Models with a smaller window are cut further: gpt-5.4, gpt-5.5 and gpt-5.6 (272,000) go to 68,000. Models at or below a quarter, such as a 128,000-token model with Pi's default of 16,384, are unchanged. The reason: a reply that fills its budget used to be read by Pi as the conversation running out of room, so it was dropped and the conversation summarized, and long chats on small models stopped being answered. The model list and a reply's model information on the pi-session route now report this effective limit (`maxOutputTokens`), not the catalog's. The cap applies in sliding-window mode whether or not the window runs, so it also applies with `routing.pi.noExtensions`. There is no setting that raises it. To keep the catalog's `maxTokens`, set `contextManagement.mode` to `auto_compact` in `config.json`: Pi then summarizes the conversation at its own threshold instead of the window cutting it. `npm run smoke:window-counting`.
+
+### What's new for you
+- **The installer picks a free port instead of stopping.** If the Console's port (3080) or the gateway's (19789) is already in use, the installer offers the next free one. `--console-port` and `--gateway-port` set them yourself, and a port you choose is never changed.
+- **The agent keeps what you ask it to remember.** Short notes such as "Call me Ana." are saved now; before, a first conversation could lose some of them.
+- **Ollama Cloud's image models are recognized on their own.** Registering Ollama Cloud records which of its models can read images, so they're offered under **Vision model** with no extra setup.
+- **DeepSeek conversations keep working after reading DeepSeek's own image token.** On deepseek-v4.1-flash, a conversation whose text held that token (this project's own changelog quotes it) failed on every later turn.
+- **Persona suggestions show as a card in more cases.** One that started after text on the same line used to appear as raw JSON. A suggestion that lists skills or knowledge bases this install doesn't have is now narrowed, with a note saying what was left out and why, instead of being dropped.
+- **Add-on services in the Docker stack can bring their own tools** through MCP, set on the gateway host with `MINDSTONE_STACK_MCP_URLS`.
 
 ### Added
 - **Each agent can have its own persona and delegation switches (#534, #417 item 3).** Nothing changes until one is set: with none of these fields, every prompt and tool list is the same as before.
@@ -692,7 +704,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...HEAD
+[0.3.8-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...v0.3.8-beta
 [0.3.7-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.6-beta...v0.3.7-beta
 [0.3.6-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...v0.3.6-beta
 [0.3.5-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...v0.3.5-beta
