@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **Signed forwarded identity: the contract and test vectors (#394).** `docs/gateway/SIGNED_IDENTITY.md` defines how the Console signs the user, role, conversation and session headers it forwards (Ed25519, a Console-only key, the gateway holding public keys only), the two scopes (`chat` for model calls, 300 s back and 30 s ahead; `request` for the Console's own routes, bound to method, path, query and body, single-use, 30 s back and 2 s ahead), the header, key ids, the error codes, when the gateway enforces, and the release markers. `scripts/fixtures/identity-signature-vectors.json` holds fixed keys, inputs, messages and signatures plus refusals, written by `scripts/gen-identity-signature-vectors.mjs` (`--check` confirms the committed file regenerates byte for byte). Documentation only: the gateway's verification, key provisioning and the Console's signing follow in their own pull requests. Design section 14 is updated to match.
+
 ## [0.3.9-beta] - 2026-12-12
 
 Tested with **MindStone Console 0.2.7-beta**.
