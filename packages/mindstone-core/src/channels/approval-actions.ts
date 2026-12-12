@@ -174,7 +174,9 @@ export type ApprovalCheck = { action: ProposedAction; repair: boolean };
  * a User agent's proposal (ownerKey set), only its owner, by key. Anyone else is told it doesn't exist.
  */
 export function approvalVisibleTo(action: ProposedAction, ownerKey: string | undefined): boolean {
-  return action.ownerKey === undefined || (ownerKey !== undefined && action.ownerKey === ownerKey);
+  // A User agent's owner (a console: key) sees and decides only their own agents' proposals, never the install's.
+  if (action.ownerKey === undefined) return ownerKey === undefined || !ownerKey.startsWith("console:");
+  return ownerKey !== undefined && action.ownerKey === ownerKey;
 }
 
 export function checkApprovable(store: ApprovalStore, id: string, options: { ownerKey?: string } = {}): ApprovalCheck {

@@ -40,7 +40,8 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 
 cleanup() {
   for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
-  rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}"
+  # SMOKE_KEEP=1: the runtime and logs are kept, for a failure to be read.
+  if [[ "${SMOKE_KEEP:-}" == "1" ]]; then echo "kept: ${TEMP_RUNTIME}" >&2; else rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}"; fi
 }
 trap cleanup EXIT
 
@@ -126,6 +127,20 @@ for (const [label, text] of [["an unknown version", JSON.stringify({ version: 3,
   if (throwsCode(() => core.createUserAgent(D2, { ownerKey: "console:one", name: "X", description: "", model: "stub/chat", rankedRecall: true, maxPerOwner: 5, configAgentIds: [] })) !== "agents_folder_unsafe") F("UR1", "an agent was made through an agents folder link");
   if (readdirSync(join(process.env.OUTSIDE!, "agents-out")).length !== 0) F("UR1", "something was written through an agents folder link");
 }
+{
+  // An index past 8 MiB is refused, never read whole or replaced.
+  const kept = readFileSync(indexPath, "utf8");
+  const big = JSON.stringify({ version: 2, agents: [{ id: "ua-pad1", pad: "x".repeat(9 * 1024 * 1024) }] });
+  writeFileSync(indexPath, big);
+  if (throwsCode(() => add("ua-big1")) !== "index_unreadable") F("UR1", "an index past 8 MiB was read");
+  writeFileSync(indexPath, kept);
+  // A removal that started (removed: true): gone for everyone, listed as removing, its id still taken.
+  writeFileSync(indexPath, JSON.stringify({ version: 2, agents: [record("ua-gone1", { removed: true }), record("ua-here1")] }));
+  const index = core.readUserAgentIndex(D);
+  if (index.agents.map((a: { id: string }) => a.id).join() !== "ua-here1" || JSON.stringify(index.removing) !== JSON.stringify([{ id: "ua-gone1", ownerKey: "console:one" }]) || index.problems.length !== 0) F("UR1", `an agent marked removed: ${JSON.stringify(index)}`);
+  if (core.userAgentRecord(D, "ua-gone1")) F("UR1", "an agent marked removed still has a record");
+  writeFileSync(indexPath, kept);
+}
 console.log("UR1 ok");
 
 // UR2: new ids.
@@ -137,6 +152,15 @@ console.log("UR1 ok");
   symlinkSync(join(process.env.OUTSIDE!, "dangling-target"), join(D, "agents", "ua-dangle1"));
   mkdirSync(join(D, "agents", "UA-CASED1"));
   writeFileSync(indexPath, JSON.stringify({ version: 2, agents: [record("ua-indexed1"), { id: "ua-rawonly1", junk: true }] }));
+  {
+    const odd = ["ua-UPPER", "ua-okid1"];
+    let picked: string | undefined;
+    try { const r = core.createUserAgent(D, { ownerKey: "console:odd", name: "Odd", description: "", model: "stub/chat", rankedRecall: true, maxPerOwner: 5, configAgentIds: [], newId: () => odd.shift()! }); picked = r.ok ? r.record.id : undefined; } catch { picked = undefined; }
+    if (picked !== "ua-okid1") F("UR2", `a new id that isn't ua- and lower-case letters and digits was used: ${picked}`);
+    const before = readdirSync(join(D, "agents")).length;
+    const bad = core.createUserAgent(D, { ownerKey: "console:odd", name: "Unread", description: "", model: "mock", rankedRecall: true, maxPerOwner: 5, configAgentIds: [] });
+    if (bad.ok || bad.code !== "record_invalid" || readdirSync(join(D, "agents")).length !== before) F("UR2", `a record its reader would leave out was written: ${JSON.stringify(bad)}`);
+  }
   const ids = ["ua-UPPER", "ua-cfgkey1", "ua-indexed1", "ua-rawonly1", "ua-folder1", "ua-dangle1", "ua-cased1", "ua-fresh1"];
   let made: { ok: boolean; record?: { id: string } } | undefined;
   try {
@@ -153,7 +177,11 @@ console.log("UR1 ok");
   if (core.readUserAgentIndex(D).agents.some((a: { name: string }) => a.name === "Never")) F("UR2", "an agent with no free id was listed");
   const unlisted = core.unlistedUserAgentFolders(D, new Set(core.readUserAgentIndex(D).agents.map((a: { id: string }) => a.id)));
   if (!unlisted.includes("ua-folder1") || unlisted.includes("ua-fresh1")) F("UR2", `the doctor's folders with no record: ${unlisted.join(",")}`);
-  core.retitleUserAgentIdentity(join(D, "agents", "ua-fresh1"), "Renamed");
+  core.writeUserAgentIdentity(join(D, "agents", "ua-fresh1"), "Renamed", "New purpose");
+  // An id that isn't a User agent's never names a folder to remove (no "../", no other folder).
+  mkdirSync(join(D, "victim"), { recursive: true });
+  writeFileSync(join(D, "victim", "keep.txt"), "keep");
+  if (core.removeUserAgentFolder(join(D, "agents", "x"), "../victim") || core.removeUserAgentFolder(D, "../victim") || !existsSync(join(D, "victim", "keep.txt"))) F("UR2", "removing an agent folder took a folder that isn't a User agent's");
   // Removing a folder: a link in its place goes as a link (its target stays); a folder in another case is never taken for it.
   mkdirSync(join(process.env.OUTSIDE!, "rm-target"));
   writeFileSync(join(process.env.OUTSIDE!, "rm-target", "keep.txt"), "keep");
@@ -163,7 +191,7 @@ console.log("UR1 ok");
   const casedKept = !core.removeUserAgentFolder(D, "ua-cased1");
   if (!linkGone || existsSync(join(D, "agents", "ua-rmlink1")) || readFileSync(join(process.env.OUTSIDE!, "rm-target", "keep.txt"), "utf8") !== "keep") F("UR2", "removing an agent folder that is a link did not remove just the link");
   if (!casedKept || !existsSync(join(D, "agents", "UA-CASED1", "keep.txt"))) F("UR2", "removing an agent folder removed a folder of another case");
-  if (readFileSync(join(D, "agents", "ua-fresh1", "IDENTITY.md"), "utf8") !== "# Renamed\n\nFor tests\n") F("UR2", "a new title did not keep the rest of IDENTITY.md");
+  if (readFileSync(join(D, "agents", "ua-fresh1", "IDENTITY.md"), "utf8") !== "# Renamed\n\nNew purpose\n") F("UR2", "IDENTITY.md was not written whole from the name and purpose");
 }
 console.log("UR2 ok");
 
@@ -184,6 +212,8 @@ console.log("UR2 ok");
   if (!listed.ok || listed.models.join() !== "stub/b") F("UR3", `a list's choices are not its members the install can run: ${JSON.stringify(listed)}`);
   const invalid = await api.userModelChoices(cfg, { kind: "invalid", problem: "x" }, yes);
   if (invalid.ok || invalid.code !== "model_list_invalid") F("UR3", `a list that can't be read gave choices: ${JSON.stringify(invalid)}`);
+  const unkept = await api.userModelChoices({ routing: { defaultModel: "mock" } }, unset, yes);
+  if (unkept.ok) F("UR3", `a default model an agent's record can't keep (no provider) was offered: ${JSON.stringify(unkept)}`);
   const gone = await api.userModelChoices(cfg, unset, async () => false);
   if (gone.ok) F("UR3", "a default model the install can't run was offered");
 }
@@ -196,11 +226,21 @@ console.log("UR3 ok");
   const r = { ...record("ua-e1"), description: "x" };
   const tags = new Set([r, { ...r, name: "y" }, { ...r, description: "y" }, { ...r, rankedRecall: false }, { ...r, model: "stub/other" }, { ...r, updatedAt: "later" }, { ...r, ownerKey: "console:two" }].map(api.userAgentEtag));
   if (tags.size !== 7 || ![...tags].every((t) => /^"[0-9a-f]{32}"$/.test(t as string))) F("UR4", "an etag doesn't change with every field");
+  if (core.maxAgentsPerUser({ multiUser: { maxAgentsPerUser: 1001 } }) !== 5 || core.maxAgentsPerUser({ multiUser: { maxAgentsPerUser: 1000 } }) !== 1000) F("UR4", "the cap's upper limit (1000) is not kept");
   if (core.maxAgentsPerUser(undefined) !== 5 || core.maxAgentsPerUser({ multiUser: { maxAgentsPerUser: 2 } }) !== 2 || core.maxAgentsPerUser({ multiUser: { maxAgentsPerUser: "9" } }) !== 5) F("UR4", "the cap is not multiUser.maxAgentsPerUser, 5 by default");
   for (const bad of [0, 1.5, "3", 1001, -1]) if (!core.validateMindStoneConfig({ multiUser: { enabled: true, maxAgentsPerUser: bad } }).some((issue: string) => issue.includes("multiUser.maxAgentsPerUser"))) F("UR4", `multiUser.maxAgentsPerUser ${JSON.stringify(bad)} passed validation`);
   if (core.validateMindStoneConfig({ multiUser: { enabled: true, maxAgentsPerUser: 5 } }).some((issue: string) => issue.includes("maxAgentsPerUser"))) F("UR4", "multiUser.maxAgentsPerUser 5 was refused");
 }
 console.log("UR4 ok");
+
+// UR5: a User agent's owner never sees or decides the install's proposals; the Admin and the CLI still do.
+{
+  const install = { id: "a1", kind: "memory_write", connectorId: "agent", summary: "s", status: "pending" };
+  const mine = { ...install, id: "a2", ownerKey: "console:one" };
+  if (core.approvalVisibleTo(install, "console:one")) F("UR5", "an install proposal is visible to a User agent's owner");
+  if (!core.approvalVisibleTo(install, undefined) || !core.approvalVisibleTo(mine, "console:one") || core.approvalVisibleTo(mine, "console:two") || core.approvalVisibleTo(mine, undefined)) F("UR5", "who may see a proposal");
+}
+console.log("UR5 ok");
 TS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then npx tsx "${UNIT_DIR}/units.mts" || echo "FAIL UR: the units did not all pass (see above)" >&2; else npx tsx "${UNIT_DIR}/units.mts" || fail UR "units (see above)"; fi
 rm -rf "${OUTSIDE:?}"/*
@@ -209,15 +249,25 @@ rm -rf "${OUTSIDE:?}"/*
 export STUB_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 : >"${STUB_RECORD}"
 cat >"${UNIT_DIR}/stub.mjs" <<'JS'
-// An OpenAI-compatible stub: GET /v1/models (chat, other), POST /v1/chat/completions (SSE or JSON). A message holding
-// HOLD-MARK is answered after STUB_HOLD_MS. Each request is recorded to STUB_RECORD: { model, user }.
+// An OpenAI-compatible stub: GET /v1/models (chat, other), POST /v1/chat/completions (SSE or JSON), and the decision
+// routes (scripts/stub-systemone.mjs). A message holding HOLD-MARK is answered after STUB_HOLD_MS. Each chat request is
+// recorded to STUB_RECORD: { role: "chat", model, user, prompt }; each decision { role: "decision", slow }.
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
+const { handleOllamaDecisionRoutes, defaultAnswer, workingNoteNeeds } = await import(process.env.PROJECT_ROOT + "/scripts/stub-systemone.mjs");
+// Decisions keep nothing; one about a message holding SLOW-MARK is answered after STUB_SLOW_MS (background work in flight).
+const decisions = {
+  needs: (id, state) => workingNoteNeeds(id, state),
+  answer: ({ question }) => (question.type === "noul" ? { noul: 0.05 } : defaultAnswer({ question })),
+  delayMs: ({ state }) => (state.probe !== true && JSON.stringify(state).includes("SLOW-MARK") ? Number(process.env.STUB_SLOW_MS ?? 4000) : 0),
+  record: (entry) => { if (entry.route === "systemone" && entry.state?.probe !== true) appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "decision", slow: JSON.stringify(entry.state ?? {}).includes("SLOW-MARK"), at: Date.now() })}\n`); },
+};
 const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("") : "");
 const server = createServer((req, res) => {
   const chunks = [];
   req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
+    if (handleOllamaDecisionRoutes(req, Buffer.concat(chunks), res, decisions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ object: "list", data: [{ id: "chat", object: "model" }, { id: "other", object: "model" }] }));
@@ -227,7 +277,8 @@ const server = createServer((req, res) => {
     try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
     const user = textOf([...messages].reverse().find((m) => m?.role === "user")?.content ?? "");
-    appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ model: parsed.model, user: user.slice(-200), at: Date.now() })}\n`);
+    const prompt = messages.map((m) => `${m?.role}: ${textOf(m?.content)}`).join("\n");
+    appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "chat", model: parsed.model, user: user.slice(-200), prompt, at: Date.now() })}\n`);
     const send = () => {
       const created = Math.floor(Date.now() / 1000);
       const content = "STUB-REPLY-OK";
@@ -255,7 +306,7 @@ STUB_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.
 export STUB_PORT
 node --input-type=module -e '
 import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
-const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat", contextWindow: 32000 }, { id: "other" }] }, { replace: true });
+const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat", contextWindow: 32000 }, { id: "other" }] }, { replace: true });
 if (!r.wrote) { console.error("could not register the stub provider: " + r.error); process.exit(1); }' || fail GR1 "the stub provider was not registered"
 
 python3 - <<'PY'
@@ -264,11 +315,11 @@ p = os.environ["CONFIG"]
 root = os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]
 d = os.environ["DATA"]
 c = json.load(open(p))
-c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/chat",
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/chat", "backgroundDecisionModel": "stub/decider",
   "pi": {"agentDir": root + "/pi-agent", "noSkills": True, "noContextFiles": True}}
 c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/chat"}}
 c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
-c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "implicitLearning": {"enabled": False}}
+c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "implicitLearning": {"enabled": True}}
 c["memory"].pop("embeddingProvider", None)
 c["multiUser"] = {"enabled": True}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "UR_GATEWAY_TOKEN"}
@@ -291,8 +342,10 @@ start_gateway GR1
 
 cat >"${UNIT_DIR}/gateway.mjs" <<'JS'
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { connect } from "node:net";
+import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 const D = process.env.DATA;
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
@@ -323,7 +376,46 @@ const create = (user, body, role) => call("POST", "/user/agents", as(user, role)
 const patch = (user, id, etag, body, role) => call("PATCH", `/user/agents/${id}`, { ...as(user, role), ...(etag ? { "if-match": etag } : {}) }, body);
 const remove = (user, id, etag, role) => call("DELETE", `/user/agents/${id}`, { ...as(user, role), ...(etag ? { "if-match": etag } : {}) });
 const chat = (user, model, text, role = "user", extra = {}) => call("POST", "/v1/chat/completions", { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": "c-" + model.slice(-6) }, { model, messages: [{ role: "user", content: text }], ...extra });
-const stubCalls = () => readFileSync(process.env.STUB_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const stubRecords = () => readFileSync(process.env.STUB_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const stubCalls = () => stubRecords().filter((r) => r.role === "chat");
+// A raw request, for header bytes fetch won't send (a user id ending in 0xA0, which HTTP passes and trim() takes off).
+const rawCall = (method, path, headerLines, body) => new Promise((resolve, reject) => {
+  const url = new URL(process.env.BASE);
+  const payload = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
+  const head = [Buffer.from(`${method} ${path} HTTP/1.1\r\nhost: ${url.host}\r\nconnection: close\r\nauthorization: Bearer ${process.env.UR_GATEWAY_TOKEN}\r\ncontent-type: application/json\r\ncontent-length: ${payload.length}\r\n`, "latin1")];
+  for (const line of headerLines) head.push(Buffer.isBuffer(line) ? line : Buffer.from(line, "latin1"), Buffer.from("\r\n"));
+  head.push(Buffer.from("\r\n"));
+  const socket = connect(Number(url.port), url.hostname, () => socket.write(Buffer.concat([...head, payload])));
+  const chunks = [];
+  socket.on("data", (c) => chunks.push(c));
+  socket.on("error", reject);
+  socket.on("close", () => {
+    const all = Buffer.concat(chunks).toString("utf8");
+    const split = all.indexOf("\r\n\r\n");
+    const headers = all.slice(0, split);
+    let bodyText = all.slice(split + 4);
+    if (/transfer-encoding:\s*chunked/i.test(headers)) {
+      let out = "";
+      for (let rest = bodyText; ; ) { const nl = rest.indexOf("\r\n"); const size = parseInt(rest.slice(0, nl), 16); if (!size) break; out += rest.slice(nl + 2, nl + 2 + size); rest = rest.slice(nl + 2 + size + 2); }
+      bodyText = out;
+    }
+    let json; try { json = JSON.parse(bodyText); } catch {}
+    resolve({ status: Number(headers.split(" ")[1]), text: bodyText, json });
+  });
+});
+const padded = (user) => Buffer.concat([Buffer.from(`x-mindstone-user-id: ${user}`, "latin1"), Buffer.from([0xa0])]);
+// A PATCH whose body is sent only after `between` runs: the route checks the owner on the headers, then waits for the body.
+const slowPatch = (user, id, etag, body, between) => new Promise((resolve) => {
+  const url = new URL(process.env.BASE);
+  const text = JSON.stringify(body);
+  const req = httpRequest({ host: url.hostname, port: url.port, path: `/user/agents/${id}`, method: "PATCH", headers: { ...auth, ...as(user), "if-match": etag, "content-length": Buffer.byteLength(text) } }, (res) => {
+    let out = "";
+    res.on("data", (c) => { out += c; });
+    res.on("end", () => resolve({ status: res.statusCode, text: out }));
+  });
+  req.flushHeaders();
+  between().then(() => req.end(text));
+});
 const editConfig = (change) => { const c = JSON.parse(readFileSync(process.env.CONFIG, "utf8")); change(c); writeFileSync(process.env.CONFIG, JSON.stringify(c, null, 2)); };
 const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); const s = lstatSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
 const DEFAULT_STORE = ["transcripts", "vectors", "memory", "journals", "working-notes", "todos", "files", "console", "classification", "memory-weights", "agent-saves", "LOG.md", "logs/recall-usage.jsonl", "logs/memory-weights.jsonl"].map((x) => join(D, x)).concat([join(rt, "pi-sessions")]);
@@ -386,6 +478,9 @@ await group("GR1", async () => {
   const off = await patch("user-one", ids.research1, described.json?.agent?.etag, { rankedRecall: false });
   if (described.status !== 200 || described.json.agent.purpose !== "Scouts ahead" || off.status !== 200 || off.json.agent.rankedRecall !== false) F("GR1", `purpose and Ranked Recall off: ${described.status} ${off.status} ${off.text}`);
   if (core.readUserAgentIndex(D).agents.find((x) => x.id === ids.research1)?.rankedRecall !== false) F("GR1", "Ranked Recall off is not in the record");
+  if (readFileSync(join(root, "IDENTITY.md"), "utf8") !== "# Scout\n\nScouts ahead\n") F("GR1", `a purpose change did not reach IDENTITY.md: ${JSON.stringify(readFileSync(join(root, "IDENTITY.md"), "utf8"))}`);
+  const purposeTurn = stubCalls().length;
+  if ((await chat("user-one", `mindstone/${ids.research1}`, "what are you for")).status !== 200 || !stubCalls().slice(purposeTurn).at(-1)?.prompt?.includes("Scouts ahead")) F("GR1", "the next turn's prompt doesn't carry the new purpose");
   const on = await patch("user-one", ids.research1, off.json.agent.etag, { rankedRecall: true });
   if (on.status !== 200 || on.json.agent.rankedRecall !== true) F("GR1", "Ranked Recall back on");
   ids.research1Etag = on.json.agent.etag;
@@ -402,7 +497,7 @@ await group("GR1", async () => {
   const w = one.find((x) => x.id === ids.writer1);
   const removed = await remove("user-one", ids.writer1, w.etag);
   if (removed.status !== 200 || removed.json.removed !== ids.writer1) F("GR1", `removing Writer: ${removed.status} ${removed.text}`);
-  if (existsSync(join(D, "agents", ids.writer1)) || core.readUserAgentIndex(D).agents.some((x) => x.id === ids.writer1)) F("GR1", "Writer's folder or record is still there");
+  if (existsSync(join(D, "agents", ids.writer1)) || core.readUserAgentIndex(D).agents.some((x) => x.id === ids.writer1) || JSON.stringify(indexFile().agents).includes(ids.writer1)) F("GR1", "Writer's folder or record is still there");
   if ((await chat("user-one", `mindstone/${ids.writer1}`, "hello")).text !== unknownChat) F("GR1", "a removed agent's chat is not the unknown id's 404");
   if (snapshot() !== defaultBefore) F("GR1", "the default store changed");
 });
@@ -452,6 +547,20 @@ await group("GR2", async () => {
   readable(await patch("user-one", ids.research1, research.etag, { name: "a\nb" }), 422, "name_invalid", "a rename with a line break");
   readable(await patch("user-one", ids.research1, research.etag, { purpose: "a\u202eb" }), 422, "purpose_invalid", "a purpose change with a bidi character");
   readable(await remove("user-one", ids.research1, undefined), 428, "etag_required", "a removal with no etag");
+  readable(await patch("user-one", ids.research1, `W/${research.etag}`, { name: "Weak" }), 428, "etag_required", "a rename with a weak etag");
+  readable(await call("POST", `/user/agents/${ids.research1}/approvals/abcdef12/approve`, as("user-one"), { force: "yes" }), 400, "force_invalid", "an approve with force as text");
+  readable(await call("POST", `/user/agents/${ids.research1}/approvals/abcdef12/reject`, as("user-one"), { note: 7 }), 400, "note_invalid", "a reject with a note that isn't text");
+  readable(await call("PUT", "/user/agents", as("user-one"), {}), 405, "method_not_allowed", "PUT on the agents list");
+  readable(await call("POST", "/user/agents/options", as("user-one"), {}), 405, "method_not_allowed", "POST on the options");
+  readable(await call("GET", `/user/agents/${ids.research1}`, as("user-one")), 405, "method_not_allowed", "GET on one agent");
+  readable(await call("GET", `/user/agents/${ids.research1}/approvals/abcdef12/approve`, as("user-one")), 405, "method_not_allowed", "GET on a decision");
+  readable(await call("POST", `/user/agents/${ids.research1}/approvals`, as("user-one"), {}), 405, "method_not_allowed", "POST on the approvals list");
+  // A user id ending in 0xA0 reaches the gateway (HTTP strips only spaces and tabs) and is trimmed by the one function routes
+  // and turns share: the same owner on both.
+  const paddedList = await rawCall("GET", "/user/agents", [`x-mindstone-admin-token: ${process.env.UR_ADMIN_TOKEN}`, "x-mindstone-user-role: user", padded("user-one")]);
+  if (paddedList.status !== 200 || paddedList.json?.agents?.map((x) => x.id).join() !== (await list("user-one")).map((x) => x.id).join()) F("GR2", `a padded user id is not the same owner on the routes: ${paddedList.status} ${paddedList.text.slice(0, 200)}`);
+  const paddedTurn = await rawCall("POST", "/v1/chat/completions", ["x-mindstone-user-role: user", padded("user-one"), "x-mindstone-conversation-id: padded-c1"], { model: `mindstone/${ids.research1}`, messages: [{ role: "user", content: "hello" }] });
+  if (paddedTurn.status !== 200) F("GR2", `a padded user id is not the same owner on a turn: ${paddedTurn.status} ${paddedTurn.text.slice(0, 200)}`);
   if ((await list("user-one")).find((x) => x.id === ids.research1)?.etag !== research.etag) F("GR2", "a refused change changed the agent");
   // The routes: off with Users' agents off (the gateway's own not found), the admin credential, a user.
   const plain = await call("GET", "/no-such-route", as("user-one"));
@@ -467,6 +576,7 @@ await group("GR2", async () => {
   const noUser = await call("GET", "/user/agents", { ...ADMIN_TOKEN, "x-mindstone-user-role": "user" });
   const install = await call("GET", "/user/agents", ADMIN_TOKEN);
   if (noUser.status !== 400 || noUser.json?.code !== "user_required" || install.status !== 400) F("GR2", `with no user (a User, the install): ${noUser.status} ${install.status}`);
+  readable(noUser, 400, "user_required", "with no user");
 });
 
 await group("GR3", async () => {
@@ -496,6 +606,19 @@ await group("GR3", async () => {
   rmSync(lock, { force: true });
   if (held.status !== 503 || held.json?.code !== "busy" || core.readUserAgentIndex(D).agents.some((x) => x.ownerKey === "console:user-six")) F("GR3", `a create while another holds the index lock: ${held.status} ${held.text}`);
   if ((await create("user-six", { name: "Six", model: "stub/chat" })).status !== 201) F("GR3", "control: a create once the lock is free");
+});
+
+await group("GR3b", async () => {
+  // A default model no record can keep ("mock": no provider), in mock routing where the install runs any model: nothing is made.
+  const folders = () => readdirSync(join(D, "agents")).filter((name) => /^ua-/.test(name)).length;
+  const before = folders();
+  editConfig((c) => { c.routing.mode = "mock"; c.routing.defaultModel = "mock"; c.agents.default.defaultModel = "mock"; c.multiUser.maxAgentsPerUser = 2; });
+  const made = [];
+  for (let i = 0; i < 4; i += 1) made.push(await create("user-seven", { name: "Same", model: "mock" }));
+  const options = (await call("GET", "/user/agents/options", as("user-seven"))).json;
+  editConfig((c) => { c.routing.mode = "pi-session"; c.routing.defaultModel = "stub/chat"; c.agents.default.defaultModel = "stub/chat"; delete c.multiUser.maxAgentsPerUser; });
+  if (made.some((r) => r.status !== 503 || r.json?.code !== "no_models") || folders() !== before || core.readUserAgentIndex(D).agents.some((x) => x.ownerKey === "console:user-seven")) F("GR3b", `creates with a model no record can keep: ${made.map((r) => r.status).join(",")}, folders ${before} to ${folders()}`);
+  if (options?.canCreate !== false || options.models.length !== 0) F("GR3b", `options with a model no record can keep: ${JSON.stringify(options)}`);
 });
 
 await group("GR4", async () => {
@@ -566,6 +689,61 @@ await group("GR6", async () => {
     if (r.status !== 404 || r.text !== unknownRoute) F("GR6", `the removed id is not the unknown id's 404: ${r.status} ${r.text}`);
   }
   if ((await chat("user-one", `mindstone/${ids.research1}`, "hello")).text !== unknownChat) F("GR6", "a turn for the removed id is not the unknown id's 404");
+});
+
+await group("GR6b", async () => {
+  // Background work a reply leaves (learning, the working note) never writes into a removed agent's folder.
+  const make = async (name) => (await create("user-eight", { name, model: "stub/chat" })).json.agent;
+  const p = await make("Pace");
+  const q = await make("Queue");
+  const slowBefore = stubRecords().filter((r) => r.role === "decision" && r.slow).length;
+  if ((await chat("user-eight", `mindstone/${p.id}`, "SLOW-MARK the first")).status !== 200 || (await chat("user-eight", `mindstone/${q.id}`, "SLOW-MARK the second")).status !== 200) F("GR6b", "control: the turns");
+  const until = Date.now() + 10_000;
+  while (stubRecords().filter((r) => r.role === "decision" && r.slow).length === slowBefore && Date.now() < until) await sleep(50);
+  if (stubRecords().filter((r) => r.role === "decision" && r.slow).length === slowBefore) F("GR6b", "control: no background decision started");
+  // Queue's jobs wait behind Pace's: removed now, they must be dropped when they come up.
+  const removedQ = await remove("user-eight", q.id, q.etag);
+  if (removedQ.status !== 200) F("GR6b", `removing an agent with background work queued: ${removedQ.status} ${removedQ.text}`);
+  await sleep(Number(process.env.STUB_SLOW_MS ?? 4000) * 2 + 4000);
+  if (existsSync(join(D, "agents", q.id))) F("GR6b", `background work queued before the removal wrote into the removed agent's folder: ${walk(join(D, "agents", q.id)).map((f) => relative(D, f)).join(", ")}`);
+  // Pace's own job running when it is removed: the removal waits for it, then nothing is left.
+  if ((await chat("user-eight", `mindstone/${p.id}`, "SLOW-MARK the third")).status !== 200) F("GR6b", "control: the third turn");
+  const pNow = (await list("user-eight")).find((x) => x.id === p.id);
+  const started = Date.now();
+  const removedP = await remove("user-eight", p.id, pNow.etag);
+  const waited = Date.now() - started;
+  await sleep(Number(process.env.STUB_SLOW_MS ?? 4000) + 3000);
+  if (removedP.status !== 200 || existsSync(join(D, "agents", p.id))) F("GR6b", `background work running at the removal wrote into the removed agent's folder (the removal took ${waited} ms): ${removedP.status}`);
+  if (core.readUserAgentIndex(D).removing.length !== 0 || JSON.stringify(JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8")).agents).includes(p.id)) F("GR6b", "a finished removal left its entry");
+});
+
+await group("GR6c", async () => {
+  // Pending proposals are withdrawn with the agent; a removal that can't finish says so, and the owner's retry finishes it.
+  const stuck = (await create("user-nine", { name: "Stuck", model: "stub/chat" })).json.agent;
+  const store = new core.ApprovalStore({ paths: core.runtimePathsFromEnv() });
+  const pending = store.propose({ kind: "memory_write", connectorId: "agent", agentId: stuck.id, ownerKey: "console:user-nine", sessionKey: `user:user-nine:${stuck.id}:c1`, summary: "memory", memory: { path: "notes/x.md", content: "WITHDRAW-MARK" } });
+  const locked = join(D, "agents", stuck.id, "files", "locked");
+  mkdirSync(locked, { recursive: true });
+  writeFileSync(join(locked, "x.txt"), "x");
+  chmodSync(locked, 0o500);
+  const first = await remove("user-nine", stuck.id, stuck.etag);
+  const withdrawn = new core.ApprovalStore({ paths: core.runtimePathsFromEnv() }).get(pending.id);
+  if (withdrawn?.status !== "rejected" || withdrawn.decisionNote !== "its agent was removed") F("GR6c", `a removed agent's pending proposal was not withdrawn: ${JSON.stringify(withdrawn?.status)}`);
+  const adminView = await call("GET", "/admin/approvals?all=1", { ...ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "boss" });
+  if (adminView.text.includes(pending.id)) F("GR6c", "the Admin's approvals show a removed agent's proposal");
+  if (first.status !== 202 || first.json?.finished !== false || !/again/.test(first.json?.error ?? "")) F("GR6c", `a removal whose folder can't be removed: ${first.status} ${first.text}`);
+  if ((await list("user-nine")).length !== 0 || (await chat("user-nine", `mindstone/${stuck.id}`, "hello")).text !== unknownChat) F("GR6c", "an agent whose removal hasn't finished is still listed or answers");
+  const other = await remove("user-two", stuck.id, stuck.etag);
+  if (other.status !== 404 || other.text !== unknownRoute) F("GR6c", `another User finishing someone's removal: ${other.status} ${other.text}`);
+  chmodSync(locked, 0o700);
+  const retry = await remove("user-nine", stuck.id, undefined);
+  if (retry.status !== 200 || existsSync(join(D, "agents", stuck.id)) || JSON.stringify(JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8")).agents).includes(stuck.id)) F("GR6c", `the owner's retry did not finish the removal: ${retry.status} ${retry.text}`);
+  const again = await remove("user-nine", stuck.id, undefined);
+  if (again.status !== 404 || again.text !== unknownRoute) F("GR6c", "a finished removal is not the unknown id's 404");
+  // A change whose body arrives after the agent was removed finds it gone: the unknown id's 404, nothing written.
+  const racer = (await create("user-nine", { name: "Racer", model: "stub/chat" })).json.agent;
+  const raced = await slowPatch("user-nine", racer.id, racer.etag, { name: "Too late" }, async () => { await sleep(300); await remove("user-nine", racer.id, racer.etag); });
+  if (raced.status !== 404 || raced.text !== unknownRoute || existsSync(join(D, "agents", racer.id))) F("GR6c", `a change that arrived after the removal: ${raced.status} ${raced.text}`);
 });
 
 await group("GR7", async () => {
@@ -655,6 +833,28 @@ await group("GR9", async () => {
   const listed = (await list("user-one")).find((x) => x.id === "ua-legacy1");
   if (!listed || listed.model.follows !== "install-default") F("GR9", "the version 1 agent is not listed after the write");
   if ((await chat("user-one", "mindstone/ua-legacy1", "hello Legacy")).status !== 200) F("GR9", "the version 1 agent does not answer its owner after the write");
+});
+
+await group("GR9b", async () => {
+  // An agent whose folder is a link out of place isn't listed (a turn couldn't use it).
+  const odd = (await create("user-ten", { name: "Odd", model: "stub/chat" })).json.agent;
+  const root = join(D, "agents", odd.id);
+  renameSync(root, root + ".real");
+  symlinkSync(root + ".real", root);
+  const shown = (await list("user-ten")).map((x) => x.id);
+  rmSync(root);
+  renameSync(root + ".real", root);
+  if (shown.includes(odd.id)) F("GR9b", "an agent whose folder is a link was listed");
+  if (!(await list("user-ten")).some((x) => x.id === odd.id)) F("GR9b", "control: the agent once its folder is back");
+});
+
+await group("GR11", async () => {
+  // The doctor names a folder with a User agent's id and no record.
+  mkdirSync(join(D, "agents", "ua-orphanzz9q1"), { recursive: true });
+  const report = core.getMindStoneDoctorReport({ env: process.env });
+  const line = report.checks.find((c) => c.id === "multiUser.unlistedFolders");
+  rmSync(join(D, "agents", "ua-orphanzz9q1"), { recursive: true });
+  if (!line || line.severity !== "warn" || !String(line.detail ?? "").includes("ua-orphanzz9q1")) F("GR11", `the doctor's line for a folder with no record: ${JSON.stringify(line)}`);
 });
 
 await group("GR10", async () => {

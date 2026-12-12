@@ -255,7 +255,9 @@ export type CreateUserAgentInput = {
 export type CreateUserAgentResult =
   | { ok: true; record: UserAgentRecord }
   | { ok: false; code: "limit_reached"; count: number }
-  | { ok: false; code: "name_taken" };
+  | { ok: false; code: "name_taken" }
+  /** The record wouldn't read back (its model isn't `provider/model`, say): nothing is made. */
+  | { ok: false; code: "record_invalid" };
 
 /** Names compared as an owner reads them: trimmed, compatibility forms folded, any case. */
 export function userAgentNameKey(name: string): string {
@@ -269,6 +271,9 @@ export function userAgentNameKey(name: string): string {
  */
 export function createUserAgent(dataDir: string, input: CreateUserAgentInput): CreateUserAgentResult {
   return updateUserAgentIndex(dataDir, (draft): { result: CreateUserAgentResult; write: boolean } => {
+    // The writer never writes an entry its own reader would leave out (it would be made but never listed or counted).
+    const probe = userAgentIndexEntries({ version: USER_AGENT_INDEX_VERSION, agents: [userAgentIndexEntry({ id: "ua-check", ownerKey: input.ownerKey, name: input.name, description: input.description, model: input.model, rankedRecall: input.rankedRecall, createdAt: input.now ?? new Date().toISOString() })] });
+    if (probe.agents.length !== 1) return { result: { ok: false, code: "record_invalid" }, write: false };
     const owned = draft.agents.filter((agent) => agent.ownerKey === input.ownerKey);
     if (owned.length >= input.maxPerOwner) return { result: { ok: false, code: "limit_reached", count: owned.length }, write: false };
     if (owned.some((agent) => userAgentNameKey(agent.name) === userAgentNameKey(input.name))) return { result: { ok: false, code: "name_taken" }, write: false };
@@ -326,35 +331,14 @@ export function removeUserAgentFolder(dataDir: string, id: string): boolean {
   return true;
 }
 
-/** A User agent's IDENTITY.md read without following a link (at most 64 KiB); undefined when it is missing or refused. */
-export function readUserAgentIdentityText(agentRoot: string): string | undefined {
-  let fd: number;
-  try {
-    fd = openSync(join(agentRoot, "IDENTITY.md"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return undefined;
-  }
-  try {
-    const buffer = Buffer.alloc(64 * 1024);
-    const read = readSync(fd, buffer, 0, buffer.length, null);
-    return buffer.subarray(0, read).toString("utf-8");
-  } finally {
-    closeSync(fd);
-  }
-}
-
 /**
- * Give a User agent's IDENTITY.md a new title (its first line, `# <name>`), keeping the rest: written whole to a new
- * temp file in the agent's folder (O_EXCL, O_NOFOLLOW) and renamed over it, so a link in its place is replaced, never
- * followed. A missing file is made with the title alone.
+ * Write a User agent's IDENTITY.md whole from its name and purpose (userAgentIdentityText), to a new temp file in the
+ * agent's folder (O_EXCL, O_NOFOLLOW) renamed over it, so a link in its place is replaced, never followed. A User
+ * agent's identity is its name and purpose (identity formation is off for it), so a change to either rewrites it.
  */
-export function retitleUserAgentIdentity(agentRoot: string, name: string): void {
-  const current = readUserAgentIdentityText(agentRoot) ?? "";
-  // Everything after the title line, its line break included; a file with no title keeps all of its text under the new one.
-  const newline = current.indexOf("\n");
-  const rest = current.startsWith("# ") ? (newline === -1 ? "\n" : current.slice(newline)) : current ? `\n\n${current}` : "\n";
+export function writeUserAgentIdentity(agentRoot: string, name: string, description: string): void {
   const temp = join(agentRoot, `.IDENTITY.md.tmp-${randomBytes(6).toString("hex")}`);
-  writeNewFile(temp, `# ${name}${rest}`);
+  writeNewFile(temp, userAgentIdentityText(name, description));
   try {
     renameSync(temp, join(agentRoot, "IDENTITY.md"));
   } catch (error) {

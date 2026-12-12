@@ -247,6 +247,11 @@ export type UserAgentIndex = {
   agents: UserAgentRecord[];
   /** Each entry or file problem, by place and reason; never a value. */
   problems: Array<{ place: string; reason: string }>;
+  /**
+   * Agents whose removal started and hasn't finished (version 2 `removed: true`): never used, listed or counted, and
+   * only their owner's removal may finish them (#391 part b). Their ids stay taken until the entry goes.
+   */
+  removing: Array<{ id: string; ownerKey: string }>;
 };
 
 /** The version the index is written in. Version 1 (`id, ownerKey, name, createdAt`) is still read. */
@@ -254,6 +259,11 @@ export const USER_AGENT_INDEX_VERSION = 2;
 const USER_AGENT_INDEX_VERSIONS_READ: readonly number[] = [1, 2];
 /** A model id as an agent records it: `provider/model`, one line, at most 200 characters. */
 const RECORD_MODEL_ID = /^[^/\s]+\/\S+$/;
+
+/** Whether a model id can be kept in an agent's record (the reader's rule): `provider/model`, one line, at most 200 characters. */
+export function isRecordModelId(model: unknown): model is string {
+  return typeof model === "string" && model.length <= 200 && RECORD_MODEL_ID.test(model);
+}
 
 export function userAgentIndexPath(dataDir: string): string {
   return join(dataDir, "agents", "index.json");
@@ -268,12 +278,12 @@ export function userAgentIndexPath(dataDir: string): string {
  */
 export function readUserAgentIndex(dataDir: string): UserAgentIndex {
   const path = userAgentIndexPath(dataDir);
-  if (!existsSync(path)) return { exists: false, agents: [], problems: [] };
+  if (!existsSync(path)) return { exists: false, agents: [], problems: [], removing: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf-8"));
   } catch {
-    return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }] };
+    return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }], removing: [] };
   }
   return { exists: true, ...userAgentIndexEntries(parsed) };
 }
@@ -283,14 +293,15 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
  * reads the file itself without following a link. In version 2, `model: null` is an agent carried forward from version
  * 1 by the writer: it follows the install's routing.defaultModel, as a version 1 entry does.
  */
-export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "agents" | "problems"> {
+export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "agents" | "problems" | "removing"> {
   const file = parsed as { version?: unknown; agents?: unknown } | null;
   if (!file || typeof file !== "object" || Array.isArray(file) || !USER_AGENT_INDEX_VERSIONS_READ.includes(file.version as number) || !Array.isArray(file.agents)) {
-    return { agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
+    return { agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }], removing: [] };
   }
   const v2 = file.version === 2;
   const agents: UserAgentRecord[] = [];
   const problems: UserAgentIndex["problems"] = [];
+  const removing: UserAgentIndex["removing"] = [];
   const seen = new Set<string>();
   file.agents.forEach((raw, index) => {
     const place = `entry ${index + 1}`;
@@ -301,9 +312,15 @@ export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "ag
     for (const field of ["ownerKey", "name", "createdAt"] as const) {
       if (typeof entry[field] !== "string" || !(entry[field] as string).trim()) return problems.push({ place, reason: `it has no ${field}` });
     }
+    // A removal that started: the agent is gone for everyone; its owner's removal finishes it.
+    if (v2 && entry.removed === true) {
+      seen.add(entry.id);
+      removing.push({ id: entry.id, ownerKey: entry.ownerKey as string });
+      return undefined;
+    }
     if (v2) {
       // null: carried forward from version 1 (the install's default model); anything else must be a model id.
-      if (entry.model !== null && (typeof entry.model !== "string" || entry.model.length > 200 || !RECORD_MODEL_ID.test(entry.model))) return problems.push({ place, reason: "its model isn't a model id written as provider/model (or null, for an agent carried forward from version 1)" });
+      if (entry.model !== null && !isRecordModelId(entry.model)) return problems.push({ place, reason: "its model isn't a model id written as provider/model (or null, for an agent carried forward from version 1)" });
       if (typeof entry.rankedRecall !== "boolean") return problems.push({ place, reason: "its rankedRecall isn't true or false" });
       if (entry.description !== undefined && typeof entry.description !== "string") return problems.push({ place, reason: "its description isn't text" });
     }
@@ -320,7 +337,7 @@ export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "ag
     });
     return undefined;
   });
-  return { agents, problems };
+  return { agents, problems, removing };
 }
 
 /** One listed User agent's record, or undefined. */

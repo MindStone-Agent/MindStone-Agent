@@ -84,6 +84,7 @@ import {
   type TurnCaller,
 } from "./user-agents.js";
 import { handleUserRequest, type UserApiDeps } from "./user-api.js";
+import { drainStoreWork, inLiveStore } from "./store-work.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -1146,6 +1147,7 @@ function userApiDeps(): UserApiDeps {
     modelAvailable: userAgentModelAvailable,
     modelDetails: piModelDetails,
     storeBusy: (storeKey) => runManager.listActive(undefined, storeKey).length > 0,
+    drainStore: drainStoreWork,
     withWriteLock: withAdminWriteLock,
     indexMemoryNow,
   };
@@ -1859,7 +1861,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, paths: AgentPaths
   const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey, { paths });
   const queue = recallIndexQueueOf(paths);
   queue.tail = queue.tail
-    .then(async () => {
+    .then(() => inLiveStore(paths, async () => { // recall index job
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
       // A short lock wait: the update runs on the gateway's thread (#317 review). If the index is
@@ -1881,7 +1883,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, paths: AgentPaths
       }
       queue.failedAt = 0;
       queueMemoryReembed(config, paths);
-    })
+    }))
     .catch((error: unknown) => {
       queue.failedAt = Date.now();
       console.warn(`[mindstone] recall index update failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1995,6 +1997,8 @@ const memoryLearning = new MemoryLearningQueue({
   indexWritten: (config, paths) => indexMemoryNow(config, paths ? agentPathsOf(paths) : defaultAgentPaths()),
   // The config as it is now: learning turned off since the turn was queued makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  // Never into a User agent's store once it is removed; a removal waits for a job already running (store-work.ts).
+  inStore: inLiveStore,
 });
 
 /**
@@ -2007,6 +2011,7 @@ const experientialWeighting = new ExperientialWeightingQueue({
     appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
   liveConfig: () => loadGatewayConfig().config,
+  inStore: inLiveStore,
 });
 
 /** How many of a memory's latest weight changes the admin read routes show. */
@@ -2089,6 +2094,7 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
   readEntries: (sessionKey, paths) => readTranscriptEntries(sessionKey, { paths: paths ?? defaultAgentPaths() }),
   // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  inStore: inLiveStore,
 });
 
 /**
@@ -2134,7 +2140,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined, paths: AgentPat
   if (state.running || (state.failedAt && Date.now() - state.failedAt < 60_000)) return;
   state.running = true;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
-  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
+  void withUsageAttribution(SYSTEM_USAGE, () => inLiveStore(paths, async () => { // re-embed job
     const provider = createMemoryEmbeddingProvider(config);
     if (!provider) return;
     // The embedder as resolved, address and key included: a registered endpoint
@@ -2160,7 +2166,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined, paths: AgentPat
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
     state.failedAt = 0;
-  })(), { replace: true })
+  }), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;

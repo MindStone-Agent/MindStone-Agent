@@ -14,6 +14,8 @@
  * - The model is chosen at creation from the models Users may use, then fixed: a change is refused readably.
  */
 import { createHash } from "node:crypto";
+import { existsSync, lstatSync } from "node:fs";
+import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   ApprovalActionError,
@@ -33,10 +35,11 @@ import {
   rejectProposedAction,
   removeUserAgentFolder,
   resolveConfigPath,
-  retitleUserAgentIdentity,
   runtimePathsFromEnv,
   tryPathsForAgent,
   updateUserAgentIndex,
+  writeUserAgentIdentity,
+  isRecordModelId,
   userAgentNameKey,
   type AgentPaths,
   type MindStoneConfig,
@@ -63,12 +66,14 @@ export type UserApiDeps = {
   modelDetails: (config: MindStoneConfig | undefined) => Promise<ReadonlyMap<string, { provider: string; contextWindowTokens?: number }>>;
   /** Whether a run is going on in this agent store. */
   storeBusy: (storeKey: string) => boolean;
+  /** Waits for the background work running in this agent store to finish (store-work.ts); false when some still runs after `timeoutMs`. */
+  drainStore: (storeKey: string, timeoutMs: number) => Promise<boolean>;
   /** The admin write lock (approvals are decided under it, as on the admin route). */
   withWriteLock: <T>(work: () => T | Promise<T>) => Promise<T>;
   indexMemoryNow: (config: MindStoneConfig | undefined, paths: AgentPaths) => void;
 };
 
-// --- Models Users may choose (D6: a minimal list) ---
+// --- Models Users may choose (a minimal list: routing.defaultModel alone until the install has a list) ---
 
 /**
  * The install's list of models agents may use, in the shape `modelAllowlist` (core/config/model-allowlist.ts, #546)
@@ -97,7 +102,8 @@ export async function userModelChoices(
   const fallback = config?.routing?.defaultModel;
   const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback && !isAgentModelAlias(fallback, config) ? [fallback] : [];
   const models: string[] = [];
-  for (const model of candidates) if (await available(model)) models.push(model);
+  // Only a model an agent's record can keep (provider/model), and that the install can run.
+  for (const model of candidates) if (isRecordModelId(model) && (await available(model))) models.push(model);
   return models.length ? { ok: true, models } : { ok: false, code: "no_models", error: NO_MODELS_TEXT };
 }
 
@@ -124,7 +130,7 @@ export function userAgentEtag(record: UserAgentRecord): string {
   return `"${createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 32)}"`;
 }
 
-/** One agent as its owner sees it (plan §3.2's AgentView, in User scope). */
+/** One agent as its owner sees it (the agent view, in User scope). */
 export type UserAgentView = {
   id: string;
   kind: "owned";
@@ -164,6 +170,7 @@ function viewOf(record: UserAgentRecord, details: ReadonlyMap<string, { provider
 
 export const MODEL_FIXED_TEXT = "This agent's model was chosen when it was created and stays fixed, so the agent keeps a consistent memory window and behaviour. To use a different model, create a new agent.";
 const ADMIN_ONLY_TEXT = "Only an administrator can change an agent's model.";
+const RECORD_INVALID_TEXT = "This agent can't be saved: its model isn't written as provider/model. Ask your administrator to check the install's default model.";
 const NOT_FOUND = { ok: false, error: "not found" } as const;
 const APPROVAL_UNAVAILABLE = { ok: false, error: "there is no proposed action with that id for this agent", code: "approval_unavailable" } as const;
 
@@ -212,7 +219,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
   const caller = deps.callerOf(req);
-  if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "a User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role)", code: "user_required" });
+  if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });
   const ownerKey = caller.ownerKey;
   // Ids and the owner key only, never a name, a purpose or a memory (design §4.4).
   const audit = (event: Record<string, unknown>) => deps.audit(paths.dataDir, { userId: caller.userId, ownerKey, ...event });
@@ -229,6 +236,53 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     if (error instanceof UserAgentStoreError) return refuse(503, { error: "Your agents can't be changed right now: the agents folder on the gateway host isn't as expected. Ask your administrator to check it.", code: "agents_unavailable" }, agentId);
     if (error instanceof Error && /is locked$/.test(error.message)) return refuse(503, { error: "Another change to the agents is in progress. Try again in a moment.", code: "busy" }, agentId);
     throw error;
+  };
+  /**
+   * The rest of a removal, once the record is marked removed (the first DELETE, or the owner's retry): its pending
+   * proposals are withdrawn (rejected, with the reason), the background work already running in its store is waited
+   * for, then its own folder is removed and, last, its entry. If work still runs, or the folder can't be removed, the
+   * agent stays removed for everyone and the answer says to send the removal again.
+   */
+  const finishRemoval = async (agentId: string): Promise<void> => {
+    const store = new ApprovalStore();
+    let withdrawn = 0;
+    for (const action of store.list()) {
+      // Every pending proposal of this agent's (whatever its kind), its owner's.
+      if (action.status !== "pending" || action.ownerKey !== ownerKey || action.agentId !== agentId) continue;
+      try {
+        await deps.withWriteLock(() => rejectProposedAction(store, action.id, { decidedBy: "system:agent-removed", note: "its agent was removed", ownerKey }));
+        withdrawn += 1;
+      } catch {
+        // Decided meanwhile: nothing left to withdraw.
+      }
+    }
+    const drained = await deps.drainStore(agentId, REMOVAL_DRAIN_MS);
+    let folderGone = false;
+    if (drained) {
+      try {
+        // Only its own folder, after the owner check: a link in its place is removed as a link; a folder that isn't where its id says is left.
+        removeUserAgentFolder(paths.dataDir, agentId);
+      } catch {
+        // Left for the retry (and the doctor names it).
+      }
+      folderGone = !existsSync(join(paths.dataDir, "agents", agentId)) && !lstatQuiet(join(paths.dataDir, "agents", agentId));
+    }
+    if (folderGone) {
+      try {
+        updateUserAgentIndex(paths.dataDir, (draft) => {
+          draft.entries = draft.entries.filter((entry) => (entry as { id?: unknown } | null)?.id !== agentId);
+          return { result: undefined, write: true };
+        });
+      } catch (error) {
+        return storeFailed(error, agentId);
+      }
+    }
+    audit({ action: "user_agent_removed", agentId, finished: folderGone, withdrawn });
+    if (!folderGone) {
+      deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: "The agent is removed, but its files couldn't all be removed yet. Send the removal again to finish it." });
+      return;
+    }
+    deps.sendJson(res, 200, { ok: true, removed: agentId });
   };
   const route = url.pathname;
 
@@ -288,6 +342,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
       return storeFailed(error);
     }
     if (!created.ok && created.code === "limit_reached") return refuse(409, { error: limitText(created.count), code: "limit_reached" });
+    if (!created.ok && created.code === "record_invalid") return refuse(422, { error: RECORD_INVALID_TEXT, code: "record_invalid", field: "model" });
     if (!created.ok) return refuse(409, { error: "You already have an agent with that name. Choose another name.", code: "name_taken", field: "name" });
     audit({ action: "user_agent_created", agentId: created.record.id });
     deps.sendJson(res, 201, { ok: true, agent: viewOf(created.record, await deps.modelDetails(config)) });
@@ -296,7 +351,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
 
   const match = /^\/user\/agents\/([^/]+)(?:\/(approvals)(?:\/([^/]+)\/(approve|reject))?)?$/.exec(route);
   if (!match || route === "/user/agents/options") {
-    if (route === "/user/agents" || route === "/user/agents/options") return deps.sendJson(res, 405, { ok: false, error: route === "/user/agents" ? "GET or POST" : "GET" });
+    if (route === "/user/agents" || route === "/user/agents/options") return refuse(405, { error: route === "/user/agents" ? "This route takes GET or POST." : "This route takes GET.", code: "method_not_allowed" });
     return deps.sendJson(res, 404, NOT_FOUND);
   }
   const id = match[1]!;
@@ -337,6 +392,15 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
         const rankedRecall = typeof body.rankedRecall === "boolean" ? body.rankedRecall : current.rankedRecall;
         const fields = [...(name !== current.name ? ["name"] : []), ...(description !== current.description ? ["purpose"] : []), ...(rankedRecall !== current.rankedRecall ? ["rankedRecall"] : [])];
         const record: UserAgentRecord = { ...current, name, description, rankedRecall, updatedAt: new Date().toISOString() };
+        // A User agent's identity is its name and purpose: IDENTITY.md is written whole in the same locked step as the
+        // record, so the turn's prompt follows every change, in order. A file that can't be written refuses the change.
+        if (fields.includes("name") || fields.includes("purpose")) {
+          try {
+            writeUserAgentIdentity(owned.paths.agentRoot, name, description);
+          } catch {
+            throw new UserAgentStoreError("folder_unsafe");
+          }
+        }
         // Only the fields a User sets change; every other field of the entry (the #395/#397/#398 lists) is kept.
         draft.entries = draft.entries.map((entry) => ((entry as { id?: unknown } | null)?.id === id ? { ...(entry as Record<string, unknown>), name, description, rankedRecall, updatedAt: record.updatedAt } : entry));
         return { result: { kind: "updated" as const, record, fields }, write: true };
@@ -347,14 +411,6 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     if (outcome.kind === "gone") return notFound(id);
     if (outcome.kind === "stale") return refuse(412, { error: "The agent changed since you read it. Reload and try again.", code: "stale" }, id);
     if (outcome.kind === "name_taken") return refuse(409, { error: "You already have an agent with that name. Choose another name.", code: "name_taken", field: "name" }, id);
-    if (outcome.fields.includes("name")) {
-      try {
-        retitleUserAgentIdentity(owned.paths.agentRoot, outcome.record.name);
-      } catch {
-        // The record has the new name (what the Console shows); the identity file keeps its old title until the next rename.
-        console.warn(`[mindstone] a User agent's IDENTITY.md title could not be rewritten (${id})`);
-      }
-    }
     audit({ action: "user_agent_updated", agentId: id, fields: outcome.fields });
     deps.sendJson(res, 200, { ok: true, agent: viewOf(outcome.record, await deps.modelDetails(config)) });
     return;
@@ -362,30 +418,32 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
 
   if (!approvals && req.method === "DELETE") {
     const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // delete
-    if (!owned?.ok || !owned.record) return notFound(id);
+    if (!owned?.ok || !owned.record) {
+      // A removal of the caller's own agent that started and couldn't finish (marked removed): sending it again finishes it.
+      const unfinished = claimsUserAgent(id) && readUserAgentIndex(paths.dataDir).removing.some((entry) => entry.id === id && entry.ownerKey === ownerKey);
+      if (!unfinished) return notFound(id);
+      return finishRemoval(id);
+    }
     const ifMatch = strongIfMatch(req);
     if (!ifMatch) return refuse(428, { error: "Send the etag read with the agent (If-Match).", code: "etag_required" }, id);
     if (deps.storeBusy(id)) return refuse(409, { error: "This agent is answering a message. Try again when it finishes.", code: "running" }, id);
-    let outcome: "gone" | "stale" | "removed";
+    let outcome: "gone" | "stale" | "marked";
     try {
-      // The record goes first (turns for it then get the 404), then its folder.
-      outcome = updateUserAgentIndex<"gone" | "stale" | "removed">(paths.dataDir, (draft) => {
+      // First the record is marked removed, under the lock: from then on every turn, route and background job finds the
+      // agent gone (a job not yet started is dropped), and its id stays taken until the removal finishes.
+      outcome = updateUserAgentIndex<"gone" | "stale" | "marked">(paths.dataDir, (draft) => {
         const current = draft.agents.find((agent) => agent.id === id);
         if (!current) return { result: "gone" as const, write: false };
         if (userAgentEtag(current) !== ifMatch) return { result: "stale" as const, write: false };
-        draft.entries = draft.entries.filter((entry) => (entry as { id?: unknown } | null)?.id !== id);
-        return { result: "removed" as const, write: true };
+        draft.entries = draft.entries.map((entry) => ((entry as { id?: unknown } | null)?.id === id ? { ...(entry as Record<string, unknown>), removed: true, removedAt: new Date().toISOString() } : entry));
+        return { result: "marked" as const, write: true };
       });
     } catch (error) {
       return storeFailed(error, id);
     }
     if (outcome === "gone") return notFound(id);
     if (outcome === "stale") return refuse(412, { error: "The agent changed since you read it. Reload and try again.", code: "stale" }, id);
-    // Only its own folder, after the owner check: a link in its place is removed as a link; a folder that isn't where its id says is left for the doctor to name.
-    const folderRemoved = removeUserAgentFolder(paths.dataDir, id);
-    audit({ action: "user_agent_removed", agentId: id, folderRemoved });
-    deps.sendJson(res, 200, { ok: true, removed: id });
-    return;
+    return finishRemoval(id);
   }
 
   if (approvals && !approvalId && req.method === "GET") {
@@ -403,8 +461,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     if (!owned?.ok || !owned.record) return notFound(id);
     const body = await deps.readBody(req, res);
     if (!body) return;
-    if (decision === "approve" && body.force !== undefined && typeof body.force !== "boolean") return refuse(400, { error: "force must be true or false", code: "invalid" }, id);
-    if (decision === "reject" && body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) return refuse(400, { error: "note must be text of at most 2000 characters", code: "invalid" }, id);
+    if (decision === "approve" && body.force !== undefined && typeof body.force !== "boolean") return refuse(400, { error: "Force is true or false.", code: "force_invalid", field: "force" }, id);
+    if (decision === "reject" && body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) return refuse(400, { error: "A note is text of at most 2000 characters.", code: "note_invalid", field: "note" }, id);
     const store = new ApprovalStore();
     const action = store.get(approvalId, (entry) => ownersApproval(entry, ownerKey, id));
     if (!action) {
@@ -453,8 +511,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     return;
   }
 
-  if (approvals) return deps.sendJson(res, 405, { ok: false, error: approvalId ? "POST" : "GET" });
-  return deps.sendJson(res, 405, { ok: false, error: "PATCH or DELETE" });
+  if (approvals) return refuse(405, { error: approvalId ? "This route takes POST." : "This route takes GET.", code: "method_not_allowed" }, id);
+  return refuse(405, { error: "This route takes PATCH or DELETE.", code: "method_not_allowed" }, id);
 }
 
 /** A User agent's memory proposal, for its owner: this owner's, this agent's, a memory write. */
@@ -472,4 +530,16 @@ function approvalView(action: ProposedAction): Record<string, unknown> {
     ...(action.decidedAt ? { decidedAt: action.decidedAt } : {}),
     ...(action.memory ? { memory: { path: action.memory.path, content: action.memory.content } } : {}),
   };
+}
+
+/** How long a removal waits for the background work already running in the agent's store (a decision model's answer). */
+const REMOVAL_DRAIN_MS = 30_000;
+
+function lstatQuiet(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
