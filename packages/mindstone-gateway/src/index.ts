@@ -351,6 +351,7 @@ import {
   stripActionProposalsDeep,
   CONNECTOR_APPROVALS_NOTE,
   CONSOLE_APPROVALS_NOTE,
+  STOPPED_PROPOSAL_NOTE,
   TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
@@ -588,6 +589,8 @@ export type ReplyStreamStatus = "reply_held";
 
 /** The line sent with "reply_held" (#416 PM ruling), and how long a hold lasts before it is sent. */
 export const REPLY_HELD_STATUS_TEXT = "Still writing…\n";
+/** The same status while what is held is proposal text: the reply isn't finished, a proposal is still coming. */
+export const REPLY_HELD_PROPOSAL_STATUS_TEXT = "Writing a proposal for your approval…\n";
 export const REPLY_HELD_STATUS_AFTER_MS = 1_000;
 
 /**
@@ -9946,13 +9949,40 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
-    const failStream = (failure?: unknown): void => {
-      if (!shown.shown && modelCallFailed(failure)) {
+    // When this turn began: an approval this session recorded since then is this turn's (failStream's note).
+    const turnStartedAt = new Date().toISOString();
+    const recordedApprovalThisTurn = (): boolean => {
+      try {
+        return new ApprovalStore().pending().some((action) => action.sessionKey === sessionKey && (action.createdAt ?? "") >= turnStartedAt);
+      } catch {
+        // Unreadable: never claim that nothing was put up.
+        return true;
+      }
+    };
+    // `stored`: the stored reply, when the route ran the proposal discipline on it (it finished, but its last
+    // model call broke off); undefined when nothing stored the reply.
+    const failStream = (failure?: unknown, stored?: string): void => {
+      const heldProposal = shown.heldProposalText;
+      let wrote = shown.shown !== "";
+      if (heldProposal && stored !== undefined) {
+        // Proposal text was held back, and the stored reply decided it (recorded, or refused): what it decided is
+        // shown with it, never "nothing was put up" when something was.
+        const rest = shown.finish(stored);
+        live!.write(rest);
+        wrote ||= rest !== "";
+      } else if (heldProposal && !recordedApprovalThisTurn()) {
+        // Nothing stored the reply (the turn was aborted, or failed after streaming), so its proposal wasn't put up
+        // for approval: said, not left unsaid. Not when this turn recorded an approval before it failed (a fault
+        // after the discipline ran): the line would be false there.
+        live!.write(`${wrote ? "\n\n" : ""}${STOPPED_PROPOSAL_NOTE}`);
+        wrote = true;
+      }
+      if (!wrote && modelCallFailed(failure)) {
         // Nothing was shown and the model never answered (#147): the line says so, to the owner with what the provider said.
         live!.write(`[The model did not answer: ${audience === "owner" ? routingFailureMessage(failure, audience) : "its provider returned an error"}]`);
       } else {
         // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
-        live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+        live!.write(`${wrote ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
       }
       live!.end();
     };
@@ -9975,7 +10005,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // model had finished are in the session already; only what was shown of the model call that was
     // cut is added to it, and the filter knows which part of the shown text that is.
     // Trimmed as the shown text is (assistantPartText): a leading code indent the client showed stays (#416 review).
-    const stoppedShown = (): string => (clientGone && live ? assistantPartText(shown.shown) : "");
+    // A stopped reply that held proposal text back ends with STOPPED_PROPOSAL_NOTE: nothing in it is put up for
+    // approval (the discipline never runs on a stopped reply), and it says so rather than ending mid-sentence.
+    const stoppedShown = (): string => {
+      if (!clientGone || !live) return "";
+      const text = assistantPartText(shown.shown);
+      // Not when this turn recorded an approval before it stopped (a fault after the discipline ran): the note would be false.
+      return shown.heldProposalText && !recordedApprovalThisTurn() ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;
+    };
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
       if (!text) return;
@@ -10027,13 +10064,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   endedOnFailure = false;
                   const more = shown.push(event.text);
                   live.write(more);
-                  if (more || !shown.holding) stopHeld();
-                  else if (!heldTimer && !heldSaid) {
+                  // Held: the read holds (#416), or the line being written hides proposal text. A hold is timed
+                  // from the end of the push that left the stream held, also when that push showed text first.
+                  const held = shown.holding || shown.holdingProposalLine;
+                  if (more || !held) stopHeld();
+                  if (held && !heldTimer && !heldSaid) {
                     heldTimer = setTimeout(() => {
                       heldTimer = undefined;
-                      if (!shown.holding || clientGone || res.writableEnded) return;
+                      if (!(shown.holding || shown.holdingProposalLine) || clientGone || res.writableEnded) return;
                       heldSaid = true;
-                      live.status("reply_held", REPLY_HELD_STATUS_TEXT);
+                      live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);
                     }, REPLY_HELD_STATUS_AFTER_MS);
                     heldTimer.unref?.();
                   }
@@ -10075,7 +10115,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
       // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
-      failStream(routed.status === 200 ? undefined : routed.body);
+      failStream(routed.status === 200 ? undefined : routed.body, routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : undefined);
       return;
     }
     if (live && routed.routed && routed.status === 200) {

@@ -190,8 +190,39 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   cut at the 17th, and the rest of it, text included, isn't shown or stored;
   it ends with "(This reply was too long to show in full; ask me to
   continue.)". While a block is held back for more than a second, the Console
-  stream gets a `reply_held` status ("Still writing…"); connectors post only
-  the finished reply.
+  stream gets one `reply_held` status: "Writing a proposal for your
+  approval…" when what is held is proposal text, "Still writing…" for any
+  other hold (a fence line waiting on its next line, say); connectors post
+  only the finished reply.
+- A reply stopped while it had proposal text is never put up for
+  approval, and says so: it ends with "(The reply was stopped, so its
+  proposal wasn't put up for approval.)". Stopped means the client went
+  away (Stop, a closed tab, a dropped connection) or the turn was aborted
+  (`POST /chat/abort`). A client that went away keeps the shown text and the
+  note in the stored reply (the note alone if nothing was shown); an
+  aborted turn stores no reply, as before, and the note ends its stream.
+  "Proposal text" is read as the stored reply is: a block, a fence name read
+  fail safe, or a fence name still being written ("```mindstone-ski", at
+  least "mind": a bare "m" also starts markdown or mermaid), read as the
+  block it would open. A proposal example gets no note: in a quote
+  or a code block, shown or still being written, or in inline code in
+  single backticks. A triple-backtick code span still being written can't
+  be told from a block until its closing backticks arrive, so a stop there
+  gets the note. A reply whose last model call broke off, after the turn
+  finished, is decided as usual: a complete block is recorded and the
+  approvals line shows, a cut block is refused with its note; then the
+  stopped line.
+- Skill and persona proposals are made only from the owner's chats, and a
+  persona only from an unscoped one: an owner's App Engine run
+  (`POST /agents/<id>/runs`) can propose a skill but not a persona. A block
+  of a kind the chat can't propose is cut out as usual, nothing is recorded
+  for it, and the reply ends with a note for the kind refused: "(Skill
+  proposals can't be made from this chat, so the skill wasn't put up for
+  approval.)", "(Persona proposals can't be made from this chat, so the
+  persona wasn't put up for approval.)", or, with both in one reply, "(Skill
+  and persona proposals can't be made from this chat, so neither was put
+  up for approval.)". Another proposal in the same reply (a memory, say) is
+  still recorded.
 - Known limits, as CommonMark shows them: after a ```` ```markdown ````
   example, a real block is shown as code (the user sees the raw JSON; no
   card, no note), and a later ````` ```` `````-wrapped example can become a
