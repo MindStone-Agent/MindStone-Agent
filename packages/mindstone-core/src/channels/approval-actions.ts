@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ConnectorOutboundMessage } from "./connector.js";
@@ -174,7 +174,9 @@ export type ApprovalCheck = { action: ProposedAction; repair: boolean };
  * a User agent's proposal (ownerKey set), only its owner, by key. Anyone else is told it doesn't exist.
  */
 export function approvalVisibleTo(action: ProposedAction, ownerKey: string | undefined): boolean {
-  return action.ownerKey === undefined || (ownerKey !== undefined && action.ownerKey === ownerKey);
+  // A User agent's owner (a console: key) sees and decides only their own agents' proposals, never the install's.
+  if (action.ownerKey === undefined) return ownerKey === undefined || !ownerKey.startsWith("console:");
+  return ownerKey !== undefined && action.ownerKey === ownerKey;
 }
 
 export function checkApprovable(store: ApprovalStore, id: string, options: { ownerKey?: string } = {}): ApprovalCheck {
@@ -255,6 +257,12 @@ export function approveProposedAction(
     referencedWorkflowIds?: ReadonlySet<string>;
     /** sandbox_egress (#220): the config file whose `sandbox.egress.allow` an approved domain joins. */
     configPath?: string;
+    /**
+     * memory_write into a User agent's memory folder (#391): no link is followed. Each folder on the way must be a real
+     * folder inside `memoryDir` (made one at a time, never through a link), and the file is opened with O_NOFOLLOW, so
+     * a link planted anywhere below the agent's folder is refused, not written through.
+     */
+    memoryNoLinks?: boolean;
   },
 ): ApproveResult {
   const { action, repair } = check;
@@ -399,8 +407,8 @@ export function approveProposedAction(
     // Escaped, then quoted as JSON: a path from before names were checked
     // can't act on a terminal, and a typed "\u{1b}" can't pass for a real one.
     if (!safePath) throw new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(action.memory.path))} is not a safe relative path`, "unsafe_path", 422);
-    const target = join(options.memoryDir, safePath);
-    if (existsSync(target) && !options.force) {
+    const target = options.memoryNoLinks ? linkFreeMemoryTarget(options.memoryDir, safePath) : join(options.memoryDir, safePath);
+    if ((options.memoryNoLinks ? lstatExists(target) : existsSync(target)) && !options.force) {
       throw new ApprovalActionError(
         `memory file already exists: ${target} (re-run with --force to overwrite)`,
         "memory_exists",
@@ -408,9 +416,35 @@ export function approveProposedAction(
         `memory file already exists: ${safePath}; approve with force to overwrite it`,
       );
     }
+    const content = action.memory.content.endsWith("\n") ? action.memory.content : `${action.memory.content}\n`;
+    if (options.memoryNoLinks) {
+      // Opened before the decision, so a link in the file's place refuses the approve and leaves it pending.
+      let fd: number;
+      try {
+        fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | (options.force ? 0 : constants.O_EXCL), 0o600);
+      } catch {
+        throw new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(action.memory.path))} can't be written there (a link, or not a file)`, "unsafe_path", 422);
+      }
+      try {
+        decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+      } catch (error) {
+        closeSync(fd);
+        // A file this approve made is taken away again; one it was to overwrite is left as it was.
+        if (!options.force) unlinkSync(target);
+        throw error;
+      }
+      try {
+        ftruncateSync(fd, 0);
+        writeSync(fd, content);
+      } finally {
+        closeSync(fd);
+      }
+      options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
+      return { outcome: "approved", kind: "memory_write", memoryFile: target };
+    }
     decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, action.memory.content.endsWith("\n") ? action.memory.content : `${action.memory.content}\n`);
+    writeFileSync(target, content);
     options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
     return { outcome: "approved", kind: "memory_write", memoryFile: target };
   }
@@ -704,4 +738,37 @@ export function rejectProposedAction(
     }
   }
   return decided;
+}
+
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a memory proposal's file goes in a User agent's memory folder, with no link followed (#391): each folder on
+ * the way is made (mode 0700) or must already be a real folder, never a link, and the last one must be inside
+ * `memoryDir` once links are followed. Refused as unsafe_path otherwise, before anything is decided.
+ */
+function linkFreeMemoryTarget(memoryDir: string, safePath: string): string {
+  const refuse = () => new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(safePath))} leads through a link or a file; nothing was written`, "unsafe_path", 422);
+  mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
+  let dir = memoryDir;
+  for (const segment of dirname(safePath).split("/").filter((part) => part && part !== ".")) {
+    dir = join(dir, segment);
+    try {
+      if (!lstatSync(dir).isDirectory()) throw refuse();
+    } catch (error) {
+      if (error instanceof ApprovalActionError) throw error;
+      mkdirSync(dir, { mode: 0o700 });
+    }
+  }
+  const realRoot = realpathSync.native(memoryDir);
+  const realDir = realpathSync.native(dir);
+  if (realDir !== realRoot && !realDir.startsWith(`${realRoot}/`)) throw refuse();
+  return join(dir, basename(safePath));
 }

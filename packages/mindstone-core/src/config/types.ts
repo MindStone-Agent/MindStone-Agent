@@ -507,7 +507,8 @@ export type MindStoneConfig = {
   /**
    * Users' own agents (#391, docs/operations/MULTI_USER_AGENTS_DESIGN.md). Off unless `enabled` is true, and set on the
    * gateway host only (not an editable section). Off, nothing reads `<dataDir>/agents/index.json` and every agent's
-   * data is where it is today.
+   * data is where it is today. `maxAgentsPerUser` (default 5) is the most agents each owner may create through
+   * /user/agents, Admins included; it moves to the User policy with #395.
    */
-  multiUser?: { enabled?: boolean };
+  multiUser?: { enabled?: boolean; maxAgentsPerUser?: number };
 };

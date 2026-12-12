@@ -83,6 +83,8 @@ import {
   userAgentSessionKey,
   type TurnCaller,
 } from "./user-agents.js";
+import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
+import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -1120,6 +1122,37 @@ async function userAgentModelAvailable(config: MindStoneConfig | undefined, mode
   }
 }
 
+/** What Pi lists about each model (provider, context window), on the Pi routes; empty elsewhere or when Pi can't list them. */
+async function piModelDetails(config: MindStoneConfig | undefined): Promise<ReadonlyMap<string, { provider: string; contextWindowTokens?: number }>> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return new Map();
+  try {
+    const models = await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).listModels();
+    return new Map(models.map((model) => [model.id, { provider: model.provider, ...(model.contextWindowTokens ? { contextWindowTokens: model.contextWindowTokens } : {}) }]));
+  } catch {
+    return new Map();
+  }
+}
+
+/** What the /user routes (user-api.ts) take from the gateway. */
+function userApiDeps(): UserApiDeps {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    // The owner key comes from the forwarded user exactly as a turn's does (forwardedUser, then turnCallerOf).
+    callerOf: (req) => turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined),
+    audit: appendAdminAudit,
+    agentStore: turnAgentStore,
+    agentUnavailableBody: AGENT_UNAVAILABLE_BODY,
+    modelAvailable: userAgentModelAvailable,
+    modelDetails: piModelDetails,
+    storeBusy: (storeKey) => runManager.listActive(undefined, storeKey).length > 0,
+    drainStore: drainStoreWork,
+    withWriteLock: withAdminWriteLock,
+    indexMemoryNow,
+  };
+}
+
 /**
  * The answer a User agent's turn gets in place of running (#417): its model is fixed, so a request naming another model
  * (other than this agent's own alias) is refused readably, and so is an agent with no model, or one whose model the
@@ -1828,7 +1861,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, paths: AgentPaths
   const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey, { paths });
   const queue = recallIndexQueueOf(paths);
   queue.tail = queue.tail
-    .then(async () => {
+    .then(() => inLiveStore(paths, async () => { // recall index job
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
       // A short lock wait: the update runs on the gateway's thread (#317 review). If the index is
@@ -1850,7 +1883,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, paths: AgentPaths
       }
       queue.failedAt = 0;
       queueMemoryReembed(config, paths);
-    })
+    }))
     .catch((error: unknown) => {
       queue.failedAt = Date.now();
       console.warn(`[mindstone] recall index update failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1964,6 +1997,8 @@ const memoryLearning = new MemoryLearningQueue({
   indexWritten: (config, paths) => indexMemoryNow(config, paths ? agentPathsOf(paths) : defaultAgentPaths()),
   // The config as it is now: learning turned off since the turn was queued makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  // Never into a User agent's store once it is removed; a removal waits for a job already running (store-work.ts).
+  inStore: inLiveStore,
 });
 
 /**
@@ -1976,6 +2011,7 @@ const experientialWeighting = new ExperientialWeightingQueue({
     appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
   liveConfig: () => loadGatewayConfig().config,
+  inStore: inLiveStore,
 });
 
 /** How many of a memory's latest weight changes the admin read routes show. */
@@ -2058,6 +2094,7 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
   readEntries: (sessionKey, paths) => readTranscriptEntries(sessionKey, { paths: paths ?? defaultAgentPaths() }),
   // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  inStore: inLiveStore,
 });
 
 /**
@@ -2103,7 +2140,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined, paths: AgentPat
   if (state.running || (state.failedAt && Date.now() - state.failedAt < 60_000)) return;
   state.running = true;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
-  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
+  void withUsageAttribution(SYSTEM_USAGE, () => inLiveStore(paths, async () => { // re-embed job
     const provider = createMemoryEmbeddingProvider(config);
     if (!provider) return;
     // The embedder as resolved, address and key included: a registered endpoint
@@ -2129,7 +2166,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined, paths: AgentPat
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
     state.failedAt = 0;
-  })(), { replace: true })
+  }), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;
@@ -9450,6 +9487,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // A User's own agents (#391 part b): behind multiUser.enabled; off, every /user path is this gateway's "not found".
+  if (url.pathname === "/user" || url.pathname.startsWith("/user/")) {
+    try {
+      await handleUserRequest(req, res, url, userApiDeps());
+    } catch (error) {
+      try {
+        appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: forwardedUser(req).userId ?? null, action: "failed", status: 500, method: req.method, path: url.pathname.slice(0, 200), error: String(error).slice(0, 200) });
+      } catch {
+        // The audit itself failed; the response still goes out.
+      }
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the user API hit an internal error" });
+    }
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/status") {
     const status = getMindStoneSystemStatus();
     sendJson(res, status.ok ? 200 : 503, {
@@ -9857,6 +9909,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
     }
+    // A User agent's store is held until this request ends (#391 part b): a removal waits for this turn, and one that
+    // already marked the agent removed gives the same 404.
+    if (isUserAgentStore(store.paths)) {
+      if (!holdStoreFor(req, store.paths)) { // hold openai responses
+        sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+        return;
+      }
+      await testTurnPause();
+    }
     // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
     // answered in words, with nothing stored and no model asked.
     const responsesModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
@@ -10026,6 +10087,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (!store.ok) { // openai chat completions
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
+    }
+    // A User agent's store is held until this request ends (#391 part b): a removal waits for this turn, and one that
+    // already marked the agent removed gives the same 404.
+    if (isUserAgentStore(store.paths)) {
+      if (!holdStoreFor(req, store.paths)) { // hold openai chat completions
+        sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+        return;
+      }
+      await testTurnPause();
     }
     // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
     // answered in words, with nothing stored and no model asked.
@@ -11330,7 +11400,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     const forwarded = forwardedUser(req);
     void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
-    });
+    }).finally(() => releaseHolds(req));
   });
   server.on("upgrade", (req, socket) => {
     handleGatewayUpgrade(req, socket as Socket);
@@ -11345,6 +11415,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   recordGatewayStart(runtimePathsFromEnv());
   // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
   if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+  // Removals of User agents a previous run of the gateway couldn't finish (#391 part b): no work holds their stores now.
+  if (multiUserEnabled(loadGatewayConfig().config)) finishRemovalsAtStart(runtimePathsFromEnv().dataDir, (dataDir, event) => appendAdminAudit(dataDir, event));
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
