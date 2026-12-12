@@ -259,7 +259,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
       if (!drained) return { finished: false, withdrawn };
       return { finished: removeFolderAndEntry(paths.dataDir, agentId), withdrawn };
     })();
-    removalsRunning.set(agentId, work.then((outcome) => outcome.finished));
+    // A second request waits for this outcome; a failure here reads as not finished (never an unhandled rejection).
+    removalsRunning.set(agentId, work.then((outcome) => outcome.finished, () => false));
     let outcome: { finished: boolean; withdrawn: number };
     try {
       outcome = await work;
