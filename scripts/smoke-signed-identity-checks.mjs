@@ -14,9 +14,12 @@
 //       never on the two turn routes
 //   N1  nonce set: a repeat refused, held until ts+32 and gone after, a full set refused (the cap is 200,000)
 //   E1  enforcement: off with no key and the flag off (headers trusted, unsigned); on with a key; on with the flag;
+//       on with the key setting in any form but an empty list (a string, a misspelled field, an empty object, a number,
+//       a list), with no usable key; each of the five headers alone is identity-bearing; a refusal's text doesn't vary;
 //       locked out with the flag and no key (every identity-bearing request refused); a missing signature refused, never
 //       the install caller; a request with no identity is the install caller
 //   MR1 the model rule: equal; a title or summary request exempt; a different model, and a null model on a turn, refused
+//   SK2 a stored default session naming a User's conversation is ignored at run time where enforced
 //   SK1 the User-session check: a User's Console key, a case variant of it, and a malformed % sequence refused; the
 //       Admin's own Console key and the default session not
 //   C1  config: a third key, a malformed key and a defaultSessionKey naming a User's conversation (enforcement on) refused
@@ -277,6 +280,26 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   const sigOnly = fakeRequest({ method: "GET", url: "/admin/status", headers: { [id.IDENTITY_SIGNATURE_HEADER]: "v1;garbage" } });
   const sigOnlyResult = await checkAt(now).check(sigOnly, config("A"));
   expect("E1 a signature header alone is checked", sigOnlyResult?.code === "identity_signature_invalid", JSON.stringify(sigOnlyResult));
+  // The key setting in any form but an empty list turns enforcement on; one that can't be read as keys verifies nothing.
+  for (const [label, block] of [["a string publicKeys", { publicKeys: KEYS.A.publicKey }], ["a misspelled publicKey", { publicKey: [KEYS.A.publicKey] }], ["an empty object", {}], ["a number", 5], ["a list in place of the object", [KEYS.A.publicKey]]]) {
+    const cfg = { gateway: { consoleIdentity: block } };
+    const unsigned = await checkAt(now).check(unsignedClaim(), cfg);
+    const signedResult = await checkAt(now).check(signedChat({ ts: now }), cfg);
+    expect(`E1 ${label}: enforced with no usable key`, core.consoleIdentityEnforced(cfg) && core.consoleIdentityUsableKeyCount(cfg) === 0 && core.consoleIdentityLockedOut(cfg), "not enforced");
+    expect(`E1 ${label}: an unsigned claim refused`, unsigned?.code === "identity_signature_required", JSON.stringify(unsigned));
+    expect(`E1 ${label}: a signed claim refused`, signedResult?.code === "identity_signature_invalid", JSON.stringify(signedResult));
+  }
+  const emptyList = { gateway: { consoleIdentity: { publicKeys: [] } } };
+  expect("E1 an empty key list leaves enforcement off", !core.consoleIdentityEnforced(emptyList) && (await checkAt(now).check(unsignedClaim(), emptyList)) === undefined, "on");
+  // Any of the five headers makes a request identity-bearing.
+  for (const header of ["x-mindstone-conversation-id", "x-mindstone-history", "x-mindstone-parent-message-id"]) {
+    const alone = await checkAt(now).check(fakeRequest({ method: "POST", url: "/v1/chat/completions", headers: { [header]: "x" } }), config("A"));
+    expect(`E1 ${header === "x-mindstone-conversation-id" ? "a conversation id" : header === "x-mindstone-history" ? "a history header" : "a parent id"} alone is identity-bearing`, alone?.code === "identity_signature_required", JSON.stringify(alone));
+  }
+  // A refusal says the same whatever the install's state.
+  const lockedText = (await checkAt(now).check(unsignedClaim(), flagOnly))?.error;
+  const keyedText = (await checkAt(now).check(unsignedClaim(), config("A")))?.error;
+  expect("E1 a locked-out refusal says the same as any other", lockedText !== undefined && lockedText === keyedText, `${lockedText} / ${keyedText}`);
   const good = signedChat({ ts: now });
   await checkAt(now).check(good, config("A"));
   const recorded = id.forwardedIdentityOf(good);
@@ -315,6 +338,14 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   expect("SK1 a case variant of a User's key refused", variant !== undefined && core.namesUserConsoleSession(variant), `not refused: ${JSON.stringify(variant)}`);
   expect("SK1 a malformed % sequence refused", core.namesUserConsoleSession("agent:default:100%zz"), "not refused");
   expect("SK1 the Admin's own Console key not refused", !core.namesUserConsoleSession("agent:console:console:6650f1c2a9b3e4d5f6a7b8c9:c0ffee00-0000-4000-8000-000000000001"), "refused");
+  // A stored default naming a User's conversation is ignored where identity is enforced (the connector DM and bare-token path).
+  {
+    const stored = { gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey] } }, session: { mode: "single", defaultSessionKey: userKey } };
+    const dm = core.resolveConfiguredSessionKey(stored, { agentId: "default", channel: "teams", chatType: "direct", senderId: "owner-aad-id" });
+    expect("SK2 a stored default naming a User's conversation is ignored at run time", core.resolveDefaultSessionKey(stored) === "agent:default:main" && dm === "agent:default:main", `${core.resolveDefaultSessionKey(stored)} / ${dm}`);
+    const off = { session: { mode: "single", defaultSessionKey: userKey } };
+    expect("SK2 control: without enforcement the stored default is used as before", core.resolveDefaultSessionKey(off) === userKey, core.resolveDefaultSessionKey(off));
+  }
   expect("SK1 the default session not refused", !core.namesUserConsoleSession("agent:default:main") && !core.namesUserConsoleSession(undefined), "refused");
 }
 
@@ -377,6 +408,18 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   expect("B1 a signature with no body refuses a request with one", bodyless?.code === "identity_signature_invalid", JSON.stringify(bodyless));
   const huge = Buffer.alloc(id.SIGNED_REQUEST_BODY_MAX_BYTES + 1, 0x20);
   const tooLarge = await checkAt(now).check(signedRequest({ ts: now, method: "POST", url: "/admin/knowledgebases/x/sources", body: huge, headers }), config("A"));
+  // A sender past the limit can't hold the connection open: it closes within 2 s of the refusal.
+  {
+    let sent = 0;
+    const endless = new Readable({ read() { if (sent < id.SIGNED_REQUEST_BODY_MAX_BYTES + 1024 * 1024) { sent += 1024 * 1024; this.push(Buffer.alloc(1024 * 1024, 0x20)); } } });
+    endless.method = "POST";
+    endless.url = "/admin/knowledgebases/x/sources";
+    const nonce = freshNonce();
+    endless.headers = { ...headers, [id.IDENTITY_SIGNATURE_HEADER]: signA({ ts: now, scope: "request", nonce, method: "POST", target: "/admin/knowledgebases/x/sources", body: Buffer.from("x"), headers }) };
+    const refused = await checkAt(now).check(endless, config("A"));
+    await new Promise((resolve) => setTimeout(resolve, 2300));
+    expect("B1 a sender past 12 MiB is refused and its connection closes within 2 s", refused?.status === 413 && endless.destroyed === true, `${JSON.stringify(refused)} destroyed=${endless.destroyed}`);
+  }
   expect("B1 a body over 12 MiB: 413", tooLarge?.status === 413 && tooLarge.code === "request_too_large" && id.SIGNED_REQUEST_BODY_MAX_BYTES === 12 * 1024 * 1024, JSON.stringify(tooLarge));
 }
 

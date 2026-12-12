@@ -39,9 +39,14 @@
 #     15. An unsigned role "admin" claim: 401; the bare token's turn is the install caller's, not the claimed Admin's.
 #     17. /admin/status says whether the asking request's signature verified, and with which key.
 #     WS. A WebSocket upgrade with an unsigned claim: 401; with the bare token: accepted.
-#   Mode "key, flag on": Users and the Admin signed; unsigned refused; the bare token answers; the doctor has no
+#     12b. A default session stored on the host before enforcement that names a User's conversation is ignored (the bare
+#        token's turn uses the main session; the User's transcript is unchanged); the doctor names it.
+#     2 (header alone). An unsigned request with only a conversation id: 401.
+#   Mode "key, flag on": Users and the Admin signed; 19. a model-rule refusal is logged; unsigned refused; the bare token answers; the doctor has no
 #     identity failure. Pending until #552 merges (Users' agents): the owner's agent answers its owner only, the bare
 #     token can't reach a User agent, and /v1/models lists a User agent to its owner only.
+#   Mode "key setting not readable as keys" (18): publicKeys as a string, then a misspelled publicKey: an unsigned and a
+#     signed claim are refused, the bare token answers, the doctor fails, the start log says no key is usable.
 #   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
 #     Admin agent; the doctor fails (identity.consoleKey); the start log says so.
 # Binds gateway port base+140. SKIP_BUILD=1 skips the build; SMOKE_MODULE_ONLY=1 runs the module checks only. Every assertion prints "ok" or "FAIL"; the run goes on
@@ -390,7 +395,7 @@ check("9 setup: the advanced-settings permission granted", granted.status === 20
 // 9. The key setting is host-only: an Admin can't add a key (and sign as anyone) or remove it (and turn enforcement off).
 const storedKeys = () => JSON.parse(readFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), "utf8")).gateway?.consoleIdentity?.publicKeys;
 const addKey = await call("PATCH", "/admin/config/gateway", { identity: ADMIN, body: { consoleIdentity: { publicKeys: [process.env.SMOKE_PUBLIC_KEY, process.env.OTHER_PUBLIC_KEY] } } });
-check("9 an admin write adding a public key is refused", addKey.status === 400 || addKey.status === 422, addKey);
+check("9 an admin write adding a public key: 422 (set on the gateway host)", addKey.status === 422 && JSON.stringify(addKey.body.errors ?? []).includes("gateway.consoleIdentity"), addKey);
 const removeKeys = await call("PATCH", "/admin/config/gateway", { identity: ADMIN, body: { consoleIdentity: null } });
 check("9 an admin write removing the keys: 422 (set on the gateway host)", removeKeys.status === 422 && JSON.stringify(removeKeys.body.errors ?? []).includes("gateway.consoleIdentity"), removeKeys);
 check("9 the keys are unchanged", JSON.stringify(storedKeys()) === JSON.stringify([process.env.SMOKE_PUBLIC_KEY]), storedKeys());
@@ -478,6 +483,20 @@ const upgrade = (headers) => new Promise((resolve) => {
 check("WS an upgrade with an unsigned claim is refused", (await upgrade(USER1)) === "refused");
 check("WS control: the bare token upgrades", (await upgrade({})) === "open");
 
+// 12b. A default session stored before enforcement (written on the host, so no write check saw it) that names a User's
+// conversation is ignored: the bare token's turn uses the agent's main session, and the User's transcript is unchanged.
+{
+  const linesBeforeDefault = transcriptLines();
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")), session: { mode: "single", defaultSessionKey: userKey } }, null, 2));
+  const bareDefault = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare turn with a stored default" }] });
+  check("12b a stored default naming a User's conversation is ignored (the bare token's turn uses the main session)", bareDefault.status === 200 && bareDefault.body.mindstone?.sessionKey === "agent:default:main", bareDefault.body.mindstone?.sessionKey ?? bareDefault);
+  check("12b the User's transcript is unchanged", transcriptLines() === linesBeforeDefault, `${linesBeforeDefault} -> ${transcriptLines()}`);
+}
+
+// Any of the five headers alone makes a request identity-bearing.
+const conversationAlone = await raw("POST", "/v1/chat/completions", { "x-mindstone-conversation-id": "c-alone" }, JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: "x" }] }));
+check("2 a conversation id alone, unsigned: 401", conversationAlone.status === 401 && conversationAlone.body.code === "identity_signature_required", conversationAlone);
+
 // 11. Logs.
 const logs = await call("GET", "/admin/logs?lines=500", { identity: ADMIN });
 const logText = gatewayLog() + JSON.stringify(logs.body.lines ?? []);
@@ -489,6 +508,9 @@ check("11 no signed message in the logs", !logText.includes("mindstone-identity-
 check("11 no claimed user id in the refusal lines", !gatewayLog().split("\n").filter((l) => l.includes("[identity]")).some((l) => l.includes("6650f1c2a9b3e4d5f6a7b8")), "a user id appears");
 finish();
 JS
+
+# 12b, continued: the doctor names the stored default.
+if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*session.defaultSessionKey"; then echo "ok 12b the doctor fails on the stored default"; else echo "FAIL 12b the doctor fails on the stored default"; failed_blocks=$((failed_blocks + 1)); fi
 
 # 4b, continued: the restart rule.
 stop_gateway
@@ -518,7 +540,7 @@ echo "-- mode: key, flag on"
 configure key on
 start_gateway
 block client <<'JS'
-import { ADMIN, USER1, USER2, bare, chat, check, finish } from "./client.mjs";
+import { ADMIN, USER1, USER2, bare, chat, check, finish, gatewayLog } from "./client.mjs";
 for (const [name, identity] of [["the Admin", ADMIN], ["User 1", USER1], ["User 2", USER2]]) {
   const turn = await chat({ identity: { ...identity, "x-mindstone-conversation-id": `on-${name}` } });
   check(`on: ${name} signed chats`, turn.status === 200, turn);
@@ -528,10 +550,47 @@ check("on: an unsigned claim is refused", unsigned.status === 401 && unsigned.bo
 const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
 check("on: the bare token answers on the Admin agent", bareTurn.status === 200, bareTurn);
 console.log("pending (after #552): the owner's User agent answers its owner only; the bare token can't reach a User agent; /v1/models lists a User agent to its owner only");
+// 19. A model-rule refusal is logged like the check's own (the signature verified, so only the model rule refuses).
+const wrongModel = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "on-19" }, signedModel: "mindstone/default", model: "mindstone/research" });
+check("19 a model-rule refusal: 401", wrongModel.status === 401 && wrongModel.body.code === "identity_signature_invalid", wrongModel);
+const sinceStart = gatewayLog().split("--- gateway start").pop();
+check("19 a model-rule refusal is logged", new RegExp(`\\[identity\\] refused identity_signature_invalid: POST /v1/chat/completions kid=${process.env.SMOKE_KID} user=[0-9a-f]{8}`).test(sinceStart), sinceStart.split("\n").filter((l) => l.includes("[identity]")));
 finish();
 JS
 doctor_on="$(doctor_identity)"
 if [[ -z "${doctor_on}" ]]; then echo "ok on: the doctor has no identity failure"; else echo "FAIL on: the doctor reports ${doctor_on}"; failed_blocks=$((failed_blocks + 1)); fi
+stop_gateway
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- mode: a key setting that can't be read as keys (18)"
+configure key off
+set_identity_block() {
+  SMOKE_BLOCK="$1" python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c["gateway"]["consoleIdentity"] = {"string": {"publicKeys": os.environ["SMOKE_PUBLIC_KEY"]}, "misspelled": {"publicKey": [os.environ["SMOKE_PUBLIC_KEY"]]}}[os.environ["SMOKE_BLOCK"]]
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+}
+set_identity_block string
+start_gateway
+if grep -q "\[identity\] gateway.consoleIdentity is set but holds no usable ed25519 public key" "${GATEWAY_LOG}"; then echo "ok 18 the start log says no key is usable"; else echo "FAIL 18 the start log says no key is usable"; failed_blocks=$((failed_blocks + 1)); fi
+for form in string misspelled; do
+  set_identity_block "${form}"
+  if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*identity.consoleKey"; then echo "ok 18 ${form} key setting: the doctor fails"; else echo "FAIL 18 ${form} key setting: the doctor fails"; failed_blocks=$((failed_blocks + 1)); fi
+  FORM="${form}" block client <<'JS'
+import { ADMIN, bare, chat, check, finish } from "./client.mjs";
+const form = process.env.FORM;
+const unsigned = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "c-18" }, signature: null });
+check(`18 ${form} key setting: an unsigned Admin claim 401`, unsigned.status === 401 && unsigned.body.code === "identity_signature_required", unsigned);
+const signed = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "c-18" } });
+check(`18 ${form} key setting: a signed claim 401 (no usable key)`, signed.status === 401 && signed.body.code === "identity_signature_invalid", signed);
+const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
+check(`18 ${form} key setting: the bare token answers on the Admin agent`, bareTurn.status === 200, bareTurn);
+finish();
+JS
+done
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------

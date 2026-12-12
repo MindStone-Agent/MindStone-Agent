@@ -29,16 +29,37 @@ function multiUserOn(config: MindStoneConfig | undefined): boolean {
 }
 
 /**
- * Whether the gateway enforces signed identity: a Console key is configured (any entry, even one that doesn't parse, so
- * a broken key refuses rather than trusts), or Users' agents are on.
+ * Whether the host set `gateway.consoleIdentity` at all: any value other than an empty key list (`{ publicKeys: [] }`)
+ * counts, a string, a misspelled field or a malformed list included, so a setting the gateway can't read as keys turns
+ * enforcement on with no usable key (every identity-bearing request refused), never off.
  */
-export function consoleIdentityEnforced(config: MindStoneConfig | undefined): boolean {
-  return consoleIdentityKeyEntries(config).length > 0 || multiUserOn(config);
+export function consoleIdentitySet(config: MindStoneConfig | undefined): boolean {
+  const block: unknown = (config?.gateway as { consoleIdentity?: unknown } | undefined)?.consoleIdentity;
+  if (block === undefined || block === null) return false;
+  if (typeof block !== "object" || Array.isArray(block)) return true;
+  const fields = Object.keys(block);
+  const keys = (block as { publicKeys?: unknown }).publicKeys;
+  return !(fields.length === 1 && Array.isArray(keys) && keys.length === 0);
 }
 
-/** Enforced with nothing to verify against: Users' agents on and no key. Every identity-bearing request is refused. */
+/** Whether the gateway enforces signed identity: the key setting is set (consoleIdentitySet), or Users' agents are on. */
+export function consoleIdentityEnforced(config: MindStoneConfig | undefined): boolean {
+  return consoleIdentitySet(config) || multiUserOn(config);
+}
+
+/**
+ * How many configured keys can verify: the valid `ed25519:` entries of a list of at most two. A third key makes the
+ * setting invalid and none verifies, as the gateway reads it.
+ */
+export function consoleIdentityUsableKeyCount(config: MindStoneConfig | undefined): number {
+  const entries = consoleIdentityKeyEntries(config);
+  if (entries.length > CONSOLE_IDENTITY_MAX_KEYS) return 0;
+  return new Set(entries.filter((entry) => consoleIdentityRawKey(entry) !== undefined)).size;
+}
+
+/** Enforced with nothing to verify against: every identity-bearing request is refused. The doctor and start log say so. */
 export function consoleIdentityLockedOut(config: MindStoneConfig | undefined): boolean {
-  return multiUserOn(config) && consoleIdentityKeyEntries(config).length === 0;
+  return consoleIdentityEnforced(config) && consoleIdentityUsableKeyCount(config) === 0;
 }
 
 const PUBLIC_KEY = /^ed25519:([A-Za-z0-9+/]{43}=)$/;

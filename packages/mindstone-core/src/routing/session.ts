@@ -1,6 +1,7 @@
 export * from "./run.js";
 
 import type { MindStoneConfig } from "../config/index.js";
+import { consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export const DEFAULT_MAIN_SESSION_KEY = "main";
 export const LEGACY_MINDSTONE_SESSION_ALIAS = "mindstone";
@@ -62,7 +63,13 @@ export function resolveSessionKey(input: SessionRouteInput): string {
 }
 
 export function resolveDefaultSessionKey(config: MindStoneConfig | undefined, agentId = config?.routing?.defaultAgentId ?? "default"): string {
-  return canonicalizeSessionKey(config?.session?.defaultSessionKey, agentId) ?? buildAgentMainSessionKey(agentId);
+  const configured = config?.session?.defaultSessionKey;
+  // Admin surfaces must not serve Users' chats (#394): where signed identity is enforced, a stored default that opens a
+  // User's Console conversation is ignored, whenever it was set (the doctor says so).
+  if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof configured === "string" ? configured.trim() : configured)) {
+    return buildAgentMainSessionKey(agentId);
+  }
+  return canonicalizeSessionKey(configured, agentId) ?? buildAgentMainSessionKey(agentId);
 }
 
 export function resolveConfiguredSessionKey(

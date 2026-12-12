@@ -30,6 +30,13 @@
 #   M55-M58 header strictness: model spelling, signature spelling, nonce on chat, model on request
 #   M59 signed values the gateway would change are accepted; M60-M62 one part of that rule removed (NFKC, trim, the
 #       whitespace, control and format characters)
+#   M63 enforcement from a key list only (a string or misspelled setting turns it off)   M64 a stored default session
+#       naming a User's conversation used at run time   M65 the doctor doesn't name it   M66 a model-rule refusal not
+#       logged   M67 a signed user id without a role accepted   M68 only the user id and role make a request
+#       identity-bearing   M69 request scope accepted on the turn routes   M70 the sweep drops every nonce   M71 a nonce
+#       held only to ts+1   M72 a malformed % in a session key not refused   M73 the restart rule one second short
+#       M74 the past window one second short   M75 the doctor and lockout read the key list only   M76 a refusal's text
+#       says the install has no key   M77 a sender past the body limit can hold the connection open
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -45,7 +52,7 @@ ADMIN_API="packages/mindstone-gateway/src/admin-api.ts"
 CORE_IDENTITY="packages/mindstone-core/src/security/console-identity.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 VALIDATION="packages/mindstone-core/src/wizard/config.ts"
-FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}")
+FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "packages/mindstone-core/src/routing/session.ts")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -185,7 +192,7 @@ run_mutant M26 "4b the same request signature again: 401 replayed"
 mutate "${MODULE}" '      if (parsed.ts <= this.processStart + RESTART_MARGIN_SECONDS) return refuse("identity_signature_before_restart", parsed.kid);
 ' ''
 run_mutant M27 "4b a request signature from before the restart"
-mutate "${CORE_IDENTITY}" 'return consoleIdentityKeyEntries(config).length > 0 || multiUserOn(config);' 'return consoleIdentityKeyEntries(config).length > 0;'
+mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserOn(config);' '  return consoleIdentitySet(config);'
 run_mutant M28 "16 unsigned Admin claim: 401"
 mutate "${CORE_IDENTITY}" '  return Buffer.from(sessionKey, "utf8").toString("base64url").toLowerCase().startsWith(USER_CONSOLE_FILE_PREFIX);' '  return decodeURIComponent(sessionKey).startsWith("agent:console:console:non-owner:");'
 run_mutant M29 "12 HTTP history \(case variant\): 403"
@@ -275,6 +282,55 @@ mutate "${MODULE}" '    if (value !== null && value !== value.trim()) return fal
 run_mutant M61 "V3 signed-conversation-trailing-nbsp" module
 mutate "${MODULE}" ' || NORMALISED_AWAY.test(value)' ''
 run_mutant M62 "V3 signed-user-id-zero-width" module
+
+# --- Review round 1: the key setting's shapes, the stored default session, logging, a user id without a role, and
+# the rules the suite didn't name yet
+SESSION_RESOLVER="packages/mindstone-core/src/routing/session.ts"
+mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserOn(config);' '  return consoleIdentityKeyEntries(config).length > 0 || multiUserOn(config);'
+run_mutant M63 "18 string key setting: an unsigned Admin claim 401"
+mutate "${SESSION_RESOLVER}" '  if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof configured === "string" ? configured.trim() : configured)) {
+    return buildAgentMainSessionKey(agentId);
+  }' '  if (false) {
+    return buildAgentMainSessionKey(agentId);
+  }'
+run_mutant M64 "12b a stored default naming a User's conversation is ignored"
+mutate "${DOCTOR}" '      check(checks, "fail", "session.defaultSessionKey",' '      if (false) check(checks, "fail", "session.defaultSessionKey",'
+run_mutant M65 "12b the doctor fails on the stored default"
+mutate "${GATEWAY}" '    if (identity.state === "signed") forwardedIdentityCheck.logRefusal("identity_signature_invalid", req, identity.kid, identity.headers["x-mindstone-user-id"]);
+' ''
+run_mutant M66 "19 a model-rule refusal is logged"
+mutate "${MODULE}" '  if (input.headers["x-mindstone-user-id"] !== null && input.headers["x-mindstone-user-role"] === null) return { ok: false, code: "identity_signature_invalid" };
+' ''
+run_mutant M67 "V3 signed-user-id-without-role" module
+mutate "${MODULE}" 'const bearing = signatureSent || FORWARDED_IDENTITY_HEADERS.some((name) => headers[name] !== null);' 'const bearing = signatureSent || headers["x-mindstone-user-id"] !== null || headers["x-mindstone-user-role"] !== null;'
+run_mutant M68 "E1 a conversation id alone is identity-bearing" module
+mutate "${MODULE}" '  return { chat: turn || models, request: !turn };' '  return { chat: turn || models, request: true };'
+run_mutant M69 "S1 request on POST /v1/chat/completions" module
+mutate "${MODULE}" '    for (const [id, until] of this.held) if (now > until) this.held.delete(id);' '    for (const [id] of this.held) this.held.delete(id);'
+run_mutant M70 "N1 set: held until ts\+32" module
+mutate "${MODULE}" '    this.held.set(id, ts + REPLAY_HOLD_SECONDS);' '    this.held.set(id, ts + 1);'
+run_mutant M71 "N1 set: repeat at ts\+32 still refused" module
+mutate "${CORE_IDENTITY}" '  } catch {
+    return true;
+  }
+  return Buffer.from(sessionKey' '  } catch {
+    return false;
+  }
+  return Buffer.from(sessionKey'
+run_mutant M72 "SK1 a malformed % sequence refused" module
+mutate "${MODULE}" 'if (parsed.ts <= this.processStart + RESTART_MARGIN_SECONDS)' 'if (parsed.ts < this.processStart + RESTART_MARGIN_SECONDS)'
+run_mutant M73 "R1 restart edge floor\(start\)\+2 refused" module
+mutate "${MODULE}" 'if (parsed.ts < input.now - window.back || ' 'if (parsed.ts <= input.now - window.back || '
+run_mutant M74 "V2 chat-oldest" module
+mutate "${CORE_IDENTITY}" '  return consoleIdentityEnforced(config) && consoleIdentityUsableKeyCount(config) === 0;' '  return multiUserOn(config) && consoleIdentityKeyEntries(config).length === 0;'
+run_mutant M75 "18 string key setting: the doctor fails"
+mutate "${MODULE}" '      return identityRefusal(code);
+    };' '      return { ...identityRefusal(code), error: identityRefusal(code).error + (consoleIdentityKeys(config).size === 0 ? " No Console key is configured." : "") };
+    };'
+run_mutant M76 "E1 a locked-out refusal says the same as any other" module
+mutate "${MODULE}" '      setTimeout(() => req.destroy(), 2000).unref();
+' ''
+run_mutant M77 "B1 a sender past 12 MiB is refused and its connection closes within 2 s" module
 
 # --- The readers
 mutate "${MODULE}" '  const headers = recordedHeaders(req);

@@ -19,7 +19,7 @@ import {
   type ForwardedUser,
   type IdentityRefusal,
 } from "./identity-signature.js";
-import { consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityLockedOut, namesUserConsoleSession } from "@mindstone-agent/core";
+import { consoleIdentityEnforced, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
 import {
   maskUrlCredentials,
   resolveAdminDigest,
@@ -2250,6 +2250,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // one. The gateway's own title and summary requests are the exception (the Console signs them with the chat's model);
   // a signature with no model is for the model list only.
   if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {
+    if (identity.state === "signed") forwardedIdentityCheck.logRefusal("identity_signature_invalid", req, identity.kid, identity.headers["x-mindstone-user-id"]);
     return { error: "The request's identity signature isn't valid.", status: 401, code: "identity_signature_invalid" };
   }
   const requestMetadata = withoutClientClassification(requestBodyMetadata(input.metadata), classificationPolicyFor(config).enabled) ?? {};
@@ -2534,10 +2535,10 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promi
 function logConsoleIdentityAtStart(config: MindStoneConfig | undefined): void {
   if (!consoleIdentityEnforced(config)) return;
   const usable = consoleIdentityKeys(config).size;
-  if (consoleIdentityLockedOut(config)) {
+  if (usable === 0 && !consoleIdentitySet(config)) {
     console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. See the doctor.");
   } else if (usable === 0) {
-    console.error(`[identity] gateway.consoleIdentity.publicKeys has ${consoleIdentityKeyEntries(config).length} entries and none can verify: every Console request that names a user is refused. See the doctor.`);
+    console.error("[identity] gateway.consoleIdentity is set but holds no usable ed25519 public key: every Console request that names a user is refused. See the doctor.");
   } else {
     console.log(`[identity] Console identity is enforced with ${usable} key(s)`);
   }

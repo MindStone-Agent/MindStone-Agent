@@ -18,7 +18,6 @@ import {
   consoleIdentityEnforced,
   consoleIdentityKeyEntries,
   consoleIdentityKeyId,
-  consoleIdentityLockedOut,
   consoleIdentityRawKey,
   publicKeyFromString,
   type MindStoneConfig,
@@ -76,12 +75,10 @@ const REFUSAL_TEXT: Record<IdentityRefusalCode, { status: number; error: string 
   identity_signature_scope: { status: 403, error: "This identity signature isn't accepted on this route." },
   identity_replay_cache_full: { status: 503, error: "The gateway can't check more signed requests right now. Try again shortly." },
 };
-const LOCKED_OUT_NOTE = " No Console key is configured on this gateway while Users' agents are on; see the doctor.";
-
-/** The refusal for a code, as the error body's fields. */
-export function identityRefusal(code: IdentityRefusalCode, options: { lockedOut?: boolean } = {}): IdentityRefusal {
+/** The refusal for a code, as the error body's fields: the same text whatever the install's state (the log and the doctor say more). */
+export function identityRefusal(code: IdentityRefusalCode): IdentityRefusal {
   const { status, error } = REFUSAL_TEXT[code];
-  return { status, code, error: options.lockedOut && (code === "identity_signature_required" || code === "identity_signature_invalid") ? error + LOCKED_OUT_NOTE : error };
+  return { status, code, error };
 }
 
 export type ParsedIdentitySignature = {
@@ -215,6 +212,8 @@ export function verifyIdentitySignature(input: {
   const parsed = parseIdentitySignature(input.header);
   if (!parsed) return { ok: false, code: "identity_signature_invalid" };
   if (!identityValuesAsActedOn(input.headers)) return { ok: false, code: "identity_signature_invalid" };
+  // A signed user id comes with a role: without one the request would be the install caller acting for that user.
+  if (input.headers["x-mindstone-user-id"] !== null && input.headers["x-mindstone-user-role"] === null) return { ok: false, code: "identity_signature_invalid" };
   const key = input.keys.get(parsed.kid);
   if (!key) return { ok: false, code: "identity_signature_invalid" };
   const request = parsed.scope === "request";
@@ -369,22 +368,46 @@ function routeScopes(method: string, pathname: string): { chat: boolean; request
   return { chat: turn || models, request: !turn };
 }
 
-async function readBodyUpTo(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  let tooLarge = false;
-  // Past the limit the rest is read and dropped, so the client still reads the refusal.
-  for await (const chunk of req) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
-    bytes += buffer.byteLength;
-    if (bytes > maxBytes) {
-      tooLarge = true;
+/**
+ * The body, or "too_large" as soon as it passes `maxBytes`. Then the rest is read and dropped for at most 2 s, so the
+ * client can read the refusal (sent with connection: close), and the connection is closed: a sender can't hold it open.
+ */
+function readBodyUpTo(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const stop = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+    const onData = (chunk: Buffer | string) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buffer.byteLength;
+      if (bytes <= maxBytes) {
+        chunks.push(buffer);
+        return;
+      }
+      stop();
       chunks.length = 0;
-      continue;
-    }
-    chunks.push(buffer);
-  }
-  return tooLarge ? "too_large" : Buffer.concat(chunks);
+      req.on("data", () => undefined);
+      req.on("error", () => undefined);
+      req.resume();
+      setTimeout(() => req.destroy(), 2000).unref();
+      resolve("too_large");
+    };
+    const onEnd = () => {
+      stop();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (error: Error) => {
+      stop();
+      reject(error);
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+  });
 }
 
 const REFUSAL_LOG_INTERVAL_MS = 60_000;
@@ -431,10 +454,9 @@ export class ForwardedIdentityCheck {
       recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent });
       return undefined;
     }
-    const lockedOut = consoleIdentityLockedOut(config);
     const refuse = (code: IdentityRefusalCode, kid?: string): IdentityRefusal => {
       this.logRefusal(code, req, kid, headers["x-mindstone-user-id"]);
-      return identityRefusal(code, { lockedOut });
+      return identityRefusal(code);
     };
     if (!signatureSent) return refuse("identity_signature_required");
     const parsed = parseIdentitySignature(signatureHeader);
@@ -468,7 +490,7 @@ export class ForwardedIdentityCheck {
    * the path without its query, the key id and a short hash of the claimed user id. Never a signature, key, message or
    * header value.
    */
-  private logRefusal(code: IdentityRefusalCode, req: IncomingMessage, kid: string | undefined, userId: string | null): void {
+  logRefusal(code: IdentityRefusalCode, req: IncomingMessage, kid: string | undefined, userId: string | null): void {
     const at = Date.now();
     const last = this.lastLogged.get(code);
     if (last && at - last.at < REFUSAL_LOG_INTERVAL_MS) {

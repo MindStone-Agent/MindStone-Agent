@@ -73,7 +73,7 @@ The MindStone Console forwards who a request is for in `x-mindstone-user-id`, `x
 
 Right after the service-token check (for WebSocket upgrades too), the gateway checks a request that carries any of those headers or the signature header. Every reader of who a request is for (a chat turn's caller and session, `/v1/models`, the admin gate's role, the usage report, the plan route, usage attribution) reads the result of that check, never the raw headers.
 
-**When it is enforced.** When `gateway.consoleIdentity.publicKeys` has a key, or `multiUser.enabled` is true:
+**When it is enforced.** When `gateway.consoleIdentity` is set in any form other than an empty key list (`{ "publicKeys": [] }`), or `multiUser.enabled` is true:
 
 ```json
 {
@@ -83,7 +83,7 @@ Right after the service-token check (for WebSocket upgrades too), the gateway ch
 }
 ```
 
-The setting is set on the gateway host only (an admin config write that changes it is refused), holds at most two keys, and is never shown in `GET /admin/config` (masked).
+The setting is set on the gateway host only (an admin config write that adds, changes or removes it is refused with `422`), and holds at most two keys. A setting the gateway can't read as keys (a string, a misspelled field, a malformed or third key) has no usable key: every identity-bearing request is refused, `mindstone doctor` fails (`identity.consoleKey`) and the start log says so.
 
 | Request | Enforcement off | Enforcement on |
 | --- | --- | --- |
@@ -93,15 +93,15 @@ The setting is set on the gateway host only (an admin config write that changes 
 | A bad, unknown-key or expired signature | the signature isn't read | 401 `identity_signature_invalid` or `identity_signature_expired` |
 | A `request` signature used twice, or from before the gateway process started | n/a | 401 `identity_signature_replayed` or `identity_signature_before_restart` |
 | A signature of the wrong scope for the route | n/a | 403 `identity_signature_scope` |
-| `multiUser.enabled` on with no key | n/a | every identity-bearing request is refused; `mindstone doctor` fails (`identity.consoleKey`) |
+| No usable key (`multiUser.enabled` on with no key, or a key setting that can't be read as keys) | n/a | every identity-bearing request is refused; `mindstone doctor` fails (`identity.consoleKey`) |
 
-A signed value the gateway would change before acting on it is refused as `identity_signature_invalid`: any value with leading or trailing whitespace (Unicode spaces included), and a user id or role that NFKC normalisation would change or that holds whitespace, control or format characters. So a signed id with a trailing no-break space, or in full-width form, never authenticates as the plain id.
+A signed value the gateway would change before acting on it is refused as `identity_signature_invalid`: any value with leading or trailing whitespace (Unicode spaces included), and a user id or role that NFKC normalisation would change or that holds whitespace, control or format characters. So a signed id with a trailing no-break space, or in full-width form, never authenticates as the plain id. A signed request that names a user and sends no role header is refused the same way. The refusal text is the same whatever the install's state.
 
 Refusals use the service-token check's shape with a code: `{ "ok": false, "error": "...", "code": "identity_signature_..." }`. A `request`-scope body over 12 MiB is refused with 413 before it is verified. The gateway logs one line per refusal reason at most once a minute (the code, method, path, key id and a short hash of the claimed user id; never a signature, key or header value), and at start says whether identity is enforced.
 
 **On a signed chat turn** (`POST /v1/chat/completions`, `POST /v1/responses`), the body's `model` must be the signed model (the built-in title and summary requests are the exception), and the body's `metadata.agentId` and `metadata.sessionKey` are ignored for every role.
 
-**Admin surfaces must not serve Users' chats.** Where identity is enforced, the routes that act as the install caller (`GET /chat/sessions`, `GET /chat/history`, `POST /chat/inject`, `POST /chat/send`, `POST /chat/abort`, the same RPC methods over HTTP and WebSocket, `POST /agents/<id>/runs`, and an owner's `metadata.sessionKey` on a chat turn) don't list a User's Console conversation and refuse to open one (403 `session_not_available`), and `session.defaultSessionKey` can't be set to one.
+**Admin surfaces must not serve Users' chats.** Where identity is enforced, the routes that act as the install caller (`GET /chat/sessions`, `GET /chat/history`, `POST /chat/inject`, `POST /chat/send`, `POST /chat/abort`, the same RPC methods over HTTP and WebSocket, `POST /agents/<id>/runs`, and an owner's `metadata.sessionKey` on a chat turn) don't list a User's Console conversation and refuse to open one (403 `session_not_available`), and `session.defaultSessionKey` can't be set to one. A default already stored that names one is ignored (turns without a session use the agent's main session), and `mindstone doctor` fails (`session.defaultSessionKey`).
 
 A script that sends role or user headers with the service token gets 401 once identity is enforced; it keeps working by dropping them.
 

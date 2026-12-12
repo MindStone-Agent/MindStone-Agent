@@ -141,7 +141,7 @@ function normalizeKey(key: string): string {
 }
 
 /** Keys that look like secrets but aren't: a session key is a routing id, a public key is public. */
-const NOT_SECRET_SUFFIXES = ["sessionkey", "publickey"];
+const NOT_SECRET_SUFFIXES = ["sessionkey", "publickey", "publickeys"];
 
 export function isSecretKey(key: string): boolean {
   const lower = normalizeKey(key);
