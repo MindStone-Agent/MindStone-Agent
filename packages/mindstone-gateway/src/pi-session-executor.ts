@@ -12,7 +12,8 @@ import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { openPiSessionManager } from "./pi-session-tree-repair.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { recordPiSessionUsageEvent, recordPiCompactionUsage } from "./usage-ledger.js";
@@ -185,7 +186,7 @@ export function applyPiSessionCompactionSettings(input: {
   compaction?: MindStonePiCompactionConfig;
 }): {
   didOverride: boolean;
-  compaction: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number };
+  compaction: { enabled?: boolean; thresholdCompaction: boolean; reserveTokens?: number; keepRecentTokens?: number };
 } {
   const currentEnabled = input.settingsManager.getCompactionEnabled?.();
   const currentReserveTokens = input.settingsManager.getCompactionReserveTokens?.();
@@ -193,7 +194,10 @@ export function applyPiSessionCompactionSettings(input: {
   const reserveTokensFloor = nonNegativeInt(input.compaction?.reserveTokensFloor) ?? DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR;
   const configuredReserveTokens = nonNegativeInt(input.compaction?.reserveTokens);
   const configuredKeepRecentTokens = positiveInt(input.compaction?.keepRecentTokens);
-  const targetEnabled = typeof input.compaction?.enabled === "boolean" ? input.compaction.enabled : currentEnabled;
+  // enabled: false turns off Pi's threshold compaction only: MindStone's extension cancels it
+  // (createMindStoneThresholdCompactionOffExtension). Pi's own switch stays on, because it also gates
+  // Pi's overflow recovery, the compact-and-retry that keeps an over-limit request from failing (#507).
+  const targetEnabled = input.compaction?.enabled === true ? true : currentEnabled;
   const targetReserveTokens = Math.max(configuredReserveTokens ?? currentReserveTokens ?? 0, reserveTokensFloor);
   const targetKeepRecentTokens = configuredKeepRecentTokens ?? currentKeepRecentTokens;
   const overrides: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number } = {};
@@ -210,6 +214,7 @@ export function applyPiSessionCompactionSettings(input: {
     didOverride: Object.keys(overrides).length > 0,
     compaction: {
       enabled: targetEnabled,
+      thresholdCompaction: input.compaction?.enabled !== false,
       reserveTokens: targetReserveTokens > 0 ? targetReserveTokens : undefined,
       keepRecentTokens: targetKeepRecentTokens,
     },
@@ -444,13 +449,20 @@ function splitProviderModel(modelId: string | undefined): { provider?: string; m
   return { provider: modelId.slice(0, slash), modelId: modelId.slice(slash + 1) };
 }
 
-function toModelInfo(model: PiModel): MindStoneModelInfo {
+/**
+ * What the gateway reports for a model on this route (#519): its reply limit is the one a turn's session runs with,
+ * which in sliding_window mode is at most a quarter of the window (windowSessionModel), not the catalog's maxTokens.
+ * The gateway's own compaction session runs on the catalog model (its summary budget is set by Pi from the reserve,
+ * not from this limit), so its result reports the same value as a turn, not what that session asked for.
+ */
+export function toModelInfo(model: PiModel, contextManagement?: ContextManagementPolicy): MindStoneModelInfo {
+  const effective = windowSessionModel(model, contextManagement);
   return {
     id: `${model.provider}/${model.id}`,
     provider: model.provider,
     name: model.name,
     contextWindowTokens: model.contextWindow,
-    maxOutputTokens: model.maxTokens,
+    maxOutputTokens: effective.maxTokens,
   };
 }
 
@@ -1352,6 +1364,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   readonly #defaultProvider?: string;
   readonly #defaultModel?: string;
   readonly #compactionOptions?: MindStonePiCompactionConfig;
+  readonly #contextManagement?: ContextManagementPolicy;
   readonly #resumeCapOptions?: MindStonePiResumeCapConfig;
   readonly #resourceOptions: PiSessionResourceLoaderOptions;
   readonly #excludeTools: string[];
@@ -1372,6 +1385,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     this.#defaultProvider = options.defaultProvider;
     this.#defaultModel = options.defaultModel;
     this.#compactionOptions = options.compaction;
+    this.#contextManagement = options.contextManagement;
     this.#resumeCapOptions = options.resumeCap;
     if (options.sandbox) {
       // Sandbox mode: only the sandbox's tools may carry built-in names; the gateway runs none itself.
@@ -1408,12 +1422,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
   async listModels(): Promise<MindStoneModelInfo[]> {
     const { registry } = await this.#load();
-    return registry.getAll().map(toModelInfo);
+    return registry.getAll().map((model) => toModelInfo(model, this.#contextManagement));
   }
 
   async listAvailableModels(): Promise<MindStoneModelInfo[]> {
     const { registry } = await this.#load();
-    return registry.getAvailable().map(toModelInfo);
+    return registry.getAvailable().map((model) => toModelInfo(model, this.#contextManagement));
   }
 
   async listProviders(): Promise<MindStoneProviderInfo[]> {
@@ -1494,10 +1508,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     return withPiSessionFileLock(sessionFile, async () => {
       mkdirSync(dirname(sessionFile), { recursive: true });
       repairPiSessionFileTailIfNeeded(sessionFile);
-      const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
+      const sessionManager = openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
-      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({
         cwd: this.#cwd,
@@ -1507,6 +1520,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         options: this.#resourceOptions,
       }));
       await resourceLoader.reload();
+      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops
+      // overrides applied before it, so routing.pi.compaction never took effect (#507).
+      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       const { session } = await modules.createAgentSession({
         cwd: this.#cwd,
         agentDir: this.#agentDir,
@@ -1547,7 +1563,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           reason: "pi_agent_session_compact_completed",
           sessionKey: input.sessionKey,
           agentId: input.agentId,
-          model: toModelInfo(model),
+          model: toModelInfo(model, this.#contextManagement),
           startedAt,
           completedAt: new Date().toISOString(),
           durationMs: Math.max(0, Date.now() - startedMs),
@@ -1579,10 +1595,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     return withPiSessionFileLock(sessionFile, async () => {
       mkdirSync(dirname(sessionFile), { recursive: true });
       repairPiSessionFileTailIfNeeded(sessionFile);
-      const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
+      const sessionManager = openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
       // Turns the client took back (a regenerated reply, an edited message) are left behind first,
       // on the session as it is on disk, before the resume cap shortens what is loaded.
-      const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
+      const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd)));
       // Nothing has been read or sent yet: a rewind the classification decision needed, and didn't get, ends the turn here.
       if ((request.metadata?.[PI_SESSION_REWIND_METADATA_KEY] as { mustRewind?: unknown } | undefined)?.mustRewind === true && !rewind.rewound) throw new PiSessionRewindRequiredError();
       // Data classification's last check (#324 PR 2): the model Pi resolved (an unknown id falls back to
@@ -1592,7 +1608,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${model.provider}/${model.id}`, rewound: rewind.rewound });
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
-      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const promptParts = buildPiSessionPromptParts(request.messages);
       const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({
@@ -1603,6 +1618,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         options: this.#resourceOptions,
       }));
       await resourceLoader.reload();
+      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops
+      // overrides applied before it, so routing.pi.compaction never took effect (#507).
+      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       // Sandbox mode: this turn's tools, in the conversation's folder in the sandbox. A token or URL
       // that is wrong refuses the turn here; nothing runs on the gateway instead.
       const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
@@ -1616,7 +1634,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         cwd: this.#cwd,
         agentDir: this.#agentDir,
         modelRuntime: runtime,
-        model,
+        // In sliding_window mode, a reply budget equal to what the window reserved (#519 review).
+        model: windowSessionModel(model, this.#contextManagement),
         sessionManager,
         settingsManager,
         resourceLoader,
@@ -1703,11 +1722,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         return {
           role: "assistant",
           text,
-          model: toModelInfo(model),
+          model: toModelInfo(model, this.#contextManagement),
           raw: {
             sessionId: session.sessionId,
             sessionFile,
             modelFallbackMessage,
+            // The last model call's stop reason ("length" for a reply cut at the limit): #448 never repairs such a reply.
+            ...(capture.finalAssistantCall?.stopReason ? { stopReason: capture.finalAssistantCall.stopReason } : {}),
             piSession: {
               prompt: promptParts.diagnostics,
               resumeCap,
@@ -1737,7 +1758,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         if (stopped?.cutCallText.trim()) {
           let kept = false;
           try {
-            kept = keepStoppedPiSessionReply(modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd), stopped.cutCallText);
+            kept = keepStoppedPiSessionReply(openPiSessionManager(() => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd)), stopped.cutCallText);
           } catch {
             kept = false;
           }

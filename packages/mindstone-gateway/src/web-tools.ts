@@ -37,6 +37,7 @@ import {
   type ClassificationPolicy,
   type MindStoneConfig,
   type TurnClassification,
+  type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 
 /** At most this many bytes of a page are read. */
@@ -437,6 +438,8 @@ export type WebToolsInput = {
   /** The turn's classification, when classification is on. */
   classified?: TurnClassification;
   sessionKey: string;
+  /** The turn's agent store (#391): its conversation sidecar is the one the live level reads. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
   surface: string;
   runId?: string;
   /** Reads a stored secret by name (the gateway's readProviderSecret). */
@@ -453,11 +456,11 @@ export type WebToolsInput = {
  * The turn's level as it is now (§3.3): the preflight ledger's, or higher if a concurrent turn has
  * raised the conversation since.
  */
-function liveLevel(classified: TurnClassification, sessionKey: string): string {
+function liveLevel(classified: TurnClassification, sessionKey: string, paths?: MindStoneRuntimePaths): string {
   const policy = classified.loaded.policy;
   const levels = [classified.ledger.level];
   if (classified.history === "session") {
-    const now = sidecarLevel(policy, readConversationSidecar(sessionKey));
+    const now = sidecarLevel(policy, readConversationSidecar(sessionKey, paths ? { paths } : {}));
     if (now) levels.push(now.level);
   }
   return maxLevel(policy.order, levels, policy.defaultLevel);
@@ -478,12 +481,12 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
   // PR 7): a Confidential parent could otherwise hand the content to a child that sends it to the web.
   if (policy && input.delegateChild) return [];
   const ceiling = policy ? ceilingOf(policy, settings.maxLevel) : undefined;
-  if (policy && input.classified && levelRank(policy.order, liveLevel(input.classified, input.sessionKey)) > levelRank(policy.order, ceiling!)) return [];
+  if (policy && input.classified && levelRank(policy.order, liveLevel(input.classified, input.sessionKey, input.paths)) > levelRank(policy.order, ceiling!)) return [];
 
   /** Nothing leaves when the conversation has gone above the ceiling since the tools were offered. */
   const refusalNow = (tool: string): string | undefined => {
     if (!policy || !input.classified) return undefined;
-    const level = liveLevel(input.classified, input.sessionKey);
+    const level = liveLevel(input.classified, input.sessionKey, input.paths);
     if (levelRank(policy.order, level) <= levelRank(policy.order, ceiling!)) return undefined;
     try {
       appendClassificationEvent({
@@ -495,7 +498,7 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
         destination: { kind: "tool", id: tool },
         purpose: "tool_round",
         actor: { ...(input.classified.actor.userId ? { userId: input.classified.actor.userId } : {}), audience: input.classified.actor.audience, agentId: input.classified.actor.agentId, surface: input.surface },
-        conversation: conversationHmac(input.sessionKey),
+        conversation: conversationHmac(input.sessionKey, input.paths ? { paths: input.paths } : {}),
         ...(input.runId ? { runId: input.runId } : {}),
         ruleId: "tools.web.maxLevel",
       });

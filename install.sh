@@ -179,10 +179,8 @@ Runtime state is isolated under:
 The first install creates the runtime config ("Config:" above) with safe defaults;
 re-running the installer never changes an existing one.
 
-For OpenAI subscription/Codex auth, configure routing to Pi AgentSession, then use isolated Pi login when prompted:
-  cd ${INSTALL_DIR}
-  ./scripts/pi-agent
-  /login openai-codex
+To use a ChatGPT Plus/Pro plan, sign in on this machine (the only subscription sign-in MindStone offers):
+  ${MINDSTONE_CMD} auth login openai-codex
 MSG
 
 if [[ "${RUN_ONBOARD}" == "1" ]]; then
