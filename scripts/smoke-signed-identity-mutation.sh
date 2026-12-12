@@ -210,7 +210,7 @@ run_mutant M26 "4b the same request signature again: 401 replayed"
 mutate "${MODULE}" '      if (parsed.ts <= this.processStart + RESTART_MARGIN_SECONDS) return refuse("identity_signature_before_restart", parsed.kid);
 ' ''
 run_mutant M27 "4b a request signature from before the restart"
-mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserOn(config);' '  return consoleIdentitySet(config);'
+mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserEnabled(config);' '  return consoleIdentitySet(config);'
 run_mutant M28 "16 unsigned Admin claim: 401"
 mutate "${CORE_IDENTITY}" '  return Buffer.from(sessionKey, "utf8").toString("base64url").toLowerCase().startsWith(USER_CONSOLE_FILE_PREFIX);' '  return decodeURIComponent(sessionKey).startsWith("agent:console:console:non-owner:");'
 run_mutant M29 "12 HTTP history \(case variant\): 403"
@@ -304,7 +304,7 @@ run_mutant M62 "V3 signed-user-id-zero-width" module
 # --- Review round 1: the key setting's shapes, the stored default session, logging, a user id without a role, and
 # the rules the suite didn't name yet
 SESSION_RESOLVER="packages/mindstone-core/src/routing/session.ts"
-mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserOn(config);' '  return consoleIdentityKeyEntries(config).length > 0 || multiUserOn(config);'
+mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserEnabled(config);' '  return consoleIdentityKeyEntries(config).length > 0 || multiUserEnabled(config);'
 run_mutant M63 "18 string key setting: an unsigned Admin claim 401"
 mutate "${SESSION_RESOLVER}" '  if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof configured === "string" ? configured.trim() : configured)) return undefined;
 ' ''
@@ -337,7 +337,7 @@ mutate "${MODULE}" 'if (parsed.ts <= this.processStart + RESTART_MARGIN_SECONDS)
 run_mutant M73 "R1 restart edge floor\(start\)\+2 refused" module
 mutate "${MODULE}" 'if (parsed.ts < input.now - window.back || ' 'if (parsed.ts <= input.now - window.back || '
 run_mutant M74 "V2 chat-oldest" module
-mutate "${CORE_IDENTITY}" '  return consoleIdentityEnforced(config) && consoleIdentityUsableKeyCount(config) === 0;' '  return multiUserOn(config) && consoleIdentityKeyEntries(config).length === 0;'
+mutate "${CORE_IDENTITY}" '  return consoleIdentityEnforced(config) && consoleIdentityUsableKeyCount(config) === 0;' '  return multiUserEnabled(config) && consoleIdentityKeyEntries(config).length === 0;'
 run_mutant M75 "18 string key setting: the doctor fails"
 mutate "${MODULE}" '      return identityRefusal(code);
     };' '      return { ...identityRefusal(code), error: identityRefusal(code).error + (consoleIdentityKeys(config).size === 0 ? " No Console key is configured." : "") };

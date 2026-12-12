@@ -10,6 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import type { MindStoneConfig } from "../config/types.js";
+import { multiUserEnabled } from "../paths/agent.js";
 
 /** At most two keys: the current one, and the next one while it is rotated in. */
 export const CONSOLE_IDENTITY_MAX_KEYS = 2;
@@ -18,14 +19,6 @@ export const CONSOLE_IDENTITY_MAX_KEYS = 2;
 export function consoleIdentityKeyEntries(config: MindStoneConfig | undefined): unknown[] {
   const keys = (config?.gateway as { consoleIdentity?: { publicKeys?: unknown } } | undefined)?.consoleIdentity?.publicKeys;
   return Array.isArray(keys) ? keys : [];
-}
-
-/**
- * Whether Users' agents are on. Read loosely here, as the setting is (`multiUser.enabled` true and nothing else), so the
- * identity check holds on every release that has the setting.
- */
-function multiUserOn(config: MindStoneConfig | undefined): boolean {
-  return (config as { multiUser?: { enabled?: unknown } } | undefined)?.multiUser?.enabled === true;
 }
 
 /**
@@ -47,7 +40,7 @@ export function consoleIdentitySet(config: MindStoneConfig | undefined): boolean
 
 /** Whether the gateway enforces signed identity: the key setting is set (consoleIdentitySet), or Users' agents are on. */
 export function consoleIdentityEnforced(config: MindStoneConfig | undefined): boolean {
-  return consoleIdentitySet(config) || multiUserOn(config);
+  return consoleIdentitySet(config) || multiUserEnabled(config);
 }
 
 /**
