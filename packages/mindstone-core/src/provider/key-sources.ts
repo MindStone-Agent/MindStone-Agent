@@ -13,6 +13,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
+import { literalConfigValueText } from "./local-models.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
 export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
@@ -229,6 +230,35 @@ export function findRefusedKeySources(
         };
         const name = configValueEnvNames(value).find((entry) => credentialNames.has(entry) || held(entry));
         if (name) found.push({ ...where, reason: { kind: "gateway_credential", name } });
+      }
+    }
+  }
+  return found;
+}
+
+/** A stored literal provider key or header value that holds one of the gateway's own credentials. Never carries the value. */
+export type StoredCredentialCopy = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field">;
+
+/**
+ * The literal provider key and header values in these Pi agent directories
+ * (models.json and auth.json, as the gateway stores them) that hold one of the
+ * gateway's own credentials, by `carriesGatewayCredential` (the gateway passes
+ * it). The runtime policy refuses only the values it describes above, so a
+ * literal stored before is still sent: the doctor reports these.
+ */
+export function findStoredCredentialCopies(agentDirs: string[], carriesGatewayCredential: (value: string) => boolean): StoredCredentialCopy[] {
+  const found: StoredCredentialCopy[] = [];
+  for (const dir of [...new Set(agentDirs.map((entry) => resolve(entry)))]) {
+    const auth = readJsonObject(join(dir, "auth.json"), "auth.json");
+    const models = readJsonObject(join(dir, "models.json"), "models.json");
+    const sources: Array<[StoredCredentialCopy["file"], FieldValue[]]> = [];
+    if (models) sources.push(["models.json", modelsJsonFields(models, () => undefined)]);
+    if (auth) sources.push(["auth.json", authJsonFields(auth)]);
+    for (const [file, fields] of sources) {
+      for (const { providerId, field, value } of fields) {
+        if (typeof value !== "string" || isBangKeySource(value) || configValueEnvNames(value).length > 0) continue;
+        const text = literalConfigValueText(value).trim();
+        if (text && carriesGatewayCredential(text)) found.push({ dir, file, providerId, field });
       }
     }
   }
