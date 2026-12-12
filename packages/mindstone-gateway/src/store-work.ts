@@ -8,8 +8,10 @@
  * Turns hold the store through holdStoreFor (released when their request ends); background jobs through inLiveStore.
  * Default-store work is never held or dropped.
  *
- * The owner's approve route (user-api.ts) writes into a User agent's store without a hold: its writes are ordered before
- * a removal instead, since the removal withdraws every pending proposal under the admin write lock before the folder goes.
+ * The owner's approve route (user-api.ts) writes into a User agent's store without a hold. The memory file and the
+ * decision note are written under the admin write lock, and the index right after it, synchronously, in the same step; a
+ * removal withdraws every pending proposal under that lock before its folder goes, so an approve either finishes all
+ * three writes first or finds the proposal withdrawn.
  * Not covered: a new writer into an agent store that takes neither and isn't ordered that way (a new one must do one of
  * the three), and work that holds the store longer than the removal waits (the removal then answers 202, and the owner's
  * retry or the next start finishes it).
