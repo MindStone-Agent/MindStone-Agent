@@ -98,7 +98,7 @@ const send = await request(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ agentId: "default", text: "please route me later" }),
   },
-  501,
+  503,
 );
 if (send.persisted !== true || !Array.isArray(send.entries) || send.entries.length !== 2) process.exit(1);
 
@@ -124,13 +124,13 @@ if (!Array.isArray(history.entries) || history.entries.length !== 5) process.exi
 if (history.entries[0].text !== "hello webchat") process.exit(1);
 if (history.entries[0].source?.substrate !== "gateway-rest" || history.entries[0].source?.channel !== "webchat") process.exit(1);
 if (history.entries[2].source?.substrate !== "gateway-rest" || history.entries[2].source?.chatType !== "internal") process.exit(1);
-if (history.entries[3].metadata?.event !== "routing_not_implemented" || history.entries[3].source?.substrate !== "gateway-rest") process.exit(1);
+if (history.entries[3].metadata?.event !== "setup_incomplete" || history.entries[3].source?.substrate !== "gateway-rest") process.exit(1);
 if (history.entries[4].metadata?.event !== "abort_requested" || history.entries[4].source?.substrate !== "gateway-rest") process.exit(1);
 
 const limitedHistory = await request("/chat/history?limit=2", undefined, 200);
 if (limitedHistory.sessionKey !== sessionKey) process.exit(1);
 if (!Array.isArray(limitedHistory.entries) || limitedHistory.entries.length !== 2) process.exit(1);
-if (limitedHistory.entries[0].metadata?.event !== "routing_not_implemented") process.exit(1);
+if (limitedHistory.entries[0].metadata?.event !== "setup_incomplete") process.exit(1);
 if (limitedHistory.entries[1].metadata?.event !== "abort_requested") process.exit(1);
 NODE
 

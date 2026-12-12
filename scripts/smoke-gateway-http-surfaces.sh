@@ -97,7 +97,7 @@ await expect(
   Number(process.env.CHAT_STATUS),
   (body) => {
     if (Number(process.env.CHAT_STATUS) === 404) return body.error?.code === "disabled";
-    return body.error?.code === "not_implemented" && body.mindstone?.persisted === true;
+    return body.error?.code === "setup_incomplete" && body.mindstone?.persisted === true;
   },
 );
 await expect(
@@ -110,7 +110,7 @@ await expect(
   Number(process.env.RESPONSES_STATUS),
   (body) => {
     if (Number(process.env.RESPONSES_STATUS) === 404) return body.error?.code === "disabled";
-    return body.error?.code === "not_implemented" && body.mindstone?.persisted === true;
+    return body.error?.code === "setup_incomplete" && body.mindstone?.persisted === true;
   },
 );
 NODE
@@ -118,7 +118,7 @@ NODE
 }
 
 run_case "both disabled" false false 404 404 404
-run_case "chat only" true false 200 501 404
-run_case "responses only" false true 200 404 501
+run_case "chat only" true false 200 503 404
+run_case "responses only" false true 200 404 503
 
 echo "Gateway HTTP surface enablement smoke test passed."
