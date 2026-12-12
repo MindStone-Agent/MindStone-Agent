@@ -22,7 +22,10 @@
 #              still keeps a sensible conversation, with no refusal.
 #   threshold  Sliding window with a 99% ceiling and Pi's reserve at 60,000, so Pi's threshold comes well before the
 #              window's: Pi still never summarizes (#509: in sliding_window mode its threshold compaction is off), and
-#              the first cut keeps the reply's full budget (the last reply's stale usage is replaced).
+#              the first cut keeps the reply's full budget (the last reply's stale usage is replaced). The turn
+#              before the first cut is sized from the stub's count of the request before it, so that cut always comes
+#              after a request large enough for the stale usage to lower the reply's budget, whatever the size of the
+#              system prompt (a fixed run of 5,000-token turns reached that case or not depending on it).
 #   band       The same 99% ceiling with short turns stepping just below it: the reply keeps its full budget (Pi's
 #              4,096 is counted).
 #   ratio2     A provider counting 1.6 times characters / 4: the margin stops at its 1.50 bound (the direct check covers 2.0).
@@ -227,7 +230,21 @@ run dense 30
 for n in 31 32 33; do reply dense "${n}" "$(turn dense "${n}" "" stub/stub-model)"; done
 run sparse 25
 run wide 30
-run threshold 26
+# threshold: 5,000-token turns while the next one stays at or under THRESHOLD_TARGET, then one turn sized to bring
+# the request to THRESHOLD_TARGET, then 5,000-token turns to 26. THRESHOLD_TARGET is 2,000 tokens under the window's
+# 99% ceiling less the reply's 4,096 and Pi's 4,096, so that request isn't cut; the next one is, and the request before
+# it plus one turn is over what leaves the reply its 4,096 (window - 4,096 - 4,096), so a stale usage would cut it.
+THRESHOLD_TARGET="$((WINDOW * 99 / 100 - 4096 - 4096 - 2000))"
+last_prompt() { node -e 'const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((l) => JSON.parse(l)); const i = lines.map((r) => r.scenario).lastIndexOf(process.argv[2]); const t = lines.slice(i + 1).filter((r) => r.kind === "turn").at(-1); process.stdout.write(String(t?.promptTokens ?? 0));' "${STUB_LONG_RECORD}" "$1"; }
+config threshold; mark threshold
+n=0
+while (( n < 24 )); do
+  n=$((n + 1)); reply threshold "${n}" "$(turn threshold "${n}")"
+  (( $(last_prompt threshold) + 5000 > THRESHOLD_TARGET )) && break
+done
+n=$((n + 1)); sized=$(( (THRESHOLD_TARGET - $(last_prompt threshold)) * 4 - 40 )); (( sized < 400 )) && sized=400
+reply threshold "${n}" "$(turn threshold "${n}" "${sized}")"
+while (( n < 26 )); do n=$((n + 1)); reply threshold "${n}" "$(turn threshold "${n}")"; done
 # band: the same 99% ceiling; 22 ordinary turns, then 18 short ones (about 1,000 tokens), so requests step through the
 # last few thousand tokens below the ceiling, where only Pi's 4,096 (counted by the window) leaves the reply its room.
 config band; mark band
@@ -369,7 +386,12 @@ check("wide: the window still keeps a sensible conversation (8 or more turns, re
 check("threshold: Pi's threshold comes before the window's and still doesn't summarize", summaryTurns("threshold").length === 0 && (cuts.threshold ?? []).length > 0, `summaries after turns ${JSON.stringify(summaryTurns("threshold"))}; window cuts ${(cuts.threshold ?? []).length}`);
 check("threshold: every turn answered", allAnswered("threshold", 26) === "", allAnswered("threshold", 26));
 // The first cut lands on a 5,000-token turn added to a conversation near the 99% ceiling: the last reply's usage is
-// stale there, and only the window's count in its place keeps the reply's budget.
+// stale there, and only the window's count in its place keeps the reply's budget. The scenario has to reach that case:
+// the request before the first cut, plus the turn, is over what leaves the reply its 4,096.
+const thresholdTurns = turnsOf("threshold");
+const thresholdFirstCut = (cuts.threshold ?? [])[0]?.n;
+const beforeFirstCut = thresholdFirstCut ? thresholdTurns[thresholdFirstCut - 2] : undefined;
+check("threshold: the first cut follows a request a stale usage would leave short", Boolean(beforeFirstCut) && beforeFirstCut.promptTokens + 5000 > window - 4096 - 4096, `first cut on turn ${thresholdFirstCut ?? "none"}, request before it ${beforeFirstCut?.promptTokens ?? "none"} tokens, needs over ${window - 4096 - 4096 - 5000}`);
 check("threshold: every request leaves the reply its full budget", fullBudget(turnsOf("threshold"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("threshold"), 4096))}`);
 // band: short turns just below the 99% ceiling, where only Pi's 4,096 (counted by the window) keeps the reply's room.
 check("band: every request leaves the reply its full budget", fullBudget(turnsOf("band"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("band"), 4096))}`);

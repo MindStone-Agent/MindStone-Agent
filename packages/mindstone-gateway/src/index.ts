@@ -29,10 +29,11 @@ import {
   withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
+import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
-import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
 import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
@@ -62,7 +63,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
-import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
@@ -351,6 +352,7 @@ import {
   stripActionProposalsDeep,
   CONNECTOR_APPROVALS_NOTE,
   CONSOLE_APPROVALS_NOTE,
+  STOPPED_PROPOSAL_NOTE,
   TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
@@ -588,6 +590,8 @@ export type ReplyStreamStatus = "reply_held";
 
 /** The line sent with "reply_held" (#416 PM ruling), and how long a hold lasts before it is sent. */
 export const REPLY_HELD_STATUS_TEXT = "Still writing…\n";
+/** The same status while what is held is proposal text: the reply isn't finished, a proposal is still coming. */
+export const REPLY_HELD_PROPOSAL_STATUS_TEXT = "Writing a proposal for your approval…\n";
 export const REPLY_HELD_STATUS_AFTER_MS = 1_000;
 
 /**
@@ -4821,7 +4825,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const credentialConfigPath = resolveConfigPath(process.env, paths);
     const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
+    // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
+    // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
+    let mcpStoredSecretRefusals: string[] = [];
+    try {
+      mcpStoredSecretRefusals = readMcpRegistry(paths).servers
+        .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
+        .filter((server) => {
+          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths);
+          return "error" in read && read.reason === "host_only";
+        })
+        .map((server) => server.id);
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -6014,38 +6032,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: 'send { "secret": "<stored secret name>" }; the key itself is never sent here' }, { reason: "invalid", provider: providerId });
         return;
       }
-      const refuseHostCredential = () =>
-        refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: providerId });
       const refuseConnectorToken = () =>
         refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: providerId });
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token file).
+      const read = readProviderSecret(secret, loaded.config, configPath, paths);
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
       }
+      const value = read.value;
       const connectorFiles = connectorTokenFiles(loaded.config, configPath, paths);
-      if (connectorFiles.all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseConnectorToken();
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: refused below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
       // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
       // (The runtime looks for this in any provider's key that speaks Anthropic's API, so it is refused for all.)
       if (value.includes("sk-ant-oat")) {
-        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }, { reason: "oauth_token", provider: providerId });
+        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; store an Anthropic API key instead" }, { reason: "oauth_token", provider: providerId });
         return;
       }
       // A copy of a connector's token under another name is still that connector's token.
@@ -6062,14 +6063,32 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // Pi resolves auth.json keys as templates ("!cmd" runs a command,
       // "$VAR" reads the environment), so the key is stored escaped (#80).
+      // A Claude subscription sign-in (#497) may be replaced by an Anthropic key, after every check above
+      // and in the same single locked write; no other provider's sign-in, and never a removal.
+      // A sign-in token Pi was using before this key (from the environment, or stored as the key) is read
+      // here only to word the answer and the audit; the write below doesn't depend on it.
+      const signInTokenBefore = providerId === "anthropic" && (() => {
+        const before = readPiAuth(`${agentDir}/auth.json`);
+        return !before.error && hostedAuthSummary(Object.hasOwn(before.data, providerId) ? before.data[providerId] : undefined, info.env) === "signed in (OAuth)";
+      })();
       let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
       try {
-        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value));
+        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value), undefined, undefined, { replaceSignIn: providerId === "anthropic" });
       } catch {
         failed();
         return;
       }
       if (answered(change)) return;
+      if (change === "replaced_sign_in") {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
+      if (signInTokenBefore) {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic sign-in token replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_key_stored", provider: providerId, keySource: `secret:${secret}` });
       sendJson(res, 200, { ok: true, providerId, auth: "stored key" });
     });
@@ -6587,30 +6606,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const refuseHostCredential = () =>
       refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: presetId });
     if (parsed.secret) {
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, parsed.secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => sameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token).
+      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths);
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;
       }
-      // A connector's token belongs to that connector, not to a model provider.
-      if (connectorTokenFiles(loaded.config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: presetId });
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: handled below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${parsed.secret}; store it with POST /admin/secrets/${parsed.secret} first` }, { reason: "no_secret", provider: presetId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
+      const value = read.value;
       // Pi reads apiKey as a template ("!cmd" runs a command, "$VAR" reads the
       // environment), so the stored value is escaped to stay a literal key.
       apiKey = literalConfigValue(value);
@@ -6657,8 +6660,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       models = probe.models.slice(0, 500).map((model) => model.id);
       // A local Ollama lists its embedding models too; they aren't chat models
       // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
-      if (presetId === "ollama") {
-        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
+      // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
+      // that answers 401 or 403 is asked once more, with the key that just listed the models.
+      if (presetId === "ollama" || presetId === "ollama-cloud") {
+        const cloudKey = presetId === "ollama-cloud" ? probeKey : undefined;
+        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
         models = chat.ids;
         notChatModels = chat.dropped;
         visionModels = new Set(chat.vision);
@@ -7697,7 +7703,7 @@ const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["
 
 /**
  * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
- * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, carriesGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
  * never a value.
  */
@@ -7716,7 +7722,7 @@ function connectorCredentialProblem(
     if (/Env$/.test(key)) {
       if (gatewayEnvs.includes(value)) return "a gateway credential";
       const held = process.env[value]?.trim();
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     } else if (/File$/.test(key)) {
       const file = resolveConnectorSecretPath(value, paths);
       if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
@@ -7726,7 +7732,7 @@ function connectorCredentialProblem(
       } catch {
         // Missing: the connector reports it as unresolved.
       }
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     }
   }
   const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
@@ -7748,9 +7754,10 @@ const TEAMS_TEST_LIMIT = 5;
 const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
- * A stored secret for a model provider, with the guards every provider key
- * gets: a regular file (not a link), not a gateway credential, and not a
- * connector's token.
+ * A stored secret for a model provider, an MCP server or the web search key,
+ * with the guards every such read gets: a regular file (not a link), not a
+ * gateway credential (its file, or a value carrying one), and not a connector's
+ * token file. Every route that reads a stored secret as a key goes through it.
  */
 function readProviderSecret(
   name: string,
@@ -7759,7 +7766,7 @@ function readProviderSecret(
   paths: MindStoneRuntimePaths,
 ): { value: string; path: string } | { status: number; error: string; reason: string } {
   const secretPath = resolvePath(`${paths.dataDir}/secrets`, name);
-  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {
+  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   if (connectorTokenFiles(config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
@@ -7772,7 +7779,7 @@ function readProviderSecret(
     // Missing: handled below.
   }
   if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
-  if (holdsGatewayCredential(value, config, configPath)) {
+  if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   return { value, path: secretPath };
@@ -8700,9 +8707,22 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
   const credential = entry as { type?: unknown; key?: unknown } | undefined;
   if (credential?.type === "oauth") return "signed in (OAuth)";
   if (credential?.type === "api_key") {
-    const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
-    return reference ? `env: ${reference[1]}` : "stored key";
+    // A Claude sign-in token stored as the Anthropic key (#497), or a reference to one: shown as the sign-in it is.
+    if (env === "ANTHROPIC_API_KEY" && typeof credential.key === "string" && apiKeyIsSignInToken(credential.key)) return "signed in (OAuth)";
+    // An Anthropic key that resolves to nothing here (empty, or naming an unset variable): Pi then reads the
+    // environment as if nothing were stored, so the checks below say what it uses.
+    if (!(env === "ANTHROPIC_API_KEY" && !storedKeyResolves(credential.key, process.env, (credential as { env?: unknown }).env))) {
+      const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
+      return reference ? `env: ${reference[1]}` : "stored key";
+    }
+  } else if (credential && typeof credential === "object") {
+    // An entry of any other type: Pi uses no credential for it (and never the environment), so nothing is shown.
+    return null;
   }
+  // With nothing stored, Pi reads ANTHROPIC_AUTH_TOKEN (as a Bearer header), then ANTHROPIC_OAUTH_TOKEN, ahead of
+  // ANTHROPIC_API_KEY (#497): shown as what Pi uses, the sign-in token as a sign-in, so the Console warns.
+  if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";
+  if (env === "ANTHROPIC_API_KEY" && anthropicSignInTokenInEnv()) return "signed in (OAuth)";
   if (process.env[env]) return `env: ${env}`;
   return null;
 }
@@ -9930,13 +9950,40 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
-    const failStream = (failure?: unknown): void => {
-      if (!shown.shown && modelCallFailed(failure)) {
+    // When this turn began: an approval this session recorded since then is this turn's (failStream's note).
+    const turnStartedAt = new Date().toISOString();
+    const recordedApprovalThisTurn = (): boolean => {
+      try {
+        return new ApprovalStore().pending().some((action) => action.sessionKey === sessionKey && (action.createdAt ?? "") >= turnStartedAt);
+      } catch {
+        // Unreadable: never claim that nothing was put up.
+        return true;
+      }
+    };
+    // `stored`: the stored reply, when the route ran the proposal discipline on it (it finished, but its last
+    // model call broke off); undefined when nothing stored the reply.
+    const failStream = (failure?: unknown, stored?: string): void => {
+      const heldProposal = shown.heldProposalText;
+      let wrote = shown.shown !== "";
+      if (heldProposal && stored !== undefined) {
+        // Proposal text was held back, and the stored reply decided it (recorded, or refused): what it decided is
+        // shown with it, never "nothing was put up" when something was.
+        const rest = shown.finish(stored);
+        live!.write(rest);
+        wrote ||= rest !== "";
+      } else if (heldProposal && !recordedApprovalThisTurn()) {
+        // Nothing stored the reply (the turn was aborted, or failed after streaming), so its proposal wasn't put up
+        // for approval: said, not left unsaid. Not when this turn recorded an approval before it failed (a fault
+        // after the discipline ran): the line would be false there.
+        live!.write(`${wrote ? "\n\n" : ""}${STOPPED_PROPOSAL_NOTE}`);
+        wrote = true;
+      }
+      if (!wrote && modelCallFailed(failure)) {
         // Nothing was shown and the model never answered (#147): the line says so, to the owner with what the provider said.
         live!.write(`[The model did not answer: ${audience === "owner" ? routingFailureMessage(failure, audience) : "its provider returned an error"}]`);
       } else {
         // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
-        live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+        live!.write(`${wrote ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
       }
       live!.end();
     };
@@ -9959,7 +10006,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // model had finished are in the session already; only what was shown of the model call that was
     // cut is added to it, and the filter knows which part of the shown text that is.
     // Trimmed as the shown text is (assistantPartText): a leading code indent the client showed stays (#416 review).
-    const stoppedShown = (): string => (clientGone && live ? assistantPartText(shown.shown) : "");
+    // A stopped reply that held proposal text back ends with STOPPED_PROPOSAL_NOTE: nothing in it is put up for
+    // approval (the discipline never runs on a stopped reply), and it says so rather than ending mid-sentence.
+    const stoppedShown = (): string => {
+      if (!clientGone || !live) return "";
+      const text = assistantPartText(shown.shown);
+      // Not when this turn recorded an approval before it stopped (a fault after the discipline ran): the note would be false.
+      return shown.heldProposalText && !recordedApprovalThisTurn() ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;
+    };
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
       if (!text) return;
@@ -10011,13 +10065,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   endedOnFailure = false;
                   const more = shown.push(event.text);
                   live.write(more);
-                  if (more || !shown.holding) stopHeld();
-                  else if (!heldTimer && !heldSaid) {
+                  // Held: the read holds (#416), or the line being written hides proposal text. A hold is timed
+                  // from the end of the push that left the stream held, also when that push showed text first.
+                  const held = shown.holding || shown.holdingProposalLine;
+                  if (more || !held) stopHeld();
+                  if (held && !heldTimer && !heldSaid) {
                     heldTimer = setTimeout(() => {
                       heldTimer = undefined;
-                      if (!shown.holding || clientGone || res.writableEnded) return;
+                      if (!(shown.holding || shown.holdingProposalLine) || clientGone || res.writableEnded) return;
                       heldSaid = true;
-                      live.status("reply_held", REPLY_HELD_STATUS_TEXT);
+                      live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);
                     }, REPLY_HELD_STATUS_AFTER_MS);
                     heldTimer.unref?.();
                   }
@@ -10059,7 +10116,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
       // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
-      failStream(routed.status === 200 ? undefined : routed.body);
+      failStream(routed.status === 200 ? undefined : routed.body, routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : undefined);
       return;
     }
     if (live && routed.routed && routed.status === 200) {
@@ -10844,6 +10901,44 @@ export async function stopConfiguredConnectors(): Promise<void> {
   runningConnectors.clear();
 }
 
+/**
+ * Whether resolving a provider's key or headers would run a command: a `!` value
+ * (allowed only by MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES) for its key or a header in
+ * models.json, or its stored key in auth.json. Pi runs those synchronously.
+ */
+async function providerKeyRunsCommand(agentDir: string, providerId: string): Promise<boolean> {
+  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as (IsolatedProviderConfigShape | undefined);
+  const values: unknown[] = [provider?.apiKey, ...Object.values(provider?.headers ?? {})];
+  for (const model of Array.isArray(provider?.models) ? provider.models : []) values.push(...Object.values((model as { headers?: Record<string, unknown> })?.headers ?? {}));
+  for (const override of Object.values(provider?.modelOverrides ?? {})) values.push(...Object.values((override as { headers?: Record<string, unknown> } | undefined)?.headers ?? {}));
+  const stored = await piProviderCredential(agentDir, providerId);
+  if (stored?.type === "api_key") values.push(stored.key);
+  return values.some((value) => typeof value === "string" && value.startsWith("!"));
+}
+type IsolatedProviderConfigShape = { apiKey?: unknown; headers?: Record<string, unknown>; models?: unknown[]; modelOverrides?: Record<string, unknown> };
+
+/** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */
+async function recordOllamaCapabilitiesAtStart(): Promise<void> {
+  try {
+    const paths = runtimePathsFromEnv();
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) return;
+    const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+    await recordMissingOllamaCapabilities({
+      agentDir,
+      isLocalHost,
+      providerApiKey: (providerId) => new PiMindStoneProvider({ agentDir }).providerApiKey(providerId),
+      keyRunsCommand: (providerId) => providerKeyRunsCommand(agentDir, providerId),
+      carriesGatewayCredential: (value) => carriesGatewayCredential(value, loaded.config, configPath),
+      writeLock: withAdminWriteLock,
+      log: (line) => console.log(line),
+    });
+  } catch {
+    // Never fails the gateway: the models keep what was stored, and the next start asks again.
+  }
+}
+
 export async function startGateway(options: GatewayOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const host = options.host ?? process.env.MINDSTONE_AGENT_GATEWAY_HOST ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT ?? "19789");
@@ -10900,6 +10995,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  // Which Ollama models read images, for models registered without that answer (#296, #498). In the
+  // background: it never holds the gateway's start or a request.
+  void recordOllamaCapabilitiesAtStart();
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

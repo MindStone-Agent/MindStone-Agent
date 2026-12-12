@@ -38,6 +38,24 @@ export const SKILL_REFUSED_NOTE_START = "(The skill proposal wasn't saved, and n
 export const NETWORK_DROPPED_NOTE_START = "(The network proposal wasn't saved: ";
 export const NETWORK_REFUSED_NOTE_START = "(The network proposal wasn't saved, and nothing was put up for approval: ";
 
+/**
+ * A streamed reply stopped (Stop, a closed tab, a dropped connection, or an abort) while it had proposal text:
+ * nothing in a stopped reply is put up for approval, and the reply says so instead of ending where the shown text
+ * stopped. A reply whose last model call broke off, after the turn finished, is decided as usual instead.
+ */
+export const STOPPED_PROPOSAL_NOTE = "(The reply was stopped, so its proposal wasn't put up for approval.)";
+
+/**
+ * A skill or persona proposal block in a reply on a chat that can't propose that kind (a non-owner's chat can
+ * propose neither; an owner's App Engine run can propose a skill, not a persona): the block is taken out and
+ * nothing is recorded for it, and the reply says so, per kind refused. Worded for the chat, not the person, so it
+ * stays true if more people may propose later. Not "nothing was put up": a memory proposal in the same reply is
+ * still recorded.
+ */
+export const SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill proposals can't be made from this chat, so the skill wasn't put up for approval.)";
+export const PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Persona proposals can't be made from this chat, so the persona wasn't put up for approval.)";
+export const PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill and persona proposals can't be made from this chat, so neither was put up for approval.)";
+
 /** A separate skill proposal dropped because the persona brings a skill with the same id. */
 export const SKILL_CLASH_NOTE = "(The separate skill proposal wasn't saved: the persona brings a skill with the same id, on its own card.)";
 export const SKILL_CLASH_EXTRA_NOTE = "(The separate skill proposal wasn't saved: the persona brings a skill with the same id, on its own card. The other skill block(s) in this reply weren't saved either: one skill proposal per reply is read.)";
@@ -73,7 +91,7 @@ export const GATEWAY_NOTE_PATTERNS: readonly RegExp[] = COUNT_TEMPLATES.map((tem
  */
 export const CLASSIFICATION_ROUTE_NOTE_START = "(This conversation holds ";
 
-const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE];
+const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE, STOPPED_PROPOSAL_NOTE, SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE];
 
 /**
  * The notes whose reason is free text: the fixed start, then anything, then
