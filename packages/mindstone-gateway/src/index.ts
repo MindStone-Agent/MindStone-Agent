@@ -163,6 +163,7 @@ export {
   type PiSessionResumeCapOptions,
   type PiSessionResumeCapStats,
 } from "./pi-session-resume-cap.js";
+export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds, type PiSessionTreeRepairStats } from "./pi-session-tree-repair.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";

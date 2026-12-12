@@ -166,6 +166,8 @@
     "smoke:window-counting": "./scripts/smoke-window-counting.sh",
     "smoke:window-counting-mutation": "./scripts/smoke-window-counting-mutation.sh",
     "smoke:pi-compaction-settings-mutation": "./scripts/smoke-pi-compaction-settings-mutation.sh",
+    "smoke:pi-session-ids": "./scripts/smoke-pi-session-ids.sh",
+    "smoke:pi-session-ids-mutation": "./scripts/smoke-pi-session-ids-mutation.sh",
     "smoke:pi-session-live": "./scripts/smoke-pi-session-live.sh",
     "smoke:pi-session-tools": "./scripts/smoke-pi-session-tools.sh",
     "smoke:shell-tools": "./scripts/smoke-shell-tools.sh",
