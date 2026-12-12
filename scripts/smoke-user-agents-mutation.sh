@@ -158,6 +158,7 @@ I3 a version 2 model not checked|packages/mindstone-core/src/paths/agent.ts|    
 I4 a version 2 Ranked Recall not checked|packages/mindstone-core/src/paths/agent.ts|      if (typeof entry.rankedRecall !== "boolean") return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
 EOT
 killed=0
+ran=0
 survived=()
 broken=()
 wrong=()
@@ -165,6 +166,7 @@ while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
   if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
@@ -203,6 +205,8 @@ PY
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
