@@ -122,6 +122,8 @@ write_config_if_missing() {
     echo "Could not write ${tmp}" >&2
     return 1
   fi
+  # Flushed to disk before it takes the name (best effort: the link below already makes the file appear whole).
+  node -e 'const fs = require("node:fs"); const fd = fs.openSync(process.argv[1], "r+"); fs.fsyncSync(fd); fs.closeSync(fd);' "${tmp}" 2>/dev/null || true
   if ! ln "${tmp}" "${CONFIG_PATH}" 2>/dev/null; then
     if ! config_exists; then
       # No hard links on this filesystem: fall back to a rename that refuses to overwrite,
