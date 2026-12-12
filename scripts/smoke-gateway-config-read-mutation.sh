@@ -4,7 +4,7 @@
 # an error here, never a kill. Run it alone: it rewrites source files for a moment and puts every one back (checked by
 # checksum) when it ends, however it ends. ONLY=<regex of ids> runs just those.
 #   R1 the last config that loaded isn't kept (core)          R1g the gateway reads the file without keeping the last
-#   R2 the service-token check reads "no config" as no auth   R2w the same for WebSocket upgrades
+#   R2 the service-token check without its first-start 503     R2w the same for WebSocket upgrades
 #   R3 the CLI's config writer writes in place                R3a the atomic writer writes in place (the admin API's)
 #   R4 a config that parses to a non-object counts as loaded  R5 the provider key source policy drops the last config
 #   R6 the gateway doesn't say when the file stops loading   R7 one gateway read goes around the last-good reader

@@ -2508,7 +2508,7 @@ function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean 
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const loadedConfig = readGatewayConfigFile(configPath);
-  // No config has loaded yet: refused, never read as "no auth configured".
+  // No config has loaded yet: refused (503) until one does.
   if (!loadedConfig.config) {
     sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
     return false;
@@ -4097,7 +4097,7 @@ function authorizeGatewayUpgrade(req: IncomingMessage, socket: Socket): boolean 
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const loadedConfig = readGatewayConfigFile(configPath);
-  // No config has loaded yet: refused, never read as "no auth configured".
+  // No config has loaded yet: refused (503) until one does.
   if (!loadedConfig.config) {
     rejectWebSocket(socket, 503, "the gateway's config file doesn't load");
     return false;
