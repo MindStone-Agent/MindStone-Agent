@@ -153,6 +153,8 @@ export const MAX_PENDING_COMPONENTS = 6;
 
 /** Size limits for a proposed skill, so a reply can't park megabytes in the approvals store. */
 export const SKILL_PROPOSAL_LIMITS = { text: 2_000, list: 12, instructions: 16_000 } as const;
+/** The most instructions an admin's draft takes through the admin API (#403): more than a chat proposal's. */
+export const SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX = 64_000;
 
 export type ProposedAction = {
   id: string;
@@ -477,7 +479,7 @@ function hasUnsafeText(value: unknown): boolean {
 }
 
 /** A proposed skill (#104), or undefined when any field is missing, malformed or too large. */
-export function parseSkillProposal(parsed: unknown): SkillInstallPayload | undefined {
+export function parseSkillProposal(parsed: unknown, options: { instructionsMax?: number } = {}): SkillInstallPayload | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   const record = parsed as Record<string, unknown>;
   // Nothing that acts on a terminal, reorders or hides text in any field
@@ -496,7 +498,7 @@ export function parseSkillProposal(parsed: unknown): SkillInstallPayload | undef
   const whenToUse = boundedList(record.whenToUse);
   const outputs = boundedList(record.outputs);
   const safetyNotes = boundedList(record.safetyNotes);
-  const instructions = record.instructions === undefined ? undefined : boundedText(record.instructions, SKILL_PROPOSAL_LIMITS.instructions);
+  const instructions = record.instructions === undefined ? undefined : boundedText(record.instructions, options.instructionsMax ?? SKILL_PROPOSAL_LIMITS.instructions);
   if (!id || !label || !description || !whenToUse || !outputs || !safetyNotes) return undefined;
   if (record.goal !== undefined && goal === undefined) return undefined;
   if (record.instructions !== undefined && instructions === undefined) return undefined;

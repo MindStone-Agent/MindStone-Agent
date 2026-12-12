@@ -52,6 +52,7 @@ import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
 import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -448,6 +449,11 @@ import {
   loadMindStoneSkill,
   loadMindStoneSkillArtifact,
   parseSkillProposal,
+  SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX,
+  SKILL_FILES_LIMITS,
+  SKILL_FILES_SANDBOX_ROOT,
+  decodeSkillFilesUpload,
+  type SkillFileEntry,
   buildMindStoneSkillsPrompt,
   skillsLoadOnDemand,
   skillDraftsDir,
@@ -1244,7 +1250,22 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
     // The stack's egress proxy (#220), present when the gateway writes its allow-list.
     ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
+    // Installed skills' files (#403), read-only at /skills, when the gateway mirrors them.
+    ...(env.MINDSTONE_SKILL_FILES_DIR ? { skillFiles: true } : {}),
   };
+}
+
+/**
+ * Where a turn's skill_load may point at skills' files (#403): the sandbox's /skills, on an owner's turn
+ * in sandbox mode, with the mirror configured, and a sandbox tool that can read (read or bash). Only a
+ * version the mirror holds now is pointed at (isPublished).
+ */
+export function skillFilesAccessForTurn(config: MindStoneConfig | undefined, audience: RouteAudience, env: NodeJS.ProcessEnv = process.env): { root?: string; isPublished?: (id: string, fingerprint: string) => boolean } {
+  if (audience !== "owner" || config?.sandbox?.enabled !== true || !env.MINDSTONE_SKILL_FILES_DIR) return {};
+  const tools = gatewaySandboxOptions(config, env).tools;
+  if (!tools.includes("read") && !tools.includes("bash")) return {};
+  const sync = activeSkillFilesSync;
+  return { root: SKILL_FILES_SANDBOX_ROOT, isPublished: (id, fingerprint) => sync?.isPublished(id, fingerprint) === true };
 }
 
 export function piSessionRunnerOptions(
@@ -3273,7 +3294,7 @@ async function runConfiguredRouteUncounted(input: {
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
       }),
       // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
-      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills, files: skillFilesAccessForTurn(input.config, input.audience) }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -4910,6 +4931,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
       ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
+      // A skill with files (#403): how many and their bytes; GET /admin/skills/<id> has the manifest.
+      ...(skill.fileCount ? { fileCount: skill.fileCount, fileBytes: skill.fileBytes } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
     sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
@@ -5326,7 +5349,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "POST" && url.pathname === "/admin/skills/drafts") {
     // Build a skill draft (#104): from a built-in, or from scratch with an id,
     // label, description and goal. A draft does nothing until it is installed.
-    const body = await readAdminBody(req, res);
+    // A skill with files (#403) sends them as `files: [{ path, contentBase64, sha256? }]`, in a body of up
+    // to 12 MiB; without `files` the body keeps the admin API's 256 KB. Absent `files` on a from-scratch
+    // draft carries forward the files of the skill it replaces; `files: []` means none.
+    const body = await readSkillDraftBody(req, res);
     if (!body) return;
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
     const fromBuiltin = typeof body.fromBuiltin === "string" && body.fromBuiltin ? body.fromBuiltin : undefined;
@@ -5362,11 +5388,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     } else {
-      const skill = parseSkillProposal(body);
+      // An admin's draft takes longer instructions than a chat proposal (#403: SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX).
+      const skill = parseSkillProposal(body, { instructionsMax: SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX });
       if (!skill) {
         sendJson(res, 400, {
           ok: false,
-          error: "a skill needs an id (lowercase letters, digits, hyphens), a one-line label and a one-line description; goal, whenToUse, outputs, safetyNotes and instructions are optional and bounded; no field may hold control, hidden or direction characters (soft hyphens, zero-width spaces, direction marks)",
+          error: `a skill needs an id (lowercase letters, digits, hyphens), a one-line label and a one-line description; goal, whenToUse, outputs, safetyNotes and instructions are optional and bounded (instructions at most ${SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX} characters); no field may hold control, hidden or direction characters (soft hyphens, zero-width spaces, direction marks)`,
         });
         return;
       }
@@ -5384,13 +5411,29 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     }
+    // The files, decoded and checked before the lock (core skills/files.ts, the one guard).
+    let files: SkillFileEntry[] | undefined;
+    if (body.files !== undefined) {
+      const decoded = decodeSkillFilesUpload(body.files);
+      if (!decoded.ok) {
+        refuse(400, { error: publicSkillText(decoded.error, skillsDir), code: "invalid_files", ...(decoded.path !== undefined ? { path: publicSkillText(decoded.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+        return;
+      }
+      files = decoded.entries;
+    }
     await withAdminWriteLock(() => {
-      const result = buildMindStoneSkillDraft(draftInput);
+      const result = buildMindStoneSkillDraft({ ...draftInput, ...(files !== undefined ? { files } : {}) });
       if (!result.ok) {
+        if (result.code === "invalid_files") {
+          refuse(400, { error: publicSkillText(result.error, skillsDir), code: "invalid_files", ...(result.path !== undefined ? { path: publicSkillText(result.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+          return;
+        }
         refuse(409, { error: publicSkillText(result.error, skillsDir) }, { reason: "skill_draft", skill: draftInput.id ?? fromBuiltin });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin });
+      const fileCount = result.artifact.files?.length ?? 0;
+      const fileBytes = (result.artifact.files ?? []).reduce((sum, entry) => sum + entry.size, 0);
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin, ...(fileCount ? { fileCount, fileBytes } : {}) });
       sendJson(res, 200, { ok: true, skill: { ...result.artifact, source: "draft" } });
     });
     return;
@@ -5429,16 +5472,24 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
-      if (!result.ok) {
-        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422.
-        const exists = /already installed/.test(result.error);
-        const missing = !existsSync(join(skillDraftsDir(skillsDir), id, "skill.json"));
-        const [status, code] = exists ? [409, "skill_exists"] : missing ? [404, "not_found"] : [422, "invalid_skill"];
-        refuse(status, { error: publicSkillText(result.error, skillsDir), code }, { reason: code, skill: id });
+      let result: ReturnType<typeof installMindStoneSkill>;
+      try {
+        result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `skill "${id}" could not be installed; check the skills directory on the gateway host`, code: "install_failed" }, { reason: "install_failed", skill: id });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
+      if (!result.ok) {
+        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422. A
+        // draft whose files don't match its manifest, or break the rules (#403): 422 invalid_files.
+        const status = result.code === "skill_exists" ? 409 : result.code === "not_found" ? 404 : 422;
+        refuse(status, { error: publicSkillText(result.error, skillsDir), code: result.code, ...(result.path !== undefined ? { path: result.path.slice(0, 100) } : {}) }, { reason: result.code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id, ...(result.fileCount ? { fileCount: result.fileCount, fileBytes: result.fileBytes } : {}) });
+      // Its files reach the sandbox's /skills before the answer does.
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
     });
     return;
@@ -5473,6 +5524,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: enable ? "skill_enabled" : "skill_disabled", skill: id, ...(result.changed ? {} : { unchanged: true }) });
+      // A disabled skill's files leave the sandbox's /skills; enabled, they come back (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id, disabled: result.disabled });
     });
     return;
@@ -5502,6 +5555,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_uninstalled", skill: id });
+      // Its files leave the sandbox's /skills too (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id });
     });
     return;
@@ -8163,6 +8218,18 @@ function readLogTail(path: string, count: number): string[] | undefined {
 /** The running gateway's egress allow-list sync (#220), so an approved domain is written at once. */
 let activeEgressSync: EgressAllowSync | undefined;
 
+/** The running gateway's skill-files mirror for the sandbox (#403), so an admin's install shows at once. */
+let activeSkillFilesSync: SkillFilesSync | undefined;
+
+/** Bring the sandbox's /skills up to date after an admin change (#403). Never fails the request around it. */
+function syncSkillFilesNow(): void {
+  try {
+    activeSkillFilesSync?.syncNow();
+  } catch {
+    // syncNow logs its own failures; the next tick tries again.
+  }
+}
+
 /** /admin/approvals/<id> and /admin/approvals/<id>/(approve|reject): ids are UUIDs, or a unique prefix of at least 8. */
 const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|reject))?$/;
 
@@ -8760,6 +8827,48 @@ async function readKbSourceBody(req: IncomingMessage, res: ServerResponse): Prom
     new TextDecoder("utf-8", { fatal: true }).decode(raw);
   } catch {
     sendJson(res, 400, { ok: false, error: "This file is not plain text (it is not valid UTF-8), so it was not added.", code: "not_text" });
+    return undefined;
+  }
+  return record;
+}
+
+/**
+ * The body of POST /admin/skills/drafts (#403). A draft with files is one JSON object of up to
+ * SKILL_FILES_LIMITS.maxRequestBytes (the files as base64); a longer body is refused (413
+ * request_too_large) as soon as its declared length or the bytes read pass that, and nothing past the
+ * limit is kept. A body without `files` keeps the admin API's 256 KB.
+ */
+async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined> {
+  let raw: Buffer | "too_large";
+  try {
+    raw = await readBodyCapped(req, SKILL_FILES_LIMITS.maxRequestBytes);
+  } catch {
+    return undefined;
+  }
+  if (raw === "too_large") {
+    // The rest of the upload is read and dropped for a moment, so the answer reaches the sender, then the connection goes.
+    req.on("data", () => undefined);
+    req.resume();
+    setTimeout(() => req.destroy(), 2000).unref();
+    sendJson(res, 413, { ok: false, error: `This skill is too large to send: a draft with files is at most ${Math.round(SKILL_FILES_LIMITS.maxRequestBytes / 1024 / 1024)} MiB as JSON (its files at most ${Math.round(SKILL_FILES_LIMITS.maxTotalBytes / 1024 / 1024)} MiB).`, code: "request_too_large" }, { connection: "close" });
+    return undefined;
+  }
+  let body: unknown;
+  try {
+    const text = raw.toString("utf-8");
+    body = text.trim().length > 0 ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
+  } catch {
+    // Never the parser's own message: it quotes a piece of the body back.
+    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    return undefined;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    return undefined;
+  }
+  const record = body as Record<string, unknown>;
+  if (record.files === undefined && raw.byteLength > 256 * 1024) {
+    sendJson(res, 400, { ok: false, error: "request body too large" });
     return undefined;
   }
   return record;
@@ -10905,6 +11014,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Installed skills' files for the sandbox (#403): mirrored into the folder the sandbox mounts read-only at /skills.
+  const skillFilesDir = process.env.MINDSTONE_SKILL_FILES_DIR;
+  const skillFilesSync = skillFilesDir ? startSkillFilesSync({ dir: skillFilesDir, load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir }) : undefined;
+  activeSkillFilesSync = skillFilesSync;
   // Release checks (#322): read-only, off with updates.check false.
   const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
   // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
@@ -10922,6 +11035,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
+    skillFilesSync?.stop();
+    if (activeSkillFilesSync === skillFilesSync) activeSkillFilesSync = undefined;
   });
   queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the

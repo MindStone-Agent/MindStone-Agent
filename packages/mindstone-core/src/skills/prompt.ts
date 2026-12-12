@@ -120,17 +120,60 @@ export function resolveTurnMindStoneSkills(skillsDir: string, only?: string[]): 
   };
 }
 
+/** At most this many of a skill's file paths are named in its note (#403); past it, its top-level folders with counts. */
+export const SKILL_FILES_NOTE_MAX_PATHS = 30;
+
+/**
+ * Where a skill's files are for this render (#403). `available` with a `root`: the sandbox has them at
+ * `<root>/<id>/` now (the gateway's mirror published this very version). Otherwise the agent is told
+ * they exist but this turn can't read them.
+ */
+export type SkillFilesRender = { root?: string; available: boolean };
+
+/** The note at the top of a skill with files: where they are (or that this turn has none), and what is there. */
+function skillFilesNote(artifact: MindStoneSkillArtifact, files: SkillFilesRender | undefined): string | undefined {
+  const manifest = artifact.files ?? [];
+  if (manifest.length === 0) return undefined;
+  const count = `${manifest.length} file${manifest.length === 1 ? "" : "s"}`;
+  if (!files?.available || !files.root) {
+    return `[This skill has ${count}, which only the sandbox has; this turn has none, so don't try to read them.]`;
+  }
+  const dir = `${files.root}/${artifact.id}/`;
+  const top = new Map<string, number>();
+  for (const entry of manifest) {
+    const slash = entry.path.indexOf("/");
+    const key = slash === -1 ? entry.path : `${entry.path.slice(0, slash)}/`;
+    top.set(key, (top.get(key) ?? 0) + 1);
+  }
+  const folders = [...top.keys()].filter((key) => key.endsWith("/"));
+  const listing = manifest.length <= SKILL_FILES_NOTE_MAX_PATHS
+    ? `Files: ${manifest.map((entry) => entry.path).join(", ")}.`
+    : `Top level: ${[...top.entries()].map(([key, n]) => (key.endsWith("/") ? `${key} (${n} files)` : key)).join(", ")}.`;
+  return [
+    `[This skill's files are in the sandbox, read-only, at ${dir}: SKILL.md and ${count}${folders.length ? ` (folders: ${folders.join(", ")})` : ""}.`,
+    `Paths in its instructions are relative to ${dir}. Read them with read or bash; run scripts with their interpreter (python3 ${dir}scripts/x.py, bash ..., node ...), since they have no exec bit; write output in your working folder, never under ${files.root}.`,
+    `${listing}]`,
+  ].join(" ");
+}
+
 /**
  * One installed skill as the agent reads it: every reviewed field, then
  * SKILL.md. A SKILL.md that is only the outline generated from those fields
  * is shown once, not twice. `maxChars` cuts the text inside the wrapper (the
  * wrapper itself always closes), with a line that says so.
+ *
+ * A skill with files (#403) gets a note at the very top, before the fields,
+ * so a cut can never remove it: where its files are in the sandbox, or that
+ * this turn has none. When its files are available and its text is cut, the
+ * cut line names the line of SKILL.md to read on from in the sandbox. A
+ * text-only skill renders exactly as before.
  */
-export function renderMindStoneSkillForPrompt(artifact: MindStoneSkillArtifact, skillMarkdown: string, options: { maxChars?: number } = {}): string {
+export function renderMindStoneSkillForPrompt(artifact: MindStoneSkillArtifact, skillMarkdown: string, options: { maxChars?: number; files?: SkillFilesRender } = {}): string {
   const list = (title: string, items?: string[]) => (items && items.length ? [`${title}:`, ...items.map((item) => `- ${item}`)] : []);
   const body = skillMarkdown.trim();
-  const fields = body === skillOutlineMarkdown(artifact).trim()
-    ? [body]
+  const note = skillFilesNote(artifact, options.files);
+  const head = body === skillOutlineMarkdown(artifact).trim()
+    ? []
     : [
         `Label: ${artifact.label}`,
         `Description: ${artifact.description}`,
@@ -139,11 +182,21 @@ export function renderMindStoneSkillForPrompt(artifact: MindStoneSkillArtifact, 
         ...list("Outputs", artifact.outputs),
         ...list("Safety notes", artifact.safetyNotes),
         "Instructions (SKILL.md):",
-        body,
       ];
+  const fields = [...(note ? [note] : []), ...head, body];
   let text = fields.join("\n");
   if (options.maxChars !== undefined && text.length > options.maxChars) {
-    text = `${text.slice(0, options.maxChars)}\n[The rest of this skill's text is cut: it is longer than ${options.maxChars} characters.]`;
+    const kept = text.slice(0, options.maxChars);
+    const filesRoot = note && options.files?.available && options.files.root ? `${options.files.root}/${artifact.id}/SKILL.md` : undefined;
+    if (filesRoot) {
+      // The line of SKILL.md (as it is on disk, leading blank lines included) the cut fell in: read on from there.
+      const bodyStart = text.length - body.length;
+      const leading = skillMarkdown.slice(0, skillMarkdown.length - skillMarkdown.trimStart().length).split("\n").length - 1;
+      const line = kept.length <= bodyStart ? 1 : leading + kept.slice(bodyStart).split("\n").length;
+      text = `${kept}\n[cut at line ${line} of SKILL.md: read ${filesRoot} from line ${line} (read's offset) for the rest]`;
+    } else {
+      text = `${kept}\n[The rest of this skill's text is cut: it is longer than ${options.maxChars} characters.]`;
+    }
   }
   return [`<skill id="${artifact.id}">`, contained(text), "</skill>"].join("\n");
 }
