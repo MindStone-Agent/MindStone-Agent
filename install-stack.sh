@@ -108,12 +108,16 @@ fail() {
   [[ -z "${ROLLBACK_ARMED}" ]] || rollback_refused_build
   exit 1
 }
-# A refusal after the build (#394): the stack's images go back to the ids they had before it (a tag the build added is
-# taken off) and .env to what it was, so a later `docker compose up` starts what was running, never what was refused.
-# main records them before the build and arms this until the stack starts.
+# A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash, an
+# interrupt): the stack's images go back to the ids they had before it (a tag the build added is taken off), and .env,
+# compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or the
+# Console's restart, which reads librechat.yaml) runs what was running, never what was refused. main records them
+# and arms this from just before the build until gateway.env has its key.
 ROLLBACK_ARMED=""
 ROLLBACK_IMAGES=""
 ROLLBACK_ENV_TEXT=""
+ROLLBACK_FILES_DIR=""
+ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
 rollback_refused_build() {
   local name id
   ROLLBACK_ARMED=""
@@ -128,8 +132,31 @@ rollback_refused_build() {
   if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" ]]; then
     if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}"; else : >"${ENV_FILE}"; fi
   fi
-  printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images and .env are as they were before this run." >&2
+  # The files the run downloaded: copied back in place (librechat.yaml is mounted into the running Console), or taken
+  # out when there was none before.
+  local file
+  if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then
+    for file in "${ROLLBACK_FILES[@]}"; do
+      if [[ -f "${ROLLBACK_FILES_DIR}/${file}" ]]; then cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; else rm -f "${INSTALL_DIR}/${file}"; fi
+    done
+  fi
+  printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
 }
+# Armed means the build has started and the stack hasn't: however the run ends (a crash under set -e or set -u, an
+# interrupt, a kill), the rollback runs. Decided by ROLLBACK_ARMED, never by $?: bash 3.2 gives an EXIT trap status 0
+# after an unbound-variable error, so an armed exit is made non-zero here.
+on_exit_rollback() {
+  local status=$?
+  if [[ -n "${ROLLBACK_ARMED:-}" ]]; then
+    rollback_refused_build
+    [[ "${status}" -ne 0 ]] || status=1
+  fi
+  [[ -z "${ROLLBACK_FILES_DIR:-}" ]] || rm -rf "${ROLLBACK_FILES_DIR}"
+  exit "${status}"
+}
+trap on_exit_rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ---------------------------------------------------------------------------
 # Helpers. Values are passed to awk through the environment, never as
@@ -1226,6 +1253,12 @@ MSG
   [[ -z "${CONSOLE_SOURCE}" ]] || console_files="${CONSOLE_SOURCE}"
   [[ "${console_clone}" != "1" ]] || console_files="${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
   log "Getting the stack's files..."
+  # The files below as they were, for a rollback (rollback_refused_build).
+  ROLLBACK_FILES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-files.XXXXXX")"
+  local kept_file
+  for kept_file in "${ROLLBACK_FILES[@]}"; do
+    [[ ! -f "${INSTALL_DIR}/${kept_file}" ]] || cp -p "${INSTALL_DIR}/${kept_file}" "${ROLLBACK_FILES_DIR}/${kept_file}"
+  done
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
@@ -1353,25 +1386,34 @@ MSG
   # -------------------------------------------------------------------------
   # Build and start
   log "Building and starting the stack. The first build takes several minutes..."
-  # The stack's images before the build (#394): a refusal after it puts them back (rollback_refused_build).
+  # The stack's images before the build (#394): every service the build builds, so a refusal, a failed build or an
+  # interrupt puts them back (rollback_refused_build). Compose's own name when it names none.
   local service image_name
   ROLLBACK_IMAGES=""
-  for service in gateway console; do
+  for service in gateway sandbox egress console; do
     image_name="$(dc config --images "${service}" 2>/dev/null | head -n 1)" || image_name=""
-    [[ -n "${image_name}" ]] || continue
+    [[ -n "${image_name}" ]] || image_name="${COMPOSE_PROJECT_NAME}-${service}"
     ROLLBACK_IMAGES+="${image_name} $(docker image inspect -f '{{.Id}}' "${image_name}" 2>/dev/null || true)"$'\n'
   done
-  dc build
   ROLLBACK_ARMED=1
+  dc build || fail "docker compose build failed (see above). Run this again."
   # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
   # Users' agents on (or unreadable), refused here, before anything stops or starts.
   local gateway_built="" built=""
   built="$(dc run --rm --no-deps -T --entrypoint node gateway - <<<"${GATEWAY_VERIFIER_JS}")" || built=""
   if grep -qx "HAS_VERIFIER" <<<"${built}"; then gateway_built=yes
   elif grep -qx "NO_VERIFIER" <<<"${built}"; then gateway_built=no
-  else fail "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above). Run this again."
+  else gateway_built=unchecked
   fi
-  if [[ "${gateway_built}" != "yes" ]]; then
+  # A check that couldn't run counts as no verifier (never as one): refused with Users' agents on, and no key otherwise.
+  if [[ "${gateway_built}" == "unchecked" ]]; then
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above), which Users' agents need. Run this again, or turn multiUser.enabled off first." ;;
+      *) refuse_unreadable_flag "${users_agents}" "The MindStone-Agent image just built couldn't be checked for signed identity" "run this again once it can be checked" ;;
+    esac
+  elif [[ "${gateway_built}" != "yes" ]]; then
     [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
     case "${users_agents}" in
       off) ;;
@@ -1401,15 +1443,20 @@ MSG
     fi
     derived=""
   else
-    log "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+    if [[ "${gateway_built}" == "unchecked" ]]; then
+      warn "Signed identity: the MindStone-Agent image just built couldn't be checked for it, so no Console key is set up."
+    else
+      log "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+    fi
   fi
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
+  # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
+  ROLLBACK_ARMED=""
   # Nothing is stopped or started before the checks above.
   if [[ -z "${profiles}" ]]; then
     # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
     dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
   fi
-  ROLLBACK_ARMED=""
   dc up -d --remove-orphans
 
   wait_for() {

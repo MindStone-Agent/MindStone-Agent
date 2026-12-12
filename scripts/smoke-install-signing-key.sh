@@ -21,6 +21,7 @@
 #   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
 #             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
 #   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
+#   (stop) (unchecked): a half-failed build, a crash, an interrupt, a gateway check that can't run: all put back
 #   (clone) (fork) (verifier) (flag) (rollback): a cloned Console checked before anything is written; a git-URL Console
 #             and the gateway image checked after the build; a refusal after the build puts back the stack's images
 #             and .env; Users' agents read as on, off, or unreadable with the reason
@@ -84,9 +85,15 @@ DERIVE_NO_ENV="${TMP_DIR}/derive-no-env"
 # While this file exists, the derive step answers NO_SIGNER whatever the Console tree holds (an image that can't sign).
 DERIVE_NO_SIGNER="${TMP_DIR}/derive-no-signer"
 IMAGE_IDS="${TMP_DIR}/image-ids"; : >"${IMAGE_IDS}"
+# Switches for the stubs (each a file that exists or not).
+CONFIG_IMAGES_EMPTY="${TMP_DIR}/config-images-empty"; BUILD_HALF_FAIL="${TMP_DIR}/build-half-fail"
+CRASH_AFTER_BUILD="${TMP_DIR}/crash-after-build"; MKTEMP_FAIL_GATEWAY_ENV="${TMP_DIR}/mktemp-fail-gateway-env"
+GATEWAY_CHECK_FAIL="${TMP_DIR}/gateway-check-fail"; INT_AT_CHECK="${TMP_DIR}/int-at-check"
+INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"
 OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
 export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
+export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "curl $*" >>"${CALLS}"
@@ -178,15 +185,23 @@ gateway_tree() {
   esac
 }
 case "$*" in
-  *" config --images "*) image_name "${@: -1}"; exit 0 ;;
+  # CONFIG_IMAGES_EMPTY: a Compose that names no image (the installer falls back to <project>-<service>).
+  *" config --images "*) [[ -e "${CONFIG_IMAGES_EMPTY}" ]] || image_name "${@: -1}"; exit 0 ;;
   *" build")
-    for svc in gateway console; do
+    # Every service with a build: in compose.yml (gateway, sandbox, egress, console). BUILD_HALF_FAIL: the gateway is
+    # built and tagged, then the build fails. CRASH_AFTER_BUILD: the next write of gateway.env fails (mktemp).
+    for svc in gateway sandbox egress console; do
       n="$(image_name "${svc}")"
       { grep -v "^${n} " "${IMAGE_IDS}"; echo "${n} sha256:built$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"; } >"${IMAGE_IDS}.new"; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"
+      if [[ -e "${BUILD_HALF_FAIL}" ]]; then echo "stub: the console's build failed" >&2; exit 1; fi
     done
+    [[ ! -e "${CRASH_AFTER_BUILD}" ]] || : >"${MKTEMP_FAIL_GATEWAY_ENV}"
     exit 0 ;;
   *" run --rm --no-deps -T --entrypoint node gateway -")
-    # The check of the gateway image just built: its node, in its working folder.
+    # The check of the gateway image just built: its node, in its working folder. GATEWAY_CHECK_FAIL: it can't run.
+    # INT_AT_CHECK: the installer is interrupted (SIGINT) while it waits for this check.
+    if [[ -e "${GATEWAY_CHECK_FAIL}" ]]; then echo "stub: the gateway image couldn't start" >&2; exit 1; fi
+    if [[ -e "${INT_AT_CHECK}" && -s "${INSTALLER_PID_FILE}" ]]; then kill -INT "$(cat "${INSTALLER_PID_FILE}")"; sleep 1; fi
     script="$(cat)"
     cd "$(gateway_tree)" && exec env -i PATH="${PATH}" node -e "${script}" ;;
   *" images -q gateway") if grep -qxF gateway "${IMAGES}"; then echo "sha256:5ab1e"; fi; exit 0 ;;
@@ -201,6 +216,8 @@ case "$*" in
     while IFS= read -r line; do [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || vars+=("${line}"); done <"${dir}/console.env"
     [[ ! -e "${DERIVE_NO_ENV}" ]] || vars=()
     if [[ -e "${DERIVE_NO_SIGNER}" ]]; then echo NO_SIGNER; exit 0; fi
+    # DERIVE_ODD: a line that only contains NO_SIGNER, which isn't the answer.
+    if [[ -e "${DERIVE_ODD}" ]]; then echo "WAS NO_SIGNER"; exit 0; fi
     exec env -i PATH="${PATH}" "${vars[@]}" node -e "${script}" ;;
   *mongosh*"findOne({ email:"*) echo "OK:$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}" | grep . || echo none)" ;;
   *mongosh*"countDocuments({})"*) echo "OK:$(wc -l <"${USERS_DB}" | tr -d ' ')" ;;
@@ -213,6 +230,13 @@ esac
 exit 0
 EOF
 for tool in launchctl systemctl loginctl; do printf '#!/usr/bin/env bash\nexit 1\n' >"${STUB}/${tool}"; done
+# mktemp: the real one, except that it fails for gateway.env once MKTEMP_FAIL_GATEWAY_ENV exists (a full disk).
+REAL_MKTEMP="$(command -v mktemp)"
+cat >"${STUB}/mktemp" <<EOF
+#!/usr/bin/env bash
+if [[ -e "\${MKTEMP_FAIL_GATEWAY_ENV}" && "\${1:-}" == */gateway.env.XXXXXX ]]; then echo "mktemp: No space left on device" >&2; exit 1; fi
+exec "${REAL_MKTEMP}" "\$@"
+EOF
 chmod +x "${STUB}"/*
 # (count): an openssl that makes no base64 randomness, in front of the stubs for one run.
 STUB_COUNT="${TMP_DIR}/bin-count"; mkdir -p "${STUB_COUNT}"
@@ -279,9 +303,19 @@ run() {
   local dir="$1" project="$2"; shift 2
   : >"${CALLS}"; : >"${USERS_DB}"
   rc=0
-  out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" 2>&1 </dev/null)" || rc=$?
+  : >"${INSTALLER_PID_FILE}"
+  # Through launch.py: the installer with SIGINT at its default (not ignored, as a background job's is), and its pid
+  # in INSTALLER_PID_FILE, so a stub can interrupt it.
+  out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" python3 "${TMP_DIR}/launch.py" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" 2>&1 </dev/null)" || rc=$?
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run rc=${rc}"; printf '%s\n' "${out}" | tail -n 15; fi
 }
+cat >"${TMP_DIR}/launch.py" <<'PY'
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+open(os.environ["INSTALLER_PID_FILE"], "w").write(str(p.pid))
+p.wait()
+sys.exit(p.returncode if p.returncode >= 0 else 128 - p.returncode)
+PY
 value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); v = $0 } END { print v }' "$1"; }
 has_line() { grep -q "^$2=" "$1"; }
 key_format() { [[ "$(value "$1" MINDSTONE_IDENTITY_SIGNING_KEY)" =~ ^ed25519-priv:[A-Za-z0-9+/]{43}=$ ]]; }
@@ -473,7 +507,8 @@ run "${OF}" olderflagproj --console-source "${CON_OLD}"
 check "(lockout) Users' agents on, a Console checkout that can't sign: refused with the message, exit non-zero" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]]'
 check "(lockout) refused before the build: the stack untouched (no build, stop, restart or up), .env and gateway.env as they were" 'untouched && [[ "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" ]]'
 # A refusal after the build puts back the stack's images (their ids from the docker stub) and .env.
-images_of() { grep -E "^($1-gateway|$1-console|stub-old-gateway) " "${IMAGE_IDS}" | LC_ALL=C sort || true; }
+images_of() { grep -E "^($1-gateway|$1-sandbox|$1-egress|$1-console|stub-old-gateway) " "${IMAGE_IDS}" | LC_ALL=C sort || true; }
+four_images() { [[ "$(images_of "$1" | grep -cE "^$1-(gateway|sandbox|egress|console) ")" == 4 ]]; }
 tree_digest() { if [[ -d "$1" ]]; then (cd "$1" && find . -type f | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256; else echo none; fi; }
 no_stop_or_start() { ! grep -qE "compose.* (stop|restart|down|up|rm)( |$)" "${CALLS}"; }
 # The backstop: the Console's files look like a Console that signs, but its image can't (NO_SIGNER). The refused run
@@ -483,7 +518,7 @@ touch "${DERIVE_NO_SIGNER}"
 run "${OF}" olderflagproj --console-source "${CON_NEW}" --console-port "${OTHER_PORT}"
 rm -f "${DERIVE_NO_SIGNER}"
 check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
-check "(rollback) the image path: the stack's console and gateway image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" && "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
+check "(rollback) the image path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images olderflagproj && [[ "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
 
 echo "== (clone) the Console cloned at its ref, Users' agents on =="
 CL="${TMP_DIR}/clone-flag"
@@ -521,7 +556,7 @@ grep -v '^CONSOLE_BUILD_CONTEXT=' "${OF}/.env" >"${OF}/.env.tmp"; printf 'CONSOL
 imgs_before="$(images_of olderflagproj)"; env_before="$(digest "${OF}/.env")"; genv_before="$(digest "${OF}/gateway.env")"
 CONSOLE_GH_FROM="${CON_NEW}" run "${OF}" olderflagproj --console-port "${OTHER_PORT}"
 check "(fork) a fork that can't sign, upstream with the marker: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
-check "(rollback) the fork path: the stack's console and gateway image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" && "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
+check "(rollback) the fork path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images olderflagproj && [[ "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
 grep -v '^CONSOLE_BUILD_CONTEXT=' "${OF}/.env" >"${OF}/.env.tmp"; cat "${OF}/.env.tmp" >"${OF}/.env"; rm -f "${OF}/.env.tmp"
 
 echo "== (verifier) the MindStone-Agent image built, Users' agents on =="
@@ -534,19 +569,63 @@ printf 'MINDSTONE_BUILD_CONTEXT=https://github.com/MindStone-Agent/MindStone-Age
 imgs_before="$(images_of gwimgproj)"; env_before="$(digest "${GW}/.env")"; genv_before="$(digest "${GW}/gateway.env")"
 run "${GW}" gwimgproj --ref "${NEW_SHA}" --console-port "${OTHER_PORT}"
 check "(verifier) a git-URL build context without the verifier: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"The MindStone-Agent image just built predates signed identity, which Users'"'"' agents need"* && "${out}" != *"Signed identity: the gateway verifies"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
-check "(rollback) the gateway-verifier path: the stack's console and gateway image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" && "$(images_of gwimgproj)" == "${imgs_before}" && "$(digest "${GW}/.env")" == "${env_before}" && "$(digest "${GW}/gateway.env")" == "${genv_before}" ]]'
+check "(rollback) the gateway-verifier path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images gwimgproj && [[ "$(images_of gwimgproj)" == "${imgs_before}" && "$(digest "${GW}/.env")" == "${env_before}" && "$(digest "${GW}/gateway.env")" == "${genv_before}" ]]'
 grep -v '^MINDSTONE_BUILD_CONTEXT=' "${GW}/.env" >"${GW}/.env.tmp"; cat "${GW}/.env.tmp" >"${GW}/.env"; rm -f "${GW}/.env.tmp"
 printf 'services:\n  gateway:\n    image: stub-old-gateway\n' >"${GW}/compose.override.yml"
 imgs_before="$(images_of gwimgproj)"; env_before="$(digest "${GW}/.env")"; genv_before="$(digest "${GW}/gateway.env")"
 run "${GW}" gwimgproj --ref "${NEW_SHA}" --console-port "${OTHER_PORT}"
 check "(verifier) a compose.override.yml image without the verifier: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"The MindStone-Agent image just built predates signed identity"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
-check "(rollback) the override path: image ids (the override's tag taken off), .env and gateway.env as before the run" '[[ "$(images_of gwimgproj)" == "${imgs_before}" && "$(digest "${GW}/.env")" == "${env_before}" && "$(digest "${GW}/gateway.env")" == "${genv_before}" ]]'
+check "(rollback) the override path: image ids (the override's tag taken off), .env and gateway.env as before the run" 'four_images gwimgproj && [[ "$(images_of gwimgproj)" == "${imgs_before}" && "$(digest "${GW}/.env")" == "${env_before}" && "$(digest "${GW}/gateway.env")" == "${genv_before}" ]]'
 rm -f "${GW}/compose.override.yml"
 printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
 printf 'MINDSTONE_BUILD_CONTEXT=https://github.com/MindStone-Agent/MindStone-Agent.git#v0.3.9-beta\n' >>"${GW}/.env"
 run "${GW}" gwimgproj --ref "${NEW_SHA}"
 check "(verifier) Users' agents off, a built gateway without the verifier: installs with no key, and never says the gateway verifies" '[[ "${rc}" == 0 && -z "$(value "${GW}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" && "${out}" != *"Signed identity: the gateway verifies"* && "${out}" == *"the MindStone-Agent image just built doesn'"'"'t verify it, so no Console key is set up."* ]]'
 grep -v '^MINDSTONE_BUILD_CONTEXT=' "${GW}/.env" >"${GW}/.env.tmp"; cat "${GW}/.env.tmp" >"${GW}/.env"; rm -f "${GW}/.env.tmp"
+
+echo "== (stop) a run that stops between the start of the build and the stack's start =="
+files_digest() { local f; for f in compose.yml librechat.yaml console.env.example; do if [[ -f "$1/${f}" ]]; then shasum -a 256 <"$1/${f}"; else echo none; fi; done | shasum -a 256; }
+state_of() { printf '%s|%s|%s|%s' "$(images_of "$2")" "$(digest "$1/.env")" "$(digest "$1/gateway.env")" "$(files_digest "$1")"; }
+# The run's downloads differ from the stack's: a Console tree with another librechat.yaml, and compose.yml changed
+# upstream. Each run also asks for another Console port.
+CON_ALT="${TMP_DIR}/console-alt"; mkdir -p "${CON_ALT}"; cp -R "${CON_NEW}/." "${CON_ALT}/"; printf '# changed\n' >>"${CON_ALT}/mindstone/librechat.yaml"
+cp "${GH}/${NEW_SHA}/deploy/docker/compose.yml" "${TMP_DIR}/compose-upstream.yml"; printf '# changed upstream\n' >>"${GH}/${NEW_SHA}/deploy/docker/compose.yml"
+GW_ARGS=(--ref "${NEW_SHA}" --console-source "${CON_ALT}" --console-port "${OTHER_PORT}")
+state_before="$(state_of "${GW}" gwimgproj)"
+touch "${BUILD_HALF_FAIL}" "${CONFIG_IMAGES_EMPTY}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${BUILD_HALF_FAIL}" "${CONFIG_IMAGES_EMPTY}"
+check "(stop) a build that fails halfway (the gateway re-tagged, then the build fails): exits non-zero, nothing stopped or started" '[[ "${rc}" != 0 && "${out}" == *"docker compose build failed"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(stop) after it, with Compose naming no image: the four image ids, .env, gateway.env, compose.yml and librechat.yaml as before" 'four_images gwimgproj && [[ "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+touch "${CRASH_AFTER_BUILD}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${CRASH_AFTER_BUILD}" "${MKTEMP_FAIL_GATEWAY_ENV}"
+check "(stop) a crash after the build (gateway.env can't be written): exits non-zero, nothing stopped or started" '[[ "${rc}" != 0 && "${out}" == *"No space left on device"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(stop) after the crash: the four image ids, .env, gateway.env, compose.yml and librechat.yaml as before" '[[ "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+touch "${INT_AT_CHECK}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INT_AT_CHECK}"
+check "(stop) an interrupt (SIGINT) during the image checks: exits 130, nothing stopped or started" '[[ "${rc}" == 130 ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
+check "(stop) after the interrupt: the four image ids, .env, gateway.env, compose.yml and librechat.yaml as before" '[[ "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+touch "${DERIVE_ODD}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${DERIVE_ODD}"
+check "(stop) a derive line that only contains NO_SIGNER isn't the answer: refused as an unreadable key, put back" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* && "${out}" != *"enforcement stays off"* && "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+# The gateway image check can't run (X7): never counted as a verifier.
+printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
+touch "${GATEWAY_CHECK_FAIL}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+check "(unchecked) the gateway image check can't run, Users' agents on: refused, nothing stopped or started, all put back" '[[ "${rc}" != 0 && "${out}" == *"The MindStone-Agent image just built couldn'"'"'t be checked for signed identity (docker compose run gateway failed; see above), which Users'"'"' agents need."* && "${out}" != *"Signed identity: the gateway verifies"* ]] && no_stop_or_start && [[ "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+# A first run into a new folder (no .env before it) whose stack volume exists: .env is put back empty (X13).
+XE="${TMP_DIR}/empty-env-first"
+imgs_before="$(images_of gwimgproj)"
+run "${XE}" gwimgproj --ref "${NEW_SHA}" --console-source "${CON_NEW}"
+check "(unchecked) a first run into a new folder, refused after the build: .env put back empty, no compose.yml left, image ids as before" '[[ "${rc}" != 0 && -f "${XE}/.env" && ! -s "${XE}/.env" && ! -e "${XE}/compose.yml" && ! -e "${XE}/librechat.yaml" && "$(images_of gwimgproj)" == "${imgs_before}" ]]'
+printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${GATEWAY_CHECK_FAIL}"
+check "(unchecked) the gateway image check can't run, Users' agents off: installs with no Console key, never says the gateway verifies" '[[ "${rc}" == 0 && -z "$(value "${GW}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" && "${out}" != *"Signed identity: the gateway verifies"* && "${out}" == *"couldn'"'"'t be checked for it, so no Console key is set up."* ]]'
+cp "${TMP_DIR}/compose-upstream.yml" "${GH}/${NEW_SHA}/deploy/docker/compose.yml"
 
 echo "== (flag) reading Users' agents =="
 FLAGCFG="${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"

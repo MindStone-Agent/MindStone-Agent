@@ -31,7 +31,12 @@
 #   G1  the gateway image check only with a compose.override.yml  G2  only with a git-URL build context
 #   G3  the key set up (and "the gateway verifies" said) from the files' marker, not the image built
 #   RB1 a refusal after the build doesn't put the images back      RB2 nor .env
-#   RB3 the rollback never armed after the build
+#   RB3 the rollback armed only after the build (a build that fails halfway isn't put back)
+#   T2  no EXIT trap (a crash after the build isn't put back)    T3  an interrupt (status 130) not put back
+#   S1  only the gateway and Console images recorded (sandbox and egress left as built)
+#   S2  a service Compose names no image for left out           F1  compose.yml and librechat.yaml not put back
+#   R6  NO_SIGNER matched anywhere in a line                     X7  a gateway check that can't run taken as a verifier
+#   X13 .env not put back when it was empty before the run
 #   N1  the entrypoint's empty items dropped (a lone comma read as no key)
 #   E1  the entrypoint's canonical base64 check removed
 set -euo pipefail
@@ -184,22 +189,6 @@ installer_mutant K11 guard '      on) fail "MindStone-Agent at ${MINDSTONE_REF_N
 installer_mutant K15 guard '  if [[ "${gateway_built}" == "yes" ]]; then
     derived=' '  if true; then
     derived='
-installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
-' '  :
-' '  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
-    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
-  fi
-' '' '  # Nothing is stopped or started before the checks above.
-  if [[ -z "${profiles}" ]]; then
-    # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
-    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
-  fi
-' '' '  dc build
-' '  if [[ -z "${profiles}" ]]; then
-    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
-  fi
-  dc build
-'
 installer_mutant K24 clone '  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
     (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
   fi
@@ -228,11 +217,11 @@ installer_mutant S3b clone '  if [[ "$(console_signs_identity "${next}")" == "no
 ' '  [[ "$(sgit -C "${dir}" rev-parse HEAD 2>/dev/null)" == "${commit}" ]] || fail "The Console'"'"'s clone in ${dir} is not at ${commit}."
   [[ "$(console_signs_identity "${dir}")" != "no" ]] || refuse_console_lockout
 '
-installer_mutant G1 verifier '  if [[ "${gateway_built}" != "yes" ]]; then
-    [[ -n "${users_agents}" ]]' '  if [[ "${gateway_built}" != "yes" && -f "${INSTALL_DIR}/compose.override.yml" ]]; then
+installer_mutant G1 verifier '  elif [[ "${gateway_built}" != "yes" ]]; then
+    [[ -n "${users_agents}" ]]' '  elif [[ "${gateway_built}" != "yes" && -f "${INSTALL_DIR}/compose.override.yml" ]]; then
     [[ -n "${users_agents}" ]]'
-installer_mutant G2 verifier '  if [[ "${gateway_built}" != "yes" ]]; then
-    [[ -n "${users_agents}" ]]' '  if [[ "${gateway_built}" != "yes" && -n "${msa_other_context}" ]]; then
+installer_mutant G2 verifier '  elif [[ "${gateway_built}" != "yes" ]]; then
+    [[ -n "${users_agents}" ]]' '  elif [[ "${gateway_built}" != "yes" && -n "${msa_other_context}" ]]; then
     [[ -n "${users_agents}" ]]'
 installer_mutant G3 verifier '  if [[ "${gateway_built}" == "yes" ]]; then
     derived=' '  if [[ "${gateway_verifies}" == "yes" ]]; then
@@ -241,18 +230,53 @@ installer_mutant RB1 rollback '      docker tag "${id}" "${name}" >/dev/null 2>&
 installer_mutant RB2 rollback '    if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '"'"'%s\n'"'"' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}"; else : >"${ENV_FILE}"; fi
 ' '    :
 '
-installer_mutant RB3 rollback '  dc build
-  ROLLBACK_ARMED=1
-' '  dc build
-'
 entrypoint_mutant N1 entry '  const entries = consoleKeysVar === "" ? [] : consoleKeysVar.split(",").map((entry) => entry.trim());' '  const entries = consoleKeysVar.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");'
 entrypoint_mutant E1 entry '    return raw.length === 32 && raw.toString("base64") === match[1];' '    return raw.length === 32;'
+installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
+' '  :
+' '  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
+    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
+  fi
+' '' '  # Nothing is stopped or started before the checks above.
+  if [[ -z "${profiles}" ]]; then
+    # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
+    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
+  fi
+' '' '  ROLLBACK_ARMED=1
+  dc build || fail "docker compose build failed (see above). Run this again."
+' '  if [[ -z "${profiles}" ]]; then
+    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
+  fi
+  ROLLBACK_ARMED=1
+  dc build || fail "docker compose build failed (see above). Run this again."
+'
+installer_mutant RB3 stop '  ROLLBACK_ARMED=1
+  dc build || fail "docker compose build failed (see above). Run this again."
+' '  dc build || fail "docker compose build failed (see above). Run this again."
+  ROLLBACK_ARMED=1
+'
+installer_mutant T2 stop 'trap on_exit_rollback EXIT
+' ': on_exit_rollback EXIT
+'
+installer_mutant T3 stop '  if [[ -n "${ROLLBACK_ARMED:-}" ]]; then
+    rollback_refused_build
+' '  if [[ -n "${ROLLBACK_ARMED:-}" && "${status}" -ne 130 ]]; then
+    rollback_refused_build
+'
+installer_mutant S1 rollback '  for service in gateway sandbox egress console; do' '  for service in gateway console; do'
+installer_mutant S2 stop '    [[ -n "${image_name}" ]] || image_name="${COMPOSE_PROJECT_NAME}-${service}"' '    [[ -n "${image_name}" ]] || continue'
+installer_mutant F1 stop '  if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then' '  if false; then'
+installer_mutant R6 stop '    elif grep -qx "NO_SIGNER" <<<"${derived}"; then' '    elif grep -q "NO_SIGNER" <<<"${derived}"; then'
+installer_mutant X7 unchecked '  else gateway_built=unchecked
+' '  else gateway_built=yes
+'
+installer_mutant X13 unchecked 'else : >"${ENV_FILE}"; fi' 'else :; fi'
 readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);' 'const keys = [];'
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=42
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=50
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

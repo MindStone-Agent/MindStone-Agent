@@ -110,7 +110,7 @@ function Install-MindStoneStack {
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null; RollbackFilesDir = '' }
 
     # -------------------------------------------------------------------------
     # Output
@@ -1135,9 +1135,12 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
         return "unknown: the gateway image couldn't read the volume"
     }
 
-    # A refusal after the build (#394): the stack's images go back to the ids they had before it (a tag the build added
-    # is taken off) and .env to what it was, so a later `docker compose up` starts what was running, never what was
-    # refused. The install records them before the build and arms this until the stack starts.
+    # A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash,
+    # an interrupt): the stack's images go back to the ids they had before it (a tag the build added is taken off), and
+    # .env, compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or
+    # the Console's restart, which reads librechat.yaml) runs what was running, never what was refused. The install
+    # records them and arms this from just before the build until gateway.env has its key.
+    $RollbackFiles = @('compose.yml', 'librechat.yaml', 'console.env.example')
     function Undo-RefusedBuild {
         $S.RollbackArmed = $false
         foreach ($entry in @($S.RollbackImages)) {
@@ -1149,7 +1152,16 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
             }
         }
         if ($null -ne $S.RollbackEnvText -and [IO.File]::Exists($S.EnvFile)) { [IO.File]::WriteAllText($S.EnvFile, $S.RollbackEnvText, $Utf8NoBom) }
-        Write-InstallLog "Nothing was stopped or started: the stack's images and .env are as they were before this run."
+        # The files the run downloaded: copied back in place (librechat.yaml is mounted into the running Console), or
+        # taken out when there was none before.
+        if ($S.RollbackFilesDir -and $S.InstallDir) {
+            foreach ($file in $RollbackFiles) {
+                $kept = [IO.Path]::Combine($S.RollbackFilesDir, $file)
+                $target = [IO.Path]::Combine($S.InstallDir, $file)
+                if ([IO.File]::Exists($kept)) { [IO.File]::Copy($kept, $target, $true) } elseif ([IO.File]::Exists($target)) { [IO.File]::Delete($target) }
+            }
+        }
+        Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run."
     }
 
     # =========================================================================
@@ -1727,6 +1739,13 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consoleCheckout) { $consoleFiles = $consoleCheckout }
         if ($consoleClone) { $consoleFiles = $cloneContext }
         Write-InstallLog "Getting the stack's files..."
+        # The files below as they were, for a rollback (Undo-RefusedBuild).
+        $S.RollbackFilesDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), "mindstone-install-files.$(Get-RandomHex 6)")
+        [void][IO.Directory]::CreateDirectory($S.RollbackFilesDir)
+        foreach ($keptFile in $RollbackFiles) {
+            $source = [IO.Path]::Combine($S.InstallDir, $keptFile)
+            if ([IO.File]::Exists($source)) { [IO.File]::Copy($source, [IO.Path]::Combine($S.RollbackFilesDir, $keptFile), $true) }
+        }
         Save-Download "$msaFiles/deploy/docker/compose.yml" ([IO.Path]::Combine($S.InstallDir, 'compose.yml'))
         Save-Download "$consoleFiles/mindstone/librechat.yaml" ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml'))
         Save-Download "$consoleFiles/mindstone/.env.example" ([IO.Path]::Combine($S.InstallDir, 'console.env.example'))
@@ -1819,21 +1838,22 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # ---------------------------------------------------------------------
         # Build and start
         Write-InstallLog 'Building and starting the stack. The first build takes several minutes...'
-        # The stack's images before the build (#394): a refusal after it puts them back (Undo-RefusedBuild).
+        # The stack's images before the build (#394): every service the build builds, so a refusal, a failed build or an
+        # interrupt puts them back (Undo-RefusedBuild). Compose's own name when it names none.
         $S.RollbackImages = @()
-        foreach ($service in @('gateway', 'console')) {
+        foreach ($service in @('gateway', 'sandbox', 'egress', 'console')) {
             $named = Invoke-Compose -Capture -ArgumentList @('config', '--images', $service)
             $imageName = ''
             if ($named.ExitCode -eq 0) { $imageName = @($named.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
-            if (-not $imageName) { continue }
+            if (-not $imageName) { $imageName = "$($S.Project)-$service" }
             $imageId = ''
             $inspected = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', '-f', '{{.Id}}', $imageName) -Capture
             if ($inspected.ExitCode -eq 0) { $imageId = $inspected.Output.Trim() }
             $S.RollbackImages += @([pscustomobject]@{ Name = $imageName; Id = $imageId })
         }
+        $S.RollbackArmed = $true
         $code = Invoke-Compose -ArgumentList @('build')
         if ($code -ne 0) { Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again." }
-        $S.RollbackArmed = $true
         # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
         # Users' agents on (or unreadable), refused here, before anything stops or starts.
         $gatewayBuilt = ''
@@ -1841,8 +1861,16 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         $builtLines = @($built.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
         if ($built.ExitCode -eq 0 -and $builtLines -ccontains 'HAS_VERIFIER') { $gatewayBuilt = 'yes' }
         elseif ($built.ExitCode -eq 0 -and $builtLines -ccontains 'NO_VERIFIER') { $gatewayBuilt = 'no' }
-        else { Exit-Install "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above). Run this again." }
-        if ($gatewayBuilt -ne 'yes') {
+        else { $gatewayBuilt = 'unchecked' }
+        # A check that couldn't run counts as no verifier (never as one): refused with Users' agents on, and no key otherwise.
+        if ($gatewayBuilt -eq 'unchecked') {
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -eq 'on') {
+                Exit-Install "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above), which Users' agents need. Run this again, or turn multiUser.enabled off first."
+            } elseif ($S.UsersAgents -ne 'off') {
+                Stop-UnreadableFlag $S.UsersAgents "The MindStone-Agent image just built couldn't be checked for signed identity" 'run this again once it can be checked'
+            }
+        } elseif ($gatewayBuilt -ne 'yes') {
             if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
             if ($S.UsersAgents -eq 'on') {
                 Exit-Install "The MindStone-Agent image just built predates signed identity, which Users' agents need: build a version that has it (check MINDSTONE_BUILD_CONTEXT in .env and compose.override.yml), or turn multiUser.enabled off first."
@@ -1875,15 +1903,20 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
             $derived = $null
         } else {
-            Write-InstallLog "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+            if ($gatewayBuilt -eq 'unchecked') {
+                Write-InstallWarning "Signed identity: the MindStone-Agent image just built couldn't be checked for it, so no Console key is set up."
+            } else {
+                Write-InstallLog "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+            }
         }
         Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
+        # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
+        $S.RollbackArmed = $false
         # Nothing is stopped or started before the checks above.
         if (-not $profiles) {
             # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
             [void](Invoke-Compose -Capture -ArgumentList @('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama'))
         }
-        $S.RollbackArmed = $false
         $code = Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')
         if ($code -ne 0) { Exit-Install "docker compose up failed (exit code $code). See the output above; then run this again." }
 
@@ -2084,6 +2117,10 @@ COMPOSE_* or OLLAMA_BASE_URL set in this session overrides it, so remove those f
         # A script-terminating error, so powershell -File and -Command exit non-zero,
         # while an irm | iex session stays open (never exit, which would close it).
         throw 'The MindStone install stopped; see the message above.'
+    } finally {
+        # However the run stopped between the start of the build and the stack's start (Ctrl-C runs this, not catch).
+        if ($S.RollbackArmed) { Undo-RefusedBuild }
+        if ($S.RollbackFilesDir -and [IO.Directory]::Exists($S.RollbackFilesDir)) { [IO.Directory]::Delete($S.RollbackFilesDir, $true) }
     }
 }
 
