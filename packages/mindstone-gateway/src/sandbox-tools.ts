@@ -39,6 +39,8 @@ export type PiSessionSandboxOptions = {
    * (`sandbox.egress.allow`). The tools are told so, and how to ask the owner for another.
    */
   egress?: { allow: string[]; /** False on a turn that can't propose (a scoped run): it isn't told how. */ canPropose?: boolean };
+  /** Installed skills' files are mounted read-only at /skills (#403): the tools are told so. */
+  skillFiles?: boolean;
 };
 
 /** The largest sandbox file share_file takes (#219). It streams to disk, never held whole. */
@@ -260,8 +262,16 @@ const SANDBOX_NOTE = "Runs in this conversation's sandbox: an isolated container
 /** Domains named in the network note at most (#220); a longer list is counted, not listed. */
 const EGRESS_NOTE_DOMAINS = 20;
 
-/** What the sandbox's tools are told about its network (#220). */
-function sandboxNote(egress: PiSessionSandboxOptions["egress"]): string {
+/** What the sandbox's tools are told about installed skills' files (#403). */
+const SKILL_FILES_NOTE = "Installed skills' files are under /skills, read-only.";
+
+/** What the sandbox's tools are told about its network (#220), and about skills' files (#403). */
+function sandboxNote(egress: PiSessionSandboxOptions["egress"], skillFiles?: boolean): string {
+  const base = baseSandboxNote(egress);
+  return skillFiles ? `${base} ${SKILL_FILES_NOTE}` : base;
+}
+
+function baseSandboxNote(egress: PiSessionSandboxOptions["egress"]): string {
   if (!egress) return SANDBOX_NOTE;
   const allow = egress.allow;
   const listed = allow.length === 0
@@ -285,7 +295,7 @@ export function createSandboxToolDefinitions(input: {
   const token = readSandboxToken(input.sandbox.tokenFile);
   const operations = createSandboxOperations({ url: input.sandbox.url, token, commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl });
   const cwd = sandboxWorkdirForSession(input.sessionKey);
-  const note = sandboxNote(input.sandbox.egress);
+  const note = sandboxNote(input.sandbox.egress, input.sandbox.skillFiles);
   const make: Record<SandboxToolName, () => PiToolDefinition> = {
     // No PI_* session variables either: they describe the gateway's session.
     bash: () => input.factories.createBashToolDefinition(cwd, { operations: operations.bash, exposeSessionEnvironment: false }),

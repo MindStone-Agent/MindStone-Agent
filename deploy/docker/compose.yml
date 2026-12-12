@@ -58,6 +58,8 @@ services:
       MINDSTONE_SANDBOX_TOKEN_FILE: /home/node/.mindstone-sandbox/token
       # The sandbox's egress allow-list (#220), written from sandbox.egress.allow for the egress proxy.
       MINDSTONE_EGRESS_ALLOW_FILE: /home/node/.mindstone-egress/allow.json
+      # Installed skills' files (#403), copied here for the sandbox, which mounts them read-only at /skills.
+      MINDSTONE_SKILL_FILES_DIR: /home/node/.mindstone-skill-files
       # The host updater's status (#322), read-only: the gateway shows it and can't write it.
       MINDSTONE_UPDATE_STATUS_DIR: /home/node/.mindstone-update
       # Which installer made the install (#357, written to .env by install-stack.sh or install-stack.ps1): the
@@ -84,6 +86,8 @@ services:
       - sandbox-token:/home/node/.mindstone-sandbox
       # The egress allow-list (#220): written here, read (read-only) by the egress proxy.
       - egress-config:/home/node/.mindstone-egress
+      # Installed skills' files (#403): written here by the gateway only, mounted read-only by the sandbox.
+      - skill-files:/home/node/.mindstone-skill-files
       # The host updater's status (#322): written on the host, read-only here.
       - ./data/update-status:/home/node/.mindstone-update:ro
     # Loopback only, for the CLI and checks on this machine. The Console reaches
@@ -102,7 +106,8 @@ services:
   # route out), a read-only root, no capabilities, no new privileges, limits on memory, CPU and
   # processes. Only /workspace and /tmp are writable, both in memory with a fixed size, counted
   # against the sandbox's own memory limit: a command can't fill the disk the stack writes to.
-  # Files there last until the sandbox container restarts.
+  # Files there last until the sandbox container restarts. Installed skills' files (#403) are at
+  # /skills, read-only: the gateway writes them, the sandbox can only read them.
   sandbox:
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
@@ -129,6 +134,9 @@ services:
       MINDSTONE_SANDBOX_EGRESS_PROXY: http://egress:3128
     volumes:
       - sandbox-token:/run/mindstone-sandbox:ro
+      # Read-only, and it must stay so: the gateway and the sandbox are both uid 1000, so the files'
+      # owner is the sandbox's own user and :ro is the only barrier. Never mount it into another sandbox (#396).
+      - skill-files:/skills:ro
 
   # The sandbox's egress proxy (#220): its only way out. It lets HTTPS tunnels (port 443) and plain
   # HTTP (port 80) through to the names on sandbox.egress.allow and nothing else: no address, no other
@@ -262,6 +270,7 @@ networks:
 volumes:
   sandbox-token:
   egress-config:
+  skill-files:
   gateway-runtime:
   pi-agent:
   pi-sessions:
