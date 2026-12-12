@@ -387,6 +387,8 @@ import {
   listTranscriptSessions,
   loadMindStoneConfig,
   validateMindStoneConfig,
+  modelAllowlist,
+  modelAllowed,
   loadMindStoneIdentity,
   readTranscriptEntries,
   resolveConfigPath,
@@ -4751,7 +4753,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // (auth summarised, never a key), and Pi's providers and models (#38, P2).
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const registered = registeredProviders(agentDir);
-    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image"> }> = [];
+    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image">; allowed: boolean }> = [];
+    // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
+    const allowlist = modelAllowlist(gateConfig.config);
     let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
     let listError: string | undefined;
     try {
@@ -4771,7 +4775,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           : undefined;
         const raw: unknown = stored ? stored.input : model.input;
         const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
-        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}) };
+        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
       });
       providers = piProviders.map((provider) => ({
         id: provider.id,

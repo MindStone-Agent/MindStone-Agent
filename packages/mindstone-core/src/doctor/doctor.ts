@@ -42,7 +42,8 @@ import { agentDelegationIssues } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { classificationDoctorChecks } from "../classification/doctor.js";
 import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../mcp/address.js";
-import { resolveAgentModelId } from "../chat/run.js";
+import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
+import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
 
 /**
@@ -624,6 +625,39 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+  }
+
+  // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list
+  // keeps working. No line at all while the list is unset, so an install without one reads as before.
+  {
+    const allowlist = modelAllowlist(config);
+    if (allowlist.kind === "invalid") {
+      check(checks, "warn", "routing.availableModels", "routing.availableModels is ignored", `${allowlist.problem}; until it is fixed every model counts as allowed`);
+    } else if (allowlist.kind === "list") {
+      const defaultAgentId = config?.routing?.defaultAgentId ?? "default";
+      const outside: string[] = [];
+      const unchecked: string[] = [];
+      // Only the Pi routes run the models the list names (the mock and placeholder routes have their own).
+      const modelRoute = routingMode === "pi" || routingMode === "pi-session";
+      for (const id of modelRoute ? [...new Set([defaultAgentId, ...Object.keys(config?.agents ?? {})])] : []) {
+        const model = resolveAgentModelId({ config, agentId: id });
+        // An alias here means neither the agent nor the install names a model, so the turn runs on Pi's own
+        // default (its settings, or the first available model), which this check can't see.
+        if (isAgentModelAlias(model, config)) unchecked.push(id);
+        else if (!modelAllowed(allowlist, model)) outside.push(`${id} (${model}${model.includes("/") ? "" : ", no provider named"})`);
+      }
+      const notes = [
+        ...(outside.length > 0 ? [`${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`] : []),
+        ...(unchecked.length > 0 ? [`no model is set for ${unchecked.map((id) => `agent ${id}`).join(", ")} (no defaultModel of its own, and routing.defaultModel is unset or an agent alias), so ${unchecked.length === 1 ? "it runs" : "they run"} on Pi's own default model, which the list can't check; set routing.defaultModel to a model in the list, or give ${unchecked.length === 1 ? "the agent" : "each agent"} its own`] : []),
+      ];
+      if (!modelRoute) {
+        check(checks, "info", "routing.availableModels", "Agents' models aren't checked on this route", `routing.mode is ${routingMode}; the list is checked on the pi and pi-session routes`);
+      } else if (notes.length > 0) {
+        check(checks, "warn", "routing.availableModels", "Some agents may use a model outside routing.availableModels", notes.join(". "));
+      } else {
+        check(checks, "pass", "routing.availableModels", "Every agent uses a model in routing.availableModels", `${allowlist.ids.size} model${allowlist.ids.size === 1 ? "" : "s"} allowed`);
+      }
+    }
   }
 
   const piSessionSafety = getPiSessionSafetyStatus({
