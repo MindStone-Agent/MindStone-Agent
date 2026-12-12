@@ -11,6 +11,8 @@ import {
   runMindStoneChatTurn,
   TERMINAL_APPROVALS_NOTE,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   type AgentRunner,
   type AgentRunStreamEvent,
   type TranscriptEntry,
@@ -432,7 +434,7 @@ function recentTranscriptEntries(sessionKey: string, limit: number): TranscriptE
 
 function resolveTuiProvider(config: ReturnType<typeof loadMindStoneConfig>["config"]): MockMindStoneProvider | PiMindStoneProvider | PiSessionMindStoneProvider {
   const mode = config?.routing?.mode ?? "placeholder";
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   if (mode === "mock") return new MockMindStoneProvider(config?.routing?.mock);
   if (mode === "pi-session") {
     return new PiSessionMindStoneProvider({
@@ -471,7 +473,7 @@ function resolveTuiProvider(config: ReturnType<typeof loadMindStoneConfig>["conf
 function resolveTuiRunner(config: ReturnType<typeof loadMindStoneConfig>["config"], provider: MockMindStoneProvider | PiMindStoneProvider | PiSessionMindStoneProvider): AgentRunner | undefined {
   if (config?.routing?.mode !== "pi-session") return undefined;
   void provider;
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   return new PiSessionAgentRunner({
     projectRoot: paths.root,
     agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
@@ -670,7 +672,7 @@ export function createMindStoneTuiSmokeSnapshot(width = 80): string {
     transcriptDir: "/tmp/mindstone/transcripts",
     piSessionDir: "/tmp/pi-sessions",
   }));
-  const smokePaths = runtimePathsFromEnv();
+  const smokePaths = pathsForAgent(DEFAULT_AGENT_ID);
   chat.addPanel("config", buildTuiConfigPanel({ config: smokeConfig, configPath: "/tmp/mindstone/config.json", paths: smokePaths }));
   chat.addPanel("gateway", buildTuiGatewayPanel(smokeConfig));
   chat.addPanel("pi", buildTuiPiPanel({ config: smokeConfig, ctx, paths: smokePaths }));
@@ -741,7 +743,7 @@ export function createMindStoneTuiSmokeSnapshot(width = 80): string {
 }
 
 function createMindStoneTuiHistorySnapshot(argv: string[], width: number): string {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
   if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
   const ctx = resolveTuiContext(argv, loaded);
@@ -762,7 +764,7 @@ function createMindStoneTuiHistorySnapshot(argv: string[], width: number): strin
 }
 
 async function createMindStoneTuiStreamSmokeSnapshot(argv: string[], width: number): Promise<string> {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
   if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
   const ctx = resolveTuiContext(argv, loaded);
@@ -840,7 +842,7 @@ function createMindStoneTuiSwitchSnapshot(width = 80): string {
 function createMindStoneTuiSelectorSnapshot(width = 80): string {
   const config = smokeSelectorConfig();
   const ctx = smokeSelectorContext();
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const commands = new MindStoneSelectOverlay("command palette", tuiCommandSelectItems(TUI_COMMANDS), "Type to filter • Enter inserts command • Esc clears/cancels");
   const agents = new MindStoneSelectOverlay("select agent", tuiAgentSelectItems(config, ctx), "Type to filter • Enter selects • Esc clears/cancels • config is not changed");
   const models = new MindStoneSelectOverlay("select model", tuiModelSelectItems(config, ctx), "Type to filter • Enter selects • Esc clears/cancels • config is not changed");
@@ -890,7 +892,7 @@ export async function runTuiCommand(argv: string[]): Promise<void> {
     throw new Error("MindStone TUI requires a TTY. Use `mindstone tui --smoke` for non-interactive validation or `mindstone chat --once` for one-shot chat.");
   }
 
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   let loaded = loadMindStoneConfig(optionValue(argv, "--config") ?? resolveConfigPath(process.env, paths));
   if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
   loaded = ensureTuiRoutingConfigured(argv, loaded);

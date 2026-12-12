@@ -103,8 +103,8 @@ the saving and proposing lines are not added to the prompt|packages/mindstone-ga
 #408 review S2-2: a current message with no sender quotes earlier messages with none|packages/mindstone-gateway/src/agent-saves.ts|  if (typeof sender !== "string" {PIPE}{PIPE} !sender) return [];|  void sender;
 #408 review N1: short labels (pass, pwd, pw, code) without a separator allowed|packages/mindstone-core/src/memory/agent-saves.ts|(?:pin{PIPE}passcode{PIPE}password{PIPE}pass{PIPE}pwd{PIPE}pw{PIPE}code{PIPE}ssn{PIPE}cvv)|(?:pin{PIPE}passcode{PIPE}password{PIPE}ssn{PIPE}cvv)
 #408 review N1: a bare alarm code allowed|packages/mindstone-core/src/memory/agent-saves.ts|alarm\s{1,3}(?:code|alxrm\s{1,3}(?:code
-#408 review N2: a failed ledger cleanup not remembered|packages/mindstone-gateway/src/agent-saves.ts|    LEDGER_CLEANUP_FAILED.add(turn.sessionKey);|    void LEDGER_CLEANUP_FAILED;
-#408 review N2: earlier messages read after a failed cleanup|packages/mindstone-gateway/src/agent-saves.ts|    if (agentSaveLedgerUntrusted(turn.sessionKey, turn.entries)) return [];|    void agentSaveLedgerUntrusted;
+#408 review N2: a failed ledger cleanup not remembered|packages/mindstone-gateway/src/agent-saves.ts|    LEDGER_CLEANUP_FAILED.add(ledgerKey(turn.sessionKey, paths));|    void LEDGER_CLEANUP_FAILED;
+#408 review N2: earlier messages read after a failed cleanup|packages/mindstone-gateway/src/agent-saves.ts|    if (agentSaveLedgerUntrusted(turn.sessionKey, turn.entries, deps.paths)) return [];|    void agentSaveLedgerUntrusted;
 #408 review N5: past the cap, a secret echoed with a retry offered|packages/mindstone-gateway/src/agent-saves.ts|        const saveable = found.ok && !agentQuoteSecret(found.quote);|        const saveable = found.ok;
 #408 review N5: past the cap, any quote echoed with a retry offered|packages/mindstone-gateway/src/agent-saves.ts|        const saveable = found.ok && !agentQuoteSecret(found.quote);|        const saveable = Boolean(params.quote);
 #408 security review H1: digits typed in groups after a label allowed|packages/mindstone-core/src/memory/agent-saves.ts|(?:[0-9](?:[ -]?[0-9]){3}{PIPE}(?=[^\s0-9]*[0-9])\S{4,})|(?:(?=[^\s0-9]*[0-9])\S{4,})
@@ -113,7 +113,7 @@ the saving and proposing lines are not added to the prompt|packages/mindstone-ga
 #408 security review L1: short quotes shaped like a code allowed|packages/mindstone-core/src/memory/agent-saves.ts|  if (shortQuoteLooksLikeCode(text)) return "short_code";|  void shortQuoteLooksLikeCode;
 #408 security review L1: a short quote's digit run not checked|packages/mindstone-core/src/memory/agent-saves.ts|  return /(?<![0-9])[0-9](?:[ -]?[0-9]){3,}/.test(text) {PIPE}{PIPE} text.split(|  return text.split(
 #408 security review L2: a failed cleanup not recorded in the transcript|packages/mindstone-gateway/src/agent-saves.ts|      appendEvent?.({ sessionKey: turn.sessionKey, agentId: turn.agentId ?? "",|      void ({ sessionKey: turn.sessionKey, agentId: turn.agentId ?? "",
-#408 security review L2: the transcript's record of a failed cleanup not read|packages/mindstone-gateway/src/agent-saves.ts|LEDGER_CLEANUP_FAILED.has(sessionKey) {PIPE}{PIPE} entries.some(|LEDGER_CLEANUP_FAILED.has(sessionKey) {PIPE}{PIPE} false && entries.some(
+#408 security review L2: the transcript's record of a failed cleanup not read|packages/mindstone-gateway/src/agent-saves.ts|LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) {PIPE}{PIPE} entries.some(|LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) {PIPE}{PIPE} false && entries.some(
 #408 security review L3: every call past the cap searches the conversation|packages/mindstone-gateway/src/agent-saves.ts|      if (over <= AGENT_SAVE_MAX_PER_TURN) {|      if (over <= Infinity) {
 #408 security review L3: calls past twice the cap not recorded|packages/mindstone-gateway/src/agent-saves.ts|      else if (over === AGENT_SAVE_MAX_PER_TURN + 1) record(|      else if (false) record(
 EOT

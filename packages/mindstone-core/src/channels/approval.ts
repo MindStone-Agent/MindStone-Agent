@@ -1759,6 +1759,11 @@ export function stripActionProposalsDeep(value: unknown): unknown {
  */
 export function applyActionProposalDiscipline(params: {
   replyText: string;
+  /**
+   * The turn's agent store (#391): the proposals' transcript events (approval proposed, a dropped or narrowed persona)
+   * go to its transcript. Absent: the default store. The approvals themselves are the install's (approvals/actions.json).
+   */
+  paths?: MindStoneRuntimePaths;
   /** Provider `content` payload persisted alongside text — deep-stripped of fences (never proposed from). */
   content?: unknown;
   sessionKey?: string;
@@ -1936,7 +1941,7 @@ export function applyActionProposalDiscipline(params: {
         source: params.source,
         runId: params.runId,
         metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
-      }))
+      }, params.paths ? { paths: params.paths } : {}))
     : [];
   if (!extracted.memory && !extracted.mutations.length && !persona && !skill && !egress) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
@@ -2049,7 +2054,7 @@ export function applyActionProposalDiscipline(params: {
           source: params.source,
           runId: params.runId,
           metadata: { event: "approval_proposed", approvalId: proposal.id, kind: proposal.kind, origin: params.origin, ...(proposal.egress ? { domain: proposal.egress.domain } : {}) },
-        }),
+        }, params.paths ? { paths: params.paths } : {}),
       )
     : [];
   const said = withNotes(extracted.text, cappedNote);

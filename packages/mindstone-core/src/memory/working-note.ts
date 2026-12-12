@@ -17,6 +17,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir } from "../paths/agent.js";
 import { cleanLearnedMemoryText, decisionModelSettings, implicitLearningOn, IMPLICIT_LEARNING_OFF_REASON, MEMORY_IMPORTANCE_BY_LEVEL, MEMORY_IMPORTANCE_UNSURE } from "./learning.js";
 import { defineDecision, type DecisionDefinition, type DecisionQuestion } from "../decision/definition.js";
 import type { DecisionModelTarget } from "../decision/model.js";
@@ -127,7 +128,7 @@ export function emptyWorkingNote(sessionKey: string): WorkingNoteState {
 // --- Storage.
 
 export function workingNoteDir(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
-  return join(paths.dataDir, "working-notes");
+  return join(agentDataDir(paths), "working-notes");
 }
 
 export function workingNoteFile(sessionKey: string, paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {

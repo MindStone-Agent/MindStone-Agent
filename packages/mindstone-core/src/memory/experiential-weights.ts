@@ -42,6 +42,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
 import { discoverFileMemoryDocuments, fileMemoryDirectory, parseMarkdown } from "./file-memory.js";
 import { lookupSqliteMemorySource } from "./sqlite-memory.js";
 import type { MemoryDocument, MemoryHit } from "./types.js";
@@ -63,11 +64,11 @@ export type WeightSource = "owner" | "agent" | "auto";
 export type AutoUseReason = "memory_read" | "decision_used_and_depended";
 
 export function experientialStatePath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
-  return join(paths.dataDir, "memory-weights", "state.json");
+  return join(agentDataDir(paths), "memory-weights", "state.json");
 }
 
 export function experientialLogPath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
-  return join(paths.dataDir, "logs", "memory-weights.jsonl");
+  return join(agentDataDir(paths), "logs", "memory-weights.jsonl");
 }
 
 // --- Ownership -------------------------------------------------------------------------------------------------
@@ -165,7 +166,8 @@ const FILE_PREFIXES = ["memory:", "learned:", "journal:"];
 
 /** The memory and journal folders discovery walks, and the memory index file, as the config sets them (file-memory.ts). */
 function fileStoreDirs(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): { memoryDir: string; journalDir: string; indexPath: string } {
-  const files = config?.memory?.files ?? {};
+  // A User agent's store has no path overrides (#391): its files are under its own folder.
+  const files = isUserAgentStore(paths) ? {} : (config?.memory?.files ?? {});
   const at = (fallback: string, value: string | undefined) => resolve(value ? (isAbsolute(value) ? value : resolve(paths.dataDir, value)) : fallback);
   return {
     memoryDir: resolve(fileMemoryDirectory({ config, paths }).dir),
