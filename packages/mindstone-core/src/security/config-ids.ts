@@ -8,6 +8,8 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
  * stay as setup has always allowed them (the setup wizard takes the agent id as typed).
  * - `routing.defaultAgentId`: setup's IDENTITY.md and USER.md go to `agents/<id>/` when the agent sets no file of its own.
  * - each key of `agents`: the identity-formation check reads `agents/<id>/IDENTITY.md` the same way.
+ * - `agents.<id>.persona` (#534): `<personas folder>/<id>/`. Null or "" means none and is allowed; a value of
+ *   spaces only is refused (it reads as none at run time, so it is never what was meant).
  * - `personas.active` and `personas.routes[].personaId`: `<personas folder>/<id>/`.
  * - `workflows.active` and `workflows.routes[].workflowId`: `<workflows folder>/<id>/workflow.json`.
  */
@@ -50,6 +52,19 @@ export function configIdIssues(config: unknown, before?: unknown): string[] {
   if (c.agents && typeof c.agents === "object" && !Array.isArray(c.agents)) {
     const had = b.agents && typeof b.agents === "object" && !Array.isArray(b.agents) ? (b.agents as object) : {};
     for (const key of Object.keys(c.agents)) if (!isConfigId(key) && (checkAll || !Object.hasOwn(had, key))) issues.push(`an agent's id (a key of agents) ${ID_RULE}`);
+    // An agent's own persona (#534): one folder name, or null for none.
+    for (const [key, agent] of Object.entries(c.agents as Record<string, unknown>)) {
+      if (!agent || typeof agent !== "object" || Array.isArray(agent) || !Object.hasOwn(agent, "persona")) continue;
+      const value = (agent as { persona?: unknown }).persona;
+      if (value === null || value === "") continue;
+      const before = (had as Record<string, unknown>)[key];
+      const previous = before && typeof before === "object" && !Array.isArray(before) ? (before as { persona?: unknown }).persona : undefined;
+      if (typeof value === "string" && !value.trim()) {
+        if (checkAll || value !== previous) issues.push(`agents.${key}.persona is only spaces: use null or "" for no persona`);
+        continue;
+      }
+      one(`agents.${key}.persona`, value, (kept) => kept === previous);
+    }
   }
   one("personas.active", c.personas?.active, (value) => value === b.personas?.active);
   one("workflows.active", c.workflows?.active, (value) => value === b.workflows?.active);

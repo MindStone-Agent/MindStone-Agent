@@ -1241,7 +1241,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
       draft: skills.filter((skill) => skill.source === "draft" && !skill.error).length,
     };
     const sessionKey = resolveConfiguredSessionKey(skillConfig, { agentId: skillConfig.routing?.defaultAgentId ?? "default" });
-    const personaResolution = resolveMindStonePersona({ config: skillConfig, sessionKey });
+    const personaResolution = resolveMindStonePersona({ config: skillConfig, agentId: skillConfig.routing?.defaultAgentId ?? "default", sessionKey });
     let personaRefs: { personaId: string; skills: Array<{ id: string; status: string }>; knowledgebases: Array<{ id: string; status: string }> } | undefined;
     if (personaResolution) {
       const persona = loadMindStonePersona(personasDirFromConfig(skillConfig, skillPaths), personaResolution.personaId);
@@ -1679,7 +1679,7 @@ async function runPersonaCommand(argv: string[]): Promise<void> {
 
   if (sub === "status") {
     const sessionKey = resolveConfiguredSessionKey(config, { agentId: config.routing?.defaultAgentId ?? "default" });
-    const resolution = resolveMindStonePersona({ config, sessionKey });
+    const resolution = resolveMindStonePersona({ config, agentId: config.routing?.defaultAgentId ?? "default", sessionKey });
     const active = resolution ? loadMindStonePersona(personasDir, resolution.personaId) : undefined;
     emit(
       {
