@@ -1221,6 +1221,206 @@
         "now": 1765499997
       },
       "expect": "identity_signature_expired"
+    },
+    {
+      "name": "signed-user-id-trailing-nbsp",
+      "note": "A signed user id with a trailing no-break space, which the gateway's trim would take off.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=doCa_v1ubwU_4aSZDu_zQXM9i8vKw_e9EppLSL7vmTG8c81KUxJ7M966q5uZiGaKnuXg9Hih6v97rhrQZ2pFAg",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca ",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-user-id-trailing-ideographic-space",
+      "note": "A signed user id with a trailing ideographic space (U+3000).",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=luRkOTx0THYB2CPQHaucLltJyIb-mF4AYFHYARy20ElDn-Zu-6nZO7-Fqqo2_cYmCMaTvNYE7KilfLf4AmcNCw",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca　",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-user-id-full-width",
+      "note": "A signed user id in full-width characters, which NFKC folds to the plain id.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=pY0RLHacbexCGTBrxX4Hbt5HqeZRTBQYBxPDwOLeDof5IApgxfvSvPtL15RX-fvROyZSOMgIpWgMUinpmxu-Cw",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "６６５０ｆ１ｃ２ａ９ｂ３ｅ４ｄ５ｆ６ａ７ｂ８ｃａ",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-user-id-superscript",
+      "note": "A signed user id ending in a superscript two (U+00B2), which NFKC folds to 2.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=QvwMnjW36uqUij-X_FT9gxa88sJFH-VgkMaQMZ3nd1ieptKao05tFOvsNxzcktisGBmHvc7rZhLiR0AOOaMoAw",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8c²",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-user-id-zero-width",
+      "note": "A signed user id with a zero-width space inside it (a format character).",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=jhmzDzgDqsGN4qxcJswyv-03ujXDrGKBjqPCuXm---uXQkH_YiDuiGtKvNSmbk_lxgWOTNBBcebQm_UeFd8mDQ",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3​e4d5f6a7b8ca",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-user-id-inner-space",
+      "note": "A signed user id with a space inside it.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=BGSfISAiARWCJ-Tl3LiUtaQ0PJ2g1WeKTAI8ZvOcQsUEYsX0sA4s0qQRvbc06td6g1XPdt6Zr3XcDuweOV6WCw",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3 e4d5f6a7b8ca",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-role-trailing-nbsp",
+      "note": "A signed role with a trailing no-break space.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=65_IalJh7gIu86xs3aI24uxGC4-DvqgTFUVLic9-QD2jvoYP57WdBdLA5W8Y2-P-Od9ESXSgwuoyOZkXC-uPBw",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca",
+          "x-mindstone-user-role": "USER ",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-role-full-width",
+      "note": "A signed role in full-width letters.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=tVImebfyrFB6roNKIg-Hyg0D-TjYWu8ms-kTa50UYwFJJQPQHe3E9MGKdl8IQeIbVUfH_r-QmUJ9FZkzwgG_Ag",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca",
+          "x-mindstone-user-role": "ＡＤＭＩＮ",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-conversation-trailing-nbsp",
+      "note": "A signed conversation id with a trailing no-break space.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=bnEEKIC-e0q9If3vsjK1qWaFRBIROiNFDhBn1zPMgo7SJoDfh2-o19N8VIqSlJuAb2Cuv8opaiRUo0ssnAIHDQ",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005 ",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
+      "name": "signed-history-leading-nbsp",
+      "note": "A signed history header with a leading no-break space.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=PihDbZB1zh06KLnozZ8juXUf0Ao9V05xvJh1Fs-EE6SZlamgxRxlD9hxB4suV3gSOmBjqkBQa0s1pHj_0gDNBw",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca",
+          "x-mindstone-user-role": "USER",
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005",
+          "x-mindstone-history": " full",
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
     }
   ]
 }
