@@ -1225,6 +1225,8 @@ async function userAgentModelAvailable(config: MindStoneConfig | undefined, mode
  * install no longer has. Undefined: the turn may run.
  */
 async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): Promise<string | undefined> {
+  // The turn's order at the entry points too (#561): an unconfigured install answers with the setup line, never a model refusal.
+  if (isSetupIncomplete(config)) return undefined;
   const locked = userAgentModel(config, record);
   if (!locked) return NO_USER_AGENT_MODEL_TEXT;
   if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);

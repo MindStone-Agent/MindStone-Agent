@@ -33,7 +33,8 @@ set -euo pipefail
 #        a plain turn runs on the agent's own, and the record keeps its model
 #   GU13 an unconfigured install (#561) with Users' agents on: the owner gets the User setup line and no model is asked;
 #        another User naming the agent gets the unknown-id 404, and so does the turn called directly for anyone but the
-#        owner (not "not set up"); an agent with no model, or one the install lacks, gets the setup line, not a model 409
+#        owner (not "not set up"); an agent with no model, or one the install lacks, gets the setup line, not a model 409,
+#        called directly and over HTTP (the entry points' model check is skipped there too)
 #       on Pi's default
 #   Binds gateway port base+120 (serialize per smoke protocol); starts a local model stub on a free port.
 
@@ -935,6 +936,14 @@ if (noModel.routed !== false || noModel.status !== SETUP_INCOMPLETE_STATUS || JS
 const configured = { ...config, routing: { ...config.routing, mode: "mock" } };
 const noModelConfigured = await runConfiguredRoute({ sessionKey: "user:user-one:ua-n1:gu13", agentId: "ua-n1", agentPaths: n1.paths, audience: "agent_owner", config: configured });
 if (noModelConfigured.status !== 409 || noModelConfigured.body?.code !== "no_model") F(`control: an agent with no model on a configured install: ${JSON.stringify(noModelConfigured)}`);
+// The same no-model agent over HTTP: the entry points skip their model check on an unconfigured install, so the owner
+// gets the setup line (200 from the Console, 503 on responses), never "no model to run on".
+const noModelChat = await post("/v1/chat/completions", { model: "mindstone/ua-n1", messages: [{ role: "user", content: "GU13-NOMODEL hello" }] }, who("user-one", "gu13-n"));
+const noModelChatText = noModelChat.status === 200 ? JSON.parse(noModelChat.text).choices?.[0]?.message?.content : undefined;
+if (noModelChatText !== SETUP_INCOMPLETE_USER_TEXT || noModelChat.text.includes(NO_USER_AGENT_MODEL_TEXT)) F(`a no-model agent over HTTP on an unconfigured install, chat completions: ${noModelChat.status} ${noModelChat.text.slice(0, 300)}`);
+const noModelResp = await post("/v1/responses", { model: "mindstone/ua-n1", input: "GU13-NOMODEL hello" }, who("user-one", "gu13-n2"));
+const noModelRespErr = (() => { try { return JSON.parse(noModelResp.text).error; } catch { return undefined; } })();
+if (noModelResp.status !== SETUP_INCOMPLETE_STATUS || noModelRespErr?.code !== "setup_incomplete" || noModelRespErr?.message !== SETUP_INCOMPLETE_USER_TEXT) F(`a no-model agent over HTTP on an unconfigured install, responses: ${noModelResp.status} ${noModelResp.text.slice(0, 300)}`);
 
 if (chats() !== stubBefore) F(`the model stub was asked on an unconfigured install (${chats() - stubBefore} calls)`);
 console.log("GU13 ok");
