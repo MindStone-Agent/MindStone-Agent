@@ -22,6 +22,8 @@ import {
   runMindStoneConfigWizard,
   ollamaDecisionSetupOptions,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   skillsDirFromConfig,
   buildMindStoneSkillsPrompt,
   sqliteMemoryDatabasePath,
@@ -329,7 +331,7 @@ function mindstoneContextMessage(): string {
 }
 
 function transcriptStatusMessage(sessionKeyInput?: unknown): { text: string; details: Record<string, unknown> } {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const { sessionKey: defaultSessionKey } = defaultAgentAndSession();
   const sessionKey = typeof sessionKeyInput === "string" && sessionKeyInput.trim() ? sessionKeyInput.trim() : defaultSessionKey;
   const sessions = listTranscriptSessions({ paths });
@@ -507,7 +509,7 @@ function recordPiAdapterTree(event: PiSessionTreeEvent): void {
 }
 
 function memoryStatusMessage(): { text: string; details: Record<string, unknown> } {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const stats = getSqliteMemoryIndexStats(paths);
   const text = [
     "MindStone memory status",
@@ -550,7 +552,7 @@ async function memorySearchMessage(query: string, limit: number): Promise<{ text
   // so auto-vs-manual pull can be compared empirically (#36 AC, shared schema).
   // "injected" is false here: manual search displays results, it does not inject
   // them into a model turn. Fail-open logger — never breaks the search path.
-  logRecallUsage("manual", query, hits, new Set());
+  logRecallUsage("manual", query, hits, new Set(), pathsForAgent(DEFAULT_AGENT_ID));
   return {
     text: [
       `MindStone recall search: ${query}`,

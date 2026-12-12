@@ -193,6 +193,8 @@ export function memoryFeedbackToolForTurn(turn: AgentSaveTurn, deps: {
 
 export type WeightingTurn = {
   config: MindStoneConfig | undefined;
+  /** The turn's agent store (#391): the weights it counts and the event it writes. Absent: the deps' paths. */
+  paths?: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   runId: string;
@@ -233,6 +235,11 @@ export class ExperientialWeightingQueue {
 
   idle(): Promise<void> {
     return this.#tail;
+  }
+
+  /** The turn's agent store: its own paths, else the deps'. */
+  #pathsOf(turn: WeightingTurn): MindStoneRuntimePaths | undefined {
+    return turn.paths ?? this.#deps.paths;
   }
 
   /** Never throws, never waits. */
@@ -293,6 +300,7 @@ export class ExperientialWeightingQueue {
           calibration: DECISION_NOT_CALIBRATED,
           ...detail,
         },
+        ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}),
       });
     } catch (error) {
       console.warn(`[mindstone] the use check could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
@@ -318,7 +326,7 @@ export class ExperientialWeightingQueue {
       seen.add(id);
       return true;
     });
-    const resolved = resolveWeightableMemories(hits.map((hit) => hit.sourceId || hit.id), { config: turn.config, ...(this.#deps.paths ? { paths: this.#deps.paths } : {}) });
+    const resolved = resolveWeightableMemories(hits.map((hit) => hit.sourceId || hit.id), { config: turn.config, ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}) });
     const results: MemoryResult[] = [];
     const ask: typeof hits = [];
     let skippedPastMax = 0;
@@ -330,7 +338,7 @@ export class ExperientialWeightingQueue {
         continue;
       }
       // Already counted today in this conversation: nothing to ask (the cap would stop the bump anyway).
-      if (useCapReached(memory.memoryId, conversationKey, { ...(this.#deps.paths ? { paths: this.#deps.paths } : {}), now: now() })) {
+      if (useCapReached(memory.memoryId, conversationKey, { ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}), now: now() })) {
         results.push({ memoryId: memory.memoryId, chunkId: hit.chunkId, outcome: "capped" });
         continue;
       }
@@ -372,7 +380,7 @@ export class ExperientialWeightingQueue {
       const entry: MemoryResult = { memoryId: memory.memoryId, chunkId: hit.chunkId, outcome: answer.outcome, ...(answer.answers ? { answers: answer.answers } : {}), ...(answer.contradicted ? { contradicted: true } : {}) };
       if (answer.outcome === "used") {
         try {
-          const use = recordAutomaticUse({ memory, reason: "decision_used_and_depended", conversationKey, turnId: turn.assistantEntry.id, chunkId: hit.chunkId, ...(answer.answers ? { answers: answer.answers } : {}), definitionHash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, ...(this.#deps.paths ? { paths: this.#deps.paths } : {}), now: now() });
+          const use = recordAutomaticUse({ memory, reason: "decision_used_and_depended", conversationKey, turnId: turn.assistantEntry.id, chunkId: hit.chunkId, ...(answer.answers ? { answers: answer.answers } : {}), definitionHash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}), now: now() });
           entry.outcome = use.applied ? "counted" : "capped";
         } catch (error) {
           console.warn(`[mindstone] a use the decision model found could not be recorded: ${error instanceof Error ? error.message : String(error)}`);

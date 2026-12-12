@@ -18,6 +18,7 @@ import { scopeMatchesRecallFilter } from "../app-engine/types.js";
 import { memoryRecordDate, zoneDayStart, zoneParts } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
 import { logRecallUsage } from "./recall-usage.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import type { MemoryDocument, MemoryHit, MemoryKind, MemoryRecallProvider } from "./types.js";
 
 export const MEMORY_SEARCH_TOOL_NAME = "mindstone_memory_search";
@@ -73,6 +74,8 @@ export type MemoryToolsOptions = {
   /** The clock relative dates resolve against (a smoke freezes it). */
   now?: () => Date;
   agentId?: string;
+  /** The agent store searched (#391): its recall-usage log gets the manual search's line. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
 };
 
 /** The zone relative dates resolve in: the process's TZ when it names a valid zone, else UTC. */
@@ -337,7 +340,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
     lines.push("", `Only the first ${MEMORY_SEARCH_CANDIDATES} candidates were checked; narrow the query, dates or kind to be sure nothing is missed.`);
   }
   // Manual recall is logged as such (#36), with what was shown. Fail-open.
-  logRecallUsage("manual", query || `(newest first${filterLine ? `: ${filterLine}` : ""})`, matched.slice(0, shown).map((entry) => entry.hit), new Set());
+  logRecallUsage("manual", query || `(newest first${filterLine ? `: ${filterLine}` : ""})`, matched.slice(0, shown).map((entry) => entry.hit), new Set(), options.paths);
   return textResult(lines.join("\n"), {
     ...details,
     provider: provider.id,

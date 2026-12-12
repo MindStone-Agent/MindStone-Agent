@@ -45,6 +45,7 @@ import {
   type MindStoneConfig,
   type MindStoneTurnComponents,
   type TurnClassification,
+  type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 
 export const KB_SEARCH_TOOL_NAME = "kb_search";
@@ -63,6 +64,8 @@ const KB_SEARCH_LISTED = 12;
 
 export type KbSearchTurn = {
   config: MindStoneConfig | undefined;
+  /** The turn's agent store (#391): its recall-usage log gets the search's line. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
   audience: "owner" | "non_owner" | "tenant";
   /** The turn's recall scope (recallScope, else scope): hits are filtered by it as recall filters them. */
   scope?: Record<string, string>;
@@ -247,7 +250,7 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
         ? `${leftOut} more result${leftOut === 1 ? "" : "s"} left out ${trimmedBy === "size" ? `to keep this under ${KB_SEARCH_MAX_OUTPUT_CHARS} characters` : `by limit ${limit}`}. Narrow the query${kb === undefined ? " or give kb" : ""} to see them.`
         : undefined;
       // Manual recall is logged as such (#36), with what was shown, as memory search logs its own. Fail-open.
-      logRecallUsage("manual", query, hits.slice(0, shown), new Set());
+      logRecallUsage("manual", query, hits.slice(0, shown), new Set(), turn.paths);
       return textResult(frameKbResult(`${JSON.stringify(seenOutsideText(query, 100))}${kb !== undefined ? ` in kb ${JSON.stringify(seenOutsideText(kb, 64))}` : ""}`, listing, note), {
         query,
         ...(kb !== undefined ? { kb } : {}),

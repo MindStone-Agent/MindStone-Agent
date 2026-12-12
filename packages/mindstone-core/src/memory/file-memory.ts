@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
 import type { MemoryDocument, MemoryKind } from "./types.js";
 
 export type FileMemoryDiscoveryOptions = {
@@ -178,7 +179,7 @@ export function fileMemoryDirectory(options: FileMemoryDiscoveryOptions = {}): {
   const paths = options.paths ?? runtimePathsFromEnv();
   const filesConfig = options.config?.memory?.files ?? {};
   return {
-    dir: resolveConfiguredPath(paths.memoryDir, paths.dataDir, filesConfig.memoryDir),
+    dir: resolveConfiguredPath(paths.memoryDir, paths.dataDir, isUserAgentStore(paths) ? undefined : filesConfig.memoryDir),
     discovered: filesConfig.enabled !== false && (filesConfig.includeMemoryFiles ?? true),
   };
 }
@@ -189,10 +190,13 @@ export function discoverFileMemoryDocuments(options: FileMemoryDiscoveryOptions 
   const filesConfig = config?.memory?.files ?? {};
   if (filesConfig.enabled === false) return [];
 
-  const memoryDir = resolveConfiguredPath(paths.memoryDir, paths.dataDir, filesConfig.memoryDir);
-  const journalsDir = resolveConfiguredPath(paths.journalDir, paths.dataDir, filesConfig.journalsDir);
-  const logPath = resolveConfiguredPath(paths.logPath, paths.dataDir, filesConfig.logPath);
-  const indexPath = resolveConfiguredPath(paths.memoryIndexPath, paths.dataDir, filesConfig.indexPath);
+  // A User agent's store has no path overrides (#391): its files are under its own folder.
+  const overrides = isUserAgentStore(paths) ? {} : filesConfig;
+  const memoryDir = resolveConfiguredPath(paths.memoryDir, paths.dataDir, overrides.memoryDir);
+  const journalsDir = resolveConfiguredPath(paths.journalDir, paths.dataDir, overrides.journalsDir);
+  const logPath = resolveConfiguredPath(paths.logPath, paths.dataDir, overrides.logPath);
+  const indexPath = resolveConfiguredPath(paths.memoryIndexPath, paths.dataDir, overrides.indexPath);
+  const idRoot = agentDataDir(paths);
   const includeMemoryFiles = filesConfig.includeMemoryFiles ?? true;
   const includeJournals = filesConfig.includeJournals ?? true;
   const includeLog = filesConfig.includeLog ?? true;
@@ -206,21 +210,21 @@ export function discoverFileMemoryDocuments(options: FileMemoryDiscoveryOptions 
   };
 
   if (includeMemoryFiles) {
-    push(readMarkdownDocument({ path: indexPath, root: paths.dataDir, fallbackKind: "index", idPrefix: "memory" }));
+    push(readMarkdownDocument({ path: indexPath, root: idRoot, fallbackKind: "index", idPrefix: "memory" }));
     for (const path of walkMarkdownFiles(memoryDir)) {
-      push(readMarkdownDocument({ path, root: paths.dataDir, fallbackKind: path === indexPath ? "index" : "custom", idPrefix: "memory", learnedDir: join(memoryDir, "learned") + sep }));
+      push(readMarkdownDocument({ path, root: idRoot, fallbackKind: path === indexPath ? "index" : "custom", idPrefix: "memory", learnedDir: join(memoryDir, "learned") + sep }));
     }
   }
 
   if (includeJournals) {
     for (const path of walkMarkdownFiles(journalsDir)) {
       if (path.endsWith("/README.md")) continue;
-      push(readMarkdownDocument({ path, root: paths.dataDir, fallbackKind: "journal", idPrefix: "journal" }));
+      push(readMarkdownDocument({ path, root: idRoot, fallbackKind: "journal", idPrefix: "journal" }));
     }
   }
 
   if (includeLog) {
-    push(readMarkdownDocument({ path: logPath, root: paths.dataDir, fallbackKind: "log", idPrefix: "log" }));
+    push(readMarkdownDocument({ path: logPath, root: idRoot, fallbackKind: "log", idPrefix: "log" }));
   }
 
   return docs;
