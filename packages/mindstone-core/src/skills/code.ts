@@ -45,7 +45,7 @@ import {
   writeSync,
   type Stats,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseSkillProposal } from "../channels/approval.js";
 
 /** The limits on a skill's files, with the reasons in docs/operations/SKILLS.md ("Skills with files"). */
@@ -245,6 +245,43 @@ function fdRelativeRoot(): string | undefined {
   }
 }
 
+/**
+ * Where entries can't be named through the open folder (macOS), a folder is read only when no other user
+ * can change it: it is owned by this user (or root), and not writable by group or others unless it is
+ * sticky (as /tmp is). On Linux the walk names entries through the open folder and needs no such rule.
+ */
+function writableByAnother(stat: Stats): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined) return false;
+  const sticky = (stat.mode & 0o1000) !== 0;
+  return (stat.uid !== uid && stat.uid !== 0) || ((stat.mode & 0o022) !== 0 && !sticky);
+}
+
+/** The refusal for a folder another user can change. */
+function writableByAnotherProblem(label: string): string {
+  return `${label} can be changed by another user; build from a folder only you can write`;
+}
+
+/**
+ * Without fd-relative names: the first folder above `path` (up to /) that another user can change, if any.
+ * A link on the way is judged as a link (owned by root on macOS's /var and /tmp), not followed.
+ */
+function ancestorWritableByAnother(path: string): string | undefined {
+  let current = resolve(path);
+  for (;;) {
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+    let stat: Stats;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      return undefined;
+    }
+    if (stat.isDirectory() && writableByAnother(stat)) return current;
+  }
+}
+
 export type ReadNoFollowResult = { ok: true; bytes: Buffer } | { ok: false; error: string };
 
 /**
@@ -299,6 +336,8 @@ export type SkillFilesReadHooks = {
   afterOpenDir?: (folder: { path: string; full: string }) => void;
   /** After the walk, before any file is read. */
   afterWalk?: (walked: Array<{ path: string; full: string }>) => void;
+  /** After every file is read, just before the folders are checked again. */
+  beforeFolderCheck?: () => void;
 };
 
 /**
@@ -333,9 +372,11 @@ function manifestMismatch(manifest: SkillFileManifestEntry[], expect: SkillFileM
  * open from before it is listed until every file is read, and must be the folder (device and inode) its
  * parent's listing showed; every entry is looked at without following it and must be a regular file or a
  * folder; every file is opened without following a link and must be the very file (device and inode) the
- * listing showed. On Linux entries are named through the open folder (/proc/self/fd), so a folder swapped
- * after it was opened is not followed at all; on every platform the walk finally checks that each folder's
- * path still leads to the folder it opened, and refuses the whole set if one doesn't.
+ * listing showed. On Linux entries are named through the open folder (/proc/self/fd). Elsewhere (macOS)
+ * names go through paths, so every folder, and every folder above the files folder, must be one no other
+ * user can change (judged on the open descriptor, and up to /). On every platform the walk finally checks
+ * that each folder's path, the files folder's included, still leads to the folder it opened, and refuses
+ * the whole set if one doesn't.
  */
 export function readSkillFilesDir(
   dir: string,
@@ -370,20 +411,26 @@ export function readSkillFilesDir(
     opened.push(folder);
     if (!stat.isDirectory()) return { error: rel === "" ? "the files folder is not a folder" : `${quoteSkillFilePath(rel)} is not a folder` };
     if (expect && (stat.dev !== expect.dev || stat.ino !== expect.ino)) return { error: `the folder ${quoteSkillFilePath(rel)} changed while it was read` };
+    // Judged on the open descriptor, which no one can swap: without fd-relative names, only a folder no
+    // other user can change is read.
+    if (!fdRoot && writableByAnother(stat)) return { error: writableByAnotherProblem(rel === "" ? "the files folder" : `the folder ${quoteSkillFilePath(rel)}`) };
     return folder;
   };
   try {
     const walked: Array<{ path: string; full: string; at: string; dev: number; ino: number }> = [];
+    if (!fdRoot) {
+      const above = ancestorWritableByAnother(dir);
+      if (above) return refuse(writableByAnotherProblem("a folder above the files folder"));
+    }
     const root = openFolder(dir, dir, "");
     if (root && "error" in root) return refuse(root.error);
     if (root) {
       const skip = new Set(options.skipTopLevel ?? []);
       const stack: Array<{ folder: { fd: number; full: string; rel: string }; depth: number }> = [{ folder: root, depth: 0 }];
-      let dirs = 0;
+      // Folders are counted as they are found, before one is opened, so no more than the limit is ever held open.
+      let dirs = 1;
       while (stack.length > 0) {
         const { folder, depth } = stack.pop()!;
-        dirs += 1;
-        if (dirs > SKILL_FILES_LIMITS.maxDirs) return refuse(`a skill's files are in at most ${SKILL_FILES_LIMITS.maxDirs} folders`);
         options.hooks?.afterOpenDir?.({ path: folder.rel, full: folder.full });
         let names: string[];
         try {
@@ -407,6 +454,8 @@ export function readSkillFilesDir(
           if (stat.isDirectory()) {
             // A folder at depth maxDepth could only hold files deeper than the limit.
             if (depth + 1 >= SKILL_FILES_LIMITS.maxDepth) return refuse(`the path ${quoteSkillFilePath(`${rel}/...`)} is more than ${SKILL_FILES_LIMITS.maxDepth} levels deep`, rel);
+            dirs += 1;
+            if (dirs > SKILL_FILES_LIMITS.maxDirs) return refuse(`a skill's files are in at most ${SKILL_FILES_LIMITS.maxDirs} folders`);
             const child = openFolder(at, full, rel, { dev: stat.dev, ino: stat.ino });
             if (!child || "error" in child) return refuse(child ? child.error : `${quoteSkillFilePath(rel)} is missing`, rel);
             stack.push({ folder: child, depth: depth + 1 });
@@ -428,7 +477,8 @@ export function readSkillFilesDir(
       if (total > SKILL_FILES_LIMITS.maxTotalBytes) return refuse(`a skill's files hold at most ${SKILL_FILES_LIMITS.maxTotalBytes} bytes in all`);
       entries.push({ path: file.path, bytes: read.bytes });
     }
-    // Every folder's path must still lead to the folder that was opened and listed.
+    options.hooks?.beforeFolderCheck?.();
+    // Every folder's path, the files folder's included, must still lead to the folder that was opened and listed.
     for (const folder of opened) {
       let now: Stats;
       try {
@@ -944,6 +994,7 @@ function firstHeading(markdown: string): string | undefined {
  * SKILL.md limit. Names the first field that fails.
  */
 export function skillSourceTextProblem(meta: SkillSourceMeta, skillMarkdown: string): string | undefined {
+  if (meta.version !== undefined && !/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/.test(meta.version)) return "version isn't allowed: at most 64 characters of letters, digits and . + -";
   const fields = {
     id: meta.id ?? "",
     label: meta.label ?? "",
@@ -976,6 +1027,12 @@ export function readSkillSourceDir(folder: string, options: { overrides?: SkillS
     if (!lstatSync(root).isDirectory()) return { ok: false, error: `${folder} is not a folder` };
   } catch (error) {
     return { ok: false, error: `${folder} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  // Without fd-relative names (macOS), the source folder and every folder above it must be ones no other
+  // user can change: SKILL.md and skill.json are read by path from it.
+  if (!fdRelativeRoot()) {
+    if (writableByAnother(lstatSync(root))) return { ok: false, error: writableByAnotherProblem("the skill folder") };
+    if (ancestorWritableByAnother(root)) return { ok: false, error: writableByAnotherProblem("a folder above the skill folder") };
   }
   const top = readdirSync(root);
   if (!top.includes("SKILL.md")) return { ok: false, error: "the folder has no SKILL.md (named exactly that)" };

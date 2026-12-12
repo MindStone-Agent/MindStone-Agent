@@ -23,10 +23,16 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-skill-files-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 100))"
+# Set to 1 just before the verdict: a run that stops anywhere else (a crash under set -e) exits non-zero,
+# whatever the shell's EXIT trap would otherwise pass on (bash 3.2 can exit 0 there).
+reached_end=0
 cleanup() {
+  local rc=$?
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
   chmod -R u+rwx "${TEMP_RUNTIME}" >/dev/null 2>&1 || true
   rm -rf "${TEMP_RUNTIME}"
+  [[ "${reached_end}" == 1 ]] || exit 1
+  exit "${rc}"
 }
 trap cleanup EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
@@ -186,7 +192,7 @@ if grep -q "skill files: not publishing to the sandbox: the skill-files folder i
 
 # Which turns are told where skills' files are, and what the sandbox's tools say (gateway code, no gateway run).
 node --input-type=module - <<'NODE' || FAILED=$((FAILED + 1))
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createSandboxToolDefinitions, gatewaySandboxOptions, skillFilesAccessForTurn } from "./packages/mindstone-gateway/dist/index.js";
@@ -203,6 +209,7 @@ check("F4 without MINDSTONE_SKILL_FILES_DIR no turn is pointed at /skills", !ski
 check("F4 a turn with neither read nor bash is not pointed at /skills", !skillFilesAccessForTurn({ ...on, routing: { pi: { gatewayBuiltinTools: ["write", "edit"] } } }, "owner", env).root && skillFilesAccessForTurn({ ...on, routing: { pi: { gatewayBuiltinTools: ["bash"] } } }, "owner", env).root === "/skills");
 check("F4 the sandbox options say when skills' files are mounted", gatewaySandboxOptions(on, env).skillFiles === true && gatewaySandboxOptions(on, {}).skillFiles === undefined);
 const dir = mkdtempSync(join(tmpdir(), "skill-files-note-"));
+process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
 writeFileSync(join(dir, "token"), "t".repeat(40));
 const factories = { createBashToolDefinition: () => ({ name: "bash", description: "Bash.", execute() {} }), createReadToolDefinition: () => ({ name: "read", description: "Read.", execute() {} }), createWriteToolDefinition: () => ({ name: "write", execute() {} }), createEditToolDefinition: () => ({ name: "edit", execute() {} }) };
 const defs = (skillFiles) => createSandboxToolDefinitions({ factories, sandbox: { url: "http://sandbox.test:8080", tokenFile: join(dir, "token"), tools: ["read", "bash"], ...(skillFiles ? { skillFiles } : {}) }, sessionKey: "k" });
@@ -213,6 +220,7 @@ NODE
 
 # Reached only when every section ran (the mutation script counts a kill only from a run that got here).
 echo "Skill files smoke: every section ran."
+reached_end=1
 if [[ "${FAILED}" -gt 0 ]]; then
   echo "Skill files smoke test failed: ${FAILED} check(s) (core failures are counted once)."
   exit 1

@@ -199,6 +199,8 @@ export function loadMindStoneSkillArtifact(dir: string, skillId: string, source:
 
 function discoverArtifactDirs(dir: string, source: MindStoneSkillSource): MindStoneSkillSummary[] {
   if (!existsSync(dir)) return [];
+  // An install interrupted part-way leaves a dot folder behind; one older than a minute is swept here.
+  if (source === "installed") sweepInstallLeftovers(dir);
   const summaries: MindStoneSkillSummary[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -475,7 +477,7 @@ export function writeInstalledMindStoneSkill(
   skillsDir: string,
   artifact: MindStoneSkillArtifact,
   skillMarkdown: string,
-  options: { files?: SkillFileEntry[]; /** Internal, for the smoke's failure test only. */ hooks?: { beforeSwap?: () => void } } = {},
+  options: { files?: SkillFileEntry[]; /** Internal, for the smoke's failure tests only. */ hooks?: { beforeSwap?: () => void; afterMoveOld?: () => void } } = {},
 ): string {
   const idError = validateSkillId(artifact.id);
   if (idError) throw new Error(idError);
@@ -488,6 +490,7 @@ export function writeInstalledMindStoneSkill(
   const { files: _given, ...withoutFiles } = artifact;
   const written: MindStoneSkillArtifact = { ...withoutFiles, ...(checked.manifest.length > 0 ? { files: checked.manifest } : {}) };
   const fresh = !existsSync(join(installedDir, "skill.json"));
+  sweepInstallLeftovers(skillsDir);
   // All or nothing: the whole skill (its files, SKILL.md, then skill.json) is written into a new folder
   // beside the installed one, and only then swapped in. A failure part-way leaves the installed skill as it
   // was, files and all. The new folder's name starts with a dot, which is never a skill id.
@@ -503,6 +506,7 @@ export function writeInstalledMindStoneSkill(
     if (pathPresent(installedDir)) {
       old = join(skillsDir, `.replaced-${artifact.id}-${randomBytes(6).toString("hex")}`);
       renameSync(installedDir, old);
+      options.hooks?.afterMoveOld?.();
     }
     renameSync(staging, installedDir);
   } catch (error) {
@@ -517,6 +521,36 @@ export function writeInstalledMindStoneSkill(
   // disabled skill stays disabled until an admin enables it.
   if (fresh) forgetDisabledMindStoneSkill(skillsDir, artifact.id);
   return installedDir;
+}
+
+/** How old an install's leftover folder must be before it is swept: no install takes this long. */
+const INSTALL_LEFTOVER_AGE_MS = 60_000;
+
+/**
+ * Remove `.install-*` and `.replaced-*` folders older than a minute from the skills directory: what an
+ * install interrupted part-way (a crash, a kill) leaves. Swept when skills are listed and before an
+ * install. Best effort; a newer one may be an install running now, and is left alone.
+ */
+export function sweepInstallLeftovers(skillsDir: string, now = Date.now()): string[] {
+  const swept: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(skillsDir);
+  } catch {
+    return swept;
+  }
+  for (const name of names) {
+    if (!name.startsWith(".install-") && !name.startsWith(".replaced-")) continue;
+    try {
+      const stat = lstatSync(join(skillsDir, name));
+      if (now - stat.mtimeMs < INSTALL_LEFTOVER_AGE_MS) continue;
+      rmSync(join(skillsDir, name), { recursive: true, force: true });
+      swept.push(name);
+    } catch {
+      // Left for the next sweep.
+    }
+  }
+  return swept;
 }
 
 /** Anything at `path`, a dangling link included. */

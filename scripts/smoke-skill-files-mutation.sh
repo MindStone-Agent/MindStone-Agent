@@ -54,7 +54,7 @@ sys.exit(1)
 # What a run may leave behind: its temporary folders, a gateway still listening on the smoke's port, and
 # anything new at the top of the copied tree.
 leftovers() {
-  { ls -d "${TMPDIR:-/tmp}"/mindstone-agent-skill-files-smoke.* 2>/dev/null || true; }
+  { ls -d "${TMPDIR:-/tmp}"/*skill-files-* 2>/dev/null || true; }
   if curl -s -m 2 -o /dev/null "http://127.0.0.1:${SMOKE_PORT}/health"; then echo "a gateway still listening on ${SMOKE_PORT}"; fi
   { ls -A "${WORK}/tree" | grep -vxF -f "${WORK}/tree-entries" || true; }
 }
@@ -78,6 +78,15 @@ G=packages/mindstone-gateway/src/index.ts
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<EOT || true
 hard links allowed|F2 a hard-linked file is refused|${F}|  if (stat.isFile() && stat.nlink > 1) return "has another hard link";\n|
+linux: entries named by path, not through the open folder|F2 without fd-relative names, a folder another user can change is refused|${F}|    return lstatSync("/proc/self/fd").isDirectory() ? "/proc/self/fd" : undefined;|    return undefined;
+a folder another user can change is read|F2 without fd-relative names, a folder another user can change is refused|${F}|    if (!fdRoot && writableByAnother(stat)) return|    if (!fdRoot && Math.random() < 0 && writableByAnother(stat)) return
+the folders above the files folder are not checked|F2 without fd-relative names, a folder above the files folder that another user can change is refused|${F}|      if (above) return refuse(|      if (Math.random() < 0 && above) return refuse(
+the files folder is not checked again at the end|F2 the files folder swapped for a link after it is opened is refused|${F}|    for (const folder of opened) {\n      let now: Stats;|    for (const folder of opened.slice(1)) {\n      let now: Stats;
+the sandbox copy reads SKILL.md through a link|F3 an installed SKILL.md that is a link is not published|${F}|  const md = readRegularFileNoFollow(join(skillDir, "SKILL.md"), SANDBOX_SKILL_MD_MAX_BYTES, "SKILL.md");|  const md = { ok: true as const, bytes: readFileSync(join(skillDir, "SKILL.md")), error: "" };
+the installed skill is not put back after a failed swap|F2 a failure after the installed skill was moved aside puts it back|${A}|    if (old && !pathPresent(installedDir)) renameSync(old, installedDir);|
+leftovers not swept when skills are listed|F2 install leftovers older than a minute are swept when skills are listed|${A}|  if (source === "installed") sweepInstallLeftovers(dir);|
+leftovers not swept before an install|F2 install leftovers older than a minute are swept before an install|${A}|  const fresh = !existsSync(join(installedDir, "skill.json"));\n  sweepInstallLeftovers(skillsDir);|  const fresh = !existsSync(join(installedDir, "skill.json"));
+the version skips the text rule|F2 --from-dir refuses hidden, direction and control characters|${F}|  if (meta.version !== undefined && !/^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}\$/.test(meta.version)) return|  if (Math.random() < 0) return
 an open can hang on a FIFO (no O_NONBLOCK)|F2 a FIFO swapped in after the walk doesn't hang the read|${F}|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NOFOLLOW {PIPE} O_NONBLOCK);|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NOFOLLOW);
 folders not checked again after the read|F2 a folder swapped for a link during the walk is not followed|${F}|      if (now.dev !== folder.dev {PIPE}{PIPE} now.ino !== folder.ino) return refuse(|      if (Math.random() < 0) return refuse(
 MAX_DIRS 256 to 2560|F2 more than 256 folders refused|${F}|  maxDirs: 256,|  maxDirs: 2560,
@@ -147,8 +156,13 @@ a second path in the gateway: the folder name in a constant|F6 nothing outside t
 skill_load points at an unpublished copy|F5 not published: no path given|packages/mindstone-core/src/skills/load-tool.ts|available: Boolean(root && options.files?.isPublished?.(wanted, skillFilesFingerprint(skillMarkdown, manifest)))|available: Boolean(root)
 EOT
 
+# Mutants named "linux: ..." change what only Linux does (entries named through the open folder); elsewhere
+# they are skipped, counted, and listed, never counted as kills.
+FD_RELATIVE=0
+[[ -d /proc/self/fd ]] && FD_RELATIVE=1
 killed=0
 matched=0
+skipped=()
 survived=()
 broken=()
 while IFS='|' read -r name expect file find replace; do
@@ -156,6 +170,7 @@ while IFS='|' read -r name expect file find replace; do
   # MUTANT_ONLY=<text>: only the mutants whose name contains it (to re-check one after a fix).
   [[ -z "${MUTANT_ONLY:-}" || "${name}" == *"${MUTANT_ONLY}"* ]] || continue
   matched=$((matched + 1))
+  if [[ "${name}" == linux:* && "${FD_RELATIVE}" == 0 ]]; then skipped+=("${name}"); echo "SKIPPED (Linux only): ${name}"; continue; fi
   # The check named must exist, exactly, in the clean run: a mutant can't be killed by a name that isn't one.
   if ! grep -qxF "PASS ${expect}" "${WORK}/clean.log"; then broken+=("${name} (no check is named exactly: ${expect})"); continue; fi
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
@@ -189,6 +204,9 @@ PY
   fi
 done <<<"${MUTANTS}"
 if [[ "${matched}" -eq 0 ]]; then echo "no mutant matched${MUTANT_ONLY:+ MUTANT_ONLY=${MUTANT_ONLY}}"; exit 1; fi
+# The full set is pinned: a mutant lost from the list (an edit, a bad merge) fails the check.
+EXPECTED_MUTANTS=77
+[[ -n "${MUTANT_ONLY:-}" || ${matched} -eq ${EXPECTED_MUTANTS} ]] || { echo "expected ${EXPECTED_MUTANTS} mutants, ran ${matched}"; exit 1; }
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
@@ -196,4 +214,5 @@ if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
   echo "Skill files mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
   exit 1
 fi
-echo "Skill files mutation check passed: all ${killed} mutants killed by name."
+if [[ ${#skipped[@]} -gt 0 ]]; then printf 'SKIPPED (Linux only): %s\n' "${skipped[@]}"; fi
+echo "Skill files mutation check passed: all ${killed} mutants killed by name${skipped[0]:+, ${#skipped[@]} skipped here (Linux only)}."
