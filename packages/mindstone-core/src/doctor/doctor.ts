@@ -644,9 +644,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       }
       const notes = [
         ...(outside.length > 0 ? [`${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`] : []),
-        ...(unchecked.length > 0 ? [`${unchecked.join(", ")} set no model (neither their own defaultModel nor routing.defaultModel), so they run on Pi's own default model, which the list can't check; set routing.defaultModel to a model in the list, or give each its own`] : []),
+        ...(unchecked.length > 0 ? [`no model is set for ${unchecked.map((id) => `agent ${id}`).join(", ")} (no defaultModel of its own, and routing.defaultModel is unset or an agent alias), so ${unchecked.length === 1 ? "it runs" : "they run"} on Pi's own default model, which the list can't check; set routing.defaultModel to a model in the list, or give ${unchecked.length === 1 ? "the agent" : "each agent"} its own`] : []),
       ];
-      if (notes.length > 0) {
+      if (!modelRoute) {
+        check(checks, "info", "routing.availableModels", "Agents' models aren't checked on this route", `routing.mode is ${routingMode}; the list is checked on the pi and pi-session routes`);
+      } else if (notes.length > 0) {
         check(checks, "warn", "routing.availableModels", "Some agents may use a model outside routing.availableModels", notes.join(". "));
       } else {
         check(checks, "pass", "routing.availableModels", "Every agent uses a model in routing.availableModels", `${allowlist.ids.size} model${allowlist.ids.size === 1 ? "" : "s"} allowed`);

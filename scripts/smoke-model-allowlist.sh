@@ -160,12 +160,12 @@ alist | grep -E "routing.availableModels" | grep -q "follower (gamma/other)" || 
 # An agent that names no model and has no install default runs on Pi's own default: reported, never a pass.
 edit 'delete c.routing.defaultModel; delete c.agents.follower; c.agents.research.defaultModel = "alpha/stub-model"'
 alist | grep -q "\[warn\].*may use a model outside" || fail A3 "an agent with no model at all is not reported: $(alist)"
-alist | grep -q "default set no model" || fail A3 "the agent with no model is not named: $(alist)"
+alist | grep -q "no model is set for agent default" || fail A3 "the agent with no model is not named: $(alist)"
 alist | grep -q "\[pass\]" && fail A3 "a pass while an agent runs on Pi's own default"
 # With the install default in the list, the alias is that model: nothing to report.
 edit 'c.routing.defaultModel = "alpha/stub-model"'
 alist | grep -q "\[pass\]" || fail A3 "no pass although every agent resolves to a listed model: $(alist)"
-alist | grep -q "set no model" && fail A3 "an agent on the alias is reported although routing.defaultModel is set"
+alist | grep -q "no model is set for" && fail A3 "an agent on the alias is reported although routing.defaultModel is set"
 # The routing default agent is checked even with no agents entry of its own.
 edit 'c.routing.defaultModel = "gamma/other"; c.routing.defaultAgentId = "main"; delete c.agents.default; delete c.agents.research'
 alist | grep -q "main (gamma/other)" || fail A3 "the routing default agent is not checked: $(alist)"
@@ -174,7 +174,12 @@ edit "${BASE_EDIT}"; edit 'c.routing.availableModels = ["alpha/stub-model"]; c.a
 alist | grep -q "research (bare, no provider named)" || fail A3 "a bare model id is not flagged with its reason: $(alist)"
 # Off the Pi routes (the mock route runs its own models) the list says nothing about agents.
 edit 'c.routing.mode = "mock"; c.agents.research.defaultModel = "gamma/other"'
-alist | grep -q "may use a model outside\|set no model" && fail A3 "the mock route is flagged: $(alist)"
+alist | grep -q "may use a model outside\|no model is set for" && fail A3 "the mock route is flagged: $(alist)"
+alist | grep -q "\[pass\]" && fail A3 "a pass on the mock route, which the list is not checked on: $(alist)"
+alist | grep -q "aren't checked on this route" || fail A3 "the mock route does not say the list is not checked there: $(alist)"
+# The plain pi route is checked like pi-session.
+edit 'c.routing.mode = "pi"'
+alist | grep -q "research (gamma/other)" || fail A3 "the pi route is not checked: $(alist)"
 edit "${BASE_EDIT}"
 # A list that can't be read (hand-edited): warned, ignored.
 edit 'c.routing.availableModels = ["nonsense"]; c.routing.defaultModel = "beta/stub-model"'
@@ -246,6 +251,7 @@ const expectations: Array<[string, boolean]> = [
   ["recover from an object: clear", isAdvancedChange("routing.availableModels.a", { routing: {} }, { routing: { availableModels: { a: "x" } } }) === false],
   ["recover from an object: valid list", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: ["a/b"] } }, { routing: { availableModels: { a: "x" } } }) === false],
   ["an object stays advanced", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: { a: "x/y", b: "c/d" } } }, { routing: { availableModels: { a: "x/y" } } }) === true],
+  ["recover from an object: an invalid list stays advanced", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: ["zz"] } }, { routing: { availableModels: { a: "x" } } }) === true],
   ["a valid list turned into an object", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: { a: "x/y" } } }, { routing: { availableModels: ["a/b"] } }) === true],
   ["non-string", ask([1]) === true],
   ["a sibling key", isAdvancedChange("routing.nonOwnerAgents", { routing: { nonOwnerAgents: ["x"] } }, {}) === true],
