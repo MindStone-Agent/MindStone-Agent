@@ -309,6 +309,13 @@ built-in tools, skills and personas off), read by the turn's tool assembly; #395
 15: a User agent's own IDENTITY.md, USER.md and handoff, from its folder. Row 19: approvals carry `ownerKey` and
 `agentId`, and only the owner sees or decides a User agent's. Session keys are `user:<userKey>:<agentId>:<conversation>`.
 
+**Built in part b.** `/user/agents` (list, options, create, rename, purpose, Ranked Recall, remove) and the owner's
+approvals routes, every one through the same owner check as a turn, with the same 404. The model is chosen at creation
+from `routing.defaultModel` (and, once #546 is merged in, the install's list of available models), then fixed; with
+neither set, creation is refused readably. The cap is `multiUser.maxAgentsPerUser` (default 5, on the gateway host until
+#395 moves it into the User policy). The index writer writes version 2 under a lock, carries version 1 entries forward
+as `model: null` (they follow `routing.defaultModel`), and keeps entries the reader leaves out.
+
 ### 4.2 Target entities
 
 The data model is User, then many agents, each with its own memory, personas, skills and sandbox.
