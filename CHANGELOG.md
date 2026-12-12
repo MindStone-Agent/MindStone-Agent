@@ -6,6 +6,20 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.9-beta] - 2026-12-12
+
+Tested with **MindStone Console 0.2.7-beta**.
+
+### What's new for you
+- **Long conversations keep going.** When a conversation outgrows the model's context window, the oldest messages now drop out instead of the conversation being summarized early. A conversation that a repeated session entry had made impossible to open loads again, and the turn after a very large message keeps the conversation's summary.
+- **Your compaction settings now apply.** The `routing.pi.compaction` settings in the config file were reset before every turn. They take effect now. Read **Before you upgrade** below if you've set any of them.
+- **A proposal the agent writes badly gets one fix in the same turn.** If a proposal comes out malformed, the agent gets one chance to correct it before replying, so you usually see the card instead of a "wasn't saved" note.
+- **You see when a proposal is being written or was stopped.** While the agent writes a proposal, the Console shows "Writing a proposal for your approval…" under the reply. If you stop a reply partway through a proposal, it ends with a note that the proposal wasn't put up for approval.
+- **Each agent can have its own persona and delegation rules.** An Admin can set which persona answers for an agent and which other agents it may ask for help, in the config file or through the admin API, without the advanced-settings permission.
+- **An Admin can list the models agents may use.** With `routing.availableModels` set, the gateway's model list marks which models are allowed, and the doctor flags any agent set to a model outside the list. Agents keep working meanwhile: the list isn't enforced on chats yet.
+- **Groundwork for Users' own agents.** A new setting prepares a separate data folder for each User's agent. It's off on every install, and nothing changes while it's off.
+- **The gateway checks its token and password in constant time**, so how long a wrong guess takes to be refused reveals nothing about the right value.
+
 ### Before you upgrade
 - **The `routing.pi.compaction` settings now take effect** (#507). Until now each turn reset them before Pi read them, so on the pi-session route Pi summarized a conversation at its own defaults: when it came within 16,384 tokens of the model's limit, keeping about 20,000 tokens word for word. From this release:
   - `reserveTokensFloor` (default 20,000) applies on every install, so Pi summarizes about 3,600 tokens sooner than before: at 108,000 tokens on a 128,000-token model instead of 111,616.
@@ -711,7 +725,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.9-beta...HEAD
+[0.3.9-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...v0.3.9-beta
 [0.3.8-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...v0.3.8-beta
 [0.3.7-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.6-beta...v0.3.7-beta
 [0.3.6-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...v0.3.6-beta
