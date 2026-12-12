@@ -250,6 +250,10 @@ skill's instructions are relative to `/skills/<id>/`. For that reason a file
 named `SKILL.md` or `skill.json` at the top of `files/` is refused (in any
 case); one in a subfolder is fine.
 
+A change made on the Skills page or through the admin API reaches `/skills`
+at once; a change made with the `mindstone` command line arrives within a few
+seconds.
+
 **The limits**, and why:
 
 | Limit | Value | Why |
