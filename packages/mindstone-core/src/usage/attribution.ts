@@ -46,7 +46,8 @@ export function isUsagePurpose(value: unknown): value is UsagePurpose {
   return typeof value === "string" && (USAGE_PURPOSES as readonly string[]).includes(value);
 }
 
-export type UsageAudience = "owner" | "non_owner" | "tenant" | "system";
+/** "agent_owner": a User agent's own owner (#391). */
+export type UsageAudience = "owner" | "non_owner" | "tenant" | "system" | "agent_owner";
 
 /** Who and what a call is for. Every field is an id or a label, never message text. */
 export type UsageAttribution = {

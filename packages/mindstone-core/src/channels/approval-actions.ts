@@ -169,8 +169,16 @@ export type ApprovalCheck = { action: ProposedAction; repair: boolean };
  * re-queued: one that was queued, or approved before queueState existed, is
  * refused like any decided action (#77 review).
  */
-export function checkApprovable(store: ApprovalStore, id: string): ApprovalCheck {
-  const action = store.get(id);
+/**
+ * Whether this decider may see or decide an action (#391): an install proposal, anyone with the admin API or the CLI;
+ * a User agent's proposal (ownerKey set), only its owner, by key. Anyone else is told it doesn't exist.
+ */
+export function approvalVisibleTo(action: ProposedAction, ownerKey: string | undefined): boolean {
+  return action.ownerKey === undefined || (ownerKey !== undefined && action.ownerKey === ownerKey);
+}
+
+export function checkApprovable(store: ApprovalStore, id: string, options: { ownerKey?: string } = {}): ApprovalCheck {
+  const action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
   if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
   const repair = action.status === "approved" && action.queueState === "queuing" && approvalQueueTarget(action) !== undefined;
   if (!repair && action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
@@ -647,9 +655,9 @@ export function approveProposedAction(
 export function rejectProposedAction(
   store: ApprovalStore,
   id: string,
-  options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook },
+  options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook; ownerKey?: string },
 ): ProposedAction {
-  let action = store.get(id);
+  let action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
   if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
   // An approve that was interrupted before its send was queued (#91) can be rejected instead of
   // completed, once its process is gone or its claim has run out: the approval is undone under the
@@ -674,7 +682,7 @@ export function rejectProposedAction(
     if (!undone) {
       throw new ApprovalActionError(`a send for ${approved.id} is already queued, or the approval changed, so rejecting it wouldn't stop it; check the ${interrupted.connectorId} queue`, "already_queued", 409);
     }
-    action = store.get(id) ?? approved;
+    action = store.get(approved.id) ?? approved;
   }
   if (action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
   const rejectQueue = action.kind === "connector_send" ? action.connectorId : action.kind === "connector_mutation" ? action.mutation?.connectorId : undefined;

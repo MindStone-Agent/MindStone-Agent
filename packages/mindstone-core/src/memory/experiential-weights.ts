@@ -92,7 +92,8 @@ export const INSTALL_OWNER_KEY = "install-owner";
 
 /**
  * Whose conversation a session key is: `console:<user part>` for a Console conversation, `non-owner:<part>` for a
- * Console user who is not an admin, the install owner otherwise. Undefined with no session key (owner unknown: no one
+ * Console user who is not an admin, the install owner otherwise. In a User agent's store (#391) every session is its
+ * owner's, so its keys (`user:...`) read as the store's own owner, the install owner key, as its turns' caller key does. Undefined with no session key (owner unknown: no one
  * may act on it). A delegated child's key (`<parent>:mindstone-delegate:<id>`) is its parent's.
  */
 export function memoryOwnerKeyOfSession(sessionKey: string | undefined): string | undefined {

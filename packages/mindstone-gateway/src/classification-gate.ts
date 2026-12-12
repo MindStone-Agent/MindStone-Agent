@@ -131,7 +131,7 @@ export async function classifyBrief(input: {
   messageTexts: readonly string[];
   model: string;
   purpose: "title" | "summary";
-  audience: "owner" | "non_owner" | "tenant";
+  audience: "owner" | "non_owner" | "tenant" | "agent_owner";
 }): Promise<{ outcome: PreflightOutcome; scope: ClassificationCallScope } | undefined> {
   const { loaded } = input;
   if (!loaded.enabled) return undefined;

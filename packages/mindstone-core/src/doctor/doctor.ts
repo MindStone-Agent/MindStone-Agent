@@ -11,7 +11,7 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
-import { USER_AGENT_ID_PREFIX, USER_AGENT_TURNS_TEST_ENV, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
@@ -284,8 +284,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
       );
     }
-    // The test-only switch that lets a listed User agent's turn run with no owner check (#504 review): never on an install.
-    if (env[USER_AGENT_TURNS_TEST_ENV] === "1") check(checks, "fail", "multiUser.testTurns", `${USER_AGENT_TURNS_TEST_ENV} is set: User agents' turns run with no owner check; it is for the agent-paths smoke only, so unset it and restart the gateway`);
+    // Who a request is for is read from headers the Console forwards, and they aren't signed yet (#394): any holder of
+    // the service token can name any user. Users' agents must not be released before that is fixed.
+    if (on) check(checks, "warn", "multiUser.identityUnsigned", "Users' agents are on, but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
     const marker = readMultiUserMigrationMarker(paths.dataDir);
     if (marker.state === "bad") check(checks, "fail", "multiUser.migration", "The multi-user migration marker can't be read", `${multiUserMigrationMarkerPath(paths.dataDir)}: ${marker.reason}`);
     else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");

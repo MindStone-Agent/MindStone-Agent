@@ -164,6 +164,11 @@ export type ProposedAction = {
   connectorId: string;
   sessionKey?: string;
   agentId?: string;
+  /**
+   * A User agent's proposal (#391, design §4.1 row 19): its owner's key. Only that owner may see or decide it; an Admin
+   * route, the CLI and anyone else get "no proposed action matches". Absent: the install's (the Admin's) proposal.
+   */
+  ownerKey?: string;
   createdAt?: string;
   /** Human-readable one-liner for list surfaces. */
   summary: string;
@@ -284,9 +289,10 @@ export class ApprovalStore {
     return this.#read().actions.filter((action) => action.status === "pending");
   }
 
-  get(id: string): ProposedAction | undefined {
-    // Full ids match exactly; short prefixes (>= 8 chars) match uniquely.
-    const actions = this.#read().actions;
+  get(id: string, visible?: (action: ProposedAction) => boolean): ProposedAction | undefined {
+    // Full ids match exactly; short prefixes (>= 8 chars) match uniquely. With `visible` (#391), only the actions the
+    // caller may see are matched, so a hidden one never makes a prefix ambiguous or answers for an id.
+    const actions = visible ? this.#read().actions.filter(visible) : this.#read().actions;
     const exact = actions.find((action) => action.id === id);
     if (exact) return exact;
     if (id.length < 8) return undefined;
@@ -1774,6 +1780,16 @@ export function applyActionProposalDiscipline(params: {
   runId?: string;
   store?: ApprovalStore;
   /**
+   * A User agent's own turn (#391): every proposal it records carries its owner's key (ProposedAction.ownerKey), so
+   * only that owner sees or decides it.
+   */
+  ownerKey?: string;
+  /**
+   * Whether this turn may propose a connector mutation (a calendar change): false for a User agent's turn (#391), whose
+   * owner can't act through the install's connectors. The block is still stripped from the reply. Absent: allowed.
+   */
+  allowConnectorMutations?: boolean;
+  /**
    * Whether this turn may propose a persona (#105): the owner's turns only.
    * Otherwise a persona block is stripped and dropped.
    */
@@ -1943,10 +1959,13 @@ export function applyActionProposalDiscipline(params: {
         metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
       }, params.paths ? { paths: params.paths } : {}))
     : [];
-  if (!extracted.memory && !extracted.mutations.length && !persona && !skill && !egress) {
+  const mutations = params.allowConnectorMutations === false ? [] : extracted.mutations;
+  if (!extracted.memory && !mutations.length && !persona && !skill && !egress) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
   }
-  const approvals = store;
+  const approvals = {
+    propose: (action: Omit<ProposedAction, "id" | "status">) => store.propose(params.ownerKey ? { ...action, ownerKey: params.ownerKey } : action),
+  };
   const personaCard = persona
     ? approvals.propose({
         kind: "persona_create" as const,
@@ -2032,7 +2051,7 @@ export function applyActionProposalDiscipline(params: {
           egress,
         })]
       : []),
-    ...extracted.mutations.map((mutation) =>
+    ...mutations.map((mutation) =>
       approvals.propose({
         kind: "connector_mutation" as const,
         connectorId: mutation.connectorId,

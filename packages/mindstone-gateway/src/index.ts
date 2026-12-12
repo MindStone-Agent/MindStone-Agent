@@ -67,7 +67,24 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { AgentPathsError, USER_AGENT_TURNS_TEST_ENV, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
+import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
+import {
+  INSTALL_CALLER,
+  NO_USER_AGENT_MODEL_TEXT,
+  userAgentTurnComponents,
+  unavailableUserAgentModelText,
+  RESERVED_SESSION_KEY_CODE,
+  RESERVED_SESSION_KEY_TEXT,
+  callerOwns,
+  capabilitiesForTurn,
+  claimsUserAgent,
+  lockedModelRefusalText,
+  reservedSessionKey,
+  storeSessionKey,
+  turnCallerOf,
+  userAgentSessionKey,
+  type TurnCaller,
+} from "./user-agents.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -692,6 +709,8 @@ const APPROVALS_NOTE = CONSOLE_APPROVALS_NOTE;
  */
 function approvalsNoteFor(source: { substrate?: string } | undefined, audience: RouteAudience, scope: Record<string, string> | undefined, repliesHeldForApproval?: boolean): string | undefined {
   const substrate = source?.substrate;
+  // A User agent's own turn (#391): the Admin's Approvals page isn't theirs, so nothing points there.
+  if (audience === "agent_owner") return undefined;
   // The Console's surface keeps its own line, whoever the turn is (#272).
   if (substrate === "openai") return APPROVALS_NOTE;
   if (audience !== "owner" || scope) return undefined;
@@ -1094,13 +1113,51 @@ function resolveRoutingMode(config: MindStoneConfig | undefined): "placeholder" 
  *   (the per-agent setting wins, #118).
  * A non-owner turn can't choose the model (#118).
  */
-function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>, audience: RouteAudience = "owner"): MindStoneModelInfo {
+function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>, audience: RouteAudience = "owner", lockedModel?: string): MindStoneModelInfo {
   const requested = audience === "owner" && typeof metadata?.model === "string" ? metadata.model : undefined;
   return {
-    id: resolveAgentModelId({ config, agentId, requested }),
+    // A User agent runs on the model it was created with, whatever the request says (#391, #417).
+    id: lockedModel ?? resolveAgentModelId({ config, agentId, requested }),
     provider: resolveRoutingMode(config),
     contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata, audience),
   };
+}
+
+/**
+ * A User agent's model (#391): the one chosen when it was created, else (a version 1 record, which has none) the
+ * install's routing.defaultModel. Never Pi's own default: undefined when there is neither, and the turn is refused.
+ */
+function userAgentModel(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined): string | undefined {
+  if (record?.model) return record.model;
+  const fallback = config?.routing?.defaultModel;
+  return fallback && !isAgentModelAlias(fallback, config) ? fallback : undefined;
+}
+
+/**
+ * Whether a User agent's model is one Pi knows, on the Pi routes (#391): Pi would run an id it doesn't know on another
+ * model (the install default, or the first it has), and a User agent's model is fixed. Other routes have no model list.
+ */
+async function userAgentModelAvailable(config: MindStoneConfig | undefined, model: string): Promise<boolean> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return true;
+  try {
+    return await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).hasModel(model);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The answer a User agent's turn gets in place of running (#417): its model is fixed, so a request naming another model
+ * (other than this agent's own alias) is refused readably, and so is an agent with no model, or one whose model the
+ * install no longer has. Undefined: the turn may run.
+ */
+async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): Promise<string | undefined> {
+  const locked = userAgentModel(config, record);
+  if (!locked) return NO_USER_AGENT_MODEL_TEXT;
+  if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);
+  if (!(await userAgentModelAvailable(config, locked))) return unavailableUserAgentModelText(locked);
+  return undefined;
 }
 
 function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
@@ -1152,7 +1209,9 @@ function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: Agent
  * user; it gets the non-owner treatment for the owner's context (no USER.md,
  * memory index, private invariants or handoff) but keeps its scoped recall.
  */
-type RouteAudience = "owner" | "non_owner" | "tenant";
+type RouteAudience = "owner" | "non_owner" | "tenant" | "agent_owner";
+// "agent_owner" (#391): a User agent's own owner, on that agent's own store. Every check written for "owner" is false
+// for it unless the check opens it on purpose (capabilitiesForTurn): a missed check gives a User less, never more.
 
 /** Whose turn a file comes from (#219): kept in the file's meta, so per-user access can come later. */
 export type GatewayTurnInfo = {
@@ -1493,7 +1552,7 @@ function maybeRecordPromptWindowEvent(input: {
 /** Personas as models: one entry per configured agent, `mindstone/<agentId>`, so an OpenAI-compatible
  *  client's model picker is the persona selector. An agent's `defaultModel` and `routing.defaultModel`
  *  are listed too when they differ, for clients that were configured against them. */
-function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner"): unknown {
+function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner", caller: TurnCaller = INSTALL_CALLER): unknown {
   // A regular user's list holds the agents they may address (#137).
   const agents = Object.fromEntries(Object.entries(config?.agents ?? {}).filter(([agentId]) => mayAddressAgent(config, agentId, audience)));
   const ids: string[] = [];
@@ -1501,7 +1560,29 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
   for (const [agentId, agent] of Object.entries(agents)) { push(`mindstone/${agentId}`); push(agent.defaultModel); }
   push(config?.routing?.defaultModel);
   if (ids.length === 0) ids.push("mindstone/default");
-  return { object: "list", data: ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" })) };
+  const data: Array<Record<string, unknown> & { id: string }> = ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" }));
+  // The caller's own User agents, with their names (#391): never anyone else's, and none for the install's own client.
+  for (const agent of ownedUserAgents(config, caller)) {
+    const created = Date.parse(agent.createdAt);
+    data.push({ id: `mindstone/${agent.id}`, object: "model", created: Number.isFinite(created) ? Math.floor(created / 1000) : 0, owned_by: "mindstone-agent", name: agent.name });
+  }
+  return { object: "list", data };
+}
+
+/**
+ * Whether a conversation title or summary reads the named conversation's stored level (#324 PR 3). A brief names no
+ * agent (#391): for someone who owns a User agent, the conversation may be in that agent's store, so its stored level
+ * can't be read here, and the brief is taken to be at the top level (as with no conversation named) until the briefs
+ * read the agent's store (#531).
+ */
+export function briefReadsStoredLevel(config: MindStoneConfig | undefined, caller: TurnCaller, conversationId: string | undefined): boolean {
+  return Boolean(conversationId) && ownedUserAgents(config, caller).length === 0;
+}
+
+/** The User agents this caller owns and can use (#391): none with Users' agents off or for a caller with no user id. */
+function ownedUserAgents(config: MindStoneConfig | undefined, caller: TurnCaller): UserAgentRecord[] {
+  if (!multiUserEnabled(config) || !caller.ownerKey) return [];
+  return readUserAgentIndex(runtimePathsFromEnv().dataDir).agents.filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok);
 }
 
 /**
@@ -1522,8 +1603,8 @@ export const CLIENT_CONTEXT_TOKENS = 1_000_000;
  * builds its token budget from these two only when every model has both; without them the Console
  * guessed 32,000 tokens.
  */
-export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience): unknown {
-  const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
+export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience, caller: TurnCaller = INSTALL_CALLER): unknown {
+  const list = openAiModels(config, audience, caller) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
   for (const entry of list.data) {
     entry.context_length = CLIENT_CONTEXT_TOKENS;
     entry.pricing = { prompt: "0", completion: "0" };
@@ -1714,8 +1795,25 @@ async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId
 export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
+  // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
+  // resolved (turnAgentStore), and anyone else is refused. A model that spells one another way than `mindstone/<id>`
+  // (another case, full-width forms, spaces, zero-width or control characters, more than one slash, no "mindstone/") is
+  // refused too: never the default agent. Other strings that are not a ua- id keep the fallback to "default".
+  if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
+  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   return "default";
+}
+
+/** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
+const NOT_A_USER_AGENT_ID = "ua-";
+
+/** A model id that spells a User agent's, folded as below, with or without "mindstone/" (the hyphen only). */
+function looksLikeUserAgentModel(model: string): boolean {
+  // Folded the way session keys are (#391): whatever its case, full-width forms, spaces, or zero-width and control
+  // characters, a spelling of a ua- id is answered as an agent this request can't use.
+  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
+  return /^(mindstone\/+)?ua-/.test(folded);
 }
 
 /**
@@ -1949,7 +2047,7 @@ function scheduleLastRecalled(
   hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
   turn: { config?: MindStoneConfig; paths: AgentPaths; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
 ): void {
-  if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
+  if ((turn.audience !== "owner" && turn.audience !== "agent_owner") || turn.scoped || turn.delegateChild) return;
   // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
   const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
   setImmediate(() => {
@@ -2290,15 +2388,36 @@ class ConsoleOwnerUser {
   constructor(readonly userId: string) {}
 }
 
-/** Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. */
+/**
+ * Marks a User agent's own turn (#391, design §4.1 row 3): the forwarded user owns the agent, as the gateway checked
+ * it. An instance of a class only this module makes, so a request's JSON metadata can't name it. The save tools and
+ * experiential weighting read who the turn is for from it.
+ */
+const AGENT_OWNER_METADATA_KEY = "mindstoneAgentOwner";
+class AgentOwnerUser {
+  constructor(readonly userId: string) {}
+}
+
+function agentOwnerOfTurn(metadata: Record<string, unknown> | undefined): AgentOwnerUser | undefined {
+  const owner = metadata?.[AGENT_OWNER_METADATA_KEY];
+  return owner instanceof AgentOwnerUser ? owner : undefined;
+}
+
+/**
+ * Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. A User
+ * agent's owner (#391) carries no Console admin marker, so theirs is the install owner key: in their agent's store
+ * every session is theirs, and its memories read as that store's own owner (memoryOwnerKeyOfSession), the same key.
+ */
 function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined): string {
   const user = metadata?.[CONSOLE_OWNER_USER_METADATA_KEY];
   return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);
 }
 
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
-  | { error: string }
+  | { error: string; code?: string }
   | {
+      /** Who asked (#391): the store check and a User agent's session use it. */
+      caller: TurnCaller;
       forwarded: ReturnType<typeof forwardedUser>;
       roleHeaderSent: boolean;
       audience: RouteAudience;
@@ -2316,7 +2435,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
-    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY && key !== AGENT_OWNER_METADATA_KEY)),
     ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
     ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     // The Console's logged-in admin (#342 PR B): both headers, never the body.
@@ -2325,6 +2444,32 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
+  // A session key kept for Users' agents can't be named (#391): only the gateway makes one, for the agent's owner.
+  if (reservedSessionKey(config, metadata.sessionKey)) return { error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE };
+  const caller = turnCallerOf(forwarded, roleHeaderSent);
+  // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
+  // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
+  // the entry point's store check, which refuses it before anything is stored.
+  if (multiUserEnabled(config) && claimsUserAgent(agentId) && caller.userId) {
+    const owned = turnAgentStore(agentId, config, caller);
+    if (owned.ok && owned.paths.store === "user") {
+      const ownerMetadata: Record<string, unknown> = {
+        ...Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== "sessionKey" && key !== "agentId" && key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+        [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(caller.userId),
+      };
+      return {
+        caller,
+        forwarded,
+        roleHeaderSent,
+        audience: "agent_owner",
+        metadata: ownerMetadata,
+        model,
+        agentId,
+        senderId: caller.userId,
+        sessionKey: userAgentSessionKey(caller, agentId, forwarded.conversationId),
+      };
+    }
+  }
   const senderId = audience === "owner"
     ? forwarded.userId ?? (typeof input.user === "string" ? input.user : model)
     : `non-owner:${forwarded.userId}`;
@@ -2342,7 +2487,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     chatType: "internal",
     senderId,
   });
-  return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+  return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
 }
 
 /**
@@ -2617,7 +2762,7 @@ function labelMessage(label: unknown, message: string): string {
   return typeof label === "string" && label.trim() ? `[${label.trim()}]\n\n${message}` : message;
 }
 
-const runManager = new GatewayRunManager();
+export const runManager = new GatewayRunManager();
 
 /** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
 let mcpListingQueue: Promise<void> = Promise.resolve();
@@ -2628,10 +2773,16 @@ const MCP_MAX_LISTINGS_HELD = 8;
 /** A request keeps its place in the queue until its answer is sent, and never longer than this. */
 const MCP_LISTING_HOLD_MS = 60_000;
 
-function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+/**
+ * Stops a session's runs, or one run by id, in one agent store only (#391): a run in another store (a User agent's) is
+ * "not found" here, and isn't echoed back.
+ */
+export function abortGatewayRuns(paths: AgentPaths, sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+  const storeKey = agentStoreKey(paths);
+  const byId = typeof runId === "string" && runId.trim() ? runManager.get(runId.trim()) : undefined;
   const results = typeof runId === "string" && runId.trim()
-    ? [runManager.abort(runId.trim())]
-    : runManager.abortSession(sessionKey);
+    ? [byId && byId.storeKey !== storeKey ? { aborted: false as const, reason: "not_found" as const } : runManager.abort(runId.trim())]
+    : runManager.abortSession(sessionKey, storeKey);
   const aborted = results.some((result) => result.aborted);
   const firstMiss = results.find((result) => !result.aborted);
   return {
@@ -2707,12 +2858,25 @@ function loadRouteIdentityContext(input: {
   };
 }
 
-/** A non-owner turn keeps the agent's IDENTITY.md but not the owner's USER.md (#61). */
+/** A User agent's identity context (#391): its own IDENTITY.md and USER.md, read without following links. */
+function loadUserAgentIdentityContext(agentId: string, paths: AgentPaths, record: UserAgentRecord): ReturnType<typeof loadRouteIdentityContext> {
+  const loaded = loadUserAgentIdentity(agentId, paths.agentRoot, record.name);
+  if (!loaded.identity) return undefined;
+  return {
+    name: loaded.identity.name,
+    identityMarkdown: loaded.identity.identityMarkdown,
+    userMarkdown: loaded.identity.userMarkdown,
+    identityPath: loaded.identityPath,
+    userPath: loaded.userPath,
+  };
+}
+
+/** A non-owner turn keeps the agent's IDENTITY.md but not the owner's USER.md (#61). A User agent's owner keeps their own. */
 function withoutOwnerProfile(
   context: ReturnType<typeof loadRouteIdentityContext>,
   audience: RouteAudience,
 ): ReturnType<typeof loadRouteIdentityContext> {
-  if (!context || audience === "owner") return context;
+  if (!context || audience === "owner" || audience === "agent_owner") return context;
   return { ...context, userMarkdown: undefined, userPath: undefined };
 }
 
@@ -2888,7 +3052,7 @@ function classificationRefused(body: unknown): boolean {
  */
 const turnsInFlight = new Map<symbol, number>();
 
-async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
+export async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
@@ -2915,18 +3079,18 @@ export const AGENT_UNAVAILABLE_CODE = "agent_unavailable";
 
 /**
  * The store a turn for this agent runs in (#391): the default store for "default", a configured agent or any other id
- * without the "ua-" prefix, exactly as today. An id with the prefix is refused here with a typed error the caller turns
- * into a 404, never a throw that ends the request: a bad id, an unlisted one, any while multiUser is off, and in this
- * release every User agent, since no caller is checked against an agent's owner yet (that check comes with the
- * routes that let a User reach their agent).
+ * without the "ua-" prefix, exactly as today. A User agent's store only for its owner (the caller's owner key is the
+ * record's). Every other "ua-" id is refused here with a typed error the caller turns into a 404, never a throw that
+ * ends the request: a bad id, an unlisted one, any while multiUser is off, and someone else's (the install's own
+ * client owns none). The answer never says which.
  */
-export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined): { ok: true; paths: AgentPaths } | { ok: false; error: AgentPathsError } {
+export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined, caller: TurnCaller): { ok: true; paths: AgentPaths; record?: UserAgentRecord } | { ok: false; error: AgentPathsError } {
   const resolved = tryPathsForAgent(agentId, { config });
   if (!resolved.ok) return resolved;
-  // No owner check yet: every User agent is refused. The one exception is a test switch the agent-paths smoke sets
-  // (USER_AGENT_TURNS_TEST_ENV, never on an install; the doctor fails while it is set).
-  if (resolved.paths.store === "user" && process.env[USER_AGENT_TURNS_TEST_ENV] !== "1") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
-  return resolved;
+  if (resolved.paths.store !== "user") return resolved;
+  const record = userAgentRecord(resolved.paths.dataDir, agentId);
+  if (!callerOwns(caller, record)) return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
+  return { ok: true, paths: resolved.paths, record };
 }
 
 /** The refusal body (REST and the turn): the same bytes for every reason. */
@@ -3010,13 +3174,26 @@ async function runConfiguredRouteUncounted(input: {
   body: unknown;
 }> {
   // The turn's agent store (#391), before anything is read or written: every per-agent file below is read through it.
-  const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config);
+  const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config, INSTALL_CALLER);
   if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   const agentPaths = store.paths;
+  // A User agent's store holds only its owner's own turns, and "agent_owner" is only ever such a turn (#391): anything
+  // else is refused as an agent this request can't use.
+  if (isUserAgentStore(agentPaths) !== (input.audience === "agent_owner")) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // A User agent's store is that agent's only: its identity, record and files are read for the agent the turn names.
+  if (isUserAgentStore(agentPaths) && agentPaths.agentId !== input.agentId) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // What a User agent's turn may use (design §5.3); undefined for every other turn, which nothing below changes.
+  const agentRecord = isUserAgentStore(agentPaths) ? userAgentRecord(agentPaths.dataDir, input.agentId) : undefined;
+  const capabilities = capabilitiesForTurn(input.config, agentPaths, agentRecord);
+  const lockedModel = capabilities ? userAgentModel(input.config, agentRecord) : undefined;
+  if (capabilities && !lockedModel) return { routed: true, status: 409, body: { ok: false, error: NO_USER_AGENT_MODEL_TEXT, code: "no_model" } };
+  // The entry points check this before anything is stored; the turn checks it again for any caller that reaches it
+  // another way, since Pi would run a model id it doesn't know on another model.
+  if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return { routed: true, status: 409, body: { ok: false, error: unavailableUserAgentModelText(lockedModel), code: "model_unavailable" } };
   const provider = resolveProvider(input.config, agentPaths);
   if (!provider) return { routed: false, status: 501, body: undefined };
 
-  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
+  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience, lockedModel);
   const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
   const currentHandoff = readCurrentHandoff(agentPaths);
   // The handoff is the verbatim tail of an owner session: never replayed into
@@ -3024,7 +3201,8 @@ async function runConfiguredRouteUncounted(input: {
   // A handoff is replayed only into the session that wrote it (#38): with a
   // session per Console conversation, a runtime-wide replay would hand one
   // conversation's tail to every new one.
-  const handoffReplay = input.audience === "owner" && !input.scope && currentHandoff
+  // A User agent's own handoff, in its own store, for its owner (#391, design §4.1 row 15).
+  const handoffReplay = (input.audience === "owner" || input.audience === "agent_owner") && !input.scope && currentHandoff
     && handoffSessionKey(currentHandoff.text) === input.sessionKey
     && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
@@ -3070,7 +3248,7 @@ async function runConfiguredRouteUncounted(input: {
   // One turn at a time per conversation decides and records its level, so a concurrent turn never
   // reads a level that is about to rise. A level that can't be recorded throws: nothing is sent.
   // Off, none of this runs.
-  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
+  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(storeSessionKey(agentPaths, input.sessionKey), async () => {
     const decided = await classifyTurn({ paths: agentPaths,
       loaded: classification,
       sessionKey: input.sessionKey,
@@ -3111,6 +3289,7 @@ async function runConfiguredRouteUncounted(input: {
   const run = runManager.start({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
+    storeKey: agentStoreKey(agentPaths),
     metadata: { provider: provider.id, model: model.id },
   });
   input.onRunStarted?.(run.id);
@@ -3221,7 +3400,7 @@ async function runConfiguredRouteUncounted(input: {
     }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
-    if ((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) {
+    if (((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) || capabilities?.rankedRecall) {
       await awaitRecallIndex(agentPaths);
     }
     // Walked once and shared: the recall provider and the invariant tier both
@@ -3234,7 +3413,8 @@ async function runConfiguredRouteUncounted(input: {
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona
     // (#534) > config rules/active.
-    const personaResult = input.route?.personaId
+    // A User agent's turn has no persona (#391, design §5.3: none available until the Admin makes one so, #395).
+    const personaResult: ReturnType<typeof resolveRoutePersonaContext> = capabilities ? {} : input.route?.personaId
       ? loadRoutePersonaContextById({
           config: input.config,
           personaId: input.route.personaId,
@@ -3259,7 +3439,9 @@ async function runConfiguredRouteUncounted(input: {
     // (#177): its own workflow could pick another step from the task's words, so nothing is worked out
     // again for it. A child whose agent has its own persona (#534) gets that persona's, with no workflow
     // step of its own, capped at its parent's: never more than the asking turn had.
-    const turnComponents = input.componentBounds ?? (input.componentCap
+    // A User agent's turn: no skills and no knowledge base lists at all (an absent list means "every one"), so no
+    // consumer can reach the install's skills or KBs through a gate it forgets (#391).
+    const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds ?? (input.componentCap
       ? capTurnComponents(resolveTurnComponents({
           persona: personaResult.persona,
           failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
@@ -3273,9 +3455,9 @@ async function runConfiguredRouteUncounted(input: {
         }));
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
-    // No delegation from a User agent's turn (#504 review): the install's agents are the Admin's, and a child loads its
-    // agent's identity and the owner profile. Which agents a User agent may ask, as whom, is MSA-2's decision.
-    const delegateAgents = delegateChild || agentPaths.store === "user" ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
+    // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
+    // whatever routing.delegation says: the install's agents are the Admin's, and a child loads its agent's identity.
+    const delegateAgents = delegateChild || capabilities?.delegate === false ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
     const delegateTool = delegateAgents.length > 0
       ? createDelegateTool({
           agents: delegateAgents,
@@ -3356,7 +3538,8 @@ async function runConfiguredRouteUncounted(input: {
         ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
-      ...webToolsForTurn({
+      // Off for a User agent's turn (design §5.3), whatever tools.web.audiences says; #395 makes it a grant.
+      ...(capabilities?.web === false ? [] : webToolsForTurn({
         config: input.config,
         audience: input.audience,
         scope: input.scope,
@@ -3375,7 +3558,7 @@ async function runConfiguredRouteUncounted(input: {
           const read = readProviderSecret(name, loaded.config, configPath, paths);
           return "error" in read ? { error: String(read.error) } : { value: read.value };
         },
-      }),
+      })),
       // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
       ...agentSaveToolsForTurn({
         config: input.config,
@@ -3386,7 +3569,8 @@ async function runConfiguredRouteUncounted(input: {
         entries,
         rewindRequested: rewindRequest !== undefined,
         rewind: rewindRequest,
-        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        // The Console's admin, or a User agent's own owner (#391) as the gateway marked the turn.
+        consoleOwner: isConsoleOwnerTurn(input.metadata) || (input.audience === "agent_owner" && agentOwnerOfTurn(input.metadata) !== undefined),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         runId: run.id,
@@ -3405,7 +3589,7 @@ async function runConfiguredRouteUncounted(input: {
         delegateChild,
         entries,
         rewindRequested: rewindRequest !== undefined,
-        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        consoleOwner: isConsoleOwnerTurn(input.metadata) || (input.audience === "agent_owner" && agentOwnerOfTurn(input.metadata) !== undefined),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         runId: run.id,
@@ -3444,8 +3628,9 @@ async function runConfiguredRouteUncounted(input: {
         entries,
         model,
         provider,
+        // A User agent's own IDENTITY.md and USER.md, from its folder (#391, design §4.1 rows 13-14).
         identityContext: withoutOwnerProfile(
-          loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
+          agentRecord ? loadUserAgentIdentityContext(input.agentId, agentPaths, agentRecord) : loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
           input.audience,
         ),
         personaContext: personaResult.context,
@@ -3457,14 +3642,18 @@ async function runConfiguredRouteUncounted(input: {
         // With this install's ids, so a proposal never copies the example's (#160).
         ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
         memoryRecall: {
-          enabled: (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
+          // A User agent's Ranked Recall is its record's (#391): on unless its owner turned it off.
+          enabled: capabilities ? capabilities.rankedRecall : (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
           provider: ((embedder) => selectMemoryRecallProvider({
             sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ paths: agentPaths, config: input.config, embeddingProvider: embedder }) : undefined,
-            localDocuments: input.config?.memory?.localDocuments,
+            // The install's own documents are the Admin's: never a User agent's (#391).
+            localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
             knowledgebases: createKnowledgebaseRecallProvider({
               config: input.config,
+              // A User agent's turn reads only its own Documents knowledge base (#530).
+              ...(capabilities ? { paths: agentPaths } : {}),
               only: turnComponents.globalKnowledgebases,
               step: turnComponents.stepKnowledgebases,
               private: turnComponents.privateKnowledgebases,
@@ -3474,7 +3663,8 @@ async function runConfiguredRouteUncounted(input: {
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,
           // A tenant run never gets the owner's chats, whatever its scope holds (#106 review).
-          excludeOwnerTranscripts: input.audience !== "owner",
+          // A User agent's owner recalls their own chats with it, in its own store (#391).
+          excludeOwnerTranscripts: input.audience !== "owner" && input.audience !== "agent_owner",
           // The recall check (#317 PR C): off unless opted into; the owner's own turn only, never a delegated child's.
           check: recallCheckForTurn({ config: input.config, audience: input.audience, delegateChild }, { gate: decisionGate }),
           paths: agentPaths,
@@ -3483,13 +3673,14 @@ async function runConfiguredRouteUncounted(input: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
           // Owner-authored rules reach a non-owner turn only when marked
           // `invariant_audience: all` (#61).
-          documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
-            (document) => input.audience === "owner" || document.metadata?.invariantAudience === "all",
+          // A User agent's own memory files are its owner's; the install's local documents never reach it (#391).
+          documents: [...(capabilities ? [] : input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
+            (document) => input.audience === "owner" || input.audience === "agent_owner" || document.metadata?.invariantAudience === "all",
           ),
           maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
         },
         memoryIndex: {
-          enabled: input.audience === "owner" && input.config?.memory?.index?.enabled !== false,
+          enabled: (input.audience === "owner" || input.audience === "agent_owner") && input.config?.memory?.index?.enabled !== false,
           documents: fileMemoryDocuments,
           maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
         },
@@ -3597,8 +3788,8 @@ async function runConfiguredRouteUncounted(input: {
       await inCallScope(() => appendAutoCompactTranscriptEvent({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
-        // A non-owner session never writes the shared handoff file (#61).
-        event: input.audience === "owner"
+        // A non-owner session never writes the shared handoff file (#61). A User agent's owner writes its own (#391).
+        event: input.audience === "owner" || input.audience === "agent_owner"
           ? autoCompactEvent
           : { ...autoCompactEvent, emergencyAutoHandoff: false },
         entries: route.promptWindow.entries,
@@ -3804,6 +3995,10 @@ async function runConfiguredRouteUncounted(input: {
       repeatedBlocksOnce,
       sessionKey: input.sessionKey,
       agentId: input.agentId,
+      // A User agent's proposals are its owner's alone (#391, design §4.1 row 19).
+      ...(input.audience === "agent_owner" ? { ownerKey: consoleUserOwnerKey(agentOwnerOfTurn(input.metadata)?.userId ?? "") } : {}),
+      // A User agent's owner can't act through the install's connectors (#391).
+      allowConnectorMutations: input.audience !== "agent_owner",
       origin: source?.substrate ?? "gateway",
       source,
       runId: run.id,
@@ -3915,8 +4110,8 @@ async function runConfiguredRouteUncounted(input: {
           } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id, agentPaths);
             noteState = added.state;
-            if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
-              workingNoteCeilingLogged.add(input.sessionKey);
+            if (added.dropped && !workingNoteCeilingLogged.has(storeSessionKey(agentPaths, input.sessionKey))) {
+              workingNoteCeilingLogged.add(storeSessionKey(agentPaths, input.sessionKey));
               console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
             }
           } else {
@@ -3956,7 +4151,7 @@ async function runConfiguredRouteUncounted(input: {
     }
     // The automatic use check (#199 part 1, opt-in): the owner's own unscoped turn from the Console or the chat APIs,
     // not a delegated child's, with memories injected; queued after the reply (experiential-weighting.ts).
-    if (input.audience === "owner" && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
+    if ((input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
       const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
       if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
         const weighSettings = experientialWeightingSettings(input.config);
@@ -4121,7 +4316,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       threadId: params.threadId,
     });
     // An agent with no store this request may use (#391): refused, and nothing is read.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history
     const limit = typeof params.limit === "number" ? params.limit : undefined;
     return {
@@ -4140,7 +4337,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
     // An agent with no store this request may use (#391): refused before anything is stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.inject
     // An injected entry is at `injectLevel`, raised by detectors (§2.3).
     const injectedLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: labelMessage(params.label, message), floor: classificationPolicyFor(loadedConfig.config).policy.injectLevel });
@@ -4167,7 +4366,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     }
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
     // read and write below, and the turn, use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.send
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
@@ -4219,9 +4420,11 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.abort
-    const abort = abortGatewayRuns(sessionKey, params.runId);
+    const abort = abortGatewayRuns(store.paths, sessionKey, params.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5130,13 +5333,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Proposed actions (#84): pending by default, every one with ?all=1. The
     // list carries no draft text; GET /admin/approvals/<id> does.
     const store = new ApprovalStore();
-    const actions = url.searchParams.get("all") === "1" ? store.list() : store.pending();
-    sendJson(res, 200, { ok: true, status: store.status(), actions: actions.map(approvalSummary) });
+    // A User agent's proposals are its owner's (#391, design §4.4): never listed or counted here.
+    const visible = store.list().filter((action) => approvalVisibleTo(action, undefined));
+    const actions = url.searchParams.get("all") === "1" ? visible : visible.filter((action) => action.status === "pending");
+    const status = { pending: visible.filter((action) => action.status === "pending").length, approved: visible.filter((action) => action.status === "approved").length, rejected: visible.filter((action) => action.status === "rejected").length };
+    sendJson(res, 200, { ok: true, status, actions: actions.map(approvalSummary) });
     return;
   }
   const approvalMatch = APPROVAL_PATH.exec(url.pathname);
   if (req.method === "GET" && approvalMatch && !approvalMatch[2]) {
-    const action = new ApprovalStore().get(approvalMatch[1]!);
+    // A User agent's proposal is the same "no match" as one that doesn't exist (#391), and never makes a prefix ambiguous.
+    const action = new ApprovalStore().get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined));
     if (!action) {
       sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"` });
       return;
@@ -6141,13 +6348,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     };
     // Installing a skill changes what the agent is told on every turn, so it
     // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
     // Letting the sandbox reach a domain opens it to the internet there, so it needs the
     // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
@@ -9463,7 +9670,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       threadId: url.searchParams.get("threadId"),
     });
     // An agent with no store this request may use (#391): refused, and nothing is read.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, url.searchParams.get("sessionKey"))) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/history
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9531,7 +9743,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: the
     // message and the turn use this store.
-    const store = turnAgentStore(agentId, config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, config, INSTALL_CALLER);
     if (!store.ok) { // app engine run
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9613,7 +9830,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
     // read and write below, and the turn, use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/send
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9676,12 +9898,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/abort
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
     }
-    const abort = abortGatewayRuns(sessionKey, input.runId);
+    const abort = abortGatewayRuns(store.paths, sessionKey, input.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -9725,7 +9952,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     // An agent with no store this request may use (#391): refused before anything is stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/inject
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9758,7 +9990,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined)));
     return;
   }
 
@@ -9791,7 +10023,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The same audience and session rules as chat completions (#112 review).
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-responses");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
+      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -9799,9 +10031,25 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
     // read and write below, and the turn, use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);
     if (!store.ok) { // openai responses
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+      return;
+    }
+    // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
+    // answered in words, with nothing stored and no model asked.
+    const responsesModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    if (responsesModelRefusal) {
+      sendJson(res, 200, {
+        id: `resp_notice_${Date.now().toString(36)}`,
+        object: "response",
+        created_at: Math.floor(Date.now() / 1000),
+        status: "completed",
+        model,
+        output: [{ id: `msg_notice_${Date.now().toString(36)}`, type: "message", role: "assistant", content: [{ type: "output_text", text: responsesModelRefusal }] }],
+        output_text: responsesModelRefusal,
+        mindstone: { persisted: false },
+      });
       return;
     }
     // A Console user's input is their own words only: assistant, system and
@@ -9834,7 +10082,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           model,
           ...withoutClientClassification(entry.metadata, responsesClassification.enabled),
           // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
-          ownerTurn: audience === "owner",
+          ownerTurn: audience === "owner" || audience === "agent_owner",
         },
         ...(entryLabel ? { classification: entryLabel } : {}),
       }, { paths: store.paths });
@@ -9945,7 +10193,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-chat-completions");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
+      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -9953,11 +10201,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // An agent with no store this request may use (#391): refused before anything is stored, a title request included.
     // Resolved once: every read and write below, the conversation path and the turn use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);
     if (!store.ok) { // openai chat completions
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
     }
+    // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
+    // answered in words, with nothing stored and no model asked.
+    const chatModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    if (chatModelRefusal) {
+      const id = `chatcmpl-notice-${Date.now().toString(36)}`;
+      if (input.stream === true) {
+        sendOpenAiStream(res, { id, model, content: chatModelRefusal });
+        return;
+      }
+      sendJson(res, 200, {
+        id,
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, message: { role: "assistant", content: chatModelRefusal }, finish_reason: "stop" }],
+        mindstone: { persisted: false },
+      });
+      return;
+    }
+    const briefConversationNamed = briefReadsStoredLevel(loadedConfig.config, caller.caller, forwarded.conversationId);
 
     // A conversation title (#205): answered here, before anything is stored or run.
     if (isTitleRequest(loadedConfig.config, input.model)) {
@@ -9972,7 +10240,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loaded: classificationPolicyFor(loadedConfig.config),
         config: loadedConfig.config,
         sessionKey,
-        conversationNamed: Boolean(forwarded.conversationId),
+        conversationNamed: briefConversationNamed,
         userKey: senderId,
         sourceText: titleSource,
         messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
@@ -10043,7 +10311,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loaded: classificationPolicyFor(loadedConfig.config),
         config: loadedConfig.config,
         sessionKey,
-        conversationNamed: Boolean(forwarded.conversationId),
+        conversationNamed: briefConversationNamed,
         userKey: senderId,
         sourceText: summarySource,
         messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
@@ -10122,7 +10390,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source: "openai-chat-completions",
       model,
       // Whose turn it was (#106): the recall index leaves out turns that weren't the owner's.
-      ownerTurn: audience === "owner",
+      ownerTurn: audience === "owner" || audience === "agent_owner",
       ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
       ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     };
@@ -10796,7 +11064,8 @@ async function handleConnectorInbound(params: {
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
   // The agent's store, resolved once (#391): the message, its context and the turn are all in it. A default agent id
   // with no store a connector may use (a "ua-" id) takes nothing: the message is not stored or answered.
-  const store = turnAgentStore(agentId, ctx.config);
+  // A connector has no User: it owns no User agent (#391).
+  const store = turnAgentStore(agentId, ctx.config, INSTALL_CALLER);
   if (!store.ok) {
     console.warn(`[mindstone] connector ${connectorId}: a message was not stored or answered: routing.defaultAgentId names an agent a connector can't use`);
     return;
@@ -11331,7 +11600,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  if (process.env[USER_AGENT_TURNS_TEST_ENV] === "1") console.warn(`[mindstone] ${USER_AGENT_TURNS_TEST_ENV} is set: a listed User agent's turn runs with no owner check (test only; unset it on an install)`);
+  // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
+  if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

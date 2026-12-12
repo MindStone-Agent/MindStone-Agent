@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { join } from "node:path";
 import type { MindStoneAgentConfig, LoadedMindStoneConfig } from "../config/index.js";
 import { resolvePathRelativeToConfig } from "../config/load.js";
 import type { MindStoneIdentity } from "./types.js";
@@ -70,4 +71,55 @@ export function loadConfiguredIdentities(loadedConfig: LoadedMindStoneConfig): L
   return Object.entries(agents).map(([agentId, agentConfig]) =>
     loadMindStoneIdentity(agentId, agentConfig, loadedConfig.path),
   );
+}
+
+/** The most of a User agent's IDENTITY.md or USER.md read into a turn. */
+export const USER_AGENT_IDENTITY_MAX_BYTES = 64 * 1024;
+
+/**
+ * A file in a User agent's folder, read without following a link (#391): a link, a folder, anything but a regular
+ * file, or a file that can't be opened is undefined. At most USER_AGENT_IDENTITY_MAX_BYTES are read.
+ */
+export function readUserAgentFileNoFollow(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    const buffer = Buffer.alloc(Math.min(stat.size, USER_AGENT_IDENTITY_MAX_BYTES));
+    let read = 0;
+    while (read < buffer.length) {
+      const got = readSync(fd, buffer, read, buffer.length - read, read);
+      if (got <= 0) break;
+      read += got;
+    }
+    return buffer.subarray(0, read).toString("utf-8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * A User agent's identity (#391, design §4.1 rows 13-14): `IDENTITY.md` and `USER.md` in its own folder
+ * (`<dataDir>/agents/<id>/`), each read without following a link. The name is IDENTITY.md's first `# ` title, else
+ * `fallbackName` (the agent record's name). No identity file: undefined.
+ */
+export function loadUserAgentIdentity(agentId: string, agentRoot: string, fallbackName: string): LoadedMindStoneIdentity {
+  const identityPath = join(agentRoot, "IDENTITY.md");
+  const userPath = join(agentRoot, "USER.md");
+  const identityMarkdown = readUserAgentFileNoFollow(identityPath);
+  const userMarkdown = readUserAgentFileNoFollow(userPath);
+  const base = { agentId, identityPath, userPath, identityExists: identityMarkdown !== undefined, userExists: userMarkdown !== undefined };
+  if (identityMarkdown === undefined) return base;
+  return {
+    ...base,
+    identity: {
+      agentId,
+      name: extractMarkdownTitle(identityMarkdown) ?? fallbackName,
+      identityMarkdown,
+      userMarkdown: userMarkdown?.trim() ? userMarkdown : undefined,
+    },
+  };
 }

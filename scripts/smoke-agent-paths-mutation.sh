@@ -37,6 +37,16 @@ build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.lo
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
+# Retired with MSA-2 (#391), with reasons:
+# - "P3 the test switch not reported by the doctor" and "P6 the blanket refusal of User agents dropped": the test switch
+#   and the blanket refusal are gone; the owner check replaces them (its mutants are in smoke-user-agents-mutation.sh;
+#   "P6 the removed test switch's variable bypasses the owner check" and "P3 the unsigned identity warning dropped" here).
+# - "M3 a connector reads its rotation from the default store": a connector can no longer run as a User agent (it owns
+#   none), so its rotation is only ever read from the default store; G5 now checks the refusal ("G5 a connector runs a
+#   listed User agent").
+# - "S2-A delegation re-allowed for a User agent turn": the turn's capabilities are now the one gate; its mutant ("T5
+#   delegation for a User agent turn") is killed in smoke-user-agents-mutation.sh, on a host whose settings would offer
+#   delegation to a User agent.
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
 # kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
 MUTANTS=""
@@ -58,45 +68,47 @@ P2 a link to another agent's folder allowed|packages/mindstone-core/src/paths/ag
 P3 the marker version not checked|packages/mindstone-core/src/paths/agent.ts|  if (marker.version !== MULTI_USER_MIGRATION_VERSION) return { state: "bad"|  if (false) return { state: "bad"|FAIL U3: a marker with version 2 is not bad
 P3 a fresh install warns (P5)|packages/mindstone-core/src/doctor/doctor.ts|    else if (!on) check(checks, "pass", "multiUser.migration"|    else if (!on) check(checks, "warn", "multiUser.migration"|FAIL U3: a fresh install:
 P3 on with no marker passes|packages/mindstone-core/src/doctor/doctor.ts|    else if (marker.state === "absent") check(checks, "warn", "multiUser.migration"|    else if (marker.state === "absent") check(checks, "pass", "multiUser.migration"|FAIL U3: on with no marker is not a warning
-P3 the test switch not reported by the doctor|packages/mindstone-core/src/doctor/doctor.ts|    if (env[USER_AGENT_TURNS_TEST_ENV] === "1") check(|    if (env[USER_AGENT_TURNS_TEST_ENV] === "never") check(|FAIL U3: the test-only User agent turns switch does not fail the doctor
 F3 the reserved prefix rule dropped|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configReservedAgentIdIssues(config, options.before));|  void configReservedAgentIdIssues;|FAIL U3: a new ua- agent key was accepted
 F3 an existing ua- key blocks every save|packages/mindstone-core/src/paths/agent.ts|hasReservedPrefix(key) && (checkAll {PIPE}{PIPE} !Object.hasOwn(hadKeys, key))|hasReservedPrefix(key)|FAIL U3: an existing ua- key blocked an unrelated save
 F3 the doctor quiet about an existing ua- key|packages/mindstone-core/src/doctor/doctor.ts|    if (reserved > 0 && !on) check(|    if (reserved > 99 && !on) check(|FAIL U3: an existing ua- key with multiUser off is not a warning
 F3 a ua- default agent id accepted|packages/mindstone-core/src/paths/agent.ts|  if (typeof defaultId === "string" && hasReservedPrefix(defaultId) && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)) {|  if (false) {|FAIL U3: a new ua- default agent id was accepted
 P4 one queue for every store|packages/mindstone-core/src/paths/agent.ts|  return agent.store === "user" ? agent.agentId : DEFAULT_AGENT_ID;|  return DEFAULT_AGENT_ID;|FAIL U2: ua-abc1 is not its own store
-P6 the blanket refusal of User agents dropped (MSA-2 replaces it with the owner check)|packages/mindstone-gateway/src/index.ts|  if (resolved.paths.store === "user" && process.env[USER_AGENT_TURNS_TEST_ENV] !== "1") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };|  void 0;|FAIL U5: ua-abc1 got a turn store
-P6 a refusal thrown instead of returned|packages/mindstone-gateway/src/index.ts|  if (!resolved.ok) return resolved;\n  // No owner check yet|  if (!resolved.ok) throw resolved.error;\n  // No owner check yet|FAIL U5: turnAgentStore threw
-P6 the REST turn entry point skips the refusal|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) { // rest chat/send|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) { // rest chat/send|FAIL G1: REST turn for ua-ABC
-P6 the responses entry point skips the refusal (R1)|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) { // openai responses|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) { // openai responses|FAIL G1: responses for ua-ABC
-P6 the refusal body says why|packages/mindstone-gateway/src/index.ts|      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);\n      return;\n    }\n    const restLabel|      sendJson(res, 404, { ...AGENT_UNAVAILABLE_BODY, detail: JSON.stringify(turnAgentStore(agentId, loadedConfig.config)).length });\n      return;\n    }\n    const restLabel|FAIL G2: the rest refusal for multi_user_off differs
-S2-2 REST chat/inject takes any agent|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) { // rest chat/inject|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) { // rest chat/inject|FAIL G1: REST chat/inject for ua-ABC
-S2-2 RPC chat.history reads for any agent|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config);\n    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history|    const store = turnAgentStore("default", loadedConfig.config);\n    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history|FAIL G1: RPC chat.history for ua-ABC
+P6 a refusal thrown instead of returned|packages/mindstone-gateway/src/index.ts|  if (!resolved.ok) return resolved;\n  if (resolved.paths.store !== "user") return resolved;|  if (!resolved.ok) throw resolved.error;\n  if (resolved.paths.store !== "user") return resolved;|FAIL U5: turnAgentStore threw
+P6 the REST turn entry point skips the refusal|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) { // rest chat/send|    const store = turnAgentStore("default", loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) { // rest chat/send|FAIL G1: REST turn for ua-ABC
+P6 the responses entry point skips the refusal (R1)|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);\n    if (!store.ok) { // openai responses|    const store = turnAgentStore("default", loadedConfig.config, caller.caller);\n    if (!store.ok) { // openai responses|FAIL G1: responses for ua-ABC
+P6 the refusal body says why|packages/mindstone-gateway/src/index.ts|      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);\n      return;\n    }\n    const restLabel|      sendJson(res, 404, { ...AGENT_UNAVAILABLE_BODY, detail: JSON.stringify(turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER)).length });\n      return;\n    }\n    const restLabel|FAIL G2: the rest refusal for multi_user_off differs
+S2-2 REST chat/inject takes any agent|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) { // rest chat/inject|    const store = turnAgentStore("default", loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) { // rest chat/inject|FAIL G1: REST chat/inject for ua-ABC
+S2-2 RPC chat.history reads for any agent|packages/mindstone-gateway/src/index.ts|    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history|    const store = turnAgentStore("default", loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history|FAIL G1: RPC chat.history for ua-ABC
 S2-1 chat completions stores the message in the default store|packages/mindstone-gateway/src/index.ts|        ...(messageLabel ? { classification: messageLabel } : {}),\n      }, { paths: store.paths });|        ...(messageLabel ? { classification: messageLabel } : {}),\n      }, { paths: defaultAgentPaths() });|FAIL G3: the User agent store has no message
 R2 the turn reads the default store transcript|packages/mindstone-gateway/src/index.ts|  const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });|  const entries = readTranscriptEntries(input.sessionKey, { paths: defaultAgentPaths() });|FAIL G3: the User agent store has no decision
 R3 learning queued without the turn store|packages/mindstone-gateway/src/index.ts|        memoryLearning.enqueue({\n          config: input.config,\n          paths: agentPaths,|        memoryLearning.enqueue({\n          config: input.config,|FAIL G3: the User agent store has no decision
 R4 the recall index queued on the default store|packages/mindstone-gateway/src/index.ts|    queueRecallIndex(input.config, agentPaths, input.sessionKey);|    queueRecallIndex(input.config, defaultAgentPaths(), input.sessionKey);|FAIL G3: the User agent store has no turnIndexed
-S2-A delegation re-allowed for a User agent turn|packages/mindstone-gateway/src/index.ts|    const delegateAgents = delegateChild {PIPE}{PIPE} agentPaths.store === "user" ? [] : |    const delegateAgents = delegateChild ? [] : |FAIL G3: a User agent turn was offered delegation
 S2-B the web tools read the default store level|packages/mindstone-gateway/src/web-tools.ts|    const now = sidecarLevel(policy, readConversationSidecar(sessionKey, paths ? { paths } : {}));|    const now = sidecarLevel(policy, readConversationSidecar(sessionKey));|FAIL U6: a User agent turn made the default store conversation key
 P2 a link inside the agent folder followed|packages/mindstone-core/src/paths/agent.ts|  for (const entry of USER_AGENT_STORE_ENTRIES) {|  for (const entry of USER_AGENT_STORE_ENTRIES.slice(0, 0)) {|FAIL U2: ua-deep1: a store folder that is a link was not refused
 P2 a folder in another case taken as the store|packages/mindstone-core/src/paths/agent.ts|    root = realpathSync.native(agentRoot);|    root = realpathSync(agentRoot);|FAIL U2: ua-case1: a folder named in another case was taken as its store
 F3 the reserved prefix case-sensitive|packages/mindstone-core/src/paths/agent.ts|  return id.toLowerCase().startsWith(USER_AGENT_ID_PREFIX);|  return id.startsWith(USER_AGENT_ID_PREFIX);|FAIL U2: UA-abc1 with multiUser on was not refused
-C1 a connector skips the refusal|packages/mindstone-gateway/src/index.ts|  const store = turnAgentStore(agentId, ctx.config);\n  if (!store.ok) {\n    console.warn(|  const store = turnAgentStore("default", ctx.config);\n  if (!store.ok) {\n    console.warn(|FAIL G4: the connector did not refuse its unlisted default agent
+C1 a connector skips the refusal|packages/mindstone-gateway/src/index.ts|  const store = turnAgentStore(agentId, ctx.config, INSTALL_CALLER);\n  if (!store.ok) {\n    console.warn(|  const store = turnAgentStore("default", ctx.config, INSTALL_CALLER);\n  if (!store.ok) {\n    console.warn(|FAIL G4: the connector did not refuse its unlisted default agent
 PW the prompt window reads the default store|packages/mindstone-gateway/src/index.ts|  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: input.paths });|  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: defaultAgentPaths() });|FAIL G4: the prompt window was read from another store
 S2-1 the core chat turn runs a User agent id|packages/mindstone-core/src/chat/run.ts|  if (resolved.paths.store === "user") throw new AgentPathsError("not_allowed", input.agentId);|  void resolved;|FAIL U7: the core chat turn ran for
 S2-1 the core chat turn runs an unlisted ua- id|packages/mindstone-core/src/chat/run.ts|  if (!resolved.ok) throw resolved.error;\n  if (resolved.paths.store === "user")|  if (!resolved.ok && process.env.NEVER_MUT === "1") throw resolved.error;\n  if (resolved.ok && resolved.paths.store === "user")|FAIL U7: the core chat turn ran for
-S2-2 proposal events written to the default store|packages/mindstone-gateway/src/index.ts|      paths: agentPaths,\n      replyText: route.result.text,|      replyText: route.result.text,|FAIL G3: the User agent store has no approval proposed event
+S2-2 proposal events written to the default store|packages/mindstone-gateway/src/index.ts|      paths: agentPaths,\n      replyText,|      replyText,|FAIL G3: the User agent store has no approval proposed event
 P2 the prefix in another case not refused with multiUser on|packages/mindstone-core/src/paths/agent.ts|  if (on && hasReservedPrefix(id) && !id.startsWith(USER_AGENT_ID_PREFIX)) return|  if (false) return|FAIL U2: UA-abc1 with multiUser on was not refused
 M1 the web tools refusal event named by the default store key|packages/mindstone-gateway/src/web-tools.ts|conversationHmac(input.sessionKey, input.paths ? { paths: input.paths } : {})|conversationHmac(input.sessionKey)|FAIL U6: a User agent turn made the default store conversation key
 M2 the kb_search line written to the default store|packages/mindstone-gateway/src/kb-search-tool.ts|      logRecallUsage("manual", query, hits.slice(0, shown), new Set(), turn.paths);|      logRecallUsage("manual", query, hits.slice(0, shown), new Set());|FAIL U8: the kb_search line is not in the turn store
-M3 a connector reads its rotation from the default store|packages/mindstone-gateway/src/index.ts|rotatedSessionKey(baseSessionKey, { paths: store.paths })|rotatedSessionKey(baseSessionKey)|FAIL G5: the connector did not use its rotated session
+P6 the removed test switch's variable bypasses the owner check|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return process.env.MINDSTONE_TEST_USER_AGENT_TURNS === "1" {PIPE}{PIPE} (record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey);|FAIL U5: the variable of the removed test switch let a User agent through
+P3 the unsigned identity warning dropped|packages/mindstone-core/src/doctor/doctor.ts|    if (on) check(checks, "warn", "multiUser.identityUnsigned",|    if (false) check(checks, "warn", "multiUser.identityUnsigned",|FAIL U3: on: no warning that the forwarded user is not signed
+G5 a connector runs a listed User agent|packages/mindstone-gateway/src/index.ts|  const store = turnAgentStore(agentId, ctx.config, INSTALL_CALLER);|  const store = tryPathsForAgent(agentId, { config: ctx.config });|FAIL G5: 
+M2b kb_search reads the install knowledge bases for a User agent|packages/mindstone-gateway/src/kb-search-tool.ts|    ...(isUserAgentStore(turn.paths) ? { paths: turn.paths } : {}),|    ...({}),|FAIL U8: a User agent searched the install knowledge bases
 EOT
 
 killed=0
+ran=0
 survived=()
 broken=()
 wrong=()
 while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
+  ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
@@ -135,6 +147,8 @@ PY
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi

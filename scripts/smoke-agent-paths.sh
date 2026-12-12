@@ -15,18 +15,18 @@ set -euo pipefail
 #   U6 (#504 review) the web tools read the conversation level in the turn's own store
 #   U4 (P4) one recall-index queue per agent store: configured agents share the default store's, a User agent
 #      has its own, and a blocked queue doesn't hold another store's
-#   U5 (P6) turnAgentStore: every refusal is a typed AgentPathsError, a listed User agent included (no caller
-#      check yet), the default store for any other id
+#   U5 (P6) turnAgentStore: every refusal is a typed AgentPathsError, a listed User agent included for anyone but its
+#      owner (the install's own client owns none), the agent's own store for its owner, the default store for any other id
 #   G1 (P5, P6) the gateway with multiUser off: turns on every surface run in the default store and create
 #      nothing under <dataDir>/agents/ (no "ua-" folder, no index.json); a "ua-" id is refused with a 404
 #      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
-#   G3 (#504 review) a listed User agent's own turn, through a test-only switch: every write in its store, no
-#      delegation offered, the default store unchanged
+#   G3 (#504 review) a listed User agent's own turn, sent by its owner (MSA-2's owner check): every write in its store,
+#      no delegation offered, the default store unchanged
 #   G4 (#504 review) a not-routed turn's prompt window and event in the turn's store; a connector whose default agent
 #      can't be used stores nothing
-#   G5 (#504 review) a connector turn for a User agent reads its session rotation from that agent's store
+#   G5 a connector whose default agent is a listed User agent refuses it too: a connector has no User, so it owns none
 #   U7 (#504 review) the core chat turn refuses a User agent id with nothing written; U8 kb_search logs to the turn's store
 #   Binds gateway port base+100 (serialize per smoke protocol); G3 starts a local model stub on a free port.
 
@@ -38,6 +38,12 @@ UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-agent-paths-units.XXXXXX"
 mkdir -p "${LOG_DIR}"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 100))"
+# Without MINDSTONE_SMOKE_PORT_BASE, refuse to start when something already listens on the default gateway port:
+# another smoke on the same default would take this one's requests, or this one would take its.
+if [[ -z "${MINDSTONE_SMOKE_PORT_BASE:-}" ]] && (exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}") 2>/dev/null; then
+  echo "FAIL: port ${GATEWAY_PORT} is already in use; set MINDSTONE_SMOKE_PORT_BASE to a free range" >&2
+  exit 1
+fi
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 
 cleanup() {
@@ -336,7 +342,11 @@ if (sev(doctorFor((c, data) => { c.multiUser = { enabled: true }; writeFileSync(
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; }), "config.agentIds.reserved") !== "warn") F("an existing ua- key with multiUser off is not a warning");
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; c.multiUser = { enabled: true }; }), "config.agentIds.reserved") !== "fail") F("a ua- key with multiUser on does not fail");
 if (sev(doctorFor((c) => { c.routing = { ...c.routing, defaultAgentId: "ua-x1" }; }), "config.agentIds.reserved") !== "warn") F("a ua- default agent id with multiUser off is not a warning");
-if (sev(doctorFor(undefined, { [core.USER_AGENT_TURNS_TEST_ENV]: "1" }), "multiUser.testTurns") !== "fail") F("the test-only User agent turns switch does not fail the doctor");
+// The test-only switch is gone (MSA-2): setting its old variable adds no doctor line. With User agents on, the
+// doctor warns that the forwarded user is not signed yet (#394).
+if (doctorFor(undefined, { MINDSTONE_TEST_USER_AGENT_TURNS: "1" }).line("multiUser.testTurns")) F("the doctor still has a line for the removed test switch");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identityUnsigned") !== "warn") F("on: no warning that the forwarded user is not signed");
+if (doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a warning about the forwarded user");
 
 // F3: a new ua- key is refused; one already there never blocks a save.
 const withKey = { agents: { default: {}, "ua-new": {} } };
@@ -381,18 +391,22 @@ const raced = await Promise.race([qDefault.tail.then(() => "free"), new Promise(
 if (raced !== "free") F("U4", "a blocked User agent queue held the default store");
 console.log("U4 ok");
 
-// U5: every refusal typed, a listed User agent included; anything else is the default store.
-const storeOf = (id, config) => {
+// U5: every refusal typed, a listed User agent included for anyone but its owner; anything else is the default store.
+const INSTALL = { role: "install" };
+const OWNER = { role: "user", userId: "one", userKey: "one", ownerKey: "user:one" };
+const OTHER = { role: "user", userId: "two", userKey: "two", ownerKey: "user:two" };
+const ADMIN = { role: "admin", userId: "boss", userKey: "boss", ownerKey: "console:boss" };
+const storeOf = (id, config, caller = INSTALL) => {
   try {
-    return gw.turnAgentStore(id, config);
+    return gw.turnAgentStore(id, config, caller);
   } catch (error) {
     F("U5", `turnAgentStore threw for ${id} instead of returning a refusal: ${error?.message ?? error}`);
   }
 };
-if (process.env[core.USER_AGENT_TURNS_TEST_ENV] !== undefined) F("U5", "the test-only switch is set in the smoke environment");
-for (const [id, config, code] of [["ua-ABC", on, "invalid_agent_id"], ["ua-zzz9", on, "unknown_agent"], ["ua-abc1", { ...on, multiUser: { enabled: false } }, "multi_user_off"], ["ua-abc1", on, "not_allowed"]]) {
-  const store = storeOf(id, config);
-  if (store.ok) F("U5", `${id} got a turn store`);
+if (core.USER_AGENT_TURNS_TEST_ENV !== undefined) F("U5", "the test-only switch still exists");
+for (const [id, config, code, caller] of [["ua-ABC", on, "invalid_agent_id"], ["ua-zzz9", on, "unknown_agent", OWNER], ["ua-abc1", { ...on, multiUser: { enabled: false } }, "multi_user_off", OWNER], ["ua-abc1", on, "not_allowed"], ["ua-abc1", on, "not_allowed", OTHER], ["ua-abc1", on, "not_allowed", ADMIN], ["ua-abc1", on, "not_allowed", { role: "user", userId: "one" }]]) {
+  const store = storeOf(id, config, caller);
+  if (store.ok) F("U5", `${id} got a turn store (${caller?.role ?? "install"} ${caller?.ownerKey ?? ""})`);
   // The gateway is built against core'"'"'s package (dist), this check against its source: the class is matched by name.
   if (!(store.error instanceof Error) || store.error.name !== "AgentPathsError" || store.error.code !== code) F("U5", `${id}: ${store.error?.name} ${store.error?.code}, want AgentPathsError ${code}`);
 }
@@ -400,12 +414,12 @@ for (const id of ["default", "helper", "someone-else"]) {
   const store = storeOf(id, on);
   if (!store.ok || store.paths.store !== "default") F("U5", `${id} is not the default store`);
 }
-// The test-only switch: a listed User agent gets its own store; nothing else changes.
-process.env[core.USER_AGENT_TURNS_TEST_ENV] = "1";
-const seam = storeOf("ua-abc1", on);
-if (!seam.ok || seam.paths.store !== "user" || seam.paths.agentRoot !== join(D, "agents", "ua-abc1")) F("U5", "with the test switch a listed User agent has no store of its own");
-if (storeOf("ua-zzz9", on).ok || storeOf("ua-abc1", { ...on, multiUser: { enabled: false } }).ok) F("U5", "the test switch let an unlisted agent, or one with multiUser off, through");
-delete process.env[core.USER_AGENT_TURNS_TEST_ENV];
+// Its owner (by owner key, whatever the role) gets its own store; setting the variable of the removed switch changes nothing.
+const own = storeOf("ua-abc1", on, OWNER);
+if (!own.ok || own.paths.store !== "user" || own.paths.agentRoot !== join(D, "agents", "ua-abc1") || own.record?.ownerKey !== "user:one") F("U5", "its owner has no store of its own");
+process.env.MINDSTONE_TEST_USER_AGENT_TURNS = "1";
+if (storeOf("ua-abc1", on).ok || storeOf("ua-abc1", on, OTHER).ok) F("U5", "the variable of the removed test switch let a User agent through");
+delete process.env.MINDSTONE_TEST_USER_AGENT_TURNS;
 console.log("U5 ok");
 
 // U6: the web tools read the level of the conversation in the turn'"'"'s own store (#504 review). The default store holds
@@ -458,17 +472,24 @@ for (const id of ["ua-abc1", "ua-zzz9"]) {
 }
 console.log("U7 ok");
 
-// U8: kb_search writes its recall-usage line to the turn store.
-const kbRoot = base + "/kbs";
-mkdirSync(join(kbRoot, "notes", "sources"), { recursive: true });
-writeFileSync(join(kbRoot, "notes", "kb.json"), JSON.stringify({ name: "Notes" }));
-writeFileSync(join(kbRoot, "notes", "sources", "n.md"), "# Notes\n\nThe Kestrelquill plan is KB-MARK.\n");
-const ingested = await core.ingestMindStoneKnowledgebase(kbRoot, "notes", {});
+// U8: kb_search writes its recall-usage line to the turn store. A User agent searches its own Documents KB only (#530):
+// an install KB holding the same words is never searched.
+const kbRoot = join(userPaths.agentRoot, "knowledgebases");
+mkdirSync(join(kbRoot, "documents", "sources"), { recursive: true });
+writeFileSync(join(kbRoot, "documents", "kb.json"), JSON.stringify({ name: "Documents" }));
+writeFileSync(join(kbRoot, "documents", "sources", "n.md"), "# Notes\n\nThe Kestrelquill plan is KB-MARK.\n");
+const ingested = await core.ingestMindStoneKnowledgebase(kbRoot, "documents", {});
 if (!ingested.ok) F("U8", `control: the KB did not ingest: ${ingested.error}`);
+const installKbs = base + "/kbs";
+mkdirSync(join(installKbs, "notes", "sources"), { recursive: true });
+writeFileSync(join(installKbs, "notes", "kb.json"), JSON.stringify({ name: "Notes" }));
+writeFileSync(join(installKbs, "notes", "sources", "n.md"), "# Notes\n\nThe Kestrelquill plan is INSTALL-KB-MARK.\n");
+if (!(await core.ingestMindStoneKnowledgebase(installKbs, "notes", {})).ok) F("U8", "control: the install KB did not ingest");
 const kbs = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
-const [kbTool] = kbs.kbSearchToolsForTurn({ config: { routing: { mode: "pi-session" }, knowledgebases: { dir: kbRoot } }, audience: "owner", components: {}, embedder: () => undefined, paths: userPaths });
+const [kbTool] = kbs.kbSearchToolsForTurn({ config: { routing: { mode: "pi-session" }, knowledgebases: { dir: installKbs } }, audience: "agent_owner", components: {}, embedder: () => undefined, paths: userPaths });
 if (!kbTool) F("U8", "control: kb_search not offered");
-await kbTool.execute("u8", { query: "Kestrelquill plan" });
+const found = JSON.stringify(await kbTool.execute("u8", { query: "Kestrelquill plan" }));
+if (found.includes("INSTALL-KB-MARK")) F("U8", "a User agent searched the install knowledge bases");
 const userLog = join(userPaths.agentRoot, "logs", "recall-usage.jsonl");
 const defaultLog = join(defaultPaths.dataDir, "logs", "recall-usage.jsonl");
 if (!existsSync(userLog) || !readFileSync(userLog, "utf8").includes("Kestrelquill")) F("U8", "the kb_search line is not in the turn store");
@@ -566,7 +587,7 @@ c = json.load(open(p))
 c["multiUser"] = {"enabled": True}
 json.dump(c, open(p, "w"), indent=2)
 d = os.environ["DATA"]
-json.dump({"version": 1, "agents": [{"id": "ua-abc1", "ownerKey": "user:one", "name": "One", "createdAt": "2026-12-10T00:00:00Z"}]}, open(d + "/agents/index.json", "w"))
+json.dump({"version": 1, "agents": [{"id": "ua-abc1", "ownerKey": "console:smoke-owner", "name": "One", "createdAt": "2026-12-10T00:00:00Z"}]}, open(d + "/agents/index.json", "w"))
 PY
 COUNT_BEFORE="$(transcripts)"
 refuse_all "ua-zzz9" unknown_agent G2
@@ -583,10 +604,10 @@ done
 [[ "$(post /chat/send '{"text":"still here with multiUser on"}')" == 200 ]] || fail G2 "the default agent stopped working with multiUser on"
 echo "G2 ok"
 
-# --- G3 (S2-3). A listed User agent's own turn, through the test-only switch: every write is in its store ---
+# --- G3 (S2-3). A listed User agent's own turn, sent by its owner: every write is in its store ---
 # A real pi-session turn on a local model stub (no live model): learning (the stub's decision model keeps a fact and
-# its writer writes it), the recall index (sqlite) and the Pi session all run. With the switch set only for this
-# gateway, every file the turn writes must be under <dataDir>/agents/ua-abc1/, and the default store unchanged.
+# its writer writes it), the recall index (sqlite) and the Pi session all run. Sent by the agent's owner (a Console
+# user, role user), every file the turn writes must be under <dataDir>/agents/ua-abc1/, and the default store unchanged.
 kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
 export STUB_LEARNING_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 : >"${STUB_LEARNING_RECORD}"
@@ -614,11 +635,11 @@ c["multiUser"] = {"enabled": True}
 json.dump(c, open(p, "w"), indent=2)
 PY
 if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fail G3 "ua-abc1 is not listed"; fi
-MINDSTONE_TEST_USER_AGENT_TURNS=1 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g3.log" 2>&1 &
+./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g3.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -s "${BASE}/health" >/dev/null || fail G3 "the gateway did not start with the test switch"
-grep -q "MINDSTONE_TEST_USER_AGENT_TURNS is set" "${LOG_DIR}/gateway-g3.log" || fail G3 "the gateway did not warn that the test switch is set"
+curl -s "${BASE}/health" >/dev/null || fail G3 "the gateway did not start"
+grep -q "the user a request is for isn't signed yet" "${LOG_DIR}/gateway-g3.log" || fail G3 "the gateway did not warn that Users' agents trust unsigned identity"
 BASE="${BASE}" node --input-type=module <<'JS' || fail G3 "a User agent turn (see above)"
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -640,8 +661,8 @@ await sleep(1500);
 const before = snapshot();
 const res = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "ua-conv-1" },
-  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1" }, messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-1" },
+  body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
 });
 const raw = await res.text();
 if (res.status !== 200) F(`the User agent turn: ${res.status} ${raw.slice(0, 300)}`);
@@ -682,8 +703,8 @@ await sleep(2000);
 // A second User agent turn whose reply proposes a memory write: the proposal event is in the User store.
 const res2 = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "ua-conv-2" },
-  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1" }, messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-2" },
+  body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
 });
 if (res2.status !== 200) F(`the proposing User agent turn: ${res2.status} ${(await res2.text()).slice(0, 300)}`);
 if (!entries().some((x) => x.metadata?.event === "approval_proposed")) F("the User agent store has no approval proposed event");
@@ -702,31 +723,33 @@ JS
 echo "G3 ok"
 
 # --- G4 (#504 review). Not routed, and a connector's refused agent: still the turn's store, or nothing ---
-# A placeholder gateway (no provider routes the turn) with the test switch: a User agent's message and the prompt
-# window answered for it are in its own store. A connector whose default agent is an unlisted "ua-" id stores nothing.
+# A placeholder gateway (no provider routes the turn): a User agent's message, sent by its owner, and the prompt window
+# answered for it are in its own store. A connector whose default agent is an unlisted "ua-" id stores nothing.
 for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
 unset gateway_pid stub_pid
 python3 - <<'PY'
 import json, os
 p = os.environ["CONFIG"]
 c = json.load(open(p))
-c["routing"] = {"mode": "placeholder", "defaultAgentId": "ua-x1"}
+c["routing"] = {"mode": "placeholder", "defaultAgentId": "ua-x1", "defaultModel": "stub/chat"}
 c["multiUser"] = {"enabled": True}
 c["channels"] = {**c.get("channels", {}), "loopback": {"enabled": True, "allowedSenders": ["owner1"], "ownerSenders": ["owner1"], "pollMs": 100}}
 json.dump(c, open(p, "w"), indent=2)
 PY
-MINDSTONE_TEST_USER_AGENT_TURNS=1 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g4.log" 2>&1 &
+./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g4.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
 DEFAULT_BEFORE="$(transcripts)"
-[[ "$(post /chat/send '{"text":"PW-MARKER for the prompt window","agentId":"ua-abc1","sessionKey":"agent:ua-abc1:pw"}')" == 501 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -d "$2" "${BASE}$1"; }
+[[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 501 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 BODY_FILE="${LOG_DIR}/body" node -e '
 const fs = require("node:fs");
 const path = require("node:path");
 const fail = (m) => { console.error(`FAIL G4: ${m}`); process.exit(1); };
 const b = JSON.parse(fs.readFileSync(process.env.BODY_FILE, "utf8"));
-if (!(b.promptWindow?.promptEntries >= 1)) fail(`the prompt window was read from another store: ${JSON.stringify(b.promptWindow)}`);
+const pw = (b.mindstone ?? b).promptWindow;
+if (!(pw?.promptEntries >= 1)) fail(`the prompt window was read from another store: ${JSON.stringify(pw)}`);
 const dir = path.join(process.env.DATA, "agents", "ua-abc1", "transcripts");
 const lines = fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((f) => fs.readFileSync(path.join(dir, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))) : [];
 if (!lines.some((e) => e.role === "user" && String(e.text).includes("PW-MARKER"))) fail("the message is not in the User agent store");
@@ -741,35 +764,30 @@ if grep -rq "C1-MARKER" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then
 [[ "$(transcripts)" == "${DEFAULT_BEFORE}" ]] || fail G4 "the default store's transcripts changed"
 echo "G4 ok"
 
-# --- G5 (#504 review). A connector turn for a User agent (test switch): its session rotation is read from its store ---
+# --- G5. A connector whose default agent is a listed User agent: refused too (a connector has no User) ---
+# Before MSA-2 a test-only switch let this run (and its session rotation was read from the agent's store). With the
+# owner check, a connector owns no User agent: the message is neither stored nor answered, in any store.
 for pid in ${gateway_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
 unset gateway_pid
 python3 - <<'PY'
 import json, os
 p = os.environ["CONFIG"]
 c = json.load(open(p))
-c["routing"] = {"mode": "placeholder", "defaultAgentId": "ua-abc1"}
-c["classification"] = {"enabled": True}
+c["routing"] = {"mode": "placeholder", "defaultAgentId": "ua-abc1", "defaultModel": "stub/chat"}
 json.dump(c, open(p, "w"), indent=2)
 PY
-MINDSTONE_TEST_USER_AGENT_TURNS=1 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g5.log" 2>&1 &
+: >"${LOG_DIR}/gateway-g5.log"
+./scripts/start-gateway.sh >>"${LOG_DIR}/gateway-g5.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G5 "the gateway did not start"
-UA_T="${DATA}/agents/ua-abc1/transcripts"
-session_of() { # the session key of the User store transcript holding $1
-  for f in "${UA_T}"/*.jsonl; do grep -q "$1" "$f" 2>/dev/null && { node -e 'console.log(Buffer.from(process.argv[1], "base64url").toString())' "$(basename "$f" .jsonl)"; return; }; done
-}
+[[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" == *ua-abc1* ]] || fail G5 "control: ua-abc1 is not listed"
+DEFAULT_BEFORE="$(transcripts)"
 printf '%s\n' '{"messageId":"g5a","text":"G5-ONE from a connector","senderId":"owner1","chatId":"dm-owner1","chatType":"direct"}' >> "${DATA}/connectors/loopback/inbox.jsonl"
-for _ in $(seq 1 50); do [[ -n "$(session_of G5-ONE)" ]] && break; sleep 0.1; done
-B="$(session_of G5-ONE)"
-[[ -n "${B}" ]] || fail G5 "control: the connector message is not in the User agent store"
-# A level reset of that conversation, recorded in the User agent store only: the next message goes to the fresh session.
-mkdir -p "${DATA}/agents/ua-abc1/classification"
-B="${B}" node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ schema: 1, sessions: { [process.env.B]: 1 } }))' "${DATA}/agents/ua-abc1/classification/rotations.json"
-printf '%s\n' '{"messageId":"g5b","text":"G5-TWO from a connector","senderId":"owner1","chatId":"dm-owner1","chatType":"direct"}' >> "${DATA}/connectors/loopback/inbox.jsonl"
-for _ in $(seq 1 50); do [[ -n "$(session_of G5-TWO)" ]] && break; sleep 0.1; done
-[[ "$(session_of G5-TWO)" == "${B}:reset-1" ]] || fail G5 "the connector did not use its rotated session from the User agent store (got $(session_of G5-TWO), want ${B}:reset-1)"
+for _ in $(seq 1 50); do grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g5.log" && break; sleep 0.1; done
+grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g5.log" || fail G5 "the connector did not refuse its listed User agent default"
+if grep -rq "G5-ONE" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then fail G5 "a connector stored a message for a User agent"; fi
+[[ "$(transcripts)" == "${DEFAULT_BEFORE}" ]] || fail G5 "the default store's transcripts changed"
 echo "G5 ok"
 
 echo "Agent paths smoke test passed."
