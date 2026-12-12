@@ -14,6 +14,11 @@
 #      goes over the limit Pi's overflow recovery summarizes and retries; every turn is answered.
 #   5. The gateway's own compaction call (runner.compact, from an emergency handoff) uses the settings too:
 #      with keepRecentTokens 10,000 its summary covers all but the last two turns (Pi's default keeps four).
+#      The handoff fires when the gateway's own estimate of the conversation passes compactTargetPercent. With
+#      each turn's text counted once (#508) that is about 5,000 tokens a turn here, so 13 turns reach about 53% of
+#      the window, never the default 92%. The scenario sets the warning at 35% and the target at 40%: the handoff
+#      fires after turn 10 (after turn 5 where a turn is still counted twice), well before Pi's own threshold
+#      (turn 21).
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-pi-compaction-settings-mutation.sh reads them).
 # Binds gateway port base+131; the stub picks a free port. Synthetic key only, no live model.
 set -euo pipefail
@@ -93,7 +98,7 @@ scenario floor 22 '{"mode":"auto_compact"}' null
 scenario reserve 14 '{"mode":"auto_compact"}' '{"reserveTokens":60000}'
 scenario off-window 30 null '{"enabled":false}'
 scenario off-compact 30 '{"mode":"auto_compact"}' '{"enabled":false}'
-scenario gateway-compact 13 '{"mode":"auto_compact","emergencyAutoHandoff":true}' '{"keepRecentTokens":10000}'
+scenario gateway-compact 13 '{"mode":"auto_compact","emergencyAutoHandoff":true,"checkpointWarningPercent":35,"compactTargetPercent":40}' '{"keepRecentTokens":10000}'
 
 # The checks, read from what the stub was sent and what the gateway answered.
 node - "${STUB_LONG_RECORD}" "${TEMP_RUNTIME}/replies.tsv" "${WINDOW}" <<'NODE'
