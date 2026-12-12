@@ -6,6 +6,13 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **A chat answer no longer calls a turn finished when its last model call failed (#551).** A non-streaming `POST /v1/chat/completions` whose turn ended on a failed model call (a provider that answers `500` after a few tool calls, say) answered `200` with `finish_reason: "stop"` and the text of an earlier step, which a client can't tell from a finished turn; the streamed answer has said so with its stopped line since #147.
+  - The answer is now `200` with `finish_reason: "error"` and `mindstone.cutOff: { "reason": "model_call_failed" }`, and `cutOff` is there only on a turn that was cut off. The content is still what the turn wrote before the call broke off, and the stored reply is unchanged.
+  - Both answer paths read one signal: whether the turn's last model call ended in an error or was stopped, recorded once on the run's result by the Pi session, from the same model-call events the streamed reply's stopped line comes from. The gateway no longer tracks it separately for the stream, so the two can't disagree about the same turn.
+  - `/v1/responses` says it the same way: `status: "incomplete"` with `incomplete_details: { "reason": "error" }` and the same `mindstone.cutOff`. A turn that failed before writing anything still answers with an error status (#147). The flag rides on the run's result, so `/chat/send` and `/agents/<id>/runs` answers for such a turn carry `cutOff: true` as well.
+  - `npm run smoke:chat-cut-off` (`scripts/smoke-chat-cut-off.sh`): a stub provider writes a line, calls the `read` tool and answers `500` to the call after the tool result: the streamed turn ends with the stopped line, the same turn without `stream` is `finish_reason: "error"` with `mindstone.cutOff`, `/v1/responses` is `incomplete`, and a control turn whose model call finished is `finish_reason: "stop"` with no `cutOff`, on all three. Both new assertions fail on the code before this change, the streamed one passes there (it is #147's).
+
 ## [0.3.8-beta] - 2026-12-12
 
 Tested with **MindStone Console 0.2.6-beta**.

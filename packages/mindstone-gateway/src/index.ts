@@ -691,6 +691,29 @@ function modelReturnedNoText(body: unknown): boolean {
   return modelCallFailed(body) && (body as { reason?: unknown }).reason === MODEL_NO_TEXT_REASON;
 }
 
+/**
+ * True when a routed turn's result says its last model call broke off (#551): the
+ * provider answered with an error, or the call was stopped before it wrote its
+ * answer. The Pi session records it once, on the turn's result, from the same
+ * model-call events the streamed reply's break events come from (#147).
+ */
+function turnResultCutOff(result: { raw?: unknown }): boolean {
+  const piSession = (result.raw as { piSession?: { lastCallBrokeOff?: unknown } } | undefined)?.piSession;
+  return piSession?.lastCallBrokeOff === true;
+}
+
+/**
+ * True when a routed turn was cut off (#551): its last model call failed, so the
+ * text the turn wrote before it is not a finished answer. One signal for both
+ * answer paths, so a streamed reply and a JSON one can't disagree about the same
+ * turn. A route that failed before writing anything says it too: its model never
+ * answered (#147).
+ */
+function routedTurnCutOff(routed: { status: number; body: unknown }): boolean {
+  if ((routed.body as { cutOff?: unknown } | undefined)?.cutOff === true) return true;
+  return modelCallFailed(routed.body);
+}
+
 /** True when a model's result has no text a reply could be made of. (No provider returns `content`; a reply is its text.) */
 function resultIsEmpty(result: { text?: string }): boolean {
   return !result.text?.trim();
@@ -3743,6 +3766,9 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
+        // The turn's last model call broke off (#551): what it wrote before that is not a finished answer,
+        // and neither answer path may say it was. Said here once, so the two read one signal.
+        ...(turnResultCutOff(route.result) ? { cutOff: true } : {}),
         ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
         ...(delegateChild && "dropped" in proposalDiscipline && proposalDiscipline.dropped ? { delegateProposalsDropped: true } : {}),
         // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
@@ -9524,11 +9550,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       const outputText = routedBody.entry?.text ?? "";
+      // The turn's last model call broke off (#551): the text stops where the turn did, so the response is
+      // incomplete, and mindstone.cutOff says so in the same words as chat completions.
+      const cutOff = routedTurnCutOff(routed);
       sendJson(res, 200, {
         id: `resp_${routedBody.runId ?? Date.now().toString(36)}`,
         object: "response",
         created_at: Math.floor(Date.now() / 1000),
-        status: "completed",
+        status: cutOff ? "incomplete" : "completed",
+        ...(cutOff ? { incomplete_details: { reason: "error" } } : {}),
         model,
         output: [
           {
@@ -9547,6 +9577,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
           // What data classification decided (§4.3), only when it is on.
           ...(routedBody.classification ? { classification: routedBody.classification } : {}),
+          // The turn was cut off (#551): only present on a turn that was.
+          ...(cutOff ? { cutOff: { reason: "model_call_failed" } } : {}),
         },
       });
       return;
@@ -9945,7 +9977,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       heldSaid = false;
     };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
-    let endedOnFailure = false;
+    // (Whether the turn was cut off is read from the route's own result further down, #551: the same signal the JSON
+    // answer reads, so the two can't disagree about the same turn.)
     const failStream = (failure?: unknown): void => {
       if (!shown.shown && modelCallFailed(failure)) {
         // Nothing was shown and the model never answered (#147): the line says so, to the owner with what the provider said.
@@ -10022,9 +10055,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   live.note(event.text);
                 } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
-                  endedOnFailure = event.failed;
                 } else {
-                  endedOnFailure = false;
                   const more = shown.push(event.text);
                   live.write(more);
                   if (more || !shown.holding) stopHeld();
@@ -10071,7 +10102,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // keeps agreeing with the session (an edit afterwards then matches what the session holds).
     if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
+    if (live && routed.routed && (routedTurnCutOff(routed) || modelReturnedNoText(routed.body))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
       // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
@@ -10092,6 +10123,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
+      // The turn's last model call broke off (#551): the text is what it wrote before that, not a finished
+      // answer, so it isn't answered as one. The finish reason says so to a reader who knows only the
+      // OpenAI shape, and mindstone.cutOff says it again, in the same words the streamed reply's line uses.
+      const cutOff = routedTurnCutOff(routed);
       sendJson(res, 200, {
         id: `chatcmpl-${routedBody.runId ?? Date.now().toString(36)}`,
         object: "chat.completion",
@@ -10101,7 +10136,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           {
             index: 0,
             message: { role: "assistant", content: routedBody.entry?.text ?? "" },
-            finish_reason: "stop",
+            finish_reason: cutOff ? "error" : "stop",
           },
         ],
         mindstone: {
@@ -10112,6 +10147,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
           // What data classification decided (§4.3), only when it is on.
           ...(routedBody.classification ? { classification: routedBody.classification } : {}),
+          // The turn was cut off (#551): the reply stops where the turn did, and the reason is the same one
+          // the streamed reply gives. Only present on a turn that was.
+          ...(cutOff ? { cutOff: { reason: "model_call_failed" } } : {}),
         },
       });
       return;
