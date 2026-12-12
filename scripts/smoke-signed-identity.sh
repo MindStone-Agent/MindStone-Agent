@@ -223,7 +223,8 @@ start_gateway() {
   if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi
 }
 client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
-doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep "identity.consoleKey" || true; }
+# Only a failure or a warning: the doctor also has a pass line for identity.consoleKey (#394 key provisioning).
+doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep -E "\[(fail|warn)\] identity\.consoleKey" || true; }
 
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- mode: no key, flag off (enforcement off)"
@@ -640,7 +641,7 @@ stop_gateway
 echo "-- mode: no key, flag on (16)"
 configure none on
 start_gateway
-if grep -q "\[identity\] Users' agents are on (multiUser.enabled) but no Console public key is configured" "${GATEWAY_LOG}"; then echo "ok 16 the start log says every Console request naming a user is refused"; else echo "FAIL 16 no start log line for the flag on with no key"; failed_blocks=$((failed_blocks + 1)); fi
+if grep -q "\[identity\] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off." "${GATEWAY_LOG}"; then echo "ok 16 the start log says every Console request naming a user is refused, and names both fixes"; else echo "FAIL 16 no start log line for the flag on with no key"; failed_blocks=$((failed_blocks + 1)); fi
 block client <<'JS'
 import { ADMIN, SIGNATURE_HEADER, USER1, KEY, bare, call, chat, check, finish, raw, signIdentity } from "./client.mjs";
 const unsigned = await chat({ identity: { ...ADMIN, "x-mindstone-conversation-id": "lock" }, signature: null });

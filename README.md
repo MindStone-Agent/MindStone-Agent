@@ -319,7 +319,8 @@ What it does:
 - checks Docker and Compose v2 or newer;
 - downloads the compose file and the Console's config, pinned to the refs;
 - generates every secret into two 600 files, `gateway.env` and `console.env`. The admin credential's plaintext is only in `console.env`; the gateway gets its sha256;
-- builds and starts the stack (`docker compose up -d --build`) and waits until the gateway and the Console answer;
+- sets up signed identity ([docs/gateway/SIGNED_IDENTITY.md](docs/gateway/SIGNED_IDENTITY.md)): the Console's signing key goes in `console.env` (`MINDSTONE_IDENTITY_SIGNING_KEY`, made once), and its public key in `gateway.env` (`MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS`), read from the Console image it has just built. The gateway gets the public key only when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed verifies; the private key never leaves `console.env`. With a Console older than signed identity, the gateway gets no key and the installer says so: enforcement stays off until the Console is updated. While Users' agents are on (`multiUser.enabled`), it refuses a MindStone-Agent version that doesn't verify signed identity, and a Console that can't sign requests ("update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run"), before it builds, stops or starts anything; there is no flag that skips either check;
+- builds the stack (`docker compose build`), reads the Console's public key, starts it (`docker compose up -d`) and waits until the gateway and the Console answer;
 - creates the Console admin account;
 - prints `Open http://localhost:<the Console's port>` (3080 unless another was chosen), and how to stop, update and uninstall.
 
@@ -338,6 +339,9 @@ Run these in `~/.mindstone-stack`. They count and compare, and never show a valu
 ```bash
 cd ~/.mindstone-stack
 grep -cE '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN)=.+' console.env
+grep -cE '^MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:' console.env
+grep -cE '^MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=ed25519:' gateway.env
+grep -c 'ed25519-priv:' gateway.env
 ls -l gateway.env console.env | cut -c1-10
 curl -s http://127.0.0.1:19789/health
 TOKEN_HEADER="Authorization: Bearer $(sed -n 's/^MINDSTONE_AGENT_GATEWAY_TOKEN=//p' gateway.env)"
@@ -347,7 +351,7 @@ unset TOKEN_HEADER
 ```
 
 **Check:**
-- the count is `6`, and both files show `-rw-------`;
+- the counts are `6`, `1`, `1` and `0`: the Console's signing key is in `console.env`, its public key in `gateway.env`, and no private key in `gateway.env`. With a Console older than signed identity the third count is `0` (the installer said so); `mindstone doctor` then says to update the Console. Both files show `-rw-------`;
 - `/health` prints JSON with `"ok":true`;
 - `/v1/models` prints `200` with the token and `401` without it.
 
@@ -409,6 +413,7 @@ Ollama Cloud plans limit how many requests run at once (one on the free plan whe
   ```
 
   After that, the button installs newer releases (if you pressed it in the 30 minutes before, after those 30 minutes).
+- **Rotate the Console's signing key** (for example if `console.env` may have been read by someone else): delete the `MINDSTONE_IDENTITY_SIGNING_KEY` line from `console.env`, then run the step A1 command again with the same `--dir`. The installer makes a new key, gives the gateway its public key and restarts both; a chat that was running when they restarted is refused once ("send it again"). `docker compose exec gateway ./scripts/mindstone doctor` then names the new key id (`identity.consoleKey`). The same steps apply if the key was stolen.
 - **Restart the gateway:** from the Console's settings page, or `docker compose restart gateway`. The container's restart policy brings the gateway back after the Console restarts it.
 - **Stop and start:** `cd ~/.mindstone-stack && docker compose stop`, then `docker compose up -d`.
 - **Customise:** put your own changes (an Ollama GPU, extra mounts) in `~/.mindstone-stack/compose.override.yml`. The installer includes it and never overwrites it; an update replaces `compose.yml`, keeping the previous copy as `compose.yml.bak.<time>`.
@@ -424,7 +429,7 @@ cat gateway.env console.env | shasum -a 256 | diff -q - .secrets-before.sha256 >
 docker compose ps --format '{{.Service}} {{.Status}}'
 ```
 
-It prints `unchanged`, and `gateway` shows `(healthy)`.
+It prints `unchanged`, and `gateway` shows `(healthy)`. The first update to a release with signed identity adds the Console's signing key to `console.env` and its public key to `gateway.env`, so that one time it prints nothing; the other secrets in both files stay as they were.
 
 **Don't:**
 - print or paste the contents of `gateway.env`, `console.env` or `admin-password`;
@@ -603,6 +608,8 @@ If they differ, the gateway runs, but the CLI's health checks report it as down.
 
 Re-run the install command from step B1, with the same options if you used any (`--dir`, `--no-link`). It pulls the latest `main`, rebuilds, and keeps your `.runtime/` data; an existing `config.json` is left exactly as it is. Then restart the gateway (`mindstone gateway restart`, or reinstall the service).
 
+With `multiUser.enabled` on: Users' agents need a Console that signs requests; update the Console first. With Users' agents on and no Console key configured, the gateway refuses every Console request that names a user (step B5.7 sets the key up).
+
 **Check:** `mindstone doctor` is clean, and `/health` answers.
 
 #### B5. The web Console (optional after B2(a), required for B2(b))
@@ -650,6 +657,48 @@ The gateway side works on either path from step B2: after `mindstone onboard` (B
      ```
      Also set `gateway.host` to `172.17.0.1` in `config.json`. That doesn't move the listener, but `restart` and `status` use it for their health check, which otherwise reports `false`. Use that address in place of `127.0.0.1` in the checks. The macOS `gateway install` service always uses `127.0.0.1`.
 6. **Restart the gateway** if you started it with `mindstone gateway start`: run `mindstone gateway restart`, with the variable from step B5 on Linux. If you used `gateway install`, skip this step. The gateway re-reads `config.json` on each request, and a `restart` would start a second process that can't get the port.
+7. **Signed identity** ([docs/gateway/SIGNED_IDENTITY.md](docs/gateway/SIGNED_IDENTITY.md)). Do this only once the Console is at a release that signs (its checkout has `packages/api/markers/signed-identity-signer-v1`): a gateway with a Console key refuses the chats of a Console that doesn't sign. The Console signs the identity it forwards with a key only it holds; the gateway gets the public key. Keep the private key **outside** `.runtime/`, and never put it in `config.json` (the doctor fails on one there).
+   1. The Console's signing key, made once:
+      ```bash
+      [ -e "$HOME/.mindstone-console-signing-key" ] || (umask 077; node -e '
+        const der = require("crypto").generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" });
+        process.stdout.write("ed25519-priv:" + der.subarray(16).toString("base64") + "\n");' > "$HOME/.mindstone-console-signing-key")
+      ```
+   2. Its public key into `config.json` (kept with any other there, at most two):
+      ```bash
+      cd <checkout>/.runtime/mindstone
+      KEYFILE="$HOME/.mindstone-console-signing-key" node -e '
+        const crypto = require("crypto"), fs = require("fs");
+        const m = /^ed25519-priv:([A-Za-z0-9+/]{43}=)$/.exec(fs.readFileSync(process.env.KEYFILE, "utf8").trim());
+        if (!m) throw new Error("the key file does not hold an ed25519-priv: key");
+        const key = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(m[1], "base64")]), format: "der", type: "pkcs8" });
+        const spki = crypto.createPublicKey(key).export({ format: "der", type: "spki" });
+        const pub = "ed25519:" + spki.subarray(spki.length - 32).toString("base64");
+        const f = "config.json", c = JSON.parse(fs.readFileSync(f, "utf8"));
+        c.gateway = c.gateway || {};
+        const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);
+        if (keys.length > 1) throw new Error("two keys are configured already: remove the old one first (ONLY_THIS_KEY=1)");
+        c.gateway.consoleIdentity = { publicKeys: [...keys, pub] };
+        fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n");'
+      ```
+   3. The private key into the Console's `mindstone/.env` (replacing an empty `MINDSTONE_IDENTITY_SIGNING_KEY=` line if it has one), then restart the Console:
+      ```bash
+      cd <console checkout>/mindstone
+      KEYFILE="$HOME/.mindstone-console-signing-key" node -e '
+        const fs = require("fs"), f = ".env", key = fs.readFileSync(process.env.KEYFILE, "utf8").trim();
+        const lines = fs.readFileSync(f, "utf8").split("\n").filter((line) => !line.startsWith("MINDSTONE_IDENTITY_SIGNING_KEY="));
+        while (lines.length && lines[lines.length - 1] === "") lines.pop();
+        fs.writeFileSync(f, [...lines, "MINDSTONE_IDENTITY_SIGNING_KEY=" + key].join("\n") + "\n");'
+      ```
+   `mindstone doctor` then shows `identity.consoleKey` as `Signed identity is enforced with 1 Console key` and its key id.
+
+   **Rotation.** Make the new key in another file, add its public key (two are accepted at once), switch the Console to it, then keep only the new public key:
+   ```bash
+   (umask 077; node -e '
+     const der = require("crypto").generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" });
+     process.stdout.write("ed25519-priv:" + der.subarray(16).toString("base64") + "\n");' > "$HOME/.mindstone-console-signing-key.new")
+   ```
+   Then run step 7.2 and step 7.3 with `KEYFILE="$HOME/.mindstone-console-signing-key.new"`, restart the Console, run step 7.2 once more with `ONLY_THIS_KEY=1` and the same `KEYFILE` (the old public key is removed), and finally `mv "$HOME/.mindstone-console-signing-key.new" "$HOME/.mindstone-console-signing-key"`. If the old key was stolen, do the same at once.
 
 **Check:**
 

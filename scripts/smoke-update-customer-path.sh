@@ -52,6 +52,11 @@ release_msa() { # release_msa VERSION FILES_FROM (a git rev of this repo, or "wo
   for f in install-stack.sh deploy/updater/mindstone-updater.sh deploy/docker/compose.yml; do
     if [[ "$2" == worktree ]]; then cp "${ROOT}/${f}" "${FAKE_MSA}/${f}"; else git -C "${ROOT}" show "$2:${f}" >"${FAKE_MSA}/${f}"; fi
   done
+  # A release that verifies signed identity (#394) carries its marker, which the installer checks for.
+  if [[ "$2" == worktree && -f "${ROOT}/deploy/markers/signed-identity-v1" ]] || { [[ "$2" != worktree ]] && git -C "${ROOT}" cat-file -e "$2:deploy/markers/signed-identity-v1" 2>/dev/null; }; then
+    mkdir -p "${FAKE_MSA}/deploy/markers"
+    if [[ "$2" == worktree ]]; then cp "${ROOT}/deploy/markers/signed-identity-v1" "${FAKE_MSA}/deploy/markers/"; else git -C "${ROOT}" show "$2:deploy/markers/signed-identity-v1" >"${FAKE_MSA}/deploy/markers/signed-identity-v1"; fi
+  fi
   # Each release's updater is told apart by a last line, so a case can see which copy an install runs.
   printf '# release v%s\n' "$1" >>"${FAKE_MSA}/deploy/updater/mindstone-updater.sh"
   printf '{"name":"mindstone-agent","version":"%s"}\n' "$1" >"${FAKE_MSA}/package.json"
@@ -147,6 +152,10 @@ case " \$* " in
   " volume inspect "*) v="\${@: -1}"; [[ -e "${T}/started-\${v%_gateway-runtime}" ]] || exit 1 ;;
   *" exec -T mongodb sh -c command -v mongodump"*) echo /usr/bin/mongodump ;;
   *" exec -T mongodb mongodump "*) printf 'fake mongodump archive' ;;
+  # The derive step (#394): the fake Console has no signer's marker, so its image answers as an older Console does.
+  *" run --rm --no-deps -T --entrypoint node console - "*) echo NO_SIGNER ;;
+  # The installer's read of multiUser.enabled from the gateway volume (#394): never turned on in these installs.
+  " run --rm -i --network none --entrypoint node "*) echo off ;;
   *mongosh*countDocuments*) echo "OK:1" ;;
   *mongosh*findOne*) echo "OK:ADMIN" ;;
   *mongosh*) echo "OK:1" ;;

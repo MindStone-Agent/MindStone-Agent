@@ -4,7 +4,7 @@ import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
 import { configIdIssues } from "../security/config-ids.js";
-import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -265,10 +265,23 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
   }
   // Signed forwarded identity (#394): enforced with no usable Console key refuses every request that names a user.
+  // On a stack, the installer writes MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS to gateway.env, empty when the Console it
+  // built doesn't sign (an older Console): then the fix is to update the Console.
+  const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";
   if (consoleIdentityLockedOut(config)) {
     check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)
       ? "gateway.consoleIdentity is set but holds no usable ed25519 public key (publicKeys: one or two ed25519:<base64> strings), so every Console request that names a user is refused. Fix it on the gateway host"
-      : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Configure the Console's key on the gateway host, or turn multiUser.enabled off");
+      : stackConsoleOlder
+        ? "Users' agents are on (multiUser.enabled), but the Console in this stack is older than signed identity, so no Console key is configured and every Console request that names a user is refused. Update the Console (run the installer with a Console release that signs), or turn multiUser.enabled off"
+        : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off");
+  } else if (consoleIdentityEnforced(config)) {
+    const keyIds = [...new Set(consoleIdentityKeyEntries(config).map(consoleIdentityRawKey).filter((raw): raw is Buffer => raw !== undefined).map(consoleIdentityKeyId))];
+    check(checks, "pass", "identity.consoleKey", `Signed identity is enforced with ${keyIds.length} Console key${keyIds.length === 1 ? "" : "s"}`, `key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`);
+  } else {
+    // No warning (no key and Users' agents off): forwarded identity is trusted as before signed identity.
+    check(checks, "pass", "identity.consoleKey", stackConsoleOlder
+      ? "Signed identity isn't enforced: the Console in this stack is older than signed identity. Update the Console (run the installer with a Console release that signs) and the installer sets up its key"
+      : "Signed identity isn't enforced: no Console key is configured and Users' agents are off, so the identity the Console forwards is trusted as before");
   }
   // Every stored key entry must be a public key; never the Console's private key (#394). Named by place, never value.
   {

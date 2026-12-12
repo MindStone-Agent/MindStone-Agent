@@ -111,14 +111,18 @@ printf 'version: 1.2.8\n' >"${FIXTURES}/librechat.yaml"
 cat >"${STUB}/curl" <<EOF
 #!/usr/bin/env bash
 # Downloads come from fixtures; health checks answer.
-out=""; url=""
+out=""; url=""; fmt=""
 while [[ \$# -gt 0 ]]; do
-  case "\$1" in -o) out="\$2"; shift 2 ;; --retry|--max-time) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
+  case "\$1" in -o) out="\$2"; shift 2 ;; -w) fmt="\$2"; shift 2 ;; --retry|--max-time) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
 done
 echo "curl \${url}" >>"${CALLS}"
 case "\${url}" in
   */deploy/docker/compose.yml) cp "${ROOT}/deploy/docker/compose.yml" "\${out}" ;;
   */deploy/updater/mindstone-updater.sh) cp "${ROOT}/deploy/updater/mindstone-updater.sh" "\${out}" ;;
+  # The release verifies signed identity (#394): the installer checks for its marker.
+  */deploy/markers/signed-identity-v1) cp "${ROOT}/deploy/markers/signed-identity-v1" "\${out}"; [[ -z "\${fmt}" ]] || printf 200 ;;
+  # The fixture Console doesn't sign (#394): no signer's marker at its ref.
+  */packages/api/markers/signed-identity-signer-v1) [[ -z "\${fmt}" ]] || printf 404 ;;
   */mindstone/librechat.yaml) cp "${FIXTURES}/librechat.yaml" "\${out}" ;;
   */mindstone/.env.example) cp "${FIXTURES}/env.example" "\${out}" ;;
   http://127.0.0.1:*) exit 0 ;;
@@ -137,6 +141,10 @@ case "$*" in
     : >"$(dirname "${CALLS}")/started-$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "${d}/.env" | tail -n 1)" ;;
   "volume inspect "*) v="${@: -1}"; [[ -e "$(dirname "${CALLS}")/started-${v%_gateway-runtime}" ]] || exit 1 ;;
   "compose version --short") echo "${STUB_COMPOSE_VERSION:-2.33.1}" ;;
+  # The derive step (#394): the fixture Console has no signer's marker, so its image answers as an older Console does.
+  *" run --rm --no-deps -T --entrypoint node console -") echo NO_SIGNER ;;
+  # The installer's read of multiUser.enabled from the gateway volume (#394): never turned on in these installs.
+  "run --rm -i --network none --entrypoint node "*) echo off ;;
   ps\ *) exit 0 ;;
   *mongosh*"findOne({ email:"*)
     role="$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}")"
@@ -262,7 +270,7 @@ done
 [[ "${first_out}" != *"$(head -n 1 "${INSTALL}/admin-password")"* ]] || leaks=$((leaks + 1))
 check "no secret in the installer's output (${leaks} found)" '[[ "${leaks}" == 0 ]]'
 check "the install makes data/images for the Console's chat images" '[[ -d "${INSTALL}/data/images" ]]'
-check "the stack was built and started" 'grep -q "up -d --build --remove-orphans" "${CALLS}"'
+check "the stack was built and started: build, then up (#394: the Console's key is read in between)" 'grep -qE " build$" "${CALLS}" && grep -q "up -d --remove-orphans" "${CALLS}" && ! grep -q "up -d --build" "${CALLS}"'
 # #174: the Console is a shallow clone at its ref, in the install folder, and the build context.
 check "the Console is cloned at main, shallow, into console-src" 'grep -q "fetch -q --depth 1 --no-tags https://github.com/MindStone-Agent/mindstone-console.git main" "${CALLS}" && [[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]]'
 check ".env builds the Console from the clone and records its commit" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(value .env CONSOLE_COMMIT)" == "${MAIN_SHA}" ]]'

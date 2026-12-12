@@ -1,0 +1,578 @@
+#!/usr/bin/env bash
+# install-stack.sh, the gateway's Docker entrypoint and the doctor setting up signed identity (#394,
+# docs/gateway/SIGNED_IDENTITY.md), with docker, curl and git stubbed as in smoke-install-ports.sh. The stub runs the
+# installer's own scripts for the Console image and the gateway's data volume with this machine's node: /app/ is the
+# Console tree being installed, /v/ a folder standing in for the volume. Nothing starts a container or calls a model.
+#   (fresh)   a new install: console.env gets a signing key, gateway.env its public key; build, derive, up in order
+#   (secrets) the private key is never in the installer's output, .env, gateway.env, the docker calls, the entrypoint's
+#             output or the doctor's
+#   (match)   the entrypoint's config verifies a request signed with console.env's key, and only that key
+#   (rerun)   a re-run keeps the key        (upgrade) an install made by v0.3.9-beta's installer gets a key, and keeps
+#                                                     its other secrets
+#   (rotate)  the key's line deleted and the installer run again: a new pair, the old key refused
+#   (older)   a Console without the signer's marker installs with no key, says so, and its chat is trusted as before;
+#             a Console downgraded behind a key loses the key at the gateway's next start
+#   (guard)   with Users' agents on, a gateway ref without the marker is refused (--ref, MINDSTONE_REF, --source); with
+#             them off, it installs; a ref with the marker installs either way
+#   (count)   a signing key that couldn't be made stops the run at the secrets count, before the build
+#   (entry)   the entrypoint sets one or two keys, removes them when the variable is empty, leaves them when it is
+#             absent, and refuses a malformed value without showing it
+#   (doctor)  the doctor's identity.consoleKey line for each case
+#   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
+#             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
+#   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
+# CONSOLE_GIT_DIR=<a mindstone-console clone>: the Console trees come from its refs (CONSOLE_OLD_REF, default
+# origin/main; CONSOLE_NEW_REF, default origin/feat/394-console-signing) instead of made-up ones.
+# INSTALLER (default install-stack.sh), ENTRYPOINT_ROOT (a folder with scripts/docker-gateway-entrypoint.sh, env.sh
+# and init-runtime.sh; default this checkout) and README_FILE run other copies (the mutation check does).
+# Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
+# shellcheck disable=SC2016
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
+ENTRYPOINT_ROOT="${ENTRYPOINT_ROOT:-${ROOT}}"
+README_FILE="${README_FILE:-${ROOT}/README.md}"
+TMP_DIR="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key.XXXXXX")" && pwd -P)"
+# The run's status survives the cleanup, and a run that stops before its last line (an unbound variable, which bash
+# 3.2 reports to an EXIT trap as status 0) fails: only reaching the end sets `completed`.
+completed=""
+cleanup() {
+  local status=$?
+  rm -rf "${TMP_DIR}"
+  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the smoke stopped before its end" >&2; status=1; fi
+  exit "${status}"
+}
+trap cleanup EXIT
+# SMOKE_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
+if [[ "${SMOKE_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${SMOKE_SELFTEST_NOT_SET}"; fi
+cd "${ROOT}"
+
+FAILED=0
+check() {
+  if eval "$2"; then echo "ok: $1"; return 0; fi
+  echo "FAIL: $1"
+  FAILED=$((FAILED + 1))
+}
+in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
+CPORT=$((BASE + 11))
+GPORT=$((BASE + 12))
+for port in "${CPORT}" "${GPORT}"; do
+  if in_use "${port}"; then echo "SKIP: port ${port} is in use on this machine; nothing was checked." >&2; completed=1; exit 2; fi
+done
+[[ -f packages/mindstone-gateway/dist/identity-signature.js && -f packages/mindstone-core/dist/index.js ]] || { echo "Build first: npm run build:mindstone" >&2; exit 1; }
+
+# --- Stand-ins -------------------------------------------------------------------------------------------------------
+STUB="${TMP_DIR}/bin"; mkdir -p "${STUB}"
+CALLS="${TMP_DIR}/calls"; : >"${CALLS}"
+PS_OUT="${TMP_DIR}/ps-out"; : >"${PS_OUT}"
+USERS_DB="${TMP_DIR}/users-db"; : >"${USERS_DB}"
+VOLUMES="${TMP_DIR}/volumes"; : >"${VOLUMES}"
+IMAGES="${TMP_DIR}/images"; : >"${IMAGES}"
+VOLROOT="${TMP_DIR}/volume-data"; mkdir -p "${VOLROOT}"
+GH="${TMP_DIR}/github"; mkdir -p "${GH}"
+NETDOWN="${TMP_DIR}/netdown"
+# While this file exists, the derive step runs without console.env (the Console image gets no key).
+DERIVE_NO_ENV="${TMP_DIR}/derive-no-env"
+# While this file exists, the derive step answers NO_SIGNER whatever the Console tree holds (an image that can't sign).
+DERIVE_NO_SIGNER="${TMP_DIR}/derive-no-signer"
+# The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
+export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER
+cat >"${STUB}/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >>"${CALLS}"
+url=""; out=""; fmt=""; fail_flag=0; prev=""
+for a in "$@"; do
+  case "${prev}" in -o) out="${a}" ;; -w) fmt="${a}" ;; esac
+  case "${a}" in http://* | https://*) url="${a}" ;; esac
+  [[ ! "${a}" =~ ^-[A-Za-z]*f[A-Za-z]*$ ]] || fail_flag=1
+  prev="${a}"
+done
+case "${url}" in http://127.0.0.1:*) exit 0 ;; esac
+if [[ -e "${NETDOWN}" ]]; then [[ -z "${fmt}" ]] || printf '000'; exit 6; fi
+prefix="https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/"
+if [[ "${url}" == "${prefix}"* && -f "${GH}/${url#"${prefix}"}" ]]; then
+  [[ -z "${out}" ]] || cp "${GH}/${url#"${prefix}"}" "${out}"
+  [[ -z "${fmt}" ]] || printf '200'
+  exit 0
+fi
+[[ -z "${fmt}" ]] || printf '404'
+if [[ "${fail_flag}" == 1 ]]; then exit 22; fi
+exit 0
+EOF
+cat >"${STUB}/git" <<'EOF'
+#!/usr/bin/env bash
+echo "git $*" >>"${CALLS}"
+case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# The installer's shallow clone of the Console (clone_console): CLONE_FROM's files at a made-up commit.
+dir=""; prev=""
+for a in "$@"; do [[ "${prev}" != "-C" ]] || dir="${a}"; prev="${a}"; done
+case "$*" in
+  *" ls-remote "*) printf '4444444444444444444444444444444444444444\trefs/heads/main\n'; exit 0 ;;
+  *" init -q --template= "*) mkdir -p "${@: -1}"; exit 0 ;;
+  *" fetch -q --depth 1 "*) [[ -n "${CLONE_FROM:-}" ]] || exit 1; cp -R "${CLONE_FROM}/." "${dir}/"; exit 0 ;;
+  *" checkout -q --detach FETCH_HEAD") exit 0 ;;
+  *" rev-parse HEAD") echo 4444444444444444444444444444444444444444; exit 0 ;;
+esac
+exit 1
+EOF
+cat >"${STUB}/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >>"${CALLS}"
+arg() { printf '%s' "$*" | sed -n "s/.*$1: '\([^']*\)'.*/\1/p"; }
+env_value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); v = $0 } END { print v }' "$1"; }
+case "$*" in
+  info*) exit 0 ;;
+  "compose version --short") echo 2.33.1; exit 0 ;;
+  "volume inspect "*) grep -qxF "$3" "${VOLUMES}"; exit $? ;;
+  "image inspect "*) grep -qxF "$3" "${IMAGES}"; exit $? ;;
+  ps\ *) cat "${PS_OUT}"; exit 0 ;;
+esac
+if [[ "$1" == "run" ]]; then
+  # The installer's read of multiUser.enabled: the image's node, the volume read-only at /v, no network.
+  [[ "$*" == *" --network none "* && "$*" == *" --entrypoint node "* && "$*" == *":/v:ro "* && "${@: -1}" == "-" ]] || { echo "stub: unexpected docker run: $*" >&2; exit 1; }
+  vol=""; for a in "$@"; do case "${a}" in *:/v:ro) vol="${a%%:/v:ro}" ;; esac; done
+  script="$(cat)"
+  script="${script//\/v\//${VOLROOT}/${vol}/}"
+  exec env -i PATH="${PATH}" node -e "${script}"
+fi
+[[ "$1" == "compose" ]] || exit 0
+dir=""; prev=""
+for a in "$@"; do [[ "${prev}" != "--project-directory" ]] || dir="${a}"; prev="${a}"; done
+case "$*" in
+  *" images -q gateway") if grep -qxF gateway "${IMAGES}"; then echo "sha256:5ab1e"; fi; exit 0 ;;
+  *" run --rm --no-deps -T --entrypoint node console -")
+    # The derive step: the Console image (the tree compose builds from) with console.env as its environment.
+    ctx="$(env_value "${dir}/.env" CONSOLE_BUILD_CONTEXT)"
+    script="$(cat)"
+    script="${script//\/app\//${ctx}/}"
+    vars=()
+    while IFS= read -r line; do [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || vars+=("${line}"); done <"${dir}/console.env"
+    [[ ! -e "${DERIVE_NO_ENV}" ]] || vars=()
+    if [[ -e "${DERIVE_NO_SIGNER}" ]]; then echo NO_SIGNER; exit 0; fi
+    exec env -i PATH="${PATH}" "${vars[@]}" node -e "${script}" ;;
+  *mongosh*"findOne({ email:"*) echo "OK:$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}" | grep . || echo none)" ;;
+  *mongosh*"countDocuments({})"*) echo "OK:$(wc -l <"${USERS_DB}" | tr -d ' ')" ;;
+  *mongosh*"countDocuments({ username:"*) echo "OK:0" ;;
+  *" exec -T console npm run --silent create-user -- "*)
+    IFS= read -r password
+    args="$*"; set -- ${args##*create-user -- }
+    echo "$1 $3 ADMIN" >>"${USERS_DB}"; echo "User created successfully!" ;;
+esac
+exit 0
+EOF
+for tool in launchctl systemctl loginctl; do printf '#!/usr/bin/env bash\nexit 1\n' >"${STUB}/${tool}"; done
+chmod +x "${STUB}"/*
+# (count): an openssl that makes no base64 randomness, in front of the stubs for one run.
+STUB_COUNT="${TMP_DIR}/bin-count"; mkdir -p "${STUB_COUNT}"
+REAL_OPENSSL="$(command -v openssl || true)"
+cat >"${STUB_COUNT}/openssl" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" != "rand -base64 "* ]] || exit 0
+exec "${REAL_OPENSSL:-false}" "\$@"
+EOF
+chmod +x "${STUB_COUNT}/openssl"
+export HOME="${TMP_DIR}/home"; mkdir -p "${HOME}"
+unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTONE_REF CONSOLE_REF
+
+# --- Console trees ---------------------------------------------------------------------------------------------------
+# NEW signs (it carries packages/api/markers/signed-identity-signer-v1); OLD doesn't (Console main before #394).
+CON_NEW="${TMP_DIR}/console-new"; CON_OLD="${TMP_DIR}/console-old"
+console_tree() { # console_tree DIR GITREF: the files the installer and the derive step read, from a Console clone
+  local dir="$1" ref="$2" file
+  mkdir -p "${dir}/mindstone"
+  for file in Dockerfile mindstone/librechat.yaml mindstone/.env.example; do git -C "${CONSOLE_GIT_DIR}" show "${ref}:${file}" >"${dir}/${file}"; done
+  if git -C "${CONSOLE_GIT_DIR}" cat-file -e "${ref}:packages/api/markers/signed-identity-signer-v1" 2>/dev/null; then
+    mkdir -p "${dir}/packages/api/markers"
+    git -C "${CONSOLE_GIT_DIR}" show "${ref}:packages/api/markers/signed-identity-signer-v1" >"${dir}/packages/api/markers/signed-identity-signer-v1"
+  fi
+}
+if [[ -n "${CONSOLE_GIT_DIR:-}" ]]; then
+  console_tree "${CON_NEW}" "${CONSOLE_NEW_REF:-origin/feat/394-console-signing}"
+  console_tree "${CON_OLD}" "${CONSOLE_OLD_REF:-origin/main}"
+  echo "Console trees: ${CONSOLE_NEW_REF:-origin/feat/394-console-signing} (new) and ${CONSOLE_OLD_REF:-origin/main} (old) from ${CONSOLE_GIT_DIR}"
+else
+  for dir in "${CON_NEW}" "${CON_OLD}"; do
+    mkdir -p "${dir}/mindstone"
+    printf 'FROM scratch\n' >"${dir}/Dockerfile"
+    printf 'version: 1.2.8\n' >"${dir}/mindstone/librechat.yaml"
+    printf 'APP_TITLE=MindStone Console\nCREDS_KEY=\nCREDS_IV=\nJWT_SECRET=\nJWT_REFRESH_SECRET=\nMINDSTONE_GATEWAY_URL=http://host.docker.internal:19789/v1\nMINDSTONE_GATEWAY_TOKEN=\nMINDSTONE_ADMIN_TOKEN=\nALLOW_REGISTRATION=false\n' >"${dir}/mindstone/.env.example"
+  done
+  printf 'MINDSTONE_IDENTITY_SIGNING_KEY=\n' >>"${CON_NEW}/mindstone/.env.example"
+  mkdir -p "${CON_NEW}/packages/api/markers"
+  printf 'This release of the Console signs forwarded identity.\n' >"${CON_NEW}/packages/api/markers/signed-identity-signer-v1"
+  echo "Console trees: made up (set CONSOLE_GIT_DIR to use a Console clone's refs)"
+fi
+check "(setup) the new Console tree carries the signer's marker and the old one doesn't" '[[ -f "${CON_NEW}/packages/api/markers/signed-identity-signer-v1" && ! -e "${CON_OLD}/packages/api/markers/signed-identity-signer-v1" ]]'
+
+# --- MindStone-Agent on "GitHub": NEW_SHA has the marker, OLD_SHA (v0.3.9-beta's files) doesn't ---------------------
+NEW_SHA=2222222222222222222222222222222222222222
+OLD_SHA=3333333333333333333333333333333333333333
+mkdir -p "${GH}/${NEW_SHA}/deploy/docker" "${GH}/${NEW_SHA}/deploy/markers" "${GH}/${OLD_SHA}/deploy/docker"
+cp deploy/docker/compose.yml "${GH}/${NEW_SHA}/deploy/docker/compose.yml"
+cp deploy/markers/signed-identity-v1 "${GH}/${NEW_SHA}/deploy/markers/signed-identity-v1"
+git show v0.3.9-beta:deploy/docker/compose.yml >"${GH}/${OLD_SHA}/deploy/docker/compose.yml"
+# A local checkout without the marker (--source), for the guard: this checkout's files, minus the marker.
+OLD_CHECKOUT="${TMP_DIR}/msa-old"
+mkdir -p "${OLD_CHECKOUT}/deploy/docker"
+cp Dockerfile "${OLD_CHECKOUT}/Dockerfile"; cp deploy/docker/compose.yml "${OLD_CHECKOUT}/deploy/docker/compose.yml"
+OLD_INSTALLER="${TMP_DIR}/install-stack-v0.3.9-beta.sh"
+git show v0.3.9-beta:install-stack.sh >"${OLD_INSTALLER}"
+
+# --- Drivers ---------------------------------------------------------------------------------------------------------
+# run DIR PROJECT [ARGS...]: the installer with the stubs and no terminal; sets out and rc. EXTRA_PATH goes first.
+run() {
+  local dir="$1" project="$2"; shift 2
+  : >"${CALLS}"; : >"${USERS_DB}"
+  rc=0
+  out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" 2>&1 </dev/null)" || rc=$?
+  if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run rc=${rc}"; printf '%s\n' "${out}" | tail -n 15; fi
+}
+value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); v = $0 } END { print v }' "$1"; }
+has_line() { grep -q "^$2=" "$1"; }
+key_format() { [[ "$(value "$1" MINDSTONE_IDENTITY_SIGNING_KEY)" =~ ^ed25519-priv:[A-Za-z0-9+/]{43}=$ ]]; }
+pub_format() { [[ "$(value "$1" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" =~ ^ed25519:[A-Za-z0-9+/]{43}=$ ]]; }
+digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
+# The private key's text (seed) in a file, or in this run's output and calls: never printed, only searched for.
+leaks() { # leaks INSTALL_DIR TEXT...: whether the seed or "ed25519-priv:" is in any of the texts or files given
+  local dir="$1" seed; shift
+  seed="$(value "${dir}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY)"; seed="${seed#ed25519-priv:}"
+  local text
+  for text in "$@"; do
+    if [[ -f "${text}" ]]; then text="$(cat "${text}")"; fi
+    if [[ "${text}" == *"ed25519-priv:"* ]] || { [[ -n "${seed}" ]] && [[ "${text}" == *"${seed}"* ]]; }; then return 0; fi
+  done
+  return 1
+}
+# entry RUNTIME ENVFILE: the gateway's entrypoint as compose starts it, with ENVFILE's variables only, on RUNTIME (its
+# config at RUNTIME/data/config.json); `true` runs instead of the gateway. Sets eout and erc.
+entry() {
+  local runtime="$1" envfile="$2" line
+  local -a vars=()
+  while IFS= read -r line; do [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || vars+=("${line}"); done <"${envfile}"
+  erc=0
+  eout="$(env -i PATH="${PATH}" HOME="${HOME}" MINDSTONE_AGENT_RUNTIME_DIR="${runtime}" MINDSTONE_AGENT_DATA_DIR="${runtime}/data" PI_CODING_AGENT_DIR="${runtime}/pi-agent" ${vars[@]+"${vars[@]}"} bash "${ENTRYPOINT_ROOT}/scripts/docker-gateway-entrypoint.sh" true 2>&1)" || erc=$?
+}
+new_runtime() { # new_runtime DIR [CONFIG_JSON]: a gateway runtime with that config (default {}) already in place
+  local config="${2:-}"
+  [[ -n "${config}" ]] || config="{}"
+  mkdir -p "$1/data"; printf '%s\n' "${config}" >"$1/data/config.json"
+}
+config_keys() { node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const b = c.gateway && c.gateway.consoleIdentity; console.log(b === undefined ? "absent" : JSON.stringify(b.publicKeys))' "$1/data/config.json"; }
+# verify RUNTIME CONSOLE_ENV [OLD_CONSOLE_ENV]: the built gateway's own check, on RUNTIME's config, for GET /v1/models
+# signed with CONSOLE_ENV's key, with another key, with OLD_CONSOLE_ENV's key, and unsigned. Prints the outcome of each.
+cat >"${TMP_DIR}/verify.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+const root = process.env.ROOT;
+const { ForwardedIdentityCheck, forwardedIdentityOf } = await import(`${root}/packages/mindstone-gateway/dist/identity-signature.js`);
+const { signedHeaders, generateIdentityKeys } = await import(`${root}/scripts/lib/sign-identity.mjs`);
+const config = JSON.parse(readFileSync(`${process.env.RUNTIME}/data/config.json`, "utf8"));
+const keyOf = (file) => (file ? (/^MINDSTONE_IDENTITY_SIGNING_KEY=(.*)$/m.exec(readFileSync(file, "utf8")) || [])[1] || "" : "");
+const identity = { "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b802", "x-mindstone-user-role": "USER" };
+const check = new ForwardedIdentityCheck({ log: () => {} });
+async function attempt(headers) {
+  const req = { method: "GET", url: "/v1/models", headers: Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value])) };
+  const refusal = await check.check(req, config);
+  return refusal ? refusal.code : forwardedIdentityOf(req).state;
+}
+const signedWith = async (privateKey) => (privateKey ? attempt(signedHeaders({ privateKey, scope: "chat", model: null, headers: identity })) : "no-key");
+console.log(JSON.stringify({
+  own: await signedWith(keyOf(process.env.CONSOLE_ENV)),
+  other: await signedWith(generateIdentityKeys().privateKey),
+  old: await signedWith(keyOf(process.env.OLD_CONSOLE_ENV)),
+  unsigned: await attempt(identity),
+  bare: await attempt({}),
+}));
+JS
+verify() { ROOT="${ROOT}" RUNTIME="$1" CONSOLE_ENV="$2" OLD_CONSOLE_ENV="${3:-}" node "${TMP_DIR}/verify.mjs"; }
+# doctor RUNTIME ENVFILE [EXTRA_VAR=VALUE...]: the doctor's identity.consoleKey lines, as JSON, with ENVFILE's variables.
+cat >"${TMP_DIR}/doctor.mjs" <<'JS'
+const { getMindStoneDoctorReport } = await import(`${process.env.ROOT}/packages/mindstone-core/dist/index.js`);
+const env = JSON.parse(process.env.DOCTOR_ENV);
+const report = getMindStoneDoctorReport({ env, inContainer: false });
+const lines = report.checks.filter((entry) => entry.id.startsWith("identity.consoleKey")).map((entry) => `[${entry.severity}] ${entry.id}: ${entry.title}${entry.detail ? ` (${entry.detail})` : ""}`);
+console.log(lines.join("\n"));
+JS
+doctor() {
+  local runtime="$1" envfile="$2" line; shift 2
+  local json
+  json="$(node -e '
+    const fs = require("fs");
+    const env = { PATH: process.env.PATH, MINDSTONE_AGENT_RUNTIME_DIR: process.argv[1], MINDSTONE_AGENT_DATA_DIR: process.argv[1] + "/data", PI_CODING_AGENT_DIR: process.argv[1] + "/pi-agent" };
+    for (const line of fs.readFileSync(process.argv[2], "utf8").split("\n")) { const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line); if (m) env[m[1]] = m[2]; }
+    for (const pair of process.argv.slice(3)) { const i = pair.indexOf("="); env[pair.slice(0, i)] = pair.slice(i + 1); }
+    console.log(JSON.stringify(env));' "${runtime}" "${envfile}" "$@")"
+  ROOT="${ROOT}" DOCTOR_ENV="${json}" node "${TMP_DIR}/doctor.mjs"
+}
+NO_ENV="${TMP_DIR}/empty.env"; : >"${NO_ENV}"
+
+echo "== (fresh) a new install with a Console that signs =="
+F="${TMP_DIR}/fresh"
+run "${F}" freshproj --source "${ROOT}" --console-source "${CON_NEW}"
+fresh_out="${out}"
+fresh_calls="$(cat "${CALLS}")"
+check "(fresh) the install goes ahead" '[[ "${rc}" == 0 ]]'
+check "(fresh) console.env has a signing key, ed25519-priv:<base64 of 32 bytes>, mode 600" 'key_format "${F}/console.env" && [[ "$(node -e "console.log((require(\"fs\").statSync(process.argv[1]).mode & 0o777).toString(8))" "${F}/console.env")" == 600 ]]'
+check "(fresh) gateway.env has the Console's public key" 'pub_format "${F}/gateway.env"'
+build_line="$(grep -n "compose.* build$" <<<"${fresh_calls}" | head -n 1 | cut -d: -f1)"
+derive_line="$(grep -n "compose.* run --rm --no-deps -T --entrypoint node console -$" <<<"${fresh_calls}" | head -n 1 | cut -d: -f1)"
+up_line="$(grep -n "compose.* up -d --remove-orphans$" <<<"${fresh_calls}" | head -n 1 | cut -d: -f1)"
+check "(fresh) compose builds, then derives the key in the Console image, then starts: no up --build" '[[ -n "${build_line}" && -n "${derive_line}" && -n "${up_line}" ]] && (( build_line < derive_line && derive_line < up_line )) && ! grep -q "up -d --build" <<<"${fresh_calls}"'
+check "(fresh) it names the key id it set up" 'grep -qE "Signed identity: the gateway verifies the Console.s key \(key id [0-9a-f]{16}\)\." <<<"${fresh_out}"'
+
+# A Console that signs but whose image can't read the key: the run stops after the build, before the stack starts.
+FN="${TMP_DIR}/fresh-nokey"
+touch "${DERIVE_NO_ENV}"
+run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
+rm -f "${DERIVE_NO_ENV}"
+check "(fresh) a signing Console that can't read its key: stops after the build, before up, saying so" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* up -d" "${CALLS}"'
+check "(fresh) and gateway.env gets no Console key line from that run" '! has_line "${FN}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
+
+echo "== (entry) and (match): the gateway's start with that gateway.env =="
+FR="${TMP_DIR}/fresh-runtime"
+new_runtime "${FR}"
+entry "${FR}" "${F}/gateway.env"
+fresh_entry_out="${eout}"
+check "(entry) the entrypoint starts with the installer's gateway.env" '[[ "${erc}" == 0 ]]'
+check "(entry) config.json gets gateway.consoleIdentity.publicKeys: [the key in gateway.env]" '[[ "$(config_keys "${FR}")" == "[\"$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)\"]" ]]'
+fresh_verify="$(verify "${FR}" "${F}/console.env")"
+check "(match) a request signed with console.env's key is accepted: the pair matches" '[[ "${fresh_verify}" == *"\"own\":\"signed\""* ]]'
+check "(match) one signed with another key is refused, and an unsigned claim too" '[[ "${fresh_verify}" == *"\"other\":\"identity_signature_invalid\""* && "${fresh_verify}" == *"\"unsigned\":\"identity_signature_required\""* && "${fresh_verify}" == *"\"bare\":\"none\""* ]]'
+fresh_doctor="$(doctor "${FR}" "${F}/gateway.env")"
+fresh_kid="$(node -e 'const k = process.argv[1].slice(8); console.log(require("crypto").createHash("sha256").update(Buffer.from(k, "base64")).digest("hex").slice(0, 16))' "$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)")"
+check "(doctor) a key: passes, naming its id" '[[ "${fresh_doctor}" == *"[pass] identity.consoleKey: Signed identity is enforced with 1 Console key (key id: ${fresh_kid})"* ]]'
+
+echo "== (secrets) the private key is never shown or passed to the gateway =="
+check "(secrets) not in the installer's output, .env, gateway.env or the docker and curl calls" '! leaks "${F}" "${fresh_out}" "${F}/.env" "${F}/gateway.env" "${fresh_calls}"'
+check "(secrets) not in the entrypoint's output or the doctor's" '! leaks "${F}" "${fresh_entry_out}" "${fresh_doctor}"'
+check "(secrets) not in the gateway's config.json" '! leaks "${F}" "${FR}/data/config.json"'
+
+echo "== (rerun) a re-run keeps the key =="
+key_before="$(value "${F}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY | shasum -a 256)"
+pub_before="$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)"
+run "${F}" freshproj
+check "(rerun) the re-run goes ahead" '[[ "${rc}" == 0 ]]'
+check "(rerun) console.env keeps its key, and gateway.env the same public key" '[[ "$(value "${F}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY | shasum -a 256)" == "${key_before}" && "$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" == "${pub_before}" ]]'
+check "(secrets) the re-run doesn't show it either" '! leaks "${F}" "${out}" "${CALLS}" "${F}/gateway.env"'
+
+echo "== (upgrade) an install made by v0.3.9-beta's installer =="
+U="${TMP_DIR}/upgrade"
+# A current stack: v0.3.9-beta's installer and a Console from before signing. The upgrade brings both up to date.
+RUN_INSTALLER="${OLD_INSTALLER}" run "${U}" upgradeproj --source "${ROOT}" --console-source "${CON_OLD}"
+check "(upgrade) v0.3.9-beta's installer installs, with no signing key" '[[ "${rc}" == 0 ]] && ! has_line "${U}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY && ! has_line "${U}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
+others_before="$(grep -E '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=' "${U}/console.env" | sort | shasum -a 256)"
+gateway_before="$(grep -E '^(MINDSTONE_AGENT_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN_SHA256)=' "${U}/gateway.env" | sort | shasum -a 256)"
+UR="${TMP_DIR}/upgrade-runtime"; new_runtime "${UR}" '{"gateway":{"auth":{"mode":"token"}}}'
+run "${U}" upgradeproj --console-source "${CON_NEW}"
+check "(upgrade) this installer upgrades it" '[[ "${rc}" == 0 ]]'
+check "(upgrade) console.env gets a signing key and gateway.env its public key" 'key_format "${U}/console.env" && pub_format "${U}/gateway.env"'
+check "(upgrade) the other secrets are unchanged" '[[ "$(grep -E "^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=" "${U}/console.env" | sort | shasum -a 256)" == "${others_before}" && "$(grep -E "^(MINDSTONE_AGENT_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN_SHA256)=" "${U}/gateway.env" | sort | shasum -a 256)" == "${gateway_before}" ]]'
+entry "${UR}" "${U}/gateway.env"
+upgrade_verify="$(verify "${UR}" "${U}/console.env")"
+check "(upgrade) the gateway's next start verifies the Console's key" '[[ "${erc}" == 0 && "${upgrade_verify}" == *"\"own\":\"signed\""* ]]'
+check "(secrets) the upgrade doesn't show it" '! leaks "${U}" "${out}" "${CALLS}" "${U}/gateway.env" "${eout}"'
+
+echo "== (rotate) the key's line deleted, and the installer run again =="
+cp "${F}/console.env" "${TMP_DIR}/console-before-rotation.env"
+grep -v '^MINDSTONE_IDENTITY_SIGNING_KEY=' "${F}/console.env" >"${TMP_DIR}/rotated.env"; cat "${TMP_DIR}/rotated.env" >"${F}/console.env"
+run "${F}" freshproj
+check "(rotate) the run goes ahead with a new key and a new public key" '[[ "${rc}" == 0 ]] && key_format "${F}/console.env" && [[ "$(value "${F}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY | shasum -a 256)" != "${key_before}" && "$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" != "${pub_before}" ]] && pub_format "${F}/gateway.env"'
+entry "${FR}" "${F}/gateway.env"
+rotate_verify="$(verify "${FR}" "${F}/console.env" "${TMP_DIR}/console-before-rotation.env")"
+check "(rotate) the gateway's next start verifies the new key and refuses the old one" '[[ "${erc}" == 0 && "${rotate_verify}" == *"\"own\":\"signed\""* && "${rotate_verify}" == *"\"old\":\"identity_signature_invalid\""* ]]'
+check "(secrets) the rotation doesn't show the new key" '! leaks "${F}" "${out}" "${CALLS}" "${F}/gateway.env" "${eout}"'
+
+echo "== (older) a Console without the signer's marker =="
+O="${TMP_DIR}/older"
+run "${O}" olderproj --source "${ROOT}" --console-source "${CON_OLD}"
+older_out="${out}"
+check "(older) the install goes ahead" '[[ "${rc}" == 0 ]]'
+check "(older) console.env still gets a signing key, and gateway.env an empty public key" 'key_format "${O}/console.env" && has_line "${O}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS && [[ -z "$(value "${O}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]]'
+check "(older) it says the Console is older and enforcement stays off, while running and in the summary" '[[ "$(grep -c "The Console in this stack is older than signed identity; enforcement stays off until it is updated." <<<"${older_out}")" -ge 2 && "${older_out##*MindStone is running.}" == *"older than signed identity; enforcement stays off"* ]]'
+OR="${TMP_DIR}/older-runtime"; new_runtime "${OR}"
+entry "${OR}" "${O}/gateway.env"
+older_verify="$(verify "${OR}" "${O}/console.env")"
+check "(older) the gateway starts with no key, and the Console's chat (identity forwarded, unsigned) is trusted as before" '[[ "${erc}" == 0 && "$(config_keys "${OR}")" == absent && "${older_verify}" == *"\"unsigned\":\"unsigned\""* ]]'
+older_doctor="$(doctor "${OR}" "${O}/gateway.env")"
+check "(doctor) an older Console on a stack: passes, saying to update the Console" '[[ "${older_doctor}" == *"[pass] identity.consoleKey: Signed identity isn'"'"'t enforced: the Console in this stack is older than signed identity. Update the Console"* ]]'
+check "(secrets) the older-Console install doesn't show the key" '! leaks "${O}" "${older_out}" "${CALLS}" "${O}/gateway.env" "${eout}" "${older_doctor}"'
+# A Console downgraded behind a key (the fresh install, its Console moved to one that doesn't sign).
+run "${F}" freshproj --console-source "${CON_OLD}"
+check "(older) a downgraded Console: the run empties gateway.env's public key" '[[ "${rc}" == 0 && -z "$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]] && has_line "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
+entry "${FR}" "${F}/gateway.env"
+check "(older) a downgraded Console: the gateway's next start removes its key, so its chat isn't refused" '[[ "${erc}" == 0 && "$(config_keys "${FR}")" == absent && "$(verify "${FR}" "${F}/console.env")" == *"\"unsigned\":\"unsigned\""* ]]'
+
+echo "== (lockout) Users' agents on, and a Console that can't sign =="
+# untouched: no docker compose build, stop, restart, down, up or rm reached the stub.
+untouched() { ! grep -qE "compose.* (build|stop|restart|down|up|rm)( |$)" "${CALLS}"; }
+LOCKOUT_MSG="Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run."
+OF="${TMP_DIR}/older-flag"
+# A running install with a Console that signs, then Users' agents turned on.
+run "${OF}" olderflagproj --source "${ROOT}" --console-source "${CON_NEW}"
+echo "olderflagproj_gateway-runtime" >>"${VOLUMES}"; echo gateway >"${IMAGES}"
+mkdir -p "${VOLROOT}/olderflagproj_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
+pub_signing="$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)"
+run "${OF}" olderflagproj
+check "(lockout) Users' agents on, re-running an install whose Console signs: not refused, the key kept (the normal update path)" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* && "$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" == "${pub_signing}" ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+env_before="$(digest "${OF}/.env")"; genv_before="$(digest "${OF}/gateway.env")"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(lockout) Users' agents on, a Console checkout that can't sign: refused with the message, exit non-zero" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]]'
+check "(lockout) refused before the build: the stack untouched (no build, stop, restart or up), .env and gateway.env as they were" 'untouched && [[ "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" ]]'
+# The backstop: the Console's files look like a Console that signs, but its image can't (NO_SIGNER).
+touch "${DERIVE_NO_SIGNER}"
+run "${OF}" olderflagproj --console-source "${CON_NEW}"
+rm -f "${DERIVE_NO_SIGNER}"
+check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* (stop|restart|down|up|rm)( |$)" "${CALLS}"'
+# The Console cloned at its ref (the default): refused right after the clone, before .env names it.
+CL="${TMP_DIR}/clone-flag"
+CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj --ref "${NEW_SHA}"
+check "(lockout) setup: the cloned Console that signs installs with a key" '[[ "${rc}" == 0 && "$(value "${CL}/.env" CONSOLE_BUILD_CONTEXT)" == "${CL}/console-src" ]] && pub_format "${CL}/gateway.env"'
+echo "cloneflagproj_gateway-runtime" >>"${VOLUMES}"
+mkdir -p "${VOLROOT}/cloneflagproj_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/cloneflagproj_gateway-runtime/data/config.json"
+CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj
+check "(lockout) Users' agents on, the cloned Console signs: a re-run isn't refused" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* ]]'
+env_before="$(digest "${CL}/.env")"
+CLONE_FROM="${CON_OLD}" run "${CL}" cloneflagproj
+check "(lockout) Users' agents on, the Console cloned at a ref that can't sign: refused right after the clone, before .env names it or anything is built" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && untouched && [[ "$(digest "${CL}/.env")" == "${env_before}" ]]'
+# Users' agents can't be read (no gateway image) and the Console can't sign: refused too.
+: >"${IMAGES}"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(lockout) Users' agents unreadable, a Console that can't sign: refused, untouched" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be read, and this Console can'"'"'t sign requests"* ]] && untouched'
+echo gateway >"${IMAGES}"
+printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(lockout) Users' agents off, a Console that can't sign: proceeds with no key, saying enforcement stays off" '[[ "${rc}" == 0 && "${out}" == *"enforcement stays off until it is updated."* && -z "$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+check "(lockout) nothing stops before the checks: the Ollama stop comes after the build and the derive" '[[ "$(grep -nE "compose.* build$" "${CALLS}" | cut -d: -f1)" -lt "$(grep -nE "compose.* rm --stop --force ollama$" "${CALLS}" | cut -d: -f1)" ]]'
+: >"${IMAGES}"
+
+echo "== (guard) a gateway without the marker while Users' agents are on =="
+GD="${TMP_DIR}/guard"
+mkdir -p "${VOLROOT}/guardproj_gateway-runtime/data"
+# An earlier install in GD (this installer, a ref with the marker), whose volume and gateway image the stub then has.
+run "${GD}" guardproj --ref "${NEW_SHA}" --console-source "${CON_NEW}"
+check "(guard) setup: an install from a GitHub ref with the marker goes ahead, with a key" '[[ "${rc}" == 0 ]] && pub_format "${GD}/gateway.env"'
+echo "guardproj_gateway-runtime" >>"${VOLUMES}"; echo gateway >"${IMAGES}"
+env_before="$(digest "${GD}/.env")"; genv_before="$(digest "${GD}/gateway.env")"
+printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/guardproj_gateway-runtime/data/config.json"
+run "${GD}" guardproj --ref "${OLD_SHA}"
+check "(guard) Users' agents on, --ref to a gateway without the marker: refused, naming the setting" '[[ "${rc}" != 0 && "${out}" == *"Users'"'"' agents are on in this install (multiUser.enabled)"* && "${out}" == *"Turn Users'"'"' agents off first"* ]]'
+check "(guard) refused before anything changed: no build, .env and gateway.env as they were" '! grep -qE "compose.* (build|up)" "${CALLS}" && [[ "$(digest "${GD}/.env")" == "${env_before}" && "$(digest "${GD}/gateway.env")" == "${genv_before}" ]]'
+check "(guard) the flag was read from the install's volume with its gateway image, without network" 'grep -q "docker run --rm -i --network none --entrypoint node -v guardproj_gateway-runtime:/v:ro sha256:5ab1e -" "${CALLS}"'
+MINDSTONE_REF="${OLD_SHA}" run "${GD}" guardproj
+check "(guard) the same with MINDSTONE_REF: refused" '[[ "${rc}" != 0 && "${out}" == *"multiUser.enabled"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
+run "${GD}" guardproj --source "${OLD_CHECKOUT}"
+check "(guard) the same with a --source checkout without the marker: refused" '[[ "${rc}" != 0 && "${out}" == *"multiUser.enabled"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
+: >"${IMAGES}"
+run "${GD}" guardproj --ref "${OLD_SHA}"
+check "(guard) Users' agents can't be read (no gateway image): refused" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be read"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
+echo gateway >"${IMAGES}"
+run "${GD}" guardproj --ref "${NEW_SHA}"
+check "(guard) Users' agents on, a ref with the marker: installs" '[[ "${rc}" == 0 ]] && pub_format "${GD}/gateway.env"'
+touch "${NETDOWN}"
+run "${GD}" guardproj --ref "${OLD_SHA}"
+rm -f "${NETDOWN}"
+check "(guard) GitHub unreachable: stops, saying so, before anything changed" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be reached to check MindStone-Agent"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
+printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/guardproj_gateway-runtime/data/config.json"
+run "${GD}" guardproj --ref "${OLD_SHA}"
+check "(guard) Users' agents off, --ref to a gateway without the marker: installs" '[[ "${rc}" == 0 && "$(value "${GD}/.env" MINDSTONE_REF)" == "${OLD_SHA}" ]]'
+check "(guard) that gateway doesn't verify, so no Console key is set up, and it says so" '[[ -z "$(value "${GD}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" && "${out}" == *"doesn'"'"'t verify it, so no Console key is set up."* ]] && ! grep -q -- "--entrypoint node console" "${CALLS}"'
+: >"${IMAGES}"
+
+echo "== (count) a signing key that couldn't be made =="
+C="${TMP_DIR}/count"
+EXTRA_PATH="${STUB_COUNT}" run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
+check "(count) the run stops at the secrets count, naming 8, before any build" '[[ "${rc}" != 0 && "${out}" == *"console.env should have 8 secrets set; it has 7."* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}" && [[ -z "$(value "${C}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]'
+printf 'MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:short\n' >>"${C}/console.env"
+run "${C}" countproj
+check "(count) a key that isn't ed25519-priv:<base64 of 32 bytes> doesn't count, and the message says what to do" '[[ "${rc}" != 0 && "${out}" == *"should have 8 secrets set; it has 7. A MINDSTONE_IDENTITY_SIGNING_KEY that isn'"'"'t"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
+
+echo "== (entry) the entrypoint on its own =="
+PUB1="$(value "${GD}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)"
+[[ -n "${PUB1}" ]] || PUB1="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(generateIdentityKeys().publicKey)')"
+PUB2="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(generateIdentityKeys().publicKey)')"
+PUB3="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(generateIdentityKeys().publicKey)')"
+PRIV="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(generateIdentityKeys().privateKey)')"
+BASE_ENV="${TMP_DIR}/entry-base.env"
+printf 'MINDSTONE_AGENT_GATEWAY_TOKEN=entry-smoke-gateway-token-0001\nMINDSTONE_ADMIN_TOKEN_SHA256=%s\n' "$(printf 'entry-smoke-admin' | shasum -a 256 | cut -d' ' -f1)" >"${BASE_ENV}"
+with_keys() { cp "${BASE_ENV}" "${TMP_DIR}/entry.env"; [[ "$#" == 0 ]] || printf 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=%s\n' "$1" >>"${TMP_DIR}/entry.env"; }
+ER="${TMP_DIR}/entry-runtime"
+new_runtime "${ER}" '{"gateway":{"consoleIdentity":{"publicKeys":["'"${PUB3}"'"]}},"multiUser":{"enabled":false}}'
+with_keys "${PUB1},${PUB2}"
+entry "${ER}" "${TMP_DIR}/entry.env"
+check "(entry) two keys, comma-separated: both set, in order, replacing what was there" '[[ "${erc}" == 0 && "$(config_keys "${ER}")" == "[\"${PUB1}\",\"${PUB2}\"]" ]]'
+check "(entry) the other settings are kept" '[[ "$(node -e "console.log(JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).multiUser.enabled)" "${ER}/data/config.json")" == false ]]'
+with_keys "${PUB2}"
+entry "${ER}" "${TMP_DIR}/entry.env"
+check "(entry) one key: set" '[[ "${erc}" == 0 && "$(config_keys "${ER}")" == "[\"${PUB2}\"]" ]]'
+with_keys
+entry "${ER}" "${TMP_DIR}/entry.env"
+check "(entry) the variable absent: the key setting is left as it is" '[[ "${erc}" == 0 && "$(config_keys "${ER}")" == "[\"${PUB2}\"]" ]]'
+no_var_doctor="$(doctor "${ER}" "${TMP_DIR}/entry.env")"
+with_keys ""
+entry "${ER}" "${TMP_DIR}/entry.env"
+check "(entry) the variable empty: the key setting is removed" '[[ "${erc}" == 0 && "$(config_keys "${ER}")" == absent ]]'
+for bad in "${PRIV}" "${PUB1},${PUB2},${PUB3}" "${PUB1},${PUB1}" "ed25519:not-a-key" "${PUB1};${PUB2}"; do
+  cp "${ER}/data/config.json" "${TMP_DIR}/entry-config-before.json"
+  with_keys "${bad}"
+  entry "${ER}" "${TMP_DIR}/entry.env"
+  check "(entry) a malformed value (${#bad} characters) stops the start, config.json unchanged" '[[ "${erc}" != 0 && "${eout}" == *"MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be one or two different ed25519:<base64> public keys"* ]] && cmp -s "${ER}/data/config.json" "${TMP_DIR}/entry-config-before.json"'
+  check "(entry) the malformed value isn't shown" '[[ "${eout}" != *"${bad}"* && "${eout}" != *"ed25519-priv:"* ]]'
+done
+
+echo "== (doctor) the other cases =="
+plain_doctor="$(doctor "${ER}" "${NO_ENV}")"
+check "(doctor) no key and Users' agents off: passes with a note, no warning" '[[ "${plain_doctor}" == *"[pass] identity.consoleKey: Signed identity isn'"'"'t enforced: no Console key is configured and Users'"'"' agents are off"* && "${plain_doctor}" != *"[warn]"* && "${plain_doctor}" != *"[fail]"* ]]'
+printf '{"multiUser":{"enabled":true}}\n' >"${ER}/data/config.json"
+flag_doctor="$(doctor "${ER}" "${O}/gateway.env")"
+check "(doctor) Users' agents on with an older Console on a stack: fails, naming both fixes (update the Console, or multiUser.enabled off)" '[[ "${flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but the Console in this stack is older than signed identity"*"Update the Console (run the installer with a Console release that signs), or turn multiUser.enabled off"* ]]'
+native_flag_doctor="$(doctor "${ER}" "${NO_ENV}")"
+check "(doctor) Users' agents on and no key, not a stack: fails, naming both fixes" '[[ "${native_flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but no Console public key is configured"*"Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off"* ]]'
+check "(doctor) with the variable absent, the key set: passes naming the key id (the doctor reads config, not the variable)" '[[ "${no_var_doctor}" == *"[pass] identity.consoleKey: Signed identity is enforced with 1 Console key"* ]]'
+
+echo "== (readme) README B5 step 7, run as written, with its rotation =="
+# The step's bash blocks, in order: 1 the key, 2 the public key into config.json, 3 the key into the Console's .env,
+# 4 the rotation's new key. <checkout> and <console checkout> are this run's folders, and HOME a folder of its own.
+README_DIR="${TMP_DIR}/readme"; mkdir -p "${README_DIR}/home" "${README_DIR}/checkout/.runtime/mindstone/data" "${README_DIR}/console/mindstone"
+python3 - "${README_FILE}" "${README_DIR}" <<'PY'
+import re, sys, textwrap
+text = open(sys.argv[1]).read()
+start = text.index("7. **Signed identity**")
+end = text.index("\n**Check:**", start)
+blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", text[start:end], re.S)]
+if len(blocks) != 4:
+    sys.exit("README B5 step 7 should have 4 bash blocks; it has %d" % len(blocks))
+for i, block in enumerate(blocks, 1):
+    block = block.replace("<checkout>", sys.argv[2] + "/checkout").replace("<console checkout>", sys.argv[2] + "/console")
+    open("%s/block%d.sh" % (sys.argv[2], i), "w").write(block)
+PY
+printf '{}\n' >"${README_DIR}/checkout/.runtime/mindstone/config.json"
+printf 'APP_TITLE=MindStone Console\nMINDSTONE_IDENTITY_SIGNING_KEY=\n' >"${README_DIR}/console/mindstone/.env"
+readme_run() { HOME="${README_DIR}/home" ONLY_THIS_KEY="${ONLY_THIS_KEY:-}" bash -e "$1" >/dev/null 2>"${README_DIR}/err" || { echo "README block $1 failed: $(head -c 300 "${README_DIR}/err")"; return 1; }; }
+with_new_key() { sed 's|"$HOME/.mindstone-console-signing-key"|"$HOME/.mindstone-console-signing-key.new"|g' "$1" >"$1.new.sh"; printf '%s' "$1.new.sh"; }
+# config_keys and verify read RUNTIME/data/config.json: the checkout's config, seen through a runtime folder.
+README_RT="${README_DIR}/rt"; mkdir -p "${README_RT}/data"
+readme_config() { cp "${README_DIR}/checkout/.runtime/mindstone/config.json" "${README_RT}/data/config.json"; }
+readme_ok=1
+for block in 1 2 3; do readme_run "${README_DIR}/block${block}.sh" || readme_ok=0; done
+readme_config
+check "(readme) the three steps run as written: the key file is 600, config.json gets one public key, the Console's .env one key line" '[[ "${readme_ok}" == 1 && "$(node -e "console.log((require(\"fs\").statSync(process.argv[1]).mode & 0o777).toString(8))" "${README_DIR}/home/.mindstone-console-signing-key")" == 600 && "$(grep -c "^MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:" "${README_DIR}/console/mindstone/.env")" == 1 && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
+check "(readme) the Console's key verifies against the gateway's config" '[[ "$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env")" == *"\"own\":\"signed\""* ]]'
+cp "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env"
+readme_ok=1
+readme_run "${README_DIR}/block4.sh" || readme_ok=0
+readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+readme_config
+two_keys="$(config_keys "${README_RT}")"
+readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
+ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+mv "${README_DIR}/home/.mindstone-console-signing-key.new" "${README_DIR}/home/.mindstone-console-signing-key"
+readme_config
+check "(readme) rotation as written: two keys while both are accepted, then only the new one" '[[ "${readme_ok}" == 1 && "${two_keys}" =~ ^\[\"ed25519:[^\"]+\",\"ed25519:[^\"]+\"\]$ && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
+readme_verify="$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env")"
+check "(readme) after the rotation the new key verifies and the old one is refused" '[[ "${readme_verify}" == *"\"own\":\"signed\""* && "${readme_verify}" == *"\"old\":\"identity_signature_invalid\""* ]]'
+
+[[ "${FAILED}" == 0 ]] || { echo "${FAILED} check(s) failed." >&2; exit 1; }
+echo "Install signing key smoke passed."
+completed=1

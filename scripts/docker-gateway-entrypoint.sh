@@ -9,6 +9,11 @@
 #      written to secrets/gateway-token, 600), chat completions on, and
 #      gateway.admin.tokenSha256 from MINDSTONE_ADMIN_TOKEN_SHA256. `routing` is
 #      never touched: onboarding in the Console sets it.
+#      The Console's public key for signed identity (#394, docs/gateway/SIGNED_IDENTITY.md):
+#      gateway.consoleIdentity.publicKeys from MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS (one or
+#      two ed25519:<base64> keys, comma-separated), which the installer writes to gateway.env.
+#      Empty: gateway.consoleIdentity is removed (the Console doesn't sign, so nothing would
+#      verify). Not in the environment at all: gateway.consoleIdentity is left as it is.
 #   3. The gateway runs in the foreground (exec), so the container's restart
 #      policy brings it back after a restart from the Console (exit 75).
 #
@@ -47,6 +52,24 @@ const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex"
 if (token.length < 16) fail("MINDSTONE_AGENT_GATEWAY_TOKEN is not set (or shorter than 16 characters): the gateway won't start without token auth. Check gateway.env.");
 if (!/^[0-9a-f]{64}$/.test(digest) || digest === sha256("")) fail("MINDSTONE_ADMIN_TOKEN_SHA256 must be the sha256 (64 hex characters) of the admin credential. Check gateway.env.");
 if (digest === sha256(token)) fail("the admin credential must differ from the gateway token, or the admin API stays off.");
+
+// The Console's public keys (#394), checked before anything is written. A value that isn't one or two distinct
+// ed25519:<base64 of 32 bytes> keys stops the start, and is never shown: it could be the Console's private key.
+const consoleKeysVar = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS;
+let consoleKeys; // undefined: leave the setting as it is; []: remove it; otherwise: set it.
+if (consoleKeysVar !== undefined) {
+  const entries = consoleKeysVar.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
+  const publicKey = (entry) => {
+    const match = /^ed25519:([A-Za-z0-9+/]{43}=)$/.exec(entry);
+    if (!match) return false;
+    const raw = Buffer.from(match[1], "base64");
+    return raw.length === 32 && raw.toString("base64") === match[1];
+  };
+  if (entries.length > 2 || new Set(entries).size !== entries.length || !entries.every(publicKey)) {
+    fail("MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be one or two different ed25519:<base64> public keys, separated by a comma (its value isn't shown). Check gateway.env: the installer writes it.");
+  }
+  consoleKeys = entries;
+}
 
 let config;
 try {
@@ -99,13 +122,21 @@ const http = object(gateway.http);
 gateway.auth = { mode: "token", tokenFile: "secrets/gateway-token" };
 gateway.http = { ...http, chatCompletions: { ...object(http.chatCompletions), enabled: true } };
 gateway.admin = { ...object(gateway.admin), tokenSha256: digest };
+if (consoleKeys !== undefined && consoleKeys.length > 0) gateway.consoleIdentity = { publicKeys: consoleKeys };
+else if (consoleKeys !== undefined) delete gateway.consoleIdentity;
 config.gateway = gateway;
 if (JSON.stringify(config) !== before) {
   const mode = fs.statSync(configPath).mode & 0o777;
   writeAtomic(configPath, `${JSON.stringify(config, null, 2)}\n`, mode);
-  console.log("[docker-gateway-entrypoint] Console settings merged into config.json (token auth, chat completions, admin digest).");
+  console.log("[docker-gateway-entrypoint] Console settings merged into config.json (token auth, chat completions, admin digest, the Console's identity key).");
 } else {
   console.log("[docker-gateway-entrypoint] config.json already has the Console settings.");
+}
+if (consoleKeys !== undefined && consoleKeys.length > 0) {
+  const ids = consoleKeys.map((entry) => sha256(Buffer.from(entry.slice("ed25519:".length), "base64")).slice(0, 16));
+  console.log(`[docker-gateway-entrypoint] Signed identity: the Console's key id ${ids.join(", ")}.`);
+} else if (consoleKeys !== undefined) {
+  console.log("[docker-gateway-entrypoint] Signed identity: no Console key (the Console in this stack doesn't sign).");
 }
 NODE
 

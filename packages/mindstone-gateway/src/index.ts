@@ -2634,7 +2634,7 @@ function logConsoleIdentityAtStart(config: MindStoneConfig | undefined): void {
   if (!consoleIdentityEnforced(config)) return;
   const usable = consoleIdentityKeys(config).size;
   if (usable === 0 && !consoleIdentitySet(config)) {
-    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. See the doctor.");
+    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off. See the doctor.");
   } else if (usable === 0) {
     console.error("[identity] gateway.consoleIdentity is set but holds no usable ed25519 public key: every Console request that names a user is refused. See the doctor.");
   } else {
