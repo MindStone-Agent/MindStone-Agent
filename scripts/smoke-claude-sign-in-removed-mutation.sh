@@ -187,14 +187,13 @@ run_mutant M11 "replace\.otherProvider409"
 mutate "${GATEWAY_INDEX}" '{ replaceSignIn: providerId === "anthropic" }' '{ replaceSignIn: false }'
 run_mutant M12 "replace\.ok"
 
-mutate "${GATEWAY_INDEX}" '      if (carriesGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();' '      if (providerId !== "anthropic" && carriesGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();'
+# The route reads the secret through readProviderSecret (#503): M13 skips it, and every check in it, for anthropic.
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths);' '      const read = providerId === "anthropic" ? { value: readFileSync(resolvePath(`${paths.dataDir}/secrets`, secret), "utf-8").trim(), path: "" } : readProviderSecret(secret, loaded.config, configPath, paths);'
 run_mutant M13 "replace\.refused\.gatewayCredentialInside"
 
-mutate "${GATEWAY_INDEX}" '      if (carriesGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();' '      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();'
+# M14: readProviderSecret's shared check back to a whole-value compare (holdsGatewayCredential, imported for it).
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
+mutate "${GATEWAY_INDEX}" '  if (carriesGatewayCredential(value, config, configPath)) {' '  if (holdsGatewayCredential(value, config, configPath)) {'
 run_mutant M14 "replace\.refused\.gatewayCredentialInside"
 
 mutate "${GATEWAY_INDEX}" '      if (value.includes("sk-ant-oat")) {' '      if (providerId !== "anthropic" && value.includes("sk-ant-oat")) {'
