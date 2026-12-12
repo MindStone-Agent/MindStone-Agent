@@ -13,6 +13,7 @@ import {
   adminStatus,
   changedPaths,
   agentDescriptionErrors,
+  agentPersonaErrors,
   configEtag,
   decideAdminAccess,
   EDITABLE_SECTIONS,
@@ -29,10 +30,11 @@ import {
   withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
+import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
-import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
 import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
@@ -62,7 +64,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
-import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -180,6 +182,7 @@ export {
   type PiSessionResumeCapOptions,
   type PiSessionResumeCapStats,
 } from "./pi-session-resume-cap.js";
+export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds, type PiSessionTreeRepairStats } from "./pi-session-tree-repair.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
@@ -268,6 +271,10 @@ import {
   personaComponentsSummary,
   privateKnowledgebasesAllowed,
   resolveTurnComponents,
+  capTurnComponents,
+  agentPersonaId,
+  personaFolderCaseMismatch,
+  personaFolderNameForMessage,
   type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
@@ -363,11 +370,23 @@ import {
   applyActionProposalDiscipline,
   assistantPartText,
   lastPersonaProposalFeedback,
+  lastSkillProposalFeedback,
+  proposalRepairCandidates,
+  proposalRepairMayRun,
+  proposalRepairRequest,
+  proposalRepairUnrecorded,
+  readProposalRepair,
+  replyWithRepairedBlocks,
+  PROPOSAL_REPAIR_MAX_TOKENS,
+  PROPOSAL_REPAIR_TIMEOUT_MS,
+  type ProposalRepairCandidate,
+  type RepairableProposalKind,
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
   CONNECTOR_APPROVALS_NOTE,
   CONSOLE_APPROVALS_NOTE,
+  STOPPED_PROPOSAL_NOTE,
   TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
@@ -397,6 +416,8 @@ import {
   listTranscriptSessions,
   loadMindStoneConfig,
   validateMindStoneConfig,
+  modelAllowlist,
+  modelAllowed,
   loadMindStoneIdentity,
   readTranscriptEntries,
   resolveConfigPath,
@@ -606,6 +627,8 @@ export type ReplyStreamStatus = "reply_held";
 
 /** The line sent with "reply_held" (#416 PM ruling), and how long a hold lasts before it is sent. */
 export const REPLY_HELD_STATUS_TEXT = "Still writing…\n";
+/** The same status while what is held is proposal text: the reply isn't finished, a proposal is still coming. */
+export const REPLY_HELD_PROPOSAL_STATUS_TEXT = "Writing a proposal for your approval…\n";
 export const REPLY_HELD_STATUS_AFTER_MS = 1_000;
 
 /**
@@ -813,6 +836,7 @@ async function runDelegateChild(input: {
 }): Promise<DelegateChildOutcome> {
   const { parent } = input;
   const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
+  const childPersonaId = agentPersonaId(parent.config, input.agentId);
   // The task is written by the parent model: labelled like any message (the parent's floor is PR 7's).
   const taskLabel = labelEntry(classificationPolicyFor(parent.config).policy, { text: input.task });
   appendTranscriptEntry({
@@ -843,10 +867,13 @@ async function runDelegateChild(input: {
       recallScope: parent.recallScope,
       config: parent.config,
       configPath: parent.configPath,
-      // The asking turn's persona answers the child (a persona that failed to load fails the child
-      // closed too), and the child has exactly its parent's skills and knowledge bases.
-      ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}),
-      componentBounds: parent.components,
+      // The child's agent's own persona answers it, with that persona's skills and knowledge bases
+      // capped at the asking turn's (#534). An agent with no persona of its own answers with the
+      // asking turn's persona (a persona that failed to load fails the child closed too), with exactly
+      // its parent's skills and knowledge bases.
+      ...(childPersonaId
+        ? { route: { personaId: childPersonaId }, personaReason: `agent:${input.agentId}`, componentCap: parent.components }
+        : { ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}), componentBounds: parent.components }),
       metadata: { [DELEGATE_CHILD_METADATA_KEY]: DELEGATE_CHILD_TOKEN },
       onRunStarted: (id) => {
         childRunId = id;
@@ -1742,6 +1769,26 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
     signal,
   }));
   return { text: answer.text.trim(), usage: answer.usage };
+}
+
+/**
+ * The same-turn repair call for an invalid proposal block (#448): one brief call on the turn's own (cleared) model,
+ * counted as `proposal_repair` usage, bounded by PROPOSAL_REPAIR_TIMEOUT_MS and the turn's abort signal. It carries
+ * only what `proposalRepairRequest` builds (the refused blocks, their errors and shapes, a persona's id catalog):
+ * no conversation, no tool results, no secrets. Nothing it returns is trusted: the reply it rebuilds goes through
+ * applyActionProposalDiscipline like any other.
+ */
+async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId: string, request: { system: string; user: string }, signal: AbortSignal): Promise<string> {
+  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  const answer = await withUsagePurpose("proposal_repair", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+    modelId,
+    system: request.system,
+    user: request.user,
+    maxTokens: PROPOSAL_REPAIR_MAX_TOKENS,
+    timeoutMs: PROPOSAL_REPAIR_TIMEOUT_MS,
+    signal,
+  }));
+  return answer.text;
 }
 
 /** `mindstone/<agentId>` names a configured agent; anything else falls back to the metadata or the default. */
@@ -3108,6 +3155,13 @@ async function runConfiguredRouteUncounted(input: {
    */
   componentBounds?: MindStoneTurnComponents;
   /**
+   * A delegated child whose agent has a persona of its own (#534): its own persona's skills and
+   * knowledge bases, capped at these (the asking turn's). Set only by the gateway, for a child.
+   */
+  componentCap?: MindStoneTurnComponents;
+  /** Why `route.personaId` answers, when the gateway set it for a child (#534); else "forced:request". */
+  personaReason?: string;
+  /**
    * A connector conversation's session key before a classification level reset rotated it (#324 PR 2):
    * recorded with the conversation's level, so a reset knows which conversation to move.
    */
@@ -3247,6 +3301,7 @@ async function runConfiguredRouteUncounted(input: {
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: source?.channel,
       sourceSubstrate: source?.substrate,
@@ -3356,13 +3411,14 @@ async function runConfiguredRouteUncounted(input: {
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
     const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope), paths: agentPaths });
     const streamOptions = resolveRunnerStreamOptions(input.config);
-    // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
+    // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona
+    // (#534) > config rules/active.
     // A User agent's turn has no persona (#391, design §5.3: none available until the Admin makes one so, #395).
     const personaResult: ReturnType<typeof resolveRoutePersonaContext> = capabilities ? {} : input.route?.personaId
       ? loadRoutePersonaContextById({
           config: input.config,
           personaId: input.route.personaId,
-          reason: "forced:request",
+          reason: input.personaReason ?? "forced:request",
         })
       : workflowOutcome?.decision?.personaId
       ? loadRoutePersonaContextById({
@@ -3372,22 +3428,31 @@ async function runConfiguredRouteUncounted(input: {
         })
       : resolveRoutePersonaContext({
           config: input.config,
+          agentId: input.agentId,
           sessionKey: input.sessionKey,
           sourceChannel: source?.channel,
           sourceSubstrate: source?.substrate,
         });
     if (!personaResult.error && personaResult.resolution?.personaId) updateUsageAttribution({ personaId: personaResult.resolution.personaId });
     // The answering persona's skills and knowledge bases (#125).
-    // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
-    // step from the task's words, so nothing is worked out again for it.
+    // A delegated child of an agent with no persona of its own uses its parent's components exactly
+    // (#177): its own workflow could pick another step from the task's words, so nothing is worked out
+    // again for it. A child whose agent has its own persona (#534) gets that persona's, with no workflow
+    // step of its own, capped at its parent's: never more than the asking turn had.
     // A User agent's turn: no skills and no knowledge base lists at all (an absent list means "every one"), so no
     // consumer can reach the install's skills or KBs through a gate it forgets (#391).
-    const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds ?? resolveTurnComponents({
-      persona: personaResult.persona,
-      failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
-      decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
-      privateAllowed: privateKnowledgebasesAllowed(input.audience),
-    });
+    const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds ?? (input.componentCap
+      ? capTurnComponents(resolveTurnComponents({
+          persona: personaResult.persona,
+          failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
+          privateAllowed: privateKnowledgebasesAllowed(input.audience),
+        }), input.componentCap)
+      : resolveTurnComponents({
+          persona: personaResult.persona,
+          failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
+          decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
+          privateAllowed: privateKnowledgebasesAllowed(input.audience),
+        }));
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
     // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
@@ -3622,7 +3687,8 @@ async function runConfiguredRouteUncounted(input: {
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
         // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
-        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
+        // What happened to the skill proposal in the agent's last reply (#448), on a turn that may propose one.
+        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog, ...(input.audience === "owner" ? { lastProposalFeedback: lastSkillProposalFeedback(entries) } : {}) },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn, agentPaths),
         // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
@@ -3841,17 +3907,92 @@ async function runConfiguredRouteUncounted(input: {
       paths: agentPaths,
     });
 
+    // What this turn may propose: the same flags for the repair and the discipline below.
+    // Only the owner's turns may propose a persona (#105).
+    const allowPersona = input.audience === "owner" && !input.scope;
+    const allowSkill = input.audience === "owner";
+    // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
+    // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
+    const allowNetwork = input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE);
+    const repeatedBlocksOnce = input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true;
+    const componentCatalog = () => personaComponentCatalogFromConfig(input.config);
+
+    // Same-turn repair of an invalid proposal block (#448): a block refused for what it holds gets one corrected
+    // try, through an isolated brief call, before the reply is stored. Never on a delegated child's turn, a
+    // non-owner's turn, a stopped turn, or a reply cut at the length limit (its block may simply be unfinished); never
+    // when every block is valid; and only where the model is a Pi provider.
+    let replyText = route.result.text;
+    const repairCandidates: ProposalRepairCandidate[] = proposalRepairMayRun({
+      delegateChild,
+      audience: input.audience,
+      routingMode: resolveRoutingMode(input.config),
+      stopped: run.abortController.signal.aborted,
+      stopReason: resultStopReason(route.result),
+    })
+      ? proposalRepairCandidates(replyText, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog })
+      : [];
+    // What the repair did, for the audit and the journey's measure (the kinds, the outcome, how long, why an
+    // answer was refused; no block text). Written after the discipline: `repaired` only when a card was made.
+    type RepairOutcome = "repaired" | "still_invalid" | "refused" | "no_block" | "failed";
+    let repairReport: { started: number; kinds: RepairableProposalKind[]; outcome: RepairOutcome; refusals: string[]; failure?: string } | undefined;
+    const writeRepairEvent = (report: NonNullable<typeof repairReport>, outcome: RepairOutcome, stillInvalid: readonly string[]) => {
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: `Proposal repair: ${outcome} (${report.kinds.join(", ")})`,
+        runId: run.id,
+        source,
+        metadata: {
+          event: "proposal_repair",
+          outcome,
+          kinds: report.kinds,
+          stillInvalid,
+          ms: Date.now() - report.started,
+          ...(report.refusals.length ? { refusals: report.refusals.map((line) => line.slice(0, 200)) } : {}),
+          ...(report.failure ? { failure: report.failure.slice(0, 200) } : {}),
+        },
+      });
+      console.info(`[mindstone] proposal repair ${outcome} (${report.kinds.join(", ")}) in run ${run.id}`);
+    };
+    if (repairCandidates.length > 0) {
+      const report: NonNullable<typeof repairReport> = { started: Date.now(), kinds: repairCandidates.map((candidate) => candidate.kind), outcome: "failed", refusals: [] };
+      repairReport = report;
+      try {
+        const answer = await proposalRepairAnswer(input.config, model.id, proposalRepairRequest(repairCandidates, report.kinds.includes("persona") ? componentCatalog() : undefined), run.abortController.signal);
+        const read = readProposalRepair(answer, repairCandidates);
+        report.refusals = read.refused.map((refused) => `${refused.kind}: ${refused.reason}`);
+        const rebuilt = replyWithRepairedBlocks(replyText, repairCandidates, read.repaired);
+        if (rebuilt && "reply" in rebuilt) {
+          replyText = rebuilt.reply;
+          // Settled after the discipline: `repaired` when every kind made its card.
+          report.outcome = "still_invalid";
+        } else {
+          if (rebuilt) report.refusals.push(rebuilt.refusal);
+          report.outcome = report.refusals.length ? "refused" : "no_block";
+        }
+      } catch (repairError) {
+        report.failure = repairError instanceof Error ? repairError.message : String(repairError);
+      }
+      // Stopped while the repair ran: the turn is a stopped turn, and nothing in it is put up for approval. The
+      // event is still written, so the measure counts the repair (#536 review).
+      if (run.abortController.signal.aborted) {
+        writeRepairEvent({ ...report, failure: "stopped" }, "failed", report.kinds);
+        throw new Error("the turn was stopped while a proposal was being repaired");
+      }
+    }
+
     // Action-proposal discipline (issues #21/#22) — same shared step as the
     // core chat turn: proposal blocks become pending ProposedActions + audit
     // events; the assistant entry gets the stripped text.
     // A delegated agent's reply proposes nothing (#177): its blocks are taken out and nothing is
     // recorded. The asking agent is told, and proposes them itself if they should be done.
-    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true) : applyActionProposalDiscipline({
+    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, repeatedBlocksOnce) : applyActionProposalDiscipline({
       paths: agentPaths,
-      replyText: route.result.text,
+      replyText,
       content: route.result.content,
       // A streamed turn's reply is every part the model wrote, a broken-off call's text and its retry's included.
-      repeatedBlocksOnce: input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true,
+      repeatedBlocksOnce,
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       // A User agent's proposals are its owner's alone (#391, design §4.1 row 19).
@@ -3861,19 +4002,21 @@ async function runConfiguredRouteUncounted(input: {
       origin: source?.substrate ?? "gateway",
       source,
       runId: run.id,
-      // Only the owner's turns may propose a persona (#105).
-      allowPersona: input.audience === "owner" && !input.scope,
-      allowSkill: input.audience === "owner",
-      // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
-      // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
-      allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
+      allowPersona,
+      allowSkill,
+      allowNetwork,
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
-      componentCatalog: () => personaComponentCatalogFromConfig(input.config),
+      componentCatalog,
       // Where to decide a recorded proposal, said by the surface (#272, #298).
       approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
       // A refused persona proposal is in the gateway's log too, not only the transcript (#416).
       logProposal: (line) => console.info(line),
     });
+
+    if (repairReport) {
+      const stillInvalid = proposalRepairUnrecorded(repairReport.kinds, route.result.text, proposalDiscipline.proposals, repeatedBlocksOnce);
+      writeRepairEvent(repairReport, repairReport.outcome === "still_invalid" && stillInvalid.length === 0 ? "repaired" : repairReport.outcome, stillInvalid);
+    }
 
     // Which of the answering persona's components were in play (#125). A
     // step's KB ids that match nothing are named; on a turn without recall
@@ -5037,7 +5180,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // (auth summarised, never a key), and Pi's providers and models (#38, P2).
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const registered = registeredProviders(agentDir);
-    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image"> }> = [];
+    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image">; allowed: boolean }> = [];
+    // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
+    const allowlist = modelAllowlist(gateConfig.config);
     let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
     let listError: string | undefined;
     try {
@@ -5057,7 +5202,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           : undefined;
         const raw: unknown = stored ? stored.input : model.input;
         const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
-        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}) };
+        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
       });
       providers = piProviders.map((provider) => ({
         id: provider.id,
@@ -5138,7 +5283,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const credentialConfigPath = resolveConfigPath(process.env, paths);
     const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
+    // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
+    // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
+    let mcpStoredSecretRefusals: string[] = [];
+    try {
+      mcpStoredSecretRefusals = readMcpRegistry(paths).servers
+        .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
+        .filter((server) => {
+          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths);
+          return "error" in read && read.reason === "host_only";
+        })
+        .map((server) => server.id);
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -6336,38 +6495,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: 'send { "secret": "<stored secret name>" }; the key itself is never sent here' }, { reason: "invalid", provider: providerId });
         return;
       }
-      const refuseHostCredential = () =>
-        refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: providerId });
       const refuseConnectorToken = () =>
         refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: providerId });
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token file).
+      const read = readProviderSecret(secret, loaded.config, configPath, paths);
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
       }
+      const value = read.value;
       const connectorFiles = connectorTokenFiles(loaded.config, configPath, paths);
-      if (connectorFiles.all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseConnectorToken();
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: refused below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
       // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
       // (The runtime looks for this in any provider's key that speaks Anthropic's API, so it is refused for all.)
       if (value.includes("sk-ant-oat")) {
-        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }, { reason: "oauth_token", provider: providerId });
+        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; store an Anthropic API key instead" }, { reason: "oauth_token", provider: providerId });
         return;
       }
       // A copy of a connector's token under another name is still that connector's token.
@@ -6384,14 +6526,32 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // Pi resolves auth.json keys as templates ("!cmd" runs a command,
       // "$VAR" reads the environment), so the key is stored escaped (#80).
+      // A Claude subscription sign-in (#497) may be replaced by an Anthropic key, after every check above
+      // and in the same single locked write; no other provider's sign-in, and never a removal.
+      // A sign-in token Pi was using before this key (from the environment, or stored as the key) is read
+      // here only to word the answer and the audit; the write below doesn't depend on it.
+      const signInTokenBefore = providerId === "anthropic" && (() => {
+        const before = readPiAuth(`${agentDir}/auth.json`);
+        return !before.error && hostedAuthSummary(Object.hasOwn(before.data, providerId) ? before.data[providerId] : undefined, info.env) === "signed in (OAuth)";
+      })();
       let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
       try {
-        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value));
+        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value), undefined, undefined, { replaceSignIn: providerId === "anthropic" });
       } catch {
         failed();
         return;
       }
       if (answered(change)) return;
+      if (change === "replaced_sign_in") {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
+      if (signInTokenBefore) {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic sign-in token replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_key_stored", provider: providerId, keySource: `secret:${secret}` });
       sendJson(res, 200, { ok: true, providerId, auth: "stored key" });
     });
@@ -6909,30 +7069,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const refuseHostCredential = () =>
       refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: presetId });
     if (parsed.secret) {
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, parsed.secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => sameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token).
+      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths);
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;
       }
-      // A connector's token belongs to that connector, not to a model provider.
-      if (connectorTokenFiles(loaded.config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: presetId });
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: handled below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${parsed.secret}; store it with POST /admin/secrets/${parsed.secret} first` }, { reason: "no_secret", provider: presetId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
+      const value = read.value;
       // Pi reads apiKey as a template ("!cmd" runs a command, "$VAR" reads the
       // environment), so the stored value is escaped to stay a literal key.
       apiKey = literalConfigValue(value);
@@ -6979,8 +7123,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       models = probe.models.slice(0, 500).map((model) => model.id);
       // A local Ollama lists its embedding models too; they aren't chat models
       // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
-      if (presetId === "ollama") {
-        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
+      // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
+      // that answers 401 or 403 is asked once more, with the key that just listed the models.
+      if (presetId === "ollama" || presetId === "ollama-cloud") {
+        const cloudKey = presetId === "ollama-cloud" ? probeKey : undefined;
+        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
         models = chat.ids;
         notChatModels = chat.dropped;
         visionModels = new Set(chat.vision);
@@ -7485,6 +7632,24 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const descriptionErrors = agentDescriptionErrors(current.agents, merged);
         if (descriptionErrors.length > 0) {
           refuse(422, { error: descriptionErrors[0]!.error, errors: descriptionErrors }, { section, reason: "invalid", paths: descriptionErrors.map((entry) => entry.path) });
+          return;
+        }
+        // An agent's own persona (#534) must be one on the gateway that loads; one already in the file
+        // never blocks an unrelated change.
+        const personasDir = personasDirFromConfig(current);
+        const personaErrors = agentPersonaErrors(current.agents, merged, (personaId) => {
+          const loaded = loadMindStonePersona(personasDir, personaId);
+          // The folder's own name, letter case included, so macOS and Linux read the same persona.
+          const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
+          if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
+          if (loaded.ok) return undefined;
+          // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
+          return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
+            ? "it doesn't load (the Personas page shows why)"
+            : "there is no persona with that id";
+        });
+        if (personaErrors.length > 0) {
+          refuse(422, { error: personaErrors[0]!.error, errors: personaErrors }, { section, reason: "invalid", paths: personaErrors.map((entry) => entry.path) });
           return;
         }
       }
@@ -8019,7 +8184,7 @@ const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["
 
 /**
  * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
- * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, carriesGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
  * never a value.
  */
@@ -8038,7 +8203,7 @@ function connectorCredentialProblem(
     if (/Env$/.test(key)) {
       if (gatewayEnvs.includes(value)) return "a gateway credential";
       const held = process.env[value]?.trim();
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     } else if (/File$/.test(key)) {
       const file = resolveConnectorSecretPath(value, paths);
       if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
@@ -8048,7 +8213,7 @@ function connectorCredentialProblem(
       } catch {
         // Missing: the connector reports it as unresolved.
       }
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     }
   }
   const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
@@ -8070,9 +8235,10 @@ const TEAMS_TEST_LIMIT = 5;
 const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
- * A stored secret for a model provider, with the guards every provider key
- * gets: a regular file (not a link), not a gateway credential, and not a
- * connector's token.
+ * A stored secret for a model provider, an MCP server or the web search key,
+ * with the guards every such read gets: a regular file (not a link), not a
+ * gateway credential (its file, or a value carrying one), and not a connector's
+ * token file. Every route that reads a stored secret as a key goes through it.
  */
 function readProviderSecret(
   name: string,
@@ -8081,7 +8247,7 @@ function readProviderSecret(
   paths: MindStoneRuntimePaths,
 ): { value: string; path: string } | { status: number; error: string; reason: string } {
   const secretPath = resolvePath(`${paths.dataDir}/secrets`, name);
-  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {
+  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   if (connectorTokenFiles(config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
@@ -8094,7 +8260,7 @@ function readProviderSecret(
     // Missing: handled below.
   }
   if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
-  if (holdsGatewayCredential(value, config, configPath)) {
+  if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   return { value, path: secretPath };
@@ -9023,9 +9189,22 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
   const credential = entry as { type?: unknown; key?: unknown } | undefined;
   if (credential?.type === "oauth") return "signed in (OAuth)";
   if (credential?.type === "api_key") {
-    const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
-    return reference ? `env: ${reference[1]}` : "stored key";
+    // A Claude sign-in token stored as the Anthropic key (#497), or a reference to one: shown as the sign-in it is.
+    if (env === "ANTHROPIC_API_KEY" && typeof credential.key === "string" && apiKeyIsSignInToken(credential.key)) return "signed in (OAuth)";
+    // An Anthropic key that resolves to nothing here (empty, or naming an unset variable): Pi then reads the
+    // environment as if nothing were stored, so the checks below say what it uses.
+    if (!(env === "ANTHROPIC_API_KEY" && !storedKeyResolves(credential.key, process.env, (credential as { env?: unknown }).env))) {
+      const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
+      return reference ? `env: ${reference[1]}` : "stored key";
+    }
+  } else if (credential && typeof credential === "object") {
+    // An entry of any other type: Pi uses no credential for it (and never the environment), so nothing is shown.
+    return null;
   }
+  // With nothing stored, Pi reads ANTHROPIC_AUTH_TOKEN (as a Bearer header), then ANTHROPIC_OAUTH_TOKEN, ahead of
+  // ANTHROPIC_API_KEY (#497): shown as what Pi uses, the sign-in token as a sign-in, so the Console warns.
+  if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";
+  if (env === "ANTHROPIC_API_KEY" && anthropicSignInTokenInEnv()) return "signed in (OAuth)";
   if (process.env[env]) return `env: ${env}`;
   return null;
 }
@@ -10363,13 +10542,40 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
-    const failStream = (failure?: unknown): void => {
-      if (!shown.shown && modelCallFailed(failure)) {
+    // When this turn began: an approval this session recorded since then is this turn's (failStream's note).
+    const turnStartedAt = new Date().toISOString();
+    const recordedApprovalThisTurn = (): boolean => {
+      try {
+        return new ApprovalStore().pending().some((action) => action.sessionKey === sessionKey && (action.createdAt ?? "") >= turnStartedAt);
+      } catch {
+        // Unreadable: never claim that nothing was put up.
+        return true;
+      }
+    };
+    // `stored`: the stored reply, when the route ran the proposal discipline on it (it finished, but its last
+    // model call broke off); undefined when nothing stored the reply.
+    const failStream = (failure?: unknown, stored?: string): void => {
+      const heldProposal = shown.heldProposalText;
+      let wrote = shown.shown !== "";
+      if (heldProposal && stored !== undefined) {
+        // Proposal text was held back, and the stored reply decided it (recorded, or refused): what it decided is
+        // shown with it, never "nothing was put up" when something was.
+        const rest = shown.finish(stored);
+        live!.write(rest);
+        wrote ||= rest !== "";
+      } else if (heldProposal && !recordedApprovalThisTurn()) {
+        // Nothing stored the reply (the turn was aborted, or failed after streaming), so its proposal wasn't put up
+        // for approval: said, not left unsaid. Not when this turn recorded an approval before it failed (a fault
+        // after the discipline ran): the line would be false there.
+        live!.write(`${wrote ? "\n\n" : ""}${STOPPED_PROPOSAL_NOTE}`);
+        wrote = true;
+      }
+      if (!wrote && modelCallFailed(failure)) {
         // Nothing was shown and the model never answered (#147): the line says so, to the owner with what the provider said.
         live!.write(`[The model did not answer: ${audience === "owner" ? routingFailureMessage(failure, audience) : "its provider returned an error"}]`);
       } else {
         // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
-        live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+        live!.write(`${wrote ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
       }
       live!.end();
     };
@@ -10392,7 +10598,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // model had finished are in the session already; only what was shown of the model call that was
     // cut is added to it, and the filter knows which part of the shown text that is.
     // Trimmed as the shown text is (assistantPartText): a leading code indent the client showed stays (#416 review).
-    const stoppedShown = (): string => (clientGone && live ? assistantPartText(shown.shown) : "");
+    // A stopped reply that held proposal text back ends with STOPPED_PROPOSAL_NOTE: nothing in it is put up for
+    // approval (the discipline never runs on a stopped reply), and it says so rather than ending mid-sentence.
+    const stoppedShown = (): string => {
+      if (!clientGone || !live) return "";
+      const text = assistantPartText(shown.shown);
+      // Not when this turn recorded an approval before it stopped (a fault after the discipline ran): the note would be false.
+      return shown.heldProposalText && !recordedApprovalThisTurn() ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;
+    };
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
       if (!text) return;
@@ -10445,13 +10658,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   endedOnFailure = false;
                   const more = shown.push(event.text);
                   live.write(more);
-                  if (more || !shown.holding) stopHeld();
-                  else if (!heldTimer && !heldSaid) {
+                  // Held: the read holds (#416), or the line being written hides proposal text. A hold is timed
+                  // from the end of the push that left the stream held, also when that push showed text first.
+                  const held = shown.holding || shown.holdingProposalLine;
+                  if (more || !held) stopHeld();
+                  if (held && !heldTimer && !heldSaid) {
                     heldTimer = setTimeout(() => {
                       heldTimer = undefined;
-                      if (!shown.holding || clientGone || res.writableEnded) return;
+                      if (!(shown.holding || shown.holdingProposalLine) || clientGone || res.writableEnded) return;
                       heldSaid = true;
-                      live.status("reply_held", REPLY_HELD_STATUS_TEXT);
+                      live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);
                     }, REPLY_HELD_STATUS_AFTER_MS);
                     heldTimer.unref?.();
                   }
@@ -10493,7 +10709,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
       // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
-      failStream(routed.status === 200 ? undefined : routed.body);
+      failStream(routed.status === 200 ? undefined : routed.body, routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : undefined);
       return;
     }
     if (live && routed.routed && routed.status === 200) {
@@ -11287,6 +11503,44 @@ export async function stopConfiguredConnectors(): Promise<void> {
   runningConnectors.clear();
 }
 
+/**
+ * Whether resolving a provider's key or headers would run a command: a `!` value
+ * (allowed only by MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES) for its key or a header in
+ * models.json, or its stored key in auth.json. Pi runs those synchronously.
+ */
+async function providerKeyRunsCommand(agentDir: string, providerId: string): Promise<boolean> {
+  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as (IsolatedProviderConfigShape | undefined);
+  const values: unknown[] = [provider?.apiKey, ...Object.values(provider?.headers ?? {})];
+  for (const model of Array.isArray(provider?.models) ? provider.models : []) values.push(...Object.values((model as { headers?: Record<string, unknown> })?.headers ?? {}));
+  for (const override of Object.values(provider?.modelOverrides ?? {})) values.push(...Object.values((override as { headers?: Record<string, unknown> } | undefined)?.headers ?? {}));
+  const stored = await piProviderCredential(agentDir, providerId);
+  if (stored?.type === "api_key") values.push(stored.key);
+  return values.some((value) => typeof value === "string" && value.startsWith("!"));
+}
+type IsolatedProviderConfigShape = { apiKey?: unknown; headers?: Record<string, unknown>; models?: unknown[]; modelOverrides?: Record<string, unknown> };
+
+/** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */
+async function recordOllamaCapabilitiesAtStart(): Promise<void> {
+  try {
+    const paths = runtimePathsFromEnv();
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) return;
+    const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+    await recordMissingOllamaCapabilities({
+      agentDir,
+      isLocalHost,
+      providerApiKey: (providerId) => new PiMindStoneProvider({ agentDir }).providerApiKey(providerId),
+      keyRunsCommand: (providerId) => providerKeyRunsCommand(agentDir, providerId),
+      carriesGatewayCredential: (value) => carriesGatewayCredential(value, loaded.config, configPath),
+      writeLock: withAdminWriteLock,
+      log: (line) => console.log(line),
+    });
+  } catch {
+    // Never fails the gateway: the models keep what was stored, and the next start asks again.
+  }
+}
+
 export async function startGateway(options: GatewayOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const host = options.host ?? process.env.MINDSTONE_AGENT_GATEWAY_HOST ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT ?? "19789");
@@ -11343,6 +11597,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  // Which Ollama models read images, for models registered without that answer (#296, #498). In the
+  // background: it never holds the gateway's start or a request.
+  void recordOllamaCapabilitiesAtStart();
   // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
   if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
   await seedDefaultSkillsAtStart();

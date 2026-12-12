@@ -5,7 +5,7 @@ this project's isolated runtime (`.runtime/pi-agent/`) — never in global Pi st
 
 | Lane | How | Claim status |
 |------|-----|--------------|
-| Cloud/subscription provider (OpenAI Codex, Claude, Copilot, API keys) | isolated Pi `auth.json` via `mindstone auth login <provider>` or the wizard | implemented, smoke-tested (`smoke:onboard-model-setup`, `smoke:config-pi-models`); live chat validated only per-account |
+| Cloud/subscription provider (ChatGPT Plus/Pro sign-in, API keys) | isolated Pi `auth.json` via `mindstone auth login openai-codex` or the wizard; subscription sign-in is offered for ChatGPT Plus/Pro only (#497) | implemented, smoke-tested (`smoke:onboard-model-setup`, `smoke:config-pi-models`); live chat validated only per-account |
 | Local model (Ollama / LM Studio / OpenAI-compatible) | provider entry in isolated `models.json` via onboarding or `mindstone config --section routing` | implemented, smoke-tested end-to-end against a live local endpoint (`smoke:local-route`, `smoke:onboard-model-setup`) |
 | Ollama Cloud | provider entry in isolated `models.json` + ollama.com API key | implemented, smoke-tested at the config/registry layer (`smoke:config-pi-models`); **live chat validated 2026-08-05** on aarch64 via CLI, gateway REST, and the streamed `smoke:pi-session-live` leg; wizard path not yet driven live — see below |
 
