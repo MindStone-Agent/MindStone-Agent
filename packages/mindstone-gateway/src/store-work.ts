@@ -8,8 +8,11 @@
  * Turns hold the store through holdStoreFor (released when their request ends); background jobs through inLiveStore.
  * Default-store work is never held or dropped.
  *
- * Not covered: a writer into an agent store that takes neither (none today; a new one must take one of them), and work
- * that holds the store longer than the removal waits (the removal then answers 202 and the owner's retry finishes it).
+ * The owner's approve route (user-api.ts) writes into a User agent's store without a hold: its writes are ordered before
+ * a removal instead, since the removal withdraws every pending proposal under the admin write lock before the folder goes.
+ * Not covered: a new writer into an agent store that takes neither and isn't ordered that way (a new one must do one of
+ * the three), and work that holds the store longer than the removal waits (the removal then answers 202, and the owner's
+ * retry or the next start finishes it).
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { agentStoreKey, isUserAgentStore, userAgentRecord, type MindStoneRuntimePaths } from "@mindstone-agent/core";
