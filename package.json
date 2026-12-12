@@ -84,6 +84,7 @@
     "smoke:skill-files": "./scripts/smoke-skill-files.sh",
     "smoke:skill-files-mutation": "./scripts/smoke-skill-files-mutation.sh",
     "smoke:sandbox": "./scripts/smoke-sandbox.sh",
+    "smoke:skill-files-volume": "./scripts/smoke-skill-files-volume.sh",
     "smoke:redact": "./scripts/smoke-redact.sh",
     "smoke:classification": "./scripts/smoke-classification.sh",
     "smoke:classification-preflight": "./scripts/smoke-classification-preflight.sh",

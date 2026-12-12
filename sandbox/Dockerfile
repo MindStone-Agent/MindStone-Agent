@@ -13,10 +13,13 @@ RUN apt-get update \
 
 # uid/gid 1000 (the image's `node` user, renamed): the gateway image's node user owns the shared
 # token volume with the same ids, so the token file can stay 600. /skills is where installed skills'
-# files are mounted read-only (#403): an explicit mount point on the read-only root.
+# files are mounted read-only (#403): an explicit mount point on the read-only root. It belongs to
+# 1000 too, as /run/mindstone-sandbox does: Docker fills a named volume from a container's image each
+# time one mounts it while it is still empty, so the sandbox can decide the skill-files volume's owner
+# before the gateway (uid 1000) has written to it. The sandbox's mount stays read-only.
 RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
   && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills \
-  && chown 1000:1000 /workspace /run/mindstone-sandbox
+  && chown 1000:1000 /workspace /run/mindstone-sandbox /skills
 
 COPY sandbox/server.mjs /opt/mindstone-sandbox/server.mjs
 
