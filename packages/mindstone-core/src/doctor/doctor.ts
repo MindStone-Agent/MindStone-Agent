@@ -14,7 +14,7 @@ import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, USER_AGENT_TURNS_TEST_ENV, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, checkSkillFilesMirrorRoot, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -1089,6 +1089,29 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
             ? `routing.mode is ${config?.routing?.mode ?? "placeholder"}, which runs no gateway tools: every skill's full text is in the prompt, within the budget`
             : "routing.pi.noExtensions is set, which takes away skill_load: every skill's full text is in the prompt, within the budget",
     );
+  }
+
+  // Skills with files (#403): their files reach the agent only through the sandbox's read-only /skills mount,
+  // which the gateway fills from MINDSTONE_SKILL_FILES_DIR. Said when an installed skill has files and they
+  // can't reach it, and a folder the gateway would refuse to manage fails.
+  const skillsWithFiles = skills.filter((skill) => skill.source === "installed" && !skill.error && (skill.fileCount ?? 0) > 0);
+  if (skillsWithFiles.length > 0) {
+    const ids = skillsWithFiles.map((skill) => skill.id).join(", ");
+    const mirror = env.MINDSTONE_SKILL_FILES_DIR;
+    if (!mirror) {
+      check(checks, "warn", "skills.files", "Skills' files reach the sandbox", `installed skills with files (${ids}), but this gateway has no skill-files folder (MINDSTONE_SKILL_FILES_DIR, set by the Docker stack): the agent can't read their files, and is told so`);
+    } else if (config?.sandbox?.enabled !== true) {
+      check(checks, "warn", "skills.files", "Skills' files reach the sandbox", `installed skills with files (${ids}), but sandbox.enabled is not true: only the sandbox mounts their files, so the agent can't read them`);
+    } else {
+      const root = checkSkillFilesMirrorRoot(mirror, { dataDir: paths.dataDir, skillsDir });
+      check(
+        checks,
+        root.ok ? "pass" : "fail",
+        "skills.files",
+        "Skills' files reach the sandbox",
+        root.ok ? `${skillsWithFiles.length} installed skill(s) with files, published read-only at /skills in the sandbox: ${ids}` : `${root.error}; the gateway won't publish skills' files until it is fixed`,
+      );
+    }
   }
 
   // Pack checks (design §9). Never contacts a registry — receipt/lock/trust state only.
