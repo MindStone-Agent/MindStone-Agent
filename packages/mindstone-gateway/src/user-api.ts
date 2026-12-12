@@ -44,12 +44,14 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { callerOwns, claimsUserAgent, turnCallerOf, type TurnCaller } from "./user-agents.js";
+import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 
 /** What the routes take from the gateway (index.ts), so this module never imports it. */
 export type UserApiDeps = {
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   readBody: (req: IncomingMessage, res: ServerResponse) => Promise<Record<string, unknown> | undefined>;
+  /** Who is asking, exactly as a turn resolves it (the forwarded user, read as the turn reads it, then turnCallerOf). */
+  callerOf: (req: IncomingMessage) => TurnCaller;
   audit: (dataDir: string, event: Record<string, unknown>) => void;
   /** The turn's owner check (turnAgentStore, #391 part a). */
   agentStore: (agentId: string, config: MindStoneConfig | undefined, caller: TurnCaller) => { ok: true; paths: AgentPaths; record?: UserAgentRecord } | { ok: false; error: unknown };
@@ -209,7 +211,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
-  const caller = turnCallerOf({ userId: header(req, "x-mindstone-user-id"), userRole: header(req, "x-mindstone-user-role") }, req.headers["x-mindstone-user-role"] !== undefined);
+  const caller = deps.callerOf(req);
   if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "a User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role)", code: "user_required" });
   const ownerKey = caller.ownerKey;
   // Ids and the owner key only, never a name, a purpose or a memory (design §4.4).
