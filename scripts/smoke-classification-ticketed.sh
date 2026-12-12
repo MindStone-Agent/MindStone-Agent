@@ -334,6 +334,28 @@ const U = (content) => ({ role: "user", content });
   }
 }
 
+// The same refusal streamed: the text round 1 wrote is already on the client's screen, so the stream ends
+// there, saying the reply stopped, instead of going on as if the turn had finished (#551).
+{
+  fs.writeFileSync(`${process.env.STUB_LOG}`.replace("stub.log", "stub.ctl"), JSON.stringify({ textThenTool: TOKEN }));
+  try {
+    const before = calls().length;
+    const r = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-user", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "c-midturn-stream" }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: [U("please look it up again")] }), signal: AbortSignal.timeout(120000) });
+    const raw = await r.text();
+    const frames = raw.split("\n\n").filter((frame) => frame.startsWith("data: {")).map((frame) => JSON.parse(frame.slice("data: ".length)).choices[0]);
+    const text = frames.map((choice) => choice.delta?.content ?? "").join("");
+    same(calls().length, before + 1, "mid-turn streamed: only the first round reached the provider");
+    check(r.status === 200 && /text\/event-stream/.test(r.headers.get("content-type") ?? ""), `mid-turn streamed: not a 200 event stream (${r.status})`);
+    check(text.startsWith("Looking it up."), `mid-turn streamed: round 1 text is shown: ${JSON.stringify(text)}`);
+    check(/\[The reply stopped here: [^\]]+\]$/.test(text.trimEnd()), `mid-turn streamed: the stream says the reply stopped: ${JSON.stringify(text.slice(-200))}`);
+    check(!text.includes("Not sent."), "mid-turn streamed: a whole refusal notice is not shown as the reply");
+    check(frames.at(-1)?.finish_reason === "stop" && raw.trimEnd().endsWith("data: [DONE]"), "mid-turn streamed: it ends on the stop chunk and [DONE]");
+    check(events().some((event) => event.ruleId === "backstop.payload" && event.outcome === "refuse"), "mid-turn streamed: the refusal is recorded too");
+  } finally {
+    fs.writeFileSync(`${process.env.STUB_LOG}`.replace("stub.log", "stub.ctl"), "{}");
+  }
+}
+
 // Titles (M6): routed for a Confidential conversation; refused ones get a title without a model.
 {
   const conf = [U(`my card is ${CARD}`)];

@@ -692,10 +692,11 @@ function modelReturnedNoText(body: unknown): boolean {
 }
 
 /**
- * True when a routed turn's result says its last model call broke off (#551): the
- * provider answered with an error, or the call was stopped before it wrote its
- * answer. The Pi session records it once, on the turn's result, from the same
- * model-call events the streamed reply's break events come from (#147).
+ * True when a routed turn's result says its last model call ended in an error (#551):
+ * the text the turn wrote before it is not a finished answer. The Pi session records
+ * it once, on the turn's result, from the same model-call events the streamed reply's
+ * break events come from (#147). A turn a client stopped is not this case: the gateway
+ * stops it itself, and answers a failed turn rather than a cut-off one.
  */
 function turnResultCutOff(result: { raw?: unknown }): boolean {
   const piSession = (result.raw as { piSession?: { lastCallBrokeOff?: unknown } } | undefined)?.piSession;
@@ -712,6 +713,18 @@ function turnResultCutOff(result: { raw?: unknown }): boolean {
 function routedTurnCutOff(routed: { status: number; body: unknown }): boolean {
   if ((routed.body as { cutOff?: unknown } | undefined)?.cutOff === true) return true;
   return modelCallFailed(routed.body);
+}
+
+/**
+ * True when data classification refused a model call the turn had already started (#324):
+ * the route answers with the gateway's refusal notice, and the text the turn wrote before
+ * that call is not a finished reply either, so a streamed answer stops there as it does
+ * after a failed call (#551). A turn refused before it asked any model has no run yet, and
+ * its notice is the whole reply.
+ */
+function classificationStoppedTurn(routed: { status: number; body: unknown }): boolean {
+  if (!classificationRefused(routed.body)) return false;
+  return typeof (routed.body as { runId?: unknown }).runId === "string";
 }
 
 /** True when a model's result has no text a reply could be made of. (No provider returns `content`; a reply is its text.) */
@@ -10102,10 +10115,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // keeps agreeing with the session (an edit afterwards then matches what the session holds).
     if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && (routedTurnCutOff(routed) || modelReturnedNoText(routed.body))) {
+    if (live && routed.routed && (routedTurnCutOff(routed) || modelReturnedNoText(routed.body) || classificationStoppedTurn(routed))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
-      // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
+      // says why the reply is empty. The same line when the model finished and wrote nothing (#260), and
+      // when data classification refused a call the turn had started (#324, #551): the refusal notice
+      // replaces a whole reply, but it can't replace text the client already has.
       failStream(routed.status === 200 ? undefined : routed.body);
       return;
     }
@@ -10117,7 +10132,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       live.end();
       return;
     }
-    if (live?.started) {
+    if (live && routed.routed) {
+      // The streamed turn ended without a reply, and not on a broken-off call: its run was stopped from
+      // another surface (`chat.abort`), or it failed before the model wrote anything. The client asked
+      // for a stream, so it gets one that ends with the line saying the reply stopped, as it did before
+      // the answer path read the cut-off signal (#551); the failure is in the log and the transcript.
       failStream();
       return;
     }

@@ -828,6 +828,11 @@ every surface.
   reading the answer.
 - **Refusals** are stored as transcript events with `metadata.event = "classification_decision"`,
   never as assistant text and never in the Pi session. The model never sees its own refusal.
+- **A refusal of a turn that had already started** (the round after a tool result, a compaction inside
+  the turn: M3, M4) answers with the notice wherever the notice can be the whole reply. A streamed
+  turn has no reply to replace: the client already holds what the turn sent, so the stream ends where
+  it stopped, with the reply-stopped line, as after a failed model call (#551). The refusal is still
+  recorded, and the run's result carries the refusal outcome for the surfaces that answer it.
 - **API clients** get a `mindstone.classification` object in the response
   (`{ outcome, level, model, reasons }`) beside the text.
 - **Connectors** get the notice as text. A refused connector turn replies with the notice, unless

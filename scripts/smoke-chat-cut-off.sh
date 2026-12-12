@@ -6,6 +6,8 @@
 #   - /v1/responses without stream: status "incomplete" and the same mindstone.cutOff
 #   - the same signal both ways: one turn is never stopped for the stream and finished for the JSON answer
 #   - control: a turn whose model call finished is finish_reason "stop" with no mindstone.cutOff, both ways
+#   - control: a turn whose earlier model call failed and whose last one finished is a finished turn too
+#   - a streamed turn stopped from another surface before it wrote anything still ends with the stopped line
 # Synthetic text only. The gateway is on base+130, the stub on base+131.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,7 +53,10 @@ p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
 # The stub provider. With no tool result in the request it writes a line and calls the read tool. With one,
-# it is the turn's last model call: it answers 500, or (flag "plain") a finished answer.
+# it is the turn's last model call: it answers 500, or (flag "plain") a finished answer. With flag
+# "failOnce" its first answer is the 500 and the retry (a call of its own) answers: an earlier model call of
+# the turn failed and the last one finished. With flag "hold" its first call never answers, so the turn can be
+# stopped from another surface before it wrote anything.
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" WORK="${WORK}" node -e '
 const fs = require("fs");
 const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
@@ -68,7 +73,11 @@ require("http").createServer((req, res) => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ afterTool, tools: messages.filter((m) => m.role === "tool").length }) + "\n");
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     const say = async (text, size, ms) => { for (let i = 0; i < text.length; i += size) { res.write(chunk({ content: text.slice(i, i + size) }, null)); await sleep(ms); } };
-    // The last model call of the turn, after the tool ran: the provider is down.
+    // The first model call of the turn, with "hold": it never answers, so the turn is stopped from another
+    // surface before it wrote anything.
+    if (!afterTool && flag("hold")) return;
+    // The last model call of the turn, after the tool ran: the provider is down (for one attempt, with "failOnce").
+    if (afterTool && flag("failOnce") && !flag("failed-once")) { fs.writeFileSync(process.env.STUB_FLAGS + "/failed-once", "1"); res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
     if (afterTool && !flag("plain")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(chunk({ role: "assistant", content: "" }, null));
@@ -182,6 +191,61 @@ if (r.mindstone?.cutOff !== undefined) bad.push("a finished response says it was
 ' || fail "/v1/responses: a finished turn is no longer a completed response"
 rm "${STUB_FLAGS}/plain"
 
+# 6. Control: one model call of the turn failed and the last one finished. That turn is a finished turn: its
+# answer is not cut off (only the *last* call decides), and the failure of an earlier one doesn't leak in.
+touch "${STUB_FLAGS}/plain" "${STUB_FLAGS}/failOnce"
+[[ "$(plain ok-retry-json conv-ok-retry-json "What does the note say?")" == "200" ]] || fail "a turn whose earlier model call failed was answered $(status_of ok-retry-json): $(head -c 300 "${OUT}/ok-retry-json.json")"
+rm "${STUB_FLAGS}/failOnce"
+check ok-retry-json '
+if (r.choices?.[0]?.finish_reason !== "stop") bad.push("a turn whose last model call finished is finish_reason " + JSON.stringify(r.choices?.[0]?.finish_reason));
+if (r.mindstone?.cutOff !== undefined) bad.push("a turn whose last model call finished says it was cut off: " + JSON.stringify(r.mindstone?.cutOff));
+if (r.choices?.[0]?.message?.content !== "The note says hello.") bad.push("the content is " + JSON.stringify(r.choices?.[0]?.message?.content));
+' || fail "a turn whose earlier model call failed and whose last one finished is answered as a cut-off turn"
+[[ "$(grep -c '"afterTool":true' "${STUB_LOG}")" -ge 2 ]] || fail "the stub never saw the failed attempt and its retry: the earlier call did not fail"
+rm "${STUB_FLAGS}/plain"
+
+# 7. A streamed turn stopped from another surface before it wrote any reply (`chat.abort`): the client asked for
+# a stream, so it gets one that ends saying the reply stopped, as before #551, not a JSON error status.
+touch "${STUB_FLAGS}/hold"
+HOLD_SESSION="smoke-hold-session"
+held_calls() { wc -l <"${STUB_LOG}"; }
+held_before="$(held_calls)"
+URL="${URL}" node --input-type=module -e '
+import fs from "node:fs";
+const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin" }, body: JSON.stringify({ model: "mindstone/default", stream: true, metadata: { sessionKey: "smoke-hold-session" }, messages: [{ role: "user", content: "What does the note say?" }] }), signal: AbortSignal.timeout(120000) });
+const chunks = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
+for await (const part of response.body) {
+  buffer += decoder.decode(part, { stream: true });
+  let at;
+  while ((at = buffer.indexOf("\n\n")) >= 0) {
+    const data = buffer.slice(0, at).replace(/^data: /, ""); buffer = buffer.slice(at + 2);
+    if (data === "[DONE]") { done = true; continue; }
+    const choice = JSON.parse(data).choices[0];
+    if (choice.finish_reason) finish = choice.finish_reason;
+    if (choice.delta.content) chunks.push(choice.delta.content);
+  }
+}
+fs.writeFileSync(process.argv[1], JSON.stringify({ status: response.status, type: response.headers.get("content-type"), text: chunks.join(""), done, finish }));' "${OUT}/hold-stream.json" &
+hold_pid=$!
+for _ in $(seq 1 250); do [[ "$(held_calls)" != "${held_before}" ]] && break; sleep 0.2; done
+[[ "$(held_calls)" != "${held_before}" ]] || fail "the held turn never reached the provider"
+[[ "$(curl -s -o "${OUT}/hold-abort.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d "{\"sessionKey\":\"${HOLD_SESSION}\"}" "${URL}/chat/abort")" == "202" ]] || fail "chat/abort did not take the stopped turn's session"
+wait "${hold_pid}" || fail "the stopped streamed turn never ended: $(cat "${OUT}/hold-abort.json")"
+rm "${STUB_FLAGS}/hold"
+check hold-stream '
+if (r.status !== 200 || !/text\/event-stream/.test(r.type)) bad.push("a turn stopped before its reply was answered " + r.status + " " + r.type + ", not a stream");
+if (r.text !== "[The reply stopped here: the turn failed before it was finished.]") bad.push("the stream is " + JSON.stringify(r.text));
+if (!r.done) bad.push("the stream has no [DONE]");
+' || fail "a streamed turn stopped before it wrote anything no longer ends with the line saying the reply stopped"
+
+# 8. The same turn on the other surfaces that answer with the run's result: `/chat/send` (and so an
+# `/agents/<id>/runs` answer and RPC `chat.send`) carries the cut-off flag too, beside the reply.
+[[ "$(curl -s --max-time 120 -o "${OUT}/cut-send.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"text":"What does the note say?"}' "${URL}/chat/send")" == "200" ]] || fail "a cut-off turn was not answered by /chat/send: $(head -c 300 "${OUT}/cut-send.json")"
+check cut-send '
+if (r.cutOff !== true) bad.push("/chat/send does not say the turn was cut off: " + JSON.stringify(r.cutOff));
+if (r.entry?.text !== "Let me read the note first.") bad.push("/chat/send answers with " + JSON.stringify(r.entry?.text));
+' || fail "/chat/send does not answer a cut-off turn with the flag beside the reply"
+
 # The cut-off turn's reply is stored as what the turn wrote, with no line of the gateway's (#147): the
 # streamed line and the cut-off field are for the client, not part of the reply.
 node --input-type=module -e '
@@ -190,7 +254,8 @@ import path from "node:path";
 const dir = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } }; walk(dir);
 const texts = [];
-for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) { if (!line.trim()) continue; try { const e = JSON.parse(line); if (e.role === "assistant" && typeof e.text === "string" && e.text.includes("Let me read the note first")) texts.push(e.text); } catch {} }
+// The three cut-off turns replies: the retry turn is left out, it holds the answer as well.
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) { if (!line.trim()) continue; try { const e = JSON.parse(line); if (e.role === "assistant" && typeof e.text === "string" && e.text.includes("Let me read the note first") && !e.text.includes("The note says hello.")) texts.push(e.text); } catch {} }
 if (texts.length < 3) { console.error("only " + texts.length + " stored replies for the three cut-off turns"); process.exit(1); }
 for (const text of texts) if (text !== "Let me read the note first.") { console.error("a stored reply is " + JSON.stringify(text)); process.exit(1); }
 ' || fail "a cut-off turn's stored reply is not the text the turn wrote"
