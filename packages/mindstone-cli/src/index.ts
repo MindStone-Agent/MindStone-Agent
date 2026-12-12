@@ -36,6 +36,10 @@ import {
   appendTranscriptEntry,
   buildMindStoneSkillDraft,
   composeMindStoneSkillDraft,
+  describeSkillFiles,
+  loadMindStoneSkillArtifact,
+  readSkillSourceDir,
+  skillDraftsDir,
   renderMindStoneSkillForPrompt,
   discoverMindStoneKnowledgebases,
   discoverMindStonePersonas,
@@ -134,6 +138,11 @@ function usage(): string {
     "  mindstone skill list   Show built-in, installed, and draft skill surfaces",
     "  mindstone skill build [--from-builtin ID | --id ID --label TEXT --description TEXT] [--goal TEXT] [--force] [--json]",
     "                         Generate a skill DRAFT artifact (not usable until installed)",
+    "  mindstone skill build --from-dir FOLDER [--id ID] [--label TEXT] [--description TEXT] [--force] [--json]",
+    "                         Draft a skill from a folder: SKILL.md, optional skill.json, and its files (files/, or",
+    "                         everything beside a Claude-style SKILL.md); review the files before install",
+    "  mindstone skill files <id> [--draft] [--json]",
+    "                         List a skill's files: path, size and sha256",
     "  mindstone skill install <id> [--force] [--json]",
     "                         Approve a draft skill: promote it to installed",
     "  mindstone skill uninstall <id> [--json]",
@@ -1184,17 +1193,38 @@ async function runSkillCommand(argv: string[]): Promise<void> {
   }
 
   if (subcommand === "build") {
-    const result = buildMindStoneSkillDraft({
-      skillsDir,
-      fromBuiltin: optionValue(argv, "--from-builtin"),
+    // A skill with files (#403): read from a folder, through the one guard (core skills/code.ts).
+    const fromDir = optionValue(argv, "--from-dir");
+    if (fromDir === undefined && hasOption(argv, "--from-dir")) throw new Error("Usage: mindstone skill build --from-dir <folder> [--id ID] [--label TEXT] [--description TEXT] [--force]");
+    if (fromDir !== undefined && (optionValue(argv, "--from-builtin") !== undefined || optionValue(argv, "--skill-md") !== undefined)) {
+      throw new Error("--from-dir takes SKILL.md and the files from the folder: don't combine it with --from-builtin or --skill-md");
+    }
+    // The flags are applied inside readSkillSourceDir, so the admin API's text checks (in code.ts) see the final values.
+    const flags = {
       id: optionValue(argv, "--id"),
       label: optionValue(argv, "--label"),
       description: optionValue(argv, "--description"),
       goal: optionValue(argv, "--goal"),
-      whenToUse: optionValues(argv, "--when"),
-      outputs: optionValues(argv, "--output"),
-      safetyNotes: optionValues(argv, "--safety"),
-      skillMarkdown: optionValue(argv, "--skill-md"),
+      whenToUse: optionValues(argv, "--when").length ? optionValues(argv, "--when") : undefined,
+      outputs: optionValues(argv, "--output").length ? optionValues(argv, "--output") : undefined,
+      safetyNotes: optionValues(argv, "--safety").length ? optionValues(argv, "--safety") : undefined,
+    };
+    const overrides = Object.fromEntries(Object.entries(flags).filter(([, value]) => value !== undefined));
+    const source = fromDir !== undefined ? readSkillSourceDir(fromDir, { overrides }) : undefined;
+    if (source && !source.ok) throw new Error(`the skill folder was refused: ${source.error}`);
+    const meta = source?.ok ? source.meta : flags;
+    const result = buildMindStoneSkillDraft({
+      skillsDir,
+      fromBuiltin: optionValue(argv, "--from-builtin"),
+      id: meta.id,
+      label: meta.label,
+      description: meta.description,
+      goal: meta.goal,
+      whenToUse: meta.whenToUse ?? [],
+      outputs: meta.outputs ?? [],
+      safetyNotes: meta.safetyNotes ?? [],
+      skillMarkdown: source?.ok ? source.skillMarkdown : optionValue(argv, "--skill-md"),
+      ...(source?.ok ? { files: source.files, version: source.meta.version } : {}),
       force: hasOption(argv, "--force"),
       now: new Date().toISOString(),
     });
@@ -1204,7 +1234,26 @@ async function runSkillCommand(argv: string[]): Promise<void> {
       return;
     }
     output.write(`${gold("🔶")} Drafted skill ${bold(result.skillId)} at ${result.dir}\n`);
+    if (result.artifact.files?.length) {
+      output.write(`${dim(`  ${describeSkillFiles(result.artifact.files)}: review them at ${result.dir}/files before install (mindstone skill files ${result.skillId} --draft lists them)`)}\n`);
+    }
     output.write(`${dim(`  Draft is NOT active. Approve it with: mindstone skill install ${result.skillId}`)}\n`);
+    return;
+  }
+
+  if (subcommand === "files") {
+    const skillId = argv[4];
+    if (!skillId || skillId.startsWith("--")) throw new Error("Usage: mindstone skill files <skill-id> [--draft] [--json]");
+    const draft = hasOption(argv, "--draft");
+    const loaded = draft ? loadMindStoneSkillArtifact(skillDraftsDir(skillsDir), skillId, "draft") : loadMindStoneSkillArtifact(skillsDir, skillId, "installed");
+    if (!loaded.ok) throw new Error(loaded.error);
+    const files = loaded.skill.artifact.files ?? [];
+    if (json) {
+      output.write(`${JSON.stringify({ id: skillId, source: loaded.skill.source, dir: loaded.skill.dir, files }, null, 2)}\n`);
+      return;
+    }
+    output.write(`${gold("🔶")} ${bold(printable(skillId))} (${loaded.skill.source}): ${describeSkillFiles(files)}${files.length ? ` in ${loaded.skill.dir}/files` : ""}\n`);
+    for (const entry of files) output.write(`  ${entry.sha256}  ${String(entry.size).padStart(8)}  ${entry.path}\n`);
     return;
   }
 
@@ -1217,7 +1266,9 @@ async function runSkillCommand(argv: string[]): Promise<void> {
       output.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
     }
-    output.write(`${gold("🔶")} Installed skill ${bold(result.skillId)} at ${result.dir}\n`);
+    output.write(`${gold("🔶")} Installed skill ${bold(result.skillId)} at ${result.dir}${result.fileCount ? ` (${result.fileCount} file${result.fileCount === 1 ? "" : "s"}, ${result.fileBytes} bytes)` : ""}\n`);
+    // What was installed, file by file (#403): path, size and sha256.
+    for (const entry of result.files) output.write(`  ${entry.sha256}  ${String(entry.size).padStart(8)}  ${entry.path}\n`);
     return;
   }
 
@@ -1297,7 +1348,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     return;
   }
 
-  if (subcommand !== "integration-builder") throw new Error(`Unknown skill subcommand: ${subcommand} (expected list | build | install <id> | uninstall <id> | status | load <id> | integration-builder)`);
+  if (subcommand !== "integration-builder") throw new Error(`Unknown skill subcommand: ${subcommand} (expected list | build | files <id> | install <id> | uninstall <id> | status | load <id> | integration-builder)`);
 
   if (hasOption(argv, "--emit-skill-md")) {
     output.write(formatIntegrationBuilderSkillMarkdown());

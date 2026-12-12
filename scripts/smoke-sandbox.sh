@@ -16,6 +16,11 @@ set -euo pipefail
 # Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode, and a
 # regular user's live turn gets no tools at all (the memory tools are owner-only); the
 # guard refuses a session whose built-in names aren't exactly the sandbox's tools.
+# Skills with files (#403): the sandbox mounts the gateway's skill-files volume read-only at /skills
+# (bound here to a host folder the native gateway fills, MINDSTONE_SKILL_FILES_DIR). A skill installed
+# from the CLI and from the admin API is readable there, skill_load points at it, nothing in /skills can
+# be written (uid 1000 or root), scripts run through an interpreter but not directly, and an uninstall
+# takes the files away.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -25,17 +30,22 @@ GATEWAY_PORT="$((SMOKE_PORT_BASE + 52))"
 RELAY_PORT="$((SMOKE_PORT_BASE + 55))"
 PROJECT="msbxsmoke$$"
 COMPOSE_DIR="${TEMP_RUNTIME}/compose"
+# The skill-files volume, bound to a host folder the native gateway writes (#403). Not under TMPDIR: Docker
+# Desktop shares the home folder with its VM by default, but not always the temporary folder, and a bind of
+# a folder it doesn't share silently mounts an empty one. MINDSTONE_SMOKE_BIND_DIR picks another parent.
+SKILL_FILES_PARENT="$(mktemp -d "${MINDSTONE_SMOKE_BIND_DIR:-${HOME}}/.mindstone-sandbox-smoke.XXXXXX")"
+SKILL_FILES_HOST="$(cd "${SKILL_FILES_PARENT}" && pwd -P)/skill-files"
 STUB_PID=""
 GATEWAY_PID=""
 
 if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose); elif command -v docker-compose >/dev/null; then COMPOSE=(docker-compose); else echo "FAIL: Docker Compose is needed" >&2; exit 1; fi
-dc() { (cd "${COMPOSE_DIR}" && MINDSTONE_SANDBOX_WORKSPACE_SIZE=64m MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" RELAY_PORT="${RELAY_PORT}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f smoke.yml "$@"); }
+dc() { (cd "${COMPOSE_DIR}" && MINDSTONE_SANDBOX_WORKSPACE_SIZE=64m MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" RELAY_PORT="${RELAY_PORT}" SKILL_FILES_HOST="${SKILL_FILES_HOST}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f smoke.yml "$@"); }
 
 cleanup() {
   [[ -n "${GATEWAY_PID}" ]] && kill "${GATEWAY_PID}" 2>/dev/null || true
   [[ -n "${STUB_PID}" ]] && kill "${STUB_PID}" 2>/dev/null || true
   dc down -v --remove-orphans >/dev/null 2>&1 || true
-  [[ -n "${KEEP_SMOKE_RUNTIME:-}" ]] || rm -rf "${TEMP_RUNTIME}"
+  [[ -n "${KEEP_SMOKE_RUNTIME:-}" ]] || rm -rf "${TEMP_RUNTIME}" "${SKILL_FILES_PARENT}"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- gateway log tail ---" >&2; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 2>/dev/null || true; exit 1; }
@@ -59,10 +69,21 @@ services:
     command: ["node", "-e", "const net = require('net'); net.createServer((c) => { const u = net.connect(8080, 'sandbox'); c.pipe(u); u.pipe(c); c.on('close', () => u.destroy()); u.on('close', () => c.destroy()); c.on('error', () => u.destroy()); u.on('error', () => c.destroy()); }).listen(8080, '0.0.0.0');"]
     networks: [sandbox, relay]
     ports: ["127.0.0.1:\${RELAY_PORT}:8080"]
+  # The skill-files volume as a host folder the native gateway fills (#403): a bind with the same target, so it
+  # takes the volume's place, read-only as the stack mounts it. (A local volume bound to a host path doesn't
+  # work on Docker Desktop, whose daemon can't see the host's paths.)
+  sandbox:
+    volumes:
+      - type: bind
+        source: "\${SKILL_FILES_HOST}"
+        target: /skills
+        read_only: true
 networks:
   relay: {}
 YAML
-dc config --format json >"${TEMP_RUNTIME}/compose.json" || fail "docker compose config"
+mkdir -p "${SKILL_FILES_HOST}"
+# The stack's own definition, without the smoke's override (which binds /skills to a host folder).
+(cd "${COMPOSE_DIR}" && MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml config --format json) >"${TEMP_RUNTIME}/compose.json" || fail "docker compose config"
 node - "${TEMP_RUNTIME}/compose.json" sandbox/Dockerfile <<'NODE' || fail "the compose definition"
 const fs = require("fs");
 const c = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
@@ -84,7 +105,7 @@ else {
   if (s.environment && Object.keys(s.environment).some((k) => /TOKEN|KEY|SECRET|PASSWORD/i.test(k) && k !== "SANDBOX_TOKEN_FILE")) bad.push("sandbox gets a secret in its environment");
   if (s.env_file?.length) bad.push("sandbox reads an env file");
   const vols = (s.volumes ?? []).map((v) => `${v.source}:${v.target}:${v.read_only === true}`);
-  if (JSON.stringify(vols) !== JSON.stringify(["sandbox-token:/run/mindstone-sandbox:true"])) bad.push("sandbox mounts something else: " + JSON.stringify(vols));
+  if (JSON.stringify(vols) !== JSON.stringify(["sandbox-token:/run/mindstone-sandbox:true", "skill-files:/skills:true"])) bad.push("sandbox mounts something else, or something writable: " + JSON.stringify(vols));
   // Writable only in memory, with a fixed size: a command can't fill the disk the stack writes to.
   const tmpfs = s.tmpfs ?? [];
   if (!tmpfs.some((t) => /^\/workspace:size=\d+[kmg]?,/.test(t))) bad.push("/workspace is not a sized in-memory folder: " + JSON.stringify(tmpfs));
@@ -92,6 +113,15 @@ else {
   if (s.build?.dockerfile !== "sandbox/Dockerfile") bad.push("sandbox is not built from sandbox/Dockerfile");
 }
 if (c.networks?.sandbox?.internal !== true) bad.push("the sandbox network is not internal");
+// Skills' files (#403): the gateway writes the volume, the sandbox reads it, nothing else mounts it.
+const gw = c.services.gateway ?? {};
+const gwSkill = (gw.volumes ?? []).filter((v) => v.source === "skill-files");
+if (gwSkill.length !== 1 || gwSkill[0].target !== "/home/node/.mindstone-skill-files" || gwSkill[0].read_only === true) bad.push("the gateway does not write the skill-files volume at /home/node/.mindstone-skill-files: " + JSON.stringify(gwSkill));
+if (gw.environment?.MINDSTONE_SKILL_FILES_DIR !== "/home/node/.mindstone-skill-files") bad.push("the gateway is not told where to write skills' files: " + JSON.stringify(gw.environment?.MINDSTONE_SKILL_FILES_DIR));
+for (const [name, svc] of Object.entries(c.services)) {
+  if (name === "gateway" || name === "sandbox") continue;
+  if ((svc.volumes ?? []).some((v) => v.source === "skill-files")) bad.push(`${name} mounts the skill-files volume`);
+}
 if (!Object.keys(c.services.gateway?.networks ?? {}).includes("sandbox")) bad.push("the gateway is not on the sandbox network");
 for (const [name, svc] of Object.entries(c.services)) {
   for (const v of svc.volumes ?? []) if (String(v.source ?? "").includes("docker.sock") || String(v.target ?? "").includes("docker.sock")) bad.push(`${name} mounts the Docker socket`);
@@ -100,7 +130,7 @@ const dockerfile = fs.readFileSync(process.argv[3], "utf8");
 if (!/^FROM \S+@sha256:[0-9a-f]{64}\s*$/m.test(dockerfile)) bad.push("sandbox/Dockerfile's base image is not pinned by digest");
 if (!/^USER 1000:1000$/m.test(dockerfile)) bad.push("sandbox/Dockerfile does not end as uid 1000");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
-console.log("ok: compose: the sandbox is read-only, unprivileged, limited, alone on an internal network, mounts only its workspace and token; no service mounts the Docker socket; the image is pinned");
+console.log("ok: compose: the sandbox is read-only, unprivileged, limited, alone on an internal network, mounts only its token and skills' files (both read-only); only the gateway writes skills' files; no service mounts the Docker socket; the image is pinned");
 NODE
 
 # --- Start the sandbox (with its token) and the relay ---------------------------
@@ -127,8 +157,10 @@ if (i.Config.User !== "1000:1000") bad.push("user " + i.Config.User);
 const nets = Object.keys(i.NetworkSettings.Networks);
 if (JSON.stringify(nets) !== JSON.stringify([`${process.argv[3]}_sandbox`])) bad.push("networks " + JSON.stringify(nets));
 if ((i.Mounts ?? []).some((m) => String(m.Source).includes("docker.sock"))) bad.push("docker socket mounted");
+const skillsMount = (i.Mounts ?? []).filter((m) => m.Destination === "/skills");
+if (skillsMount.length !== 1 || skillsMount[0].RW !== false) bad.push("/skills is not mounted read-only: " + JSON.stringify(skillsMount));
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
-console.log("ok: the running sandbox: read-only root, no capabilities, no new privileges, limits, uid 1000, only its internal network");
+console.log("ok: the running sandbox: read-only root, no capabilities, no new privileges, limits, uid 1000, only its internal network, /skills read-only");
 NODE
 
 # --- The stub model and the gateway --------------------------------------------
@@ -201,7 +233,7 @@ set_config "${SANDBOX_ON}"
 # start_gateway TOKEN_FILE [URL]
 start_gateway() {
   [[ -n "${GATEWAY_PID}" ]] && { kill "${GATEWAY_PID}" 2>/dev/null || true; wait "${GATEWAY_PID}" 2>/dev/null || true; }
-  MINDSTONE_SANDBOX_TOKEN_FILE="$1" MINDSTONE_SANDBOX_URL="${2:-http://127.0.0.1:${RELAY_PORT}}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+  MINDSTONE_SKILL_FILES_DIR="${SKILL_FILES_HOST}" MINDSTONE_SANDBOX_TOKEN_FILE="$1" MINDSTONE_SANDBOX_URL="${2:-http://127.0.0.1:${RELAY_PORT}}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
   GATEWAY_PID=$!
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; sleep 0.5; done
   curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "the gateway did not start"
@@ -290,6 +322,71 @@ expect_in "SANDBOX-WRITE-MARK" "$(tool_result)" "read"
 [[ "$(turn files 'TOOL:edit:{"path":"notes/a.txt","edits":[{"oldText":"WRITE-MARK","newText":"EDITED-MARK"}]}')" == 200 ]] || fail "the edit turn"
 [[ "$(sandbox_exec "cat '${FOUND}'")" == "SANDBOX-EDITED-MARK" ]] || fail "edit should change the file in the sandbox: $(sandbox_exec "cat '${FOUND}'")"
 echo "ok: write, read and edit work on the sandbox's files, in the conversation's own folder, and leave nothing on the gateway"
+
+# --- Skills with files (#403) ---------------------------------------------------------
+# D3: a skill built from a folder with the CLI on the host and installed; the gateway publishes it within a tick.
+SKILL_SRC="${TEMP_RUNTIME}/dock-skill-src"
+mkdir -p "${SKILL_SRC}/files/references" "${SKILL_SRC}/files/scripts"
+printf '# Dock skill\nRead references/x.md, then run scripts/hello.py.\n' >"${SKILL_SRC}/SKILL.md"
+printf '{"id":"dock-cli","label":"Dock skill","description":"A skill with files, for the sandbox smoke"}\n' >"${SKILL_SRC}/skill.json"
+printf 'SKILL-FILE-MARK\n' >"${SKILL_SRC}/files/references/x.md"
+printf 'print("SKILL-SCRIPT-MARK")\n' >"${SKILL_SRC}/files/scripts/hello.py"
+printf '#!/bin/sh\necho DIRECT-RAN\n' >"${SKILL_SRC}/files/scripts/hello.sh"
+./scripts/mindstone skill build --from-dir "${SKILL_SRC}" >/dev/null || fail "building the skill from its folder"
+./scripts/mindstone skill install dock-cli >/dev/null || fail "installing the skill"
+for _ in $(seq 1 20); do [[ -f "${SKILL_FILES_HOST}/dock-cli/references/x.md" ]] && break; sleep 0.5; done
+[[ -f "${SKILL_FILES_HOST}/dock-cli/references/x.md" ]] || fail "the gateway did not publish the CLI-installed skill within 10 s: $(ls -la "${SKILL_FILES_HOST}" 2>&1)"
+[[ "$(turn skills 'TOOL:bash:{"command":"cat /skills/dock-cli/references/x.md; ls -la /skills/dock-cli"}')" == 200 ]] || fail "the skill-files bash turn"
+expect_in "SKILL-FILE-MARK" "$(tool_result)" "reading a skill's file in the sandbox"
+[[ "$(turn skills 'TOOL:read:{"path":"/skills/dock-cli/SKILL.md"}')" == 200 ]] || fail "the skill-files read turn"
+expect_in "Read references/x.md" "$(tool_result)" "reading the skill's SKILL.md in the sandbox"
+[[ "$(turn skills 'TOOL:skill_load:{"id":"dock-cli"}')" == 200 ]] || fail "the skill_load turn"
+expect_in "in the sandbox, read-only, at /skills/dock-cli/" "$(tool_result)" "skill_load points at the skill's files"
+echo "ok: a skill installed from the CLI is readable at /skills/<id>/ in the sandbox, and skill_load points there"
+# D4: nothing under /skills can be written, as uid 1000 (the files' owner on the volume) or as root.
+HASH_BEFORE="$(cd "${SKILL_FILES_HOST}" && find . -type f -exec shasum -a 256 {} + | sort | shasum -a 256)"
+[[ "$(turn skills 'TOOL:write:{"path":"/skills/dock-cli/new.txt","content":"NOPE"}')" == 200 ]] || fail "the write-to-skills turn"
+expect_in "read-only file system" "$(tool_result | tr 'A-Z' 'a-z')" "write under /skills"
+[[ "$(turn skills 'TOOL:edit:{"path":"/skills/dock-cli/references/x.md","edits":[{"oldText":"SKILL-FILE-MARK","newText":"EDITED"}]}')" == 200 ]] || fail "the edit-in-skills turn"
+R="$(tool_result | tr 'A-Z' 'a-z')"
+[[ "${R}" == *"read-only file system"* || "${R}" == *"erofs"* || "${R}" == *"403"* ]] || fail "edit under /skills should fail read-only: ${R:0:300}"
+[[ "$(turn skills 'TOOL:bash:{"command":"cd /skills/dock-cli; touch new 2>&1; echo x >> references/x.md 2>&1; rm references/x.md 2>&1; chmod 777 references/x.md 2>&1; mv references/x.md y 2>&1; ln -s /etc/passwd p 2>&1; mkdir /skills/new 2>&1; echo DONE"}')" == 200 ]] || fail "the bash write-attempts turn"
+R="$(tool_result)"
+expect_in "DONE" "${R}" "control: the write attempts all ran"
+[[ "$(grep -c 'Read-only file system' <<<"${R}")" -ge 7 ]] || fail "every write attempt under /skills should say Read-only file system: ${R:0:800}"
+docker exec -u 0 "${SANDBOX_ID}" sh -c 'touch /skills/dock-cli/root-was-here' 2>/dev/null && fail "root in the sandbox could write under /skills"
+HASH_AFTER="$(cd "${SKILL_FILES_HOST}" && find . -type f -exec shasum -a 256 {} + | sort | shasum -a 256)"
+[[ "${HASH_BEFORE}" == "${HASH_AFTER}" ]] || fail "the skill's files changed on the host after the write attempts"
+[[ "$(cat "${SKILL_FILES_HOST}/dock-cli/references/x.md")" == "SKILL-FILE-MARK" ]] || fail "the skill's file changed"
+echo "ok: write, edit, touch, append, rm, chmod, mv, ln and mkdir under /skills fail read-only, as uid 1000 and as root; the host's copy is unchanged"
+# D5: scripts run through their interpreter, never directly (no exec bit).
+[[ "$(turn skills 'TOOL:bash:{"command":"python3 /skills/dock-cli/scripts/hello.py; /skills/dock-cli/scripts/hello.sh; echo EXIT=$?"}')" == 200 ]] || fail "the scripts turn"
+R="$(tool_result)"
+expect_in "SKILL-SCRIPT-MARK" "${R}" "running a skill's script with python3"
+expect_in "Permission denied" "${R}" "running a skill's script directly"
+expect_out "DIRECT-RAN" "${R}" "running a skill's script directly"
+echo "ok: a skill's script runs with its interpreter, and not directly"
+# D6: uninstalled on the host, gone from /skills within a tick.
+./scripts/mindstone skill uninstall dock-cli >/dev/null || fail "uninstalling the skill"
+for _ in $(seq 1 20); do [[ ! -e "${SKILL_FILES_HOST}/dock-cli" ]] && break; sleep 0.5; done
+[[ -z "$(docker exec -u 1000 "${SANDBOX_ID}" ls /skills)" ]] || fail "an uninstalled skill is still in /skills: $(docker exec -u 1000 "${SANDBOX_ID}" ls -la /skills)"
+echo "ok: an uninstalled skill leaves /skills"
+# D3b and D6 through the admin API (it needs gateway auth and an admin credential): install, read, uninstall.
+export SANDBOX_SMOKE_TOKEN="sandbox-smoke-service-token-0123456789" SANDBOX_SMOKE_ADMIN_TOKEN="sandbox-smoke-admin-token-0123456789"
+node -e 'const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json"; const c = JSON.parse(fs.readFileSync(p, "utf8")); c.gateway.auth = { mode: "token", tokenEnv: "SANDBOX_SMOKE_TOKEN" }; c.gateway.admin = { tokenEnv: "SANDBOX_SMOKE_ADMIN_TOKEN" }; fs.writeFileSync(p, JSON.stringify(c, null, 2));'
+start_gateway "${TOKEN_FILE}"
+API=(-H "Authorization: Bearer ${SANDBOX_SMOKE_TOKEN}" -H "x-mindstone-admin-token: ${SANDBOX_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
+api() { curl -s -o "${TEMP_RUNTIME}/api.json" -w '%{http_code}' -X "$1" "${API[@]}" ${3:+-d "$3"} "http://127.0.0.1:${GATEWAY_PORT}$2"; }
+[[ "$(api POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" == 200 ]] || fail "granting advanced settings: $(cat "${TEMP_RUNTIME}/api.json")"
+API_DRAFT="{\"id\":\"dock-api\",\"label\":\"Dock API\",\"description\":\"From the admin API\",\"instructions\":\"Read references/y.md.\",\"files\":[{\"path\":\"references/y.md\",\"contentBase64\":\"$(printf 'API-SKILL-MARK' | base64 | tr -d '\n')\"}]}"
+[[ "$(api POST /admin/skills/drafts "${API_DRAFT}")" == 200 ]] || fail "the API draft: $(cat "${TEMP_RUNTIME}/api.json")"
+[[ "$(api POST /admin/skills/dock-api/install '{}')" == 200 ]] || fail "the API install: $(cat "${TEMP_RUNTIME}/api.json")"
+[[ "$(docker exec -u 1000 "${SANDBOX_ID}" cat /skills/dock-api/references/y.md)" == "API-SKILL-MARK" ]] || fail "a skill installed through the admin API is not readable in the sandbox when the answer arrives"
+[[ "$(api DELETE /admin/skills/dock-api)" == 200 ]] || fail "the API uninstall: $(cat "${TEMP_RUNTIME}/api.json")"
+[[ -z "$(docker exec -u 1000 "${SANDBOX_ID}" ls /skills)" ]] || fail "a skill uninstalled through the admin API is still in /skills"
+set_config "${SANDBOX_ON}"
+start_gateway "${TOKEN_FILE}"
+echo "ok: a skill installed through the admin API is in /skills when the answer arrives, and leaves it on uninstall"
 
 # A delegated child (#177, #304) works in its parent conversation's folder: it reads the file the parent
 # wrote. Self-delegation is offered when routing.delegation.agents names the agent.

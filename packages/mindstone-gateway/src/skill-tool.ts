@@ -14,6 +14,7 @@ import {
   skillsLoadOnDemand,
   type MemoryToolDefinition,
   type MindStoneConfig,
+  type SkillLoadFilesAccess,
 } from "@mindstone-agent/core";
 
 export type SkillLoadTurn = {
@@ -23,6 +24,8 @@ export type SkillLoadTurn = {
   skillsDir: string;
   /** The turn's skill list (the persona's or a workflow step's); absent: every installed skill. */
   only?: string[];
+  /** Where this turn may read skills' files (#403): the sandbox's /skills, and which versions are there. */
+  files?: SkillLoadFilesAccess;
 };
 
 /** Whether this turn's skills block is the catalog (and so whether it may be offered skill_load). */
@@ -35,5 +38,5 @@ export function skillLoadToolsForTurn(turn: SkillLoadTurn): MemoryToolDefinition
   if (!skillsCatalogForTurn(turn)) return [];
   // Nothing to load: no tool (a turn with no tools is told so, #290).
   if (resolveTurnMindStoneSkills(turn.skillsDir, turn.only).skills.length === 0) return [];
-  return [createSkillLoadTool({ skillsDir: turn.skillsDir, only: turn.only })];
+  return [createSkillLoadTool({ skillsDir: turn.skillsDir, only: turn.only, files: turn.files })];
 }

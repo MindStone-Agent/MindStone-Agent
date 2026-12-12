@@ -129,7 +129,10 @@ What `skill_load` enforces, whatever the model asks for:
   refusal names the ids the turn can load. An id that is not a skill id
   (lowercase letters, digits and hyphens) is refused before anything is read.
 - **Size.** At most 40,000 characters of a skill's text come back; past that it
-  is cut, with a line that says so.
+  is cut, with a line that says so. For a skill with files whose files the
+  sandbox has, the cut line names the line of `SKILL.md` to read on from:
+  `[cut at line L of SKILL.md: read /skills/<id>/SKILL.md from line L (read's
+  offset) for the rest]` (see [Skills with files](#skills-with-files)).
 - **What it can't take back.** A skill's text the agent loaded is a tool result
   in that conversation's history, and it stays there on later turns (until the
   conversation is compacted or pruned), even after the skill is disabled,
@@ -196,9 +199,12 @@ skill list: a persona with one loads only those.
 ## Artifact layout
 
 ```text
-<dataDir>/skills/<id>/skill.json + SKILL.md          # installed (approved)
-<dataDir>/skills/drafts/<id>/skill.json + SKILL.md   # drafts awaiting approval
+<dataDir>/skills/<id>/skill.json + SKILL.md [+ files/]          # installed (approved)
+<dataDir>/skills/drafts/<id>/skill.json + SKILL.md [+ files/]   # drafts awaiting approval
 ```
+
+`files/` is optional: a skill's references and scripts (#403). See
+[Skills with files](#skills-with-files).
 
 `skill.json` (stable schema — the same shape as the built-in
 `MindStoneSkillDefinition`, plus provenance):
@@ -219,6 +225,182 @@ skill list: a persona with one loads only those.
 
 `SKILL.md` is the loadable prompt surface (`mindstone skill load <id>` prints it).
 
+A skill with files also has a `files` list in `skill.json`, which MindStone
+writes when it reads the files: each file's path, size and sha256, sorted by
+path. Absent (or `[]`) means a text-only skill, exactly as before.
+
+```json
+"files": [
+  { "path": "references/checklist.md", "size": 12034, "sha256": "<64 lowercase hex>" },
+  { "path": "scripts/check_receipt.py", "size": 4410, "sha256": "..." }
+]
+```
+
+## Skills with files
+
+A skill can carry files: reference documents, scripts and small data files
+(#403, slice 1). They sit in the skill's `files/` folder, beside `skill.json`
+and `SKILL.md`, and the agent reads them, read-only, in its sandbox at
+`/skills/<id>/`. A text-only skill is unchanged.
+
+**What the sandbox sees.** `/skills/<id>/` holds a copy of the skill's
+`SKILL.md` and the contents of `files/`, one level up. So a `references/x.md`
+that `SKILL.md` names is at `/skills/<id>/references/x.md`, and paths in a
+skill's instructions are relative to `/skills/<id>/`. For that reason a file
+named `SKILL.md` or `skill.json` at the top of `files/` is refused (in any
+case); one in a subfolder is fine.
+
+**The limits**, and why:
+
+| Limit | Value | Why |
+|---|---|---|
+| Files | 200 | A references-and-scripts skill has tens. It keeps the manifest small, and `skill.json` is read for every skill on every turn. |
+| One file | 2 MiB | Text, scripts and small data. Anything bigger belongs in an MCP service or a package index. |
+| All files | 8 MiB | Fits one admin API request as base64. The gateway keeps two or three copies (draft, installed, the sandbox's). |
+| Admin API request with files | 12 MiB | 8 MiB of files as base64 is about 10.7 MiB, plus the JSON around it. |
+| Depth | 8 parts, the file name included | Real trees are two or three deep. It bounds the walk. |
+| One part of a path | ASCII letters, digits and `_ . + -`; starts with a letter, digit or `_`; doesn't end in a dot; at most 100 bytes | No `.`, `..` or hidden files, no name that reads as an option (`-rf`), no spaces, backslashes or control characters, and no two names that look alike or differ only in Unicode form. |
+| A whole path | at most 240 bytes, `/` between parts, no empty part | Stays well inside the system's path limit under `/skills/<id>/`. No leading or trailing `/`, no `//`. |
+| Clashes | refused | Two paths that are the same once case is ignored (`A.md`, `a.md`): one would overwrite the other on a disk that ignores case. A path that is also a folder of another (`a` and `a/b`). |
+| `SKILL.md` from `--from-dir` | 200,000 characters | It is read on every load. The admin API keeps its own limit (below). |
+
+**What is refused, on every way in.** Besides the limits: a link of any kind
+(a linked file, a linked folder, a `files/` folder that is a link), a hard link
+(a file with another name elsewhere), and anything that isn't a regular file or
+a folder (a FIFO, a socket, a device). What holds while the files are read: the
+`files/` folder is opened without following a link; every folder below it is
+held open from before it is listed until every file is read, and must be the
+folder its parent's listing showed; every entry is looked at without following
+it; and each file is read through one open handle, opened without following a
+link, that must be the very file the listing showed, so the bytes checked are
+the bytes installed. On Linux (the gateway's container) entries are named
+through the open folder itself, so a folder replaced after it was opened is
+never followed; on every platform the read ends by checking that each folder's
+path still leads to the folder that was opened, and refuses the whole set if
+one doesn't. The total size is checked while reading, so no more than the
+limit is ever held. Installing a draft
+reads its files again: a file changed, added, removed or swapped for a link
+since the draft was built is refused (`invalid_files`), and the installed skill
+is left as it was. An install writes the whole skill (files, `SKILL.md`,
+`skill.json`) into a new folder beside the installed one and only then swaps it
+in, so a failure part-way also leaves the installed skill as it was. One module (`packages/mindstone-core/src/skills/code.ts`)
+holds every check on a skill's files, and every path that reads, keeps or
+serves them calls it, never a copy of its rules: the CLI's `--from-dir`, the
+admin API's upload, a draft's build, an install, the installed-skill writer,
+the loader's manifest check, the sandbox's copy (the `/skills` mount source),
+chat proposals and packs. `npm run smoke:skill-files` (F6) fails, naming the
+path, when one of them stops calling it or a new path handles skill files
+itself. It reads the code with the TypeScript parser and denies by default:
+any path to a folder named `files` anywhere else in the packages, and any use
+of `code.ts`'s folder name or readers, fails until it goes through `code.ts`
+or gets an allow-list entry in the smoke with the reason; a renamed import of
+any `code.ts` internal always fails. What it can't see: a folder name built at
+run time (from pieces, the config or input) and code outside
+`packages/*/src`.
+
+**From the CLI.** `mindstone skill build --from-dir <folder> [--id X]
+[--label ...] [--description ...] [--force]` drafts a skill from a folder, in
+one of two layouts:
+
+- MindStone's: `SKILL.md`, an optional `skill.json` (`label`, `description`,
+  `goal`, `whenToUse`, `outputs`, `safetyNotes`, `version`), and a `files/`
+  folder. Anything else at the top is refused ("put references under files/").
+  A `files` list in your `skill.json` must match the files exactly, or the build
+  is refused.
+- Claude-style (no `files/` folder): `SKILL.md` with a YAML header, and
+  everything beside it (`references/`, `scripts/`, `assets/`, `LICENSE.txt`)
+  is the skill's files, at the same paths. The header's `name` is the id and
+  its `description` the description (plain, quoted or `>`/`|` values; other
+  keys are ignored); the label is the first `# Heading`, or the name. A hidden
+  file such as `.DS_Store` is refused like any other: remove it first.
+
+Flags win over `skill.json`, which wins over the header. The label, the
+description, the other fields and `SKILL.md` get the same text checks as the
+admin API: one-line label and description, and no control, hidden or direction
+characters (`SKILL.md` up to 200,000 characters). The folder itself may be a
+link (it is resolved once); below it the rules above apply, and `SKILL.md` and
+`skill.json` must be regular files, not links. The build prints the file count and bytes,
+and where to review them before install: `mindstone skill files <id> --draft`
+lists each file's path, size and sha256, and the files are in the draft's
+`files/` folder. `mindstone skill install <id>` then installs it (and prints the
+count). `mindstone skill list --json` carries `fileCount` and `fileBytes`.
+
+On the Docker stack the CLI runs in the gateway container, so copy the folder
+in first:
+
+```bash
+docker compose cp ./my-skill gateway:/tmp/my-skill
+docker compose exec gateway ./scripts/mindstone skill build --from-dir /tmp/my-skill
+docker compose exec gateway ./scripts/mindstone skill install my-skill
+```
+
+`docker compose cp` keeps links as links, and the build refuses them. The
+sandbox gets the files within about 3 seconds of a CLI install.
+
+**From the admin API.** `POST /admin/skills/drafts` takes
+`files: [{ "path": "...", "contentBase64": "...", "sha256": "..." }]`
+(`sha256` optional; when given it must match). The base64 must be canonical
+(it must decode and encode back to the same text). With `files`, the request
+may be up to 12 MiB; without it, the admin API's 256 KB still applies. A draft
+built from scratch without `files` over a skill that has them keeps them (the
+Console's Edit sends every field from scratch); `files: []` removes them.
+`instructions` stay at most 16,000 characters through the API, so a longer
+`SKILL.md` comes in with `--from-dir` (up to 200,000). See [API_REFERENCE.md](../gateway/API_REFERENCE.md) for the
+answers and error codes.
+
+**Running scripts.** The files have no exec bit and `/skills` is read-only,
+so the agent runs a script through its interpreter
+(`python3 /skills/<id>/scripts/x.py`, `bash /skills/<id>/scripts/x.sh`,
+`node ...`) and writes any output in its working folder. `skill_load` tells
+it so.
+
+**What the agent is told.** `skill_load` returns a skill with files with a
+note at the very top, before its text, so the 40,000-character cut can never
+remove it: where the files are (`/skills/<id>/`), how many, and their paths (up
+to 30; past that, the top-level folders with counts). When the text is cut, the
+cut line names the line of `SKILL.md` to read on from, and the agent pages the
+rest with `read`. The note is given only on an owner's turn in sandbox mode
+whose sandbox tools include `read` or `bash`, and only for the version the
+sandbox has right now. On any other turn, or before the sandbox has a new
+version, the note says the skill has files that only the sandbox has, so the
+agent doesn't look for them. The full form of the prompt (no `skill_load`)
+gets that same note. The sandbox tools themselves say that installed skills'
+files are under `/skills`.
+
+**Native installs.** With no sandbox service (the native gateway, or the
+stack with `sandbox.enabled` off) the files are still checked and stored with
+the skill, but nothing is copied for the agent, and `skill_load` says the files
+aren't available. `mindstone doctor`'s `skills.files` check warns when an
+installed skill has files and they can't reach the agent, and fails when the
+gateway won't manage the folder it was given. Running your own sandbox
+container is possible (set `MINDSTONE_SKILL_FILES_DIR` on the gateway to a
+folder only it writes, and mount that folder read-only at `/skills` in the
+sandbox) but it is not the supported setup.
+
+**Chat proposals and packs.** An approved chat proposal can't replace a skill
+that has files, with or without force (`409`, `skill_has_files`): the proposal
+carries text only. Replace it from the CLI or the admin API. Packs can't carry
+skill files yet: a pack with a skill's `files/` folder, or a `files` list in a
+packed `skill.json`, is refused, and so is a pack that would replace an
+installed skill that has files. Defaults and built-in personas never replace an
+installed skill.
+
+**What slice 1 doesn't do.**
+
+- The Console's Skills page doesn't upload or show files yet; the admin API
+  shows the manifest (`GET /admin/skills/<id>`) but not the files' contents.
+  Review them in the draft's folder on the gateway host before installing.
+- **The rule until #396:** the `skill-files` volume is mounted only into the
+  owner's sandbox, never into a User's sandbox or a second agent's. Today every
+  owner turn in sandbox mode sees every enabled installed skill's files in
+  `/skills`, whatever the active persona's skill list says. That is acceptable
+  only because the sandbox is the owner's alone (see [SANDBOX.md](SANDBOX.md)).
+  Per-agent sandboxes, where an agent sees only the skills it may use and a
+  User's private skill never reaches another agent, come with #396.
+- `POST /admin/skills/<id>/install` answers with the installed files' paths,
+  sizes and sha256, and `mindstone skill install` prints them; the Console
+  doesn't show them yet (slice 2a).
+- Packs can't carry files.
 ## Draft → install approval path
 
 - `mindstone skill build --id X --label ... --description ... [--when ...]
@@ -233,9 +415,11 @@ skill list: a persona with one loads only those.
 
 ## Uninstalling a skill
 
-Uninstalling deletes the skill's installed folder, `<skills dir>/<id>`. The
-skill is out of the owner's prompt from the next turn, and the Skills list no
-longer shows it as installed.
+Uninstalling deletes the skill's installed folder, `<skills dir>/<id>`, its
+files included. The skill is out of the owner's prompt from the next turn, and
+the Skills list no longer shows it as installed. A skill with files also leaves
+the sandbox's `/skills`: at once from the admin API, within about 3 seconds
+from the CLI.
 
 - Admin API: `DELETE /admin/skills/<id>`. It needs no advanced-settings
   permission (installing a skill does; taking one out of the prompt does
@@ -296,6 +480,8 @@ once installed, so only installed skills can be disabled.
 - Uninstalling a disabled skill takes it off the list; a fresh install of that
   id starts enabled. Replacing a disabled skill with a new version keeps it
   disabled until an admin enables it.
+- A disabled skill's files leave the sandbox's `/skills`, and come back when it
+  is enabled (at once from the admin API).
 
 **Personas and workflows that list it** keep their lists and say so: the
 turn's transcript entry records `personaComponents.skillsDisabled` with a note,
@@ -313,9 +499,11 @@ disabled skill is allowed (it is installed).
   (`installed` / `builtin` / `draft` / `missing` / `disabled`).
 - `mindstone skill load <id> [--json]` — resolution order: installed → draft →
   built-in (an installed artifact shadows a draft of the same id).
+- `mindstone skill files <id> [--draft] [--json]`: a skill's files, the path,
+  size and sha256 of each.
 - `mindstone doctor` includes a `skills.catalog` check and, once a skill is
-  installed, `skills.promptBudget` and `skills.loadOnDemand`; `mindstone status`
-  reports skill counts.
+  installed, `skills.promptBudget` and `skills.loadOnDemand`; once a skill with
+  files is installed, `skills.files`; `mindstone status` reports skill counts.
 
 Persona packages reference skills by id in `skills.json`
 ([PERSONAS.md](PERSONAS.md)). While a persona is active, only its listed
@@ -342,6 +530,14 @@ gateway, with the prompt the mock provider receives) and `npm run smoke:skill`
 Disable and enable: `npm run smoke:skill-disable` (the admin API on a running
 gateway, with the prompt the mock provider receives, a persona, a workflow step,
 the Pi adapter's prompt section and the persona catalog). No model is run.
+
+Skills with files: `npm run smoke:skill-files` (no Docker: the CLI's
+`--from-dir` in both layouts, install and uninstall, every refusal, the
+sandbox's copy, the admin API on a running gateway, and `skill_load`'s note and
+cut line), `npm run smoke:skill-files-mutation` (each guard broken in turn; the
+smoke must fail on the check named for it), and `npm run smoke:sandbox` (needs
+Docker with Compose: the read-only mount, reading and running the files from the
+agent's tools, and every write refused). No model is run.
 
 Implemented + smoke-tested (`npm run smoke:skill`, 2026-07-02): artifact schema
 round-trip, draft/install approval path with refusal-without---force, built-in

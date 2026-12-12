@@ -5,6 +5,7 @@ import type { ConnectorOutboundMessage } from "./connector.js";
 import { ApprovalStore, sanitizeMemoryProposalPath, summaryText, type ProposedAction } from "./approval.js";
 import { ConnectorDeliveryQueue } from "./queue.js";
 import { composeMindStoneSkillDraft, validateSkillId, writeInstalledMindStoneSkill } from "../skills/artifacts.js";
+import { installedSkillHasFiles } from "../skills/code.js";
 import { PersonaExistsError, writeProposedPersona } from "../persona/create.js";
 import { addPersonaComponentId, checkPersonaComponents, PersonaComposeError, writePrivateKnowledgebase } from "../persona/compose.js";
 import { isRealDirectory, personaKnowledgebasesDir } from "../persona/components.js";
@@ -36,7 +37,7 @@ export class ApprovalActionError extends Error {
       | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
       | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing"
-      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed",
+      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed" | "skill_has_files",
     readonly status: number,
     /** For callers outside this host (the Console): the same refusal without host paths or CLI hints. */
     readonly publicMessage: string = message,
@@ -422,6 +423,15 @@ export function approveProposedAction(
       throw new ApprovalActionError(
         `skill "${skill.id}" already exists, and a persona's new skill can't replace one; reject this card, or ask the agent to list the existing skill instead`,
         "skill_exists",
+        409,
+      );
+    }
+    // A skill with files (#403) is never replaced by a chat proposal, force or not: the proposal carries text
+    // only, and pairing an agent's new text with files an admin approved is not what either approved.
+    if (installedSkillHasFiles(options.skillsDir, skill.id)) {
+      throw new ApprovalActionError(
+        `skill "${skill.id}" is installed with files, and a chat proposal can't replace it; replace it from the CLI or the admin API`,
+        "skill_has_files",
         409,
       );
     }

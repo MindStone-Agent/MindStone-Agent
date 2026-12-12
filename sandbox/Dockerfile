@@ -12,9 +12,10 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 # uid/gid 1000 (the image's `node` user, renamed): the gateway image's node user owns the shared
-# token volume with the same ids, so the token file can stay 600.
+# token volume with the same ids, so the token file can stay 600. /skills is where installed skills'
+# files are mounted read-only (#403): an explicit mount point on the read-only root.
 RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
-  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox \
+  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills \
   && chown 1000:1000 /workspace /run/mindstone-sandbox
 
 COPY sandbox/server.mjs /opt/mindstone-sandbox/server.mjs
