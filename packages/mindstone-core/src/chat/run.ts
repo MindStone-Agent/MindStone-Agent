@@ -64,7 +64,7 @@ import {
   type TranscriptEntry,
   type TranscriptSource,
 } from "../transcript/index.js";
-import { applyActionProposalDiscipline, lastPersonaProposalFeedback } from "../channels/approval.js";
+import { applyActionProposalDiscipline, lastPersonaProposalFeedback, lastSkillProposalFeedback } from "../channels/approval.js";
 import { skillsDirFromConfig } from "../skills/artifacts.js";
 
 export type MindStoneRunnerStreamTranscriptOptions = {
@@ -601,13 +601,14 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: input.source?.channel,
       sourceSubstrate: input.source?.substrate,
       messageText: [...entries].reverse().find((entry) => entry.role === "user")?.text,
     },
   });
-  // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
+  // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona > config rules/active.
   const personaResolution = input.route?.personaId
     ? loadRoutePersonaContextById({
         config: input.config,
@@ -622,6 +623,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : resolveRoutePersonaContext({
         config: input.config,
+        agentId: input.agentId,
         sessionKey: input.sessionKey,
         sourceChannel: input.source?.channel,
         sourceSubstrate: input.source?.substrate,
@@ -714,7 +716,8 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         },
         // Installed skills, and how to propose one (#104): the owner's turns only. In full: a CLI chat runs no
         // gateway tools, so it has no skill_load to load a catalog's skills with (#342 item 5).
-        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false },
+        // What happened to the skill proposal in the agent's last reply (#448), as on the gateway.
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false, lastProposalFeedback: ownerContext ? lastSkillProposalFeedback(entries) : undefined },
         signal: input.signal,
         // With classification on, the Pi provider's last check on the model it actually resolved.
         metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,
