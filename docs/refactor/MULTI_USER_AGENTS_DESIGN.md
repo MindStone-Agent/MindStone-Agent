@@ -1735,20 +1735,20 @@ Sub-question: how is a workspace kept and capped (8.5)? The options are tmpfs, l
 | B. Users may pick their own agents' model from an Admin allowlist | Users choose speed or depth themselves, within the Admin's bounds. |
 | C. Any configured model, chosen by anyone | Least control. |
 
-**Decided 2026-12-08 (Clint): the Admin sets the allowlist; the User chooses the model at agent
+**Decided 2026-12-08 (project lead): the Admin sets the allowlist; the User chooses the model at agent
 creation; it is locked to the agent after that.** None of A to C above as written: the Admin
 decides which models are available, the User picks from them when creating an agent, and the agent
 keeps that model. The gateway enforces the agent's model and the allowlist on every turn.
 
 **Q21. Can an Admin change a locked agent's model, for example when a model is retired? (#417)**
-*Decided 2026-12-08 (Clint): A.*
+*Decided 2026-12-08 (project lead): A.*
 
 | Option | Effect |
 |---|---|
 | A. Admin-only override, audited, with the smaller-window warning; plus a defined fallback when an allowlisted model is removed (agents on it are flagged, keep working until the model is actually unavailable, then the Admin picks a replacement per agent) | Keeps agents usable through model retirements, under the Admin's control. |
 | B. No override: a retired model's agents stop, and the User creates a new agent | Simplest rule, but Users lose their agent's history and memory continuity on every retirement. |
 
-**Decided 2026-12-08 (Clint): A.** The Admin can change a locked agent's model: Admin-only, audited,
+**Decided 2026-12-08 (project lead): A.** The Admin can change a locked agent's model: Admin-only, audited,
 with the smaller-window warning to the agent's Owner, and the retirement flow above. In one line: the
 Admin sets the available models; the User picks one at agent creation; it is locked to the agent;
 only the Admin can change it later, with an audit entry and a warning.
@@ -1763,7 +1763,7 @@ Recall switch, and #391 closes when that part merges.
 | A. Yes, as a small separate Console change for today's single-agent installs | Users see the agent's real name now. The multi-user work reuses it. |
 | B. No, wait for the picker in issue 3 | One change instead of two, but the "MindStone" label stays until then. |
 
-**Decided 2026-12-08 (Clint): A,** because it is user-visible today, small, and reuses
+**Decided 2026-12-08 (project lead): A,** because it is user-visible today, small, and reuses
 the names source the model menu already has.
 
 ### Decided 2026-12-12: the project manager's rulings on #395's plan
