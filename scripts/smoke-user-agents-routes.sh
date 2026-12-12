@@ -47,7 +47,8 @@ fi
 cleanup() {
   for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
   # SMOKE_KEEP=1: the runtime and logs are kept, for a failure to be read.
-  if [[ "${SMOKE_KEEP:-}" == "1" ]]; then echo "kept: ${TEMP_RUNTIME}" >&2; else rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}"; fi
+  # A check that failed half way can leave a folder it made read-only (GR4b, GR6c, GR12a): writable again first, so it goes.
+  if [[ "${SMOKE_KEEP:-}" == "1" ]]; then echo "kept: ${TEMP_RUNTIME}" >&2; else chmod -R u+w "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}" 2>/dev/null || true; rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}"; fi
 }
 trap cleanup EXIT
 
