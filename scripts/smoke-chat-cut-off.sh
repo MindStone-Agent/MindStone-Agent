@@ -54,9 +54,9 @@ PY
 
 # The stub provider. With no tool result in the request it writes a line and calls the read tool. With one,
 # it is the turn's last model call: it answers 500, or (flag "plain") a finished answer. With flag
-# "failOnce" its first answer is the 500 and the retry (a call of its own) answers: an earlier model call of
-# the turn failed and the last one finished. With flag "hold" its first call never answers, so the turn can be
-# stopped from another surface before it wrote anything.
+# "failOnce" the call after the tool answers the 500 once and its retry (a call of its own) answers, so an
+# earlier model call of the turn failed and the last one finished. With flag "hold" its first call never
+# answers, so the turn can be stopped from another surface before it wrote anything.
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" WORK="${WORK}" node -e '
 const fs = require("fs");
 const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
@@ -78,10 +78,10 @@ require("http").createServer((req, res) => {
     if (!afterTool && flag("hold")) return;
     // The last model call of the turn, after the tool ran: the provider is down (for one attempt, with "failOnce").
     if (afterTool && flag("failOnce") && !flag("failed-once")) { fs.writeFileSync(process.env.STUB_FLAGS + "/failed-once", "1"); res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
-    if (afterTool && !flag("plain")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
+    if (afterTool && !flag("plain") && !flag("failOnce")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(chunk({ role: "assistant", content: "" }, null));
-    if (flag("plain")) { await say(ANSWER, 6, 10); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    if (flag("plain") || (afterTool && flag("failOnce"))) { await say(ANSWER, 6, 10); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     await say(FIRST + "\n", 5, 10);
     res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null));
     res.write(chunk({}, "tool_calls"));
@@ -193,16 +193,17 @@ rm "${STUB_FLAGS}/plain"
 
 # 6. Control: one model call of the turn failed and the last one finished. That turn is a finished turn: its
 # answer is not cut off (only the *last* call decides), and the failure of an earlier one doesn't leak in.
-touch "${STUB_FLAGS}/plain" "${STUB_FLAGS}/failOnce"
+touch "${STUB_FLAGS}/failOnce"
+after_tool_before="$(grep -c '"afterTool":true' "${STUB_LOG}" || true)"
 [[ "$(plain ok-retry-json conv-ok-retry-json "What does the note say?")" == "200" ]] || fail "a turn whose earlier model call failed was answered $(status_of ok-retry-json): $(head -c 300 "${OUT}/ok-retry-json.json")"
 rm "${STUB_FLAGS}/failOnce"
 check ok-retry-json '
 if (r.choices?.[0]?.finish_reason !== "stop") bad.push("a turn whose last model call finished is finish_reason " + JSON.stringify(r.choices?.[0]?.finish_reason));
 if (r.mindstone?.cutOff !== undefined) bad.push("a turn whose last model call finished says it was cut off: " + JSON.stringify(r.mindstone?.cutOff));
-if (r.choices?.[0]?.message?.content !== "The note says hello.") bad.push("the content is " + JSON.stringify(r.choices?.[0]?.message?.content));
+if (!String(r.choices?.[0]?.message?.content ?? "").endsWith("The note says hello.")) bad.push("the content is " + JSON.stringify(r.choices?.[0]?.message?.content));
 ' || fail "a turn whose earlier model call failed and whose last one finished is answered as a cut-off turn"
-[[ "$(grep -c '"afterTool":true' "${STUB_LOG}")" -ge 2 ]] || fail "the stub never saw the failed attempt and its retry: the earlier call did not fail"
-rm "${STUB_FLAGS}/plain"
+[[ -f "${STUB_FLAGS}/failed-once" ]] || fail "the earlier call of the retried turn never failed"
+[[ "$(( $(grep -c '"afterTool":true' "${STUB_LOG}") - after_tool_before ))" -eq 2 ]] || fail "the retried turn did not make exactly two calls after the tool: the failed one and its retry"
 
 # 7. A streamed turn stopped from another surface before it wrote any reply (`chat.abort`): the client asked for
 # a stream, so it gets one that ends saying the reply stopped, as before #551, not a JSON error status.
