@@ -156,6 +156,7 @@
     "smoke:conversation-titles": "./scripts/smoke-conversation-titles.sh",
     "smoke:chat-stream": "./scripts/smoke-chat-stream.sh",
     "smoke:chat-stop": "./scripts/smoke-chat-stop.sh",
+    "smoke:chat-cut-off": "./scripts/smoke-chat-cut-off.sh",
     "smoke:stopped-proposal": "./scripts/smoke-stopped-proposal.sh",
     "smoke:stopped-proposal-mutation": "./scripts/smoke-stopped-proposal-mutation.sh",
     "smoke:proposal-repair": "./scripts/smoke-proposal-repair.sh",

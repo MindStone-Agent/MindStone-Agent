@@ -1154,6 +1154,20 @@ export function piSessionFinishedWithoutToolCall(capture: Pick<PiSessionEventCap
 }
 
 /**
+ * True when the turn's last model call broke off: it ended in an error (#147, #551). A call a
+ * client's Stop cut short ends `aborted`; the gateway stops that turn itself and answers no turn
+ * for it, so that half is never what a cut-off answer reads, and it is kept only so a call that
+ * broke off any other way is not mistaken for one that finished. A retry is a call of its own, so
+ * this is the last attempt's; a call that ended with text or a tool call is not one. The streamed
+ * reply ends on the same model-call events (the gateway's "break" events), so both answer paths
+ * read one signal.
+ */
+export function piSessionLastCallBrokeOff(capture: Pick<PiSessionEventCapture, "finalAssistantCall">): boolean {
+  const last = capture.finalAssistantCall;
+  return last !== undefined && (last.stopReason === "error" || last.stopReason === "aborted");
+}
+
+/**
  * The error the turn's last model call ended in, or undefined when it ended
  * any other way (text, a tool call, nothing at all). Retries are calls of
  * their own, so this is the last attempt's.
@@ -1736,6 +1750,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
               eventCounts: capture.eventCounts,
               events: capture.events,
               assistantTexts: capture.assistantTexts,
+              // How the turn's last model call ended (#551): when it broke off, what the turn wrote before
+              // it is not a finished answer. Said on the result once, so a JSON answer and a streamed one
+              // can't disagree about the same turn.
+              lastCallBrokeOff: piSessionLastCallBrokeOff(capture),
             },
           },
         };
