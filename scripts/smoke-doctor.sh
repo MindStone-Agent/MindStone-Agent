@@ -9,7 +9,8 @@ cd "$ROOT"
 export MINDSTONE_AGENT_RUNTIME_DIR="$TMP_DIR/runtime"
 ./scripts/init-runtime.sh >/tmp/mindstone-agent-doctor-init.log
 
-output="$(./scripts/mindstone doctor)"
+# A fresh install has no model set up (#561): the doctor fails it, with the fix.
+output="$(./scripts/mindstone doctor || true)"
 printf '%s\n' "$output"
 
 grep -q "MindStone-Agent doctor" <<<"$output"
@@ -21,7 +22,8 @@ grep -q "webchat.shell" <<<"$output"
 grep -q "webchat.session" <<<"$output"
 grep -q "routing.mode" <<<"$output"
 grep -q "piSession.safety" <<<"$output"
-grep -q "Result: ok" <<<"$output"
+grep -q "No model configured" <<<"$output"
+grep -q "Result: failed" <<<"$output"
 
 status_output="$(./scripts/mindstone status)"
 printf '%s\n' "$status_output"

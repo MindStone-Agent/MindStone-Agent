@@ -742,7 +742,16 @@ for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; slee
 curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
 DEFAULT_BEFORE="$(transcripts)"
 post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -d "$2" "${BASE}$1"; }
-[[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 501 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+# The owner's Console turn (#561): an unconfigured install answers it in the chat, with the User setup line.
+[[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 200 ]] || fail G4 "the owner's not-routed Console turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+BODY_FILE="${LOG_DIR}/body" node -e '
+const b = JSON.parse(require("node:fs").readFileSync(process.env.BODY_FILE, "utf8"));
+const want = "This agent isn'"'"'t set up yet. Ask your Admin to finish setup in the Console.";
+if (b.choices?.[0]?.message?.content !== want) { console.error(`FAIL G4: the owner was not answered with the User setup line: ${JSON.stringify(b).slice(0, 300)}`); process.exit(1); }
+' || exit 1
+# The same owner on the responses endpoint: no Console conversion, so 503 setup_incomplete with the prompt window it read.
+[[ "$(post_as_owner /v1/responses '{"model":"mindstone/ua-abc1","input":"PW-MARKER for the prompt window"}')" == 503 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+grep -Eq '"code": ?"setup_incomplete"' "${LOG_DIR}/body" || fail G4 "the not-routed User agent turn is not setup_incomplete: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 BODY_FILE="${LOG_DIR}/body" node -e '
 const fs = require("node:fs");
 const path = require("node:path");
@@ -753,7 +762,7 @@ if (!(pw?.promptEntries >= 1)) fail(`the prompt window was read from another sto
 const dir = path.join(process.env.DATA, "agents", "ua-abc1", "transcripts");
 const lines = fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((f) => fs.readFileSync(path.join(dir, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))) : [];
 if (!lines.some((e) => e.role === "user" && String(e.text).includes("PW-MARKER"))) fail("the message is not in the User agent store");
-if (!lines.some((e) => e.metadata?.event === "routing_not_implemented")) fail("the not-routed event is not in the User agent store");
+if (!lines.some((e) => e.metadata?.event === "setup_incomplete")) fail("the not-routed event is not in the User agent store");
 ' || exit 1
 # The connector: its default agent (ua-x1) is unlisted, so the message is neither stored nor answered.
 mkdir -p "${DATA}/connectors/loopback"
@@ -762,6 +771,9 @@ for _ in $(seq 1 50); do grep -q "a message was not stored or answered" "${LOG_D
 grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g4.log" || fail G4 "the connector did not refuse its unlisted default agent"
 if grep -rq "C1-MARKER" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then fail G4 "a connector stored a message for an agent it can't use"; fi
 [[ "$(transcripts)" == "${DEFAULT_BEFORE}" ]] || fail G4 "the default store's transcripts changed"
+# REST on the same unconfigured install: 503 setup_incomplete, never not_implemented.
+[[ "$(post /chat/send '{"text":"REST on an unconfigured install"}')" == 503 ]] || fail G4 "a not-routed REST turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+grep -Eq '"code": ?"setup_incomplete"' "${LOG_DIR}/body" || fail G4 "the not-routed REST turn is not setup_incomplete: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 echo "G4 ok"
 
 # --- G5. A connector whose default agent is a listed User agent: refused too (a connector has no User) ---

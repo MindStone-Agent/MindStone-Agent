@@ -184,12 +184,37 @@ Current modes:
 
 | `routing.mode` | Behavior |
 | --- | --- |
-| `placeholder` or unset | Persists transcript input and returns explicit scaffold/not-implemented responses where a model response would be required. |
+| `placeholder` or unset | No model or routing is set up (#561). Persists transcript input and answers where a model response would be required with the setup-incomplete answer below. |
 | `mock` | Uses deterministic local mock responses for smoke validation. |
 | `pi` | Uses the isolated Pi provider-level scaffold/fallback path. This is not the real MVP Pi execution path. |
 | `pi-session` | Uses the session-backed `PiSessionAgentRunner` / `PiSessionExecutor` path with Pi `SessionManager` and `AgentSession`. Live authenticated model behavior is still gated by explicit isolated auth/model config. |
 
 **Which models agents may use: `routing.availableModels` (#538).** A list of model ids, each written as `provider/model` exactly as `GET /admin/models` lists it (compared exactly, with no case folding; no control or zero-width characters). Unset means every model is allowed, as before. `GET /admin/models` marks each model `allowed: true` or `false`, and `mindstone doctor` (and `GET /admin/doctor`) warns, on the `pi` and `pi-session` routes, about each agent whose own `defaultModel`, or the `routing.defaultModel` it follows, is outside the list, and about each agent that names no model at all (its `mindstone/<id>` alias, with no `routing.defaultModel`): that agent runs on Pi's own default model, which the list can't check, so set `routing.defaultModel` to a model in the list. Nothing is enforced at turn time: such an agent keeps working. Keeping new agents and model changes inside the list comes with the agents write API. Setting, widening, narrowing and clearing the list are all free for an Admin (no advanced-settings permission), since the list only narrows what `agents.<id>.defaultModel` can already reach. A value that isn't a non-empty list of at most 500 `provider/model` ids (one line, at most 200 characters each) is refused (`422`); to allow every model, remove the setting (`null`). An id that is well formed but names a model that isn't installed is accepted, as `defaultModel` is, since a provider's key can be added later. A value already stored that can't be read (a hand-edited `[]`, say) is ignored (every model counts as allowed) and the doctor says so; it never blocks saving anything else, and an Admin can clear it, or replace it with a valid list, without the advanced-settings permission. Every other `routing.*` key keeps its own rule.
+
+### Setup incomplete (#561)
+
+An install is **not set up** when `routing.mode` is unset, `placeholder` or any value other than `mock`, `pi` or `pi-session`: those three are exactly the modes the gateway builds a model provider for, so every other mode reaches the placeholder route. A configured install never gets this answer. It is never a model provider failure: the gateway has not asked a provider.
+
+The text depends on who is asking, and is the same on every surface:
+
+| Asker | Text |
+| --- | --- |
+| The owner: a forwarded role of `admin`, or a direct caller with no role header | `MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone.` |
+| Anyone else: any other forwarded role, a connector sender who is not the owner, an app-, tenant- or user-scoped run | `This agent isn't set up yet. Ask your Admin to finish setup in the Console.` |
+
+The role comes from the forwarded `x-mindstone-user-role` header, which is not signed. It chooses the wording only, never access: the User text names no settings page or button.
+
+| Entry point | Answer |
+| --- | --- |
+| `POST /v1/chat/completions`, a request that forwards a role (the Console's chat) | `200`, with the text as the assistant's reply (`choices[0].message.content`, or the streamed content). The Console shows every non-2xx model answer as "The model provider could not complete this request (status N)" and never reads the body, so this is the only answer it shows as the setup text. It is stored as a `setup_incomplete` event (never recalled as memory) and is not added to the session. |
+| `POST /v1/chat/completions`, any other caller | `503`, OpenAI-style `error` with `type` and `code` `setup_incomplete`, `message` the text, header `x-should-retry: false`, and `mindstone.persisted: true` with the transcript entries. |
+| `POST /v1/responses` | The same `503` for every caller. |
+| RPC `chat.send` (HTTP `/rpc`, and the WebSocket) | HTTP `503` with `x-should-retry: false`, `{ ok: false, error: { code: "setup_incomplete", message }, persisted: true, entries }`; the WebSocket frame has the same body. |
+| `POST /chat/send` | `503`, `{ ok: false, code: "setup_incomplete", error, persisted: true, entries }`. |
+| `POST /agents/<id>/runs` | `503`, `{ ok: false, code: "setup_incomplete", error, persisted: true, entries }`. |
+| A connector message (Teams, Telegram, Slack, Discord, Synapse, email) | The text, posted in the conversation to the sender, as a reply, only when the connector's access policy admits the sender: a sender it rejects gets nothing (no reply, no event, no draft), so the line never confirms the bot exists or tells a stranger the install's state. The owner's direct message gets the first text; anyone else, and anyone in a shared or owner channel, the second. Synapse has no direct messages, so everyone there, the owner included, gets the second text. A connector whose replies wait for approval (`approval_required`, the email default) holds it as a draft like any other reply. An email sender whose address can't be verified is never the owner. |
+
+`mindstone doctor` reports `routing.mode` as a failure, `No model configured`, with the same fix. The admin status (`GET /admin/status`) counts the provider step as not done by the same rule, including for a hand-edited `routing.mode` that is not a routing mode. A `pi` or `pi-session` install with no model or credentials is not "not set up" by this rule: it still gets a provider error, and the doctor warns `routing.model`.
 
 ## Core endpoints
 
@@ -302,7 +327,7 @@ Behavior:
 - When the turn records a proposal for approval, the reply's text ends with ``(Waiting for your approval: run `mindstone approvals list`, or open Approvals in the MindStone Console.)`` (#298).
 - A turn whose last model call failed after it had written something answers with the text it had written and `cutOff: true` beside the run's result (#551): the reply stops where the turn did, and the result is still the answer this route gave it. The flag rides on that result, so an `/agents/<id>/runs` answer and RPC `chat.send` (over `/rpc` or `/ws`), which answer with it, carry it too. A turn that failed before writing anything is the other shape: an error status with `code: "model_call_failed"` (and `reason: "no_text"` when the model finished without text), as before (#147).
 - A turn that failed before writing anything is the other shape on that route too: an `/agents/<id>/runs` answer is an error status (`500`) with `ok: false` and `code: "model_call_failed"` (and `reason: "no_text"` for a model that finished without text), never with `cutOff`, as before (#147).
-- Without a configured provider, records a `routing_not_implemented` event and returns `501` with `persisted: true`.
+- With no model or routing set up, records a `setup_incomplete` event and returns `503` with `code: "setup_incomplete"`, `error` the setup text and `persisted: true` (see [Setup incomplete](#setup-incomplete-561)).
 
 Example:
 
@@ -453,7 +478,7 @@ Behavior:
 
 - Persists the new turn (and any kept client system prompt) to the canonical transcript.
 - In routed modes, returns a non-streaming `chat.completion` response and includes a `mindstone` metadata object.
-- Without a configured provider, returns `501 not_implemented` with `mindstone.persisted: true` and transcript entries.
+- With no model or routing set up, returns `503` with error `type` and `code` `setup_incomplete`, `x-should-retry: false`, `mindstone.persisted: true` and transcript entries (see [Setup incomplete](#setup-incomplete-561)).
 - With `stream: true`, the routed answer is sent as server-sent events in the OpenAI chunk format: content chunks, a stop chunk, then `[DONE]` (#209).
   - In `pi-session` routing the text goes out as the model writes it. In the other routed modes it goes out as one content chunk when the answer is ready.
   - Text the model writes before a tool call is sent too, and it stays in the reply: the stored reply of a streamed turn is every part the model wrote, each trimmed, with an empty line between. Without `stream` the stored reply is the last part with text, as before.
@@ -530,7 +555,7 @@ Behavior:
 - Persists supported string/array inputs to the canonical transcript.
 - In routed modes, returns a non-streaming OpenResponses-style `response` object with `output` and `output_text`.
 - A turn whose last model call failed is `status: "incomplete"`, with `incomplete_details: { "reason": "error" }` and `mindstone.cutOff: { "reason": "model_call_failed" }`, as on `/v1/chat/completions` (#551). A turn that finished is `status: "completed"` with no `cutOff`. `error` is not a reason OpenResponses defines, as `finish_reason: "error"` is not an OpenAI finish reason: a client that validates responses strictly (the Python SDK's strict mode among them) raises on an incomplete response it cannot map, and one that would rather render it reads `output_text` and `mindstone.cutOff`.
-- Without a configured provider, returns `501 not_implemented` with `mindstone.persisted: true` and transcript entries.
+- With no model or routing set up, returns `503` with error `type` and `code` `setup_incomplete`, `x-should-retry: false`, `mindstone.persisted: true` and transcript entries (see [Setup incomplete](#setup-incomplete-561)).
 - Streaming, tool-calling parity, and full OpenResponses API parity are not implemented yet.
 
 Example:

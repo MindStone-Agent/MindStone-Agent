@@ -31,6 +31,9 @@ set -euo pipefail
 #        no model is asked
 #   GU12 data classification still decides a User agent's turn: a card number routes it to the policy's cleared model,
 #        a plain turn runs on the agent's own, and the record keeps its model
+#   GU13 an unconfigured install (#561) with Users' agents on: the owner gets the User setup line and no model is asked;
+#        another User naming the agent gets the unknown-id 404, and so does the turn called directly for anyone but the
+#        owner (not "not set up"); an agent with no model, or one the install lacks, gets the setup line, not a model 409
 #       on Pi's default
 #   Binds gateway port base+120 (serialize per smoke protocol); starts a local model stub on a free port.
 
@@ -310,13 +313,15 @@ if (!gw.briefReadsStoredLevel(on, ua.turnCallerOf({ userId: "nobody", userRole: 
 console.log("UA9 ok");
 
 // UA10: the turn itself refuses a User agent store for anyone but its owner, "agent_owner" outside a User agent store,
-// and a User agent with no model to run on (never Pi's default).
+// and a User agent with no model to run on (never Pi's default). On a configured install (mock routing): an install with
+// no routing is setup-incomplete (#561), and GU13 holds these refusals there.
+const onConfigured = { ...on, routing: { mode: "mock", mock: { responsePrefix: "Mock" } } };
 for (const [label, agentId, agentPaths, audience] of [["a User agent store as the owner audience", "ua-a1", userPaths, "owner"], ["agent_owner in the default store", "default", core.defaultAgentPaths(), "agent_owner"]] as const) {
-  const routed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId, agentPaths, audience, config: on });
+  const routed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId, agentPaths, audience, config: onConfigured });
   if (routed.status !== 404) F("UA10", `${label}: ${routed.status}`);
 }
 // A User agent's store with another agent's id: refused (its identity and record are the named agent's only).
-const crossed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-b1", agentPaths: userPaths, audience: "agent_owner", config: on });
+const crossed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-b1", agentPaths: userPaths, audience: "agent_owner", config: onConfigured });
 if (crossed.status !== 404) F("UA10", `a User agent store ran for another agent (${crossed.status})`);
 // With no store given, the turn resolves one as the install's own client, which owns no User agent.
 const noStore = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-a1", audience: "agent_owner", config: on });
@@ -328,9 +333,9 @@ if (mockRun.status !== 200 || runStore !== "ua-a1") F("UA10", `a User agent run 
 writeIndex({ version: 1, agents: [{ id: "ua-n1", ownerKey: "console:one", name: "No model", createdAt: "t" }] });
 const noModel = store("ua-n1", on, ONE);
 if (!noModel.ok) F("UA10", "control: the version 1 agent has no store for its owner");
-const refusedNoModel = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-n1", agentPaths: noModel.paths, audience: "agent_owner", config: on });
+const refusedNoModel = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-n1", agentPaths: noModel.paths, audience: "agent_owner", config: onConfigured });
 if (refusedNoModel.status !== 409 || (refusedNoModel.body as { code?: string })?.code !== "no_model") F("UA10", `no model to run on: ${refusedNoModel.status} ${JSON.stringify(refusedNoModel.body)}`);
-const withDefault = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-n1", agentPaths: noModel.paths, audience: "agent_owner", config: { ...on, routing: { defaultModel: "stub/chat" } } });
+const withDefault = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-n1", agentPaths: noModel.paths, audience: "agent_owner", config: { ...onConfigured, routing: { ...onConfigured.routing, defaultModel: "stub/chat" } } });
 if (withDefault.status === 409) F("UA10", "control: a version 1 agent with routing.defaultModel set was refused");
 console.log("UA10 ok");
 TS
@@ -831,7 +836,111 @@ if (chats() !== before) F("an agent with no model ran on a model");
 if (existsSync(join(process.env.DATA, "agents", "ua-n1", "transcripts"))) F("an agent with no model stored a message");
 console.log("GU9 ok");
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || echo "FAIL GU9: (see above)" >&2; echo "User agents smoke test finished (SMOKE_CONTINUE: every FAIL line above is a failed group)."; exit 0; fi
-node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || echo "FAIL GU9: (see above)" >&2; else node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"; fi
+
+# --- GU13: an unconfigured install (no routing mode, #561), Users' agents on ---
+# The order in the turn: the ownership 404s, then setup-incomplete, then the model lock. Someone who doesn't own the agent
+# learns nothing (not even "not set up"), and an unconfigured install never answers with a model 409.
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
+python3 - <<'PY'
+import json, os
+p = os.environ["CONFIG"]
+d = os.environ["DATA"]
+c = json.load(open(p))
+c["routing"] = {"mode": "placeholder", "defaultAgentId": "default"}
+json.dump(c, open(p, "w"), indent=2)
+def rec(i, owner, name, model):
+    return {"id": i, "ownerKey": owner, "name": name, "description": "", "model": model, "rankedRecall": True, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": "2026-12-11T00:00:00Z", "updatedAt": "2026-12-11T00:00:00Z"}
+json.dump({"version": 2, "agents": [rec("ua-a2", "console:user-one", "Beacon", "stub/chat"), rec("ua-b1", "console:user-two", "Delta", "stub/chat"), rec("ua-m1", "console:user-one", "Missing", "stub/missing")]}, open(d + "/agents/index.json", "w"))
+for i in ["ua-a2", "ua-b1", "ua-m1"]:
+    os.makedirs(d + "/agents/" + i, exist_ok=True)
+PY
+start_gateway GU13
+cat >"${UNIT_DIR}/unconfigured.mjs" <<'JS'
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+const { SETUP_INCOMPLETE_STATUS, SETUP_INCOMPLETE_USER_TEXT } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const { runConfiguredRoute, turnAgentStore } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
+const { turnCallerOf, unavailableUserAgentModelText, NO_USER_AGENT_MODEL_TEXT } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/user-agents.js`);
+const F = (what) => { console.error(`FAIL GU13: ${what}`); process.exit(1); };
+// (GU13 is one group: SMOKE_CONTINUE needs nothing more here.)
+const D = process.env.DATA;
+const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+const auth = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json" };
+const who = (user, conv) => ({ "x-mindstone-user-role": "user", "x-mindstone-user-id": user, "x-mindstone-conversation-id": conv });
+const post = async (path, body, headers) => { const res = await fetch(process.env.BASE + path, { method: "POST", headers: { ...auth, ...headers }, body: JSON.stringify(body) }); return { status: res.status, text: await res.text() }; };
+const chats = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).filter((l) => JSON.parse(l).role === "chat").length;
+const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); const s = statSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
+const hashes = (dir) => Object.fromEntries(walk(dir).sort().map((f) => [relative(D, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const entriesOf = (agent, sessionKey) => {
+  const file = join(D, "agents", agent, "transcripts", `${Buffer.from(sessionKey).toString("base64url")}.jsonl`);
+  return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+const stubBefore = chats();
+// Everything outside ua-a2's own store: the default store and every other agent's.
+const outsideA2 = () => Object.fromEntries(Object.entries(hashes(D)).filter(([k]) => !k.startsWith("agents/ua-a2/") && !k.startsWith("gateway/") && !k.startsWith("logs/")));
+const outsideBefore = outsideA2();
+
+// (a) The owner chatting with their own agent: 200 with the User setup line, in the chat itself.
+const owned = await post("/v1/chat/completions", { model: "mindstone/ua-a2", messages: [{ role: "user", content: "GU13-OWNER hello" }] }, who("user-one", "gu13-a"));
+if (owned.status !== 200) F(`the owner's turn on an unconfigured install: ${owned.status} ${owned.text.slice(0, 300)}`);
+if (JSON.parse(owned.text).choices?.[0]?.message?.content !== SETUP_INCOMPLETE_USER_TEXT) F(`the owner was not answered with the User setup line: ${owned.text.slice(0, 300)}`);
+const ownedEntries = entriesOf("ua-a2", "user:user-one:ua-a2:gu13-a");
+if (!ownedEntries.some((e) => e.role === "user" && String(e.text).includes("GU13-OWNER"))) F("the owner's message is not in the agent's own store");
+if (!ownedEntries.some((e) => e.metadata?.event === "setup_incomplete")) F("the setup-incomplete event is not in the agent's own store");
+if (!same(outsideA2(), outsideBefore)) F("the owner's turn wrote outside the agent's own store");
+// The responses endpoint: 503 setup_incomplete, with the same User line.
+const ownedResp = await post("/v1/responses", { model: "mindstone/ua-a2", input: "GU13-OWNER hello again" }, who("user-one", "gu13-a2"));
+const respErr = (() => { try { return JSON.parse(ownedResp.text).error; } catch { return undefined; } })();
+if (ownedResp.status !== SETUP_INCOMPLETE_STATUS || respErr?.code !== "setup_incomplete" || respErr?.message !== SETUP_INCOMPLETE_USER_TEXT) F(`the owner's responses turn: ${ownedResp.status} ${ownedResp.text.slice(0, 300)}`);
+
+// (b) Another User naming that agent: the same bytes as an unknown "ua-" id, and nothing stored in the agent's store.
+const a2Before = hashes(join(D, "agents", "ua-a2"));
+for (const [path, body] of [["/v1/chat/completions", (m) => ({ model: m, messages: [{ role: "user", content: "GU13-OTHER hello" }] })], ["/v1/responses", (m) => ({ model: m, input: "GU13-OTHER hello" })]]) {
+  const other = await post(path, body("mindstone/ua-a2"), who("user-two", "gu13-b"));
+  const unknown = await post(path, body("mindstone/ua-zz9"), who("user-two", "gu13-b"));
+  if (unknown.status !== 404) F(`control: ${path}, an unknown ua- id: ${unknown.status} ${unknown.text.slice(0, 200)}`);
+  if (other.status !== 404 || other.text !== unknown.text) F(`${path}, another User naming the agent: ${other.status} ${other.text.slice(0, 200)} (unknown id: ${unknown.text.slice(0, 200)})`);
+}
+if (!same(hashes(join(D, "agents", "ua-a2")), a2Before)) F("another User's request stored something under agents/ua-a2/");
+// The turn called directly, with the agent's store, for anyone but its owner: the unknown-id refusal, not setup-incomplete.
+const one = turnCallerOf({ userId: "user-one", userRole: "user" }, true);
+const a2 = turnAgentStore("ua-a2", config, one);
+if (!a2.ok) F("control: the owner has no store for ua-a2");
+const unknownDirect = await runConfiguredRoute({ sessionKey: "agent:ua-zz9:gu13", agentId: "ua-zz9", audience: "agent_owner", config });
+if (unknownDirect.status !== 404) F(`control: an unknown ua- id, called directly: ${JSON.stringify(unknownDirect)}`);
+for (const [label, agentId, audience] of [["another User's turn on that agent, called directly", "ua-a2", "owner"], ["another agent's id on that store, called directly", "ua-b1", "agent_owner"]]) {
+  const routed = await runConfiguredRoute({ sessionKey: "user:user-two:ua-a2:gu13", agentId, agentPaths: a2.paths, audience, config });
+  if (!same(routed, unknownDirect)) F(`${label}: ${JSON.stringify(routed)} (an unknown id: ${JSON.stringify(unknownDirect)})`);
+}
+if (!same(hashes(join(D, "agents", "ua-a2")), a2Before)) F("a refused direct turn stored something under agents/ua-a2/");
+
+// (c) An agent whose model the install lacks: the setup line, not the unavailable-model text.
+const missing = await post("/v1/chat/completions", { model: "mindstone/ua-m1", messages: [{ role: "user", content: "GU13-MISSING hello" }] }, who("user-one", "gu13-c"));
+const missingText = missing.status === 200 ? JSON.parse(missing.text).choices?.[0]?.message?.content : undefined;
+if (missingText !== SETUP_INCOMPLETE_USER_TEXT || missing.text.includes(unavailableUserAgentModelText("stub/missing"))) F(`an agent whose model is missing, on an unconfigured install: ${missing.status} ${missing.text.slice(0, 300)}`);
+const m1 = turnAgentStore("ua-m1", config, one);
+if (!m1.ok) F("control: the owner has no store for ua-m1");
+const missingDirect = await runConfiguredRoute({ sessionKey: "user:user-one:ua-m1:gu13", agentId: "ua-m1", agentPaths: m1.paths, audience: "agent_owner", config });
+if (missingDirect.routed !== false || missingDirect.status !== SETUP_INCOMPLETE_STATUS) F(`an agent whose model is missing, called directly on an unconfigured install: ${JSON.stringify(missingDirect)}`);
+// An agent with no model at all (a version 1 record, no routing.defaultModel), called directly: setup-incomplete, not the
+// no-model 409; the same agent on a configured install gets the 409 (the control).
+writeFileSync(join(D, "agents", "index.json"), JSON.stringify({ version: 1, agents: [{ id: "ua-n1", ownerKey: "console:user-one", name: "Nomodel", createdAt: "2026-12-11T00:00:00Z" }] }));
+const n1 = turnAgentStore("ua-n1", config, one);
+if (!n1.ok) F("control: the owner has no store for ua-n1");
+const noModel = await runConfiguredRoute({ sessionKey: "user:user-one:ua-n1:gu13", agentId: "ua-n1", agentPaths: n1.paths, audience: "agent_owner", config });
+if (noModel.routed !== false || noModel.status !== SETUP_INCOMPLETE_STATUS || JSON.stringify(noModel).includes(NO_USER_AGENT_MODEL_TEXT)) F(`an agent with no model on an unconfigured install: ${JSON.stringify(noModel)}`);
+const configured = { ...config, routing: { ...config.routing, mode: "mock" } };
+const noModelConfigured = await runConfiguredRoute({ sessionKey: "user:user-one:ua-n1:gu13", agentId: "ua-n1", agentPaths: n1.paths, audience: "agent_owner", config: configured });
+if (noModelConfigured.status !== 409 || noModelConfigured.body?.code !== "no_model") F(`control: an agent with no model on a configured install: ${JSON.stringify(noModelConfigured)}`);
+
+if (chats() !== stubBefore) F(`the model stub was asked on an unconfigured install (${chats() - stubBefore} calls)`);
+console.log("GU13 ok");
+process.exit(0);
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/unconfigured.mjs" || echo "FAIL GU13: (see above)" >&2; echo "User agents smoke test finished (SMOKE_CONTINUE: every FAIL line above is a failed group)."; exit 0; fi
+node "${UNIT_DIR}/unconfigured.mjs" || fail GU13 "an unconfigured install (see above)"
 
 echo "User agents smoke test passed."
