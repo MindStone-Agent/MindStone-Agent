@@ -50,9 +50,10 @@ Rules:
   serialised by `new URL(...)` (`url.pathname + url.search`), relative to the gateway's root. A proxy that rewrites
   the path in between breaks verification.
 - **Only values the gateway acts on unchanged are accepted.** The gateway trims every forwarded value before it uses
-  it, and normalises a user id further (NFKC, with whitespace, control and format characters taken out) where it
-  compares ids. A signature covers the bytes as sent, so the verifier refuses a signed request whose values would
-  change under those steps, rather than verifying one form and acting on another:
+  it. Where it compares keys that embed a user id (session keys a caller names, model names), it also folds them with
+  NFKC, takes out whitespace, control and format characters, and ignores case. A signature covers the bytes as sent,
+  so the verifier refuses a signed request whose values would change under those steps, rather than verifying one form
+  and acting on another:
   - every one of the five values equals itself trimmed (`String.prototype.trim`, which removes Unicode spaces such as
     U+00A0 and U+3000 as well as ASCII ones);
   - the user id and the role also equal their NFKC normalisation and contain no whitespace, control (`\p{Cc}`) or
@@ -60,6 +61,9 @@ Rules:
 
   Such a request is `identity_signature_invalid`, so a signed id with a trailing no-break space, or in full-width or
   other compatibility forms, never authenticates as the plain id.
+- **A signed user id comes with a role.** A request without a role header is the install caller, so a signed request
+  that names a user (`x-mindstone-user-id` present) and sends no `x-mindstone-user-role` is `identity_signature_invalid`,
+  never the install caller acting for that user. A role sent empty is a User, as before.
 - The array form can't be field-shifted: no value can move into a neighbouring field.
 
 ## 3. The header
@@ -117,12 +121,16 @@ one is refused with 413) before it verifies, and the route reads the same bytes 
   `ts <= Math.floor(processStart / 1000) + 2` is refused with 401 `identity_signature_before_restart`, so a signature
   accepted by the previous process (or made in the restart's own second, or up to 2 s ahead) can't be used again. A
   request in those first seconds is simply sent again. The gateway runs as one process; a gateway with several
-  processes would have to share the set.
+  processes would have to share the set. The rule assumes the gateway host's clock doesn't step backwards across a
+  restart, and that the old process has exited before the new one starts (the managed restart and a container
+  recreate both do).
 
 ## 6. When the gateway enforces
 
-Enforcement is **on** when `gateway.consoleIdentity.publicKeys` has at least one entry, **or** `multiUser.enabled` is
-true. A request is **identity-bearing** when it carries any of the five headers or the signature header.
+Enforcement is **on** when `gateway.consoleIdentity` is set in any form other than an empty key list
+(`{ "publicKeys": [] }`), **or** `multiUser.enabled` is true. A setting the gateway can't read as keys (a string, a
+misspelled field, a malformed or third key) has no usable key, so it refuses every identity-bearing request; it never
+turns enforcement off. With no usable key, the doctor fails and the start log says so. A request is **identity-bearing** when it carries any of the five headers or the signature header.
 
 | | Enforcement off | Enforcement on |
 |---|---|---|
@@ -130,7 +138,7 @@ true. A request is **identity-bearing** when it carries any of the five headers 
 | Identity-bearing, no signature | trusted as today | 401 `identity_signature_required`, never the install caller |
 | A valid signature | the signature isn't read | the signed identity |
 | A bad, unknown-key, expired, replayed or wrong-scope signature | the signature isn't read | 401 or 403 with the code; 503 when the replay set is full |
-| `multiUser.enabled` on, no key configured | n/a | every identity-bearing request is refused (nothing can verify it); the doctor fails |
+| No usable key (`multiUser.enabled` on with no key, or a key setting that can't be read as keys) | n/a | every identity-bearing request is refused (nothing can verify it); the doctor fails |
 
 Every place in the gateway that reads who a request is for reads the verified result of this check, never the raw
 headers: the chat turn's caller, the model list, the admin gate's role, the usage report, the plan route, usage
@@ -169,6 +177,7 @@ value.
 - Replace any incoming `x-mindstone-identity-signature`; a browser can't supply one.
 - Sign only values in the form section 2 accepts (a user id or role with any whitespace, control or format character,
   or not in NFKC form, or any value with leading or trailing whitespace, is refused).
+- A signer that sends `x-mindstone-user-id` always sends `x-mindstone-user-role` too (section 2).
 - Sign only a header map that forwards identity (it has `x-mindstone-user-id` or `x-mindstone-user-role`); other
   endpoints get no signature.
 - A `request` signature gets a fresh nonce from a cryptographic random source, and is made right before the request

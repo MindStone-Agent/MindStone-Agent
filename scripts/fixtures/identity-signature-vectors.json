@@ -1403,6 +1403,26 @@
       "expect": "identity_signature_invalid"
     },
     {
+      "name": "signed-user-id-without-role",
+      "note": "A signed user id with no role header: never the install caller acting for that user.",
+      "of": null,
+      "request": {
+        "header": "v1;kid=aadbb6417c79d586;ts=1765500000;scope=chat;nonce=;model=mindstone%2Fdefault;sig=cXe-6GOMbztjRa2lpxxQ7ta9mvzabulDEavGN4U_V6iCDn99chNxNZLv7NpQeimY7OswQsKYRlQSyusD1dE9DA",
+        "method": "POST",
+        "target": "/v1/chat/completions",
+        "bodyBase64": null,
+        "headers": {
+          "x-mindstone-user-id": "6650f1c2a9b3e4d5f6a7b8ca",
+          "x-mindstone-user-role": null,
+          "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000006",
+          "x-mindstone-history": null,
+          "x-mindstone-parent-message-id": null
+        },
+        "now": 1765500000
+      },
+      "expect": "identity_signature_invalid"
+    },
+    {
       "name": "signed-history-leading-nbsp",
       "note": "A signed history header with a leading no-break space.",
       "of": null,
