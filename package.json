@@ -169,6 +169,8 @@
     "smoke:agent-paths-mutation": "./scripts/smoke-agent-paths-mutation.sh",
     "smoke:user-agents": "./scripts/smoke-user-agents.sh",
     "smoke:user-agents-mutation": "./scripts/smoke-user-agents-mutation.sh",
+    "smoke:user-agents-routes": "./scripts/smoke-user-agents-routes.sh",
+    "smoke:user-agents-routes-mutation": "./scripts/smoke-user-agents-routes-mutation.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",

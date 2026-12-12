@@ -219,12 +219,7 @@ function indexIds(entries: readonly unknown[]): Set<string> {
 function idIsFree(id: string, agentsDir: string, configAgentIds: readonly string[], inIndex: ReadonlySet<string>): boolean {
   if (configAgentIds.some((key) => key.toLowerCase() === id)) return false;
   if (inIndex.has(id)) return false;
-  try {
-    lstatSync(join(agentsDir, id));
-    return false;
-  } catch {
-    // Nothing in its place, not even a link.
-  }
+  // Every entry of the folder, of any kind (a dangling link too), compared in lower case.
   return !readdirSync(agentsDir).some((name) => name.toLowerCase() === id);
 }
 
