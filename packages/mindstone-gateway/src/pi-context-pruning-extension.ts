@@ -63,6 +63,8 @@ export type MindStonePiCompactionPreparation = {
 export type MindStonePiSessionBeforeCompactEvent = {
   type: "session_before_compact";
   preparation?: MindStonePiCompactionPreparation;
+  /** What started it: a manual compact (the gateway's own), the threshold, or overflow recovery. */
+  reason?: "manual" | "threshold" | "overflow";
 };
 
 export type MindStonePiSessionBeforeCompactContext = {
@@ -87,7 +89,9 @@ export type MindStonePiCompactionSafeguardResult = {
 export type MindStonePiSessionBeforeCompactHandler = (
   event: MindStonePiSessionBeforeCompactEvent,
   ctx: MindStonePiSessionBeforeCompactContext,
-) => MindStonePiCompactionSafeguardResult | undefined | Promise<MindStonePiCompactionSafeguardResult | undefined>;
+) => MindStonePiSessionBeforeCompactResult | undefined | Promise<MindStonePiSessionBeforeCompactResult | undefined>;
+
+export type MindStonePiSessionBeforeCompactResult = MindStonePiCompactionSafeguardResult | { cancel: true };
 
 type PruneUnit = {
   indexes: number[];
@@ -259,6 +263,20 @@ export function createMindStoneEarlierImagesExtension(): MindStonePiExtensionFac
   };
 }
 
+/**
+ * routing.pi.compaction.enabled: false (#507): Pi's threshold compaction is cancelled. Its overflow recovery
+ * (a request the model refused as too long is summarized and retried) and a manual compact still run, so a
+ * conversation with no sliding window doesn't end in a hard context error.
+ */
+export function createMindStoneThresholdCompactionOffExtension(
+  compaction?: MindStonePiCompactionConfig,
+): MindStonePiExtensionFactory | undefined {
+  if (compaction?.enabled !== false) return undefined;
+  return (api: MindStonePiExtensionApi): void => {
+    api.on("session_before_compact", (event) => (event.reason === "threshold" ? { cancel: true } : undefined));
+  };
+}
+
 export function createMindStoneCompactionSafeguardExtension(
   compaction?: MindStonePiCompactionConfig,
 ): MindStonePiExtensionFactory | undefined {
@@ -302,6 +320,8 @@ export function buildMindStonePiExtensionFactories(
   return [
     createMindStoneEarlierImagesExtension(),
     createMindStoneContextPruningExtension(options.contextManagement),
+    // Before the safeguard: a cancelled compaction needs no fallback summary.
+    createMindStoneThresholdCompactionOffExtension(options.compaction),
     createMindStoneCompactionSafeguardExtension(options.compaction),
   ].filter((factory): factory is MindStonePiExtensionFactory => Boolean(factory));
 }

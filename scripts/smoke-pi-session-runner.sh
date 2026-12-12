@@ -319,11 +319,12 @@ const compactionSettingsResult = applyPiSessionCompactionSettings({
   compaction: { enabled: false, reserveTokens: 12000, keepRecentTokens: 30000 },
 });
 if (!compactionSettingsResult.didOverride) throw new Error('Pi compaction settings override was not reported');
-if (compactionSettingsResult.compaction.enabled !== false) throw new Error('Pi compaction enabled override missing');
+// enabled: false leaves Pi's own switch on (it also gates overflow recovery) and turns threshold compaction off (#507).
+if (compactionSettingsResult.compaction.enabled !== true || compactionSettingsResult.compaction.thresholdCompaction !== false) throw new Error('enabled: false should keep Pi compaction on and turn threshold compaction off');
 if (compactionSettingsResult.compaction.reserveTokens !== DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR) throw new Error('Pi compaction reserve floor was not enforced');
 if (compactionSettingsResult.compaction.keepRecentTokens !== 30000) throw new Error('Pi compaction keepRecent override missing');
 if (compactionOverrides.length !== 1) throw new Error('Pi compaction settings did not apply exactly one override');
-if (compactionOverrides[0].compaction.enabled !== false || compactionOverrides[0].compaction.reserveTokens !== DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR || compactionOverrides[0].compaction.keepRecentTokens !== 30000) throw new Error('Pi compaction overrides payload was wrong');
+if ('enabled' in compactionOverrides[0].compaction || compactionOverrides[0].compaction.reserveTokens !== DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR || compactionOverrides[0].compaction.keepRecentTokens !== 30000) throw new Error('Pi compaction overrides payload was wrong');
 const compactionNoopResult = applyPiSessionCompactionSettings({
   settingsManager: {
     getCompactionEnabled: () => true,
@@ -333,6 +334,25 @@ const compactionNoopResult = applyPiSessionCompactionSettings({
   },
 });
 if (compactionNoopResult.didOverride) throw new Error('Pi compaction settings should not override when already at defaults/floor');
+// enabled: true turns Pi's compaction back on when Pi's own settings file turned it off.
+const compactionOnOverrides = [];
+applyPiSessionCompactionSettings({
+  settingsManager: {
+    getCompactionEnabled: () => false,
+    getCompactionReserveTokens: () => DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR,
+    getCompactionKeepRecentTokens: () => 20000,
+    applyOverrides: (overrides) => compactionOnOverrides.push(overrides),
+  },
+  compaction: { enabled: true },
+});
+if (compactionOnOverrides[0]?.compaction?.enabled !== true) throw new Error('enabled: true should turn Pi compaction back on');
+// The threshold-off extension cancels a threshold compaction only (#507).
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } }).length !== 2) throw new Error('enabled: false should add the threshold-off extension');
+const offHandlers = [];
+for (const factory of buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } })) factory({ on: (event, handler) => { if (event === 'session_before_compact') offHandlers.push(handler); } });
+if (offHandlers.length !== 1) throw new Error('enabled: false should register one session_before_compact handler');
+if ((await offHandlers[0]({ type: 'session_before_compact', reason: 'threshold' }, {}))?.cancel !== true) throw new Error('a threshold compaction should be cancelled with enabled: false');
+for (const reason of ['overflow', 'manual']) if ((await offHandlers[0]({ type: 'session_before_compact', reason }, {})) !== undefined) throw new Error(`a ${reason} compaction should run with enabled: false`);
 
 const providerDiagnostics = providerDiagnosticsFromChatResult({
   role: 'assistant',
