@@ -67,6 +67,8 @@ Supported modes:
 
 Status/doctor/CLI surfaces report the auth mode and credential source without exposing secret values.
 
+The gateway reads `config.json` for every request and keeps the last config that loaded: every gateway decision reads through one reader, and while the file can't be read (removed, unparseable, caught mid-write, or not a JSON object) every check uses that last config. While it doesn't load, the OpenAI-compatible routes (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and admin config writes answer `503` until it loads again; other turns (`/chat/send`, RPC `chat.send`, `/agents/<id>/runs`, connector turns) run on the last config that loaded. A config that loads replaces the last one, so a new service token takes effect without a restart. `/status` and `mindstone doctor` report the file as it is (`/status` gives `ok: false` with the config error while it is missing or doesn't load); while `ok` is false for that reason, its `gateway` and `webchat` sections show the defaults for no config, not the settings the gateway keeps enforcing from the last config that loaded. Before any config has loaded, every route behind this check, and WebSocket upgrades, answer `503` with a message pointing at `mindstone doctor`, and the gateway logs once why; `/health` still answers. Config writes (the CLI, setup, the admin API, the approval egress writer, the Docker entrypoint) replace the file whole and flush it and its folder.
+
 ## HTTP surface enablement
 
 OpenAI-compatible HTTP surfaces are gated independently:

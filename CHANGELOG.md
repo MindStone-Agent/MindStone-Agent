@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **The gateway keeps the last config it read, and config writes are atomic.** Every gateway decision reads through one reader, which uses the last `config.json` that loaded while the file can't be read (removed, unparseable, caught mid-write, or not a JSON object); status and doctor report the file as it is. While the file doesn't load, the OpenAI-compatible routes (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and admin config writes answer 503 until it loads again; other turns (`/chat/send`, RPC `chat.send`, `/agents/<id>/runs`, connector turns) run on the last config that loaded. A config that loads replaces the last one, so a new service token takes effect without a restart. The gateway logs when the file stops and starts loading, and once before the first load if it doesn't load at start. Before any config has loaded, the routes behind the service-token check, and WebSocket upgrades, answer 503 (`/health` still answers). `mindstone` CLI and setup writes, admin config writes, the approval egress writer and the Docker entrypoint write a temporary file in the same folder, flush it, rename it into place and flush the folder, so a reader never sees part of a file; a CLI write run as root keeps the file's owner. `GET /status` answers 503 with `ok: false` and `config.error` when `config.json` is missing (as it already did when the file doesn't parse), and `mindstone status --json` gives `ok: false`; `/admin/status` still answers 200 with the same `system.ok`. `npm run smoke:gateway-config-read`, `npm run smoke:gateway-config-read-mutation`, `npm run smoke:gateway-config-read-mutation-selftest`.
+
 ## [0.3.9-beta] - 2026-12-12
 
 Tested with **MindStone Console 0.2.7-beta**.

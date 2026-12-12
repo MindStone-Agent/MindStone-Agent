@@ -110,13 +110,15 @@ export function getMindStoneSystemStatus(env: NodeJS.ProcessEnv = process.env): 
   const loadedConfig = loadMindStoneConfig(resolveConfigPath(env, paths));
   const agents = loadedConfig.config ? summarizeAgents(loadedConfig) : [];
   const transcriptSessions = listTranscriptSessions({ paths });
+  // The file as it is: a config that is missing or doesn't load is not ok, and says why.
+  const configError = loadedConfig.error ?? (loadedConfig.exists ? undefined : "the config file is missing");
   return {
-    ok: !loadedConfig.error && agents.every((agent) => !agent.error),
+    ok: !configError && agents.every((agent) => !agent.error),
     paths,
     config: {
       path: loadedConfig.path,
       exists: loadedConfig.exists,
-      error: loadedConfig.error,
+      error: configError,
       agentCount: loadedConfig.config?.agents ? Object.keys(loadedConfig.config.agents).length : 0,
     },
     agents,
