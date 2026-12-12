@@ -6,12 +6,24 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.8-beta] - 2026-12-12
+
+Tested with **MindStone Console 0.2.6-beta**.
+
 ### Before you upgrade
 - **New saves of a key that contains the gateway's own credential are refused.** Before, only a value that was exactly a gateway credential was. This covers a connector's `…Env` or `…File` setting (the connector doesn't start, and its status says why), and a stored secret used as a hosted provider's API key (`POST /admin/auth/<provider>`), in a local provider's registration (`POST /admin/providers/<preset>`), as an enterprise provider's secret, or as an MCP server's token (refused with 422). A web search key is checked when it is used: searches report that the key can't be read, and the doctor flags it. A credential of 16 or more characters is found anywhere in a value, also base64-encoded; a shorter one only as the whole value or a separate word.
 - **Keys already stored before the upgrade are not checked again when they are used.** A hosted, local or enterprise provider's key saved this way is still sent. The doctor (**Diagnostics > Doctor**) now flags each one, naming only the provider; store a different key, or check `auth.json` and `models.json` on the gateway host.
 - **An MCP server's token saved before the upgrade, or a web search key saved at any time, is refused when it is used** (its tools or searches report that the key can't be read), and the doctor flags it too. If a save, a connector start, an MCP tool or a web search fails after upgrading, check that the value doesn't include the gateway token.
 - **Claude subscription (Claude Pro/Max) sign-in is no longer offered** ([#497](https://github.com/MindStone-Agent/MindStone-Agent/issues/497)). Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. Nothing in the gateway, `mindstone chat` or the TUI stops working: a Claude sign-in already stored keeps working there until an Admin replaces it, and nothing is deleted. Only Pi run on its own for development (`scripts/pi-agent`) no longer uses it. `mindstone doctor` (and **Diagnostics > Doctor** in the Console), `mindstone chat` and `mindstone tui` on start, the gateway's startup log and the Console's Model providers page warn about it; doctor and the startup log also warn when `ANTHROPIC_OAUTH_TOKEN` is set in the gateway's environment. Switch to an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry.
 - **The setup wizard no longer offers GitHub Copilot sign-in until its terms are checked; a stored Copilot sign-in keeps working.** The same goes for the other subscription sign-ins Pi has (Kimi, xAI, Meta, Google AI Ultra); the terms check is tracked in [#499](https://github.com/MindStone-Agent/MindStone-Agent/issues/499). ChatGPT Plus/Pro sign-in (`mindstone auth login openai-codex`) is unchanged.
+
+### What's new for you
+- **The installer picks a free port instead of stopping.** If the Console's port (3080) or the gateway's (19789) is already in use, the installer offers the next free one. `--console-port` and `--gateway-port` set them yourself, and a port you choose is never changed.
+- **The agent keeps what you ask it to remember.** Short notes such as "Call me Ana." are saved now; before, a first conversation could lose some of them.
+- **Ollama Cloud's image models are recognized on their own.** Registering Ollama Cloud records which of its models can read images, so they're offered under **Vision model** with no extra setup.
+- **DeepSeek conversations keep working after reading DeepSeek's own image token.** On deepseek-v4.1-flash, a conversation whose text held that token (this project's own changelog quotes it) failed on every later turn.
+- **Persona suggestions show as a card in more cases.** One that started after text on the same line used to appear as raw JSON. A suggestion that lists skills or knowledge bases this install doesn't have is now narrowed, with a note saying what was left out and why, instead of being dropped.
+- **Add-on services in the Docker stack can bring their own tools** through MCP, set on the gateway host with `MINDSTONE_STACK_MCP_URLS`.
 
 ### Added
 - **Stack MCP add-ons (#404).** `MINDSTONE_STACK_MCP_URLS`, a comma-separated list of exact plain-http MCP addresses for add-on services in the Docker stack, read from the gateway's environment only (never the config file, the admin API or the Console). Each entry must be an absolute `http://` URL with a single-label service name as its host (no dots, never an IP address) and no credentials, query, fragment or wildcard; if any entry is malformed or contains credentials (an address with credentials is refused), no add-on address is accepted until it's fixed: `mindstone doctor` fails (`stackMcp.list`) naming each bad entry by place and reason (`stackMcp.entry.<n>`), the gateway logs the same at startup, and no entry's text is shown. A server's address is accepted under an entry only when it is that address exactly, compared the way the deck service's address is (one code path), and a call to it goes through the same stack-address check and refuses redirects. `MINDSTONE_DECKS_MCP_URL` keeps its own rule and works with or without the list. The doctor lists the accepted entries (`stackMcp.entries`) and checks each listed host (`stackMcp.address.<host>`), and the gateway's doctor endpoint includes them. Documented in MCP.md with an add-on compose override (each add-on on its own network with `cap_drop: [ALL]`, since a named secret goes over plain http), including that a listed `localhost` is the gateway's own machine on a native gateway, and in DECKS.md. `npm run smoke:stack-mcp-urls`, `npm run smoke:stack-mcp-urls-mutation`; `smoke:decks` runs its address candidates against the list too.
@@ -652,7 +664,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...HEAD
+[0.3.8-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...v0.3.8-beta
 [0.3.7-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.6-beta...v0.3.7-beta
 [0.3.6-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...v0.3.6-beta
 [0.3.5-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...v0.3.5-beta
