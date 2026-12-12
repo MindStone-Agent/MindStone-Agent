@@ -416,8 +416,10 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
     endless.url = "/admin/knowledgebases/x/sources";
     const nonce = freshNonce();
     endless.headers = { ...headers, [id.IDENTITY_SIGNATURE_HEADER]: signA({ ts: now, scope: "request", nonce, method: "POST", target: "/admin/knowledgebases/x/sources", body: Buffer.from("x"), headers }) };
-    const refused = await checkAt(now).check(endless, config("A"));
-    await new Promise((resolve) => setTimeout(resolve, 2300));
+    // Raced with a timeout: a check that waits for the end of an endless body never answers.
+    const refused = await Promise.race([checkAt(now).check(endless, config("A")), new Promise((resolve) => setTimeout(() => resolve("no answer in 5 s"), 5000))]);
+    if (refused === "no answer in 5 s") endless.destroy();
+    else await new Promise((resolve) => setTimeout(resolve, 2300));
     expect("B1 a sender past 12 MiB is refused and its connection closes within 2 s", refused?.status === 413 && endless.destroyed === true, `${JSON.stringify(refused)} destroyed=${endless.destroyed}`);
   }
   expect("B1 a body over 12 MiB: 413", tooLarge?.status === 413 && tooLarge.code === "request_too_large" && id.SIGNED_REQUEST_BODY_MAX_BYTES === 12 * 1024 * 1024, JSON.stringify(tooLarge));
