@@ -638,10 +638,13 @@ const snapshot = () => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 await sleep(1500);
 const before = snapshot();
+// As the install caller (the service token alone): with multiUser on, signed identity is enforced (#394), so
+// unsigned user headers are refused, and a signed request takes its agent from the signed model, which can't name
+// a User agent yet. The conversation is named by metadata.sessionKey.
 const res = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "ua-conv-1" },
-  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1" }, messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json" },
+  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1", sessionKey: "ua-conv-1" }, messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
 });
 const raw = await res.text();
 if (res.status !== 200) F(`the User agent turn: ${res.status} ${raw.slice(0, 300)}`);
@@ -682,8 +685,8 @@ await sleep(2000);
 // A second User agent turn whose reply proposes a memory write: the proposal event is in the User store.
 const res2 = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "ua-conv-2" },
-  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1" }, messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json" },
+  body: JSON.stringify({ model: "mindstone/default", metadata: { agentId: "ua-abc1", sessionKey: "ua-conv-2" }, messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
 });
 if (res2.status !== 200) F(`the proposing User agent turn: ${res2.status} ${(await res2.text()).slice(0, 300)}`);
 if (!entries().some((x) => x.metadata?.event === "approval_proposed")) F("the User agent store has no approval proposed event");
