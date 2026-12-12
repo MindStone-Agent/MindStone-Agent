@@ -39,7 +39,8 @@
 #       says the install has no key   M77 a sender past the body limit can hold the connection open
 #   M78 a private key shown by the config view   M79 the doctor silent on a stored non-public-key entry   M80 a null
 #       key setting leaves enforcement off   M81 no doctor warning for a misnamed block   M82 the Pi adapter reads the
-#       stored default session around the rule   M83 GET /admin/config doesn't list the key ids
+#       stored default session around the rule   M83 GET /admin/config doesn't list the key ids   M84 the doctor silent on
+#       a private key elsewhere in the key block   M85 the misnamed-block warning misses a name that starts with "console"
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -363,6 +364,10 @@ mutate "${PI_ADAPTER}" '  const sessionKey = storedDefaultSessionKey(config) ?? 
 run_mutant M82 "SK3 the Pi adapter's default session ignores a stored User conversation where enforced" module
 mutate "${GATEWAY}" 'consoleIdentity: { keyIds: [...consoleIdentityKeys(gateConfig.config).keys()] }' 'consoleIdentity: { keyIds: [] as string[] }'
 run_mutant M83 "9b GET /admin/config lists the key ids that verify"
+mutate "${DOCTOR}" '    if (privatePlaces.length) check(' '    if (false) check('
+run_mutant M84 "9b the doctor fails on a private key beside the keys, by place"
+mutate "${CORE_IDENTITY}" 'const LOOKS_LIKE_KEY_SETTING = (key: string): boolean => /^console/i.test(key) || /identity/i.test(key);' 'const LOOKS_LIKE_KEY_SETTING = (key: string): boolean => /identity/i.test(key);'
+run_mutant M85 "18 a misspelled block name \(consoleIdentiy\): the doctor warns and names it"
 
 # --- The readers
 mutate "${MODULE}" '  const headers = recordedHeaders(req);
@@ -379,7 +384,7 @@ run_mutant UM16 "U1 usageAttributionOf reads the record" module
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=84
+EXPECTED_MUTANTS=86
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi

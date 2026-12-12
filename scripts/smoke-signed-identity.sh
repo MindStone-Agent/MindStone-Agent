@@ -26,8 +26,8 @@
 #     7. The bare token: the Admin agent answers.
 #     8. A signed USER with the admin credential: 403 on admin routes and the price table; usage scope "own", and
 #        another user's usage 403. A signed Admin: scope "all".
-#     9b. A private key pasted on the host into publicKeys beside the good key: GET /admin/config never shows it; the
-#        doctor fails, naming its place.
+#     9b. A private key pasted on the host into publicKeys beside the good key, and as a sibling privateKey:
+#        GET /admin/config never shows it; the doctor fails on each, naming its place.
 #     9. With the advanced-settings permission on, a signed Admin's config write adding a public key, or removing the
 #        keys: refused, nothing changed.
 #     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash.
@@ -49,7 +49,7 @@
 #     token can't reach a User agent, and /v1/models lists a User agent to its owner only.
 #   Mode "key setting not readable as keys" (18): publicKeys as a string, a misspelled publicKey, then null: an
 #     unsigned and a signed claim are refused, the bare token answers, the doctor fails, the start log says no key is
-#     usable; a block under a misspelled name: the doctor warns and names it.
+#     usable; a block under a misspelled name (consoleidentity, consoleIdentiy): the doctor warns and names it.
 #   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
 #     Admin agent; the doctor fails (identity.consoleKey); the start log says so.
 # Binds gateway port base+140. SKIP_BUILD=1 skips the build; SMOKE_MODULE_ONLY=1 runs the module checks only. Every assertion prints "ok" or "FAIL"; the run goes on
@@ -416,7 +416,7 @@ check("9 the keys are unchanged", JSON.stringify(storedKeys()) === JSON.stringif
 // still verifies (the doctor's failure is checked after this block).
 {
   const stored = JSON.parse(readFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), "utf8"));
-  stored.gateway.consoleIdentity = { publicKeys: [process.env.SMOKE_PUBLIC_KEY, process.env.OTHER_PRIVATE_KEY] };
+  stored.gateway.consoleIdentity = { publicKeys: [process.env.SMOKE_PUBLIC_KEY, process.env.OTHER_PRIVATE_KEY], privateKey: process.env.OTHER_PRIVATE_KEY };
   writeFileSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "config.json"), JSON.stringify(stored, null, 2));
   const view = await call("GET", "/admin/config", { identity: ADMIN });
   const text = JSON.stringify(view.body);
@@ -536,6 +536,7 @@ JS
 # 9b, continued: the doctor fails on the stored private key, naming its place.
 doctor_9b="$(./scripts/mindstone doctor 2>&1 || true)"
 if grep -q "fail.*identity.consoleKey.entries" <<<"${doctor_9b}" && grep -q "publicKeys\[1\]" <<<"${doctor_9b}" && ! grep -q "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a stored private key, by place"; else echo "FAIL 9b the doctor fails on a stored private key, by place"; failed_blocks=$((failed_blocks + 1)); fi
+if grep -A1 "\[fail\] identity.consoleKey.private" <<<"${doctor_9b}" | grep -q "gateway.consoleIdentity.privateKey" && ! grep -qi "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a private key beside the keys, by place"; else echo "FAIL 9b the doctor fails on a private key beside the keys, by place"; failed_blocks=$((failed_blocks + 1)); fi
 
 # 12b, continued: the doctor names the stored default.
 if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*session.defaultSessionKey"; then echo "ok 12b the doctor fails on the stored default"; else echo "FAIL 12b the doctor fails on the stored default"; failed_blocks=$((failed_blocks + 1)); fi
@@ -600,8 +601,11 @@ c = json.loads(p.read_text())
 block = os.environ["SMOKE_BLOCK"]
 c["gateway"].pop("consoleIdentity", None)
 c["gateway"].pop("consoleidentity", None)
+c["gateway"].pop("consoleIdentiy", None)
 if block == "misnamed":
     c["gateway"]["consoleidentity"] = {"publicKeys": [os.environ["SMOKE_PUBLIC_KEY"]]}
+elif block == "typo":
+    c["gateway"]["consoleIdentiy"] = {"publicKeys": [os.environ["SMOKE_PUBLIC_KEY"]]}
 else:
     c["gateway"]["consoleIdentity"] = {"string": {"publicKeys": os.environ["SMOKE_PUBLIC_KEY"]}, "misspelled": {"publicKey": [os.environ["SMOKE_PUBLIC_KEY"]]}, "null": None}[block]
 p.write_text(json.dumps(c, indent=2) + "\n")
@@ -628,6 +632,8 @@ done
 # A block under another name isn't read: the doctor warns and names it.
 set_identity_block misnamed
 if ./scripts/mindstone doctor 2>&1 | grep -A1 "\[warn\] identity.consoleKey.name" | grep -q "gateway.consoleidentity"; then echo "ok 18 a misnamed block: the doctor warns and names it"; else echo "FAIL 18 a misnamed block: the doctor warns and names it"; failed_blocks=$((failed_blocks + 1)); fi
+set_identity_block typo
+if ./scripts/mindstone doctor 2>&1 | grep -A1 "\[warn\] identity.consoleKey.name" | grep -q "gateway.consoleIdentiy"; then echo "ok 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; else echo "FAIL 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------

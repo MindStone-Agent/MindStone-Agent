@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test for the signed identity harness (#394): each way the smoke or the mutation check can stop early or run
-# short must exit non-zero, under the bash that runs it (macOS /bin/bash 3.2 included, where an unbound variable reports
-# status 0 to an EXIT trap). And the control, one mutant expected and killed, exits 0.
+# short must exit non-zero, under the bash that runs this file (each run below uses "${BASH}", that same bash; macOS
+# /bin/bash 3.2 included, where an unbound variable reports status 0 to an EXIT trap). And the control, one mutant expected and killed, exits 0.
 #   H1 the smoke stopped by an unbound variable                H2 the mutation check stopped by an unbound variable
 #   H3 a mutation run of no mutants (ONLY matches nothing)     H4 a mutation run that kills fewer mutants than expected
 #   H5 control: one mutant expected, one killed: exit 0
@@ -24,11 +24,11 @@ expect_status() {
   fi
 }
 echo "== Signed identity harness self-test (bash ${BASH_VERSION}) =="
-expect_status "H1 the smoke stopped by an unbound variable exits non-zero" nonzero env SKIP_BUILD=1 SMOKE_SELFTEST_UNBOUND=1 bash ./scripts/smoke-signed-identity.sh
-expect_status "H2 the mutation check stopped by an unbound variable exits non-zero" nonzero env MUTATION_SELFTEST_UNBOUND=1 bash ./scripts/smoke-signed-identity-mutation.sh
-expect_status "H3 a mutation run of no mutants exits non-zero" nonzero env ONLY=NO_SUCH_MUTANT bash ./scripts/smoke-signed-identity-mutation.sh
-expect_status "H4 a mutation run short of its expected count exits non-zero" nonzero env ONLY=M1 MUTATION_EXPECT=2 bash ./scripts/smoke-signed-identity-mutation.sh
-expect_status "H5 control: one mutant expected and killed exits 0" zero env ONLY=M1 MUTATION_EXPECT=1 bash ./scripts/smoke-signed-identity-mutation.sh
+expect_status "H1 the smoke stopped by an unbound variable exits non-zero" nonzero env SKIP_BUILD=1 SMOKE_SELFTEST_UNBOUND=1 "${BASH}" ./scripts/smoke-signed-identity.sh
+expect_status "H2 the mutation check stopped by an unbound variable exits non-zero" nonzero env MUTATION_SELFTEST_UNBOUND=1 "${BASH}" ./scripts/smoke-signed-identity-mutation.sh
+expect_status "H3 a mutation run of no mutants exits non-zero" nonzero env ONLY=NO_SUCH_MUTANT "${BASH}" ./scripts/smoke-signed-identity-mutation.sh
+expect_status "H4 a mutation run short of its expected count exits non-zero" nonzero env ONLY=M1 MUTATION_EXPECT=2 "${BASH}" ./scripts/smoke-signed-identity-mutation.sh
+expect_status "H5 control: one mutant expected and killed exits 0" zero env ONLY=M1 MUTATION_EXPECT=1 "${BASH}" ./scripts/smoke-signed-identity-mutation.sh
 if [[ "${failed}" -gt 0 ]]; then
   echo "Signed identity harness self-test: ${failed} failed"
   exit 1

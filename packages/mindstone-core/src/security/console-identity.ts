@@ -81,18 +81,53 @@ export function consoleIdentityKeyId(raw: Buffer): string {
   return createHash("sha256").update(raw).digest("hex").slice(0, 16);
 }
 
+/** A setting name that could be a misspelled key setting: it starts with "console" or contains "identity", any case. */
+const LOOKS_LIKE_KEY_SETTING = (key: string): boolean => /^console/i.test(key) || /identity/i.test(key);
+
 /**
- * Names that look like the key setting but aren't it (a misspelled block under `gateway`, or the block at the top
- * level), which the gateway doesn't read: for a doctor warning.
+ * Names that look like the key setting but aren't it, which the gateway doesn't read: a key under `gateway` (other
+ * than `consoleIdentity`) or at the top level whose name starts with "console" or contains "identity", any case. For a
+ * doctor warning.
  */
 export function consoleIdentityMisnamedBlocks(config: MindStoneConfig | undefined): string[] {
   const names: string[] = [];
   const gateway = config?.gateway as Record<string, unknown> | undefined;
   if (gateway && typeof gateway === "object") {
-    for (const key of Object.keys(gateway)) if (key !== "consoleIdentity" && /identity/i.test(key)) names.push(`gateway.${key}`);
+    for (const key of Object.keys(gateway)) if (key !== "consoleIdentity" && LOOKS_LIKE_KEY_SETTING(key)) names.push(`gateway.${key}`);
   }
-  if (config && Object.hasOwn(config, "consoleIdentity")) names.push("consoleIdentity");
+  if (config && typeof config === "object") {
+    for (const key of Object.keys(config)) if (LOOKS_LIKE_KEY_SETTING(key)) names.push(key);
+  }
   return names;
+}
+
+/**
+ * Where a private key in the Console's format (`ed25519-priv:`, any case) sits anywhere in `gateway.consoleIdentity`:
+ * a value, a list item, or a key name. Places only, never the value (a key name carrying it is reported as one).
+ */
+export function consoleIdentityPrivateKeyPlaces(config: MindStoneConfig | undefined): string[] {
+  const places: string[] = [];
+  const scan = (value: unknown, path: string): void => {
+    if (typeof value === "string") {
+      if (/ed25519-priv:/i.test(value)) places.push(path);
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => scan(item, `${path}[${index}]`));
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const [key, item] of Object.entries(value)) {
+        if (/ed25519-priv:/i.test(key)) {
+          places.push(`${path} (a key name)`);
+          continue;
+        }
+        scan(item, `${path}.${key}`);
+      }
+    }
+  };
+  scan((config?.gateway as Record<string, unknown> | undefined)?.consoleIdentity, "gateway.consoleIdentity");
+  return places;
 }
 
 /** Problems with `gateway.consoleIdentity`, for a config write; a setting the write doesn't change is not checked. */

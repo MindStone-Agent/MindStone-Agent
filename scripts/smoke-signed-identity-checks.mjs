@@ -440,7 +440,12 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   const stored = { gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey, KEYS.B.privateKey] } } };
   const issues = core.consoleIdentityConfigIssues(stored);
   expect("C2 a stored private key is a problem, named by place, never by value", issues.length === 1 && /publicKeys\[1\]/.test(issues[0]) && !issues[0].includes(KEYS.B.privateKey.slice(13)), issues.join("; "));
-  expect("C2 a misnamed block is found", JSON.stringify(core.consoleIdentityMisnamedBlocks({ gateway: { consoleidentity: {}, consoleIdentity: { publicKeys: [] } }, consoleIdentity: {} })) === JSON.stringify(["gateway.consoleidentity", "consoleIdentity"]), JSON.stringify(core.consoleIdentityMisnamedBlocks({ gateway: { consoleidentity: {} }, consoleIdentity: {} })));
+  const misnamed = core.consoleIdentityMisnamedBlocks({ gateway: { consoleidentity: {}, consoleIdentiy: {}, consoleIdentity: { publicKeys: [] }, auth: {} }, consoleIdentity: {}, memory: {} });
+  expect("C2 a misnamed block is found (starts with console or contains identity, any case)", JSON.stringify(misnamed) === JSON.stringify(["gateway.consoleidentity", "gateway.consoleIdentiy", "consoleIdentity"]), JSON.stringify(misnamed));
+  const privateBlock = { gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey], privateKey: KEYS.B.privateKey, nested: { keys: [`note ${KEYS.B.privateKey.toUpperCase()}`] }, [KEYS.B.privateKey]: true } } };
+  const places = core.consoleIdentityPrivateKeyPlaces(privateBlock);
+  expect("C2 a private key anywhere in the block is found by place, never by value", JSON.stringify(places) === JSON.stringify(["gateway.consoleIdentity.privateKey", "gateway.consoleIdentity.nested.keys[0]", "gateway.consoleIdentity (a key name)"]) && !JSON.stringify(places).includes(KEYS.B.privateKey.slice(13, 30)), JSON.stringify(places));
+  expect("C2 control: public keys alone hold no private key", core.consoleIdentityPrivateKeyPlaces({ gateway: { consoleIdentity: { publicKeys: [KEYS.A.publicKey] } } }).length === 0, "found one");
 }
 
 // --- SK3: the Pi adapter's default session goes through the same rule (its transcript status tool)

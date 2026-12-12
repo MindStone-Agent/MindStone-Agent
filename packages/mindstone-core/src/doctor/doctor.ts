@@ -4,7 +4,7 @@ import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
 import { configIdIssues } from "../security/config-ids.js";
-import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -270,6 +270,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   {
     const entryIssues = consoleIdentitySet(config) ? consoleIdentityConfigIssues(config) : [];
     if (entryIssues.length) check(checks, "fail", "identity.consoleKey.entries", "gateway.consoleIdentity holds something that isn't an ed25519 public key (never put the Console's private key here). Fix it on the gateway host", entryIssues.join("; "));
+    const privatePlaces = consoleIdentityPrivateKeyPlaces(config);
+    if (privatePlaces.length) check(checks, "fail", "identity.consoleKey.private", "A private key is stored under gateway.consoleIdentity; the gateway never needs one. Remove it on the gateway host", privatePlaces.join("; "));
     const misnamed = consoleIdentityMisnamedBlocks(config);
     if (misnamed.length) check(checks, "warn", "identity.consoleKey.name", "A setting named like the Console's key isn't read: only gateway.consoleIdentity is", misnamed.join(", "));
   }
