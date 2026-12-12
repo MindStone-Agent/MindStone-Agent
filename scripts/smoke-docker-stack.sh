@@ -121,6 +121,8 @@ case "\${url}" in
   */deploy/updater/mindstone-updater.sh) cp "${ROOT}/deploy/updater/mindstone-updater.sh" "\${out}" ;;
   # The release verifies signed identity (#394): the installer checks for its marker.
   */deploy/markers/signed-identity-v1) cp "${ROOT}/deploy/markers/signed-identity-v1" "\${out}"; [[ -z "\${fmt}" ]] || printf 200 ;;
+  # The fixture Console doesn't sign (#394): no signer's marker at its ref.
+  */packages/api/markers/signed-identity-signer-v1) [[ -z "\${fmt}" ]] || printf 404 ;;
   */mindstone/librechat.yaml) cp "${FIXTURES}/librechat.yaml" "\${out}" ;;
   */mindstone/.env.example) cp "${FIXTURES}/env.example" "\${out}" ;;
   http://127.0.0.1:*) exit 0 ;;

@@ -154,6 +154,8 @@ case " \$* " in
   *" exec -T mongodb mongodump "*) printf 'fake mongodump archive' ;;
   # The derive step (#394): the fake Console has no signer's marker, so its image answers as an older Console does.
   *" run --rm --no-deps -T --entrypoint node console - "*) echo NO_SIGNER ;;
+  # The installer's read of multiUser.enabled from the gateway volume (#394): never turned on in these installs.
+  " run --rm -i --network none --entrypoint node "*) echo off ;;
   *mongosh*countDocuments*) echo "OK:1" ;;
   *mongosh*findOne*) echo "OK:ADMIN" ;;
   *mongosh*) echo "OK:1" ;;

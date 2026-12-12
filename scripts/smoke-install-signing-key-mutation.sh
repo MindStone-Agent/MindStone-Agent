@@ -14,10 +14,14 @@
 #   K9  the marker check passes a GitHub ref without it   K10 the marker check passes a checkout without it
 #   K11 the guard doesn't refuse                          K12 Users' agents read as off whatever the config says
 #   K13 Users' agents that can't be read taken as off     K14 the entrypoint shows a malformed value
-#   K15 a key set up for a gateway that doesn't verify    K16 the older-Console note ignores Users' agents
+#   K15 a key set up for a gateway that doesn't verify    K16 the lockout refusal removed (Users' agents on)
 #   K17 a signing Console with no readable key goes on    K18 an absent variable removes the key
 #   K19 the doctor doesn't name the key ids               K20 the doctor's older-Console note missing
 #   K21 README B5 step 7.2 drops the key already there (rotation would refuse the Console in between)
+#   K22 the lockout checks before the build removed, and the Ollama stop back before the build (the check after a stop)
+#   K23 the image's lockout check (the backstop) removed  K24 the clone's lockout check removed
+#   K25 Users' agents that can't be read let a Console that can't sign through
+#   K26 the Console signer's marker check says yes for a checkout or GitHub files without it
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
@@ -137,25 +141,61 @@ installer_mutant K5 secrets '  fill_signing_key_if_empty "${console_env}"
 entrypoint_mutant K6 entry 'if (consoleKeys !== undefined && consoleKeys.length > 0) gateway.consoleIdentity = { publicKeys: consoleKeys };' 'if (false) gateway.consoleIdentity = { publicKeys: consoleKeys };'
 entrypoint_mutant K7 older 'else if (consoleKeys !== undefined) delete gateway.consoleIdentity;' 'else if (false) delete gateway.consoleIdentity;'
 entrypoint_mutant K8 entry '  if (entries.length > 2 || new Set(entries).size !== entries.length || !entries.every(publicKey)) {' '  if (false) {'
-installer_mutant K9 guard '    200) printf yes ;;
-    404) printf no ;;' '    200 | 404) printf yes ;;'
+installer_mutant K9 guard '"${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;' '"${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200 | 404) printf yes ;;'
 installer_mutant K10 guard '    if [[ -f "${files}/${GATEWAY_IDENTITY_MARKER}" ]]; then printf yes; else printf no; fi' '    printf yes'
 installer_mutant K11 guard "      on) fail \"Users' agents are on in this install" "      on) : \"Users' agents are on in this install"
 installer_mutant K12 guard 'config.multiUser.enabled === true ? "on" : "off"' 'false ? "on" : "off"'
-installer_mutant K13 guard '      off) ;;' '      off | unknown) ;;'
+installer_mutant K13 guard '
+    users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;' '
+    users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off | unknown) ;;'
 entrypoint_mutant K14 entry 'fail("MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be' 'fail(consoleKeysVar + ": MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be'
 installer_mutant K15 guard '  if [[ "${gateway_verifies}" == "yes" ]]; then
     derived=' '  if true; then
     derived='
-installer_mutant K16 older "        on) identity_note=\"The Console in this stack is older than signed identity, and Users'" "        never) identity_note=\"The Console in this stack is older than signed identity, and Users'"
+installer_mutant K16 lockout "      on) fail \"Users' agents are on, but this Console can't sign requests" "      on) : \"Users' agents are on, but this Console can't sign requests"
 installer_mutant K17 fresh '      fail "The Console in this stack signs identity, but its key in' '      : "The Console in this stack signs identity, but its key in'
 entrypoint_mutant K18 entry 'const consoleKeysVar = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS;' 'const consoleKeysVar = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS ?? "";'
+# The checks before the build gone, and the stop back before the build: the image's check then comes after the stop.
+installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
+' '  :
+' '    [[ "$(console_signs_identity "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}")" != "no" ]] || refuse_console_lockout
+' '' '  # Nothing is stopped or started before the checks above.
+  if [[ -z "${profiles}" ]]; then
+    # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
+    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
+  fi
+' '' '  dc build
+' '  if [[ -z "${profiles}" ]]; then
+    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
+  fi
+  dc build
+'
+installer_mutant K23 lockout '      refuse_console_lockout
+      identity_note=' '      identity_note='
+installer_mutant K24 lockout '    [[ "$(console_signs_identity "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}")" != "no" ]] || refuse_console_lockout
+' ''
+installer_mutant K25 lockout "      *) fail \"Whether Users' agents are on in this install couldn't be read, and this Console" "      *) : \"Whether Users' agents are on in this install couldn't be read, and this Console"
+installer_mutant K26 lockout '"${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;' '"${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200 | 404) printf yes ;;' '    if [[ -f "${files}/${CONSOLE_SIGNER_MARKER}" ]]; then printf yes; else printf no; fi' '    printf yes'
 readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);' 'const keys = [];'
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=21
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=26
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

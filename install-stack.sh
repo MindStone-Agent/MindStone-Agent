@@ -229,6 +229,23 @@ gateway_verifies_identity() {
   esac
 }
 
+# Whether the Console being installed signs identity: its files (a local checkout, the installer's clone, or GitHub at
+# the pinned ref) carry the signer's marker. Prints yes or no; returns 1 when GitHub can't be reached.
+CONSOLE_SIGNER_MARKER="packages/api/markers/signed-identity-signer-v1"
+console_signs_identity() {
+  local files="$1" code
+  if [[ "${files}" == /* ]]; then
+    if [[ -f "${files}/${CONSOLE_SIGNER_MARKER}" ]]; then printf yes; else printf no; fi
+    return 0
+  fi
+  code="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' "${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;
+    *) return 1 ;;
+  esac
+}
+
 # Whether Users' agents are on in this install's gateway: on, off or unknown. Off when it has no data volume yet.
 # Read with its own gateway image (the one its containers use, else the one compose built), without network.
 users_agents_state() {
@@ -986,6 +1003,25 @@ MSG
       *) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify the Console's signed identity (it has no ${GATEWAY_IDENTITY_MARKER}), and whether Users' agents are on in this install couldn't be read. If they are, that version would let anyone with the gateway token act as any User. Start the stack once (cd \"${INSTALL_DIR}\" && docker compose up -d) and run this again, or install a version that has signed identity. Nothing was changed." ;;
     esac
   fi
+  # A Console that can't sign, while Users' agents are on: the gateway would have no Console key and refuse every
+  # Console request that names a user. Refused, never installed with enforcement quietly off (#394). Checked as early
+  # as the Console's files can be read (here for a checkout or GitHub files, right after the clone for a clone), and
+  # in every case again in the Console image, before anything is stopped or started.
+  refuse_console_lockout() {
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run." ;;
+      *) fail "Whether Users' agents are on in this install couldn't be read, and this Console can't sign requests: if they are, every Console request that names a user would be refused. Start the stack once (cd \"${INSTALL_DIR}\" && docker compose up -d) and re-run, or update the Console (CONSOLE_REF)." ;;
+    esac
+  }
+  local console_signs=""
+  if [[ -n "${CONSOLE_SOURCE}" ]]; then
+    console_signs="$(console_signs_identity "${CONSOLE_SOURCE}")"
+  elif [[ -n "${console_other_context}" ]]; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${CONSOLE_REF}")" || fail "github.com/${CONSOLE_REPO} couldn't be reached to check the MindStone Console at ${CONSOLE_REF_NAME}. Check this machine's internet connection and run this again."
+  fi
+  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -1107,6 +1143,8 @@ MSG
     log "Cloning the Console at ${CONSOLE_REF_NAME}..."
     console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
     log "MindStone Console:  commit ${console_commit}"
+    # Before .env names the new Console: one that can't sign, with Users' agents on, is refused here (#394).
+    [[ "$(console_signs_identity "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}")" != "no" ]] || refuse_console_lockout
     # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
     CONSOLE_REF="${console_commit}"
     env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
@@ -1267,10 +1305,6 @@ MSG
   # -------------------------------------------------------------------------
   # Build and start
   log "Building and starting the stack. The first build takes several minutes..."
-  if [[ -z "${profiles}" ]]; then
-    # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
-    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
-  fi
   dc build
   # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up only
   # when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed verifies.
@@ -1285,10 +1319,9 @@ MSG
       log "Signed identity: the gateway verifies the Console's key (key id ${identity_key_id})."
     elif grep -qx "NO_SIGNER" <<<"${derived}"; then
       identity_public_key=""
-      case "$(users_agents_state)" in
-        on) identity_note="The Console in this stack is older than signed identity, and Users' agents are on (multiUser.enabled): every Console request that names a user is refused until the Console is updated. Update it with --console-ref, or turn Users' agents off." ;;
-        *) identity_note="The Console in this stack is older than signed identity; enforcement stays off until it is updated." ;;
-      esac
+      # The backstop: a Console image that can't sign, with Users' agents on, is refused before anything stops.
+      refuse_console_lockout
+      identity_note="The Console in this stack is older than signed identity; enforcement stays off until it is updated."
       warn "${identity_note}"
     else
       fail "The Console in this stack signs identity, but its key in ${console_env} couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key."
@@ -1298,6 +1331,11 @@ MSG
     log "Signed identity: MindStone-Agent at ${MINDSTONE_REF_NAME} doesn't verify it, so no Console key is set up."
   fi
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
+  # Nothing is stopped or started before the checks above.
+  if [[ -z "${profiles}" ]]; then
+    # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
+    dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
+  fi
   dc up -d --remove-orphans
 
   wait_for() {

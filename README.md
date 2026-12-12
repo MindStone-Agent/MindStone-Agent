@@ -319,7 +319,7 @@ What it does:
 - checks Docker and Compose v2 or newer;
 - downloads the compose file and the Console's config, pinned to the refs;
 - generates every secret into two 600 files, `gateway.env` and `console.env`. The admin credential's plaintext is only in `console.env`; the gateway gets its sha256;
-- sets up signed identity ([docs/gateway/SIGNED_IDENTITY.md](docs/gateway/SIGNED_IDENTITY.md)): the Console's signing key goes in `console.env` (`MINDSTONE_IDENTITY_SIGNING_KEY`, made once), and its public key in `gateway.env` (`MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS`), read from the Console image it has just built. The gateway gets the public key only when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed verifies; the private key never leaves `console.env`. With a Console older than signed identity, the gateway gets no key and the installer says so: enforcement stays off until the Console is updated. While Users' agents are on (`multiUser.enabled`), it refuses to install a MindStone-Agent version that doesn't verify signed identity, before it changes anything;
+- sets up signed identity ([docs/gateway/SIGNED_IDENTITY.md](docs/gateway/SIGNED_IDENTITY.md)): the Console's signing key goes in `console.env` (`MINDSTONE_IDENTITY_SIGNING_KEY`, made once), and its public key in `gateway.env` (`MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS`), read from the Console image it has just built. The gateway gets the public key only when that Console signs (its image carries the signer's marker) and the MindStone-Agent being installed verifies; the private key never leaves `console.env`. With a Console older than signed identity, the gateway gets no key and the installer says so: enforcement stays off until the Console is updated. While Users' agents are on (`multiUser.enabled`), it refuses a MindStone-Agent version that doesn't verify signed identity, and a Console that can't sign requests ("update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run"), before it builds, stops or starts anything; there is no flag that skips either check;
 - builds the stack (`docker compose build`), reads the Console's public key, starts it (`docker compose up -d`) and waits until the gateway and the Console answer;
 - creates the Console admin account;
 - prints `Open http://localhost:<the Console's port>` (3080 unless another was chosen), and how to stop, update and uninstall.
@@ -607,6 +607,8 @@ If they differ, the gateway runs, but the CLI's health checks report it as down.
 #### B4. Update later
 
 Re-run the install command from step B1, with the same options if you used any (`--dir`, `--no-link`). It pulls the latest `main`, rebuilds, and keeps your `.runtime/` data; an existing `config.json` is left exactly as it is. Then restart the gateway (`mindstone gateway restart`, or reinstall the service).
+
+With `multiUser.enabled` on: Users' agents need a Console that signs requests; update the Console first. With Users' agents on and no Console key configured, the gateway refuses every Console request that names a user (step B5.7 sets the key up).
 
 **Check:** `mindstone doctor` is clean, and `/health` answers.
 

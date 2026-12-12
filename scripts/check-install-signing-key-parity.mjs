@@ -25,6 +25,10 @@ const order = (text, needles) => {
   }
   return true;
 };
+// The lockout refusal, word for word, each naming its own way to choose the Console's version.
+const LOCKOUT_SH = "Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run.";
+const LOCKOUT_PS = "Users' agents are on, but this Console can't sign requests: update the Console (-ConsoleRef) or turn multiUser.enabled off, then re-run.";
+const OLLAMA_STOP_PS = "@('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama')";
 const MESSAGES = [
   "Users' agents are on in this install (multiUser.enabled), and MindStone-Agent at ",
   "doesn't verify the Console's signed identity (it has no ",
@@ -34,7 +38,7 @@ const MESSAGES = [
   "should have 8 secrets set; it has ",
   "A MINDSTONE_IDENTITY_SIGNING_KEY that isn't ed25519-priv:<base64 of 32 bytes> doesn't count: delete its line, and this run makes a new one.",
   "The Console in this stack is older than signed identity; enforcement stays off until it is updated.",
-  "The Console in this stack is older than signed identity, and Users' agents are on (multiUser.enabled): every Console request that names a user is refused until the Console is updated.",
+  "couldn't be read, and this Console can't sign requests: if they are, every Console request that names a user would be refused.",
   "The Console in this stack signs identity, but its key in ",
   "couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key.",
   "doesn't verify it, so no Console key is set up.",
@@ -59,6 +63,12 @@ function checks(ps) {
   add("the guard reads a --source checkout too", ps.includes("if ($msaCheckout) { $identityFiles = $msaCheckout }"));
   add("the flag is read without network, from the volume read-only", ps.includes("@('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', \"${volume}:/v:ro\", $image, '-')"));
   add("a 404 is 'no', and anything else unreachable", ps.includes("if ($status -eq 404) { return 'no' }") && ps.includes("return $null\n    }"));
+  add("the lockout refusal says the ruling's words, naming CONSOLE_REF and -ConsoleRef", sh.includes(`fail "${LOCKOUT_SH}"`) && ps.includes(`Exit-Install "${LOCKOUT_PS}"`));
+  add("the lockout refusal refuses Users' agents on and unknown, with no way around it", ps.includes(`if ($S.UsersAgents -eq 'on') {\n                Exit-Install "${LOCKOUT_PS}"`) && ps.includes("} elseif ($S.UsersAgents -ne 'off') {\n                Exit-Install \"Whether Users' agents are on") && !/\[switch\]\$Force\b/i.test(ps) && !/^ +--force\)/m.test(sh));
+  add("the Console signer's marker path is the same as install-stack.sh's", sh.includes('CONSOLE_SIGNER_MARKER="packages/api/markers/signed-identity-signer-v1"') && ps.includes("$ConsoleSignerMarker = 'packages/api/markers/signed-identity-signer-v1'"));
+  add("the lockout check for a checkout or GitHub files runs before the install folder is made", order(ps, ["if ($consoleCheckout) {\n            $consoleSigns = Test-ConsoleSignsIdentity $consoleCheckout", "if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }", "Initialize-InstallDir\n"]));
+  add("the lockout check for a clone runs right after the clone, before .env names it", order(ps, ["$consoleCommit = Sync-ConsoleClone $consoleRefName", "if ((Test-ConsoleSignsIdentity $cloneDir) -eq 'no') { Stop-ConsoleLockout }", "Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $cloneContext"]));
+  add("the image's lockout check runs after the build, and nothing stops or starts before it", order(ps, ["Invoke-Compose -ArgumentList @('build')", "Stop-ConsoleLockout\n                $identityNote", OLLAMA_STOP_PS, "Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')"]) && ps.split(OLLAMA_STOP_PS).length === 2);
   add("the summary prints the older-Console note", ps.includes('if ($identityNote) { Write-Host "  $identityNote" }'));
   for (const message of MESSAGES) add(`both say: ${message.slice(0, 70)}`, sh.includes(message) && ps.includes(message));
   return results;
@@ -79,6 +89,11 @@ if (process.argv.includes("--selftest")) {
     ["the helper not called", (s) => s.replace("        Add-SigningKeyIfEmpty $consoleEnv\n", "\n"), "the key helper runs"],
     ["the guard after the folder", (s) => s.replace("        Initialize-InstallDir\n", "").replace("        if ($consoleClone) { $null = Get-PinnedRef", "        Initialize-InstallDir\n        if ($consoleClone) { $null = Get-PinnedRef"), "the guard runs before"],
     ["unknown taken as off", (s) => s.replace("} elseif ($usersAgents -ne 'off') {", "} elseif ($false) {"), "the guard runs before"],
+    ["the lockout refusal removed", (s) => s.replace(`if ($S.UsersAgents -eq 'on') {\n                Exit-Install "${LOCKOUT_PS}"`, `if ($false) {\n                Exit-Install "${LOCKOUT_PS}"`), "the lockout refusal refuses"],
+    ["the lockout message names CONSOLE_REF", (s) => s.replace(LOCKOUT_PS, LOCKOUT_SH), "the lockout refusal says"],
+    ["the early lockout check removed", (s) => s.replace("        if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }\n", ""), "the lockout check for a checkout"],
+    ["the clone's lockout check removed", (s) => s.replace("            if ((Test-ConsoleSignsIdentity $cloneDir) -eq 'no') { Stop-ConsoleLockout }\n", ""), "the lockout check for a clone"],
+    ["the Ollama stop back before the build", (s) => s.replace("        $code = Invoke-Compose -ArgumentList @('build')", `        [void](Invoke-Compose -Capture -ArgumentList ${OLLAMA_STOP_PS})\n        $code = Invoke-Compose -ArgumentList @('build')`), "the image's lockout check runs after the build"],
     ["a message reworded", (s) => s.replace("enforcement stays off until it is updated.", "enforcement is off."), "both say: The Console in this stack is older than signed identity; enforcement"],
   ];
   for (const [name, change, expect] of breaks) {

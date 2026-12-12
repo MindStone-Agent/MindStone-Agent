@@ -110,7 +110,7 @@ function Install-MindStoneStack {
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = '' }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = '' }
 
     # -------------------------------------------------------------------------
     # Output
@@ -1072,6 +1072,28 @@ try {
         return $null
     }
 
+    # Whether the Console being installed signs identity: its files (a local checkout, the installer's clone, or
+    # GitHub at the pinned ref) carry the signer's marker. Returns 'yes' or 'no', or $null when GitHub can't be reached.
+    $ConsoleSignerMarker = 'packages/api/markers/signed-identity-signer-v1'
+    function Test-ConsoleSignsIdentity([string]$Files) {
+        if ($Files -notmatch '^https?://') {
+            if ([IO.File]::Exists("$Files/$ConsoleSignerMarker")) { return 'yes' }
+            return 'no'
+        }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                [void](Invoke-WebRequest -Uri "$Files/$ConsoleSignerMarker" -UseBasicParsing -TimeoutSec 60)
+                return 'yes'
+            } catch {
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
+                if ($status -eq 404) { return 'no' }
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+            }
+        }
+        return $null
+    }
+
     # Whether Users' agents are on in this install's gateway: on, off or unknown. Off when it has no data volume yet.
     # Read with its own gateway image (the one its containers use, else the one compose built), without network.
     function Get-UsersAgentsState {
@@ -1455,7 +1477,28 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             } elseif ($usersAgents -ne 'off') {
                 Exit-Install "MindStone-Agent at $agentRefName doesn't verify the Console's signed identity (it has no $GatewayIdentityMarker), and whether Users' agents are on in this install couldn't be read. If they are, that version would let anyone with the gateway token act as any User. Start the stack once (Set-Location -LiteralPath $dirQ; docker compose up -d) and run this again, or install a version that has signed identity. Nothing was changed."
             }
+            $S.UsersAgents = $usersAgents
         }
+        # A Console that can't sign, while Users' agents are on: the gateway would have no Console key and refuse every
+        # Console request that names a user. Refused, never installed with enforcement quietly off (#394). Checked as
+        # early as the Console's files can be read (here for a checkout or GitHub files, right after the clone for a
+        # clone), and in every case again in the Console image, before anything is stopped or started.
+        function Stop-ConsoleLockout {
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -eq 'on') {
+                Exit-Install "Users' agents are on, but this Console can't sign requests: update the Console (-ConsoleRef) or turn multiUser.enabled off, then re-run."
+            } elseif ($S.UsersAgents -ne 'off') {
+                Exit-Install "Whether Users' agents are on in this install couldn't be read, and this Console can't sign requests: if they are, every Console request that names a user would be refused. Start the stack once (Set-Location -LiteralPath $dirQ; docker compose up -d) and re-run, or update the Console (-ConsoleRef)."
+            }
+        }
+        $consoleSigns = ''
+        if ($consoleCheckout) {
+            $consoleSigns = Test-ConsoleSignsIdentity $consoleCheckout
+        } elseif ($consoleOtherContext) {
+            $consoleSigns = Test-ConsoleSignsIdentity "$RawConsole/$consoleGitRef"
+            if ($null -eq $consoleSigns) { Exit-Install "github.com/$ConsoleRepo couldn't be reached to check the MindStone Console at $consoleRefName. Check this machine's internet connection and run this again." }
+        }
+        if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'
@@ -1584,6 +1627,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consoleClone) {
             Write-InstallLog "Cloning the Console at $consoleRefName..."
             $consoleCommit = Sync-ConsoleClone $consoleRefName
+            # Before .env names the new Console: one that can't sign, with Users' agents on, is refused here (#394).
+            if ((Test-ConsoleSignsIdentity $cloneDir) -eq 'no') { Stop-ConsoleLockout }
             Write-InstallLog "MindStone Console:  commit $consoleCommit"
             # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
             $consoleGitRef = $consoleCommit
@@ -1729,10 +1774,6 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # ---------------------------------------------------------------------
         # Build and start
         Write-InstallLog 'Building and starting the stack. The first build takes several minutes...'
-        if (-not $profiles) {
-            # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
-            [void](Invoke-Compose -Capture -ArgumentList @('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama'))
-        }
         $code = Invoke-Compose -ArgumentList @('build')
         if ($code -ne 0) { Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again." }
         # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up
@@ -1751,11 +1792,9 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 $identityPublicKey = $publicLine.Substring('PUBLIC_KEY='.Length)
                 Write-InstallLog "Signed identity: the gateway verifies the Console's key (key id $($keyIdLine.Substring('KEY_ID='.Length)))."
             } elseif ($derivedLines -ccontains 'NO_SIGNER') {
-                if ((Get-UsersAgentsState) -eq 'on') {
-                    $identityNote = "The Console in this stack is older than signed identity, and Users' agents are on (multiUser.enabled): every Console request that names a user is refused until the Console is updated. Update it with -ConsoleRef, or turn Users' agents off."
-                } else {
-                    $identityNote = 'The Console in this stack is older than signed identity; enforcement stays off until it is updated.'
-                }
+                # The backstop: a Console image that can't sign, with Users' agents on, is refused before anything stops.
+                Stop-ConsoleLockout
+                $identityNote = 'The Console in this stack is older than signed identity; enforcement stays off until it is updated.'
                 Write-InstallWarning $identityNote
             } else {
                 Exit-Install "The Console in this stack signs identity, but its key in $consoleEnv couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key."
@@ -1765,6 +1804,11 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-InstallLog "Signed identity: MindStone-Agent at $agentRefName doesn't verify it, so no Console key is set up."
         }
         Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
+        # Nothing is stopped or started before the checks above.
+        if (-not $profiles) {
+            # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
+            [void](Invoke-Compose -Capture -ArgumentList @('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama'))
+        }
         $code = Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')
         if ($code -ne 0) { Exit-Install "docker compose up failed (exit code $code). See the output above; then run this again." }
 

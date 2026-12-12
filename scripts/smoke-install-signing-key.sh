@@ -18,6 +18,8 @@
 #   (entry)   the entrypoint sets one or two keys, removes them when the variable is empty, leaves them when it is
 #             absent, and refuses a malformed value without showing it
 #   (doctor)  the doctor's identity.consoleKey line for each case
+#   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
+#             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
 #   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
 # CONSOLE_GIT_DIR=<a mindstone-console clone>: the Console trees come from its refs (CONSOLE_OLD_REF, default
 # origin/main; CONSOLE_NEW_REF, default origin/feat/394-console-signing) instead of made-up ones.
@@ -74,7 +76,10 @@ GH="${TMP_DIR}/github"; mkdir -p "${GH}"
 NETDOWN="${TMP_DIR}/netdown"
 # While this file exists, the derive step runs without console.env (the Console image gets no key).
 DERIVE_NO_ENV="${TMP_DIR}/derive-no-env"
-export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV
+# While this file exists, the derive step answers NO_SIGNER whatever the Console tree holds (an image that can't sign).
+DERIVE_NO_SIGNER="${TMP_DIR}/derive-no-signer"
+# The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
+export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "curl $*" >>"${CALLS}"
@@ -101,6 +106,16 @@ cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
 case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# The installer's shallow clone of the Console (clone_console): CLONE_FROM's files at a made-up commit.
+dir=""; prev=""
+for a in "$@"; do [[ "${prev}" != "-C" ]] || dir="${a}"; prev="${a}"; done
+case "$*" in
+  *" ls-remote "*) printf '4444444444444444444444444444444444444444\trefs/heads/main\n'; exit 0 ;;
+  *" init -q --template= "*) mkdir -p "${@: -1}"; exit 0 ;;
+  *" fetch -q --depth 1 "*) [[ -n "${CLONE_FROM:-}" ]] || exit 1; cp -R "${CLONE_FROM}/." "${dir}/"; exit 0 ;;
+  *" checkout -q --detach FETCH_HEAD") exit 0 ;;
+  *" rev-parse HEAD") echo 4444444444444444444444444444444444444444; exit 0 ;;
+esac
 exit 1
 EOF
 cat >"${STUB}/docker" <<'EOF'
@@ -136,6 +151,7 @@ case "$*" in
     vars=()
     while IFS= read -r line; do [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || vars+=("${line}"); done <"${dir}/console.env"
     [[ ! -e "${DERIVE_NO_ENV}" ]] || vars=()
+    if [[ -e "${DERIVE_NO_SIGNER}" ]]; then echo NO_SIGNER; exit 0; fi
     exec env -i PATH="${PATH}" "${vars[@]}" node -e "${script}" ;;
   *mongosh*"findOne({ email:"*) echo "OK:$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}" | grep . || echo none)" ;;
   *mongosh*"countDocuments({})"*) echo "OK:$(wc -l <"${USERS_DB}" | tr -d ' ')" ;;
@@ -387,12 +403,48 @@ run "${F}" freshproj --console-source "${CON_OLD}"
 check "(older) a downgraded Console: the run empties gateway.env's public key" '[[ "${rc}" == 0 && -z "$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]] && has_line "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
 entry "${FR}" "${F}/gateway.env"
 check "(older) a downgraded Console: the gateway's next start removes its key, so its chat isn't refused" '[[ "${erc}" == 0 && "$(config_keys "${FR}")" == absent && "$(verify "${FR}" "${F}/console.env")" == *"\"unsigned\":\"unsigned\""* ]]'
-# Users' agents on, and an older Console: the note says requests are refused, not that enforcement stays off.
+
+echo "== (lockout) Users' agents on, and a Console that can't sign =="
+# untouched: no docker compose build, stop, restart, down, up or rm reached the stub.
+untouched() { ! grep -qE "compose.* (build|stop|restart|down|up|rm)( |$)" "${CALLS}"; }
+LOCKOUT_MSG="Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run."
 OF="${TMP_DIR}/older-flag"
+# A running install with a Console that signs, then Users' agents turned on.
+run "${OF}" olderflagproj --source "${ROOT}" --console-source "${CON_NEW}"
 echo "olderflagproj_gateway-runtime" >>"${VOLUMES}"; echo gateway >"${IMAGES}"
 mkdir -p "${VOLROOT}/olderflagproj_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
-run "${OF}" olderflagproj --source "${ROOT}" --console-source "${CON_OLD}"
-check "(older) with Users' agents on, the note says Console requests naming a user are refused until the Console is updated" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents are on (multiUser.enabled): every Console request that names a user is refused until the Console is updated."* && "${out}" != *"enforcement stays off"* ]]'
+pub_signing="$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)"
+run "${OF}" olderflagproj
+check "(lockout) Users' agents on, re-running an install whose Console signs: not refused, the key kept (the normal update path)" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* && "$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" == "${pub_signing}" ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+env_before="$(digest "${OF}/.env")"; genv_before="$(digest "${OF}/gateway.env")"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(lockout) Users' agents on, a Console checkout that can't sign: refused with the message, exit non-zero" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]]'
+check "(lockout) refused before the build: the stack untouched (no build, stop, restart or up), .env and gateway.env as they were" 'untouched && [[ "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" ]]'
+# The backstop: the Console's files look like a Console that signs, but its image can't (NO_SIGNER).
+touch "${DERIVE_NO_SIGNER}"
+run "${OF}" olderflagproj --console-source "${CON_NEW}"
+rm -f "${DERIVE_NO_SIGNER}"
+check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* (stop|restart|down|up|rm)( |$)" "${CALLS}"'
+# The Console cloned at its ref (the default): refused right after the clone, before .env names it.
+CL="${TMP_DIR}/clone-flag"
+CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj --ref "${NEW_SHA}"
+check "(lockout) setup: the cloned Console that signs installs with a key" '[[ "${rc}" == 0 && "$(value "${CL}/.env" CONSOLE_BUILD_CONTEXT)" == "${CL}/console-src" ]] && pub_format "${CL}/gateway.env"'
+echo "cloneflagproj_gateway-runtime" >>"${VOLUMES}"
+mkdir -p "${VOLROOT}/cloneflagproj_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/cloneflagproj_gateway-runtime/data/config.json"
+CLONE_FROM="${CON_NEW}" run "${CL}" cloneflagproj
+check "(lockout) Users' agents on, the cloned Console signs: a re-run isn't refused" '[[ "${rc}" == 0 && "${out}" != *"can'"'"'t sign requests"* ]]'
+env_before="$(digest "${CL}/.env")"
+CLONE_FROM="${CON_OLD}" run "${CL}" cloneflagproj
+check "(lockout) Users' agents on, the Console cloned at a ref that can't sign: refused right after the clone, before .env names it or anything is built" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && untouched && [[ "$(digest "${CL}/.env")" == "${env_before}" ]]'
+# Users' agents can't be read (no gateway image) and the Console can't sign: refused too.
+: >"${IMAGES}"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(lockout) Users' agents unreadable, a Console that can't sign: refused, untouched" '[[ "${rc}" != 0 && "${out}" == *"couldn'"'"'t be read, and this Console can'"'"'t sign requests"* ]] && untouched'
+echo gateway >"${IMAGES}"
+printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/olderflagproj_gateway-runtime/data/config.json"
+run "${OF}" olderflagproj --console-source "${CON_OLD}"
+check "(lockout) Users' agents off, a Console that can't sign: proceeds with no key, saying enforcement stays off" '[[ "${rc}" == 0 && "${out}" == *"enforcement stays off until it is updated."* && -z "$(value "${OF}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+check "(lockout) nothing stops before the checks: the Ollama stop comes after the build and the derive" '[[ "$(grep -nE "compose.* build$" "${CALLS}" | cut -d: -f1)" -lt "$(grep -nE "compose.* rm --stop --force ollama$" "${CALLS}" | cut -d: -f1)" ]]'
 : >"${IMAGES}"
 
 echo "== (guard) a gateway without the marker while Users' agents are on =="
@@ -474,7 +526,9 @@ plain_doctor="$(doctor "${ER}" "${NO_ENV}")"
 check "(doctor) no key and Users' agents off: passes with a note, no warning" '[[ "${plain_doctor}" == *"[pass] identity.consoleKey: Signed identity isn'"'"'t enforced: no Console key is configured and Users'"'"' agents are off"* && "${plain_doctor}" != *"[warn]"* && "${plain_doctor}" != *"[fail]"* ]]'
 printf '{"multiUser":{"enabled":true}}\n' >"${ER}/data/config.json"
 flag_doctor="$(doctor "${ER}" "${O}/gateway.env")"
-check "(doctor) Users' agents on with an older Console on a stack: fails, saying to update the Console" '[[ "${flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but the Console in this stack is older than signed identity"* ]]'
+check "(doctor) Users' agents on with an older Console on a stack: fails, naming both fixes (update the Console, or multiUser.enabled off)" '[[ "${flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but the Console in this stack is older than signed identity"*"Update the Console (run the installer with a Console release that signs), or turn multiUser.enabled off"* ]]'
+native_flag_doctor="$(doctor "${ER}" "${NO_ENV}")"
+check "(doctor) Users' agents on and no key, not a stack: fails, naming both fixes" '[[ "${native_flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but no Console public key is configured"*"Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off"* ]]'
 check "(doctor) with the variable absent, the key set: passes naming the key id (the doctor reads config, not the variable)" '[[ "${no_var_doctor}" == *"[pass] identity.consoleKey: Signed identity is enforced with 1 Console key"* ]]'
 
 echo "== (readme) README B5 step 7, run as written, with its rotation =="

@@ -273,7 +273,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       ? "gateway.consoleIdentity is set but holds no usable ed25519 public key (publicKeys: one or two ed25519:<base64> strings), so every Console request that names a user is refused. Fix it on the gateway host"
       : stackConsoleOlder
         ? "Users' agents are on (multiUser.enabled), but the Console in this stack is older than signed identity, so no Console key is configured and every Console request that names a user is refused. Update the Console (run the installer with a Console release that signs), or turn multiUser.enabled off"
-        : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Configure the Console's key on the gateway host, or turn multiUser.enabled off");
+        : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off");
   } else if (consoleIdentityEnforced(config)) {
     const keyIds = [...new Set(consoleIdentityKeyEntries(config).map(consoleIdentityRawKey).filter((raw): raw is Buffer => raw !== undefined).map(consoleIdentityKeyId))];
     check(checks, "pass", "identity.consoleKey", `Signed identity is enforced with ${keyIds.length} Console key${keyIds.length === 1 ? "" : "s"}`, `key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`);
