@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A User's own agents through /user/agents (#391, MSA-2 part b). Non-live: a local model stub, no model is ever called.
+# A User's own agents through /user/agents (#391, second slice, part b). Non-live: a local model stub, no model is ever called.
 #   UR1 the index writer: version 2 written whole (temp file and rename, 0600) under its lock; a version 1 file's
 #       entries carried forward and still read; an entry the reader leaves out kept; a file in an unknown version, one
 #       that isn't JSON, an index.json link and an agents folder link refused with nothing written

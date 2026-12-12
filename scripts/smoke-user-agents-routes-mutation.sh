@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mutation check for a User's own agents through /user/agents (#391, MSA-2 part b): each refusal and check is turned off
+# Mutation check for a User's own agents through /user/agents (#391, second slice, part b): each refusal and check is turned off
 # in a copy of the tree, the copy is built, and scripts/smoke-user-agents-routes.sh must fail on the check named for that mutant (its first FAIL line must contain the
 # mutant's expected text). A mutant that leaves the smoke green, or that fails some other check first, fails this check.
 # Every mutant must build (a mutant that doesn't compile is a failure of this check, never a kill). The working tree is

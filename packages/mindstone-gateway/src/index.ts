@@ -1230,6 +1230,7 @@ function userApiDeps(): UserApiDeps {
   return {
     sendJson,
     readBody: readAdminBody,
+    readConfig: readGatewayConfigFile,
     // The owner key comes from the forwarded user exactly as a turn's does (forwardedUser, then turnCallerOf).
     callerOf: (req) => turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined),
     audit: appendAdminAudit,

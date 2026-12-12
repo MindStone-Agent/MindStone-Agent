@@ -1,5 +1,5 @@
 /**
- * A User's own agents (#391, MSA-2 part b; MULTI_USER_AGENTS_DESIGN.md §4.1 to §4.4): `/user/agents` to list, create,
+ * A User's own agents (#391, second slice, part b; MULTI_USER_AGENTS_DESIGN.md §4.1 to §4.4): `/user/agents` to list, create,
  * rename, describe, switch Ranked Recall for and remove them, the options the creation form needs, and the owner's
  * approvals queue for an agent's memory proposals.
  *
@@ -28,7 +28,6 @@ import {
   createUserAgent,
   isAgentModelAlias,
   isAutoRecallEnabled,
-  loadMindStoneConfig,
   maxAgentsPerUser,
   multiUserEnabled,
   readUserAgentIndex,
@@ -53,6 +52,8 @@ import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 export type UserApiDeps = {
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   readBody: (req: IncomingMessage, res: ServerResponse) => Promise<Record<string, unknown> | undefined>;
+  /** The gateway's one config reader (readGatewayConfigFile): the file as it loads now, or the last config that loaded. */
+  readConfig: (configPath: string) => { config?: MindStoneConfig };
   /** Who is asking, exactly as a turn resolves it (the forwarded user, read as the turn reads it, then turnCallerOf). */
   callerOf: (req: IncomingMessage) => TurnCaller;
   audit: (dataDir: string, event: Record<string, unknown>) => void;
@@ -213,8 +214,8 @@ function ownedAgents(config: MindStoneConfig | undefined, caller: TurnCaller, da
 export async function handleUserRequest(req: IncomingMessage, res: ServerResponse, url: URL, deps: UserApiDeps): Promise<void> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const config = loadMindStoneConfig(configPath).config;
-  // Off (or a config that can't be read): the routes don't exist, byte for byte the gateway's own "not found".
+  const config = deps.readConfig(configPath).config;
+  // Off (or no config has ever loaded): the routes don't exist, byte for byte the gateway's own "not found".
   if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
