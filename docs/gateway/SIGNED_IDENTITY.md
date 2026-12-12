@@ -49,6 +49,17 @@ Rules:
 - **The target** is the request target in origin form: the path and query of the full URL the signer fetches,
   serialised by `new URL(...)` (`url.pathname + url.search`), relative to the gateway's root. A proxy that rewrites
   the path in between breaks verification.
+- **Only values the gateway acts on unchanged are accepted.** The gateway trims every forwarded value before it uses
+  it, and normalises a user id further (NFKC, with whitespace, control and format characters taken out) where it
+  compares ids. A signature covers the bytes as sent, so the verifier refuses a signed request whose values would
+  change under those steps, rather than verifying one form and acting on another:
+  - every one of the five values equals itself trimmed (`String.prototype.trim`, which removes Unicode spaces such as
+    U+00A0 and U+3000 as well as ASCII ones);
+  - the user id and the role also equal their NFKC normalisation and contain no whitespace, control (`\p{Cc}`) or
+    format (`\p{Cf}`) character.
+
+  Such a request is `identity_signature_invalid`, so a signed id with a trailing no-break space, or in full-width or
+  other compatibility forms, never authenticates as the plain id.
 - The array form can't be field-shifted: no value can move into a neighbouring field.
 
 ## 3. The header
@@ -140,7 +151,7 @@ The shape is the service-token check's, with a code: `{ "ok": false, "error": "<
 | Status | Code | When |
 |---|---|---|
 | 401 | `identity_signature_required` | enforcement on, identity headers, no signature header |
-| 401 | `identity_signature_invalid` | a malformed header, an unknown key id, a signature that doesn't verify, a model that breaks the model rule |
+| 401 | `identity_signature_invalid` | a malformed header, an unknown key id, a signature that doesn't verify, a signed value the gateway would change (section 2), a model that breaks the model rule |
 | 401 | `identity_signature_expired` | outside the scope's window; the text says to check both clocks and send again |
 | 401 | `identity_signature_replayed` | a `request` signature already used |
 | 401 | `identity_signature_before_restart` | a `request` signature from before this gateway process started (section 5); the text says to send it again |
@@ -156,6 +167,8 @@ value.
 
 - Sign after the header values are final (after tenant placeholders are substituted), and send exactly what was signed.
 - Replace any incoming `x-mindstone-identity-signature`; a browser can't supply one.
+- Sign only values in the form section 2 accepts (a user id or role with any whitespace, control or format character,
+  or not in NFKC form, or any value with leading or trailing whitespace, is refused).
 - Sign only a header map that forwards identity (it has `x-mindstone-user-id` or `x-mindstone-user-role`); other
   endpoints get no signature.
 - A `request` signature gets a fresh nonce from a cryptographic random source, and is made right before the request
@@ -205,7 +218,9 @@ node scripts/gen-identity-signature-vectors.mjs --check
   for that request at `now = input.ts`.
 - `acceptedAtWindowEdges`: a vector that must still verify at the given `now`.
 - `negatives`: a request as the gateway sees it (`header`, `method`, `target`, `bodyBase64`, the five headers, `now`)
-  and the code a verifier must return. They cover the format, the signature and the windows. Route scope, the replay
+  and the code a verifier must return. They cover the format, the signature, the windows, and values the gateway would
+  change: those (`of: null`, named `signed-...`) carry a signature that is valid over the bytes as sent, so only the
+  value rule refuses them. Route scope, the replay
   set and the restart rule are gateway state, tested by the gateway's own checks.
 
 The Console and its journey harness keep byte-equal copies of the vectors file; a change here is made in both

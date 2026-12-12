@@ -242,6 +242,43 @@ const negatives = [
   negative("request-future-window", "A request signature 3 seconds ahead of the gateway's clock.", "request-admin-status", (r) => { r.now = TS - 3; }, EXPIRED),
 ];
 
+/**
+ * A request validly signed over identity values the gateway would change before acting on them (it trims every value,
+ * and normalises a user id with NFKC and drops whitespace, control and format characters). The signature verifies
+ * over the bytes as sent, so the gateway refuses the values instead: it never verifies one form and acts on another.
+ */
+function signedNegative(name, note, input, expect = INVALID) {
+  const v = vector(name, note, "A", input);
+  return {
+    name,
+    note,
+    of: null,
+    request: {
+      header: v.header,
+      method: v.input.method ?? (v.input.model === null ? "GET" : "POST"),
+      target: v.input.target ?? (v.input.model === null ? "/v1/models" : "/v1/chat/completions"),
+      bodyBase64: v.input.bodyBase64,
+      headers: v.input.headers,
+      now: v.input.ts,
+    },
+    expect,
+  };
+}
+const PLAIN = "6650f1c2a9b3e4d5f6a7b8ca";
+const chatWith = (headers) => ({ ts: TS, scope: "chat", model: "mindstone/default", headers: { "x-mindstone-user-role": "USER", "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005", ...headers } });
+negatives.push(
+  signedNegative("signed-user-id-trailing-nbsp", "A signed user id with a trailing no-break space, which the gateway's trim would take off.", chatWith({ "x-mindstone-user-id": `${PLAIN}\u00a0` })),
+  signedNegative("signed-user-id-trailing-ideographic-space", "A signed user id with a trailing ideographic space (U+3000).", chatWith({ "x-mindstone-user-id": `${PLAIN}\u3000` })),
+  signedNegative("signed-user-id-full-width", "A signed user id in full-width characters, which NFKC folds to the plain id.", chatWith({ "x-mindstone-user-id": [...PLAIN].map((c) => String.fromCodePoint(c.codePointAt(0) + 0xfee0)).join("") })),
+  signedNegative("signed-user-id-superscript", "A signed user id ending in a superscript two (U+00B2), which NFKC folds to 2.", chatWith({ "x-mindstone-user-id": `${PLAIN.slice(0, -1)}\u00b2` })),
+  signedNegative("signed-user-id-zero-width", "A signed user id with a zero-width space inside it (a format character).", chatWith({ "x-mindstone-user-id": `${PLAIN.slice(0, 12)}\u200b${PLAIN.slice(12)}` })),
+  signedNegative("signed-user-id-inner-space", "A signed user id with a space inside it.", chatWith({ "x-mindstone-user-id": `${PLAIN.slice(0, 12)} ${PLAIN.slice(12)}` })),
+  signedNegative("signed-role-trailing-nbsp", "A signed role with a trailing no-break space.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-user-role": "USER\u00a0" })),
+  signedNegative("signed-role-full-width", "A signed role in full-width letters.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-user-role": "ＡＤＭＩＮ" })),
+  signedNegative("signed-conversation-trailing-nbsp", "A signed conversation id with a trailing no-break space.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-conversation-id": "c0ffee00-0000-4000-8000-000000000005\u00a0" })),
+  signedNegative("signed-history-leading-nbsp", "A signed history header with a leading no-break space.", chatWith({ "x-mindstone-user-id": PLAIN, "x-mindstone-history": "\u00a0full" })),
+);
+
 /** Window edges that must still verify. */
 const accepted = [
   { name: "chat-oldest", of: "chat-admin-turn", now: TS + 300 },
