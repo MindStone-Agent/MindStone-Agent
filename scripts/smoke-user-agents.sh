@@ -387,7 +387,14 @@ mkdirSync(join(root, "handbook", "sources"), { recursive: true });
 writeFileSync(join(root, "handbook", "kb.json"), JSON.stringify({ name: "Handbook" }));
 writeFileSync(join(root, "handbook", "sources", "lockers.md"), "# Lockers\n\nEvery locker code is listed in the handbook under INSTALLKB-MARK.\n");
 const done = await ingestMindStoneKnowledgebase(root, "handbook", {});
-if (!done.ok) { console.error(done.error); process.exit(1); }' || fail GU1 "the install knowledge base did not ingest"
+if (!done.ok) { console.error(done.error); process.exit(1); }
+// Atlas own Documents knowledge base (#530): recalled in its turns only.
+const own = join(process.env.DATA, "agents", "ua-a1", "knowledgebases");
+mkdirSync(join(own, "documents", "sources"), { recursive: true });
+writeFileSync(join(own, "documents", "kb.json"), JSON.stringify({ name: "Documents" }));
+writeFileSync(join(own, "documents", "sources", "atlas.md"), "# Atlas notes\n\nThe locker code reminder for Atlas is OWNKB-MARK.\n");
+const ownDone = await ingestMindStoneKnowledgebase(own, "documents", {});
+if (!ownDone.ok) { console.error(ownDone.error); process.exit(1); }' || fail GU1 "the knowledge bases did not ingest"
 
 start_gateway() {
   mkdir -p "${DATA}/gateway"
@@ -503,6 +510,8 @@ if (!admin.last.prompt.includes("LOCALTEXT-MARK")) F("GU4", "control: the Admin 
 if (recalled.last.prompt.includes("LOCALTEXT-MARK")) F("GU4", "a User agent turn recalled the install documents");
 if (!admin.last.prompt.includes("INSTALLKB-MARK")) F("GU4", "control: the Admin turn did not recall the install knowledge base");
 if (recalled.last.prompt.includes("INSTALLKB-MARK")) F("GU4", "a User agent turn recalled the install knowledge base");
+if (!recalled.last.prompt.includes("OWNKB-MARK")) F("GU4", "a User agent turn does not recall its own Documents");
+if (admin.last.prompt.includes("OWNKB-MARK")) F("GU4", "a User agent own Documents reached the Admin turn");
 delta = (await chat("user", "user-two", "mindstone/ua-b1", "b1-c9", "LEARN-NONE hello")).last;
 if (!delta || delta.prompt.includes("IDENT-A1-MARK") || delta.prompt.includes("USER-A1-MARK")) F("GU4", "another agent was given Atlas identity files");
 console.log("GU4 ok");
