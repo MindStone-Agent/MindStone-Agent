@@ -25,6 +25,10 @@ set -euo pipefail
 #   GU7 /v1/models lists each caller's own agents, by name, and nobody else's
 #   GU8 the gateway log (/admin/logs, T13) holds no message text from User turns
 #   GU9 an agent with no model to run on (a version 1 record, no routing.defaultModel) is refused readably, never run
+#   GU10 the turn gives a User agent's turn empty skill and KB lists: called directly with tools allowed, no installed skill
+#        reaches its prompt (the Admin's turn, called the same way, is offered it)
+#   GU11 the turn checks a User agent's model itself: called directly, a model Pi doesn't know is answered readably and
+#        no model is asked
 #       on Pi's default
 #   Binds gateway port base+120 (serialize per smoke protocol); starts a local model stub on a free port.
 
@@ -135,10 +139,14 @@ if (gw.agentIdFromModel(on, "mindstone/ua-a1", undefined, "non_owner") !== "ua-a
 if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "UA-a1") F("UA2", "the prefix in another case fell back to default with Users' agents on");
 if (gw.agentIdFromModel(off, "mindstone/ua-a1", undefined, "non_owner") !== "default") F("UA2", "with Users' agents off a ua- model no longer falls back as before");
 // A model that looks like a User agent but isn't written exactly is refused (never the default agent) with them on.
-for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1"]) {
+for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1", "mindstone/ ua-a1", "mindstone//ua-a1", "\u200bmindstone/ua-a1", "\uff4dindstone/ua-a1", "mindstone/\uff55\uff41-a1", "mindstone/ua\u0000-a1"]) {
   const id = gw.agentIdFromModel(on, model, undefined, "non_owner");
   if (id === "default" || store(id, on, ONE).ok) F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}`);
   if (gw.agentIdFromModel(off, model, undefined, "non_owner") !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} no longer falls back as before`);
+}
+// Other strings that are not a ua- id keep the existing fallback to the default agent (the hyphen only).
+for (const model of ["mindstone/ua_a1", "mindstone/ua\u2010a1", "mindstone/helper-ua-a1"]) {
+  if (gw.agentIdFromModel(on, model, undefined, "non_owner") !== "default") F("UA2", `${JSON.stringify(model)} no longer falls back to the default agent`);
 }
 console.log("UA2 ok");
 
@@ -163,8 +171,12 @@ console.log("UA3 ok");
 // UA4: what a User agent turn may use.
 const caps = ua.capabilitiesForTurn(on, userPaths, { rankedRecall: true });
 if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || Object.keys(caps).length !== 3) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
-const comps = ua.USER_AGENT_TURN_COMPONENTS;
+const comps = ua.userAgentTurnComponents();
 if (!Array.isArray(comps.skills) || comps.skills.length || !Array.isArray(comps.globalKnowledgebases) || comps.globalKnowledgebases.length || !Array.isArray(comps.stepKnowledgebases) || comps.stepKnowledgebases.length) F("UA4", `a User agent turn components are not empty lists: ${JSON.stringify(comps)}`);
+// Each turn gets its own lists: what one turn adds to them never reaches the next.
+comps.skills.push("ADDED-SKILL"); comps.globalKnowledgebases.push("ADDED-KB"); comps.stepKnowledgebases.push("ADDED-KB");
+const nextComps = ua.userAgentTurnComponents();
+if (nextComps.skills.length || nextComps.globalKnowledgebases.length || nextComps.stepKnowledgebases.length) F("UA4", `one turn's lists reach the next: ${JSON.stringify(nextComps)}`);
 if (ua.capabilitiesForTurn(on, userPaths, { rankedRecall: false })?.rankedRecall !== false) F("UA4", "Ranked Recall is not the record's");
 if (ua.capabilitiesForTurn(on, core.defaultAgentPaths(), undefined) !== undefined) F("UA4", "the default store has capabilities");
 const piConfig = { ...on, routing: { mode: "pi-session", pi: { gatewayBuiltinTools: ["bash"] } }, sandbox: { enabled: true } };
@@ -555,6 +567,10 @@ const oaiCases = [
   ["User 2 naming Atlas with the prefix in another case", { model: "MindStone/ua-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with a trailing space", { model: "mindstone/ua-a1 " }, who("user", "user-two", "r1")],
   ["User 1 naming Atlas not written exactly", { model: "MindStone/ua-a1" }, who("user", "user-one", "r1")],
+  ["User 2 naming Atlas with a space after the slash", { model: "mindstone/ ua-a1" }, who("user", "user-two", "r1")],
+  ["User 2 naming Atlas with two slashes", { model: "mindstone//ua-a1" }, who("user", "user-two", "r1")],
+  ["User 2 naming Atlas after a zero-width space", { model: "\u200bmindstone/ua-a1" }, who("user", "user-two", "r1")],
+  ["User 2 naming Atlas with a full-width m", { model: "\uff4dindstone/ua-a1" }, who("user", "user-two", "r1")],
 ];
 for (const [label, body, headers] of oaiCases) {
   const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "REFUSED-PROBE" }] }, headers);
@@ -679,6 +695,68 @@ if (failedGroups) process.exit(1);
 
 JS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/gateway.mjs" || echo "FAIL GU: some groups failed (see above)" >&2; else node "${UNIT_DIR}/gateway.mjs" || fail GU "the gateway phase (see above)"; fi
+
+# GU10: the turn itself gives a User agent's turn its own empty lists. Called directly with tools allowed (no entry
+# point does this for a User agent today), an installed skill still never reaches the turn's prompt; the Admin's
+# turn, called the same way, is offered it.
+cat >"${UNIT_DIR}/components.mjs" <<'JS'
+import { mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const { appendTranscriptEntry, writeInstalledMindStoneSkill } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const { runConfiguredRoute, turnAgentStore } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
+const { turnCallerOf, INSTALL_CALLER } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/user-agents.js`);
+const F = (what) => { console.error(`FAIL GU10: ${what}`); process.exit(1); };
+const skillsDir = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "gu10-skills");
+mkdirSync(skillsDir, { recursive: true });
+writeInstalledMindStoneSkill(skillsDir, { id: "gu10skill", label: "Gu10skill", description: "GU10-SKILL-DESC does things", whenToUse: ["asked"], outputs: [], safetyNotes: [], origin: "custom" }, "GU10-SKILL-BODY");
+const config = { ...JSON.parse(readFileSync(process.env.CONFIG, "utf8")), skills: { dir: skillsDir } };
+const promptOf = (probe) => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat" && r.prompt?.includes(probe)).at(-1)?.prompt;
+for (const [label, agentId, caller, audience, sessionKey, probe] of [
+  ["a User agent turn", "ua-a2", turnCallerOf({ userId: "user-one", userRole: "user" }, true), "agent_owner", "user:user-one:ua-a2:gu10", "GU10-USER-PROBE"],
+  ["control: the Admin turn", "default", INSTALL_CALLER, "owner", "agent:default:gu10", "GU10-ADMIN-PROBE"],
+]) {
+  const store = turnAgentStore(agentId, config, caller);
+  if (!store.ok) F(`${label}: no store`);
+  appendTranscriptEntry({ sessionKey, agentId, role: "user", text: `LEARN-NONE ${probe}`, source: "smoke" }, { paths: store.paths });
+  const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience, toolsAllowed: true, config });
+  if (routed.status !== 200) F(`${label}: ${routed.status} ${JSON.stringify(routed.body).slice(0, 300)}`);
+  const prompt = promptOf(probe);
+  if (!prompt) F(`${label}: the turn reached no model`);
+  const offered = prompt.includes("GU10-SKILL-DESC");
+  if (audience === "agent_owner" && offered) F("a User agent turn was offered an installed skill");
+  if (audience === "owner" && !offered) F("control: the Admin turn was not offered the installed skill");
+}
+console.log("GU10 ok");
+process.exit(0);
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/components.mjs" || echo "FAIL GU10: (see above)" >&2; else node "${UNIT_DIR}/components.mjs" || fail GU10 "turn components (see above)"; fi
+
+# GU11: the turn checks a User agent's model itself, as well as the two entry points: called directly, an agent whose
+# model Pi doesn't know is answered readably, and no model is asked (Pi would run another one).
+cat >"${UNIT_DIR}/model.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+const { appendTranscriptEntry } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const { runConfiguredRoute, turnAgentStore } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
+const { turnCallerOf, unavailableUserAgentModelText } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/user-agents.js`);
+const F = (what) => { console.error(`FAIL GU11: ${what}`); process.exit(1); };
+const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+const chatsWith = (probe) => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat" && r.prompt?.includes(probe));
+const one = turnCallerOf({ userId: "user-one", userRole: "user" }, true);
+for (const [agentId, probe] of [["ua-m1", "GU11-MISSING-PROBE"], ["ua-a2", "GU11-KNOWN-PROBE"]]) {
+  const store = turnAgentStore(agentId, config, one);
+  if (!store.ok) F(`${agentId}: no store`);
+  const sessionKey = `user:user-one:${agentId}:gu11`;
+  appendTranscriptEntry({ sessionKey, agentId, role: "user", text: `LEARN-NONE ${probe}`, source: "smoke" }, { paths: store.paths });
+  const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "agent_owner", config });
+  if (agentId === "ua-m1") {
+    if (routed.status !== 409 || routed.body?.code !== "model_unavailable" || routed.body?.error !== unavailableUserAgentModelText("stub/missing")) F(`a model Pi doesn't know, called directly: ${routed.status} ${JSON.stringify(routed.body).slice(0, 300)}`);
+    if (chatsWith(probe).length) F(`a model Pi doesn't know, called directly: ran on ${chatsWith(probe).map((r) => r.model).join(", ")}`);
+  } else if (routed.status !== 200 || chatsWith(probe).length !== 1) F(`control: a model Pi knows, called directly: ${routed.status} ${JSON.stringify(routed.body).slice(0, 300)}`);
+}
+console.log("GU11 ok");
+process.exit(0);
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/model.mjs" || echo "FAIL GU11: (see above)" >&2; else node "${UNIT_DIR}/model.mjs" || fail GU11 "the model check in the turn (see above)"; fi
 
 # --- GU9: no model to run on (a version 1 record, no routing.defaultModel) ---
 kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid

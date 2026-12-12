@@ -714,7 +714,7 @@ export function rejectProposedAction(
     if (!undone) {
       throw new ApprovalActionError(`a send for ${approved.id} is already queued, or the approval changed, so rejecting it wouldn't stop it; check the ${interrupted.connectorId} queue`, "already_queued", 409);
     }
-    action = store.get(id) ?? approved;
+    action = store.get(approved.id) ?? approved;
   }
   if (action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
   const rejectQueue = action.kind === "connector_send" ? action.connectorId : action.kind === "connector_mutation" ? action.mutation?.connectorId : undefined;

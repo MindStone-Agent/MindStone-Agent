@@ -69,7 +69,7 @@ import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVis
 import {
   INSTALL_CALLER,
   NO_USER_AGENT_MODEL_TEXT,
-  USER_AGENT_TURN_COMPONENTS,
+  userAgentTurnComponents,
   unavailableUserAgentModelText,
   RESERVED_SESSION_KEY_CODE,
   RESERVED_SESSION_KEY_TEXT,
@@ -1780,8 +1780,9 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
   // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
-  // resolved (turnAgentStore), and anyone else is refused. A model that looks like one but isn't written exactly
-  // `mindstone/<id>` (another case, spaces, no "mindstone/") is refused too: never the default agent.
+  // resolved (turnAgentStore), and anyone else is refused. A model that spells one another way than `mindstone/<id>`
+  // (another case, full-width forms, spaces, zero-width or control characters, more than one slash, no "mindstone/") is
+  // refused too: never the default agent. Other strings that are not a ua- id keep the fallback to "default".
   if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
   if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
@@ -1791,9 +1792,12 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
 /** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
 const NOT_A_USER_AGENT_ID = "ua-";
 
-/** A model id that looks like a User agent's, in any case or spacing, with or without "mindstone/". */
+/** A model id that spells a User agent's, folded as below, with or without "mindstone/" (the hyphen only). */
 function looksLikeUserAgentModel(model: string): boolean {
-  return /^(mindstone\/)?ua-/.test(model.trim().toLowerCase());
+  // Folded the way session keys are (#391): whatever its case, full-width forms, spaces, or zero-width and control
+  // characters, a spelling of a ua- id is answered as an agent this request can't use.
+  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
+  return /^(mindstone\/+)?ua-/.test(folded);
 }
 
 /**
@@ -3160,6 +3164,9 @@ async function runConfiguredRouteUncounted(input: {
   const capabilities = capabilitiesForTurn(input.config, agentPaths, agentRecord);
   const lockedModel = capabilities ? userAgentModel(input.config, agentRecord) : undefined;
   if (capabilities && !lockedModel) return { routed: true, status: 409, body: { ok: false, error: NO_USER_AGENT_MODEL_TEXT, code: "no_model" } };
+  // The entry points check this before anything is stored; the turn checks it again for any caller that reaches it
+  // another way, since Pi would run a model id it doesn't know on another model.
+  if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return { routed: true, status: 409, body: { ok: false, error: unavailableUserAgentModelText(lockedModel), code: "model_unavailable" } };
   const provider = resolveProvider(input.config, agentPaths);
   if (!provider) return { routed: false, status: 501, body: undefined };
 
@@ -3406,7 +3413,7 @@ async function runConfiguredRouteUncounted(input: {
     // step from the task's words, so nothing is worked out again for it.
     // A User agent's turn: no skills and no knowledge base lists at all (an absent list means "every one"), so no
     // consumer can reach the install's skills or KBs through a gate it forgets (#391).
-    const turnComponents = capabilities ? { ...USER_AGENT_TURN_COMPONENTS } : input.componentBounds ?? resolveTurnComponents({
+    const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds ?? resolveTurnComponents({
       persona: personaResult.persona,
       failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
       decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),

@@ -9,7 +9,7 @@
  * - Ownership is by owner key (`console:<user part>`), never by role: an Admin who owns a User agent reaches it, and no
  *   one reaches someone else's. The install caller owns none.
  */
-import { agentStoreKey, consoleSessionKeyPart, consoleUserOwnerKey, isUserAgentStore, multiUserEnabled, type AgentPaths, type MindStoneConfig } from "@mindstone-agent/core";
+import { agentStoreKey, consoleSessionKeyPart, consoleUserOwnerKey, isUserAgentStore, multiUserEnabled, type AgentPaths, type MindStoneConfig, type MindStoneTurnComponents } from "@mindstone-agent/core";
 
 /** Who a request is for. */
 export type TurnCaller = {
@@ -109,8 +109,11 @@ export function capabilitiesForTurn(_config: MindStoneConfig | undefined, paths:
 /**
  * A User agent's turn components (#391): no skills and no knowledge base lists at all. An absent list means "every
  * one", so a turn without a persona would otherwise allow every installed skill and global KB to whatever reads them.
+ * Fresh lists on every call, so nothing one turn adds to its lists reaches another turn.
  */
-export const USER_AGENT_TURN_COMPONENTS: Readonly<{ skills: string[]; globalKnowledgebases: string[]; stepKnowledgebases: string[] }> = Object.freeze({ skills: [], globalKnowledgebases: [], stepKnowledgebases: [] });
+export function userAgentTurnComponents(): MindStoneTurnComponents & { skills: string[]; globalKnowledgebases: string[]; stepKnowledgebases: string[] } {
+  return { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };
+}
 
 /** The readable answer for a request that names another model for a User agent (#417): the model is fixed. */
 export function lockedModelRefusalText(model: string): string {
