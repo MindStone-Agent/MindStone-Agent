@@ -155,6 +155,7 @@ export function getMindStoneSystemStatus(env: NodeJS.ProcessEnv = process.env): 
         routeRules: loadedConfig.config?.personas?.routes?.length ?? 0,
         resolvedForDefaultSession: resolveMindStonePersona({
           config: loadedConfig.config,
+          agentId: loadedConfig.config?.routing?.defaultAgentId ?? "default",
           sessionKey: resolveConfiguredSessionKey(loadedConfig.config, { agentId: loadedConfig.config?.routing?.defaultAgentId ?? "default" }),
         }),
       };

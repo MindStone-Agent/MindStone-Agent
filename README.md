@@ -131,7 +131,7 @@ Entra ID sign-in is planned (#393), and keyless workload identity for model endp
 - content packs — Phase 1 signed local pack lifecycle: `build` / `inspect` / `install` / `verify` / `remove` / `status` / `keygen` / `trust-add`, ed25519-signed `.mspack` bundles with a shipped-publisher trust seed, an extraction guard (path traversal refused), a prompt-surface integrity gate, and a knowledgebase whitelist (`smoke:packs` — green **2026-07-14**);
 - channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / Synapse / email / calendar / Microsoft Teams connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:synapse`, `smoke:email`, `smoke:calendar`, `smoke:teams`); Teams receives on a Gateway route (`/api/messages`) that verifies every Bot Connector token itself, against a local stub Bot Connector and test signing keys;
 - App Engine / Agent Mesh v1 scaffold — in-process `runMindStone()` runtime and logically-isolated multi-agent mode (`smoke:app-engine`);
-- the newest features, each with its own smoke, non-live: the sandboxed shell and its owner-approved network access (`scripts/smoke-sandbox.sh`, `smoke:egress-proxy`, `smoke:egress-approval`), files the agent hands the user (`scripts/smoke-files.sh`), MCP tools, the deck service and stack MCP add-ons (`smoke:mcp`, `smoke:decks`, `smoke:stack-mcp-urls`), delegation (`scripts/smoke-delegate.sh`), images in a chat turn (`scripts/smoke-chat-vision.sh`), and document upload into knowledge bases (`smoke:kb-upload`).
+- the newest features, each with its own smoke, non-live: the sandboxed shell and its owner-approved network access (`scripts/smoke-sandbox.sh`, `smoke:egress-proxy`, `smoke:egress-approval`), files the agent hands the user (`scripts/smoke-files.sh`), MCP tools, the deck service and stack MCP add-ons (`smoke:mcp`, `smoke:decks`, `smoke:stack-mcp-urls`), delegation (`scripts/smoke-delegate.sh`), each agent's own persona and delegation switches (`smoke:agent-persona-delegation`, with its mutation check `smoke:agent-persona-delegation-mutation`), images in a chat turn (`scripts/smoke-chat-vision.sh`), and document upload into knowledge bases (`smoke:kb-upload`).
 
 **Live-validated (2026-07-01):**
 
@@ -242,7 +242,7 @@ We recommend a model from the Qwen, DeepSeek, GLM, Kimi or MiniMax families, run
 These are in the Console, signed in as an admin, from the **MindStone** section of the left sidebar. Changes marked "advanced" need advanced settings turned on first (MindStone settings, **Advanced settings**; it lasts one hour).
 
 - **Documents.** On the **Documents** page, add a `.md` or `.txt` file. The agent then recalls it in chat and cites it by its file name. A persona can have documents of its own, added on the **Personas** page. See [docs/operations/KNOWLEDGEBASES.md](docs/operations/KNOWLEDGEBASES.md).
-- **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's Ollama setup records this for a local Ollama model that Ollama says has vision), or else described by the **Vision model** chosen on the **Models** page. Models set up through Ollama Cloud are not recorded as reading images, so with one of them, choose a vision model. With neither, the agent is told it can't see the image and where a vision model is set.
+- **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's setup records this for a local Ollama or Ollama Cloud model that Ollama says has vision, and the gateway records it at start for a model set up before that), or else described by the **Vision model** chosen on the **Models** page. With neither, the agent is told it can't see the image and where a vision model is set.
 - **The sandbox and network approvals.** Turn on the sandboxed shell (advanced): in MindStone settings, choose the config section `sandbox` and save `{ "enabled": true }`. The agent's shell and file tools then run in the stack's `sandbox` container, which reaches no network until you approve a domain. When a task needs one (a package index, say), the agent asks, and you approve (advanced) or reject the card on the **Approvals** page. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md); files the agent hands you are in [docs/operations/FILES.md](docs/operations/FILES.md).
 - **Web search and reading pages.** The owner's turns have `web_fetch` (read a public page) by default, and `web_search` once a search provider (SearXNG or Brave) is set; Settings has the switch to turn them off. See [docs/operations/WEB_TOOLS.md](docs/operations/WEB_TOOLS.md).
 - **A plan for multi-step work.** The owner's turns have `todo`: the agent writes the steps of a longer request, keeps them current, and marks them done before it says the work is done. The Console shows the plan beside the chat; edits and regenerates take it back. See [docs/operations/TODO_TOOL.md](docs/operations/TODO_TOOL.md).
@@ -554,7 +554,7 @@ Choose **one** path.
 
 ##### B2(a). In a terminal: `mindstone onboard`
 
-`mindstone onboard` and `mindstone auth login <provider>` are **interactive**: they need a real terminal (TTY), and an OAuth login opens a browser. If you are an agent without a TTY, either ask the human to run this in the checkout folder, or use path B2(b):
+`mindstone onboard` and `mindstone auth login openai-codex` are **interactive**: they need a real terminal (TTY), and an OAuth login opens a browser. If you are an agent without a TTY, either ask the human to run this in the checkout folder, or use path B2(b):
 
 ```bash
 mindstone onboard
@@ -678,7 +678,7 @@ Onboarding walks through:
 - risk notice and runtime isolation;
 - QuickStart vs manual setup;
 - provider-first model/account setup;
-- optional embedded OAuth login through isolated Pi auth;
+- optional ChatGPT Plus/Pro sign-in (embedded OAuth) through isolated Pi auth;
 - profile selection;
 - collaboration preferences;
 - memory/checkpoint preferences;
@@ -692,13 +692,15 @@ mindstone config --section routing
 mindstone config --sections gateway,memory
 ```
 
-Connect a provider account through MindStone’s isolated auth path:
+Sign in with a ChatGPT Plus/Pro plan through MindStone’s isolated auth path:
 
 ```bash
 mindstone auth login openai-codex
 ```
 
 MindStone-Agent does not require or use your global Pi auth directory for its normal runtime. Credentials are stored under the project/runtime isolation path.
+
+**Subscription sign-in is ChatGPT Plus/Pro only.** MindStone no longer offers Claude subscription (Claude Pro/Max) sign-in: Anthropic's terms don't allow third-party apps to offer Claude.ai sign-in. For Claude models, use an Anthropic API key, Amazon Bedrock, Google Vertex AI or Microsoft Foundry. A Claude sign-in stored before this change keeps working until an Admin replaces it; `mindstone doctor`, the CLI and the gateway warn about it, and an Admin can replace it with an API key on the Console's Model providers page. Doctor and the gateway's startup log also warn when `ANTHROPIC_OAUTH_TOKEN` is set in the gateway's environment, for example in `.runtime/env.local` (they check only that it is set, never its value), and when a sign-in token was stored as the Anthropic API key (directly or through a variable). The setup wizard refuses a sign-in token pasted as an API key, and for a key's variable takes one variable name and refuses `ANTHROPIC_OAUTH_TOKEN` or any variable that holds a sign-in token. Other subscription sign-ins (GitHub Copilot, Kimi, xAI, Meta, Google AI Ultra) are offered only after their terms are checked; a sign-in already stored keeps working.
 
 ## Runtime isolation
 
@@ -724,6 +726,8 @@ For development, use the project wrapper instead of bare global Pi:
 ```bash
 ./scripts/pi-agent
 ```
+
+Its `/login` list offers only ChatGPT Plus/Pro sign-in, like the rest of MindStone: the wrapper loads `scripts/pi-sign-in-filter.ts`, which takes Pi's sign-in method off every other provider (API keys still work). A Claude sign-in stored earlier isn't used by Pi run this way; the gateway, `mindstone chat` and the TUI keep using it until it is replaced.
 
 ## CLI commands
 

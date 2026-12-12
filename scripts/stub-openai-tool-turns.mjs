@@ -36,6 +36,8 @@
 //   POST /v1/embeddings: a 16-number vector a text (a hashed bag of words), with usage prompt_tokens
 //   7 per input; each request is recorded as { embeddings: n, sentinels }.
 //   anything else: "STUB-TOOL-TURNS-OK"
+// Each chat request's record also carries `delegateEnum`, the agents its delegate tool may name, when it
+// has one (#534). With STUB_OPENAI_BODIES set, each request's messages and tools are appended to that file.
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { handleOllamaDecisionRoutes, defaultAnswer, learningNeeds } from "./stub-systemone.mjs";
@@ -43,6 +45,13 @@ import { handleOllamaDecisionRoutes, defaultAnswer, learningNeeds } from "./stub
 const RECORD = process.env.STUB_OPENAI_RECORD;
 // Comma-separated strings; the record says which ones each request carried anywhere.
 const SENTINELS = (process.env.STUB_OPENAI_SENTINELS ?? "").split(",").filter(Boolean);
+
+/** The agents a request's delegate tool may name (its `agent` enum), when it has one. */
+function delegateEnumOf(tools) {
+  const delegate = (tools ?? []).find((t) => t?.function?.name === "delegate");
+  const values = delegate?.function?.parameters?.properties?.agent?.enum;
+  return Array.isArray(values) ? { delegateEnum: values } : {};
+}
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -192,8 +201,10 @@ const server = createServer((req, res) => {
       const toolMessages = messages.filter((message) => message?.role === "tool").map((message) => textOf(message.content));
       if (RECORD) {
         const sentinels = SENTINELS.filter((sentinel) => body.includes(sentinel));
-        appendFileSync(RECORD, `${JSON.stringify({ trigger, step, tools: (parsed.tools ?? []).map((t) => t?.function?.name), sentinels, startedAt, toolMessages })}\n`);
+        appendFileSync(RECORD, `${JSON.stringify({ trigger, step, tools: (parsed.tools ?? []).map((t) => t?.function?.name), sentinels, startedAt, toolMessages, ...delegateEnumOf(parsed.tools) })}\n`);
       }
+      // Smoke tests only: the whole request (messages and tools), for a byte-for-byte comparison.
+      if (process.env.STUB_OPENAI_BODIES) appendFileSync(process.env.STUB_OPENAI_BODIES, `${JSON.stringify({ trigger, messages, tools: parsed.tools ?? [] })}\n`);
       const done = () => { if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ done: trigger, startedAt, finishedAt: Date.now() })}\n`); };
       res.on("close", done);
       if (step.delayMs) {
