@@ -444,6 +444,23 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
   }
 
   /**
+   * A provider's API key as Pi resolves it for a call, with the provider key
+   * source policy applied (a refused provider gets its refusal, never a key),
+   * for the gateway's own lookups to that provider (#498). The key is never
+   * logged; a refusal names the field, not the value.
+   */
+  async providerApiKey(provider: string): Promise<{ ok: true; apiKey?: string; baseUrl?: string } | { ok: false; error: string }> {
+    const { registry } = await this.#load();
+    const piModel = registry.getAll().find((model) => model.provider === provider);
+    if (!piModel) return { ok: false, error: `${provider} has no registered model` };
+    const refusal = providerKeySourceRefusal(this.#agentDir, provider, piModel.id);
+    if (refusal) return { ok: false, error: refusal };
+    const auth = await registry.getApiKeyAndHeaders(piModel);
+    if (!auth.ok) return { ok: false, error: auth.error };
+    return { ok: true, ...(auth.apiKey ? { apiKey: auth.apiKey } : {}), ...(auth.baseUrl ? { baseUrl: auth.baseUrl } : {}) };
+  }
+
+  /**
    * One short answer to one prompt from the routing model, with no tools, no
    * session and nothing stored: a conversation title (#205). The model is
    * resolved as a chat's is (the named one, else the configured default).
