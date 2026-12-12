@@ -608,6 +608,7 @@ attempt("F6", () => {
   // name | file | where the path starts | where it ends | the code.ts calls it must make
   const PATHS = [
     ["CLI --from-dir (mindstone skill build)", "packages/mindstone-cli/src/index.ts", 'if (subcommand === "build") {', 'if (subcommand === "files") {', ["readSkillSourceDir(", "buildMindStoneSkillDraft("]],
+    ["CLI skill files (prints a skill's manifest and where its files are)", "packages/mindstone-cli/src/index.ts", 'if (subcommand === "files") {', 'if (subcommand === "install") {', ["loadMindStoneSkillArtifact("]],
     ["admin API upload (POST /admin/skills/drafts)", GW, 'url.pathname === "/admin/skills/drafts"', "const skillDraftMatch", ["readSkillDraftBody(", "decodeSkillFilesUpload(", "buildMindStoneSkillDraft("]],
     ["admin API install (POST /admin/skills/<id>/install)", GW, "const skillInstallMatch", "const skillToggleMatch", ["installMindStoneSkill(", "syncSkillFilesNow("]],
     ["admin API read (GET /admin/skills/<id>, the manifest only)", GW, "const skillReadMatch", '"/admin/personas"', ["loadMindStoneSkillArtifact("]],
@@ -644,30 +645,62 @@ attempt("F6", () => {
   // The gateway's own file store (#219), a different thing called "files": not skill files.
   const notSkills = new Set(["packages/mindstone-gateway/src/file-store.ts"]);
   const strays = [];
+  let otherFilesPaths = 0;
+  // Comments blanked out (same length, so positions hold), so a comment never counts and never hides code.
+  const withoutComments = (text) => text
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/(^|[^:"'`\\])\/\/[^\n]*/g, (m, lead) => lead + " ".repeat(m.length - lead.length));
+  // A path built to a "files" folder, whatever builds it: "files" as a path segment in code, bounded by a
+  // quote, a backtick or a slash ("files", "/files", "x/files/y", `${dir}/files`, "files/"), is the folder
+  // name for join, resolve (any alias), path.posix.join, a template or concatenation alike. No tokenizer, so
+  // a regex literal or a nested template can't hide one. It is a skill's files folder when the statement it
+  // is in names a skill; other code's "files" (the file store, URL routes) doesn't.
+  const FILES_SEGMENT = /[`"'/]files[`"'/]/g;
+  // The statement around a match: back to the previous ";" and on to the next one, at most 300 characters
+  // each way. Braces don't end it: `${skillDir}/files` has its own.
+  const statementAround = (text, index, length) => {
+    let from = index;
+    while (from > 0 && index - from < 300 && text[from - 1] !== ";") from -= 1;
+    let to = index + length;
+    while (to < text.length && to - index < 300 && text[to] !== ";") to += 1;
+    return text.slice(from, to);
+  };
   for (const file of sources) {
     if (file.endsWith("/skills/code.ts") || notSkills.has(file)) continue;
-    const text = read(file);
-    for (const pattern of [/SKILL_FILES_DIRNAME/g, /skillFilesDirOf\(/g, /join\([^)\n]*,\s*["'`]files["'`]\s*\)/g, /skills\/[^"'`\s]*\/files\//g]) {
+    const raw = read(file);
+    const text = withoutComments(raw);
+    const lineOf = (index) => text.slice(0, index).split("\n").length;
+    const report = (index) => {
+      const line = lineOf(index);
+      const where = `${file}:${line}: ${raw.split("\n")[line - 1].trim().slice(0, 110)}`;
+      if (!strays.includes(where)) strays.push(where);
+    };
+    for (const pattern of [/SKILL_FILES_DIRNAME/g, /skillFilesDirOf\(/g]) {
       for (const m of text.matchAll(pattern)) {
-        const line = text.slice(0, m.index).split("\n").length;
-        const lineText = text.split("\n")[line - 1];
-        if (/^\s*(\*|\/\/)/.test(lineText)) continue; // a comment
+        const lineText = text.split("\n")[lineOf(m.index) - 1];
         if (/^\s*(import\b|[A-Za-z_]+,?\s*$)/.test(lineText)) continue; // an import
-        if (!inRegion(file, m.index)) strays.push(`${file}:${line}: ${lineText.trim().slice(0, 100)}`);
+        if (!inRegion(file, m.index)) report(m.index);
       }
+    }
+    for (const m of text.matchAll(FILES_SEGMENT)) {
+      if (inRegion(file, m.index)) continue;
+      if (!/skill/i.test(statementAround(text, m.index, m[0].length))) { otherFilesPaths += 1; continue; }
+      report(m.index);
     }
   }
   // In the skill modules, any "files" path at all outside the listed paths is a second path.
   for (const file of [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/files-mirror.ts`, `${CORE}/skills/load-tool.ts`, `${CORE}/skills/prompt.ts`, "packages/mindstone-gateway/src/skill-files-sync.ts", "packages/mindstone-gateway/src/skill-tool.ts"]) {
-    const text = read(file);
+    const text = withoutComments(read(file));
     for (const m of text.matchAll(/[`"'/]files[`"'/]/g)) {
+      if (inRegion(file, m.index)) continue;
       const line = text.slice(0, m.index).split("\n").length;
-      const lineText = text.split("\n")[line - 1];
-      if (/^\s*(\*|\/\/)/.test(lineText) || inRegion(file, m.index)) continue;
-      strays.push(`${file}:${line}: ${lineText.trim().slice(0, 100)}`);
+      const where = `${file}:${line}: ${read(file).split("\n")[line - 1].trim().slice(0, 110)}`;
+      if (!strays.includes(where)) strays.push(where);
     }
   }
   check("F6 nothing outside the listed paths touches a skill's files folder", strays.length === 0, strays.join(" | "));
+  // Control: the scan does see other code's "files" paths (URL routes and the like), and leaves them be.
+  check("F6 control: other code's \"files\" paths are seen and not taken for skill files", otherFilesPaths > 0, `${otherFilesPaths}`);
   const ruleTokens = [/isSymbolicLink\(/, /\.nlink\b/, /O_NOFOLLOW/, /opendirSync\(/, /copyFileSync\(/, /cpSync\(/, /createReadStream\(/, /fstatSync\(/, /createHash\(/, /SKILL_FILES_LIMITS\.max(?!RequestBytes)/];
   const skillModules = [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/files-mirror.ts`, `${CORE}/skills/load-tool.ts`, `${CORE}/skills/prompt.ts`, "packages/mindstone-gateway/src/skill-files-sync.ts", "packages/mindstone-gateway/src/skill-tool.ts"];
   const copies = [];
