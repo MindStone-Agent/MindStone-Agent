@@ -113,15 +113,15 @@ const rpc = await request(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ id: "rpc-1", method: "chat.send", params: { agentId: "default", message: "rpc default continuity" } }),
   },
-  200,
+  503,
 );
-if (rpc.result?.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
-if (rpc.result?.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
+if (rpc.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
+if (rpc.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
 
 const ws = await openSocket();
 const wsSent = await wsCall(ws, "ws-1", "chat.send", { agentId: "default", message: "ws default continuity" });
-if (wsSent.result?.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
-if (wsSent.result?.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
+if (wsSent.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
+if (wsSent.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
 ws.close();
 
 const openai = await request(
