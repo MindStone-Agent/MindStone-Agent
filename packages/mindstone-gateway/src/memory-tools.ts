@@ -23,6 +23,7 @@ import {
   selectMemoryRecallProvider,
   type MemoryToolDefinition,
   type MindStoneConfig,
+  type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 
 export type MemoryToolsAudience = "owner" | "non_owner" | "tenant";
@@ -33,6 +34,8 @@ export function memoryToolsForTurn(input: {
   audience: MemoryToolsAudience;
   scope?: Record<string, string>;
   agentId: string;
+  /** The turn's agent store (#391): the memory searched and read. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
   /**
    * Experiential weighting (#188): called with the id of each memory document `mindstone_memory_read` opened (found),
    * after its result is made. A read counts as a use (the caller applies the cap and the owner rule). Never throws
@@ -51,14 +54,16 @@ export function memoryToolsForTurn(input: {
   const localDocuments = memory?.localDocuments ?? [];
   // No memory to search: no memory tools (a turn with no tools is told so, #290).
   if (!sqlite && !files && localDocuments.length === 0) return [];
+  const paths = input.paths;
   const tools = createMemoryTools({
     provider: () => selectMemoryRecallProvider({
-      sqlite: sqlite ? createSqliteMemoryRecallProvider({ config }) : undefined,
+      sqlite: sqlite ? createSqliteMemoryRecallProvider({ config, ...(paths ? { paths } : {}) }) : undefined,
       localDocuments,
-      fileMemory: discoverFileMemoryDocuments({ config }),
+      fileMemory: discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) }),
     }),
-    documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config })],
+    documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) })],
     agentId: input.agentId,
+    ...(paths ? { paths } : {}),
   });
   const onRead = input.onRead;
   if (!onRead) return tools;

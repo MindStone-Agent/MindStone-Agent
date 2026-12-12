@@ -35,6 +35,7 @@ import {
   decisionAnswersRecord,
   liveWorkingNoteItems,
   readWorkingNote,
+  agentStoreKey,
   redactSecrets,
   DecisionError,
   decisionRequestGroups,
@@ -65,6 +66,8 @@ import {
 
 export type WorkingNoteJob = {
   config: MindStoneConfig | undefined;
+  /** The turn's agent store (#391): the note, the transcript it reads and the event it writes. Absent: the deps' paths. */
+  paths?: MindStoneRuntimePaths;
   sessionKey: string;
   agentId: string;
   /** The turn that made the update due: the event is written under its run. */
@@ -85,9 +88,9 @@ export type WorkingNoteDeps = {
   call: BackgroundCall;
   /** The decision: a Definition run on the decision model (DecisionModelGate.decide). */
   decide: DecisionCall;
-  appendEvent: (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown> }) => void;
-  /** The conversation's transcript, to read the pending owner messages' text. */
-  readEntries: (sessionKey: string) => TranscriptEntry[];
+  appendEvent: (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown>; paths?: MindStoneRuntimePaths }) => void;
+  /** The conversation's transcript, to read the pending owner messages' text, in the job's agent store. */
+  readEntries: (sessionKey: string, paths?: MindStoneRuntimePaths) => TranscriptEntry[];
   paths?: () => MindStoneRuntimePaths | undefined;
   /** The config as it is when the update runs (the gateway's loader); absent: the job's. */
   liveConfig?: () => MindStoneConfig | undefined;
@@ -120,6 +123,17 @@ export class WorkingNoteMaintainer {
     return this.#deps.now?.() ?? Date.now();
   }
 
+  /** The job's agent store: its own paths, else the deps'. */
+  #pathsOf(job: WorkingNoteJob): MindStoneRuntimePaths | undefined {
+    return job.paths ?? this.#deps.paths?.();
+  }
+
+  /** One waiting update per conversation of one agent store (#391): the same session key in two stores is two conversations. */
+  #queueKey(job: WorkingNoteJob): string {
+    const paths = this.#pathsOf(job);
+    return `${paths ? agentStoreKey(paths) : "default"}\u0000${job.sessionKey}`;
+  }
+
   #timeout(model: string, warmMs: number): number {
     const last = this.#lastAnswered.get(model);
     return last !== undefined && this.#now() - last < LEARNING_WARM_FOR_MS ? warmMs : LEARNING_COLD_TIMEOUT_MS;
@@ -139,7 +153,7 @@ export class WorkingNoteMaintainer {
 
   /** Never throws and never waits: the turn's reply goes out whatever happens here. */
   enqueue(job: WorkingNoteJob): void {
-    const settings = workingNoteSettings(job.config, this.#deps.paths?.());
+    const settings = workingNoteSettings(job.config, this.#pathsOf(job));
     if (!settings.on || !settings.decisionModel || !settings.decision) return;
     // Data classification: a conversation the decision model, the writer or memory isn't cleared for is never sent.
     if (job.classification?.skip) {
@@ -152,20 +166,21 @@ export class WorkingNoteMaintainer {
       return;
     }
     // One waiting update per conversation: it reads every pending message when it runs.
-    if (this.#queued.has(job.sessionKey)) return;
+    const queueKey = this.#queueKey(job);
+    if (this.#queued.has(queueKey)) return;
     if (this.#waiting >= LEARNING_QUEUE_MAX) {
       this.#record(job, "skipped_queue", { model: settings.decisionModel, error: `${LEARNING_QUEUE_MAX} updates already wait` });
       return;
     }
     this.#waiting += 1;
-    this.#queued.add(job.sessionKey);
+    this.#queued.add(queueKey);
     this.#tail = this.#tail
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
-        this.#queued.delete(job.sessionKey);
+        this.#queued.delete(queueKey);
         // Settings as they are now, not when the turn queued this: turned off since means no call.
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : job.config;
-        const live = workingNoteSettings(config, this.#deps.paths?.());
+        const live = workingNoteSettings(config, this.#pathsOf(job));
         if (!live.on || !live.decisionModel || !live.decision) return;
         // The writer's call runs in the conversation's classification scope (not the turn's own, which has closed).
         const scope = job.classification?.scope;
@@ -175,7 +190,7 @@ export class WorkingNoteMaintainer {
         console.warn(`[mindstone] the working note update failed: ${error instanceof Error ? error.message : String(error)}`);
       })
       .finally(() => {
-        this.#queued.delete(job.sessionKey);
+        this.#queued.delete(queueKey);
         this.#waiting -= 1;
       });
   }
@@ -183,8 +198,8 @@ export class WorkingNoteMaintainer {
   /** A slice that can't be sent (over the limits even cut short, or refused locally): it leaves the queue, recorded, no pause. */
   #dropUnsendable(job: WorkingNoteJob, model: string, ids: string[], why: string): void {
     try {
-      const fresh = readWorkingNote(job.sessionKey, this.#deps.paths?.());
-      writeWorkingNote({ ...fresh, pending: fresh.pending.filter((id) => !ids.includes(id)) }, this.#deps.paths?.());
+      const fresh = readWorkingNote(job.sessionKey, this.#pathsOf(job));
+      writeWorkingNote({ ...fresh, pending: fresh.pending.filter((id) => !ids.includes(id)) }, this.#pathsOf(job));
     } catch {
       // The queue is tidied on the next update.
     }
@@ -211,7 +226,8 @@ export class WorkingNoteMaintainer {
     const dropped = ops?.noWriterDropped ? ` ${ops.noWriterDropped} add(s) dropped: no chat model is known to write them.` : "";
     const text = `${base}${dropped} The decision model is not calibrated.`;
     try {
-      this.#deps.appendEvent({ sessionKey: job.sessionKey, agentId: job.agentId, runId: job.runId, source: job.source, text, metadata: { event: "working_note_update", outcome, calibration: DECISION_NOT_CALIBRATED, ...detail } });
+      const paths = this.#pathsOf(job);
+      this.#deps.appendEvent({ sessionKey: job.sessionKey, agentId: job.agentId, runId: job.runId, source: job.source, text, metadata: { event: "working_note_update", outcome, calibration: DECISION_NOT_CALIBRATED, ...detail }, ...(paths ? { paths } : {}) });
     } catch (error) {
       console.warn(`[mindstone] the working note update could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -223,11 +239,11 @@ export class WorkingNoteMaintainer {
       this.#recordSkip(job, decisionModel);
       return;
     }
-    const paths = this.#deps.paths?.();
+    const paths = this.#pathsOf(job);
     const before = readWorkingNote(job.sessionKey, paths);
     const sliceIds = before.pending.slice(0, WORKING_NOTE_SLICE_MAX);
     // Only user messages of this conversation, by the ids the gate recorded.
-    const byId = new Map(this.#deps.readEntries(job.sessionKey).filter((entry) => entry.role === "user").map((entry) => [entry.id, entry]));
+    const byId = new Map(this.#deps.readEntries(job.sessionKey, paths).filter((entry) => entry.role === "user").map((entry) => [entry.id, entry]));
     const allMessages: WorkingNoteMessage[] = sliceIds.flatMap((id) => {
       const entry = byId.get(id);
       return entry && typeof entry.text === "string" && entry.text.trim() ? [{ id, text: entry.text }] : [];

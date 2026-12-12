@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
 import { isLearnedMemoryId } from "./file-memory.js";
 import { recallCandidateLabel, recallCheckProtected, type MemoryRecallCheck, type RecallCheckSummary } from "./recall-check.js";
@@ -42,6 +43,8 @@ export type MemoryRecallInput = {
    * the hits' stored metadata as it is. Manual search never comes through here, so it stays raw-ranked.
    */
   weights?: false;
+  /** The turn's agent store (#391): the weights read live and the recall-usage log. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
 };
 
 const DEFAULT_MAX_RESULTS = 8;
@@ -343,7 +346,7 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   });
   // A quota hit met its own threshold (knowledgebases.recall.minSimilarity), on its own scale (#125 §5).
   const thresholdHits = freshHits.filter((hit) => hit.score >= minScore || isQuotaHit(hit));
-  const weightedHits = input.weights === false ? thresholdHits : overlayExperientialFields(thresholdHits);
+  const weightedHits = input.weights === false ? thresholdHits : overlayExperientialFields(thresholdHits, input.paths ? { paths: input.paths } : {});
   const ranked = rankMemoryHitsWithScri(weightedHits, {
     activeEntries: input.entries,
     dedupAgainstActiveContext: input.config?.dedupAgainstActiveContext,
@@ -393,7 +396,7 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   // Usage instrumentation (#36): log every ranked candidate with its injected
   // flag. This is the AUTO path by definition (per-turn recall); logging is
   // NOT weighting and the logger is fail-open, so recall never breaks on it.
-  logRecallUsage("auto", query, ranked.hits, new Set(prompt.hits.map((hit) => hit.chunkId)));
+  logRecallUsage("auto", query, ranked.hits, new Set(prompt.hits.map((hit) => hit.chunkId)), input.paths);
   return {
     query,
     hits: prompt.hits,

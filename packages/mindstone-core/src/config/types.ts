@@ -26,6 +26,35 @@ export type MindStoneAgentConfig = {
    * Checked by readAgentDescription.
    */
   description?: string;
+  /**
+   * The agent's own persona (#534): the id of a persona folder. It answers this agent's turns
+   * unless the request names a persona or a workflow step routes to one, and it comes before
+   * `personas.routes` and `personas.active`, which apply only to agents with no persona of their
+   * own. Unset, null or "": none (spaces only is refused). A persona that doesn't load fails the turn
+   * closed (no skills, no knowledge bases), as a route rule's does.
+   */
+  persona?: string | null;
+  /** This agent's delegation switches (#534), on top of `routing.delegation`. */
+  delegation?: MindStoneAgentDelegationConfig;
+};
+
+/**
+ * Per-agent delegation switches (#534). `askable` and `mayAsk` only narrow what
+ * `routing.delegation` allows. `askSelf` is the one setting that can offer something the
+ * install-wide list doesn't: the agent itself, since a child is the same agent with its parent's
+ * audience and gets nothing new.
+ */
+export type MindStoneAgentDelegationConfig = {
+  /** Other agents may name this one in their `delegate` tool. On when true or unset; any other value hides it (fails closed). */
+  askable?: boolean;
+  /** The other agents this one may name: "all" (the default) or a list of agent ids. */
+  mayAsk?: "all" | string[];
+  /**
+   * The agent may delegate to itself (a fresh context). Unset: only when `routing.delegation.agents`
+   * names it, as before. True: offered without that listing, wherever delegation is on for the turn.
+   * False: never.
+   */
+  askSelf?: boolean;
 };
 
 export type MindStoneFileMemoryConfig = {
@@ -170,7 +199,15 @@ export type MindStoneSessionConfig = {
 export type MindStoneRoutingMode = "placeholder" | "mock" | "pi" | "pi-session";
 
 export type MindStonePiCompactionConfig = {
-  /** Override Pi native compaction enabled state for this isolated route. */
+  /**
+   * false disables Pi's threshold compaction (a summary as the conversation nears the limit); in
+   * contextManagement sliding_window mode it is off whatever this says, and the window decides (#509). Long
+   * conversations then rely on the sliding window and one overflow retry: a request the provider refuses as
+   * too long is summarized and retried once, when Pi recognizes the provider's error; a request still too long
+   * after that retry is not recovered (#522). In auto_compact mode (no sliding window) every long conversation relies on that
+   * retry. Needs MindStone's extensions (not with routing.pi.noExtensions). The doctor warns while it is set.
+   * true turns Pi's compaction back on if Pi's own settings file turned it off.
+   */
   enabled?: boolean;
   /** Pi native compaction reserve tokens. Raised to reserveTokensFloor when lower. */
   reserveTokens?: number;
@@ -226,11 +263,19 @@ export type MindStoneRoutingConfig = {
    */
   nonOwnerAgents?: string[];
   /**
+   * The models agents may use (#538), each written as provider/model. Unset: every model. The Console marks
+   * the rest "not allowed" in `/admin/models`, and `mindstone doctor` flags an agent on a model outside the
+   * list; that agent keeps working. Checked by modelAllowlist.
+   */
+  availableModels?: string[];
+  /**
    * Delegation (#177): on the `pi-session` route, a `delegate` tool lets the agent hand a task to
    * another configured agent (or to itself, with a fresh context). The child runs one turn of that
-   * agent, with that agent's persona and model, and the same audience, tools and scope as the turn
-   * that asked; its reply comes back to the asking agent as outside content. A child can't delegate.
-   * Off with `routing.pi.noExtensions`.
+   * agent on that agent's model. Its persona is that agent's own (`agents.<id>.persona`), with that
+   * persona's skills; an agent with no persona of its own answers with the asking turn's persona.
+   * Either way its skills, knowledge bases, tools, memory and audience are never more than the
+   * asking turn had. Its reply comes back to the asking agent as outside content. A child can't
+   * delegate. Off with `routing.pi.noExtensions`. Per-agent switches: `agents.<id>.delegation`.
    */
   delegation?: {
     /** Off when false. On by default for the owner's turns. */
@@ -406,11 +451,11 @@ export type MindStonePersonaRouteRuleConfig = {
 };
 
 export type MindStonePersonasConfigSection = {
-  /** Statically activated persona id (route rules take precedence). */
+  /** Statically activated persona id (route rules and an agent's own persona take precedence). */
   active?: string;
   /** Override the personas directory (defaults to <dataDir>/personas). */
   dir?: string;
-  /** First matching rule wins; falls back to `active`. */
+  /** First matching rule wins; falls back to `active`. Not for an agent with its own persona (`agents.<id>.persona`). */
   routes?: MindStonePersonaRouteRuleConfig[];
 };
 
@@ -510,4 +555,10 @@ export type MindStoneConfig = {
    * by `mindstone doctor`; not yet enforced anywhere (PR 1 is the policy core only).
    */
   classification?: MindStoneClassificationConfig;
+  /**
+   * Users' own agents (#391, docs/operations/MULTI_USER_AGENTS_DESIGN.md). Off unless `enabled` is true, and set on the
+   * gateway host only (not an editable section). Off, nothing reads `<dataDir>/agents/index.json` and every agent's
+   * data is where it is today.
+   */
+  multiUser?: { enabled?: boolean };
 };

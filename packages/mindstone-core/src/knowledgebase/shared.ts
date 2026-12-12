@@ -3,6 +3,10 @@ import { join } from "node:path";
 import { KbDocumentError } from "./documents.js";
 import { parseExternalSources } from "./sources.js";
 import { KB_REEMBED_STATE_FILE, KB_VECTORS_FILE } from "./vectors.js";
+import { knowledgebasesDirFromConfig } from "./load.js";
+import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
+import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import type { MindStoneConfig } from "../config/types.js";
 
 /**
  * The agent's own documents (#279): one shared knowledge base, `documents`,
@@ -18,6 +22,16 @@ import { KB_REEMBED_STATE_FILE, KB_VECTORS_FILE } from "./vectors.js";
  * that was made on the host is used as it is when it passes the same checks.
  */
 export const SHARED_DOCUMENTS_KB = { id: "documents", name: "Documents" } as const;
+
+/**
+ * The folder the Documents knowledge base is in, for an agent store (#391, F6): the install's knowledge bases folder
+ * (`knowledgebases.dir`, or `<dataDir>/knowledgebases`) for the default store, as today, and the User agent's own
+ * `knowledgebases` folder for one. Only the Documents KB is per agent; every other KB stays the install's.
+ */
+export function documentsKbRoot(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): string {
+  const resolved = paths ?? runtimePathsFromEnv();
+  return isUserAgentStore(resolved) ? join(agentDataDir(resolved), "knowledgebases") : knowledgebasesDirFromConfig(config, resolved);
+}
 
 export type SharedDocumentsLocation = {
   /** The knowledge bases folder. */
