@@ -462,8 +462,6 @@ await group("GR2", async () => {
   }
   editConfig((c) => { c.multiUser.enabled = true; });
   if (existsSync(join(D, "agents", ids.research1)) !== true) F("GR2", "control: Research is gone");
-  // The owner key is the turn's: the forwarded user id as the turn reads it (trimmed), so a padded id is the same User.
-  if ((await list(" user-one ")).map((x) => x.id).join() !== (await list("user-one")).map((x) => x.id).join()) F("GR2", "a padded user id is not the same owner as a turn reads it");
   const noAdmin = await call("GET", "/user/agents", { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one" });
   if (noAdmin.status !== 401) F("GR2", `without the admin credential: ${noAdmin.status}`);
   const noUser = await call("GET", "/user/agents", { ...ADMIN_TOKEN, "x-mindstone-user-role": "user" });

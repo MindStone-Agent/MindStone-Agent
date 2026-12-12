@@ -122,9 +122,9 @@ function readIndexText(path: string): string | undefined {
   } catch {
     return undefined;
   }
-  if (!isFile) throw new UserAgentStoreError("index_unsafe");
   let fd: number;
   try {
+    if (!isFile) throw new UserAgentStoreError("index_unsafe");
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     throw new UserAgentStoreError("index_unsafe");
