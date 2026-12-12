@@ -3,6 +3,8 @@
 # path (pi-session route, /v1/chat/completions) on a stub model with a 128,000-token window; each turn is about
 # 5,000 tokens, and the stub (scripts/stub-long-conversation.mjs) records what each request carried, answers
 # Pi's summary requests, and refuses a request over the window as a real provider does.
+#   (1 and 2 run in auto_compact mode: in sliding_window mode the window decides and Pi's threshold compaction
+#   is off, #509.)
 #   1. The default reserve floor (20,000) is in effect: Pi summarizes after the turn whose usage first passes
 #      128,000 - 20,000 = 108,000 (turn 21), not at Pi's own default reserve of 16,384 (turn 22).
 #   2. reserveTokens moves the compaction point: with 60,000, after the turn that first passes 68,000 (turn 13).
@@ -87,8 +89,8 @@ scenario() {
     printf '%s\t%s\t%s\n' "$1" "${n}" "$(turn "conv-$1" "${n}")" >>"${TEMP_RUNTIME}/replies.tsv"
   done
 }
-scenario floor 22 null null
-scenario reserve 14 null '{"reserveTokens":60000}'
+scenario floor 22 '{"mode":"auto_compact"}' null
+scenario reserve 14 '{"mode":"auto_compact"}' '{"reserveTokens":60000}'
 scenario off-window 30 null '{"enabled":false}'
 scenario off-compact 30 '{"mode":"auto_compact"}' '{"enabled":false}'
 scenario gateway-compact 13 '{"mode":"auto_compact","emergencyAutoHandoff":true}' '{"keepRecentTokens":10000}'

@@ -1,5 +1,4 @@
 import {
-  estimatePromptTokens,
   resolveContextManagementPolicy,
   type ContextManagementPolicy,
   type MindStonePiCompactionConfig,
@@ -10,6 +9,9 @@ import { withoutEarlierUserImages } from "./turn-images.js";
 export type MindStonePiExtensionApi = {
   on(event: "context", handler: MindStonePiContextHandler): void;
   on(event: "session_before_compact", handler: MindStonePiSessionBeforeCompactHandler): void;
+  /** Pi's tools: every configured one with its schema, and the names active this turn (what the model is sent). */
+  getAllTools?(): Array<{ name: string; description?: string; parameters?: unknown }>;
+  getActiveTools?(): string[];
 };
 
 export type MindStonePiExtensionFactory = (api: MindStonePiExtensionApi) => void;
@@ -28,7 +30,13 @@ export type MindStonePiContextEvent = {
 export type MindStonePiContext = {
   model?: {
     contextWindow?: number;
+    maxTokens?: number;
+    provider?: string;
+    id?: string;
   };
+  /** The system prompt the model is sent (Pi's context event leaves it out of `messages`). */
+  getSystemPrompt?(): string;
+  sessionManager?: { getSessionId?(): string };
 };
 
 export type MindStonePiContextResult = {
@@ -158,8 +166,88 @@ function formatToolFailures(messages: readonly MindStonePiContextMessage[]): str
   return lines.length > 0 ? `\n\n## Tool Failures\n${lines.join("\n")}` : "";
 }
 
+/** Pi's own estimate of an image (vendor/pi/packages/ai/src/utils/estimate.ts, ESTIMATED_IMAGE_CHARS). */
+const IMAGE_CHARS = 4_800;
+/** Pi keeps this many tokens free beyond the reply when it sets a request's reply budget (simple-options.ts). */
+export const PI_CONTEXT_SAFETY_TOKENS = 4_096;
+/** The margin on characters / 4 until the provider's own count has been seen for this session and model. */
+export const WINDOW_FIXED_MARGIN = 1.1;
+/** A calibrated margin stays in [1.0, 1.5]: it only raises the count, and never by more than half. */
+const WINDOW_MARGIN_MIN = 1;
+const WINDOW_MARGIN_MAX = 1.5;
+/** The reply's reservation is at most this share of the window (see replyReservation). */
+export const WINDOW_REPLY_SHARE_MAX = 0.25;
+
+/**
+ * The characters of a message the provider is sent: text, thinking, tool calls (name and arguments), images, and the
+ * text Pi sends for its own message kinds (a compaction or branch summary's `summary`, a shell run's command and output;
+ * vendor/pi/packages/coding-agent/src/core/messages.ts).
+ */
+export function windowMessageChars(message: MindStonePiContextMessage): number {
+  const content = message.content;
+  let chars = typeof message.role === "string" ? message.role.length : 0;
+  if (typeof message.summary === "string") chars += message.summary.length;
+  if (message.role === "bashExecution") chars += String(message.command ?? "").length + String(message.output ?? "").length;
+  if (typeof content === "string") return chars + content.length;
+  if (!Array.isArray(content)) return chars + (content === undefined || content === null ? 0 : JSON.stringify(content).length);
+  for (const part of content) {
+    if (typeof part === "string") { chars += part.length; continue; }
+    if (!part || typeof part !== "object") continue;
+    const record = part as Record<string, unknown>;
+    if (record.type === "image") chars += IMAGE_CHARS;
+    else if (typeof record.text === "string") chars += record.text.length;
+    else if (typeof record.thinking === "string") chars += record.thinking.length;
+    else if (record.type === "toolCall") chars += String(record.name ?? "").length + JSON.stringify(record.arguments ?? {}).length;
+    else chars += JSON.stringify(record).length;
+  }
+  return chars;
+}
+
 function estimateMessageTokens(message: MindStonePiContextMessage): number {
-  return estimatePromptTokens(textFromContent(message.content)) + estimatePromptTokens(message.role) + 4;
+  return Math.ceil(windowMessageChars(message) / 4) + 4;
+}
+
+/**
+ * The reply's reservation: the model's maxTokens, at most a quarter of the window. Pi asks for maxTokens but
+ * lowers it to what is left (window - its estimate of the request - 4,096; vendor/pi/packages/ai/src/api/
+ * simple-options.ts, clampMaxTokensToContext), so a model registered with maxTokens near the window never gets
+ * that much anyway; reserving it in full would leave no room for the conversation. A quarter keeps at least
+ * about two thirds of the window for the conversation at the ceiling and covers the common defaults (16,384 on
+ * a 128,000 window is 12.8%; 8,192 on 32,768 is 25%).
+ */
+export function replyReservation(maxTokens: number | undefined, contextWindowTokens: number): number {
+  const asked = typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 0;
+  return Math.min(asked, Math.floor(contextWindowTokens * WINDOW_REPLY_SHARE_MAX));
+}
+
+/**
+ * The model a sliding_window session runs with (#519 review): its maxTokens lowered to the window's reservation when
+ * the cap makes it smaller. Pi asks for maxTokens and treats a reply that stops at `length` below maxTokens as a sign
+ * of context pressure, answering with an overflow compaction (a summary) and a retry (vendor/pi/packages/ai/src/utils/
+ * overflow.ts, isRecoverableLength; agent-session.ts, _checkCompaction). With the budget equal to what the window
+ * reserved, a reply that fills it stops at maxTokens: a long reply is cut there, as at any provider's limit, and the
+ * conversation isn't summarized. The window keeps that much free, so Pi's clamp doesn't lower it further.
+ */
+export function windowSessionModel<T extends { maxTokens?: number; contextWindow?: number }>(model: T, contextManagement?: ContextManagementPolicy): T {
+  if (resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return model;
+  const window = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+  const asked = typeof model.maxTokens === "number" ? model.maxTokens : 0;
+  if (window <= 0 || asked <= 0) return model;
+  const reserved = replyReservation(asked, window);
+  return reserved > 0 && reserved < asked ? { ...model, maxTokens: reserved } : model;
+}
+
+/** What the window counts for one request besides its messages. */
+export type WindowRequestCounts = {
+  systemTokens: number;
+  toolTokens: number;
+  replyTokens: number;
+  margin: number;
+  marginSource: "calibrated" | "fixed";
+};
+
+function windowUsed(messageTokens: number, counts: WindowRequestCounts): number {
+  return Math.ceil((counts.systemTokens + counts.toolTokens + messageTokens) * counts.margin) + counts.replyTokens + PI_CONTEXT_SAFETY_TOKENS;
 }
 
 function protectedIndexes(messages: MindStonePiContextMessage[], minRecentMessages: number): Set<number> {
@@ -207,23 +295,41 @@ function buildPruneUnits(messages: MindStonePiContextMessage[], forcedIndexes: S
   return units;
 }
 
-function pruneMessagesForPolicy(
+export type WindowCut = {
+  messages: MindStonePiContextMessage[];
+  messagesBefore: number;
+  messagesAfter: number;
+  usedBefore: number;
+  usedAfter: number;
+  messageTokensAfter: number;
+};
+
+/**
+ * The sliding window (#509, #519): what a request counts is everything the provider counts, the system prompt,
+ * the tool schemas and the messages (characters / 4, times the margin), plus the reply's reservation and Pi's own
+ * 4,096. At ceilingPercent of the window the oldest turns are left out until it is at floorPercent, always keeping
+ * the newest minRecentMessages. A request the protected messages alone put over the window goes out as it is,
+ * and Pi's overflow recovery handles it.
+ */
+export function pruneMessagesForPolicy(
   messages: MindStonePiContextMessage[],
   contextWindowTokens: number,
   policy: ResolvedSlidingWindowContextPolicy,
-): MindStonePiContextMessage[] | undefined {
+  counts: WindowRequestCounts = { systemTokens: 0, toolTokens: 0, replyTokens: 0, margin: 1, marginSource: "fixed" },
+): WindowCut | undefined {
   if (!Number.isFinite(contextWindowTokens) || contextWindowTokens <= 0) return undefined;
-  const tokensBefore = messages.reduce((total, message) => total + estimateMessageTokens(message), 0);
-  if ((tokensBefore / contextWindowTokens) * 100 < policy.ceilingPercent) return undefined;
+  const messageTokens = messages.reduce((total, message) => total + estimateMessageTokens(message), 0);
+  const usedBefore = windowUsed(messageTokens, counts);
+  if ((usedBefore / contextWindowTokens) * 100 < policy.ceilingPercent) return undefined;
 
   const forcedIndexes = protectedIndexes(messages, policy.minRecentMessages);
   const units = buildPruneUnits(messages, forcedIndexes);
   const keptUnits = [...units];
   const floorTokens = Math.floor(contextWindowTokens * (policy.floorPercent / 100));
-  let currentTokens = keptUnits.reduce((total, unit) => total + unit.tokens, 0);
+  let currentTokens = messageTokens;
   let pruned = false;
 
-  for (let index = 0; index < keptUnits.length && currentTokens > floorTokens;) {
+  for (let index = 0; index < keptUnits.length && windowUsed(currentTokens, counts) > floorTokens;) {
     const unit = keptUnits[index]!;
     if (unit.forced) {
       index += 1;
@@ -236,7 +342,86 @@ function pruneMessagesForPolicy(
 
   if (!pruned) return undefined;
   const keptIndexes = new Set(keptUnits.flatMap((unit) => unit.indexes));
-  return messages.filter((_, index) => keptIndexes.has(index));
+  const kept = messages.filter((_, index) => keptIndexes.has(index));
+  return { messages: kept, messagesBefore: messages.length, messagesAfter: kept.length, usedBefore, usedAfter: windowUsed(currentTokens, counts), messageTokensAfter: currentTokens };
+}
+
+/**
+ * Pi sets a request's reply budget from the last assistant message's usage plus what follows it (vendor/pi/
+ * packages/ai/src/utils/estimate.ts, estimateContextTokens). After a cut that usage still measures the larger
+ * request from before the cut, and Pi lowers the reply's budget, to 1 token at worst. On the request the window
+ * cut, and only there, the last kept assistant message with usage carries the window's own count of what is sent
+ * up to it (system prompt, tools and messages, with the margin). Only the outgoing copy changes, never the session.
+ */
+function withCurrentUsage(messages: MindStonePiContextMessage[], counts: WindowRequestCounts): MindStonePiContextMessage[] {
+  let lastWithUsage = -1;
+  messages.forEach((message, index) => {
+    // The message Pi's estimate starts from: an assistant reply that ended normally, with counts.
+    if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted" && providerPromptTokens(message) > 0) lastWithUsage = index;
+  });
+  if (lastWithUsage === -1) return messages;
+  const upTo = messages.slice(0, lastWithUsage + 1).reduce((total, message) => total + estimateMessageTokens(message), 0);
+  const tokens = Math.ceil((counts.systemTokens + counts.toolTokens + upTo) * counts.margin);
+  const out = messages.slice();
+  const original = out[lastWithUsage]!;
+  out[lastWithUsage] = { ...original, usage: { ...(original.usage as Record<string, unknown>), input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens } };
+  return out;
+}
+
+/**
+ * The margin, one calibration slot per session (#519): the provider's own count of the last request this window
+ * sent, over the window's characters / 4 for it, kept in [1.0, 1.5]; the fixed 1.10 until that has been seen, after
+ * a gateway restart and after a model switch. When a reply comes back with no usage, the last calibrated value is
+ * kept. In memory only.
+ */
+const lastRequests = new Map<string, { modelKey: string; estimate: number; seenReply: number; margin?: number }>();
+const LAST_REQUESTS_MAX = 2_000;
+
+function providerPromptTokens(message: MindStonePiContextMessage): number {
+  const usage = message.usage as Record<string, unknown> | undefined;
+  if (!usage) return 0;
+  const n = (key: string) => (typeof usage[key] === "number" && Number.isFinite(usage[key]) ? (usage[key] as number) : 0);
+  return n("input") + n("cacheRead") + n("cacheWrite");
+}
+
+/** When the newest assistant reply among the messages was written (0 if none). */
+function newestReplyTime(messages: MindStonePiContextMessage[]): number {
+  const reply = [...messages].reverse().find((message) => message.role === "assistant");
+  return reply && typeof reply.timestamp === "number" && Number.isFinite(reply.timestamp) ? reply.timestamp : 0;
+}
+
+function windowMargin(sessionKey: string | undefined, modelKey: string, messages: MindStonePiContextMessage[]): { margin: number; source: "calibrated" | "fixed" } {
+  const last = sessionKey ? lastRequests.get(sessionKey) : undefined;
+  if (!last) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
+  // A ratio learned on one model's tokenizer isn't reused after a switch.
+  if (last.modelKey !== modelKey) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
+  const reply = [...messages].reverse().find((message) => message.role === "assistant");
+  const replyModel = reply && typeof reply.provider === "string" && typeof reply.model === "string" ? `${reply.provider}/${reply.model}` : undefined;
+  // Only a reply newer than the last request's newest is that request's answer. After a retry (Pi drops a failed
+  // attempt) the newest reply is still the one the last request already had: its count belongs to an older request.
+  const answered = Boolean(reply) && newestReplyTime(messages) > last.seenReply;
+  const counted = reply && answered && (replyModel === undefined || replyModel === modelKey) ? providerPromptTokens(reply) : 0;
+  if (counted > 0 && last.estimate > 0) {
+    const margin = Math.min(WINDOW_MARGIN_MAX, Math.max(WINDOW_MARGIN_MIN, counted / last.estimate));
+    last.margin = margin;
+    return { margin, source: "calibrated" };
+  }
+  return last.margin !== undefined ? { margin: last.margin, source: "calibrated" } : { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
+}
+
+function rememberRequest(sessionKey: string | undefined, modelKey: string, estimate: number, seenReply: number): void {
+  if (!sessionKey) return;
+  const previous = lastRequests.get(sessionKey);
+  lastRequests.delete(sessionKey);
+  lastRequests.set(sessionKey, { modelKey, estimate, seenReply, ...(previous?.modelKey === modelKey && previous.margin !== undefined ? { margin: previous.margin } : {}) });
+  if (lastRequests.size > LAST_REQUESTS_MAX) lastRequests.delete(lastRequests.keys().next().value as string);
+}
+
+function toolSchemaTokens(api: MindStonePiExtensionApi): number {
+  const active = new Set(api.getActiveTools?.() ?? []);
+  const tools = (api.getAllTools?.() ?? []).filter((tool) => active.has(tool.name));
+  if (tools.length === 0) return 0;
+  return Math.ceil(JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters ?? {} }))).length / 4);
 }
 
 export function createMindStoneContextPruningExtension(
@@ -247,8 +432,36 @@ export function createMindStoneContextPruningExtension(
 
   return (api: MindStonePiExtensionApi): void => {
     api.on("context", (event, ctx) => {
-      const pruned = pruneMessagesForPolicy(event.messages, ctx.model?.contextWindow ?? 0, policy);
-      return pruned ? { messages: pruned } : undefined;
+      const contextWindow = ctx.model?.contextWindow ?? 0;
+      const modelKey = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
+      let sessionKey: string | undefined;
+      try {
+        sessionKey = ctx.sessionManager?.getSessionId?.();
+      } catch {
+        sessionKey = undefined;
+      }
+      let systemPrompt = "";
+      try {
+        systemPrompt = ctx.getSystemPrompt?.() ?? "";
+      } catch {
+        systemPrompt = "";
+      }
+      const { margin, source } = windowMargin(sessionKey, modelKey, event.messages);
+      const counts: WindowRequestCounts = {
+        systemTokens: Math.ceil(systemPrompt.length / 4),
+        toolTokens: toolSchemaTokens(api),
+        replyTokens: replyReservation(ctx.model?.maxTokens, contextWindow),
+        margin,
+        marginSource: source,
+      };
+      const cut = pruneMessagesForPolicy(event.messages, contextWindow, policy, counts);
+      const sent = cut ? cut.messages : event.messages;
+      const sentMessageTokens = cut ? cut.messageTokensAfter : sent.reduce((total, message) => total + estimateMessageTokens(message), 0);
+      rememberRequest(sessionKey, modelKey, counts.systemTokens + counts.toolTokens + sentMessageTokens, newestReplyTime(event.messages));
+      if (!cut) return undefined;
+      // One line per cut: what QA reads to see the window at work (#519).
+      console.info(`[mindstone] [window] left out ${cut.messagesBefore - cut.messagesAfter} of ${cut.messagesBefore} messages: estimated ${cut.usedAfter} of ${contextWindow} (system ${counts.systemTokens}, tools ${counts.toolTokens}, messages ${cut.messageTokensAfter}, reply ${counts.replyTokens}; margin ${counts.marginSource} ${counts.margin.toFixed(2)})`);
+      return { messages: withCurrentUsage(cut.messages, counts) };
     });
   };
 }
@@ -264,14 +477,20 @@ export function createMindStoneEarlierImagesExtension(): MindStonePiExtensionFac
 }
 
 /**
- * routing.pi.compaction.enabled: false (#507): Pi's threshold compaction is cancelled. Its overflow recovery
- * (a request the model refused as too long is summarized and retried) and a manual compact still run, so a
- * conversation with no sliding window doesn't end in a hard context error.
+ * Pi's threshold compaction is cancelled:
+ * - in sliding_window mode (#509), so the sliding window decides what is left out. Pi's threshold counts the
+ *   system prompt and tools against a fixed reserve, so on most models it fired before the window's ceiling
+ *   and the default mode summarized instead of dropping;
+ * - with routing.pi.compaction.enabled: false (#507).
+ * Pi's overflow recovery (a request the model refused as too long is summarized and retried) and a manual
+ * compact (the gateway's own) still run, so a request the window can't bring under the limit doesn't end in
+ * a hard context error.
  */
 export function createMindStoneThresholdCompactionOffExtension(
   compaction?: MindStonePiCompactionConfig,
+  contextManagement?: ContextManagementPolicy,
 ): MindStonePiExtensionFactory | undefined {
-  if (compaction?.enabled !== false) return undefined;
+  if (compaction?.enabled !== false && resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return undefined;
   return (api: MindStonePiExtensionApi): void => {
     api.on("session_before_compact", (event) => (event.reason === "threshold" ? { cancel: true } : undefined));
   };
@@ -321,7 +540,7 @@ export function buildMindStonePiExtensionFactories(
     createMindStoneEarlierImagesExtension(),
     createMindStoneContextPruningExtension(options.contextManagement),
     // Before the safeguard: a cancelled compaction needs no fallback summary.
-    createMindStoneThresholdCompactionOffExtension(options.compaction),
+    createMindStoneThresholdCompactionOffExtension(options.compaction, options.contextManagement),
     createMindStoneCompactionSafeguardExtension(options.compaction),
   ].filter((factory): factory is MindStonePiExtensionFactory => Boolean(factory));
 }
