@@ -149,6 +149,36 @@ const compactionManager = createFakeSessionManager([
 ]);
 const compactionStats = capPiSessionManagerOnLoad(compactionManager, resolvePiSessionResumeCapOptions({ maxEntries: 2 }));
 if (compactionStats.action !== 'noop' || !compactionStats.compactionExpanded || compactionManager.fileEntries[1].id !== 'c1') throw new Error(`compaction resume cap expansion failed: ${JSON.stringify(compactionStats)}`);
+// #517: Pi's overflow recovery of a turn bigger than keepRecentTokens keeps from the refused reply (stopReason
+// error), marked left out with a context_edit. Dropping that reply on the next load keeps the compaction and its
+// summary, kept from the next surviving entry (here none before it, so from itself, as Pi writes it), and drops
+// the context_edit aimed at it.
+const overflowManager = createFakeSessionManager([
+  msg('o1', null),
+  msg('o2', 'o1', 'assistant'),
+  msg('o3', 'o2'),
+  msg('o-err', 'o3', 'assistant', { stopReason: 'error' }),
+  { type: 'context_edit', id: 'o-edit', parentId: 'o-err', timestamp: new Date().toISOString(), targetId: 'o-err', replacement: null },
+  { type: 'compaction', id: 'o-compact', parentId: 'o-edit', timestamp: new Date().toISOString(), summary: 'summary of o1 to o3', firstKeptEntryId: 'o-err', tokensBefore: 1000 },
+  msg('o4', 'o-compact', 'assistant'),
+  msg('o5', 'o4'),
+]);
+const overflowStats = capPiSessionManagerOnLoad(overflowManager, resolvePiSessionResumeCapOptions({ maxEntries: 800 }));
+const overflowCompaction = overflowManager.byId.get('o-compact');
+if (!overflowCompaction) throw new Error(`#517: the compaction after an overflow recovery was dropped with its refused reply: ${JSON.stringify(overflowStats)}`);
+if (overflowCompaction.firstKeptEntryId !== 'o-compact') throw new Error(`#517: the compaction should keep from itself once the refused reply is dropped, got ${overflowCompaction.firstKeptEntryId}`);
+if (overflowManager.byId.has('o-err') || overflowManager.byId.has('o-edit')) throw new Error('#517: the refused reply and the context_edit aimed at it should be dropped');
+if (overflowCompaction.parentId !== 'o3') throw new Error(`#517: the compaction should hang off the entry before the dropped ones, got ${overflowCompaction.parentId}`);
+// With a surviving entry between the refused reply and the compaction, it keeps from that entry.
+const overflowKeepManager = createFakeSessionManager([
+  msg('k1', null),
+  msg('k-err', 'k1', 'assistant', { stopReason: 'error' }),
+  msg('k2', 'k-err'),
+  { type: 'compaction', id: 'k-compact', parentId: 'k2', timestamp: new Date().toISOString(), summary: 'summary', firstKeptEntryId: 'k-err', tokensBefore: 1000 },
+  msg('k3', 'k-compact', 'assistant'),
+]);
+capPiSessionManagerOnLoad(overflowKeepManager, resolvePiSessionResumeCapOptions({ maxEntries: 800 }));
+if (overflowKeepManager.byId.get('k-compact')?.firstKeptEntryId !== 'k2') throw new Error(`#517: the compaction should keep from the next surviving entry, got ${overflowKeepManager.byId.get('k-compact')?.firstKeptEntryId}`);
 const toolManager = createFakeSessionManager([
   { ...msg('tool-call', null, 'assistant'), message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'README.md' } }] } },
   { ...msg('tool-result', 'tool-call', 'toolResult'), message: { role: 'toolResult', toolCallId: 'call-1', content: 'ok' } },
@@ -216,9 +246,10 @@ if (baseFactories.length !== 1) throw new Error('auto-compact policy should crea
 const contextPruningFactories = buildMindStonePiExtensionFactories({
   contextManagement: { mode: 'sliding_window', ceilingPercent: 2, floorPercent: 1, minRecentMessages: 1 },
 });
-if (contextPruningFactories.length !== 2) throw new Error('sliding-window context policy did not add its pruning factory after the earlier-images one');
+// Sliding window: the pruning factory, then the threshold-off one (#509: Pi's threshold compaction doesn't pre-empt the window).
+if (contextPruningFactories.length !== 3) throw new Error('sliding-window context policy did not add its pruning and threshold-off factories after the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('compaction safeguard fallback did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 3) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories besides the earlier-images one');
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 4) throw new Error('sliding window: context pruning, the threshold-off extension (#509) and the compaction safeguard should create three Pi extension factories besides the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true }, noExtensions: true }).length !== 0) throw new Error('noExtensions should suppress MindStone inline factories');
 // Run a factory list's context handlers in order, as Pi's emitContext does (vendor/pi coding-agent
 // core/extensions/runner.ts): on a copy of the messages, each handler sees what the one before it left,
@@ -319,11 +350,12 @@ const compactionSettingsResult = applyPiSessionCompactionSettings({
   compaction: { enabled: false, reserveTokens: 12000, keepRecentTokens: 30000 },
 });
 if (!compactionSettingsResult.didOverride) throw new Error('Pi compaction settings override was not reported');
-if (compactionSettingsResult.compaction.enabled !== false) throw new Error('Pi compaction enabled override missing');
+// enabled: false leaves Pi's own switch on (it also gates overflow recovery) and turns threshold compaction off (#507).
+if (compactionSettingsResult.compaction.enabled !== true || compactionSettingsResult.compaction.thresholdCompaction !== false) throw new Error('enabled: false should keep Pi compaction on and turn threshold compaction off');
 if (compactionSettingsResult.compaction.reserveTokens !== DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR) throw new Error('Pi compaction reserve floor was not enforced');
 if (compactionSettingsResult.compaction.keepRecentTokens !== 30000) throw new Error('Pi compaction keepRecent override missing');
 if (compactionOverrides.length !== 1) throw new Error('Pi compaction settings did not apply exactly one override');
-if (compactionOverrides[0].compaction.enabled !== false || compactionOverrides[0].compaction.reserveTokens !== DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR || compactionOverrides[0].compaction.keepRecentTokens !== 30000) throw new Error('Pi compaction overrides payload was wrong');
+if ('enabled' in compactionOverrides[0].compaction || compactionOverrides[0].compaction.reserveTokens !== DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR || compactionOverrides[0].compaction.keepRecentTokens !== 30000) throw new Error('Pi compaction overrides payload was wrong');
 const compactionNoopResult = applyPiSessionCompactionSettings({
   settingsManager: {
     getCompactionEnabled: () => true,
@@ -333,6 +365,25 @@ const compactionNoopResult = applyPiSessionCompactionSettings({
   },
 });
 if (compactionNoopResult.didOverride) throw new Error('Pi compaction settings should not override when already at defaults/floor');
+// enabled: true turns Pi's compaction back on when Pi's own settings file turned it off.
+const compactionOnOverrides = [];
+applyPiSessionCompactionSettings({
+  settingsManager: {
+    getCompactionEnabled: () => false,
+    getCompactionReserveTokens: () => DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR,
+    getCompactionKeepRecentTokens: () => 20000,
+    applyOverrides: (overrides) => compactionOnOverrides.push(overrides),
+  },
+  compaction: { enabled: true },
+});
+if (compactionOnOverrides[0]?.compaction?.enabled !== true) throw new Error('enabled: true should turn Pi compaction back on');
+// The threshold-off extension cancels a threshold compaction only (#507).
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } }).length !== 2) throw new Error('enabled: false should add the threshold-off extension');
+const offHandlers = [];
+for (const factory of buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } })) factory({ on: (event, handler) => { if (event === 'session_before_compact') offHandlers.push(handler); } });
+if (offHandlers.length !== 1) throw new Error('enabled: false should register one session_before_compact handler');
+if ((await offHandlers[0]({ type: 'session_before_compact', reason: 'threshold' }, {}))?.cancel !== true) throw new Error('a threshold compaction should be cancelled with enabled: false');
+for (const reason of ['overflow', 'manual']) if ((await offHandlers[0]({ type: 'session_before_compact', reason }, {})) !== undefined) throw new Error(`a ${reason} compaction should run with enabled: false`);
 
 const providerDiagnostics = providerDiagnosticsFromChatResult({
   role: 'assistant',

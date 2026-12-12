@@ -29,7 +29,7 @@ Implemented now:
 - `DefaultResourceLoader.appendSystemPrompt` for MindStone system context
 - config-backed Pi `DefaultResourceLoader` resource options: additional extension/skill/prompt/theme paths plus disable flags
 - smallest MindStone-owned inline extension-factory parity: a Pi `context` hook derived from MindStone `sliding_window` policy that prunes only live Pi LLM context while preserving MindStone transcript authority
-- session-local Pi native compaction settings derived from `routing.pi.compaction`, with a 20k reserve-token floor, applied before prompt/compact without relying on global Pi state
+- session-local Pi native compaction settings derived from `routing.pi.compaction`, with a 20k reserve-token floor, applied after the resource loader's reload on each prompt and compact (#507) without relying on global Pi state
 - optional fallback-only compaction safeguard inline factory, gated by `routing.pi.compaction.safeguardFallback: true`, which preserves safe tool-failure and file-operation summaries only when Pi compaction lacks authenticated model context; it does not replace normal authenticated Pi LLM compaction summaries
 - Core status/doctor/TUI visibility for pi-session safety posture: isolated agent dir, resume-cap settings, compaction reserve floor, and optional safeguard fallback
 - native config-wizard advanced routing support for pi-session safety settings
@@ -109,7 +109,7 @@ Current MindStone embedded runner includes production-grade behavior that should
 3. **Resource loader / extension parity**
    - Config-backed Pi resource loader path/disable options now pass through CLI, TUI, Gateway, `PiSessionMindStoneProvider`, and real `PiSessionAgentRunner` construction.
    - A smallest compatible context-pruning inline factory now exists for `contextManagement.mode = "sliding_window"` and is suppressed when Pi extensions are disabled.
-   - Native Pi compaction settings now get session-local overrides and a reserve-token floor from `routing.pi.compaction`.
+   - Native Pi compaction settings now get session-local overrides and a reserve-token floor from `routing.pi.compaction`, applied after the resource loader's reload (#507; before that they were dropped).
    - Optional fallback-only compaction safeguard now exists for no-model/no-api-key compaction paths and preserves tool-failure/file-operation context in the fallback summary.
    - Remaining extension-factory gap: full staged compaction-safeguard summary parity, if needed, should still be ported incrementally rather than by copying the whole runner.
 

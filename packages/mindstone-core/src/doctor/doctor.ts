@@ -658,6 +658,28 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Pi-session compaction reserve floor is at least 20k tokens",
       String(piSessionSafety.compaction.reserveTokensFloor),
     );
+    // routing.pi.compaction.enabled: false (#507): no summary as a conversation nears the limit. What is left is the
+    // sliding window and one overflow retry; in auto_compact mode, the retry alone.
+    check(
+      checks,
+      piSessionSafety.compaction.thresholdCompactionOff ? "warn" : "pass",
+      "piSession.thresholdCompaction",
+      "Pi-session threshold compaction is on",
+      piSessionSafety.compaction.thresholdCompactionOff
+        ? piSessionSafety.compaction.contextMode === "auto_compact"
+          ? "off (routing.pi.compaction.enabled: false) with no sliding window (auto_compact): every long conversation reaches the model's limit and relies on one overflow retry; a request still too long after it is not recovered (#522)"
+          : "off (routing.pi.compaction.enabled: false): long conversations rely on the sliding window and one overflow retry"
+        : "on",
+    );
+    if (piSessionSafety.compaction.thresholdCompactionIgnored) {
+      check(
+        checks,
+        "info",
+        "piSession.thresholdCompactionIgnored",
+        "routing.pi.compaction.enabled: false has no effect with routing.pi.noExtensions",
+        "threshold compaction stays on: the extension that turns it off doesn't load without MindStone's extensions",
+      );
+    }
     check(
       checks,
       piSessionSafety.compaction.safeguardFallback ? "pass" : "info",
