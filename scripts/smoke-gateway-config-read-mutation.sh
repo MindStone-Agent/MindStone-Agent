@@ -3,11 +3,12 @@
 # named assertion. A mutant that doesn't build, doesn't reach the built files, or stops the smoke before its last line is
 # an error here, never a kill. Run it alone: it rewrites source files for a moment and puts every one back (checked by
 # checksum) when it ends, however it ends. ONLY=<regex of ids> runs just those.
-#   R1 the last config that loaded isn't kept (core)          R1g the gateway reads the file without keeping the last
-#   R2 the service-token check without its first-start 503     R2w the same for WebSocket upgrades
-#   R3 the CLI's config writer writes in place                R3a the atomic writer writes in place (the admin API's)
-#   R4 a config that parses to a non-object counts as loaded  R5 the provider key source policy drops the last config
-#   R6 the gateway doesn't say when the file stops loading   R7 one gateway read goes around the last-good reader
+#   Each mutant removes one guarantee:
+#   R1 keeping the last config that loaded (core)          R1g keeping it in the gateway's reader
+#   R2 the first-start 503 on the service-token check      R2w the first-start 503 on WebSocket upgrades
+#   R3 whole writes by the CLI's config writer             R3a whole writes by the shared atomic writer (the admin API's)
+#   R4 a config that isn't a JSON object doesn't load      R5 the provider key source policy keeps the last config
+#   R6 the log line when the file stops loading            R7 every gateway read going through the last-good reader
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
