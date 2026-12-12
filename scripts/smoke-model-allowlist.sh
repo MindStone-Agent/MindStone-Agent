@@ -2,14 +2,18 @@
 # The install's model allowlist, routing.availableModels (#538). Two stub providers (alpha, beta), no live model.
 #   A1  unset: every model in GET /admin/models is allowed:true, and nothing else about a model changes
 #   A2  a set list marks the rest allowed:false (and the listed ones true)
-#   A3  the doctor flags an agent on a model outside the list (its own model, the install default it follows),
-#       passes when none is, skips agent aliases, warns on a list it can't read
+#   A3  the doctor flags an agent on a model outside the list (its own model, the install default it follows, the
+#       routing default agent), flags an agent that names no model (it runs on Pi's own default, which the list
+#       can't check) and never passes while one exists, stays quiet off the Pi routes, warns on a list it can't read
 #   A4  a flagged agent's turn still runs on its own model (nothing is enforced at turn time)
 #   A5  the admin API saves the key without advanced settings: narrowing, widening, replacing and clearing
 #   A6  another routing key (routing.nonOwnerAgents) still needs advanced settings
-#   A7  invalid values are refused (403 without advanced settings, 422 with them) and never written
+#   A7  invalid values are refused (422, with or without advanced settings) and never written; the limits hold
+#       at their edges; every model id Pi lists is accepted
 #   A8  unset: the doctor says nothing about the list
 #   A9  ids are compared exactly as /admin/models writes them (no case folding)
+#   A10 a value already stored that is invalid never blocks another save, and an Admin can clear it or replace it
+#       with a valid list without advanced settings
 # Binds gateway port base+130; stubs pick free ports. Failures print "FAIL A<n>". Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,11 +72,12 @@ edit() {
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8")); eval(process.env.EDIT); fs.writeFileSync(p, JSON.stringify(c, null, 2));'
 }
-edit '
+BASE_EDIT='
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, admin: { tokenEnv: "MS_SMOKE_ADMIN" }, http: { chatCompletions: { enabled: true }, responses: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "beta/stub-model", pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
 c.agents = { default: { id: "default", defaultModel: "beta/stub-model" }, research: { id: "research", defaultModel: "alpha/stub-model" } };'
+edit "${BASE_EDIT}"
 mkdir -p "${DATA}/admin"
 printf '{"advancedSettings":false}\n' > "${PERMS}"
 
@@ -152,8 +157,25 @@ alist | grep -E "routing.availableModels" | grep -q "research" && fail A3 "resea
 # An agent that follows the install default is flagged when the default is outside the list; an alias is skipped.
 edit 'c.routing.availableModels = ["alpha/stub-model"]; c.routing.defaultModel = "gamma/other"; c.agents.follower = { id: "follower" }; c.agents.default = { id: "default", defaultModel: "mindstone/default" }'
 alist | grep -E "routing.availableModels" | grep -q "follower (gamma/other)" || fail A3 "an agent following an install default outside the list is not flagged"
+# An agent that names no model and has no install default runs on Pi's own default: reported, never a pass.
 edit 'delete c.routing.defaultModel; delete c.agents.follower; c.agents.research.defaultModel = "alpha/stub-model"'
-alist | grep -E "routing.availableModels" | grep -q "default (" && fail A3 "an agent on the alias mindstone/default is flagged"
+alist | grep -q "\[warn\].*may use a model outside" || fail A3 "an agent with no model at all is not reported: $(alist)"
+alist | grep -q "default set no model" || fail A3 "the agent with no model is not named: $(alist)"
+alist | grep -q "\[pass\]" && fail A3 "a pass while an agent runs on Pi's own default"
+# With the install default in the list, the alias is that model: nothing to report.
+edit 'c.routing.defaultModel = "alpha/stub-model"'
+alist | grep -q "\[pass\]" || fail A3 "no pass although every agent resolves to a listed model: $(alist)"
+alist | grep -q "set no model" && fail A3 "an agent on the alias is reported although routing.defaultModel is set"
+# The routing default agent is checked even with no agents entry of its own.
+edit 'c.routing.defaultModel = "gamma/other"; c.routing.defaultAgentId = "main"; delete c.agents.default; delete c.agents.research'
+alist | grep -q "main (gamma/other)" || fail A3 "the routing default agent is not checked: $(alist)"
+# A model id with no provider is flagged, and says why.
+edit "${BASE_EDIT}"; edit 'c.routing.availableModels = ["alpha/stub-model"]; c.agents.research.defaultModel = "bare"'
+alist | grep -q "research (bare, no provider named)" || fail A3 "a bare model id is not flagged with its reason: $(alist)"
+# Off the Pi routes (the mock route runs its own models) the list says nothing about agents.
+edit 'c.routing.mode = "mock"; c.agents.research.defaultModel = "gamma/other"'
+alist | grep -q "may use a model outside\|set no model" && fail A3 "the mock route is flagged: $(alist)"
+edit "${BASE_EDIT}"
 # A list that can't be read (hand-edited): warned, ignored.
 edit 'c.routing.availableModels = ["nonsense"]; c.routing.defaultModel = "beta/stub-model"'
 alist | grep -E "routing.availableModels" | grep -q "\[warn\].*ignored" || fail A3 "an unreadable list is not reported as ignored"
@@ -183,7 +205,7 @@ pass
 
 # A7: invalid values are refused (422, with or without advanced settings; validation runs first) and never written.
 config_has '["Alpha/Stub-Model"]' || fail A7 "setup: unexpected list before the refusals"
-BAD=('[]' '"beta/stub-model"' '{"a":1}' '[1]' '["beta/stub-model",null]' '[["beta/stub-model"]]' '["gpt5"]' '["beta/stub-model "]' '["beta/\nstub"]' '["/stub"]' '["beta/"]')
+BAD=('[]' '"beta/stub-model"' '{"a":1}' '[1]' '["beta/stub-model",null]' '[["beta/stub-model"]]' '[" beta/stub-model"]' '["beta/x\u001b[2J"]' '["beta/x\u0000"]' '["beta/x\u200by"]' '["beta/\u202ex"]' '["gpt5"]' '["beta/stub-model "]' '["beta/\nstub"]' '["/stub"]' '["beta/"]')
 BAD+=("$(node -e 'console.log(JSON.stringify(Array.from({length:501},(_,i)=>"p/m"+i)))')" "$(node -e 'console.log(JSON.stringify(["p/"+"x".repeat(200)]))')")
 for bad in "${BAD[@]}"; do
   [[ "$(patch routing "{\"availableModels\":${bad}}")" == 422 ]] || fail A7 "an invalid value was not refused without advanced settings: ${bad:0:60}"
@@ -194,6 +216,21 @@ for bad in "${BAD[@]}"; do
 done
 [[ "$(patch routing '{"availableModels":[]}')" == 422 ]] && grep -q "remove the setting" "${BODY}" || fail A7 "the empty-list refusal does not say to remove the setting"
 config_has '["Alpha/Stub-Model"]' || fail A7 "an invalid value was written"
+# The edges hold: exactly 200 characters and exactly 500 ids are accepted.
+[[ "$(patch routing "$(node -e 'console.log(JSON.stringify({availableModels:["p/"+"x".repeat(198)]}))')")" == 200 ]] || fail A7 "an id of exactly 200 characters was refused"
+[[ "$(patch routing "$(node -e 'console.log(JSON.stringify({availableModels:Array.from({length:500},(_,i)=>"p/m"+i)}))')")" == 200 ]] || fail A7 "exactly 500 ids were refused"
+# Every id Pi lists is accepted, so the format refuses no real model; and a missing entry is a problem.
+models
+MODELS_BODY="${BODY}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS' || fail A7 "an id Pi lists is refused, or a missing entry is accepted"
+import { readFileSync } from "node:fs";
+import { modelAllowlistProblem } from "./packages/mindstone-core/src/index.ts";
+const ids: string[] = JSON.parse(readFileSync(process.env.MODELS_BODY!, "utf8")).models.map((m: { id: string }) => m.id);
+if (ids.length < 100) { console.error("too few Pi models listed:", ids.length); process.exit(1); }
+const refused = ids.filter((id) => modelAllowlistProblem([id]) !== undefined);
+if (refused.length) { console.error("refused:", refused.slice(0, 5).join(", ")); process.exit(1); }
+const sparse: string[] = ["a/b"]; sparse[2] = "c/d";
+if (modelAllowlistProblem(sparse) === undefined) { console.error("a missing entry was accepted"); process.exit(1); }
+TS
 # The permission check on its own: a value that is not a valid list is never free, a valid one or clearing always is.
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS' || fail A7 "the permission check treats an invalid list as free, or a valid one as advanced"
 import { isAdvancedChange } from "./packages/mindstone-gateway/src/admin-api.ts";
@@ -206,6 +243,10 @@ const expectations: Array<[string, boolean]> = [
   ["empty", ask([]) === true],
   ["not a list", ask("a/b") === true],
   ["no slash", ask(["ab"]) === true],
+  ["recover from an object: clear", isAdvancedChange("routing.availableModels.a", { routing: {} }, { routing: { availableModels: { a: "x" } } }) === false],
+  ["recover from an object: valid list", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: ["a/b"] } }, { routing: { availableModels: { a: "x" } } }) === false],
+  ["an object stays advanced", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: { a: "x/y", b: "c/d" } } }, { routing: { availableModels: { a: "x/y" } } }) === true],
+  ["a valid list turned into an object", isAdvancedChange("routing.availableModels.a", { routing: { availableModels: { a: "x/y" } } }, { routing: { availableModels: ["a/b"] } }) === true],
   ["non-string", ask([1]) === true],
   ["a sibling key", isAdvancedChange("routing.nonOwnerAgents", { routing: { nonOwnerAgents: ["x"] } }, {}) === true],
 ];
@@ -215,6 +256,30 @@ TS
 # A well-formed id that names no installed model is accepted, as defaultModel is.
 [[ "$(patch routing '{"availableModels":["gamma/not-installed"]}')" == 200 ]] || fail A7 "a well-formed id for a model that isn't installed was refused"
 printf '{"advancedSettings":false}\n' > "${PERMS}"
+pass
+
+# A10: a value already stored that is invalid (hand-edited) never blocks another save, and can be recovered from.
+printf '{"advancedSettings":false}\n' > "${PERMS}"
+edit "${BASE_EDIT}"; edit 'c.routing.availableModels = []'
+[[ "$(patch memory '{"index":{"enabled":true}}')" == 200 ]] || fail A10 "a stored [] blocks an unrelated memory save"
+[[ "$(patch agents '{"research":{"id":"research","defaultModel":"alpha/stub-model","description":"Research"}}')" == 200 ]] || fail A10 "a stored [] blocks an agents save"
+config_has '[]' || fail A10 "the unrelated saves changed the stored value"
+[[ "$(patch routing '{"availableModels":null}')" == 200 ]] || fail A10 "clearing a stored [] was refused"
+config_has 'undefined' || fail A10 "the stored [] was not cleared"
+edit 'c.routing.availableModels = { a: "x/y" }'
+[[ "$(patch memory '{"autoRecall":false}')" == 200 ]] || fail A10 "a stored object blocks an unrelated memory save"
+[[ "$(patch routing '{"availableModels":null}')" == 200 ]] || fail A10 "clearing a stored object needs advanced settings"
+config_has 'undefined' || fail A10 "the stored object was not cleared"
+edit 'c.routing.availableModels = { a: "x/y" }'
+[[ "$(patch routing '{"availableModels":["beta/stub-model"]}')" == 200 ]] || fail A10 "replacing a stored object with a valid list needs advanced settings"
+config_has '["beta/stub-model"]' || fail A10 "the replacing list was not written"
+# The doctor still says it is ignored, and /admin/models still lists everything as allowed.
+edit 'c.routing.availableModels = []'
+alist | grep -q "\[warn\].*ignored" || fail A10 "the doctor does not report a stored [] as ignored"
+models
+js 'b.models.every((m) => m.allowed === true)' || fail A10 "a stored [] hides models"
+# Writing an invalid value is still refused (the stored value is replaced, not kept).
+[[ "$(patch routing '{"availableModels":["nonsense"]}')" == 422 ]] || fail A10 "writing a new invalid value over a stored one was accepted"
 pass
 
 if [[ ${#failed[@]} -gt 0 ]]; then echo "Failed checks: $(printf '%s\n' "${failed[@]}" | sort | uniq -c | tr '\n' ' ')" >&2; exit 1; fi

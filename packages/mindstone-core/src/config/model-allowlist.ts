@@ -4,8 +4,12 @@ import type { MindStoneConfig } from "./types.js";
 export const MODEL_ALLOWLIST_MAX_ITEMS = 500;
 export const MODEL_ALLOWLIST_MAX_ID_LENGTH = 200;
 
-/** One model id as `/admin/models` lists it and `resolveAgentModelId` returns it: `provider/model`, one line. */
-const MODEL_ID = /^[^/\s]+\/\S+$/;
+/**
+ * One model id as `/admin/models` lists it and `resolveAgentModelId` returns it: `provider/model`, one line,
+ * with no control or format characters (NUL, ESC, zero-width and bidi marks), which would make an id look
+ * right in a client while matching nothing.
+ */
+const MODEL_ID = /^[^/\s\p{Cc}\p{Cf}]+\/[^\s\p{Cc}\p{Cf}]+$/u;
 
 export type ModelAllowlist =
   | { kind: "unset" }
@@ -23,8 +27,10 @@ export function modelAllowlistProblem(value: unknown): string | undefined {
   if (!Array.isArray(value)) return "must be a list of model ids";
   if (value.length === 0) return "must not be empty; remove the setting to allow every model";
   if (value.length > MODEL_ALLOWLIST_MAX_ITEMS) return `must have at most ${MODEL_ALLOWLIST_MAX_ITEMS} model ids`;
-  const bad = value.find((id) => typeof id !== "string" || id.length > MODEL_ALLOWLIST_MAX_ID_LENGTH || !MODEL_ID.test(id));
-  if (bad !== undefined) {
+  // findIndex, not find: a missing entry (undefined) must be reported, not mistaken for "no problem".
+  const badIndex = value.findIndex((id) => typeof id !== "string" || id.length > MODEL_ALLOWLIST_MAX_ID_LENGTH || !MODEL_ID.test(id));
+  if (badIndex !== -1) {
+    const bad: unknown = value[badIndex];
     const shown = typeof bad === "string" ? JSON.stringify(bad.length > 60 ? `${bad.slice(0, 57)}...` : bad) : typeof bad;
     return `has an entry that is not a model id written as provider/model, on one line, at most ${MODEL_ALLOWLIST_MAX_ID_LENGTH} characters: ${shown}`;
   }

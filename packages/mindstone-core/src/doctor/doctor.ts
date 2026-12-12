@@ -632,13 +632,22 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     } else if (allowlist.kind === "list") {
       const defaultAgentId = config?.routing?.defaultAgentId ?? "default";
       const outside: string[] = [];
-      for (const id of [...new Set([defaultAgentId, ...Object.keys(config?.agents ?? {})])]) {
+      const unchecked: string[] = [];
+      // Only the Pi routes run the models the list names (the mock and placeholder routes have their own).
+      const modelRoute = routingMode === "pi" || routingMode === "pi-session";
+      for (const id of modelRoute ? [...new Set([defaultAgentId, ...Object.keys(config?.agents ?? {})])] : []) {
         const model = resolveAgentModelId({ config, agentId: id });
-        // "mindstone/<agent>" is a placeholder for the agent's own model, not a model choice.
-        if (!isAgentModelAlias(model, config) && !modelAllowed(allowlist, model)) outside.push(`${id} (${model})`);
+        // An alias here means neither the agent nor the install names a model, so the turn runs on Pi's own
+        // default (its settings, or the first available model), which this check can't see.
+        if (isAgentModelAlias(model, config)) unchecked.push(id);
+        else if (!modelAllowed(allowlist, model)) outside.push(`${id} (${model}${model.includes("/") ? "" : ", no provider named"})`);
       }
-      if (outside.length > 0) {
-        check(checks, "warn", "routing.availableModels", "Some agents use a model outside routing.availableModels", `${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`);
+      const notes = [
+        ...(outside.length > 0 ? [`${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`] : []),
+        ...(unchecked.length > 0 ? [`${unchecked.join(", ")} set no model (neither their own defaultModel nor routing.defaultModel), so they run on Pi's own default model, which the list can't check; set routing.defaultModel to a model in the list, or give each its own`] : []),
+      ];
+      if (notes.length > 0) {
+        check(checks, "warn", "routing.availableModels", "Some agents may use a model outside routing.availableModels", notes.join(". "));
       } else {
         check(checks, "pass", "routing.availableModels", "Every agent uses a model in routing.availableModels", `${allowlist.ids.size} model${allowlist.ids.size === 1 ? "" : "s"} allowed`);
       }

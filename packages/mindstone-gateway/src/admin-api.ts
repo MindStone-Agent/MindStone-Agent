@@ -649,6 +649,12 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   const channel = /^channels\.([^.]+)(\.|$)/.exec(path);
   if (channel && valueAt(previousConfig, `channels.${channel[1]}`) === undefined
     && valueAt(nextConfig, `channels.${channel[1]}.enabled`) !== false) return true;
+  // routing.availableModels (#538): a hand-edited object there shows up as paths below the key. Recovering from
+  // it is free: the write must leave the key cleared or as a valid list, which are free on their own.
+  if (path.startsWith("routing.availableModels.")) {
+    const next = valueAt(nextConfig, "routing.availableModels");
+    return !(next === undefined || modelAllowlist({ routing: { availableModels: next as string[] } }).kind === "list");
+  }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;
   return !rule.value(valueAt(nextConfig, path), valueAt(previousConfig, path));

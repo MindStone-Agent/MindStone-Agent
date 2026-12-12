@@ -260,10 +260,14 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     }
   }
 
-  // The models agents may use (#538): a non-empty list of provider/model ids, or unset.
+  // The models agents may use (#538): a non-empty list of provider/model ids, or unset. Only a value the write
+  // changes is checked: one already stored (hand-edited) never blocks an unrelated save, as with ids, and the
+  // doctor warns about it. Clearing it is always accepted.
   if (config.routing?.availableModels !== undefined) {
+    const stored = (options.before as MindStoneConfig | undefined)?.routing?.availableModels;
+    const changed = options.before === undefined || JSON.stringify(stored) !== JSON.stringify(config.routing.availableModels);
     const problem = modelAllowlistProblem(config.routing.availableModels);
-    if (problem) issues.push(`routing.availableModels ${problem}`);
+    if (problem && changed) issues.push(`routing.availableModels ${problem}`);
   }
 
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
