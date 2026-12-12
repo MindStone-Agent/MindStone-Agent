@@ -11757,6 +11757,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
   // Removals of User agents a previous run of the gateway couldn't finish (#391 part b): no work holds their stores now.
   if (multiUserEnabled(loadGatewayConfig().config)) finishRemovalsAtStart(runtimePathsFromEnv().dataDir, (dataDir, event) => appendAdminAudit(dataDir, event));
+  // A smoke test's pause for Users' agents' turns (store-work.ts), said at start from this gateway's own environment.
+  if (process.env.MINDSTONE_TEST_TURN_PAUSE_FILE) console.warn("[mindstone] MINDSTONE_TEST_TURN_PAUSE_FILE is set: a test setting that pauses Users' agents' turns; unset it on this host");
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

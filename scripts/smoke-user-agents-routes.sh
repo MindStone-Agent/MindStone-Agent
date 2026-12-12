@@ -50,7 +50,9 @@ cleanup() {
   # A check that failed half way can leave a folder it made read-only (GR4b, GR6c, GR12a): writable again first, so it goes.
   if [[ "${SMOKE_KEEP:-}" == "1" ]]; then echo "kept: ${TEMP_RUNTIME}" >&2; else chmod -R u+w "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}" 2>/dev/null || true; rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}" "${OUTSIDE}"; fi
 }
-trap cleanup EXIT
+# The exit status survives the trap: macOS bash 3.2 exits 0 after an unbound-variable error in a script with an EXIT
+# trap, so a run that didn't reach its last line is a failure here unless it already exited non-zero.
+trap 'status=$?; cleanup; if [[ "${status}" -eq 0 && "${SMOKE_REACHED_END:-}" != "1" ]]; then echo "User agent routes smoke stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 
 fail() { echo "FAIL $1: $2" >&2; exit 1; }
 
@@ -1022,6 +1024,7 @@ await group("GR11", async () => {
   const line = report.checks.find((c) => c.id === "multiUser.unlistedFolders");
   rmSync(join(D, "agents", "ua-orphanzz9q1"), { recursive: true });
   if (!line || line.severity !== "warn" || !String(line.detail ?? "").includes("ua-orphanzz9q1")) F("GR11", `the doctor's line for a folder with no record: ${JSON.stringify(line)}`);
+  if (!readFileSync(join(D, "gateway", "gateway.log"), "utf8").includes("MINDSTONE_TEST_TURN_PAUSE_FILE is set: a test setting that pauses")) F("GR11", "the gateway doesn't say at start that the test turn pause is set");
   const pauseLine = report.checks.find((c) => c.id === "multiUser.testTurnPause");
   if (!pauseLine || pauseLine.severity !== "fail") F("GR11", `the doctor doesn't fail while the test turn pause is set: ${JSON.stringify(pauseLine)}`);
 });
@@ -1035,11 +1038,32 @@ await group("GR10", async () => {
 JS
 node "${UNIT_DIR}/gateway.mjs"
 
+restart_gateway() {
+  kill "${gateway_pid}" >/dev/null 2>&1 || true
+  wait "${gateway_pid}" >/dev/null 2>&1 || true
+  for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 || break; sleep 0.25; done
+  start_gateway "$1"
+}
+
+# --- GR12c: with the audit log unwritable, a start leaves the unfinished removal pending and keeps running ---
+chmod 0400 "${DATA}/admin/audit.jsonl"
+restart_gateway GR12c
+sleep 3
+if ! curl -s "${BASE}/health" >/dev/null 2>&1; then chmod 0600 "${DATA}/admin/audit.jsonl"; fail GR12c "the gateway didn't stay up with an unfinished removal and an audit log it can't write"; fi
+node --input-type=module -e '
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const D = process.env.DATA;
+const id = readFileSync(join(process.env.UNIT_DIR, "restart-id"), "utf8");
+const index = JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8"));
+const entry = index.agents.find((a) => a?.id === id);
+if (!entry || entry.removed !== true || !existsSync(join(D, "agents", id))) { console.error(`FAIL GR12c: an unfinished removal was finished without its audit line (${id})`); process.exit(1); }
+console.log("GR12c ok");' || { chmod 0600 "${DATA}/admin/audit.jsonl"; fail GR12c "an unfinished removal was finished without its audit line"; }
+grep -q "admin audit log can't be written, so unfinished removals" "${DATA}/gateway/gateway.log" || { chmod 0600 "${DATA}/admin/audit.jsonl"; fail GR12c "the gateway didn't say why the removal was left pending"; }
+chmod 0600 "${DATA}/admin/audit.jsonl"
+
 # --- GR12b: a restart finishes a removal the previous run couldn't ---
-kill "${gateway_pid}" >/dev/null 2>&1 || true
-wait "${gateway_pid}" >/dev/null 2>&1 || true
-for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 || break; sleep 0.25; done
-start_gateway GR12b
+restart_gateway GR12b
 node --input-type=module -e '
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1050,4 +1074,5 @@ const index = () => readFileSync(join(D, "agents", "index.json"), "utf8");
 while ((existsSync(join(D, "agents", id)) || index().includes(id)) && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
 if (existsSync(join(D, "agents", id)) || index().includes(id)) { console.error(`FAIL GR12b: a restart did not finish an unfinished removal (${id})`); process.exit(1); }
 console.log("GR12b ok");' || fail GR12b "a restart did not finish an unfinished removal"
+SMOKE_REACHED_END=1
 echo "User agent routes smoke test passed."

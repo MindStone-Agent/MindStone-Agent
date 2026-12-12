@@ -582,8 +582,9 @@ function removeFolderAndEntry(dataDir: string, agentId: string): boolean {
 
 /**
  * At gateway start (Users' agents on): every removal a previous run couldn't finish is finished, since no turn or job
- * holds a store in a new process. Its pending proposals are withdrawn too. One that still can't finish is left for the
- * owner's retry (and the doctor names its folder).
+ * holds a store in a new process. Its pending proposals are withdrawn too. Each one is audited before anything is done:
+ * when the audit log can't be written, that removal is left pending (for the next start or the owner's retry), said once
+ * in the gateway's log, and the start goes on. One that still can't finish is left the same way (the doctor names its folder).
  */
 export function finishRemovalsAtStart(dataDir: string, audit: (dataDir: string, event: Record<string, unknown>) => void): void {
   let removing: ReadonlyArray<{ id: string; ownerKey: string }>;
@@ -592,17 +593,30 @@ export function finishRemovalsAtStart(dataDir: string, audit: (dataDir: string, 
   } catch {
     return;
   }
+  let auditFailureLogged = false;
   for (const entry of removing) {
-    void withdrawProposals(entry.id, entry.ownerKey, (work) => Promise.resolve(work()))
-      .catch(() => 0)
-      .then((withdrawn) => {
-        let finished = false;
-        try {
-          finished = removeFolderAndEntry(dataDir, entry.id);
-        } catch {
-          finished = false;
+    void (async () => {
+      try {
+        audit(dataDir, { action: "user_agent_removal_finishing", agentId: entry.id, ownerKey: entry.ownerKey, atStart: true });
+      } catch {
+        if (!auditFailureLogged) {
+          auditFailureLogged = true;
+          console.warn("[mindstone] the admin audit log can't be written, so unfinished removals of Users' agents are left pending until it can (the next start, or the owner's retry)");
         }
+        return;
+      }
+      const withdrawn = await withdrawProposals(entry.id, entry.ownerKey, (work) => Promise.resolve(work())).catch(() => 0);
+      let finished = false;
+      try {
+        finished = removeFolderAndEntry(dataDir, entry.id);
+      } catch {
+        finished = false;
+      }
+      try {
         audit(dataDir, { action: "user_agent_removed", agentId: entry.id, ownerKey: entry.ownerKey, finished, withdrawn, atStart: true });
-      });
+      } catch {
+        // Recorded as finishing above; the outcome line is best effort.
+      }
+    })();
   }
 }

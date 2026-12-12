@@ -180,9 +180,13 @@ S1b someone else's unfinished removal listed|packages/mindstone-gateway/src/user
 S2 an unfinished removal not counted at create|packages/mindstone-core/src/paths/user-agent-index.ts|    const count = owned.length + draft.removing.filter((entry) => entry.ownerKey === input.ownerKey).length;|    const count = owned.length;|FAIL GR6c: an unfinished removal doesn't count toward the cap
 S2b an unfinished removal not counted in the options|packages/mindstone-gateway/src/user-api.ts|    const count = index.agents.filter((agent) => agent.ownerKey === ownerKey).length + index.removing.filter((entry) => entry.ownerKey === ownerKey).length;|    const count = index.agents.filter((agent) => agent.ownerKey === ownerKey).length;|FAIL GR6c: the options don't count an unfinished removal
 S3 unfinished removals not finished at start|packages/mindstone-gateway/src/index.ts|  if (multiUserEnabled(loadGatewayConfig().config)) finishRemovalsAtStart(|  if (process.env.NEVER_MUT === "1") finishRemovalsAtStart(|FAIL GR12b: a restart did not finish an unfinished removal
-S3b the start keeps the folder|packages/mindstone-gateway/src/user-api.ts|          finished = removeFolderAndEntry(dataDir, entry.id);|          finished = false;|FAIL GR12b: a restart did not finish an unfinished removal
+S3b the start keeps the folder|packages/mindstone-gateway/src/user-api.ts|        finished = removeFolderAndEntry(dataDir, entry.id);|        finished = false;|FAIL GR12b: a restart did not finish an unfinished removal
 D2 the doctor passes with the test turn pause set|packages/mindstone-core/src/doctor/doctor.ts|    if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(|    if (false) check(|FAIL GR11: the doctor doesn't fail while the test turn pause is set
 N3b a failed IDENTITY.md write reported as an unsafe folder|packages/mindstone-gateway/src/user-api.ts|    if (error instanceof UserAgentStoreError && error.code === "identity_unwritable") return refuse(503,|    if (false) return refuse(503,|FAIL GR4b: a failed IDENTITY.md write
+S3c a start crashed by an audit log it can't write|packages/mindstone-gateway/src/user-api.ts|      try {\n        audit(dataDir, { action: "user_agent_removal_finishing", agentId: entry.id, ownerKey: entry.ownerKey, atStart: true });\n      } catch {\n        if (!auditFailureLogged) {|      {\n        audit(dataDir, { action: "user_agent_removal_finishing", agentId: entry.id, ownerKey: entry.ownerKey, atStart: true });\n      } if (process.env.NEVER_MUT === "1") {\n        if (!auditFailureLogged) {|FAIL GR12c: the gateway didn't stay up
+S3d a removal finished at start without its audit line|packages/mindstone-gateway/src/user-api.ts|        return;\n      }\n      const withdrawn = await withdrawProposals(|      }\n      const withdrawn = await withdrawProposals(|FAIL GR12c: an unfinished removal was finished without its audit line
+R9 a removed entry read as a live agent|packages/mindstone-core/src/paths/agent.ts|    if (v2 && entry.removed === true) {|    if (false) {|FAIL UR1: an agent marked removed
+D3 the gateway doesn't say at start that the test pause is set|packages/mindstone-gateway/src/index.ts|  if (process.env.MINDSTONE_TEST_TURN_PAUSE_FILE) console.warn(|  if (false) console.warn(|FAIL GR11: the gateway doesn't say at start
 EOT
 
 # The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has
@@ -202,6 +206,23 @@ done <<<"${MUTANTS}"
 dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); print w[1] }' | sort | uniq -d)"
 [[ -z "${dupes}" ]] || { echo "SWEEP: mutant names used twice: ${dupes}"; sweep_bad=$((sweep_bad + 1)); }
 [[ ${sweep_bad} -eq 0 ]] || { echo "User agent routes mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
+# The smoke's own exit status survives an early stop: macOS bash 3.2 exits 0 after an unbound-variable error under an
+# EXIT trap, so a copy of the smoke with an unset variable read right after its trap must exit non-zero under this bash.
+python3 - "${PROJECT_ROOT}/scripts/smoke-user-agents-routes.sh" "${WORK}/early-stop-smoke.sh" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+lines = text.split("\n")
+at = [i for i, line in enumerate(lines) if re.match(r"^trap .* EXIT$", line)]
+if len(at) != 1:
+    sys.exit("the smoke has no single EXIT trap line to inject after")
+lines.insert(at[0] + 1, 'echo "${SMOKE_EARLY_STOP_SELFTEST_UNSET}"')
+open(sys.argv[2], "w").write("\n".join(lines))
+PY
+if (cd "${PROJECT_ROOT}" && "${BASH}" "${WORK}/early-stop-smoke.sh" </dev/null >"${WORK}/early-stop.log" 2>&1); then
+  echo "User agent routes mutation check failed: the routes smoke exits 0 when it stops early (an unset variable after its trap)."
+  exit 1
+fi
+echo "early-stop self-test: the routes smoke exits non-zero when it stops early"
 echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
 if [[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]]; then REACHED_END=1; exit 0; fi
 
