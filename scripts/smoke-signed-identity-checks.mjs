@@ -8,6 +8,7 @@
 //   W1  chat window: now-300 and now+30 accepted, now-301 and now+31 refused; W2 request: now-30 and now+2 accepted,
 //       now-31 and now+3 refused
 //   R1  restart rule: a request signature at floor(start)+2 refused (identity_signature_before_restart), +3 accepted
+//   P1  a chat signature signed with a nonce, and a request signature signed with a model, refused
 //   K1  two keys both verify; one key configured refuses the other's; an unknown key id; a third key verifies nothing
 //   S1  the scope table: chat on the two turn routes and GET /v1/models; request anywhere else and on GET /v1/models,
 //       never on the two turn routes
@@ -156,6 +157,23 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   expect("R1 floor(start)+3 accepted", after === undefined, JSON.stringify(after));
   const chat = await checkAt(now).check(signedChat({ ts: START }), config("A"));
   expect("R1 chat scope has no restart rule", chat === undefined, JSON.stringify(chat));
+}
+
+// --- P1: header strictness the signature alone can't show (each request is validly signed over what it sends)
+{
+  const now = START + 100;
+  const rawSign = ({ ts, scope, nonce, method, target, model, headers }) => {
+    const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(KEYS.A.privateKey.slice("ed25519-priv:".length), "base64")]);
+    const message = id.identityMessage({ kid: KEYS.A.kid, ts, scope, nonce, method, target, bodySha256: null, model, headers: fullHeaders(headers) });
+    const sig = sign(null, Buffer.from(message, "utf8"), createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" })).toString("base64url");
+    return `v1;kid=${KEYS.A.kid};ts=${ts};scope=${scope};nonce=${nonce ?? ""};model=${model === null ? "" : encodeURIComponent(model)};sig=${sig}`;
+  };
+  const chatWithNonce = fakeRequest({ method: "POST", url: "/v1/chat/completions", headers: { ...USER, [id.IDENTITY_SIGNATURE_HEADER]: rawSign({ ts: now, scope: "chat", nonce: "AAECAwQFBgcICQoLDA0ODw", method: null, target: null, model: "mindstone/default", headers: USER }) } });
+  const chatWithNonceResult = await checkAt(now).check(chatWithNonce, config("A"));
+  expect("P1 a chat signature signed with a nonce refused", chatWithNonceResult?.code === "identity_signature_invalid", JSON.stringify(chatWithNonceResult));
+  const requestWithModel = fakeRequest({ method: "GET", url: "/admin/status", headers: { ...USER, [id.IDENTITY_SIGNATURE_HEADER]: rawSign({ ts: now, scope: "request", nonce: freshNonce(), method: "GET", target: "/admin/status", model: "mindstone/default", headers: USER }) } });
+  const requestWithModelResult = await checkAt(now).check(requestWithModel, config("A"));
+  expect("P1 a request signature signed with a model refused", requestWithModelResult?.code === "identity_signature_invalid", JSON.stringify(requestWithModelResult));
 }
 
 // --- K1: keys

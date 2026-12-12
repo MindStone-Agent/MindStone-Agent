@@ -260,10 +260,10 @@ run_mutant M55 "V3 model-not-canonical" module
 mutate "${MODULE}" 'if (signature.length !== 64 || signature.toString("base64url") !== sigText) return undefined;' 'if (signature.length !== 64) return undefined;'
 run_mutant M56 "V3 sig-not-canonical" module
 mutate "${MODULE}" 'if (scope === "chat" ? nonceText !== "" : !REQUEST_NONCE.test(nonceText)) return undefined;' 'if (scope !== "chat" && !REQUEST_NONCE.test(nonceText)) return undefined;'
-run_mutant M57 "V3 nonce-on-chat" module
+run_mutant M57 "P1 a chat signature signed with a nonce refused" module
 mutate "${MODULE}" '    if (scope !== "chat") return undefined;
 ' ''
-run_mutant M58 "V3 model-on-request" module
+run_mutant M58 "P1 a request signature signed with a model refused" module
 
 # --- Signed values the gateway would change before acting on them
 mutate "${MODULE}" '  if (!identityValuesAsActedOn(input.headers)) return { ok: false, code: "identity_signature_invalid" };
