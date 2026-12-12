@@ -500,6 +500,11 @@ attempt("F2 behaviour", () => {
   chmodSync(sharedParent, 0o777);
   const pr = core.readSkillFilesDir(join(sharedParent, "inner/files"));
   check("F2 without fd-relative names, a folder above the files folder that another user can change is refused", fdRelative ? pr.ok : !pr.ok && /a folder above the files folder can be changed by another user/.test(pr.error), JSON.stringify(pr).slice(0, 200));
+  // The same folder reached through a link is judged where it really is.
+  const viaLink = join(WORK, "shared-parent-link");
+  symlinkSync(sharedParent, viaLink);
+  const lr2 = core.readSkillFilesDir(join(viaLink, "inner/files"));
+  check("F2 without fd-relative names, a folder above reached through a link is judged by its real path", fdRelative ? lr2.ok : !lr2.ok && /a folder above the files folder can be changed by another user/.test(lr2.error), JSON.stringify(lr2).slice(0, 200));
   chmodSync(sharedParent, 0o1777);
   const stickyParent = core.readSkillFilesDir(join(sharedParent, "inner/files"));
   check("F2 control: a sticky folder above (as /tmp is) is allowed", stickyParent.ok, JSON.stringify(stickyParent).slice(0, 200));
@@ -531,19 +536,31 @@ attempt("F2 behaviour", () => {
   const rBack = existsSync(join(rskills, "restore/files/a.md")) && readFileSync(join(rskills, "restore/files/a.md"), "utf8") === "OLD-A" && !existsSync(join(rskills, "restore/files/b.md")) && readFileSync(join(rskills, "restore/skill.json"), "utf8") === rBefore && readFileSync(join(rskills, "restore/SKILL.md"), "utf8").startsWith("# R1");
   const rDots = readdirSync(rskills).filter((n) => n.startsWith("."));
   check("F2 a failure after the installed skill was moved aside puts it back", rThrew && rBack && rDots.length === 0, `the injected failure was raised: ${rThrew}; put back: ${rBack}; dot folders left: ${rDots.join(",") || "none"}`);
-  // Leftovers of an interrupted install are swept once they are a minute old, a newer one is left.
+  // Leftovers of an interrupted install are swept once they are a minute old (the sweep's clock is moved on
+  // two minutes, since a folder's change time can't be set back), when skills are listed and before an install.
   const sweepDir = join(WORK, "sweep-skills");
   mkdirSync(join(sweepDir, ".install-x-old"), { recursive: true });
   mkdirSync(join(sweepDir, ".replaced-x-old"), { recursive: true });
-  mkdirSync(join(sweepDir, ".install-x-new"), { recursive: true });
-  const twoMinutesAgo = new Date(Date.now() - 120_000);
-  for (const name of [".install-x-old", ".replaced-x-old"]) utimesSync(join(sweepDir, name), twoMinutesAgo, twoMinutesAgo);
-  core.discoverMindStoneSkills(sweepDir);
-  check("F2 install leftovers older than a minute are swept when skills are listed", !existsSync(join(sweepDir, ".install-x-old")) && !existsSync(join(sweepDir, ".replaced-x-old")) && existsSync(join(sweepDir, ".install-x-new")), readdirSync(sweepDir).join(","));
-  mkdirSync(join(sweepDir, ".install-y-old"), { recursive: true });
-  utimesSync(join(sweepDir, ".install-y-old"), twoMinutesAgo, twoMinutesAgo);
-  core.writeInstalledMindStoneSkill(sweepDir, { id: "sweeper", label: "S", description: "S" }, "# s");
-  check("F2 install leftovers older than a minute are swept before an install", !existsSync(join(sweepDir, ".install-y-old")) && existsSync(join(sweepDir, ".install-x-new")), readdirSync(sweepDir).join(","));
+  core.setInstallSweepClockForTests(() => Date.now() + 120_000);
+  try {
+    core.discoverMindStoneSkills(sweepDir);
+    check("F2 install leftovers older than a minute are swept when skills are listed", !existsSync(join(sweepDir, ".install-x-old")) && !existsSync(join(sweepDir, ".replaced-x-old")), readdirSync(sweepDir).join(","));
+    mkdirSync(join(sweepDir, ".install-y-old"), { recursive: true });
+    core.writeInstalledMindStoneSkill(sweepDir, { id: "sweeper", label: "S", description: "S" }, "# s");
+    check("F2 install leftovers older than a minute are swept before an install", !existsSync(join(sweepDir, ".install-y-old")), readdirSync(sweepDir).join(","));
+  } finally {
+    core.setInstallSweepClockForTests();
+  }
+  // On the real clock: a new leftover stays, and so does a folder moved aside just now whose modification
+  // time is old (an install's old skill, renamed while the install runs).
+  const ageDir = join(WORK, "sweep-age");
+  mkdirSync(join(ageDir, ".install-x-new"), { recursive: true });
+  mkdirSync(join(ageDir, "old-skill"), { recursive: true });
+  const longAgo = new Date(Date.now() - 600_000);
+  utimesSync(join(ageDir, "old-skill"), longAgo, longAgo);
+  renameSync(join(ageDir, "old-skill"), join(ageDir, ".replaced-z-now"));
+  core.discoverMindStoneSkills(ageDir);
+  check("F2 a leftover is aged from its last change or rename, not its modification time alone", existsSync(join(ageDir, ".install-x-new")) && existsSync(join(ageDir, ".replaced-z-now")), readdirSync(ageDir).join(","));
   rmSync(draftDir(SKILLS, "text-ok"), { recursive: true, force: true });
 });
 

@@ -81,6 +81,8 @@ hard links allowed|F2 a hard-linked file is refused|${F}|  if (stat.isFile() && 
 linux: entries named by path, not through the open folder|F2 without fd-relative names, a folder another user can change is refused|${F}|    return lstatSync("/proc/self/fd").isDirectory() ? "/proc/self/fd" : undefined;|    return undefined;
 a folder another user can change is read|F2 without fd-relative names, a folder another user can change is refused|${F}|    if (!fdRoot && writableByAnother(stat)) return|    if (!fdRoot && Math.random() < 0 && writableByAnother(stat)) return
 the folders above the files folder are not checked|F2 without fd-relative names, a folder above the files folder that another user can change is refused|${F}|      if (above) return refuse(|      if (Math.random() < 0 && above) return refuse(
+the folders above are judged by the path as given, not the real one|F2 without fd-relative names, a folder above reached through a link is judged by its real path|${F}|  let current = realOrResolvedFromParent(path);|  let current = resolve(path);
+a leftover is aged by its modification time alone|F2 a leftover is aged from its last change or rename, not its modification time alone|${A}|      if (now - Math.max(stat.mtimeMs, stat.ctimeMs) < INSTALL_LEFTOVER_AGE_MS) continue;|      if (now - stat.mtimeMs < INSTALL_LEFTOVER_AGE_MS) continue;
 the files folder is not checked again at the end|F2 the files folder swapped for a link after it is opened is refused|${F}|    for (const folder of opened) {\n      let now: Stats;|    for (const folder of opened.slice(1)) {\n      let now: Stats;
 the sandbox copy reads SKILL.md through a link|F3 an installed SKILL.md that is a link is not published|${F}|  const md = readRegularFileNoFollow(join(skillDir, "SKILL.md"), SANDBOX_SKILL_MD_MAX_BYTES, "SKILL.md");|  const md = { ok: true as const, bytes: readFileSync(join(skillDir, "SKILL.md")), error: "" };
 the installed skill is not put back after a failed swap|F2 a failure after the installed skill was moved aside puts it back|${A}|    if (old && !pathPresent(installedDir)) renameSync(old, installedDir);|
@@ -205,7 +207,7 @@ PY
 done <<<"${MUTANTS}"
 if [[ "${matched}" -eq 0 ]]; then echo "no mutant matched${MUTANT_ONLY:+ MUTANT_ONLY=${MUTANT_ONLY}}"; exit 1; fi
 # The full set is pinned: a mutant lost from the list (an edit, a bad merge) fails the check.
-EXPECTED_MUTANTS=77
+EXPECTED_MUTANTS=79
 [[ -n "${MUTANT_ONLY:-}" || ${matched} -eq ${EXPECTED_MUTANTS} ]] || { echo "expected ${EXPECTED_MUTANTS} mutants, ran ${matched}"; exit 1; }
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 

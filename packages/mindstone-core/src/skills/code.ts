@@ -264,10 +264,11 @@ function writableByAnotherProblem(label: string): string {
 
 /**
  * Without fd-relative names: the first folder above `path` (up to /) that another user can change, if any.
- * A link on the way is judged as a link (owned by root on macOS's /var and /tmp), not followed.
+ * The folders judged are the real ones: `path` is resolved to its real path first, so a folder reached
+ * through a link is judged where it really is.
  */
 function ancestorWritableByAnother(path: string): string | undefined {
-  let current = resolve(path);
+  let current = realOrResolvedFromParent(path);
   for (;;) {
     const parent = dirname(current);
     if (parent === current) return undefined;

@@ -526,12 +526,18 @@ export function writeInstalledMindStoneSkill(
 /** How old an install's leftover folder must be before it is swept: no install takes this long. */
 const INSTALL_LEFTOVER_AGE_MS = 60_000;
 
+let installSweepClock: () => number = () => Date.now();
+/** Internal, for the smoke only: the clock the leftover sweep judges age by (none restores the real one). */
+export function setInstallSweepClockForTests(clock?: () => number): void {
+  installSweepClock = clock ?? (() => Date.now());
+}
+
 /**
  * Remove `.install-*` and `.replaced-*` folders older than a minute from the skills directory: what an
  * install interrupted part-way (a crash, a kill) leaves. Swept when skills are listed and before an
  * install. Best effort; a newer one may be an install running now, and is left alone.
  */
-export function sweepInstallLeftovers(skillsDir: string, now = Date.now()): string[] {
+export function sweepInstallLeftovers(skillsDir: string, now = installSweepClock()): string[] {
   const swept: string[] = [];
   let names: string[];
   try {
@@ -543,7 +549,9 @@ export function sweepInstallLeftovers(skillsDir: string, now = Date.now()): stri
     if (!name.startsWith(".install-") && !name.startsWith(".replaced-")) continue;
     try {
       const stat = lstatSync(join(skillsDir, name));
-      if (now - stat.mtimeMs < INSTALL_LEFTOVER_AGE_MS) continue;
+      // Age from the later of its last change and last rename: renaming a folder (as an install moves the
+      // old skill aside) keeps its modification time but updates its change time.
+      if (now - Math.max(stat.mtimeMs, stat.ctimeMs) < INSTALL_LEFTOVER_AGE_MS) continue;
       rmSync(join(skillsDir, name), { recursive: true, force: true });
       swept.push(name);
     } catch {

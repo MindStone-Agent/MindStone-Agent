@@ -276,14 +276,15 @@ link, that must be the very file the listing showed, so the bytes checked are
 the bytes installed. On Linux (the gateway's container), entries are named
 through the open folder. On macOS, a source folder must be writable only by
 you: the read refuses a folder another user can change, and a folder above it
-that another user can change (a sticky folder such as `/tmp` is fine). On every
+that another user can change, judged by its real path, links resolved (a sticky
+folder such as `/tmp` is fine). On every
 platform the read ends by checking that each folder's path, the `files` folder's
 included, still leads to the folder that was opened. The total size is checked
 while reading, and folders are counted as they are found, so no more than the
 limits is ever held. A `version` in `skill.json` is at most 64 letters, digits
 and `. + -`. An install interrupted part-way (a crash) leaves a folder starting
-with a dot in the skills directory; one older than a minute is removed the next
-time skills are listed or installed. Installing a draft
+with a dot in the skills directory; one untouched for a minute (no change and no
+rename) is removed the next time skills are listed or installed. Installing a draft
 reads its files again: a file changed, added, removed or swapped for a link
 since the draft was built is refused (`invalid_files`), and the installed skill
 is left as it was. An install writes the whole skill (files, `SKILL.md`,
