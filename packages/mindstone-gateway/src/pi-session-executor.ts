@@ -12,7 +12,7 @@ import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { recordPiSessionUsageEvent, recordPiCompactionUsage } from "./usage-ledger.js";
@@ -448,13 +448,20 @@ function splitProviderModel(modelId: string | undefined): { provider?: string; m
   return { provider: modelId.slice(0, slash), modelId: modelId.slice(slash + 1) };
 }
 
-function toModelInfo(model: PiModel): MindStoneModelInfo {
+/**
+ * What the gateway reports for a model on this route (#519): its reply limit is the one a turn's session runs with,
+ * which in sliding_window mode is at most a quarter of the window (windowSessionModel), not the catalog's maxTokens.
+ * The gateway's own compaction session runs on the catalog model (its summary budget is set by Pi from the reserve,
+ * not from this limit), so its result reports the same value as a turn, not what that session asked for.
+ */
+export function toModelInfo(model: PiModel, contextManagement?: ContextManagementPolicy): MindStoneModelInfo {
+  const effective = windowSessionModel(model, contextManagement);
   return {
     id: `${model.provider}/${model.id}`,
     provider: model.provider,
     name: model.name,
     contextWindowTokens: model.contextWindow,
-    maxOutputTokens: model.maxTokens,
+    maxOutputTokens: effective.maxTokens,
   };
 }
 
@@ -1356,6 +1363,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   readonly #defaultProvider?: string;
   readonly #defaultModel?: string;
   readonly #compactionOptions?: MindStonePiCompactionConfig;
+  readonly #contextManagement?: ContextManagementPolicy;
   readonly #resumeCapOptions?: MindStonePiResumeCapConfig;
   readonly #resourceOptions: PiSessionResourceLoaderOptions;
   readonly #excludeTools: string[];
@@ -1376,6 +1384,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     this.#defaultProvider = options.defaultProvider;
     this.#defaultModel = options.defaultModel;
     this.#compactionOptions = options.compaction;
+    this.#contextManagement = options.contextManagement;
     this.#resumeCapOptions = options.resumeCap;
     if (options.sandbox) {
       // Sandbox mode: only the sandbox's tools may carry built-in names; the gateway runs none itself.
@@ -1412,12 +1421,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
   async listModels(): Promise<MindStoneModelInfo[]> {
     const { registry } = await this.#load();
-    return registry.getAll().map(toModelInfo);
+    return registry.getAll().map((model) => toModelInfo(model, this.#contextManagement));
   }
 
   async listAvailableModels(): Promise<MindStoneModelInfo[]> {
     const { registry } = await this.#load();
-    return registry.getAvailable().map(toModelInfo);
+    return registry.getAvailable().map((model) => toModelInfo(model, this.#contextManagement));
   }
 
   async listProviders(): Promise<MindStoneProviderInfo[]> {
@@ -1553,7 +1562,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           reason: "pi_agent_session_compact_completed",
           sessionKey: input.sessionKey,
           agentId: input.agentId,
-          model: toModelInfo(model),
+          model: toModelInfo(model, this.#contextManagement),
           startedAt,
           completedAt: new Date().toISOString(),
           durationMs: Math.max(0, Date.now() - startedMs),
@@ -1624,7 +1633,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         cwd: this.#cwd,
         agentDir: this.#agentDir,
         modelRuntime: runtime,
-        model,
+        // In sliding_window mode, a reply budget equal to what the window reserved (#519 review).
+        model: windowSessionModel(model, this.#contextManagement),
         sessionManager,
         settingsManager,
         resourceLoader,
@@ -1711,7 +1721,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         return {
           role: "assistant",
           text,
-          model: toModelInfo(model),
+          model: toModelInfo(model, this.#contextManagement),
           raw: {
             sessionId: session.sessionId,
             sessionFile,

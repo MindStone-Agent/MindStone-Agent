@@ -171,7 +171,8 @@ export type MindStoneRoutingMode = "placeholder" | "mock" | "pi" | "pi-session";
 
 export type MindStonePiCompactionConfig = {
   /**
-   * false disables Pi's threshold compaction (a summary as the conversation nears the limit). Long
+   * false disables Pi's threshold compaction (a summary as the conversation nears the limit); in
+   * contextManagement sliding_window mode it is off whatever this says, and the window decides (#509). Long
    * conversations then rely on the sliding window and one overflow retry: a request the provider refuses as
    * too long is summarized and retried once, when Pi recognizes the provider's error; a request still too long
    * after that retry is not recovered (#522). In auto_compact mode (no sliding window) every long conversation relies on that
