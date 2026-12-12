@@ -16,7 +16,8 @@ gateway, where enforcement is on, accepts them only with a valid signature.
 - **Private key (Console):** `ed25519-priv:<base64 of the 32-byte seed>`, in the Console's environment as
   `MINDSTONE_IDENTITY_SIGNING_KEY`. The same format as the pack signing helper (`core/packs/signing.ts`).
 - **Public keys (gateway):** `gateway.consoleIdentity.publicKeys` in `config.json`, one or two
-  `ed25519:<base64 of the 32-byte public key>` strings. Two are accepted at once so a key can be rotated. This setting
+  `ed25519:<base64 of the 32-byte public key>` strings. The gateway never holds a private key: an `ed25519-priv:` value
+  anywhere in its config is never shown by the admin API, and one under `consoleIdentity` fails the doctor. Two are accepted at once so a key can be rotated. This setting
   is set on the gateway host only: an admin config write can't add, change or remove it.
 - **Key id (`kid`):** the first 8 bytes of SHA-256 over the raw 32-byte public key, as 16 lowercase hex characters.
   The doctor and logs name keys by id, never by value.
@@ -50,10 +51,10 @@ Rules:
   serialised by `new URL(...)` (`url.pathname + url.search`), relative to the gateway's root. A proxy that rewrites
   the path in between breaks verification.
 - **Only values the gateway acts on unchanged are accepted.** The gateway trims every forwarded value before it uses
-  it. Where it compares keys that embed a user id (session keys a caller names, model names), it also folds them with
-  NFKC, takes out whitespace, control and format characters, and ignores case. A signature covers the bytes as sent,
-  so the verifier refuses a signed request whose values would change under those steps, rather than verifying one form
-  and acting on another:
+  it. Where it checks whether a session key a caller names, or a model name, falls in a namespace kept for Users'
+  agents (`user:`, `ua-`), it folds it first (NFKC, whitespace, control and format characters taken out, case
+  ignored). A signature covers the bytes as sent, so the verifier refuses a signed request whose values would change
+  under those steps, rather than verifying one form and acting on another (a superset of what the gateway changes):
   - every one of the five values equals itself trimmed (`String.prototype.trim`, which removes Unicode spaces such as
     U+00A0 and U+3000 as well as ASCII ones);
   - the user id and the role also equal their NFKC normalisation and contain no whitespace, control (`\p{Cc}`) or
@@ -127,10 +128,13 @@ one is refused with 413) before it verifies, and the route reads the same bytes 
 
 ## 6. When the gateway enforces
 
-Enforcement is **on** when `gateway.consoleIdentity` is set in any form other than an empty key list
-(`{ "publicKeys": [] }`), **or** `multiUser.enabled` is true. A setting the gateway can't read as keys (a string, a
-misspelled field, a malformed or third key) has no usable key, so it refuses every identity-bearing request; it never
-turns enforcement off. With no usable key, the doctor fails and the start log says so. A request is **identity-bearing** when it carries any of the five headers or the signature header.
+Enforcement is **on** when `gateway.consoleIdentity` is present in any form other than an empty key list
+(`{ "publicKeys": [] }`), `null` included, **or** `multiUser.enabled` is true. A setting the gateway can't read as keys
+(`null`, a string, a misspelled field, a malformed or third key) has no usable key, so it refuses every
+identity-bearing request; it never turns enforcement off. With no usable key, the doctor fails and the start log says
+so. The doctor also fails on any stored entry that isn't a public key (naming its place, never its value), and warns
+about a block it can't recognise by name (a key under `gateway` that looks like `consoleIdentity`, or a top-level
+`consoleIdentity`), since a misspelled block name is not read. A request is **identity-bearing** when it carries any of the five headers or the signature header.
 
 | | Enforcement off | Enforcement on |
 |---|---|---|
