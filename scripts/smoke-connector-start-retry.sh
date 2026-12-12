@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Connector start retry smoke (issue #486): a connector whose start fails for a
+# transient reason must come up by itself, without a restart, while a
+# configuration failure must not be retried at all.
+#   (a) Telegram start hits HTTP 503 twice, then succeeds: retrying -> running
+#   (b) Teams token endpoint fails 503, 429, 408, then answers: the same
+#   (c) a bad token (401), a 403 and Teams `invalid_client` are tried exactly
+#       once, are logged `not retried`, and are never retried
+#   (d) a retrying connector blocks neither /health nor another connector
+#   (e) a stop cancels a pending retry
+#   (f) a start error that quotes the credential is logged and stored redacted
+#   (g) doctor and `mindstone status` show a retrying connector as retrying
+#   (h) a status write that fails when a retry fires neither kills the gateway
+#       (an unhandled rejection here is fatal) nor stalls the retry loop
+#   Binds gateway port base+83, Telegram stub base+84, Teams stub base+85:
+#   serialize per smoke protocol. The back-off is shortened here only: the
+#   gateway's own defaults stay 5s/15s/1m/5m.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-connector-retry-smoke.XXXXXX")"
+TEMP_LOGS="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-connector-retry-logs.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 83))"
+TELEGRAM_STUB_PORT="$((SMOKE_PORT_BASE + 84))"
+TEAMS_STUB_PORT="$((SMOKE_PORT_BASE + 85))"
+TELEGRAM_STUB_URL="http://127.0.0.1:${TELEGRAM_STUB_PORT}"
+TEAMS_STUB_URL="http://127.0.0.1:${TEAMS_STUB_PORT}"
+GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT}"
+
+cleanup() {
+  if [[ -n "${gateway_pid:-}" ]]; then
+    kill "${gateway_pid}" >/dev/null 2>&1 || true
+    wait "${gateway_pid}" >/dev/null 2>&1 || true
+  fi
+  for pid in "${telegram_stub_pid:-}" "${teams_stub_pid:-}"; do
+    [[ -n "${pid}" ]] && kill "${pid}" >/dev/null 2>&1 || true
+  done
+  rm -rf "${TEMP_RUNTIME}" "${TEMP_LOGS}"
+}
+trap cleanup EXIT
+
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+# A loopback stand-in for the services may only serve with this flag in the gateway's own environment.
+export MINDSTONE_CONNECTOR_ALLOW_STUB=1
+export MINDSTONE_TEAMS_ALLOW_STUB=1
+export STUB_TELEGRAM_PORT="${TELEGRAM_STUB_PORT}"
+export STUB_TEAMS_PORT="${TEAMS_STUB_PORT}"
+export TELEGRAM_SMOKE_TOKEN="stub-token"
+export TEAMS_SMOKE_APP_ID="11111111-2222-3333-4444-555555555555"
+export TEAMS_SMOKE_APP_PASSWORD="stub-app-password"
+export TEAMS_SMOKE_TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+# The stub only issues a token for the credentials it was started with.
+export STUB_TEAMS_APP_ID="${TEAMS_SMOKE_APP_ID}"
+export STUB_TEAMS_APP_PASSWORD="${TEAMS_SMOKE_APP_PASSWORD}"
+# Shortened back-off, so the smoke doesn't wait minutes. Only the smoke sets this.
+export MINDSTONE_CONNECTOR_START_RETRY_MS="1200,1200,1200"
+
+cd "${PROJECT_ROOT}"
+
+echo "== Connector start retry smoke test (#486) =="
+
+npm run build:mindstone
+./scripts/init-runtime.sh >"${TEMP_LOGS}/init.log"
+
+RUNTIME_DATA="${TEMP_RUNTIME}/mindstone"
+SPOOL_DIR="${RUNTIME_DATA}/connectors/loopback"
+
+# --- 1. The classification and the schedule are facts about the error, not about its text ---
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import {
+  CONNECTOR_START_RETRY_MS,
+  ConnectorConfigError,
+  ConnectorHttpError,
+  ConnectorTransientError,
+  classifyConnectorStartFailure,
+  connectorStartRetryDelayMs,
+  formatConnectorRetryWait,
+} from "./packages/mindstone-gateway/src/connectors/start-retry.ts";
+
+const netError = (code: string) => new TypeError("fetch failed", { cause: Object.assign(new Error(`connect ${code}`), { code }) });
+
+// Transient: a network gap, a timeout, and the statuses a service under load returns.
+for (const code of ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNRESET", "EPIPE", "UND_ERR_SOCKET"]) {
+  const failure = classifyConnectorStartFailure(netError(code));
+  assert.equal(failure.retry, true, `${code} must be retried`);
+  assert.equal(failure.label, "network", `${code} should be labeled network, got ${failure.label}`);
+}
+for (const status of [500, 502, 503, 504, 429, 408]) {
+  const failure = classifyConnectorStartFailure(new ConnectorHttpError(status, `HTTP ${status}`));
+  assert.equal(failure.retry, true, `HTTP ${status} must be retried`);
+  assert.equal(failure.label, `http ${status}`);
+}
+const abort = new Error("This operation was aborted");
+abort.name = "AbortError";
+assert.equal(classifyConnectorStartFailure(abort).retry, true, "an aborted request is transient");
+const timeout = new Error("timed out");
+timeout.name = "TimeoutError";
+assert.equal(classifyConnectorStartFailure(timeout).retry, true, "a timeout is transient");
+// A wrapper that keeps the network error as its cause, the shape undici's fetch throws.
+assert.equal(classifyConnectorStartFailure(new Error("outer", { cause: netError("ECONNREFUSED") })).retry, true);
+
+// Never retried: a refusal the service means, a configuration problem, and anything unrecognised.
+for (const status of [400, 401, 403, 404, 422]) {
+  const failure = classifyConnectorStartFailure(new ConnectorHttpError(status, `HTTP ${status}`));
+  assert.equal(failure.retry, false, `HTTP ${status} must not be retried`);
+  assert.equal(failure.label, `http ${status}`);
+}
+const config = classifyConnectorStartFailure(new ConnectorConfigError("token is not resolved"));
+assert.equal(config.retry, false);
+assert.equal(config.label, "config");
+// A WebSocket the platform refused has no HTTP status to read: the connector says so itself.
+const refusedSocket = classifyConnectorStartFailure(new ConnectorTransientError("Slack Socket Mode connection failed"));
+assert.equal(refusedSocket.retry, true, "a refused WebSocket is transient");
+assert.equal(refusedSocket.label, "network");
+assert.equal(refusedSocket.reason, "Slack Socket Mode connection failed");
+const unknown = classifyConnectorStartFailure(new Error("something else entirely"));
+assert.equal(unknown.retry, false);
+assert.equal(unknown.label, "unclassified");
+// The message is passed through untouched: the caller redacts it, and a reason may quote a path.
+const quoted = classifyConnectorStartFailure(new ConnectorHttpError(401, "Telegram getMe failed: HTTP 401 — Unauthorized: /bot***/getMe"));
+assert.equal(quoted.reason, "Telegram getMe failed: HTTP 401 — Unauthorized: /bot***/getMe");
+assert.equal(classifyConnectorStartFailure("a string was thrown").reason, "a string was thrown");
+
+// Back-off: 5s, 15s, 1min, then every 5min.
+assert.deepEqual(CONNECTOR_START_RETRY_MS, [5_000, 15_000, 60_000, 300_000]);
+assert.deepEqual([1, 2, 3, 4, 5, 99].map((n) => connectorStartRetryDelayMs(n, "")), [5_000, 15_000, 60_000, 300_000, 300_000, 300_000]);
+const shortened = { MINDSTONE_CONNECTOR_START_RETRY_MS: "1000,2000" };
+assert.equal(connectorStartRetryDelayMs(1, shortened), 1_000, "the env override exists for the smoke only");
+assert.equal(connectorStartRetryDelayMs(3, shortened), 2_000, "the last configured wait repeats");
+assert.deepEqual([300, 5_000, 15_000, 60_000, 300_000].map(formatConnectorRetryWait), ["300ms", "5s", "15s", "1m", "5m"]);
+console.log("start-retry classification + schedule assertions passed");
+TS
+
+# --- 1b. Each connector's own start path, in process: the same rule holds for
+# Slack and Discord (whose start is a WebSocket, so there is no HTTP status to
+# read) and for email and calendar (whose start is an OAuth token exchange).
+# fetch and WebSocket are replaced, so no port is bound and no packet is sent.
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { CALENDAR_CONNECTOR } from "./packages/mindstone-gateway/src/connectors/calendar.ts";
+import { DISCORD_CONNECTOR } from "./packages/mindstone-gateway/src/connectors/discord.ts";
+import { EMAIL_CONNECTOR } from "./packages/mindstone-gateway/src/connectors/email.ts";
+import { SLACK_CONNECTOR } from "./packages/mindstone-gateway/src/connectors/slack.ts";
+import { classifyConnectorStartFailure } from "./packages/mindstone-gateway/src/connectors/start-retry.ts";
+
+process.env.SMOKE_OAUTH_CLIENT_ID = "smoke-client-id";
+process.env.SMOKE_OAUTH_CLIENT_SECRET = "smoke-client-secret";
+process.env.SMOKE_SLACK_APP_TOKEN = "xapp-smoke";
+
+type Reply = { status?: number; body?: unknown };
+let route: (url: URL, method: string) => Reply = () => ({ status: 200, body: {} });
+let socketBehaviour: "open" | "error" = "error";
+const reached: string[] = [];
+
+globalThis.fetch = (async (input: unknown, init: { method?: string } = {}) => {
+  const url = new URL(String(input), "https://stub.invalid");
+  const method = (init.method ?? "GET").toUpperCase();
+  reached.push(`${method} ${url.host}${url.pathname}`);
+  const reply = route(url, method);
+  return new Response(JSON.stringify(reply.body ?? {}), { status: reply.status ?? 200, headers: { "content-type": "application/json" } });
+}) as typeof fetch;
+
+class FakeSocket extends EventTarget {
+  onopen: unknown;
+  onclose: unknown;
+  onmessage: unknown;
+  onerror: unknown;
+  url: string;
+  constructor(url: string) {
+    super();
+    this.url = url;
+    // The socket answers on the next tick, as a real one would.
+    queueMicrotask(() => this.dispatchEvent(new Event(socketBehaviour === "error" ? "error" : "open")));
+  }
+  // A real WebSocket calls its `on<type>` property as well as the listeners; the
+  // connectors use both, and Node's EventTarget alone does not.
+  dispatchEvent(event: Event) {
+    const handler = (this as unknown as Record<string, unknown>)[`on${event.type}`];
+    if (typeof handler === "function") (handler as (e: Event) => void).call(this, event);
+    return super.dispatchEvent(event);
+  }
+  send() {}
+  close() {}
+}
+(globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeSocket;
+
+const ctxFor = (channelConfig: Record<string, unknown>, credential: string) =>
+  ({ config: undefined, channelConfig, credential, registerSecret: () => undefined }) as never;
+
+const failureOf = async (start: () => Promise<unknown>) => {
+  try {
+    await start();
+  } catch (error) {
+    return classifyConnectorStartFailure(error);
+  }
+  throw new Error("the connector start should have failed");
+};
+
+// --- Slack: the bot token checks out, the Socket Mode gateway refuses ---
+route = (url) => {
+  if (url.pathname.endsWith("/auth.test")) return { body: { ok: true, user_id: "UBOT" } };
+  if (url.pathname.endsWith("/apps.connections.open")) return { body: { ok: true, url: "wss://stub.invalid/link" } };
+  return { status: 404, body: {} };
+};
+reached.length = 0;
+const slackCtx = () => ctxFor({ appTokenEnv: "SMOKE_SLACK_APP_TOKEN" }, "xoxb-smoke");
+let failure = await failureOf(() => SLACK_CONNECTOR.startInbound(slackCtx(), async () => undefined));
+assert.ok(reached.some((entry) => entry.endsWith("/auth.test")), `the Slack start should check the token first: ${reached.join(", ")}`);
+assert.equal(failure.retry, true, `a refused Slack socket must be retried, got ${failure.label}: ${failure.reason}`);
+assert.equal(failure.label, "network");
+// ... and with the socket up, the very same start succeeds: nothing else was wrong.
+socketBehaviour = "open";
+await (await SLACK_CONNECTOR.startInbound(slackCtx(), async () => undefined)).stop();
+
+// --- Discord: the same shape on its own gateway ---
+route = (url) => {
+  if (url.pathname.endsWith("/users/@me")) return { body: { id: "bot-1", username: "bot" } };
+  if (url.pathname.endsWith("/gateway/bot")) return { body: { url: "wss://stub.invalid/gw" } };
+  return { status: 404, body: {} };
+};
+socketBehaviour = "error";
+const discordCtx = () => ctxFor({}, "smoke-bot-token");
+failure = await failureOf(() => DISCORD_CONNECTOR.startInbound(discordCtx(), async () => undefined));
+assert.equal(failure.retry, true, `a refused Discord socket must be retried, got ${failure.label}: ${failure.reason}`);
+assert.equal(failure.label, "network");
+socketBehaviour = "open";
+await (await DISCORD_CONNECTOR.startInbound(discordCtx(), async () => undefined)).stop();
+
+// --- email and calendar: the start's network call is the OAuth token exchange ---
+const googleCtx = () => ctxFor({ clientIdEnv: "SMOKE_OAUTH_CLIENT_ID", clientSecretEnv: "SMOKE_OAUTH_CLIENT_SECRET" }, "smoke-refresh-token");
+for (const [name, start] of [
+  ["email", () => EMAIL_CONNECTOR.startInbound(googleCtx(), async () => undefined)],
+  ["calendar", () => CALENDAR_CONNECTOR.startInbound(googleCtx())],
+] as const) {
+  for (const [status, retry] of [[503, true], [429, true], [500, true], [401, false], [403, false]] as const) {
+    route = () => ({ status, body: { error: { message: `HTTP ${status}` } } });
+    failure = await failureOf(start);
+    assert.equal(failure.retry, retry, `${name}: HTTP ${status} should ${retry ? "" : "not "}be retried, got ${failure.label}: ${failure.reason}`);
+  }
+  // A gap before the token endpoint answers at all is transient.
+  route = () => {
+    throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+  };
+  failure = await failureOf(start);
+  assert.equal(failure.retry, true, `${name}: a network gap must be retried, got ${failure.label}: ${failure.reason}`);
+  assert.equal(failure.label, "network");
+  // A refused grant is a configuration failure: retrying cannot fix it.
+  route = () => ({ status: 400, body: { error: "invalid_grant", error_description: "Token has been expired or revoked." } });
+  failure = await failureOf(start);
+  assert.equal(failure.retry, false, `${name}: invalid_grant must not be retried`);
+  assert.equal(failure.label, "http 400");
+}
+
+// Slack and Discord's REST validation is a plain HTTP answer: a 401 stays down.
+route = () => ({ status: 401, body: {} });
+for (const [name, start] of [
+  ["slack", () => SLACK_CONNECTOR.startInbound(slackCtx(), async () => undefined)],
+  ["discord", () => DISCORD_CONNECTOR.startInbound(discordCtx(), async () => undefined)],
+] as const) {
+  failure = await failureOf(start);
+  assert.equal(failure.retry, false, `${name}: a 401 must not be retried`);
+  assert.equal(failure.label, "http 401");
+}
+
+console.log("slack/discord/email/calendar start classification assertions passed");
+TS
+
+# --- 2. Both stubs ---
+node scripts/stub-telegram-server.mjs >"${TEMP_LOGS}/telegram-stub.log" 2>&1 &
+telegram_stub_pid=$!
+node scripts/stub-teams-server.mjs >"${TEMP_LOGS}/teams-stub.log" 2>&1 &
+teams_stub_pid=$!
+for _ in $(seq 1 40); do
+  curl -s "${TELEGRAM_STUB_URL}/_test/sent" >/dev/null 2>&1 && curl -s "${TEAMS_STUB_URL}/_test/sent" >/dev/null 2>&1 && break
+  sleep 0.25
+done
+
+# --- config + runtime helpers ---
+write_config() { # $1 = telegram|teams|both|loopback-only
+  CONNECTOR_SET="$1" node <<'NODE'
+const { readFileSync, writeFileSync } = require("node:fs");
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+config.routing = { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/mock", mock: { responsePrefix: "Mock response" } };
+config.gateway = { ...(config.gateway ?? {}), auth: { mode: "none" } };
+config.session = { mode: "per_surface" };
+const telegram = {
+  enabled: true,
+  tokenEnv: "TELEGRAM_SMOKE_TOKEN",
+  apiBaseUrl: `http://127.0.0.1:${process.env.STUB_TELEGRAM_PORT}`,
+  pollIntervalMs: 100,
+  queueDrainMs: 250,
+  allowedSenders: ["777"],
+};
+const teams = {
+  enabled: true,
+  appIdEnv: "TEAMS_SMOKE_APP_ID",
+  tokenEnv: "TEAMS_SMOKE_APP_PASSWORD",
+  tenantIdEnv: "TEAMS_SMOKE_TENANT_ID",
+  tokenUrl: `http://127.0.0.1:${process.env.STUB_TEAMS_PORT}/tenant/oauth2/v2.0/token`,
+  openIdMetadataUrl: `http://127.0.0.1:${process.env.STUB_TEAMS_PORT}/v1/.well-known/openidconfiguration`,
+  allowedServiceUrls: [`http://127.0.0.1:${process.env.STUB_TEAMS_PORT}/teams/`],
+  allowedSenders: ["0f0f0f0f-1111-2222-3333-444444444444"],
+  queueDrainMs: 250,
+};
+const loopback = { enabled: true, allowedSenders: ["clint"], triggerPrefix: "!ms", pollMs: 100, queueDrainMs: 250 };
+const sets = {
+  telegram: { telegram },
+  teams: { teams },
+  both: { telegram, teams },
+  "loopback-only": { loopback },
+  "telegram+loopback": { telegram, loopback },
+};
+config.channels = sets[process.env.CONNECTOR_SET];
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+}
+
+status_file() {
+  echo "${RUNTIME_DATA}/connectors/$1/status.json"
+}
+
+# Poll the connector's status file until a JS predicate on it holds. Never assert
+# on a fixed sleep: the runtime writes status asynchronously.
+wait_for_status_json() { # connector, expression, [tries]
+  local connector="$1" expression="$2" tries="${3:-200}" file
+  file="$(status_file "${connector}")"
+  for _ in $(seq 1 "${tries}"); do
+    if node -e '
+      const fs = require("node:fs");
+      let status;
+      try { status = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(1); }
+      process.exit(new Function("s", `return (${process.argv[2]});`)(status) ? 0 : 1);
+    ' "${file}" "${expression}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  echo "status never matched: ${expression}" >&2
+  echo "actual status ($(status_file "${connector}")): $(cat "${file}" 2>/dev/null || echo '<missing>')" >&2
+  return 1
+}
+
+start_gateway() { # log name, [extra env assignments...]; sets GATEWAY_LOG
+  GATEWAY_LOG="${TEMP_LOGS}/$1"; shift
+  env "$@" ./scripts/start-gateway.sh >"${GATEWAY_LOG}" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 60); do
+    curl -s -o /dev/null "${GATEWAY_URL}/health" && break
+    sleep 0.1
+  done
+}
+
+stop_gateway() {
+  if [[ -n "${gateway_pid:-}" ]]; then
+    kill "${gateway_pid}" >/dev/null 2>&1 || true
+    wait "${gateway_pid}" >/dev/null 2>&1 || true
+    unset gateway_pid
+  fi
+}
+
+fail_telegram_starts() { # count, status
+  curl -s -X POST "${TELEGRAM_STUB_URL}/_test/fail-starts" -H "Content-Type: application/json" -d "{\"count\":$1,\"status\":$2}" >/dev/null
+}
+
+fail_teams_tokens() { # statuses, as a JSON array
+  curl -s -X POST "${TEAMS_STUB_URL}/_test/fail-tokens" -H "Content-Type: application/json" -d "{\"statuses\":$1}" >/dev/null
+}
+
+telegram_calls() { # method
+  curl -s "${TELEGRAM_STUB_URL}/_test/stats" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log((JSON.parse(d).calls||{})[process.argv[1]]||0))" "$1"
+}
+
+teams_stat() { # name
+  curl -s "${TEAMS_STUB_URL}/_test/stats" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d)[process.argv[1]]||0))" "$1"
+}
+
+# --- 3. (a) Telegram: two transient 503s at start, then it comes up ---
+write_config telegram
+fail_telegram_starts 2 503
+start_gateway gateway-a.log
+
+# The retrying state is visible while it waits, with the attempt and the next try.
+wait_for_status_json telegram 's.state === "retrying" && s.retryAttempt === 1 && typeof s.nextRetryAt === "string"' || {
+  echo "(a) a transient start failure should leave the connector retrying" >&2
+  exit 1
+}
+# ... and it comes up by itself: no restart between the failure and the start.
+wait_for_status_json telegram 's.state === "running"' 400 || {
+  echo "(a) the connector never started after its transient failures" >&2
+  exit 1
+}
+# Still the same gateway process that saw the failure.
+kill -0 "${gateway_pid}"
+grep -q 'connector telegram: start failed (attempt 1): .*HTTP 503.*retrying in 1.2s' "${GATEWAY_LOG}" || {
+  echo "(a) the retried failure should be logged with its wait: $(cat "${GATEWAY_LOG}" | cut -c1-400)" >&2
+  exit 1
+}
+grep -q 'connector telegram: start failed (attempt 2): ' "${GATEWAY_LOG}" || {
+  echo "(a) the second attempt should be logged" >&2
+  exit 1
+}
+grep -q 'connector telegram: started after 2 failed attempt(s)' "${GATEWAY_LOG}" || {
+  echo "(a) the start after retries should be logged" >&2
+  exit 1
+}
+stop_gateway
+
+# --- 4. (b) Teams: the token endpoint refuses transiently (503, 429, 408), then answers ---
+write_config teams
+fail_teams_tokens '[503,429,408]'
+start_gateway gateway-b.log
+wait_for_status_json teams 's.state === "retrying"' || {
+  echo "(b) a transient token failure should leave the connector retrying" >&2
+  exit 1
+}
+wait_for_status_json teams 's.state === "running"' 400 || {
+  echo "(b) the Teams connector never started after its token endpoint recovered" >&2
+  exit 1
+}
+grep -q 'connector teams: start failed (attempt 1): .*HTTP 503' "${GATEWAY_LOG}" || { echo "(b) attempt 1 (503) should be retried" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+grep -q 'connector teams: start failed (attempt 2): .*HTTP 429' "${GATEWAY_LOG}" || { echo "(b) attempt 2 (429) should be retried" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+grep -q 'connector teams: start failed (attempt 3): .*HTTP 408' "${GATEWAY_LOG}" || { echo "(b) attempt 3 (408) should be retried" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+grep -q 'connector teams: started after 3 failed attempt(s)' "${GATEWAY_LOG}" || { echo "(b) the start after retries should be logged" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+stop_gateway
+
+# --- 5. (c) + (f) A bad token: exactly one attempt, never retried, redacted ---
+write_config telegram
+rm -f "$(status_file telegram)"
+TELEGRAM_SMOKE_TOKEN="123456:SENTINEL-START-RETRY-486"
+export TELEGRAM_SMOKE_TOKEN
+get_me_before="$(telegram_calls getMe)"
+start_gateway gateway-c1.log
+wait_for_status_json telegram 's.state === "error"' || { echo "(c) a bad token should leave the connector in error" >&2; exit 1; }
+sleep 2.5   # longer than two shortened back-offs (1.2 s each): a retry would have shown by now
+get_me_calls="$(( $(telegram_calls getMe) - get_me_before ))"
+test "${get_me_calls}" = "1" || { echo "(c) a 401 start must be tried exactly once, saw ${get_me_calls} getMe call(s)" >&2; exit 1; }
+grep -q 'connector telegram: start failed (not retried: http 401): ' "${GATEWAY_LOG}" || { echo "(c) a 401 should be logged as not retried" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+grep -q 'HTTP 401' "$(status_file telegram)" || { echo "(c) the 401 reason should be in the status" >&2; exit 1; }
+# (f) The stub quotes the path it was asked for, which holds the token: neither the log nor
+# the status may keep it.
+for kept in "${GATEWAY_LOG}" "$(status_file telegram)"; do
+  if grep -q 'SENTINEL-START-RETRY-486' "${kept}"; then
+    echo "(f) the token was kept in ${kept}: $(grep -m1 'SENTINEL-START-RETRY-486' "${kept}" | cut -c1-300)" >&2
+    exit 1
+  fi
+done
+grep -q 'bot\*\*\*' "$(status_file telegram)" || { echo "(f) the reason should keep the redacted path" >&2; exit 1; }
+stop_gateway
+
+# --- 6. (c) A 403 is a refusal too: one attempt, no retry ---
+write_config telegram
+rm -f "$(status_file telegram)"
+TELEGRAM_SMOKE_TOKEN="stub-token"
+export TELEGRAM_SMOKE_TOKEN
+fail_telegram_starts 1000 403
+get_me_before="$(telegram_calls getMe)"
+start_gateway gateway-c2.log
+wait_for_status_json telegram 's.state === "error"' || { echo "(c) a 403 should leave the connector in error" >&2; exit 1; }
+sleep 2.5
+get_me_calls="$(( $(telegram_calls getMe) - get_me_before ))"
+test "${get_me_calls}" = "1" || { echo "(c) a 403 start must be tried exactly once, saw ${get_me_calls} getMe call(s)" >&2; exit 1; }
+grep -q 'connector telegram: start failed (not retried: http 403): ' "${GATEWAY_LOG}" || { echo "(c) a 403 should be logged as not retried" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+stop_gateway
+
+# --- 7. (c) Teams `invalid_client`: one attempt, no retry ---
+write_config teams
+rm -f "$(status_file teams)"
+TEAMS_SMOKE_APP_PASSWORD="wrong-password"
+export TEAMS_SMOKE_APP_PASSWORD
+tokens_before="$(teams_stat tokenRequests)"; refusals_before="$(teams_stat tokenRefusals)"
+start_gateway gateway-c3.log
+wait_for_status_json teams 's.state === "error"' || { echo "(c) invalid_client should leave the connector in error" >&2; exit 1; }
+sleep 2.5
+tokens_after="$(teams_stat tokenRequests)"; refusals_after="$(teams_stat tokenRefusals)"
+test "$((tokens_after - tokens_before))" -eq 1 || { echo "(c) invalid_client must be tried exactly once, saw $((tokens_after - tokens_before)) token requests" >&2; exit 1; }
+test "$((refusals_after - refusals_before))" -eq 1 || { echo "(c) the stub should have refused exactly one token request" >&2; exit 1; }
+grep -q 'connector teams: start failed (not retried: http 401): ' "${GATEWAY_LOG}" || { echo "(c) invalid_client should be logged as not retried" >&2; cat "${GATEWAY_LOG}" >&2; exit 1; }
+grep -q 'invalid_client' "$(status_file teams)" || { echo "(c) the reason should say invalid_client" >&2; cat "$(status_file teams)" >&2; exit 1; }
+stop_gateway
+
+# --- 8. (d) A retrying connector blocks neither /health nor another connector ---
+TEAMS_SMOKE_APP_PASSWORD="stub-app-password"
+export TEAMS_SMOKE_APP_PASSWORD
+write_config telegram+loopback
+mkdir -p "${SPOOL_DIR}"
+rm -f "$(status_file telegram)"
+fail_telegram_starts 1000 503
+start_gateway gateway-d.log
+wait_for_status_json telegram 's.state === "retrying"' || { echo "(d) the telegram connector should be retrying" >&2; exit 1; }
+health_seconds="$(curl -s -o /dev/null -w '%{time_total}' "${GATEWAY_URL}/health")"
+node -e "process.exit(Number(process.argv[1]) < 1 ? 0 : 1)" "${health_seconds}" || {
+  echo "(d) /health waited ${health_seconds}s while a connector was retrying" >&2
+  exit 1
+}
+# The other connector of the same boot runs and serves.
+wait_for_status_json loopback 's.state === "running"' || { echo "(d) a retrying connector held the next one back" >&2; exit 1; }
+printf '%s\n' '{"messageId":"r1","text":"!ms still working","senderId":"clint","chatId":"dm-clint","chatType":"direct"}' >> "${SPOOL_DIR}/inbox.jsonl"
+outbox_ok=0
+for _ in $(seq 1 80); do
+  if [[ -f "${SPOOL_DIR}/outbox.jsonl" ]] && grep -q '"inReplyToMessageId":"r1"' "${SPOOL_DIR}/outbox.jsonl"; then outbox_ok=1; break; fi
+  sleep 0.25
+done
+test "${outbox_ok}" = "1" || { echo "(d) the loopback connector never answered while telegram retried" >&2; cat "${SPOOL_DIR}/outbox.jsonl" 2>/dev/null >&2 || true; exit 1; }
+# The retry that failed again is still retrying, not error.
+wait_for_status_json telegram 's.state === "retrying" && s.retryAttempt >= 2' 400 || { echo "(d) the retry should keep going and keep counting" >&2; exit 1; }
+
+# --- 9. (g) doctor and `mindstone status` show retrying as retrying, not as failure ---
+wait_for_status_json telegram 's.state === "retrying"' || { echo "(g) telegram should be retrying for the doctor" >&2; exit 1; }
+DOCTOR_OUT="$(./scripts/mindstone doctor 2>&1 || true)"
+grep -q "connectors.catalog" <<<"${DOCTOR_OUT}" || { echo "(g) doctor should report the connector check" >&2; echo "${DOCTOR_OUT}" >&2; exit 1; }
+grep -q "retrying (not a failure): telegram" <<<"${DOCTOR_OUT}" || { echo "(g) doctor should say the connector is retrying, not failed" >&2; echo "${DOCTOR_OUT}" >&2; exit 1; }
+if grep -qi "telegram.*error" <<<"${DOCTOR_OUT}"; then
+  echo "(g) doctor should not report the retrying connector as an error" >&2
+  echo "${DOCTOR_OUT}" >&2
+  exit 1
+fi
+STATUS_OUT="$(./scripts/mindstone status 2>&1 || true)"
+grep -q "Connector telegram: retrying (attempt " <<<"${STATUS_OUT}" || { echo "(g) status should show the connector retrying" >&2; echo "${STATUS_OUT}" >&2; exit 1; }
+grep -q "next retry at " <<<"${STATUS_OUT}" || { echo "(g) status should say when it retries" >&2; echo "${STATUS_OUT}" >&2; exit 1; }
+STATUS_JSON="$(./scripts/mindstone status --json 2>&1)"
+grep -q '"state": "retrying"' <<<"${STATUS_JSON}" || { echo "(g) status --json should carry the retrying state" >&2; exit 1; }
+grep -q '"nextRetryAt"' <<<"${STATUS_JSON}" || { echo "(g) status --json should carry the next retry time" >&2; exit 1; }
+stop_gateway
+
+# --- 10. (e) A stop cancels a pending retry ---
+write_config telegram
+rm -f "$(status_file telegram)"
+fail_telegram_starts 1000 503
+# A long wait, so a pending retry is still pending when the gateway stops.
+start_gateway gateway-e.log MINDSTONE_CONNECTOR_START_RETRY_MS=60000
+wait_for_status_json telegram 's.state === "retrying"' || { echo "(e) telegram should be retrying before the stop" >&2; exit 1; }
+calls_before="$(telegram_calls getMe)"
+stop_gateway
+test "$(telegram_calls getMe)" = "${calls_before}" || { echo "(e) a retry ran after the gateway stopped" >&2; exit 1; }
+wait_for_status_json telegram 's.state === "stopped"' || { echo "(e) the stopped connector should say so" >&2; cat "$(status_file telegram)" >&2; exit 1; }
+node -e '
+  const status = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+  if (status.retryAttempt !== undefined || status.nextRetryAt !== undefined) {
+    console.error("(e) a stopped connector must not keep a pending retry", status);
+    process.exit(1);
+  }
+' "$(status_file telegram)"
+# Nothing attempts again after the stop, and the stopped status keeps no retry to show.
+sleep 3
+test "$(telegram_calls getMe)" = "${calls_before}" || { echo "(e) a retry ran after the gateway stopped" >&2; exit 1; }
+
+# --- 11. (h) A status write that fails when a retry fires: no crash, no stall ---
+# The dangerous moment is a *retry*, not the boot: it runs with no caller to catch
+# anything, so a throw from the status write is an unhandled rejection (fatal on
+# this Node), or, before this was handled, a connector left in `retrying` with no
+# pending timer, i.e. stuck for good. So the boot attempt writes its status into a
+# working directory, and the path is turned into a directory before the retry
+# fires: every write then fails (EISDIR), the way a full or read-only runtime dir
+# would.
+write_config telegram
+TELEGRAM_SMOKE_TOKEN="stub-token"
+TEAMS_SMOKE_APP_PASSWORD="stub-app-password"
+export TELEGRAM_SMOKE_TOKEN TEAMS_SMOKE_APP_PASSWORD
+rm -rf "$(status_file telegram)"
+fail_telegram_starts 3 503
+start_gateway gateway-h.log
+for _ in $(seq 1 200); do
+  grep -q 'connector telegram: start failed (attempt 1)' "${GATEWAY_LOG}" && break
+  sleep 0.05
+done
+grep -q 'connector telegram: start failed (attempt 1)' "${GATEWAY_LOG}" || {
+  echo "(h) the first attempt should be logged: $(cut -c1-400 "${GATEWAY_LOG}")" >&2
+  exit 1
+}
+# Now break the status path, before the retry (1.2s away) fires.
+rm -rf "$(status_file telegram)"
+mkdir -p "$(status_file telegram)"
+for _ in $(seq 1 200); do
+  grep -q 'connector telegram: start failed (attempt 2)' "${GATEWAY_LOG}" && break
+  sleep 0.05
+done
+grep -q 'connector telegram: start failed (attempt 2)' "${GATEWAY_LOG}" || {
+  echo "(h) the retry should have fired: $(cut -c1-600 "${GATEWAY_LOG}")" >&2
+  exit 1
+}
+reported=0
+for _ in $(seq 1 200); do
+  reported="$(grep -c 'connector telegram: could not record its status' "${GATEWAY_LOG}" || true)"
+  [[ "${reported}" -ge 1 ]] && break
+  sleep 0.05
+done
+[[ "${reported}" -ge 1 ]] || {
+  echo "(h) an unwritable status at retry time should be reported, not thrown: $(cut -c1-600 "${GATEWAY_LOG}")" >&2
+  exit 1
+}
+kill -0 "${gateway_pid}" || { echo "(h) a failed status write at retry time killed the gateway: $(cut -c1-600 "${GATEWAY_LOG}")" >&2; exit 1; }
+# The retry loop still runs: with the status writable again, the connector comes up.
+rm -rf "$(status_file telegram)"
+wait_for_status_json telegram 's.state === "running"' 400 || {
+  echo "(h) the retry loop stalled after a failed status write: $(cut -c1-600 "${GATEWAY_LOG}")" >&2
+  exit 1
+}
+grep -q 'connector telegram: started after 3 failed attempt(s)' "${GATEWAY_LOG}" || {
+  echo "(h) the retries should have continued past the failing status write" >&2
+  exit 1
+}
+if grep -Eq 'nhandled|retry attempt ended unexpectedly' "${GATEWAY_LOG}"; then
+  echo "(h) the gateway log shows an unhandled rejection: $(grep -m1 -E 'nhandled|retry attempt ended unexpectedly' "${GATEWAY_LOG}")" >&2
+  exit 1
+fi
+stop_gateway
+
+echo "Connector start retry smoke test passed."

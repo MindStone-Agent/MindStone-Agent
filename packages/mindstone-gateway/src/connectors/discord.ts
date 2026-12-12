@@ -9,6 +9,7 @@ import {
   type MindStoneConfig,
 } from "@mindstone-agent/core";
 import { connectorEndpoint } from "./endpoints.js";
+import { ConnectorConfigError, ConnectorHttpError, ConnectorTransientError } from "./start-retry.js";
 
 /**
  * Discord connector MVP (issue #19) on the shared connector framework.
@@ -57,7 +58,7 @@ function apiBase(ctx: ConnectorContext): string {
 }
 
 async function callDiscord<T>(ctx: ConnectorContext, method: "GET" | "POST", path: string, body?: Record<string, unknown>): Promise<T> {
-  if (!ctx.credential) throw new Error("Discord bot token is not resolved (configure tokenEnv or tokenFile)");
+  if (!ctx.credential) throw new ConnectorConfigError("Discord bot token is not resolved (configure tokenEnv or tokenFile)");
   const response = await fetch(`${apiBase(ctx)}${path}`, {
     method,
     headers: { "Content-Type": "application/json", Authorization: `Bot ${ctx.credential}` },
@@ -65,7 +66,7 @@ async function callDiscord<T>(ctx: ConnectorContext, method: "GET" | "POST", pat
   });
   const payload = (await response.json().catch(() => undefined)) as (T & { message?: string }) | undefined;
   if (!response.ok) {
-    throw new Error(`Discord ${method} ${path} failed: HTTP ${response.status}${payload?.message ? ` — ${payload.message}` : ""}`);
+    throw new ConnectorHttpError(response.status, `Discord ${method} ${path} failed: HTTP ${response.status}${payload?.message ? ` — ${payload.message}` : ""}`);
   }
   return payload as T;
 }
@@ -231,14 +232,14 @@ export const DISCORD_CONNECTOR: MindStoneConnector = {
       };
 
       await new Promise<void>((resolve, reject) => {
-        const failTimer = setTimeout(() => reject(new Error("Discord gateway connection timed out")), 10_000);
+        const failTimer = setTimeout(() => reject(new ConnectorTransientError("Discord gateway connection timed out")), 10_000);
         ws.addEventListener("open", () => {
           clearTimeout(failTimer);
           resolve();
         }, { once: true });
         ws.addEventListener("error", () => {
           clearTimeout(failTimer);
-          reject(new Error("Discord gateway connection failed"));
+          reject(new ConnectorTransientError("Discord gateway connection failed"));
         }, { once: true });
       });
     };

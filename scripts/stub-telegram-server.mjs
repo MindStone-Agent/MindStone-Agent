@@ -4,7 +4,9 @@
 // sendMessage) plus test control endpoints:
 //   POST /_test/push   {update}          -> queue an update for getUpdates
 //   POST /_test/fail   {count}           -> fail the next N sendMessage calls (HTTP 500)
+//   POST /_test/fail-starts {count, status} -> fail the next N API calls with that status (#486)
 //   GET  /_test/sent                     -> messages accepted by sendMessage
+//   GET  /_test/stats                    -> calls served, per API method
 // Token check: any /bot<token>/ path where <token> === STUB_TELEGRAM_TOKEN
 // (default "stub-token") is accepted; anything else gets Telegram's 401 shape.
 
@@ -18,6 +20,11 @@ let sent = [];
 let failNextSends = 0;
 let failQuotingPath = false;
 let updateSeq = 1;
+// Start-retry smoke (#486): fail the next N API calls, so a connector's start
+// can be made to fail transiently (503/429/408) before it succeeds.
+let failNextApi = 0;
+let failApiStatus = 500;
+const calls = {};
 
 function json(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -49,8 +56,19 @@ const server = createServer(async (req, res) => {
       json(res, 200, { ok: true, failNextSends });
       return;
     }
+    if (req.method === "POST" && url.pathname === "/_test/fail-starts") {
+      const body = await readBody(req);
+      failNextApi = Number(body.count ?? 0);
+      failApiStatus = Number(body.status ?? 503);
+      json(res, 200, { ok: true, failNextApi, status: failApiStatus });
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/_test/sent") {
       json(res, 200, { ok: true, sent });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/_test/stats") {
+      json(res, 200, { ok: true, calls });
       return;
     }
 
@@ -59,12 +77,19 @@ const server = createServer(async (req, res) => {
       json(res, 404, { ok: false, description: "Not Found" });
       return;
     }
+    // Counted before the token is checked: a refused start is a request served too (#486).
+    calls[botMatch[2]] = (calls[botMatch[2]] ?? 0) + 1;
     if (botMatch[1] !== TOKEN) {
       // Quotes the path it was asked for, as some servers do: the path holds the token as the URL parser wrote it.
       json(res, 401, { ok: false, description: `Unauthorized: ${url.pathname}` });
       return;
     }
     const method = botMatch[2];
+    if (failNextApi > 0) {
+      failNextApi -= 1;
+      json(res, failApiStatus, { ok: false, description: "stub-injected transient failure" });
+      return;
+    }
 
     if (method === "getMe") {
       json(res, 200, { ok: true, result: { id: 999001, is_bot: true, first_name: "StubBot", username: "mindstone_stub_bot" } });

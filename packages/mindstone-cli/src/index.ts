@@ -756,6 +756,19 @@ function printChannels(json = false): void {
   output.write("\n");
 }
 
+/**
+ * What follows a connector's state in `mindstone status`: a retrying connector
+ * (#486) says which attempt it is on and when it tries again, so a waiting
+ * connector doesn't read like a broken one.
+ */
+function connectorStatusNote(runtime: { state: string; lastError?: string; retryAttempt?: number; nextRetryAt?: string }): string {
+  if (runtime.state === "retrying") {
+    const when = runtime.nextRetryAt ? `, next retry at ${runtime.nextRetryAt}` : "";
+    return ` (attempt ${runtime.retryAttempt ?? "?"}${when}${runtime.lastError ? `: ${runtime.lastError}` : ""})`;
+  }
+  return runtime.lastError ? ` (${runtime.lastError})` : "";
+}
+
 function printStatus(json = false): void {
   const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const configPath = resolveConfigPath();
@@ -804,7 +817,7 @@ function printStatus(json = false): void {
       ...(status.connectors.length
         ? status.connectors.map(
             (connector) =>
-              `Connector ${connector.connectorId}: ${connector.runtime.state}${connector.runtime.lastError ? ` (${connector.runtime.lastError})` : ""} · credential ${connector.credential.configured ? (connector.credential.present ? `present via ${connector.credential.source}` : `MISSING (${connector.credential.error})`) : "none"} · queue ${connector.queue.error ? `UNREADABLE (${connector.queue.error})` : `p${connector.queue.pending}/d${connector.queue.delivered}/x${connector.queue.dead}`}`,
+              `Connector ${connector.connectorId}: ${connector.runtime.state}${connectorStatusNote(connector.runtime)} · credential ${connector.credential.configured ? (connector.credential.present ? `present via ${connector.credential.source}` : `MISSING (${connector.credential.error})`) : "none"} · queue ${connector.queue.error ? `UNREADABLE (${connector.queue.error})` : `p${connector.queue.pending}/d${connector.queue.delivered}/x${connector.queue.dead}`}`,
           )
         : ["Connectors: none configured"]),
       loaded.config ? "" : undefined,

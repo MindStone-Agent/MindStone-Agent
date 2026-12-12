@@ -298,7 +298,7 @@ kill "${gateway_pid}" >/dev/null 2>&1 || true
 wait "${gateway_pid}" >/dev/null 2>&1 || true
 unset gateway_pid
 # The start failure is logged, so "not in the log" below is about a line that exists.
-grep -q 'connector telegram: failed to start: Telegram apiBaseUrl may only be' /tmp/mindstone-agent-telegram-gateway3.log || { echo "the start failure should be logged: $(cat /tmp/mindstone-agent-telegram-gateway3.log)" >&2; exit 1; }
+grep -q 'connector telegram: start failed (not retried: config): Telegram apiBaseUrl may only be' /tmp/mindstone-agent-telegram-gateway3.log || { echo "the start failure should be logged: $(cat /tmp/mindstone-agent-telegram-gateway3.log)" >&2; exit 1; }
 if grep -q 'SENTINEL-TG-TOKEN-95' /tmp/mindstone-agent-telegram-gateway3.log; then
   echo "the gateway log contains the bot token" >&2
   exit 1
@@ -321,7 +321,7 @@ grep -q 'getMe failed: HTTP 401 — Unauthorized: /bot\*\*\*/getMe' "${RUNTIME_D
 kill "${gateway_pid}" >/dev/null 2>&1 || true
 wait "${gateway_pid}" >/dev/null 2>&1 || true
 unset gateway_pid
-grep -q 'connector telegram: failed to start: .*bot\*\*\*/getMe' /tmp/mindstone-agent-telegram-gateway4.log || { echo "the refusal should be logged with the rewritten token masked" >&2; exit 1; }
+grep -q 'connector telegram: start failed (not retried: http 401): .*bot\*\*\*/getMe' /tmp/mindstone-agent-telegram-gateway4.log || { echo "the refusal should be logged with the rewritten token masked" >&2; exit 1; }
 for kept in "${RUNTIME_DATA}/connectors/telegram/status.json" /tmp/mindstone-agent-telegram-gateway4.log; do
   if grep -q 'SENTINEL-SPACED-95\|SECOND-PART-95' "${kept}"; then echo "a token with a space in it was kept in ${kept}: $(grep -m1 'PART-95\|SPACED-95' "${kept}" | cut -c1-300)" >&2; exit 1; fi
 done

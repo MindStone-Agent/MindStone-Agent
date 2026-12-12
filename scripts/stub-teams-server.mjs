@@ -15,6 +15,7 @@
 //                      -> signs + POSTs the activity, answers {status}
 //   POST /_test/fail   {count}  -> fail the next N reply POSTs with HTTP 503
 //   GET  /_test/sent           -> reply activities accepted (with their path + auth check)
+//   POST /_test/fail-tokens {statuses} -> fail the next token requests, one status each (#486)
 //   GET  /_test/stats          -> token requests served / refused, signing-key fetches
 
 import { createServer } from "node:http";
@@ -36,6 +37,8 @@ let tokenRequests = 0;
 let tokenRefusals = 0;
 let jwksFetches = 0;
 let failNextReplies = 0;
+// Start-retry smoke (#486): the statuses the next token requests fail with, in order.
+let failTokenPlan = [];
 const sent = [];
 
 function json(res, status, body) {
@@ -83,6 +86,10 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/tenant/oauth2/v2.0/token") {
       const form = new URLSearchParams(await readRaw(req));
       tokenRequests += 1;
+      if (failTokenPlan.length > 0) {
+        const status = failTokenPlan.shift();
+        return json(res, status, { error: "temporarily_unavailable", error_description: `stub: induced HTTP ${status} failure` });
+      }
       if (
         form.get("grant_type") !== "client_credentials" ||
         form.get("client_id") !== APP_ID ||
@@ -114,6 +121,11 @@ const server = createServer(async (req, res) => {
       if (!jwt.omit) headers.Authorization = `Bearer ${signJwt(activity, jwt)}`;
       const response = await fetch(target, { method: "POST", headers, body: JSON.stringify(activity) });
       return json(res, 200, { status: response.status });
+    }
+    if (req.method === "POST" && url.pathname === "/_test/fail-tokens") {
+      const body = JSON.parse((await readRaw(req)) || "{}");
+      failTokenPlan = Array.isArray(body.statuses) ? body.statuses.map((s) => Number(s)) : [];
+      return json(res, 200, { ok: true, failTokenPlan });
     }
     if (req.method === "POST" && url.pathname === "/_test/fail") {
       const { count } = JSON.parse((await readRaw(req)) || "{}");
