@@ -17,6 +17,19 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **Slice 1 limits.** Until #396 the `skill-files` volume is mounted only into the owner's sandbox, never a User's or a second agent's, and every owner turn in sandbox mode sees every enabled skill's files, whatever the active persona lists (acceptable because the sandbox is the owner's alone). The gateway and the sandbox are both uid 1000, so the read-only mount is the only barrier and must stay. The Console's Skills page doesn't upload or show files yet, and the API doesn't serve file contents.
   - **Tests:** `npm run smoke:skill-files` (no Docker: the CLI in both layouts, every refusal, the sandbox's copy, the admin API on a running gateway, `skill_load`'s note and cut line, text-only skills unchanged), `npm run smoke:skill-files-mutation` (each guard broken in turn; the smoke must run to its end and fail on the exact check named for it; nothing may be left behind), and F6, read with the TypeScript parser, which denies by default any path to a `files` folder outside `code.ts` that isn't allow-listed with a reason and any renamed import of `code.ts`'s internals, and new legs in `npm run smoke:sandbox` (now wired; needs Docker with Compose) for the read-only mount, reading and running the files from the agent's tools, and every write refused.
 
+## [0.3.10-beta] - 2026-12-12
+
+Tested with **MindStone Console 0.2.7-beta**.
+
+### What's new for you
+- **Security fix: the gateway keeps requiring its service token when its config file can't be read.** In earlier versions, if the gateway's config file couldn't be read while the gateway was running (for example, a hand edit left invalid JSON, or the `mindstone` command was partway through rewriting it), the gateway stopped requiring its service token for as long as the file couldn't be read, and a connection or request started during that time could still act after the file was readable again. It now keeps the last config it read and keeps enforcing it. The security advisory for this release, [GHSA-qf97-wpgx-pf62](https://github.com/MindStone-Agent/MindStone-Agent/security/advisories/GHSA-qf97-wpgx-pf62), has the details. Updating is recommended for every install. Restarting the gateway as part of the update closes any connection opened while the file couldn't be read. Messages added to conversations during that time stay there, so if the file was ever unreadable while the gateway ran, look over recent conversations for messages you don't recognize.
+- **Config changes made with the `mindstone` command are written in one step,** as the Console's changes already were, so the gateway never reads a config file that MindStone-Agent has only partly written. Each of these writers also flushes the new file to disk before putting it in place.
+- **A gateway that starts without a readable config waits safely.** Until it can read one, requests behind the service-token check get a 503, `/health` still answers, and the log and the doctor say what's wrong. On the Docker stack, the container's startup check still creates a missing config file and refuses to start with an unreadable one, as before.
+- **While the config file can't be read, the gateway says so.** `/status` and the OpenAI-compatible routes the Console uses answer 503 with the reason, now also when the file is missing or isn't a JSON object, so Console chats pause until the file is fixed. Connector turns and the gateway's own chat routes keep running on the last config that loaded.
+
+### Changed
+- **The gateway keeps the last config it read, and config writes are atomic.** Every gateway decision reads through one reader, which uses the last `config.json` that loaded while the file can't be read (removed, unparseable, caught mid-write, or not a JSON object); status and doctor report the file as it is. While the file doesn't load, the OpenAI-compatible routes (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and admin config writes answer 503 until it loads again; other turns (`/chat/send`, RPC `chat.send`, `/agents/<id>/runs`, connector turns) run on the last config that loaded. A config that loads replaces the last one, so a new service token takes effect without a restart. The gateway logs when the file stops and starts loading, and once before the first load if it doesn't load at start. Before any config has loaded, the routes behind the service-token check, and WebSocket upgrades, answer 503 (`/health` still answers). `mindstone` CLI and setup writes, admin config writes, the approval egress writer and the Docker entrypoint write a temporary file in the same folder, flush it, rename it into place and flush the folder, so a reader never sees part of a file; a CLI write run as root keeps the file's owner. `GET /status` answers 503 with `ok: false` and `config.error` when `config.json` is missing (as it already did when the file doesn't parse), and `mindstone status --json` gives `ok: false`; `/admin/status` still answers 200 with the same `system.ok`. `npm run smoke:gateway-config-read`, `npm run smoke:gateway-config-read-mutation`, `npm run smoke:gateway-config-read-mutation-selftest`.
+
 ## [0.3.9-beta] - 2026-12-12
 
 Tested with **MindStone Console 0.2.7-beta**.
@@ -738,7 +751,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.9-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.10-beta...HEAD
+[0.3.10-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.9-beta...v0.3.10-beta
 [0.3.9-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...v0.3.9-beta
 [0.3.8-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...v0.3.8-beta
 [0.3.7-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.6-beta...v0.3.7-beta

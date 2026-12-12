@@ -37,7 +37,7 @@ import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
-import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
+import { CONFIG_NOT_AN_OBJECT, loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import { agentDescriptionProblem } from "../config/agent-description.js";
 import { agentDelegationIssues } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
@@ -251,7 +251,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   check(checks, "pass", "config.exists", "Config file exists", loadedConfig.path);
   if (loadedConfig.error) {
-    check(checks, "fail", "config.parse", "Config parses as JSON", loadedConfig.error);
+    check(checks, "fail", "config.parse", loadedConfig.error === CONFIG_NOT_AN_OBJECT ? "Config is a JSON object" : "Config parses as JSON", loadedConfig.error);
     const summary = summarize(checks);
     return { ok: summary.fail === 0, checks, summary };
   }
