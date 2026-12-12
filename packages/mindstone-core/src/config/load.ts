@@ -31,8 +31,12 @@ export function loadMindStoneConfig(
 
   try {
     const raw = readFileSync(resolvedPath, "utf-8");
-    const config = JSON.parse(raw) as MindStoneConfig;
-    return { path: resolvedPath, exists: true, config };
+    const parsed: unknown = JSON.parse(raw);
+    // A config is a JSON object; anything else (null, a number, a list) is read as a config that doesn't load.
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { path: resolvedPath, exists: true, error: "the config must be a JSON object" };
+    }
+    return { path: resolvedPath, exists: true, config: parsed as MindStoneConfig };
   } catch (error) {
     return {
       path: resolvedPath,
@@ -40,6 +44,27 @@ export function loadMindStoneConfig(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+/** The last config that loaded from each path in this process (loadMindStoneConfigKeepingLast). */
+const lastLoadedConfigs = new Map<string, LoadedMindStoneConfig>();
+
+/**
+ * The config as it loads now, or, when it doesn't (the file removed, unreadable, caught mid-write, or not a JSON
+ * object), the last config that loaded from the same path in this process. Then `config` is that last one, `error` says
+ * why the file itself didn't load, and `lastGood` is true. A long-running reader (the gateway) uses this, so a read that
+ * fails never changes what it does: its checks keep the settings they had. A caller about to write the config still
+ * refuses on `error`. With no config loaded before, it is the plain result (no `config`).
+ */
+export function loadMindStoneConfigKeepingLast(configPath = resolveConfigPath()): LoadedMindStoneConfig & { lastGood?: boolean } {
+  const loaded = loadMindStoneConfig(configPath);
+  if (loaded.config) {
+    lastLoadedConfigs.set(loaded.path, loaded);
+    return loaded;
+  }
+  const last = lastLoadedConfigs.get(loaded.path);
+  if (!last) return loaded;
+  return { ...last, error: loaded.error ?? "the config file is missing", lastGood: true };
 }
 
 export function resolvePathRelativeToConfig(path: string, configPath: string): string {

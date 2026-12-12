@@ -378,6 +378,8 @@ import {
   getMindStoneSystemStatus,
   listTranscriptSessions,
   loadMindStoneConfig,
+  loadMindStoneConfigKeepingLast,
+  writeFileAtomicSync,
   validateMindStoneConfig,
   loadMindStoneIdentity,
   readTranscriptEntries,
@@ -534,10 +536,32 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
   res.end(html);
 }
 
+/**
+ * Every config read in the gateway: the file as it loads now, or, when it doesn't (removed, unreadable, caught
+ * mid-write, not a JSON object), the last config that loaded from the same path, with `error` set. So a read that fails
+ * never changes what the gateway does, its checks included; a route that writes the config, or reports on it, still
+ * refuses on `error`. Logged once each time the file stops or starts loading (never the file's text).
+ */
+let configFallbackLogged = false;
+function readGatewayConfigFile(configPath: string): ReturnType<typeof loadMindStoneConfigKeepingLast> {
+  const loaded = loadMindStoneConfigKeepingLast(configPath);
+  if (loaded.lastGood && !configFallbackLogged) {
+    configFallbackLogged = true;
+    console.error(`[config] ${loaded.path} doesn't load; the gateway keeps the last config that loaded until it does. Run mindstone doctor on the gateway host.`);
+  } else if (!loaded.lastGood && loaded.config && configFallbackLogged) {
+    configFallbackLogged = false;
+    console.log(`[config] ${loaded.path} loads again`);
+  }
+  return loaded;
+}
+
+/** Answer while no config has ever loaded: nothing behind the service-token check is served. */
+const NO_CONFIG_LOADED = "the gateway's config file doesn't load, so requests that need the gateway's credentials are refused; run mindstone doctor on the gateway host";
+
 function loadGatewayConfig(): ReturnType<typeof loadMindStoneConfig> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  return loadMindStoneConfig(configPath);
+  return readGatewayConfigFile(configPath);
 }
 
 /**
@@ -1121,7 +1145,7 @@ export type GatewayTurnInfo = { sessionKey?: string; audience?: RouteAudience; /
 
 /** The files.ttlHours the config sets now, read when a file is stored. */
 function fileTtlHours(paths: MindStoneRuntimePaths): unknown {
-  const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+  const loaded = readGatewayConfigFile(resolveConfigPath(process.env, paths));
   return loaded.config?.files?.ttlHours;
 }
 
@@ -1143,7 +1167,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
     // the config may have changed since, so it is read now.
     readSecret: (name) => {
       const configPath = resolveConfigPath(process.env, paths);
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) return undefined;
       const read = readProviderSecret(name, loaded.config, configPath, paths);
       return "error" in read ? undefined : read.value;
@@ -2483,9 +2507,14 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promi
 function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const loadedConfig = loadMindStoneConfig(configPath);
+  const loadedConfig = readGatewayConfigFile(configPath);
+  // No config has loaded yet: refused, never read as "no auth configured".
+  if (!loadedConfig.config) {
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
+    return false;
+  }
   const requirement = resolveGatewayAuthRequirement({
-    config: loadedConfig.config?.gateway?.auth,
+    config: loadedConfig.config.gateway?.auth,
     configPath,
   });
   const decision = decideGatewayAuth(requirement, req.headers);
@@ -3214,7 +3243,7 @@ async function runConfiguredRouteUncounted(input: {
           // Read at call time with the same guards as a provider key: the config may have changed since.
           const paths = runtimePathsFromEnv();
           const configPath = resolveConfigPath(process.env, paths);
-          const loaded = loadMindStoneConfig(configPath);
+          const loaded = readGatewayConfigFile(configPath);
           if (loaded.error) return { error: "the config can't be read" };
           const read = readProviderSecret(name, loaded.config, configPath, paths);
           return "error" in read ? { error: String(read.error) } : { value: read.value };
@@ -4067,9 +4096,14 @@ function rejectWebSocket(socket: Socket, status: number, message: string): void 
 function authorizeGatewayUpgrade(req: IncomingMessage, socket: Socket): boolean {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const loadedConfig = loadMindStoneConfig(configPath);
+  const loadedConfig = readGatewayConfigFile(configPath);
+  // No config has loaded yet: refused, never read as "no auth configured".
+  if (!loadedConfig.config) {
+    rejectWebSocket(socket, 503, "the gateway's config file doesn't load");
+    return false;
+  }
   const requirement = resolveGatewayAuthRequirement({
-    config: loadedConfig.config?.gateway?.auth,
+    config: loadedConfig.config.gateway?.auth,
     configPath,
   });
   const decision = decideGatewayAuth(requirement, req.headers);
@@ -4228,7 +4262,7 @@ async function handlePriceTableRequest(
   where: { configPath: string; dataDir: string; userId: string | undefined },
 ): Promise<void> {
   if (req.method === "GET") {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4263,7 +4297,7 @@ async function handlePriceTableRequest(
   }
   const nextPrices = body.prices as unknown[];
   await withAdminWriteLock(() => {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4333,7 +4367,7 @@ async function handleShellToolsRequest(
 ): Promise<void> {
   const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability() });
   if (req.method === "GET") {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4362,7 +4396,7 @@ async function handleShellToolsRequest(
       refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced", errors: [{ path: "tools.shell", error: "needs the advanced-settings permission" }] }, { reason: "advanced", mode });
       return;
     }
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4399,7 +4433,7 @@ async function handleShellToolsRequest(
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const gateConfig = loadMindStoneConfig(configPath);
+  const gateConfig = readGatewayConfigFile(configPath);
   const userId = forwardedUser(req).userId;
   // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
   // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
@@ -4809,7 +4843,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // The web search provider (#342), capped like the others.
       withTimeout(probeWebSearch(gateConfig.config, (name) => {
         const configPath = resolveConfigPath(process.env, paths);
-        const loaded = loadMindStoneConfig(configPath);
+        const loaded = readGatewayConfigFile(configPath);
         if (loaded.error) return { error: "the config can't be read" };
         const read = readProviderSecret(name, loaded.config, configPath, paths);
         return "error" in read ? { error: String(read.error) } : { value: read.value };
@@ -4818,7 +4852,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
     const credentialConfigPath = resolveConfigPath(process.env, paths);
-    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const credentialConfig = readGatewayConfigFile(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
     // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
     // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
@@ -4885,7 +4919,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // persona would run, as the CLI shows it; a missing one is null.
     const listedWorkflows = action.components?.workflows.length
       ? (() => {
-          const workflowsDir = workflowsDirFromConfig(loadMindStoneConfig(configPath).config, paths);
+          const workflowsDir = workflowsDirFromConfig(readGatewayConfigFile(configPath).config, paths);
           return action.components!.workflows.map((id) => {
             // As the approval finds it: that exact folder name only (#125 review).
             const loaded = isRealWorkflowDir(workflowsDir, id) ? loadMindStoneWorkflow(workflowsDir, id) : undefined;
@@ -5247,7 +5281,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(403, { error: "changing USER.md needs the advanced-settings permission" }, { reason: "advanced", target: "user_md" });
         return;
       }
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -5582,7 +5616,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       try {
         const input = parseOwnerPersonaInput(body, "create");
-        const current = loadMindStoneConfig(configPath).config;
+        const current = readGatewayConfigFile(configPath).config;
         const created = createOwnerPersona({
           ...composeDirs(),
           input,
@@ -5611,7 +5645,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         updateOwnerPersona({ ...dirs, id, input, updatedBy: userId, now: new Date().toISOString() });
         appendAdminAudit(paths.dataDir, { userId, action: "persona_edited", persona: id, fields: Object.keys(body).sort() });
         // An edit to the active persona applies from its next turn.
-        sendJson(res, 200, { ok: true, persona: { id, active: loadMindStoneConfig(configPath).config?.personas?.active === id } });
+        sendJson(res, 200, { ok: true, persona: { id, active: readGatewayConfigFile(configPath).config?.personas?.active === id } });
       } catch (error) {
         if (!composeRefusal(error, { persona: id })) throw error;
       }
@@ -5631,7 +5665,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         // An id the config already runs (workflows.active, a route rule), or a
         // persona already lists, would take effect on save.
-        if (workflowIdsInUse(loadMindStoneConfig(configPath).config, paths).has(id)) {
+        if (workflowIdsInUse(readGatewayConfigFile(configPath).config, paths).has(id)) {
           throw new WorkflowWriteError(`the config or a persona already names a workflow "${id}", so creating it would take effect with no switch; choose another id`, "workflow_referenced", 409);
         }
         const personasDir = personasDirFromConfig(gateConfig.config, paths);
@@ -5897,7 +5931,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // embeds, which can take minutes, and must not hold up other writes.
         // Its key is taken under the lock, so no admin ingest of it overlaps.
         const approved = await withAdminWriteLock(async () => {
-          const current = loadMindStoneConfig(configPath).config;
+          const current = readGatewayConfigFile(configPath).config;
           const result = approveProposedAction(store, checkApprovable(store, approvalMatch[1]!), {
             decidedBy: `console:${userId}`,
             memoryDir: paths.memoryDir,
@@ -5983,7 +6017,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const body = req.method === "POST" ? await readAdminBody(req, res) : {};
     if (!body) return;
     await withAdminWriteLock(async () => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error || !loaded.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", provider: providerId });
         return;
@@ -6080,7 +6114,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const action = req.method === "DELETE" ? "remove" : mcpMatch[2] ?? "save";
     const body = req.method === "DELETE" ? {} : await readAdminBody(req, res);
     if (!body) return;
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6313,7 +6347,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: info.providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6474,7 +6508,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: "send { model?: \"<model id>\" }" }, { reason: "invalid", provider: providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6516,7 +6550,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(404, { error: `no enterprise provider named ${providerId}` }, { reason: "not_found", provider: providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6563,7 +6597,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: presetId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6690,7 +6724,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       answers[key] = typeof value === "string" && value.trim() ? value.trim() : undefined;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -6762,7 +6796,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -6806,7 +6840,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -6852,7 +6886,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "checking an embedding provider needs the advanced-settings permission" }, { reason: "advanced" });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6910,7 +6944,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     // The embedding address the check used (#411): with the saved config, so a registered Ollama provider is
     // read from the agent directory the gateway uses (routing.pi.agentDir when it is set).
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6996,7 +7030,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7070,7 +7104,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Read the config and the permission only now, after the body, under the
     // write lock: a slow body can't write back a stale copy (#38 review).
     await withAdminWriteLock(() => {
-      const loadedConfig = loadMindStoneConfig(configPath);
+      const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -7256,7 +7290,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const target = resolvePath(secretsDir, name);
       // Fail closed: without the config, the gateway's own credential files
       // aren't known, so nothing is deleted (#92).
-      const loadedConfig = loadMindStoneConfig(configPath);
+      const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error || !loadedConfig.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", secret: name });
         return;
@@ -7317,7 +7351,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // The gateway's own credentials are set on the host, never from the Console.
       // Fail closed: without the config, the gateway's own credential files
       // and the connectors' token files aren't known, so nothing is written (#92).
-      const loadedSecrets = loadMindStoneConfig(configPath);
+      const loadedSecrets = readGatewayConfigFile(configPath);
       if (loadedSecrets.error || !loadedSecrets.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", secret: name });
         return;
@@ -8370,7 +8404,7 @@ function kbIndexRunDue(target: KbTarget, pending: string[], documents: KbDocumen
 function queueSharedDocumentsIndexAtStart(): void {
   try {
     const paths = runtimePathsFromEnv();
-    const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+    const config = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config;
     const located = locateKbTarget(SHARED_DOCUMENTS_TARGET, config, paths);
     if (!located || located.readsOutside) return;
     const documents = listKbDocuments(located.dir);
@@ -8401,7 +8435,7 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
     PRIVATE_KB_INGESTS.add(key);
     try {
       // Read now, not when the document came in: the config or the permission may have changed since.
-      const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+      const config = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config;
       if (target.kind === "private" && !adminPersonaOnDisk(personasDirFromConfig(config, paths), target.personaId)) throw new PersonaComposeError("The persona is no longer there.", "not_found", 404);
       const located = locateKbTarget(target, config, paths);
       if (!located) throw new PersonaComposeError("The knowledge base is no longer there.", "not_found", 404);
@@ -8921,22 +8955,9 @@ function adminUserFile(
   }
 }
 
+/** Written whole (core's writeFileAtomicSync: a temporary file, flushed, renamed); the temporary file never outlives a failure (#78). */
 function writeFileAtomic(path: string, content: string, mode: number): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
-  try {
-    writeFileSync(temp, content, { mode });
-    chmodSync(temp, mode);
-    renameSync(temp, path);
-  } catch (error) {
-    // Don't leave the content (a secret, for the secrets endpoint) behind (#78).
-    try {
-      unlinkSync(temp);
-    } catch {
-      // Never written, or already gone.
-    }
-    throw error;
-  }
+  writeFileAtomicSync(path, content, mode);
 }
 
 /** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
@@ -10831,9 +10852,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Enterprise endpoints never follow a redirect with their key (#126).
   {
     const paths = runtimePathsFromEnv();
-    guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    guardEnterpriseEndpoints(readGatewayConfigFile(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
-    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    const routingMode = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config?.routing?.mode;
     if (routingMode === "pi" || routingMode === "pi-session") {
       const problem = await providerKeySourceHookProblem(paths.root);
       if (problem) console.error(`[mindstone] ${problem}`);
@@ -10851,7 +10872,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
         const stat = statSync(path);
         const stamp = `${stat.size}:${stat.mtimeMs}`;
         if (cached?.stamp === stamp) return cached.loaded;
-        const loaded = loadMindStoneConfig(path);
+        const loaded = readGatewayConfigFile(path);
         if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
         cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
         return cached.loaded;

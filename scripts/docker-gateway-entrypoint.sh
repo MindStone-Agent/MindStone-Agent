@@ -57,9 +57,16 @@ try {
 if (!config || typeof config !== "object" || Array.isArray(config)) fail(`${configPath} is not a JSON object; it was left unchanged.`);
 
 const object = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
+// Whole or not at all: a temporary file in the same folder, flushed to disk, then renamed over the target.
 const writeAtomic = (file, text, mode) => {
   const tmp = `${file}.entrypoint.${process.pid}`;
-  fs.writeFileSync(tmp, text, { mode });
+  const fd = fs.openSync(tmp, "w", mode);
+  try {
+    fs.writeFileSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, file);
 };
 

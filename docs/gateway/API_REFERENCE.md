@@ -67,6 +67,8 @@ Supported modes:
 
 Status/doctor/CLI surfaces report the auth mode and credential source without exposing secret values.
 
+The gateway reads `config.json` for every request and keeps the last config that loaded: while the file can't be read (removed, unparseable, caught mid-write, or not a JSON object) every check uses that last config, and routes that need a fresh read (chat turns, `/v1/models`, admin config writes) answer `503`. Before any config has loaded, every route behind this check, and WebSocket upgrades, answer `503` with a message pointing at `mindstone doctor`; `/health` still answers. Config writes (the CLI, setup, the admin API, the Docker entrypoint) replace the file whole.
+
 ## HTTP surface enablement
 
 OpenAI-compatible HTTP surfaces are gated independently:

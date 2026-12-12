@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import {
   findRefusedKeySources,
   loadMindStoneConfig,
+  loadMindStoneConfigKeepingLast,
   providerKeySourcesAllowed,
   refusedKeySourceDescription,
   refusedKeySourceMessage,
@@ -57,8 +58,8 @@ function currentConfig(): { configPath: string; config: MindStoneConfig | undefi
     // Missing: only the default credential names apply.
   }
   if (cachedConfig?.key !== key) {
-    const loaded = loadMindStoneConfig(configPath);
-    cachedConfig = { key, configPath, config: loaded.error ? cachedConfig?.config : loaded.config };
+    const loaded = loadMindStoneConfigKeepingLast(configPath);
+    cachedConfig = { key, configPath, config: loaded.config ?? cachedConfig?.config };
   }
   return cachedConfig;
 }
