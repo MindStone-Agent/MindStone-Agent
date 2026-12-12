@@ -31,6 +31,8 @@
     "smoke:docker": "./scripts/smoke-docker.sh",
     "init:runtime": "./scripts/init-runtime.sh",
     "smoke:auth": "./scripts/smoke-gateway-auth.sh",
+    "smoke:gateway-auth-compare": "./scripts/smoke-gateway-auth-compare.sh",
+    "smoke:gateway-auth-compare-mutation": "./scripts/smoke-gateway-auth-compare-mutation.sh",
     "smoke:gateway-http-surfaces": "./scripts/smoke-gateway-http-surfaces.sh",
     "smoke:openai": "./scripts/smoke-openai.sh",
     "smoke:pi-provider-wire": "./scripts/smoke-pi-provider-wire.sh",
