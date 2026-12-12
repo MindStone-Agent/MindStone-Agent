@@ -140,14 +140,49 @@ for connector in telegram slack discord teams synapse email; do
   [[ -n "${ready}" ]] || { echo "SMOKE FAILED: connector ${connector} never reached running: $(cat "${RUNTIME_DATA}/connectors/${connector}/status.json" 2>/dev/null || echo '<missing>')" >&2; exit 1; }
 done
 
-rc=0
-out="$(node scripts/smoke-setup-incomplete-connectors-checks.mjs 2>&1)" || rc=$?
-printf '%s\n' "${out}"
-if ! grep -q "^CHECKS_DONE phase=connectors count=25 " <<<"${out}"; then
-  echo "SMOKE FAILED: the connector checks did not finish with 25 checks" >&2
-  exit 1
-fi
-if [[ "${rc}" != 0 ]]; then
+failed=0
+run_checks() { # run_checks <phase label> <expected count> <env...>
+  local label="$1" expected="$2" out rc=0
+  shift 2
+  out="$(env "$@" node scripts/smoke-setup-incomplete-connectors-checks.mjs 2>&1)" || rc=$?
+  printf '%s\n' "${out}"
+  if ! grep -q "^CHECKS_DONE .* count=${expected} " <<<"${out}"; then
+    echo "SMOKE FAILED: ${label}: the checks did not finish with ${expected} checks" >&2
+    failed=1
+  elif [[ "${rc}" != 0 ]]; then
+    echo "SMOKE FAILED: ${label}" >&2
+    failed=1
+  fi
+}
+run_checks "connectors (email on the auto send policy)" 25 PHASE=connectors
+
+# Email again, on the DEFAULT send policy (approval_required): the setup line is a draft in Approvals, not a send. A verified owner
+# (the stub passes an Authentication-Results header) gets the Admin line, another admitted sender the User line, a stranger nothing.
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+unset gateway_pid
+node <<'NODE'
+const { readFileSync, writeFileSync } = require("node:fs");
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+const email = config.channels.email;
+delete email.sendPolicy;
+email.allowedSenders = ["owner2@example.com", "other2@example.com"];
+email.ownerSenders = ["owner2@example.com"];
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+rm -f "${RUNTIME_DATA}/connectors/email/status.json"
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway2.log" 2>&1 &
+gateway_pid=$!
+ready=""
+for _ in $(seq 1 120); do
+  if grep -q '"state": "running"' "${RUNTIME_DATA}/connectors/email/status.json" 2>/dev/null; then ready=1; break; fi
+  sleep 0.25
+done
+[[ -n "${ready}" ]] || { echo "SMOKE FAILED: email never reached running on the default policy" >&2; exit 1; }
+run_checks "email on the default (approval) policy" 4 PHASE=email-approval
+
+if [[ "${failed}" != 0 ]]; then
   echo "SETUP-INCOMPLETE CONNECTORS SMOKE FAILED" >&2
   exit 1
 fi

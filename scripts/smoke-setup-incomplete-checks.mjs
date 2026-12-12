@@ -7,8 +7,8 @@
 // OBSERVED lines say what each entry point answered, for a run on the base and a run after the fix to be read side by side.
 const base = process.env.GATEWAY_URL;
 const phase = process.env.PHASE;
-const ADMIN = "MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host.";
-const USER = "MindStone isn't set up yet. Ask your Admin to finish setup.";
+const ADMIN = "MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone.";
+const USER = "This agent isn't set up yet. Ask your Admin to finish setup in the Console.";
 
 let count = 0;
 const failures = [];
@@ -74,7 +74,7 @@ if (phase === "unconfigured") {
   const user = await chat("hello console user", consoleHeaders("user"));
   observe("chat-completions/console-user", user);
   check("E_CONSOLE_USER", user.status === 200 && user.json?.choices?.[0]?.message?.content === USER, `console user: ${user.status} ${short(user.json)}`);
-  check("E_USER_NOLINK", !/set up mindstone|settings|console/i.test(shown(user)), `a User was shown where setup is: ${shown(user)}`);
+  check("E_USER_NOLINK", !/set up mindstone|settings/i.test(shown(user)), `a User was shown where setup is: ${shown(user)}`);
   const streamed = await chat("hello console stream", consoleHeaders("admin"), { stream: true });
   observe("chat-completions/console-admin-stream", streamed);
   check("E_CONSOLE_STREAM", streamed.status === 200 && streamed.text.includes("data: [DONE]") && shown(streamed) === ADMIN, `console stream: ${streamed.status} ${short(streamed.text)}`);
@@ -152,6 +152,11 @@ if (phase === "unconfigured") {
   }
   check("D_DETECT", core.isSetupIncomplete(undefined) === true && core.isSetupIncomplete({}) === true, "no config at all is not set up");
   check("D_TEXT", core.setupIncompleteText("owner") === ADMIN && core.setupIncompleteText("non_owner") === USER && core.SETUP_INCOMPLETE_STATUS === 503 && core.SETUP_INCOMPLETE_CODE === "setup_incomplete", "the texts, status or code changed");
+  // The admin status judges the provider step by the same rule: a placeholder, or a value that isn't a routing mode, is not done.
+  const adminApi = await import(new URL(`file://${process.env.ROOT}/packages/mindstone-gateway/dist/admin-api.js`));
+  for (const [mode, done] of [["placeholder", false], ["bogus", false], ["mock", true]]) {
+    check("A_STATUS", adminApi.onboardingSteps(cfg(mode)).steps.provider.done === done, `/admin/status: the provider step for routing.mode=${mode} should be done=${done}`);
+  }
   const { readFileSync, mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   // The memory index never takes the setup event in: recall would feed it back into a chat. A control entry shows the check can see a document.
@@ -177,9 +182,13 @@ if (phase === "unconfigured") {
   const { readFileSync } = await import("node:fs");
   const out = readFileSync(process.env.DOCTOR_OUT, "utf8").replace(/\u001b\[[0-9;]*m/g, "");
   const rc = Number(process.env.DOCTOR_RC);
-  if (process.env.MODE === "unconfigured") {
+  if (process.env.MODE === "bogus") {
+    // A hand-edited routing.mode that is not a routing mode: the doctor fails it with the same fix, as the gateway answers it.
+    check("DOC_BOGUS", /\[fail\] routing\.mode: Routing mode is valid/.test(out), `no failure line for a bogus routing.mode: ${short(out.split("\n").filter((l) => /routing\.mode/.test(l)))}`);
+    check("DOC_BOGUS", out.includes("Fix: Open MindStone settings in the Console and choose Set up MindStone."), "the invalid-mode failure does not carry the fix");
+  } else if (process.env.MODE === "unconfigured") {
     check("DOC_LINE", /\[fail\] routing\.mode: No model configured/.test(out), `no failure line for routing.mode: ${short(out.split("\n").filter((l) => /routing\.mode/.test(l)))}`);
-    check("DOC_FIX", out.includes("Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host."), "the failure does not carry the fix");
+    check("DOC_FIX", out.includes("Open MindStone settings in the Console and choose Set up MindStone."), "the failure does not carry the fix");
     check("DOC_RC", rc !== 0 && /Result: failed/.test(out), `doctor exit ${rc}`);
   } else {
     check("CTL_DOCTOR", !out.includes("No model configured") && /\[pass\] routing\.mode/.test(out), `a configured install's doctor: ${short(out.split("\n").filter((l) => /routing\.mode|No model/.test(l)))}`);

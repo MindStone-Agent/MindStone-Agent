@@ -195,10 +195,10 @@ The text depends on who is asking, and is the same on every surface:
 
 | Asker | Text |
 | --- | --- |
-| The owner: a forwarded role of `admin`, or a direct caller with no role header | `MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone to finish, or run mindstone onboard on the gateway host.` |
-| Anyone else: any other forwarded role, a connector sender who is not the owner, an app-, tenant- or user-scoped run | `MindStone isn't set up yet. Ask your Admin to finish setup.` |
+| The owner: a forwarded role of `admin`, or a direct caller with no role header | `MindStone isn't set up yet. Open MindStone settings in the Console and choose Set up MindStone.` |
+| Anyone else: any other forwarded role, a connector sender who is not the owner, an app-, tenant- or user-scoped run | `This agent isn't set up yet. Ask your Admin to finish setup in the Console.` |
 
-The role comes from the forwarded `x-mindstone-user-role` header, which is not signed. It chooses the wording only, never access: the User text never says where setup is.
+The role comes from the forwarded `x-mindstone-user-role` header, which is not signed. It chooses the wording only, never access: the User text names no settings page or button.
 
 | Entry point | Answer |
 | --- | --- |
@@ -208,7 +208,7 @@ The role comes from the forwarded `x-mindstone-user-role` header, which is not s
 | RPC `chat.send` (HTTP `/rpc`, and the WebSocket) | HTTP `503` with `x-should-retry: false`, `{ ok: false, error: { code: "setup_incomplete", message }, persisted: true, entries }`; the WebSocket frame has the same body. |
 | `POST /chat/send` | `503`, `{ ok: false, code: "setup_incomplete", error, persisted: true, entries }`. |
 | `POST /agents/<id>/runs` | `503`, `{ ok: false, code: "setup_incomplete", error, persisted: true, entries }`. |
-| A connector message (Teams, Telegram, Slack, Discord, Synapse, email) | The text, posted in the conversation to the sender, as a reply, only when the connector's access policy admits the sender: a sender it rejects gets nothing (no reply, no event, no draft), so the line never confirms the bot exists or tells a stranger the install's state. The owner's direct message gets the first text; anyone else, and anyone in a shared or owner channel, the second. A connector whose replies wait for approval (`approval_required`, the email default) holds it as a draft like any other reply. An email sender whose address can't be verified is never the owner. |
+| A connector message (Teams, Telegram, Slack, Discord, Synapse, email) | The text, posted in the conversation to the sender, as a reply, only when the connector's access policy admits the sender: a sender it rejects gets nothing (no reply, no event, no draft), so the line never confirms the bot exists or tells a stranger the install's state. The owner's direct message gets the first text; anyone else, and anyone in a shared or owner channel, the second. Synapse has no direct messages, so everyone there, the owner included, gets the second text. A connector whose replies wait for approval (`approval_required`, the email default) holds it as a draft like any other reply. An email sender whose address can't be verified is never the owner. |
 
 `mindstone doctor` reports `routing.mode` as a failure, `No model configured`, with the same fix. The admin status (`GET /admin/status`) counts the provider step as not done by the same rule, including for a hand-edited `routing.mode` that is not a routing mode. A `pi` or `pi-session` install with no model or credentials is not "not set up" by this rule: it still gets a provider error, and the doctor warns `routing.model`.
 

@@ -2082,7 +2082,7 @@ sleep 0.5
 BEFORE="$(posted_count)"
 NOPROV_ID="$(push '{"channel":"general","sender_handle":"alice","body":"@assistant Q-NO-PROVIDER"}')"
 wait_for_posted "$((BEFORE + 1))" 80
-[[ "$(last_post_field reply_to)" == "${NOPROV_ID}" && "$(last_post_field body)" == *"MindStone isn't set up yet. Ask your Admin to finish setup." ]] || fail "with no model set up the mention did not get the setup line: $(last_post_field body)"
+[[ "$(last_post_field reply_to)" == "${NOPROV_ID}" && "$(last_post_field body)" == *"This agent isn't set up yet. Ask your Admin to finish setup in the Console." ]] || fail "with no model set up the mention did not get the setup line: $(last_post_field body)"
 [[ "$(last_post_field body)" != *"settings"* ]] || fail "a regular sender was told where setup is: $(last_post_field body)"
 grep -q "was answered with the setup-incomplete line (no model or routing is set up)" "${GATEWAY_LOG}" || fail "the missing setup was not logged"
 stop_gateway

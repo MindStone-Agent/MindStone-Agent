@@ -60,7 +60,7 @@ expect_run() {
   fi
 }
 
-write_config() { # write_config <placeholder|unset|mock>
+write_config() { # write_config <placeholder|unset|bogus|mock>
   MODE="$1" node <<'NODE'
 const { readFileSync, writeFileSync } = require("node:fs");
 const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
@@ -69,7 +69,9 @@ config.gateway = { ...(config.gateway ?? {}), auth: { mode: "none" } };
 config.gateway.http = { ...(config.gateway.http ?? {}), chatCompletions: { enabled: true }, responses: { enabled: true } };
 config.session = { mode: "single" };
 config.routing = { ...(config.routing ?? {}) };
-if (process.env.MODE === "mock") {
+if (process.env.MODE === "bogus") {
+  config.routing.mode = "bogus";
+} else if (process.env.MODE === "mock") {
   Object.assign(config.routing, { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/mock", mock: { responsePrefix: "Mock response" } });
 } else if (process.env.MODE === "unset") {
   delete config.routing.mode;
@@ -107,7 +109,7 @@ run_doctor() { # run_doctor <unconfigured|configured> <expected count>
 }
 
 if [[ "${SHOW_ONLY}" != 1 ]]; then
-  expect_run "detection, texts and memory" 12 PHASE=unit
+  expect_run "detection, texts, status and memory" 15 PHASE=unit
 fi
 
 for mode in placeholder unset; do
@@ -121,6 +123,12 @@ for mode in placeholder unset; do
   rm -rf "${TEMP_RUNTIME}/mindstone/sessions" "${TEMP_RUNTIME}/mindstone/transcripts" 2>/dev/null || true
   if [[ "${SHOW_ONLY}" == 1 ]]; then break; fi
 done
+
+if [[ "${SHOW_ONLY}" != 1 ]]; then
+  echo "-- routing.mode bogus (a hand-edited value that is not a routing mode: the doctor only)"
+  write_config bogus
+  run_doctor bogus 2
+fi
 
 if [[ "${SHOW_ONLY}" != 1 ]]; then
   echo "-- routing.mode mock (a configured install: the control)"

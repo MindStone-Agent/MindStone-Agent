@@ -30,6 +30,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The one decision, used by the real loop and by the counting-only (dry) run the self-tests drive: every mutant killed AND
+# as many run as were selected, or the run fails. A self-test of this function is a self-test of the real loop's end.
+decide() { # decide <killed> <total>
+  if [[ "$1" == "$2" && "$2" == "${selected_count}" ]]; then finish "$1" "$2" 0; fi
+  finish "$1" "$2" 1
+}
 SELECTED_FOR_MARKER=0
 finish() { # finish <killed> <total> <exit code>: prints the marker last
   cleanup
@@ -91,8 +97,7 @@ if [[ "${MUTATION_DRY:-0}" == 1 ]]; then
     killed=$((killed + 1))
     if [[ -n "${MUTATION_TEST_STOP_AFTER:-}" && "${total}" -ge "${MUTATION_TEST_STOP_AFTER}" ]]; then break; fi
   done
-  if [[ "${killed}" == "${total}" && "${total}" == "${selected_count}" ]]; then finish "${killed}" "${total}" 0; fi
-  finish "${killed}" "${total}" 1
+  decide "${killed}" "${total}"
 fi
 
 if [[ "${MINDSTONE_SMOKE_NO_BUILD:-0}" != 1 ]]; then npm run build:mindstone >/dev/null || { echo "REFUSED: the build failed" >&2; finish 0 "${selected_count}" 1; }; fi
@@ -141,5 +146,4 @@ for name in ${selected}; do
   fi
 done
 
-if [[ "${killed}" == "${total}" && "${total}" == "${selected_count}" ]]; then finish "${killed}" "${total}" 0; fi
-finish "${killed}" "${total}" 1
+decide "${killed}" "${total}"
