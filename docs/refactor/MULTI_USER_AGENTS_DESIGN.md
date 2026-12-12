@@ -1218,6 +1218,10 @@ labels and the model list. The model list is signed too, because it names a User
   30 s window.
 - **Body metadata.** A signed request's `metadata.agentId` and `metadata.sessionKey` are ignored:
   the signed model and conversation decide the agent and session.
+- **Where the gateway checks it.** Once per request, right after the service-token check, in
+  `packages/mindstone-gateway/src/identity-signature.ts`; every reader of who a request is for
+  reads that result. It is enforced where a Console key is configured or `multiUser.enabled` is
+  on, and there the install caller's session routes don't serve Users' Console conversations.
 
 | # | Threat | Today | Target mitigation |
 |---|---|---|---|

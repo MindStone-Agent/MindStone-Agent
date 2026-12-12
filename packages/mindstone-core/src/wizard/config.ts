@@ -46,6 +46,7 @@ import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-i
 import { agentDelegationIssues } from "../config/agent-entry.js";
 import { modelAllowlistProblem } from "../config/model-allowlist.js";
 import { configReservedAgentIdIssues } from "../paths/agent.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -283,6 +284,16 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     const multiUser: unknown = (config as { multiUser?: unknown }).multiUser;
     if (multiUser !== undefined && (!multiUser || typeof multiUser !== "object" || Array.isArray(multiUser))) issues.push("multiUser must be an object ({ enabled: true or false })");
     else if (multiUser !== undefined && (multiUser as { enabled?: unknown }).enabled !== undefined && typeof (multiUser as { enabled?: unknown }).enabled !== "boolean") issues.push("multiUser.enabled must be true or false");
+  }
+
+  // Signed forwarded identity (#394): the Console's public keys, and, where it is enforced, a default session that
+  // would open a User's Console conversation (only when this write sets or changes it).
+  issues.push(...consoleIdentityConfigIssues(config, options.before));
+  const defaultSessionKey: unknown = typeof config.session?.defaultSessionKey === "string" ? config.session.defaultSessionKey.trim() : config.session?.defaultSessionKey;
+  const storedDefault: unknown = (options.before as MindStoneConfig | undefined)?.session?.defaultSessionKey;
+  const beforeDefault: unknown = typeof storedDefault === "string" ? storedDefault.trim() : storedDefault;
+  if (consoleIdentityEnforced(config) && defaultSessionKey !== beforeDefault && namesUserConsoleSession(defaultSessionKey)) {
+    issues.push("session.defaultSessionKey can't be a User's Console conversation");
   }
 
   // The usage price table and retention (#323).

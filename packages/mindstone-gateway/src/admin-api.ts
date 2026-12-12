@@ -80,11 +80,15 @@ function matchesDigest(value: string, digest: Buffer): boolean {
  * required (the Console server holds it, and it forwards who is asking), but
  * any forwarded role passes; `admin` says whether it was the admin role, and
  * the caller holds a non-admin to their own data.
+ *
+ * `userRole` is the forwarded role as the identity check recorded it (#394): signed where signing is enforced. The
+ * gate never reads the role header itself.
  */
 export function decideAdminAccess(input: {
   config: MindStoneConfig | undefined;
   configPath: string;
   headers: IncomingMessage["headers"];
+  userRole: string | undefined;
   anyRole?: boolean;
 }): AdminGateDecision {
   const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway" };
@@ -100,7 +104,7 @@ export function decideAdminAccess(input: {
   if (!presented || !matchesDigest(presented, adminDigest)) {
     return { allowed: false, status: 401, error: "the admin API needs the admin credential" };
   }
-  const admin = headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() === "admin";
+  const admin = input.userRole?.trim().toLowerCase() === "admin";
   if (!admin && !input.anyRole) {
     return { allowed: false, status: 403, error: "the admin API needs the admin role" };
   }
@@ -138,7 +142,9 @@ function normalizeKey(key: string): string {
 }
 
 /** Keys that look like secrets but aren't: a session key is a routing id, a public key is public. */
-const NOT_SECRET_SUFFIXES = ["sessionkey", "publickey"];
+const NOT_SECRET_SUFFIXES = ["sessionkey", "publickey", "publickeys"];
+/** A private signing key's text (core's `ed25519-priv:` format), anywhere in a value: always masked (maskConfig). */
+const PRIVATE_KEY_TEXT = /ed25519-priv:/i;
 
 export function isSecretKey(key: string): boolean {
   const lower = normalizeKey(key);
@@ -284,7 +290,7 @@ const SECRET_FLAG_WITH_VALUE = /^(--?[\w-]*(?:key|token|secret|password|passwd|a
 function maskArgs(items: unknown[]): unknown[] {
   return items.map((item, index) => {
     if (typeof item !== "string") return maskConfig(item);
-    if (item.length > MAX_SCANNED_STRING) return { set: true };
+    if (item.length > MAX_SCANNED_STRING || PRIVATE_KEY_TEXT.test(item)) return { set: true };
     const previous = items[index - 1];
     if (typeof previous === "string" && SECRET_FLAG.test(previous)) return "***";
     const withValue = SECRET_FLAG_WITH_VALUE.exec(item);
@@ -309,6 +315,9 @@ function isSet(value: unknown): boolean {
  * tokenFile, …) are kept.
  */
 export function maskConfig(value: unknown, key = "", parentIsSecretMap = false): unknown {
+  // A private signing key is never shown, whatever its setting's name (#394): the gateway holds none, so one pasted
+  // anywhere (into consoleIdentity.publicKeys, say) is masked, never echoed to the Console.
+  if (typeof value === "string" && PRIVATE_KEY_TEXT.test(value)) return { set: true };
   if (masksWhole(key, value) || (parentIsSecretMap && key)) return { set: isSet(value) };
   if (typeof value === "string") {
     if (isProseKey(key)) return value;

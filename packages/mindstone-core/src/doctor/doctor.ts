@@ -4,6 +4,7 @@ import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
 import { configIdIssues } from "../security/config-ids.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -262,6 +263,29 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   {
     const idIssues = configIdIssues(config);
     check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
+  // Signed forwarded identity (#394): enforced with no usable Console key refuses every request that names a user.
+  if (consoleIdentityLockedOut(config)) {
+    check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)
+      ? "gateway.consoleIdentity is set but holds no usable ed25519 public key (publicKeys: one or two ed25519:<base64> strings), so every Console request that names a user is refused. Fix it on the gateway host"
+      : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Configure the Console's key on the gateway host, or turn multiUser.enabled off");
+  }
+  // Every stored key entry must be a public key; never the Console's private key (#394). Named by place, never value.
+  {
+    const entryIssues = consoleIdentitySet(config) ? consoleIdentityConfigIssues(config) : [];
+    if (entryIssues.length) check(checks, "fail", "identity.consoleKey.entries", "gateway.consoleIdentity holds something that isn't an ed25519 public key (never put the Console's private key here). Fix it on the gateway host", entryIssues.join("; "));
+    const privatePlaces = consoleIdentityPrivateKeyPlaces(config);
+    if (privatePlaces.length) check(checks, "fail", "identity.consoleKey.private", "A private key is stored under gateway.consoleIdentity; the gateway never needs one. Remove it on the gateway host", privatePlaces.join("; "));
+    const misnamed = consoleIdentityMisnamedBlocks(config);
+    if (misnamed.length) check(checks, "warn", "identity.consoleKey.name", "A setting named like the Console's key isn't read: only gateway.consoleIdentity is", misnamed.join(", "));
+  }
+  // Admin surfaces must not serve Users' chats (#394): a stored default session that names one is ignored where
+  // signed identity is enforced, and said here.
+  {
+    const storedDefault: unknown = config?.session?.defaultSessionKey;
+    if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof storedDefault === "string" ? storedDefault.trim() : storedDefault)) {
+      check(checks, "fail", "session.defaultSessionKey", "session.defaultSessionKey names a User's Console conversation, so it is ignored and turns without a session use the agent's main session. Set it to the agent's main session on the gateway host");
+    }
   }
   // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
   {
