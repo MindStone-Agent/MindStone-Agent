@@ -268,14 +268,15 @@ seconds.
 | Clashes | refused | Two paths that are the same once case is ignored (`A.md`, `a.md`): one would overwrite the other on a disk that ignores case. A path that is also a folder of another (`a` and `a/b`). |
 | `SKILL.md` from `--from-dir` | 200,000 characters | It is read on every load. The admin API keeps its own limit (below). |
 
-**What is refused.** Besides the limits, wherever the gateway reads a skill's
-files from disk (the CLI's `--from-dir`, a draft's files at install, the
-sandbox's copy): a link of any kind (a linked file, a linked folder, a `files/`
-folder that is a link), a hard link (a file with another name elsewhere), and
-anything that isn't a regular file or a folder (a FIFO, a socket, a device). An
-upload through the admin API or the Console carries file contents only, so it
-holds no link to refuse; for what that means for a folder upload, see "From the
-Console" below. What holds while the files are read: the
+**What is refused.** Besides the limits, wherever MindStone reads a skill's
+files from disk (the CLI's `--from-dir`, a draft's files at install, a
+re-draft that keeps a skill's files, the sandbox's copy): a link of any kind
+(a linked file, a linked folder, a `files/` folder that is a link), a hard link
+(a file with another name elsewhere), and anything that isn't a regular file or
+a folder (a FIFO, a socket, a device). The admin API receives file contents
+only, so the gateway has no link to refuse in an upload; the Console refuses a
+zip that stores a link, and can't see one in a chosen folder (see "From the
+Console" below). What holds while the files are read: the
 `files/` folder is opened without following a link; every folder below it is
 held open from before it is listed until every file is read, and must be the
 folder its parent's listing showed; every entry is looked at without following
@@ -372,8 +373,10 @@ files**:
    folder) and the Claude-style one (`SKILL.md` with a YAML header, and
    everything else beside it). A zip whose skill sits inside one folder is
    read from that folder; for a folder upload, the chosen folder's own name is
-   taken off every path. A `version` in `skill.json` isn't carried: the draft
-   takes the next version, as for an edit.
+   taken off every path. A `version` in `skill.json` isn't carried: the gateway
+   sets the draft's version as for an edit (a new id starts at `0.1.0`; over an
+   installed skill, its next patch version; over a draft alone, that draft's
+   version).
 2. Review what the page read: the id, label and description (plain fields you
    can change), every file's path and size, and anything left out. Nothing is
    written until you choose **Create draft**.
@@ -415,8 +418,9 @@ path: remove it and choose again.
   gateway's file list before you install.
 - The CLI refuses a link anywhere below the folder it reads (the folder
   itself may be a link; it is resolved once). The admin API takes file
-  contents, not links, so a client that reads a folder for it can't tell a link
-  from a file either, as with a folder upload. Install reads the draft's files
+  contents, not links, so the gateway can't tell whether a file a client sent
+  was read through a link; a client that reads a folder must refuse links
+  itself, as the CLI does. Install reads the draft's files
   again and refuses a link it finds there.
 
 *Uninstall.* **Uninstall** on the Skills page deletes the installed skill and
