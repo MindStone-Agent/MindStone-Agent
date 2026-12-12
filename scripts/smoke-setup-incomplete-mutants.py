@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Mutants for scripts/smoke-setup-incomplete-mutation.sh (#561).
+
+Each mutant changes the BUILT output (dist) once: the first occurrence of OLD after ANCHOR becomes NEW. A mutant whose
+text is not in the build is an error (it would prove nothing), and every mutated file must still parse (node --check) so a
+mutant that only breaks the build is never counted as a kill. Usage:
+  smoke-setup-incomplete-mutants.py list                      names, one per line
+  smoke-setup-incomplete-mutants.py info NAME                 smoke script, then the expected tags (comma separated)
+  smoke-setup-incomplete-mutants.py apply NAME ORIGINALS_DIR  restore every file from ORIGINALS_DIR, then mutate one
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORE_DETECT = "packages/mindstone-core/dist/routing/setup-incomplete.js"
+CORE_DOCTOR = "packages/mindstone-core/dist/doctor/doctor.js"
+GATEWAY = "packages/mindstone-gateway/dist/index.js"
+FILES = [CORE_DETECT, CORE_DOCTOR, GATEWAY]
+HTTP = "scripts/smoke-setup-incomplete.sh"
+CONN = "scripts/smoke-setup-incomplete-connectors.sh"
+ALL_CONNECTORS = "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS,C_SYNAPSE,C_EMAIL"
+
+# name: (file, anchor, old, new, smoke, expected tags)
+MUTANTS = {
+    # the detection
+    "detect-never": (CORE_DETECT, "export function isSetupIncomplete", "return !CONFIGURED_ROUTING_MODES.includes(mode);", "return false;", HTTP, "D_DETECT,DOC_LINE"),
+    "detect-always": (CORE_DETECT, "export function isSetupIncomplete", "return !CONFIGURED_ROUTING_MODES.includes(mode);", "return true;", HTTP, "D_DETECT,CTL_CHAT,CTL_CONSOLE,CTL_DOCTOR"),
+    # the configured-install control: a configured mode dropped from the list reads as not set up
+    "control-mock-not-configured": (CORE_DETECT, "export const CONFIGURED_ROUTING_MODES", '["mock", "pi", "pi-session"]', '["pi", "pi-session"]', HTTP, "D_DETECT,D_DERIVED,CTL_CHAT,CTL_DOCTOR"),
+    "control-console-branch-always": (GATEWAY, "if (!routed.routed && roleHeaderSent) {", "if (!routed.routed && roleHeaderSent) {", "if (roleHeaderSent) {", HTTP, "CTL_CONSOLE,CTL_CONSOLE_USER"),
+    "setup-event-renamed": (GATEWAY, "function recordSetupIncomplete", 'event: "setup_incomplete"', 'event: "setup_incomplete_x"', HTTP, "E_EVENT"),
+    # each entry point's answer
+    "chat-direct-501": (GATEWAY, 'metadata: { source: "openai-chat-completions", model } });', "sendJson(res, SETUP_INCOMPLETE_STATUS, {", "sendJson(res, 501, {", HTTP, "E_CHAT"),
+    "chat-no-retry-header": (GATEWAY, "const SETUP_INCOMPLETE_HEADERS", '{ "x-should-retry": "false" }', "{}", HTTP, "E_CHAT_RETRY,E_RESP_RETRY"),
+    "chat-console-not-in-chat": (GATEWAY, "if (!routed.routed && roleHeaderSent) {", "if (!routed.routed && roleHeaderSent) {", "if (false) {", HTTP, "E_CONSOLE_ADMIN,E_CONSOLE_USER,E_CONSOLE_STREAM"),
+    "chat-user-gets-admin-text": (CORE_DETECT, "export function setupIncompleteText", 'audience === "owner" ? SETUP_INCOMPLETE_ADMIN_TEXT : SETUP_INCOMPLETE_USER_TEXT', "SETUP_INCOMPLETE_ADMIN_TEXT", HTTP, "E_CONSOLE_USER,E_USER_NOLINK,E_RESP_USER,E_RUNS_USER"),
+    "responses-501": (GATEWAY, 'metadata: { source: "openai-responses", model } });', "sendJson(res, SETUP_INCOMPLETE_STATUS, {", "sendJson(res, 501, {", HTTP, "E_RESP"),
+    "rpc-not-implemented-code": (GATEWAY, "function rpcError(", "", "", HTTP, ""),  # replaced below
+    "rest-send-501": (GATEWAY, 'metadata: { source: "gateway-rest", threadId', "sendJson(res, SETUP_INCOMPLETE_STATUS, {", "sendJson(res, 501, {", HTTP, "E_REST"),
+    "rest-runs-501": (GATEWAY, 'metadata: { source: "gateway-app-engine", memoryScope } });', "sendJson(res, SETUP_INCOMPLETE_STATUS, {", "sendJson(res, 501, {", HTTP, "E_RUNS,E_RUNS_USER"),
+    # connectors (one shared path: every connector's reply goes through it)
+    "connector-silent": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");', "if (!answerEveryTrigger) return; replyText = noAnswer(\"no model provider is configured\");", CONN, ALL_CONNECTORS),
+    "connector-owner-gets-user-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");', 'replyText = setupIncompleteText("non_owner");', CONN, "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS,C_SYNAPSE"),
+    "connector-user-gets-admin-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");', 'replyText = setupIncompleteText("owner");', CONN, ALL_CONNECTORS),
+    # the doctor line
+    "doctor-warns": (CORE_DOCTOR, "isSetupIncomplete(config)", 'check(checks, "fail", "routing.mode", "No model configured"', 'check(checks, "warn", "routing.mode", "No model configured"', HTTP, "DOC_LINE,DOC_RC"),
+    "doctor-no-fix": (CORE_DOCTOR, "isSetupIncomplete(config)", "(or run \\`mindstone onboard\\`)", "", HTTP, "DOC_FIX"),
+}
+
+
+def locate_rpc():
+    """The RPC answer's code: the one SETUP_INCOMPLETE_CODE inside rpcError(...)."""
+    return (GATEWAY, "...rpcError(id, SETUP_INCOMPLETE_CODE", "SETUP_INCOMPLETE_CODE", '"not_implemented"', HTTP, "E_RPC")
+
+
+MUTANTS["rpc-not-implemented-code"] = locate_rpc()
+
+
+def restore(originals):
+    for rel in FILES:
+        shutil.copyfile(os.path.join(originals, rel.replace("/", "__")), os.path.join(ROOT, rel))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "list":
+        print("\n".join(MUTANTS))
+    elif cmd == "info":
+        _, _, _, _, smoke, tags = MUTANTS[sys.argv[2]]
+        print(smoke)
+        print(tags)
+    elif cmd == "apply":
+        name, originals = sys.argv[2], sys.argv[3]
+        rel, anchor, old, new, _, _ = MUTANTS[name]
+        restore(originals)
+        path = os.path.join(ROOT, rel)
+        text = open(path).read()
+        at = text.find(anchor)
+        if at < 0:
+            sys.exit(f"mutant {name}: its anchor is not in the build: {anchor!r}")
+        at_old = text.find(old, at)
+        if at_old < 0 or (len(old) > 0 and at_old - at > 3000):
+            sys.exit(f"mutant {name}: its text is not in the build near the anchor: {old!r}")
+        mutated = text[:at_old] + new + text[at_old + len(old):]
+        if mutated == text:
+            sys.exit(f"mutant {name}: the change is a no-op")
+        open(path, "w").write(mutated)
+        # Parse-sweep: a mutant that no longer parses dies by crash, which is not a kill.
+        check = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+        if check.returncode != 0:
+            sys.exit(f"mutant {name}: the mutated file does not parse, so it can't count as a kill:\n{check.stderr[:400]}")
+    elif cmd == "backup":
+        os.makedirs(sys.argv[2], exist_ok=True)
+        for rel in FILES:
+            shutil.copyfile(os.path.join(ROOT, rel), os.path.join(sys.argv[2], rel.replace("/", "__")))
+    elif cmd == "restore":
+        restore(sys.argv[2])
+    else:
+        sys.exit("usage: list | info NAME | backup DIR | apply NAME DIR | restore DIR")
+
+
+main()

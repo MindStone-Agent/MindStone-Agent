@@ -2073,7 +2073,7 @@ posted_json | grep -q "LATE-ANSWER" && fail "the aborted run's late answer was p
 stop_gateway
 echo "ok: a turn past turnTimeoutMs is aborted (only that run: another surface's run on the session finishes) and posts the fixed reply once; the late answer never posts"
 
-# No model provider configured: the mention still gets the fixed reply, with the reason logged.
+# No model or routing set up (#561): the mention still gets a reply, the setup line (a regular sender's: it never says where setup is), with the reason logged.
 ROUTING_JSON='{"mode":"placeholder","defaultAgentId":"default"}' write_config true 100 '["*"]'
 POLLING_BEFORE="$(grep -c "polling #general, #ops, #constructor" "${GATEWAY_LOG}" || true)"
 start_gateway
@@ -2082,12 +2082,13 @@ sleep 0.5
 BEFORE="$(posted_count)"
 NOPROV_ID="$(push '{"channel":"general","sender_handle":"alice","body":"@assistant Q-NO-PROVIDER"}')"
 wait_for_posted "$((BEFORE + 1))" 80
-[[ "$(last_post_field reply_to)" == "${NOPROV_ID}" && "$(last_post_field body)" == *"${NO_ANSWER}" ]] || fail "with no provider the mention did not get the no-answer reply: $(last_post_field body)"
-grep -q "ended without an answer (no model provider is configured)" "${GATEWAY_LOG}" || fail "the missing provider was not logged"
+[[ "$(last_post_field reply_to)" == "${NOPROV_ID}" && "$(last_post_field body)" == *"MindStone isn't set up yet. Ask your Admin to finish setup." ]] || fail "with no model set up the mention did not get the setup line: $(last_post_field body)"
+[[ "$(last_post_field body)" != *"settings"* ]] || fail "a regular sender was told where setup is: $(last_post_field body)"
+grep -q "was answered with the setup-incomplete line (no model or routing is set up)" "${GATEWAY_LOG}" || fail "the missing setup was not logged"
 stop_gateway
 kill "${tool_stub_pid}" >/dev/null 2>&1 || true
 echo "ok: a turn with no final text posts one fixed no-answer reply, never intermediate text"
-echo "ok: with no model provider configured a mention still gets the fixed reply, and the log says why"
+echo "ok: with no model or routing set up a mention still gets the setup line, and the log says why"
 
 # --- 8. Overlapping human-triggered runs in one thread both post -------------------
 # The connector on its own (no gateway), a slow first run and a quick follow-up

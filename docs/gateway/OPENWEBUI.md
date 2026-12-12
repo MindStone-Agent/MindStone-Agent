@@ -21,7 +21,7 @@ Implemented today:
 - Gateway auth modes: `none`, `token`, `password`
 - transcript persistence for the new turn only (the trailing user messages; resent history isn't stored again, and a request must end with a user message)
 - routed responses when `routing.mode` is configured for `mock`, `pi`, or `pi-session`
-- explicit `501 not_implemented` scaffold when no provider is configured
+- explicit `503 setup_incomplete` answer when no model or routing is set up
 - canonical default session continuity through `agent:default:main`
 
 Not validated or not implemented yet:
@@ -110,7 +110,7 @@ In OpenWebUI, use that token as the API key if it asks for one.
 
 ### Scaffold-only check
 
-With `routing.mode` unset or `placeholder`, `/v1/chat/completions` persists input and returns an explicit scaffold `501 not_implemented`. This is useful to prove auth, URL, and transcript persistence, but it will not produce a usable assistant answer in OpenWebUI.
+With `routing.mode` unset or `placeholder`, `/v1/chat/completions` persists input and returns an explicit `503` with error code `setup_incomplete` (and `x-should-retry: false`). This is useful to prove auth, URL, and transcript persistence, but it will not produce a usable assistant answer in OpenWebUI.
 
 ### Mock-routed check
 
@@ -193,7 +193,7 @@ Expected outcomes:
 
 | Routing mode | Expected response |
 | --- | --- |
-| placeholder/unset | `501 not_implemented`, with `mindstone.persisted: true` |
+| placeholder/unset | `503 setup_incomplete`, with `mindstone.persisted: true` |
 | mock | `200 chat.completion`, deterministic mock assistant text |
 | pi-session without live auth/model | expected failure/scaffold behavior; do not treat as validation |
 | pi-session with isolated live auth/model proven separately | candidate for later OpenWebUI validation |

@@ -67,7 +67,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_STATUS, setupIncompleteText } from "@mindstone-agent/core";
+import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AgentPathsError, USER_AGENT_TURNS_TEST_ENV, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
@@ -3044,8 +3044,10 @@ async function runConfiguredRouteUncounted(input: {
   const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config);
   if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   const agentPaths = store.paths;
+  // No model or routing set up (#561): the placeholder path. isSetupIncomplete names exactly the modes resolveProvider has no provider for.
+  if (isSetupIncomplete(input.config)) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
   const provider = resolveProvider(input.config, agentPaths);
-  if (!provider) return { routed: false, status: 501, body: undefined };
+  if (!provider) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
 
   let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
   const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
@@ -10953,10 +10955,12 @@ async function handleConnectorInbound(params: {
   } else {
     const routed = outcome.routed;
     if (!routed.routed) {
-      // No model provider is configured, so nothing ran.
-      recordFailure("an inbound message was not answered: no model provider is configured");
-      if (!answerEveryTrigger) return;
-      replyText = noAnswer("no model provider is configured");
+      // No model or routing is set up, so nothing ran (#561). Never silence, never a provider error: the sender
+      // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
+      recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
+      replyText = setupIncompleteText(ownerTurn ? "owner" : "non_owner");
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
+      recordSetupIncomplete({ sessionKey, agentId, audience: ownerTurn ? "owner" : "non_owner", source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
       // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.
