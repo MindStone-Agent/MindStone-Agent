@@ -21,6 +21,7 @@ import {
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
+  isSetupIncomplete,
 } from "@mindstone-agent/core";
 
 export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
@@ -350,8 +351,9 @@ export function onboardingSteps(config: MindStoneConfig | undefined): {
   steps: Record<"provider" | "persona" | "memory" | "identity" | "connectors", OnboardingStep>;
 } {
   const mode = config?.routing?.mode ?? "placeholder";
-  const provider: OnboardingStep = mode === "placeholder"
-    ? { done: false, detail: "no model provider chosen (routing.mode is placeholder)" }
+  // The same rule the gateway answers by (#561): placeholder, unset, or a value that isn't a routing mode.
+  const provider: OnboardingStep = isSetupIncomplete(config)
+    ? { done: false, detail: `no model provider chosen (routing.mode is ${mode})` }
     : { done: true, detail: `routing.mode ${mode}${config?.routing?.defaultModel ? `, model ${config.routing.defaultModel}` : ""}` };
   const agentIds = Object.keys(config?.agents ?? {});
   // The step is named for the persona chosen in setup (onboarding.profile), and

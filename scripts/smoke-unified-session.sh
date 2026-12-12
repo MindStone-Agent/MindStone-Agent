@@ -101,7 +101,7 @@ const rest = await request(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ agentId: "default", text: "rest default continuity" }),
   },
-  501,
+  503,
 );
 if (rest.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
 if (rest.entries?.[0]?.source?.substrate !== "gateway-rest") process.exit(1);
@@ -113,15 +113,15 @@ const rpc = await request(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ id: "rpc-1", method: "chat.send", params: { agentId: "default", message: "rpc default continuity" } }),
   },
-  200,
+  503,
 );
-if (rpc.result?.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
-if (rpc.result?.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
+if (rpc.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
+if (rpc.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
 
 const ws = await openSocket();
 const wsSent = await wsCall(ws, "ws-1", "chat.send", { agentId: "default", message: "ws default continuity" });
-if (wsSent.result?.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
-if (wsSent.result?.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
+if (wsSent.entries?.[0]?.sessionKey !== canonicalSessionKey) process.exit(1);
+if (wsSent.entries?.[0]?.source?.substrate !== "gateway-rpc") process.exit(1);
 ws.close();
 
 const openai = await request(
@@ -135,7 +135,7 @@ const openai = await request(
       messages: [{ role: "user", content: "openai default continuity" }],
     }),
   },
-  501,
+  503,
 );
 if (openai.mindstone?.sessionKey !== canonicalSessionKey) process.exit(1);
 if (openai.mindstone?.entries?.[0]?.source?.substrate !== "openai") process.exit(1);
@@ -152,7 +152,7 @@ const responses = await request(
       input: "responses default continuity",
     }),
   },
-  501,
+  503,
 );
 if (responses.mindstone?.sessionKey !== canonicalSessionKey) process.exit(1);
 if (responses.mindstone?.entries?.[0]?.source?.substrate !== "openai") process.exit(1);
@@ -212,7 +212,7 @@ const openAiChannels = history.entries.reduce((counts, entry) => {
 if ((openAiChannels["openai-chat-completions"] ?? 0) < 2) process.exit(1);
 if ((openAiChannels["openai-responses"] ?? 0) < 2) process.exit(1);
 
-const routingEvents = history.entries.filter((entry) => entry.metadata?.event === "routing_not_implemented");
+const routingEvents = history.entries.filter((entry) => entry.metadata?.event === "setup_incomplete");
 if (routingEvents.length !== 5) process.exit(1);
 NODE
 
