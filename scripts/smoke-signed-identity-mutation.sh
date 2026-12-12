@@ -123,12 +123,18 @@ run_mutant() {
   if [[ "${scope}" != "module" ]]; then
     grep -q "^ok 7 the bare token: the Admin agent answers" <<<"${out}" || { echo "ERROR ${id}: the gateway's control turn failed (a broken gateway, not a kill)" >&2; grep -E "^FAIL" <<<"${out}" | head -5 >&2; exit 1; }
   fi
-  if ! grep -Eq "^FAIL ${expected}" <<<"${out}"; then
-    echo "SURVIVED ${id}: the smoke failed, but not with the expected assertion /^FAIL ${expected}/" >&2
-    grep -E "^FAIL" <<<"${out}" | head -20 >&2
-    exit 1
-  fi
-  echo "killed ${id}: $(grep -Em1 "^FAIL ${expected}" <<<"${out}" | cut -c1-160)"
+  # Several assertions, joined with " && ", must each fail.
+  local pattern rest="${expected}"
+  while [[ -n "${rest}" ]]; do
+    pattern="${rest%% && *}"
+    if [[ "${rest}" == *" && "* ]]; then rest="${rest#* && }"; else rest=""; fi
+    if ! grep -Eq "^FAIL ${pattern}" <<<"${out}"; then
+      echo "SURVIVED ${id}: the smoke failed, but not with the expected assertion /^FAIL ${pattern}/" >&2
+      grep -E "^FAIL" <<<"${out}" | head -20 >&2
+      exit 1
+    fi
+  done
+  echo "killed ${id}: $(grep -Em1 "^FAIL ${expected%% && *}" <<<"${out}" | cut -c1-160)"
   killed=$((killed + 1))
   killed_ids+=("${id}")
   restore
@@ -172,7 +178,7 @@ run_mutant M13 "5 a chat signature on /admin/status: 403"
 mutate "${MODULE}" 'const key = input.keys.get(parsed.kid);' 'const key = input.keys.get(parsed.kid) ?? [...input.keys.values()][0];'
 run_mutant M17 "K1 a configured key's signature under an unknown key id refused" module
 mutate "${GATEWAY}" '/^gateway\.(auth|admin|consoleIdentity)(\.|$)/,' '/^gateway\.(auth|admin)(\.|$)/,'
-run_mutant M18 "9 an admin write removing the keys: 422"
+run_mutant M18 "9 an admin write adding a public key: 422 && 9 an admin write removing the keys: 422"
 mutate "${GATEWAY}" '  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {' '  if (false) {'
 run_mutant M19 "3 tampered model: 401"
 mutate "${MODULE}" '...FORWARDED_IDENTITY_HEADERS.map((name) => fields.headers[name]),' '...FORWARDED_IDENTITY_HEADERS.map((name) => (name === "x-mindstone-history" || name === "x-mindstone-parent-message-id" ? null : fields.headers[name])),'
