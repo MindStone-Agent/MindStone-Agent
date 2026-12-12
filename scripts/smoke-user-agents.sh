@@ -40,6 +40,12 @@ UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agents-units.XXXXXX"
 mkdir -p "${LOG_DIR}"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 120))"
+# Without MINDSTONE_SMOKE_PORT_BASE, refuse to start when something already listens on the default gateway port:
+# another smoke on the same default would take this one's requests, or this one would take its.
+if [[ -z "${MINDSTONE_SMOKE_PORT_BASE:-}" ]] && (exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}") 2>/dev/null; then
+  echo "FAIL: port ${GATEWAY_PORT} is already in use; set MINDSTONE_SMOKE_PORT_BASE to a free range" >&2
+  exit 1
+fi
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 
 cleanup() {
