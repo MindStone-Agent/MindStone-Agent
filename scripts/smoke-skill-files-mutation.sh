@@ -30,15 +30,42 @@ for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg
 
 # --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
 build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+SMOKE_PORT="$(( ${MINDSTONE_SMOKE_PORT_BASE:-19800} + 100 ))"
 run_smoke() {
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-skill-files.sh >"${WORK}/smoke.log" 2>&1) || return 1
   grep -q "^Skill files smoke test passed." "${WORK}/smoke.log"
+}
+# The run got to its end: the core checks printed their summary and every section ran.
+run_completed() {
+  grep -q "^skill files core checks: " "${WORK}/smoke.log" && grep -q "^Skill files smoke: every section ran.$" "${WORK}/smoke.log"
+}
+# A kill is the named check's own FAIL line (the name exactly), and not an exception reported under it.
+failed_by_name() {
+  python3 -c '
+import sys
+log, name = sys.argv[1], sys.argv[2]
+for line in open(log, errors="replace"):
+    line = line.rstrip("\n")
+    if line == "FAIL " + name or (line.startswith("FAIL " + name + ": ") and not line.startswith("FAIL " + name + ": threw")):
+        sys.exit(0)
+sys.exit(1)
+' "${WORK}/smoke.log" "$1"
+}
+# What a run may leave behind: its temporary folders, a gateway still listening on the smoke's port, and
+# anything new at the top of the copied tree.
+leftovers() {
+  { ls -d "${TMPDIR:-/tmp}"/mindstone-agent-skill-files-smoke.* 2>/dev/null || true; }
+  if curl -s -m 2 -o /dev/null "http://127.0.0.1:${SMOKE_PORT}/health"; then echo "a gateway still listening on ${SMOKE_PORT}"; fi
+  { ls -A "${WORK}/tree" | grep -vxF -f "${WORK}/tree-entries" || true; }
 }
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; grep -E '^FAIL' "${WORK}/smoke.log" | head -20; tail -10 "${WORK}/smoke.log"; exit 1; fi
 if grep -q '^FAIL' "${WORK}/smoke.log"; then echo "the unmutated copy printed a FAIL line:"; grep '^FAIL' "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes ($(grep -c '^PASS' "${WORK}/smoke.log") checks)"
+cp "${WORK}/smoke.log" "${WORK}/clean.log"
+ls -A "${WORK}/tree" >"${WORK}/tree-entries"
+BEFORE_LEFTOVERS="$(leftovers)"
 
 # Every check on a skill's files is in code.ts (#403); files-mirror.ts only says which skills the mirror gets.
 F=packages/mindstone-core/src/skills/code.ts
@@ -50,12 +77,21 @@ G=packages/mindstone-gateway/src/index.ts
 # {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<EOT || true
-the walk follows links|F2 a linked file is refused|${F}|  if (stat.isSymbolicLink()) return "is a link";\n|
 hard links allowed|F2 a hard-linked file is refused|${F}|  if (stat.isFile() && stat.nlink > 1) return "has another hard link";\n|
-FIFOs and devices allowed|F2 a FIFO is refused|${F}|  if (!stat.isFile() && !stat.isDirectory()) return "is not a regular file or a folder";\n|
-no device and inode match after open|F2 a file swapped after the walk is refused|${F}|    if (expect && (stat.dev !== expect.dev {PIPE}{PIPE} stat.ino !== expect.ino))|    if (expect && Math.random() < 0 && (stat.dev !== expect.dev {PIPE}{PIPE} stat.ino !== expect.ino))
-open follows a link (no O_NOFOLLOW)|F2 a file swapped for a link after the walk is refused|${F}|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NOFOLLOW {PIPE} O_NONBLOCK);|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NONBLOCK);
-a files folder that is a link is read|F2 a files folder that is a link is refused|${F}|    if (rootStat.isSymbolicLink()) return refuse("the files folder is a link");|
+an open can hang on a FIFO (no O_NONBLOCK)|F2 a FIFO swapped in after the walk doesn't hang the read|${F}|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NOFOLLOW {PIPE} O_NONBLOCK);|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NOFOLLOW);
+folders not checked again after the read|F2 a folder swapped for a link during the walk is not followed|${F}|      if (now.dev !== folder.dev {PIPE}{PIPE} now.ino !== folder.ino) return refuse(|      if (Math.random() < 0) return refuse(
+MAX_DIRS 256 to 2560|F2 more than 256 folders refused|${F}|  maxDirs: 256,|  maxDirs: 2560,
+no running total while reading|F2 the total is checked while reading|${F}|      if (total > SKILL_FILES_LIMITS.maxTotalBytes) return refuse(|      if (Math.random() < 0) return refuse(
+the pack check is case-sensitive|F2 a pack's FILES/ folder in any case is refused|${F}|files(\\/{PIPE}\$)/i.test(archivePath)|files(\\/{PIPE}\$)/.test(archivePath)
+install writes the files in place, not staged|F2 a failure part-way through an install leaves the installed skill as it was|${A}|    writeSkillFilesTree(staging, checked.entries);|    writeSkillFilesTree(installedDir, checked.entries);
+--from-dir skips the admin text checks|F2 --from-dir refuses hidden, direction and control characters|${F}|  if (parseSkillProposal(fields, limits)) return undefined;|  return undefined;
+the mirror trusts its caller's ids|F3 the mirror refuses a skill id that isn't one|${M}|    const idError = validateSkillId(id);\n    if (idError) {|    const idError = Math.random() < 0 ? validateSkillId(id) : undefined;\n    if (idError) {
+a mirror folder is made before it is placed|F3 a folder that would be inside the data directory isn't made|${M}|  if (before) return { ok: false, error: before };|
+a second files path in the pack-install code|F6 nothing outside the listed paths touches a skill's files folder|packages/mindstone-core/src/packs/lifecycle.ts|    const withinKb = kbMatch[1];|    const withinKb = kbMatch[1];\n    const skillCopy = join(dataDir, "skills", "pack-skill", "files"); void skillCopy;
+an aliased import of SKILL_FILES_DIRNAME|F6 nothing outside the listed paths touches a skill's files folder|${G}|import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";|import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";\nimport { SKILL_FILES_DIRNAME as SKILL_SUBDIR } from "@mindstone-agent/core";\nexport const skillSubdir = SKILL_SUBDIR;
+links, FIFOs and devices allowed in the walk|F2 a FIFO is refused|${F}|  if (!stat.isFile() && !stat.isDirectory()) return stat.isSymbolicLink() ? "is a link" : "is not a regular file or a folder";\n|
+no device and inode match after open|F2 a file swapped after the walk is refused|${F}|    if (expect && (stat.dev !== expect.dev {PIPE}{PIPE} stat.ino !== expect.ino)) return { ok: false, error:|    if (expect && Math.random() < 0 && (stat.dev !== expect.dev {PIPE}{PIPE} stat.ino !== expect.ino)) return { ok: false, error:
+open follows a link (no O_NOFOLLOW)|F2 a SKILL.md that is a link is refused|${F}|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NOFOLLOW {PIPE} O_NONBLOCK);|fd = openSync(path, fsConstants.O_RDONLY {PIPE} O_NONBLOCK);
 the path-part pattern loosened|F2 ../ escape refused|${F}|const SKILL_FILE_PART = /^[A-Za-z0-9_](?:[A-Za-z0-9._+-]{0,98}[A-Za-z0-9_+-])?\$/;|const SKILL_FILE_PART = /^[^/]+\$/;
 the reserved names allowed|F2 files/SKILL.md refused|${F}|  if (parts.length === 1 && RESERVED_TOP_LEVEL.has(path.toLowerCase())) return|  if (Math.random() < 0 && parts.length === 1 && RESERVED_TOP_LEVEL.has(path.toLowerCase())) return
 case clashes allowed|F2 A.md and a.md refused|${F}|    if (other !== undefined) return { error:|    if (false && other !== undefined) return { error:
@@ -64,7 +100,7 @@ MAX_FILES 200 to 2000|F2 201 files refused|${F}|  maxFiles: 200,|  maxFiles: 200
 MAX_FILE_BYTES plus 1 MiB|F2 a 2 MiB + 1 file refused|${F}|  maxFileBytes: 2 * 1024 * 1024,|  maxFileBytes: 3 * 1024 * 1024,
 MAX_TOTAL_BYTES doubled|F2 8 MiB + 1 total refused|${F}|  maxTotalBytes: 8 * 1024 * 1024,|  maxTotalBytes: 16 * 1024 * 1024,
 MAX_DEPTH 8 to 16|F2 depth 9 refused|${F}|  maxDepth: 8,|  maxDepth: 16,
-the limits tightened by one|F1 edge controls accepted|${F}|  maxFiles: 200,|  maxFiles: 199,
+the limits tightened by one|F1 edge controls accepted: 200 files|${F}|  maxFiles: 200,|  maxFiles: 199,
 the writer trusts its caller|F2 writer refuses an unchecked path|${F}|    if (pathError) throw new SkillFilesError(pathError, "invalid_files", typeof entry.path === "string" ? entry.path : undefined);\n|
 no sha256 check against the manifest|F2 a draft changed after build is refused|${F}|    if (want.has(path) && want.get(path) !== sha256) return|    if (false && want.has(path) && want.get(path) !== sha256) return
 no path-set check against the manifest|F2 a file added to the draft is refused|${F}|  if (extra.length > 0 {PIPE}{PIPE} missing.length > 0) {|  if (false) {
@@ -82,15 +118,14 @@ the mirror keeps what it doesn't publish|F3 uninstall removes the mirror|${M}|  
 the mirror ignores the disabled list|F3 a disabled skill's files are withdrawn|${W}|  for (const summary of active.skills) {|  for (const summary of [...active.skills, ...active.disabled.map((id) => ({ id }))]) {
 the mirror follows links (stat, not lstat)|F3 a link named as a skill id is replaced, its target untouched|${M}|    return lstatSync(path).isDirectory();|    return lstatSync(realpathSync(path)).isDirectory();
 the mirror manages an unmarked folder|F3 an unmarked folder is not managed|${M}|  if (!markerStat?.isFile()) return {|  if (false && !markerStat?.isFile()) return {
-the mirror may sit in the data directory|F3 a folder inside the data directory is not managed|${M}|    if (within(root, protectedDir)) return|    if (false && within(root, protectedDir)) return
-the mirror may hold the data directory|F3 a folder holding the data directory is not managed|${M}|    if (within(protectedDir, root)) return|    if (false && within(protectedDir, root)) return
+the mirror may sit in the data directory|F3 a folder inside the data directory is not managed|${M}|      if (within(root, protectedDir)) return|      if (false && within(root, protectedDir)) return
+the mirror may hold the data directory|F3 a folder holding the data directory is not managed|${M}|      if (within(protectedDir, root)) return|      if (false && within(protectedDir, root)) return
 a pass doesn't check the folder again|F3 a pass over a folder that has become the skills directory deletes nothing|${M}|  const rootCheck = checkSkillFilesMirrorRoot(input.mirrorDir, { dataDir: input.dataDir, skillsDir: input.skillsDir });|  const rootCheck = { ok: true, root: realpathSync(input.mirrorDir) } as SkillFilesMirrorRootCheck;
 doctor passes a folder the gateway won't manage|F3 doctor fails on a folder the gateway won't manage|packages/mindstone-core/src/doctor/doctor.ts|        root.ok ? "pass" : "fail",|        "pass",
 doctor quiet with no skill-files folder|F3 doctor warns with no skill-files folder|packages/mindstone-core/src/doctor/doctor.ts|    if (!mirror) {|    if (Math.random() < 0) {
 doctor quiet with the sandbox off|F3 doctor warns with the sandbox off|packages/mindstone-core/src/doctor/doctor.ts|    } else if (config?.sandbox?.enabled !== true) {|    } else if (Math.random() < 0) {
 the 12 MiB cap lifted|F4 12 MiB + 1 upload gets 413|${G}|    raw = await readBodyCapped(req, SKILL_FILES_LIMITS.maxRequestBytes);|    raw = await readBodyCapped(req, Infinity);
 256 KB without files lifted|F4 a 300 KB body without files still gets 400|${G}|  if (record.files === undefined && raw.byteLength > 256 * 1024) {|  if (false) {
-the admin instructions limit not applied|F4 an admin draft takes 64,000 characters of instructions|${G}|parseSkillProposal(body, { instructionsMax: SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX })|parseSkillProposal(body)
 install doesn't sync the mirror|F4 install fills the mirror before the answer|${G}|      // Its files reach the sandbox's /skills before the answer does.\n      syncSkillFilesNow();|      // (mutant)
 disable doesn't sync the mirror|F4 disable withdraws the files from the mirror|${G}|      // A disabled skill's files leave the sandbox's /skills; enabled, they come back (#403).\n      syncSkillFilesNow();|      // (mutant)
 uninstall doesn't sync the mirror|F4 DELETE removes the skill and its mirror|${G}|      // Its files leave the sandbox's /skills too (#403).\n      syncSkillFilesNow();|      // (mutant)
@@ -113,12 +148,16 @@ skill_load points at an unpublished copy|F5 not published: no path given|package
 EOT
 
 killed=0
+matched=0
 survived=()
 broken=()
 while IFS='|' read -r name expect file find replace; do
   [[ -n "${name}" ]] || continue
   # MUTANT_ONLY=<text>: only the mutants whose name contains it (to re-check one after a fix).
   [[ -z "${MUTANT_ONLY:-}" || "${name}" == *"${MUTANT_ONLY}"* ]] || continue
+  matched=$((matched + 1))
+  # The check named must exist, exactly, in the clean run: a mutant can't be killed by a name that isn't one.
+  if ! grep -qxF "PASS ${expect}" "${WORK}/clean.log"; then broken+=("${name} (no check is named exactly: ${expect})"); continue; fi
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
@@ -133,14 +172,23 @@ PY
   if run_smoke; then
     survived+=("${name}")
     echo "SURVIVED: ${name}"
-  elif grep -qF "FAIL ${expect}" "${WORK}/smoke.log"; then
+  elif ! run_completed; then
+    survived+=("${name} (the smoke didn't run to its end, so nothing counts as a kill)")
+    echo "NOT KILLED (incomplete run): ${name}: $(tail -3 "${WORK}/smoke.log" | tr '\n' ' ' | cut -c1-200)"
+  elif failed_by_name "${expect}"; then
     killed=$((killed + 1))
     echo "killed: ${name} [FAIL ${expect}]"
   else
     survived+=("${name} (the smoke failed, but not on: ${expect})")
     echo "NOT KILLED BY NAME: ${name}: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)"
   fi
+  now_left="$(leftovers)"
+  if [[ "${now_left}" != "${BEFORE_LEFTOVERS}" ]]; then
+    broken+=("${name} (left something behind: $(comm -13 <(printf '%s\n' "${BEFORE_LEFTOVERS}" | sort) <(printf '%s\n' "${now_left}" | sort) | tr '\n' ' '))")
+    echo "LEFT BEHIND: ${name}"
+  fi
 done <<<"${MUTANTS}"
+if [[ "${matched}" -eq 0 ]]; then echo "no mutant matched${MUTANT_ONLY:+ MUTANT_ONLY=${MUTANT_ONLY}}"; exit 1; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi

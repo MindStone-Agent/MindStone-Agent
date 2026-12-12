@@ -27,6 +27,8 @@ const ROOT = process.env.PROJECT_ROOT;
 const RUNTIME = process.env.RUNTIME;
 const SKILLS = process.env.SKILLS;
 const core = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
+// F6 reads the packages' sources with the TypeScript parser (a dependency already).
+const ts = (await import(join(ROOT, "node_modules/typescript/lib/typescript.js"))).default;
 const WORK = mkdtempSync(join(RUNTIME, "work-"));
 
 let failed = 0;
@@ -383,6 +385,97 @@ attempt("F2 a malformed manifest fails the load", () => {
   }
 }
 
+// ---------------------------------------------------------------- F2: links, folders, FIFOs and failures, by behaviour
+attempt("F2 behaviour", () => {
+  const outside = join(WORK, "outside-tree");
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, "x.md"), "OUTSIDE-MARK");
+  writeFileSync(join(outside, "SKILL.md"), "# OUTSIDE-SKILL-MARK\n");
+  // A folder replaced by a link after it was opened, before it is listed: never read through.
+  const swapDir = fixture("swap-folder", { "refs/x.md": "INSIDE-MARK", "top.md": "TOP" });
+  let r = core.readSkillFilesDir(swapDir, { hooks: { afterOpenDir: (folder) => {
+    if (folder.path !== "refs") return;
+    renameSync(folder.full, `${folder.full}.moved`);
+    symlinkSync(outside, folder.full);
+  } } });
+  const leaked = r.ok && r.entries.some((e) => e.bytes.toString().includes("OUTSIDE-MARK"));
+  check("F2 a folder swapped for a link during the walk is not followed", !r.ok && !leaked && /changed while it was read/.test(r.error), JSON.stringify(r).slice(0, 300));
+  // The same through the CLI's --from-dir (no manifest to compare against).
+  const src = fixture("swap-folder-src", { "SKILL.md": "# Swap\n", "skill.json": JSON.stringify({ label: "Swap", description: "Swap" }), "refs/x.md": "INSIDE-MARK" });
+  const viaSource = core.readSkillSourceDir(src, { overrides: { id: "swap-src" }, hooks: { afterOpenDir: (folder) => {
+    if (folder.path !== "refs") return;
+    renameSync(folder.full, `${folder.full}.moved`);
+    symlinkSync(outside, folder.full);
+  } } });
+  check("F2 --from-dir: a folder swapped for a link during the walk is not followed", !viaSource.ok && !JSON.stringify(viaSource).includes("OUTSIDE-MARK"), JSON.stringify(viaSource).slice(0, 300));
+  // SKILL.md that is a link: refused, its target never read.
+  const linkMd = fixture("link-skillmd", { "skill.json": JSON.stringify({ label: "Link", description: "Link" }), "files/a.md": "A" });
+  symlinkSync(join(outside, "SKILL.md"), join(linkMd, "SKILL.md"));
+  const lr = cli(["skill", "build", "--from-dir", linkMd, "--id", "link-skillmd"]);
+  check("F2 a SKILL.md that is a link is refused", lr.status !== 0 && !existsSync(draftDir(SKILLS, "link-skillmd")) && lr.out.includes("SKILL.md is a link") && !lr.out.includes("OUTSIDE-SKILL-MARK"), lr.out.trim().split("\n").slice(-1)[0]);
+  const direct = core.readRegularFileNoFollow(join(linkMd, "SKILL.md"), 1024, "SKILL.md");
+  check("F2 the no-follow reader returns nothing for a link", !direct.ok && !JSON.stringify(direct).includes("OUTSIDE-SKILL-MARK"), JSON.stringify(direct));
+  // A files folder that is a link: refused, and nothing of its target is copied.
+  const linkFiles = fixture("link-files-behaviour", { "SKILL.md": "# L\n", "skill.json": JSON.stringify({ label: "L", description: "L" }) });
+  symlinkSync(outside, join(linkFiles, "files"));
+  const lf = core.readSkillSourceDir(linkFiles, { overrides: { id: "link-files-behaviour" } });
+  check("F2 a files folder that is a link is never read", !lf.ok && !JSON.stringify(lf).includes("OUTSIDE-MARK"), JSON.stringify(lf).slice(0, 200));
+  // 256 folders at most (the files folder counts as one).
+  const flat = (n) => {
+    const dir = join(WORK, `folders-${n}`);
+    rmSync(dir, { recursive: true, force: true });
+    for (let i = 0; i < n; i += 1) mkdirSync(join(dir, `d${i}`), { recursive: true });
+    return dir;
+  };
+  check("F1 edge controls accepted: 256 folders", core.readSkillFilesDir(flat(255)).ok);
+  const tooMany = core.readSkillFilesDir(flat(256));
+  check("F2 more than 256 folders refused", !tooMany.ok && /at most 256 folders/.test(tooMany.error), JSON.stringify(tooMany).slice(0, 200));
+  // A FIFO swapped in after the walk must not hang the read (run apart, with a deadline).
+  const fifoDir = fixture("fifo-swap", { "a.md": "A" });
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { spawnSync } from "node:child_process";
+    import { rmSync } from "node:fs";
+    const core = await import(${JSON.stringify(join(ROOT, "packages/mindstone-core/dist/index.js"))});
+    const r = core.readSkillFilesDir(${JSON.stringify(fifoDir)}, { hooks: { afterWalk: (walked) => { rmSync(walked[0].full); spawnSync("mkfifo", [walked[0].full]); } } });
+    console.log(JSON.stringify({ ok: r.ok, error: r.error }));
+  `], { encoding: "utf8", timeout: 10_000 });
+  const fifoOut = (probe.stdout ?? "").trim();
+  check("F2 a FIFO swapped in after the walk doesn't hang the read", probe.error?.code !== "ETIMEDOUT" && probe.status === 0 && /"ok":false/.test(fifoOut), probe.error?.code === "ETIMEDOUT" ? "the read hung (killed after 10 s)" : `${probe.status} ${fifoOut} ${probe.stderr}`);
+  // The pack check matches a files folder in any case.
+  check("F2 a pack's FILES/ folder in any case is refused", Boolean(core.packSkillFileProblem("skills/pack-skill/FILES/x.md", Buffer.from("x"))) && Boolean(core.packSkillFileProblem("skills/pack-skill/Files", Buffer.from(""))) && !core.packSkillFileProblem("skills/pack-skill/SKILL.md", Buffer.from("# x")));
+  // The total is checked while reading: refused before checkSkillFileSet sees the set.
+  const big = fixture("total-while-reading", Object.fromEntries([0, 1, 2, 3, 4].map((i) => [`p${i}.bin`, Buffer.alloc(2 * MiB)])));
+  const tr = core.readSkillFilesDir(big);
+  check("F2 the total is checked while reading", !tr.ok && /hold at most \d+ bytes in all$/.test(tr.error), JSON.stringify(tr).slice(0, 200));
+  // An install that fails part-way leaves the installed skill as it was, files and all.
+  const iskills = join(WORK, "atomic-skills");
+  core.writeInstalledMindStoneSkill(iskills, { id: "atomic", label: "Atomic", description: "Atomic" }, "# V1", { files: [entry("a.md", "OLD-A")] });
+  const before = readFileSync(join(iskills, "atomic/skill.json"), "utf8");
+  let threw = false;
+  try {
+    core.writeInstalledMindStoneSkill(iskills, { id: "atomic", label: "Atomic", description: "Atomic" }, "# V2", { files: [entry("b.md", "NEW-B")], hooks: { beforeSwap: () => { throw new Error("injected failure"); } } });
+  } catch (error) {
+    threw = /injected failure/.test(String(error?.message));
+  }
+  const intact = existsSync(join(iskills, "atomic/files/a.md")) && readFileSync(join(iskills, "atomic/files/a.md"), "utf8") === "OLD-A" && !existsSync(join(iskills, "atomic/files/b.md")) && readFileSync(join(iskills, "atomic/skill.json"), "utf8") === before && readFileSync(join(iskills, "atomic/SKILL.md"), "utf8").startsWith("# V1");
+  const leftovers = readdirSync(iskills).filter((n) => n.startsWith("."));
+  check("F2 a failure part-way through an install leaves the installed skill as it was", threw && intact && leftovers.length === 0, `the injected failure was raised: ${threw}; installed skill intact: ${intact}; leftovers: ${leftovers.join(",") || "none"}`);
+  core.writeInstalledMindStoneSkill(iskills, { id: "atomic", label: "Atomic", description: "Atomic" }, "# V3", { files: [entry("b.md", "NEW-B")] });
+  check("F2 control: the same install without the failure replaces it", readFileSync(join(iskills, "atomic/files/b.md"), "utf8") === "NEW-B" && !existsSync(join(iskills, "atomic/files/a.md")) && readdirSync(iskills).filter((n) => n.startsWith(".")).length === 0);
+  // --from-dir gets the admin API's text checks.
+  const textBase = { "files/a.md": "A" };
+  const rtl = fixture("text-rtl", { ...textBase, "SKILL.md": "# ok\n", "skill.json": JSON.stringify({ label: "Safe‮evil", description: "d" }) });
+  const zw = fixture("text-zw", { ...textBase, "SKILL.md": "# ok\nhidden​word\n", "skill.json": JSON.stringify({ label: "L", description: "d" }) });
+  const nl = fixture("text-nl", { ...textBase, "SKILL.md": "# ok\n", "skill.json": JSON.stringify({ label: "L", description: "d" }) });
+  const a = cli(["skill", "build", "--from-dir", rtl, "--id", "text-rtl"]);
+  const b = cli(["skill", "build", "--from-dir", zw, "--id", "text-zw"]);
+  const c = cli(["skill", "build", "--from-dir", nl, "--id", "text-nl", "--description", "two\nlines"]);
+  const fine = cli(["skill", "build", "--from-dir", nl, "--id", "text-ok"]);
+  check("F2 --from-dir refuses hidden, direction and control characters", a.status !== 0 && /label isn't allowed/.test(a.out) && b.status !== 0 && /SKILL\.md isn't allowed/.test(b.out) && c.status !== 0 && /description isn't allowed/.test(c.out) && !existsSync(draftDir(SKILLS, "text-rtl")) && !existsSync(draftDir(SKILLS, "text-zw")) && !existsSync(draftDir(SKILLS, "text-nl")), [a.out, b.out, c.out].map((o) => o.trim().split("\n").slice(-1)[0]).join(" / "));
+  check("F2 control: the same folder with clean text builds", fine.status === 0 && existsSync(draftDir(SKILLS, "text-ok")), fine.out);
+  rmSync(draftDir(SKILLS, "text-ok"), { recursive: true, force: true });
+});
+
 // ---------------------------------------------------------------- F3: the mirror
 attempt("F3 mirror", () => {
   const dataDir = join(WORK, "m-data");
@@ -455,6 +548,21 @@ attempt("F3 mirror", () => {
   core.uninstallMindStoneSkill(skills, "mirror-one");
   state = core.reconcileSkillFilesMirror({ mirrorDir: mirror, skillsDir: skills, dataDir, published: state.published, log });
   check("F3 uninstall removes the mirror", !existsSync(join(mirror, "mirror-one")) && !state.published.has("mirror-one"));
+  // The mirror checks the ids it is given (#396 adds callers): only a skill id names a folder there.
+  const outsideIds = join(WORK, "m-ids");
+  mkdirSync(outsideIds, { recursive: true });
+  writeFileSync(join(outsideIds, core.SKILL_FILES_MIRROR_MARKER), "marker");
+  const goodSkill = join(skills, "id-check");
+  core.writeInstalledMindStoneSkill(skills, { id: "id-check", label: "i", description: "i" }, "# i", { files: [entry("a.md", "A")] });
+  const manifestI = core.loadMindStoneSkillArtifact(skills, "id-check", "installed").skill.artifact.files;
+  const wanted = new Map([["../escaped", { dir: goodSkill, manifest: manifestI, fingerprint: "f" }], [".hidden", { dir: goodSkill, manifest: manifestI, fingerprint: "f" }], ["id-check", { dir: goodSkill, manifest: manifestI, fingerprint: "f" }]]);
+  const idPass = core.syncSkillFilesMirror({ mirrorDir: outsideIds, skillsDir: skills, dataDir, wanted, published: new Map(), log });
+  check("F3 the mirror refuses a skill id that isn't one", !existsSync(join(WORK, "escaped")) && !existsSync(join(outsideIds, ".hidden")) && existsSync(join(outsideIds, "id-check/a.md")) && idPass.refused.filter((x) => x.id === "../escaped" || x.id === ".hidden").length === 2, JSON.stringify(idPass.refused));
+  core.uninstallMindStoneSkill(skills, "id-check");
+  // A folder that would be inside the data directory is refused before anything is made.
+  const wouldBe = join(dataDir, "not-made", "mirror");
+  const wb = core.checkSkillFilesMirrorRoot(wouldBe, { dataDir, skillsDir: skills, create: true });
+  check("F3 a folder that would be inside the data directory isn't made", !wb.ok && !existsSync(join(dataDir, "not-made")), JSON.stringify(wb));
   // Folders the gateway must not manage: nothing in them is touched.
   const unmarked = join(WORK, "m-unmarked");
   mkdirSync(unmarked, { recursive: true });
@@ -641,45 +749,64 @@ attempt("F6", () => {
   const sources = [];
   const walk = (dir) => { for (const e of readdirSync(join(ROOT, dir), { withFileTypes: true })) { const p = `${dir}/${e.name}`; if (e.isDirectory()) walk(p); else if (p.endsWith(".ts") && !p.endsWith(".d.ts")) sources.push(p); } };
   for (const pkg of ["mindstone-core", "mindstone-gateway", "mindstone-cli", "mindstone-pi-adapter"]) walk(`packages/${pkg}/src`);
-  const inRegion = (file, index) => regions.some((r) => r.file === file && index >= r.from && index < r.to);
-  // Deny by default. Every "files" path segment in the packages' code, bounded by a quote, a backtick or a
-  // slash ("files", "/files", "x/files/y", `${dir}/files`, "files/"), is a path to a "files" folder whatever
-  // builds it (join, resolve under any alias, path.posix.join, a template, concatenation, a constant). Outside
-  // code.ts and the listed paths above, each one fails F6 unless an entry below allows it: the file, a short
-  // code fragment on that line (not a line number, so unrelated edits don't break it) and the reason it is
-  // not a skill's files folder. A new "files" path that isn't a skill's needs an entry with its reason here.
+  // Deny by default, read with the TypeScript parser (so no comment or string can hide code from it, and
+  // none is mistaken for code). Outside code.ts, each of these fails F6 unless an F6_ALLOW entry allows its
+  // line (the file, a short code fragment from the line, not a line number, and the reason):
+  // - a "files" path segment in any string or template text ("files", "/files", "x/files/y", `${dir}/files`,
+  //   "files/"), whatever builds the path: join, resolve under any alias, path.posix.join, a template,
+  //   concatenation, a constant;
+  // - a use of code.ts's internals that name or read the files folder (SKILL_FILES_DIRNAME,
+  //   readRegularFileNoFollow, writeSkillFileEntriesInto), or a string naming one;
+  // - and, with no exception, a renamed import or export of any code.ts internal, or a namespace import of
+  //   code.ts itself (an alias would hide every later use).
   const F6_ALLOW = [
     ["packages/mindstone-gateway/src/file-store.ts", 'join(dataDir, "files")', "the gateway's own file store for share_file (#219), <dataDir>/files, not skill files"],
     ["packages/mindstone-gateway/src/file-store.ts", "`/api/mindstone/files/${meta.id}/${name}`", "the Console's download URL for a stored file (#219), not a disk path"],
     ["packages/mindstone-gateway/src/admin-api.ts", "const REFERENCE_SUFFIXES = [", "a config key suffix that marks a value as a reference (secrets redaction), not a path"],
+    [`${CORE}/skills/artifacts.ts`, "readSkillFilesDir(join(previous.skill.dir, SKILL_FILES_DIRNAME), { expect:", "the draft build's carry-forward, read through code.ts against the previous skill's manifest"],
+    [`${CORE}/skills/artifacts.ts`, "readSkillFilesDir(join(draftsDir, skillId, SKILL_FILES_DIRNAME), { expect:", "install from a draft, read through code.ts against the draft's manifest"],
+    ["packages/mindstone-cli/src/index.ts", 'if (subcommand === "files") {', "the CLI subcommand's name, `mindstone skill files`, not a path"],
+    ["packages/mindstone-cli/src/index.ts", 'in ${loaded.skill.dir}/files` : ""', "`skill files` prints where a skill's files are (printed, not read)"],
   ];
-  const FILES_SEGMENT = /[`"'/]files[`"'/]/g;
-  // Comments blanked out (same length, so positions hold), so a comment never counts and never hides code.
-  const withoutComments = (text) => text
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
-    .replace(/(^|[^:"'`\\])\/\/[^\n]*/g, (m, lead) => lead + " ".repeat(m.length - lead.length));
+  const INTERNALS = new Set(["SKILL_FILES_DIRNAME", "SKILL_FILES_LIMITS", "SKILL_FILES_MIRROR_MARKER", "readRegularFileNoFollow", "writeSkillFileEntriesInto", "copySkillForSandbox", "syncSkillFilesMirror", "readSkillFilesDir", "checkSkillFileSet", "decodeSkillFilesUpload", "validateSkillFilePath", "parseSkillFilesManifest", "installedSkillHasFiles", "packSkillFileProblem", "readSkillSourceDir", "skillFilesFingerprint", "checkSkillFilesMirrorRoot", "writeSkillFilesTree"]);
+  const FOLDER_NAMERS = new Set(["SKILL_FILES_DIRNAME", "readRegularFileNoFollow", "writeSkillFileEntriesInto"]);
   const allowUsed = new Set();
-  /** The "files" paths in one source file that nothing allows: outside code.ts, the listed paths and F6_ALLOW. */
+  /** What F6 refuses in one source file: [file:line: code, why]. */
   const unlistedFilesPaths = (file, raw) => {
-    const text = withoutComments(raw);
+    const sf = ts.createSourceFile(file, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     const rawLines = raw.split("\n");
     const out = [];
-    const lineOf = (index) => text.slice(0, index).split("\n").length;
-    const report = (index) => {
-      const line = lineOf(index);
-      const lineText = rawLines[line - 1];
-      const allowed = F6_ALLOW.findIndex(([f, fragment]) => f === file && lineText.includes(fragment));
-      if (allowed !== -1) { allowUsed.add(allowed); return; }
-      const where = `${file}:${line}: ${lineText.trim().slice(0, 110)}`;
+    const report = (node, why, allowable = true) => {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      const lineText = rawLines[line - 1] ?? "";
+      if (allowable) {
+        const allowed = F6_ALLOW.findIndex(([f, fragment]) => f === file && lineText.includes(fragment));
+        if (allowed !== -1) { allowUsed.add(allowed); return; }
+      }
+      const where = `${file}:${line}: ${lineText.trim().slice(0, 110)} (${why})`;
       if (!out.includes(where)) out.push(where);
     };
-    for (const pattern of [/SKILL_FILES_DIRNAME/g, /skillFilesDirOf\(/g]) {
-      for (const m of text.matchAll(pattern)) {
-        if (/^\s*(import\b|[A-Za-z_]+,?\s*$)/.test(text.split("\n")[lineOf(m.index) - 1])) continue; // an import
-        if (!inRegion(file, m.index)) report(m.index);
+    const isFilesSegment = (text) => /(^|\/)files(\/|$)/.test(text);
+    const visit = (node) => {
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+        const parent = node.parent;
+        const moduleName = parent && (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent)) && parent.moduleSpecifier === node;
+        if (!moduleName && isFilesSegment(node.text)) report(node, 'a path to a "files" folder');
+        if (!moduleName && FOLDER_NAMERS.has(node.text)) report(node, `a string naming ${node.text}`);
+      } else if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
+        const original = (node.propertyName ?? node.name).text;
+        if (INTERNALS.has(original) && node.propertyName && node.propertyName.text !== node.name.text) report(node, `${original} imported or exported under another name`, false);
+        return; // a plain import of a name is not a use of it
+      } else if (ts.isNamespaceImport(node)) {
+        const declaration = node.parent?.parent;
+        const from = declaration && ts.isImportDeclaration(declaration) && ts.isStringLiteral(declaration.moduleSpecifier) ? declaration.moduleSpecifier.text : "";
+        if (/(^|\/)skills\/code(\.js)?$|^\.\/code(\.js)?$/.test(from)) report(node, "a namespace import of code.ts", false);
+      } else if (ts.isIdentifier(node) && FOLDER_NAMERS.has(node.text)) {
+        report(node, `a use of ${node.text}`);
       }
-    }
-    for (const m of text.matchAll(FILES_SEGMENT)) if (!inRegion(file, m.index)) report(m.index);
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
     return out;
   };
   const strays = [];
@@ -687,14 +814,17 @@ attempt("F6", () => {
     if (file.endsWith("/skills/code.ts")) continue;
     strays.push(...unlistedFilesPaths(file, read(file)));
   }
-  const howToFix = "if this is a skill's files, call packages/mindstone-core/src/skills/code.ts (and list the path in F6's PATHS); if it is not a skill's files folder, add an F6_ALLOW entry in scripts/smoke-skill-files-core.mjs (file, a code fragment from the line, and the reason)";
-  check("F6 nothing outside the listed paths touches a skill's files folder", strays.length === 0, `${strays.length} unlisted "files" path(s): ${strays.join(" | ")}`);
+  const howToFix = "if this is a skill's files, call packages/mindstone-core/src/skills/code.ts (and list the path in F6's PATHS); if it is not a skill's files folder, add an F6_ALLOW entry in scripts/smoke-skill-files-core.mjs (file, a code fragment from the line, and the reason); never import code.ts's internals under another name";
+  check("F6 nothing outside the listed paths touches a skill's files folder", strays.length === 0, `${strays.length} unlisted: ${strays.join(" | ")}`);
   if (strays.length > 0) console.log(`  ${howToFix}`);
   const stale = F6_ALLOW.filter((_, i) => !allowUsed.has(i)).map(([f, fragment]) => `${f}: ${fragment}`);
   check("F6 every allow-list entry still matches code", stale.length === 0, `stale entries widen the allow-list for nothing; remove them: ${stale.join(" | ")}`);
-  // Control: a new, unlisted "files" path that has nothing to do with skills still fails (the intended friction).
-  const control = unlistedFilesPaths("packages/mindstone-gateway/src/control-uploads.ts", 'import { readdirSync } from "node:fs";\nimport { join } from "node:path";\nexport function listUploads(dir: string): string[] {\n  return readdirSync(join(dir, "files"));\n}\n');
-  check("F6 control: a new non-skill \"files\" path fails until it has an allow-list entry", control.length === 1 && control[0].startsWith("packages/mindstone-gateway/src/control-uploads.ts:4:"), JSON.stringify(control));
+  // Controls: a new, unlisted "files" path that has nothing to do with skills still fails (the intended
+  // friction); a comment opener inside a string hides nothing; an alias fails.
+  const control = unlistedFilesPaths("packages/mindstone-gateway/src/control-uploads.ts", 'import { readdirSync } from "node:fs";\nimport { join } from "node:path";\nconst glob = "/*";\nexport function listUploads(dir: string): string[] {\n  return readdirSync(join(dir, "files"));\n}\n');
+  check("F6 control: a new non-skill \"files\" path fails until it has an allow-list entry", control.length === 1 && control[0].startsWith("packages/mindstone-gateway/src/control-uploads.ts:5:"), JSON.stringify(control));
+  const alias = unlistedFilesPaths("packages/mindstone-gateway/src/control-alias.ts", 'import { SKILL_FILES_DIRNAME as D } from "@mindstone-agent/core";\nexport const where = (dir: string) => dir + "/" + D;\n');
+  check("F6 control: a renamed import of a code.ts internal fails", alias.length === 1 && /imported or exported under another name/.test(alias[0]), JSON.stringify(alias));
   const ruleTokens = [/isSymbolicLink\(/, /\.nlink\b/, /O_NOFOLLOW/, /opendirSync\(/, /copyFileSync\(/, /cpSync\(/, /createReadStream\(/, /fstatSync\(/, /createHash\(/, /SKILL_FILES_LIMITS\.max(?!RequestBytes)/];
   const skillModules = [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/files-mirror.ts`, `${CORE}/skills/load-tool.ts`, `${CORE}/skills/prompt.ts`, "packages/mindstone-gateway/src/skill-files-sync.ts", "packages/mindstone-gateway/src/skill-tool.ts"];
   const copies = [];

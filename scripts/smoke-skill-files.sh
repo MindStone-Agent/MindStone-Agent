@@ -14,7 +14,7 @@
 #     with base64 files, install fills the mirror before the answer, the list and the manifest, carry
 #     forward and files: [], the 12 MiB cap (413, declared and chunked), 256 KB without files, bad base64
 #     and sha256, a tampered draft (422), disable and enable, uninstall, a chat proposal over a skill with
-#     files (409 skill_has_files), 64,000 characters of instructions, and no host path anywhere.
+#     files (409 skill_has_files), and no host path anywhere.
 # Binds gateway port base+100; serialize per smoke protocol. Synthetic strings only.
 # SMOKE_SKIP_BUILD=1 skips the build (the mutation script builds each mutant itself).
 set -euo pipefail
@@ -99,6 +99,7 @@ if [[ "${code}" == 200 && "$(json_field skill.files)" == "[{\"path\":\"reference
 grep -q '"action":"skill_drafted","skill":"api-skill","origin":"custom","fileCount":2,"fileBytes":18' "${AUDIT}" && pass "F4 the draft's audit line counts the files" || fail "F4 the draft's audit line counts the files" "$(tail -1 "${AUDIT}")"
 [[ ! -e "${MIRROR}/api-skill" ]] && pass "F4 a draft is not mirrored" || fail "F4 a draft is not mirrored"
 expect_code "$(post /admin/skills/api-skill/install '{}')" 200 "F4 install with the permission"
+[[ "$(json_field skill.files)" == "[{\"path\":\"references/x.md\",\"size\":10,\"sha256\":\"$(printf 'API-X-MARK' | shasum -a 256 | cut -d' ' -f1)\"},{\"path\":\"scripts/run.py\",\"size\":8,\"sha256\":\"$(printf 'print(3)' | shasum -a 256 | cut -d' ' -f1)\"}]" ]] && pass "F4 the install answer names the installed files and their sha256" || fail "F4 the install answer names the installed files and their sha256" "$(head -c 300 "${BODY}")"
 if [[ "$(cat "${MIRROR}/api-skill/references/x.md" 2>/dev/null)" == "API-X-MARK" && -f "${MIRROR}/api-skill/SKILL.md" && -f "${MIRROR}/.mindstone-skill-files" ]]; then pass "F4 install fills the mirror before the answer"; else fail "F4 install fills the mirror before the answer" "$(ls -la "${MIRROR}" 2>&1 | head -5)"; fi
 code="$(get /admin/skills)"
 [[ "$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const s=b.skills.find(x=>x.id==="api-skill"&&x.source==="installed"); process.stdout.write(JSON.stringify([s?.fileCount,s?.fileBytes]))' "${BODY}")" == "[2,18]" ]] && pass "F4 the list shows fileCount and fileBytes" || fail "F4 the list shows fileCount and fileBytes" "$(head -c 400 "${BODY}")"
@@ -132,12 +133,10 @@ code="$(post /admin/skills/drafts "{\"id\":\"sha-skill\",\"label\":\"x\",\"descr
 if [[ "${code}" == 400 ]] && body_has '"code": ?"invalid_files"'; then pass "F4 mismatched sha256 refused"; else fail "F4 mismatched sha256 refused" "${code} $(head -c 200 "${BODY}")"; fi
 code="$(post /admin/skills/drafts "{\"id\":\"escape-skill\",\"label\":\"x\",\"description\":\"x\",\"files\":[{\"path\":\"../../escape/x\",\"contentBase64\":\"$(b64 x)\"}]}")"
 if [[ "${code}" == 400 ]] && body_has '"code": ?"invalid_files"' && [[ ! -e "${SKILLS}/drafts/escape-skill" ]]; then pass "F4 an escaping path refused"; else fail "F4 an escaping path refused" "${code} $(head -c 200 "${BODY}")"; fi
-# The admin API's instructions limit (Q2): 64,000 characters; chat proposals keep 16,000.
+# The admin API's instructions limit is unchanged by #403: 16,000 characters.
 LONG="${TEMP_RUNTIME}/long.json"
-node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ id: "long-skill", label: "Long", description: "Long", instructions: "i".repeat(64000) }))' "${LONG}"
-expect_code "$(post_file /admin/skills/drafts "${LONG}")" 200 "F4 an admin draft takes 64,000 characters of instructions"
-node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ id: "long-skill", label: "Long", description: "Long", instructions: "i".repeat(64001), force: true }))' "${LONG}"
-expect_code "$(post_file /admin/skills/drafts "${LONG}")" 400 "F4 64,001 characters of instructions refused"
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ id: "long-skill", label: "Long", description: "Long", instructions: "i".repeat(16001) }))' "${LONG}"
+expect_code "$(post_file /admin/skills/drafts "${LONG}")" 400 "F4 the admin API keeps 16,000 characters of instructions"
 
 # Disable withdraws the files from the sandbox's copy; enable brings them back.
 expect_code "$(post /admin/skills/api-skill/disable '{}')" 200 "F4 disable"
@@ -212,6 +211,8 @@ check("F4 the sandbox tools say where skills' files are", defs(true).every((d) =
 process.exit(failed ? 1 : 0);
 NODE
 
+# Reached only when every section ran (the mutation script counts a kill only from a run that got here).
+echo "Skill files smoke: every section ran."
 if [[ "${FAILED}" -gt 0 ]]; then
   echo "Skill files smoke test failed: ${FAILED} check(s) (core failures are counted once)."
   exit 1

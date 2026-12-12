@@ -1263,27 +1263,38 @@ async function runSkillCommand(argv: string[]): Promise<void> {
   }
 
   if (subcommand === "build") {
-    // A skill with files (#403): read from a folder, through the one guard (core skills/files.ts).
+    // A skill with files (#403): read from a folder, through the one guard (core skills/code.ts).
     const fromDir = optionValue(argv, "--from-dir");
     if (fromDir === undefined && hasOption(argv, "--from-dir")) throw new Error("Usage: mindstone skill build --from-dir <folder> [--id ID] [--label TEXT] [--description TEXT] [--force]");
     if (fromDir !== undefined && (optionValue(argv, "--from-builtin") !== undefined || optionValue(argv, "--skill-md") !== undefined)) {
       throw new Error("--from-dir takes SKILL.md and the files from the folder: don't combine it with --from-builtin or --skill-md");
     }
-    const source = fromDir !== undefined ? readSkillSourceDir(fromDir) : undefined;
+    // The flags are applied inside readSkillSourceDir, so the admin API's text checks (in code.ts) see the final values.
+    const flags = {
+      id: optionValue(argv, "--id"),
+      label: optionValue(argv, "--label"),
+      description: optionValue(argv, "--description"),
+      goal: optionValue(argv, "--goal"),
+      whenToUse: optionValues(argv, "--when").length ? optionValues(argv, "--when") : undefined,
+      outputs: optionValues(argv, "--output").length ? optionValues(argv, "--output") : undefined,
+      safetyNotes: optionValues(argv, "--safety").length ? optionValues(argv, "--safety") : undefined,
+    };
+    const overrides = Object.fromEntries(Object.entries(flags).filter(([, value]) => value !== undefined));
+    const source = fromDir !== undefined ? readSkillSourceDir(fromDir, { overrides }) : undefined;
     if (source && !source.ok) throw new Error(`the skill folder was refused: ${source.error}`);
-    const meta = source?.ok ? source.meta : {};
+    const meta = source?.ok ? source.meta : flags;
     const result = buildMindStoneSkillDraft({
       skillsDir,
       fromBuiltin: optionValue(argv, "--from-builtin"),
-      id: optionValue(argv, "--id") ?? meta.id,
-      label: optionValue(argv, "--label") ?? meta.label,
-      description: optionValue(argv, "--description") ?? meta.description,
-      goal: optionValue(argv, "--goal") ?? meta.goal,
-      whenToUse: optionValues(argv, "--when").length ? optionValues(argv, "--when") : meta.whenToUse,
-      outputs: optionValues(argv, "--output").length ? optionValues(argv, "--output") : meta.outputs,
-      safetyNotes: optionValues(argv, "--safety").length ? optionValues(argv, "--safety") : meta.safetyNotes,
+      id: meta.id,
+      label: meta.label,
+      description: meta.description,
+      goal: meta.goal,
+      whenToUse: meta.whenToUse ?? [],
+      outputs: meta.outputs ?? [],
+      safetyNotes: meta.safetyNotes ?? [],
       skillMarkdown: source?.ok ? source.skillMarkdown : optionValue(argv, "--skill-md"),
-      ...(source?.ok ? { files: source.files, version: meta.version } : {}),
+      ...(source?.ok ? { files: source.files, version: source.meta.version } : {}),
       force: hasOption(argv, "--force"),
       now: new Date().toISOString(),
     });
@@ -1326,6 +1337,8 @@ async function runSkillCommand(argv: string[]): Promise<void> {
       return;
     }
     output.write(`${gold("🔶")} Installed skill ${bold(result.skillId)} at ${result.dir}${result.fileCount ? ` (${result.fileCount} file${result.fileCount === 1 ? "" : "s"}, ${result.fileBytes} bytes)` : ""}\n`);
+    // What was installed, file by file (#403): path, size and sha256.
+    for (const entry of result.files) output.write(`  ${entry.sha256}  ${String(entry.size).padStart(8)}  ${entry.path}\n`);
     return;
   }
 

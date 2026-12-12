@@ -449,7 +449,6 @@ import {
   loadMindStoneSkill,
   loadMindStoneSkillArtifact,
   parseSkillProposal,
-  SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX,
   SKILL_FILES_LIMITS,
   SKILL_FILES_SANDBOX_ROOT,
   decodeSkillFilesUpload,
@@ -5402,12 +5401,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     } else {
-      // An admin's draft takes longer instructions than a chat proposal (#403: SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX).
-      const skill = parseSkillProposal(body, { instructionsMax: SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX });
+      const skill = parseSkillProposal(body);
       if (!skill) {
         sendJson(res, 400, {
           ok: false,
-          error: `a skill needs an id (lowercase letters, digits, hyphens), a one-line label and a one-line description; goal, whenToUse, outputs, safetyNotes and instructions are optional and bounded (instructions at most ${SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX} characters); no field may hold control, hidden or direction characters (soft hyphens, zero-width spaces, direction marks)`,
+          error: "a skill needs an id (lowercase letters, digits, hyphens), a one-line label and a one-line description; goal, whenToUse, outputs, safetyNotes and instructions are optional and bounded; no field may hold control, hidden or direction characters (soft hyphens, zero-width spaces, direction marks)",
         });
         return;
       }
@@ -5425,7 +5423,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     }
-    // The files, decoded and checked before the lock (core skills/files.ts, the one guard).
+    // The files, decoded and checked before the lock (core skills/code.ts, the one module that checks skill files).
     let files: SkillFileEntry[] | undefined;
     if (body.files !== undefined) {
       const decoded = decodeSkillFilesUpload(body.files);
@@ -5504,7 +5502,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id, ...(result.fileCount ? { fileCount: result.fileCount, fileBytes: result.fileBytes } : {}) });
       // Its files reach the sandbox's /skills before the answer does.
       syncSkillFilesNow();
-      sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+      // What was approved: each file's path, size and sha256, so the caller can show it (#403).
+      sendJson(res, 200, { ok: true, skill: { id, source: "installed", ...(result.files.length ? { files: result.files } : {}) } });
     });
     return;
   }

@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
@@ -16,6 +17,7 @@ import {
   checkSkillFileSet,
   installedSkillHasFiles,
   parseSkillFilesManifest,
+  validateSkillId,
   readSkillFilesDir,
   writeSkillFilesTree,
   type SkillFileEntry,
@@ -25,8 +27,8 @@ import {
 /**
  * On-disk skill artifact layout (issue #13), mirroring the persona package pattern:
  *
- *   <skillsDir>/<id>/skill.json + SKILL.md [+ files/]          — installed (approved) skills
- *   <skillsDir>/drafts/<id>/skill.json + SKILL.md [+ files/]   — drafts awaiting explicit install
+ *   <skillsDir>/<id>/skill.json + SKILL.md [+ files/]          installed (approved) skills
+ *   <skillsDir>/drafts/<id>/skill.json + SKILL.md [+ files/]   drafts awaiting explicit install
  *
  * `files/` (#403) is optional: a skill's references and scripts, listed with their size and sha256 in
  * skill.json's `files`, checked by skills/code.ts on every way in, and mounted read-only in the sandbox.
@@ -124,13 +126,8 @@ function stringList(value: unknown): string[] {
   return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
 }
 
-const SKILL_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-
-export function validateSkillId(id: string): string | undefined {
-  if (!SKILL_ID_PATTERN.test(id)) return `Invalid skill id "${id}": expected lowercase letters, digits, and hyphens`;
-  if (id === "drafts") return `Invalid skill id "drafts": reserved for the draft area`;
-  return undefined;
-}
+// The skill id rule lives in code.ts (the sandbox's mirror checks ids too); it is re-exported here for its callers.
+export { validateSkillId };
 
 export type LoadSkillArtifactResult =
   | { ok: true; skill: MindStoneSkill }
@@ -206,6 +203,8 @@ function discoverArtifactDirs(dir: string, source: MindStoneSkillSource): MindSt
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     if (source === "installed" && entry.name === "drafts") continue;
+    // A folder starting with a dot is never a skill (no id starts with one): an install in progress.
+    if (entry.name.startsWith(".")) continue;
     const loaded = loadMindStoneSkillArtifact(dir, entry.name, source);
     if (loaded.ok) {
       summaries.push({
@@ -434,11 +433,11 @@ export function buildMindStoneSkillDraft(input: BuildSkillDraftInput): BuildSkil
 }
 
 export type InstallSkillResult =
-  | { ok: true; skillId: string; dir: string; fileCount: number; fileBytes: number }
+  | { ok: true; skillId: string; dir: string; fileCount: number; fileBytes: number; /** What was installed: each file's path, size and sha256. */ files: SkillFileManifestEntry[] }
   | { ok: false; code: "skill_exists" | "not_found" | "invalid_skill" | "invalid_files"; error: string; path?: string };
 
 /**
- * Promote a draft to installed — the explicit approval step. Validates the draft loads cleanly first, and
+ * Promote a draft to installed: the explicit approval step. Validates the draft loads cleanly first, and
  * that its files are exactly the ones its manifest names (#403): a file changed, added or swapped for a
  * link since the draft was built is refused (`invalid_files`), and the installed skill is left as it was.
  */
@@ -458,7 +457,7 @@ export function installMindStoneSkill(skillsDir: string, skillId: string, option
   if (!files.ok) return { ok: false, code: "invalid_files", error: `Cannot install ${skillId}: ${files.error}`, ...(files.path !== undefined ? { path: files.path } : {}) };
   writeInstalledMindStoneSkill(skillsDir, loaded.skill.artifact, loaded.skill.skillMarkdown ?? "", { files: files.entries });
   rmSync(join(draftsDir, skillId), { recursive: true, force: true });
-  return { ok: true, skillId, dir: installedDir, fileCount: files.manifest.length, fileBytes: files.totalBytes };
+  return { ok: true, skillId, dir: installedDir, fileCount: files.manifest.length, fileBytes: files.totalBytes, files: files.manifest };
 }
 
 /**
@@ -472,7 +471,12 @@ export function installMindStoneSkill(skillsDir: string, skillId: string, option
  * (SkillFilesError `skill_has_files`): an approved chat proposal, a default or
  * a persona's skill can't silently drop them. Pass `files: []` to mean none.
  */
-export function writeInstalledMindStoneSkill(skillsDir: string, artifact: MindStoneSkillArtifact, skillMarkdown: string, options: { files?: SkillFileEntry[] } = {}): string {
+export function writeInstalledMindStoneSkill(
+  skillsDir: string,
+  artifact: MindStoneSkillArtifact,
+  skillMarkdown: string,
+  options: { files?: SkillFileEntry[]; /** Internal, for the smoke's failure test only. */ hooks?: { beforeSwap?: () => void } } = {},
+): string {
   const idError = validateSkillId(artifact.id);
   if (idError) throw new Error(idError);
   const installedDir = join(skillsDir, artifact.id);
@@ -483,31 +487,46 @@ export function writeInstalledMindStoneSkill(skillsDir: string, artifact: MindSt
   if (!checked.ok) throw new SkillFilesError(checked.error, "invalid_files", checked.path);
   const { files: _given, ...withoutFiles } = artifact;
   const written: MindStoneSkillArtifact = { ...withoutFiles, ...(checked.manifest.length > 0 ? { files: checked.manifest } : {}) };
+  const fresh = !existsSync(join(installedDir, "skill.json"));
+  // All or nothing: the whole skill (its files, SKILL.md, then skill.json) is written into a new folder
+  // beside the installed one, and only then swapped in. A failure part-way leaves the installed skill as it
+  // was, files and all. The new folder's name starts with a dot, which is never a skill id.
+  mkdirSync(skillsDir, { recursive: true });
+  const staging = mkdtempSync(join(skillsDir, `.install-${artifact.id}-`));
+  let old: string | undefined;
+  try {
+    chmodSync(staging, 0o755);
+    writeSkillFilesTree(staging, checked.entries);
+    writeFileSync(join(staging, "SKILL.md"), skillMarkdown.endsWith("\n") ? skillMarkdown : `${skillMarkdown}\n`);
+    writeFileSync(join(staging, "skill.json"), `${JSON.stringify(written, null, 2)}\n`);
+    options.hooks?.beforeSwap?.();
+    if (pathPresent(installedDir)) {
+      old = join(skillsDir, `.replaced-${artifact.id}-${randomBytes(6).toString("hex")}`);
+      renameSync(installedDir, old);
+    }
+    renameSync(staging, installedDir);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    if (old && !pathPresent(installedDir)) renameSync(old, installedDir);
+    throw error;
+  }
+  if (old) rmSync(old, { recursive: true, force: true });
   // A fresh install starts enabled: an old entry for an id that was removed
   // without an uninstall (by hand, or by a pack) doesn't disable it (#287).
   // Replacing an installed skill keeps whatever it was: a new version of a
   // disabled skill stays disabled until an admin enables it.
-  if (!existsSync(join(installedDir, "skill.json"))) forgetDisabledMindStoneSkill(skillsDir, artifact.id);
-  mkdirSync(installedDir, { recursive: true });
-  // The files first (written aside, then swapped in; none removes a stray
-  // files/ folder), then both files written in full and renamed into place,
-  // SKILL.md before skill.json: a failure part-way never pairs a new
-  // skill.json with an old or missing SKILL.md. skill.json is the commit
-  // point: new files under an old skill.json don't match its manifest, so the
-  // sandbox's mirror refuses to publish them (it fails closed).
-  writeSkillFilesTree(installedDir, checked.entries);
-  const md = join(installedDir, ".SKILL.md.tmp");
-  const json = join(installedDir, ".skill.json.tmp");
-  try {
-    writeFileSync(md, skillMarkdown.endsWith("\n") ? skillMarkdown : `${skillMarkdown}\n`);
-    writeFileSync(json, `${JSON.stringify(written, null, 2)}\n`);
-    renameSync(md, join(installedDir, "SKILL.md"));
-    renameSync(json, join(installedDir, "skill.json"));
-  } finally {
-    rmSync(md, { force: true });
-    rmSync(json, { force: true });
-  }
+  if (fresh) forgetDisabledMindStoneSkill(skillsDir, artifact.id);
   return installedDir;
+}
+
+/** Anything at `path`, a dangling link included. */
+function pathPresent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export type UninstallSkillResult =

@@ -153,8 +153,6 @@ export const MAX_PENDING_COMPONENTS = 6;
 
 /** Size limits for a proposed skill, so a reply can't park megabytes in the approvals store. */
 export const SKILL_PROPOSAL_LIMITS = { text: 2_000, list: 12, instructions: 16_000 } as const;
-/** The most instructions an admin's draft takes through the admin API (#403): more than a chat proposal's. */
-export const SKILL_ADMIN_DRAFT_INSTRUCTIONS_MAX = 64_000;
 
 export type ProposedAction = {
   id: string;
@@ -479,6 +477,7 @@ function hasUnsafeText(value: unknown): boolean {
 }
 
 /** A proposed skill (#104), or undefined when any field is missing, malformed or too large. */
+/** `instructionsMax`: a skill read from a folder by the CLI (#403, skills/code.ts) takes a longer SKILL.md; everything else keeps 16,000. */
 export function parseSkillProposal(parsed: unknown, options: { instructionsMax?: number } = {}): SkillInstallPayload | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   const record = parsed as Record<string, unknown>;

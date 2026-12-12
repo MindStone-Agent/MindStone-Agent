@@ -8,9 +8,10 @@
  *   bounded depth and length, SKILL.md and skill.json reserved at the top).
  * - checkSkillFileSet: a whole set (count, per-file and total size, case and file-versus-folder clashes),
  *   with each file's size and sha256 worked out here. Every way in ends in it.
- * - readSkillFilesDir: the only code that reads a files tree from disk. It never follows a link, refuses
- *   anything but regular files and folders, refuses hard links, and reads each file through one file
- *   descriptor that must be the very file the walk saw, so the bytes hashed are the bytes later written.
+ * - readSkillFilesDir: the only code that reads a files tree from disk. It refuses anything but regular
+ *   files and folders and refuses hard links; it holds each folder open while it reads and checks it is
+ *   the folder it listed, and reads each file through one file descriptor that must be the very file the
+ *   walk saw, so the bytes hashed are the bytes later written (see its comment for exactly what holds).
  *   With a manifest, the set read must be exactly the manifest's.
  * - decodeSkillFilesUpload: the admin API's base64 upload, canonical base64 only (it must round-trip).
  * - readSkillSourceDir: a skill's source folder for the CLI's --from-dir (MindStone's or Claude's layout).
@@ -33,7 +34,6 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
-  opendirSync,
   readFileSync,
   readSync,
   readdirSync,
@@ -46,6 +46,7 @@ import {
   type Stats,
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { parseSkillProposal } from "../channels/approval.js";
 
 /** The limits on a skill's files, with the reasons in docs/operations/SKILLS.md ("Skills with files"). */
 export const SKILL_FILES_LIMITS = {
@@ -96,6 +97,15 @@ export class SkillFilesError extends Error {
 const SKILL_FILE_PART = /^[A-Za-z0-9_](?:[A-Za-z0-9._+-]{0,98}[A-Za-z0-9_+-])?$/;
 /** Names the sandbox's /skills/<id>/ keeps for itself (compared ignoring case): MindStone puts SKILL.md there. */
 const RESERVED_TOP_LEVEL = new Set(["skill.md", "skill.json"]);
+
+const SKILL_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+/** Why `id` can't be a skill id (lowercase letters, digits and hyphens; not "drafts"), or undefined when it can. */
+export function validateSkillId(id: string): string | undefined {
+  if (typeof id !== "string" || !SKILL_ID_PATTERN.test(id)) return `Invalid skill id "${id}": expected lowercase letters, digits, and hyphens`;
+  if (id === "drafts") return `Invalid skill id "drafts": reserved for the draft area`;
+  return undefined;
+}
 
 /** The path as it may be quoted in an error: JSON-escaped, at most 100 characters of it. */
 export function quoteSkillFilePath(path: unknown): string {
@@ -207,16 +217,33 @@ export function parseSkillFilesManifest(value: unknown): { ok: true; manifest: S
   return { ok: true, manifest };
 }
 
-/** What may not be read as a skill file, from its lstat (in the walk) or fstat (once open). */
+/**
+ * What may not be read as a skill file, from its lstat (in the walk) or fstat (once open): anything but a
+ * regular file or a folder (a link, a FIFO, a socket, a device), and a file with another hard link.
+ */
 function entryKindProblem(stat: Stats): string | undefined {
-  if (stat.isSymbolicLink()) return "is a link";
-  if (!stat.isFile() && !stat.isDirectory()) return "is not a regular file or a folder";
+  if (!stat.isFile() && !stat.isDirectory()) return stat.isSymbolicLink() ? "is a link" : "is not a regular file or a folder";
   if (stat.isFile() && stat.nlink > 1) return "has another hard link";
   return undefined;
 }
 
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+const O_DIRECTORY = fsConstants.O_DIRECTORY ?? 0;
+
+/**
+ * Where an open folder's entries can be named relative to the folder itself, not its path: Linux's
+ * /proc/self/fd/<fd>/<name> resolves through the open descriptor, so a folder renamed or replaced after it
+ * was opened is not followed. Elsewhere (macOS) names go through the folder's path, and the walk instead
+ * checks that every folder still is the one it opened (device and inode) after it has read everything.
+ */
+function fdRelativeRoot(): string | undefined {
+  try {
+    return lstatSync("/proc/self/fd").isDirectory() ? "/proc/self/fd" : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export type ReadNoFollowResult = { ok: true; bytes: Buffer } | { ok: false; error: string };
 
@@ -232,7 +259,8 @@ export function readRegularFileNoFollow(path: string, maxBytes: number, label: s
     fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ELOOP" || code === "EMLINK") return { ok: false, error: `${label} became a link while it was read` };
+    // With `expect`, a walk saw a regular file here a moment ago; without it, the file is a link.
+    if (code === "ELOOP" || code === "EMLINK") return { ok: false, error: expect ? `${label} became a link while it was read` : `${label} is a link` };
     if (code === "ENOENT") return { ok: false, error: `${label} is missing` };
     return { ok: false, error: `${label} can't be opened (${code ?? "error"})` };
   }
@@ -265,8 +293,13 @@ export function readRegularFileNoFollow(path: string, maxBytes: number, label: s
   }
 }
 
-/** Internal, for the smoke's deterministic swap test only (not part of the API). */
-export type SkillFilesReadHooks = { afterWalk?: (walked: Array<{ path: string; full: string }>) => void };
+/** Internal, for the smoke's deterministic swap tests only (not part of the API). */
+export type SkillFilesReadHooks = {
+  /** After a folder is open and before it is listed. */
+  afterOpenDir?: (folder: { path: string; full: string }) => void;
+  /** After the walk, before any file is read. */
+  afterWalk?: (walked: Array<{ path: string; full: string }>) => void;
+};
 
 /**
  * Compare a set read from disk with the manifest it must match: the same paths (nothing missing, nothing
@@ -292,47 +325,80 @@ function manifestMismatch(manifest: SkillFileManifestEntry[], expect: SkillFileM
 
 /**
  * Read a files tree from disk: `dir` is a skill's `files/` folder (missing means no files), or, with
- * `skipTopLevel`, a folder whose other top-level entries (SKILL.md, skill.json) are not files. Never
- * follows a link anywhere below `dir`, and stops early past the file, folder and depth limits. With
- * `expect`, the set read must equal that manifest. Ends in checkSkillFileSet.
+ * `skipTopLevel`, a folder whose other top-level entries (SKILL.md, skill.json) are not files. Stops early
+ * past the file, folder, depth and total-size limits. With `expect`, the set read must equal that manifest.
+ * Ends in checkSkillFileSet.
+ *
+ * What holds below `dir`: `dir` itself is opened without following a link; every folder under it is held
+ * open from before it is listed until every file is read, and must be the folder (device and inode) its
+ * parent's listing showed; every entry is looked at without following it and must be a regular file or a
+ * folder; every file is opened without following a link and must be the very file (device and inode) the
+ * listing showed. On Linux entries are named through the open folder (/proc/self/fd), so a folder swapped
+ * after it was opened is not followed at all; on every platform the walk finally checks that each folder's
+ * path still leads to the folder it opened, and refuses the whole set if one doesn't.
  */
 export function readSkillFilesDir(
   dir: string,
   options: { expect?: SkillFileManifestEntry[]; skipTopLevel?: string[]; hooks?: SkillFilesReadHooks } = {},
 ): SkillFilesCheck {
   const refuse = (error: string, path?: string): SkillFilesFailure => ({ ok: false, code: "invalid_files", error, ...(path !== undefined ? { path } : {}) });
-  // Missing is no files.
-  let rootStat: Stats | undefined;
-  try {
-    rootStat = lstatSync(dir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse(`the files folder can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`);
-  }
-  const walked: Array<{ path: string; full: string; dev: number; ino: number }> = [];
-  if (rootStat) {
-    if (rootStat.isSymbolicLink()) return refuse("the files folder is a link");
-    if (!rootStat.isDirectory()) return refuse("the files folder is not a folder");
-    const skip = new Set(options.skipTopLevel ?? []);
-    const stack: Array<{ full: string; rel: string; depth: number }> = [{ full: dir, rel: "", depth: 0 }];
-    let dirs = 0;
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      dirs += 1;
-      if (dirs > SKILL_FILES_LIMITS.maxDirs) return refuse(`a skill's files are in at most ${SKILL_FILES_LIMITS.maxDirs} folders`);
-      let handle;
-      try {
-        handle = opendirSync(current.full);
-      } catch (error) {
-        return refuse(`the folder ${quoteSkillFilePath(current.rel || ".")} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+  const fdRoot = fdRelativeRoot();
+  const opened: Array<{ fd: number; full: string; rel: string; dev: number; ino: number }> = [];
+  const inside = (folder: { fd: number; full: string }, name: string) => (fdRoot ? `${fdRoot}/${folder.fd}/${name}` : join(folder.full, name));
+  const openFolder = (path: string, full: string, rel: string, expect?: { dev: number; ino: number }): { fd: number; full: string; rel: string; dev: number; ino: number } | { error: string } | undefined => {
+    let fd: number;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" && rel === "") return undefined;
+      if (code === "ELOOP" || code === "EMLINK" || code === "ENOTDIR") {
+        // Refused either way; the lstat only picks the words (macOS says ENOTDIR for a link with O_DIRECTORY).
+        let link = code !== "ENOTDIR";
+        try {
+          link = link || lstatSync(path).isSymbolicLink();
+        } catch {
+          // Gone meanwhile: say it isn't a folder.
+        }
+        const what = link ? "is a link" : "is not a folder";
+        return { error: rel === "" ? `the files folder ${what}` : `${quoteSkillFilePath(rel)} ${what}` };
       }
-      try {
-        for (let entry = handle.readSync(); entry !== null; entry = handle.readSync()) {
-          if (current.depth === 0 && skip.has(entry.name)) continue;
-          const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
-          const full = join(current.full, entry.name);
+      return { error: `the folder ${quoteSkillFilePath(rel || ".")} can't be read (${code ?? "error"})` };
+    }
+    const stat = fstatSync(fd);
+    const folder = { fd, full, rel, dev: stat.dev, ino: stat.ino };
+    opened.push(folder);
+    if (!stat.isDirectory()) return { error: rel === "" ? "the files folder is not a folder" : `${quoteSkillFilePath(rel)} is not a folder` };
+    if (expect && (stat.dev !== expect.dev || stat.ino !== expect.ino)) return { error: `the folder ${quoteSkillFilePath(rel)} changed while it was read` };
+    return folder;
+  };
+  try {
+    const walked: Array<{ path: string; full: string; at: string; dev: number; ino: number }> = [];
+    const root = openFolder(dir, dir, "");
+    if (root && "error" in root) return refuse(root.error);
+    if (root) {
+      const skip = new Set(options.skipTopLevel ?? []);
+      const stack: Array<{ folder: { fd: number; full: string; rel: string }; depth: number }> = [{ folder: root, depth: 0 }];
+      let dirs = 0;
+      while (stack.length > 0) {
+        const { folder, depth } = stack.pop()!;
+        dirs += 1;
+        if (dirs > SKILL_FILES_LIMITS.maxDirs) return refuse(`a skill's files are in at most ${SKILL_FILES_LIMITS.maxDirs} folders`);
+        options.hooks?.afterOpenDir?.({ path: folder.rel, full: folder.full });
+        let names: string[];
+        try {
+          names = readdirSync(fdRoot ? `${fdRoot}/${folder.fd}` : folder.full);
+        } catch (error) {
+          return refuse(`the folder ${quoteSkillFilePath(folder.rel || ".")} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+        }
+        for (const name of names) {
+          if (depth === 0 && skip.has(name)) continue;
+          const rel = folder.rel ? `${folder.rel}/${name}` : name;
+          const full = join(folder.full, name);
+          const at = inside(folder, name);
           let stat: Stats;
           try {
-            stat = lstatSync(full);
+            stat = lstatSync(at);
           } catch (error) {
             return refuse(`${quoteSkillFilePath(rel)} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`, rel);
           }
@@ -340,32 +406,48 @@ export function readSkillFilesDir(
           if (kind) return refuse(`${quoteSkillFilePath(rel)} ${kind}; a skill's files are regular files and folders only`, rel);
           if (stat.isDirectory()) {
             // A folder at depth maxDepth could only hold files deeper than the limit.
-            if (current.depth + 1 >= SKILL_FILES_LIMITS.maxDepth) return refuse(`the path ${quoteSkillFilePath(`${rel}/...`)} is more than ${SKILL_FILES_LIMITS.maxDepth} levels deep`, rel);
-            stack.push({ full, rel, depth: current.depth + 1 });
+            if (depth + 1 >= SKILL_FILES_LIMITS.maxDepth) return refuse(`the path ${quoteSkillFilePath(`${rel}/...`)} is more than ${SKILL_FILES_LIMITS.maxDepth} levels deep`, rel);
+            const child = openFolder(at, full, rel, { dev: stat.dev, ino: stat.ino });
+            if (!child || "error" in child) return refuse(child ? child.error : `${quoteSkillFilePath(rel)} is missing`, rel);
+            stack.push({ folder: child, depth: depth + 1 });
             continue;
           }
-          walked.push({ path: rel, full, dev: stat.dev, ino: stat.ino });
+          walked.push({ path: rel, full, at, dev: stat.dev, ino: stat.ino });
           if (walked.length > SKILL_FILES_LIMITS.maxFiles) return refuse(`a skill has at most ${SKILL_FILES_LIMITS.maxFiles} files`);
         }
-      } finally {
-        handle.closeSync();
       }
     }
+    options.hooks?.afterWalk?.(walked.map(({ path, full }) => ({ path, full })));
+    const entries: SkillFileEntry[] = [];
+    let total = 0;
+    for (const file of walked) {
+      const read = readRegularFileNoFollow(file.at, SKILL_FILES_LIMITS.maxFileBytes, quoteSkillFilePath(file.path), { dev: file.dev, ino: file.ino });
+      if (!read.ok) return refuse(read.error, file.path);
+      // The total is checked as the files are read, so no more than the limit (plus one file) is ever held.
+      total += read.bytes.length;
+      if (total > SKILL_FILES_LIMITS.maxTotalBytes) return refuse(`a skill's files hold at most ${SKILL_FILES_LIMITS.maxTotalBytes} bytes in all`);
+      entries.push({ path: file.path, bytes: read.bytes });
+    }
+    // Every folder's path must still lead to the folder that was opened and listed.
+    for (const folder of opened) {
+      let now: Stats;
+      try {
+        now = lstatSync(folder.full);
+      } catch {
+        return refuse(`the folder ${quoteSkillFilePath(folder.rel || ".")} changed while it was read`);
+      }
+      if (now.dev !== folder.dev || now.ino !== folder.ino) return refuse(`the folder ${quoteSkillFilePath(folder.rel || ".")} changed while it was read`);
+    }
+    const checked = checkSkillFileSet(entries);
+    if (!checked.ok) return checked;
+    if (options.expect) {
+      const mismatch = manifestMismatch(checked.manifest, options.expect);
+      if (mismatch) return refuse(mismatch.error, mismatch.path);
+    }
+    return checked;
+  } finally {
+    for (const folder of opened) closeSync(folder.fd);
   }
-  options.hooks?.afterWalk?.(walked.map(({ path, full }) => ({ path, full })));
-  const entries: SkillFileEntry[] = [];
-  for (const file of walked) {
-    const read = readRegularFileNoFollow(file.full, SKILL_FILES_LIMITS.maxFileBytes, quoteSkillFilePath(file.path), { dev: file.dev, ino: file.ino });
-    if (!read.ok) return refuse(read.error, file.path);
-    entries.push({ path: file.path, bytes: read.bytes });
-  }
-  const checked = checkSkillFileSet(entries);
-  if (!checked.ok) return checked;
-  if (options.expect) {
-    const mismatch = manifestMismatch(checked.manifest, options.expect);
-    if (mismatch) return refuse(mismatch.error, mismatch.path);
-  }
-  return checked;
 }
 
 /**
@@ -565,6 +647,19 @@ function within(inner: string, outer: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/** The real path `path` has or would have: its nearest existing parent's real path, then the rest. */
+function realOrResolvedFromParent(path: string): string {
+  let existing = resolve(path);
+  const rest: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = resolve(existing, "..");
+    if (parent === existing) break;
+    rest.unshift(existing.slice(parent.length).replace(/^[/\\]+/, ""));
+    existing = parent;
+  }
+  return join(realOrResolved(existing), ...rest);
+}
+
 /** The real path of `path` when it exists, else its resolved path. */
 function realOrResolved(path: string): string {
   try {
@@ -581,6 +676,19 @@ function realOrResolved(path: string): string {
 export function checkSkillFilesMirrorRoot(dir: string | undefined, guard: { dataDir: string; skillsDir: string; create?: boolean }): SkillFilesMirrorRootCheck {
   if (!dir) return { ok: false, error: "MINDSTONE_SKILL_FILES_DIR is not set" };
   if (!isAbsolute(dir)) return { ok: false, error: "MINDSTONE_SKILL_FILES_DIR must be an absolute path" };
+  const dataDir = realOrResolved(guard.dataDir);
+  const skillsDir = realOrResolved(guard.skillsDir);
+  const placement = (root: string): string | undefined => {
+    for (const [label, protectedDir] of [["data directory", dataDir], ["skills directory", skillsDir]] as const) {
+      if (within(root, protectedDir)) return `the skill-files folder is the ${label} or inside it`;
+      if (within(protectedDir, root)) return `the skill-files folder holds the ${label}`;
+    }
+    return undefined;
+  };
+  // Where it would be, checked before anything is made: a missing folder is placed by its nearest
+  // existing parent's real path.
+  const before = placement(realOrResolvedFromParent(dir));
+  if (before) return { ok: false, error: before };
   if (!existsSync(dir)) {
     if (!guard.create) return { ok: false, error: "the skill-files folder doesn't exist yet (the gateway makes it when it starts)" };
     mkdirSync(dir, { recursive: true });
@@ -592,12 +700,8 @@ export function checkSkillFilesMirrorRoot(dir: string | undefined, guard: { data
     return { ok: false, error: `the skill-files folder can't be resolved (${(error as NodeJS.ErrnoException).code ?? "error"})` };
   }
   if (!lstatSync(root).isDirectory()) return { ok: false, error: "the skill-files folder is not a folder" };
-  const dataDir = realOrResolved(guard.dataDir);
-  const skillsDir = realOrResolved(guard.skillsDir);
-  for (const [label, protectedDir] of [["data directory", dataDir], ["skills directory", skillsDir]] as const) {
-    if (within(root, protectedDir)) return { ok: false, error: `the skill-files folder is the ${label} or inside it` };
-    if (within(protectedDir, root)) return { ok: false, error: `the skill-files folder holds the ${label}` };
-  }
+  const after = placement(root);
+  if (after) return { ok: false, error: after };
   const entries = readdirSync(root);
   if (entries.length === 0) {
     if (guard.create) writeFileSync(join(root, SKILL_FILES_MIRROR_MARKER), "This folder is the MindStone gateway's: it mirrors installed skills' files for the sandbox, and anything else in it is removed.\n", { mode: 0o644 });
@@ -694,11 +798,18 @@ export function syncSkillFilesMirror(input: {
   // Removed first: anything at the top that isn't a real folder named by a skill to publish, the marker kept.
   for (const name of readdirSync(root)) {
     if (name === SKILL_FILES_MIRROR_MARKER) continue;
-    if (wanted.has(name) && isRealDir(join(root, name))) continue;
+    if (wanted.has(name) && !validateSkillId(name) && isRealDir(join(root, name))) continue;
     rmSync(join(root, name), { recursive: true, force: true });
     removed.push(name);
   }
   for (const [id, skill] of wanted) {
+    // The id names a folder at the top of the mirror: only a skill id, whatever the caller passed.
+    const idError = validateSkillId(id);
+    if (idError) {
+      refused.push({ id, error: idError });
+      log(`[mindstone] skill files: a skill is not published to the sandbox: ${idError}`);
+      continue;
+    }
     const unchanged = !input.full && input.published.get(id) === skill.fingerprint && isRealDir(join(root, id));
     if (unchanged) {
       published.set(id, skill.fingerprint);
@@ -732,7 +843,7 @@ export function syncSkillFilesMirror(input: {
  *
  * Either way the files are read by readSkillFilesDir, the one guard (no links, no hidden names, the limits),
  * and SKILL.md and skill.json through the same no-follow reader. The folder itself may be a link (it is
- * resolved once); nothing below it is followed.
+ * resolved once); below it, what readSkillFilesDir says holds.
  */
 export type SkillSourceMeta = {
   id?: string;
@@ -826,8 +937,39 @@ function firstHeading(markdown: string): string | undefined {
   return match?.[1]?.trim() || undefined;
 }
 
+/**
+ * The admin API's checks on a skill's text, for a skill read from a folder: the same parser the admin API
+ * and chat proposals use (parseSkillProposal: one-line label and description, bounded lists, and no control,
+ * hidden or direction characters in any field), with SKILL.md as the instructions up to this module's
+ * SKILL.md limit. Names the first field that fails.
+ */
+export function skillSourceTextProblem(meta: SkillSourceMeta, skillMarkdown: string): string | undefined {
+  const fields = {
+    id: meta.id ?? "",
+    label: meta.label ?? "",
+    description: meta.description ?? "",
+    ...(meta.goal !== undefined ? { goal: meta.goal } : {}),
+    ...(meta.whenToUse ? { whenToUse: meta.whenToUse } : {}),
+    ...(meta.outputs ? { outputs: meta.outputs } : {}),
+    ...(meta.safetyNotes ? { safetyNotes: meta.safetyNotes } : {}),
+    instructions: skillMarkdown,
+  };
+  const limits = { instructionsMax: SKILL_FILES_LIMITS.maxSkillMarkdownChars };
+  if (parseSkillProposal(fields, limits)) return undefined;
+  // Which one: each field alone over harmless others.
+  const harmless = { id: "x", label: "x", description: "x" };
+  for (const [key, value] of Object.entries(fields)) {
+    if (key === "id") continue;
+    if (!parseSkillProposal({ ...harmless, [key]: value }, limits)) {
+      const name = key === "instructions" ? "SKILL.md" : key;
+      return `${name} isn't allowed: label and description are one line; label, description and goal at most 2000 characters; at most 12 items in a list; SKILL.md at most ${SKILL_FILES_LIMITS.maxSkillMarkdownChars} characters; no field may hold control, hidden or direction characters (soft hyphens, zero-width spaces, direction marks)`;
+    }
+  }
+  return `the skill id ${JSON.stringify(String(meta.id ?? "").slice(0, 64))} isn't allowed: lowercase letters, digits and hyphens (give one with --id, skill.json's id or the SKILL.md header's name)`;
+}
+
 /** Read a skill's source folder (see the module comment). `hooks` is for the smoke only. */
-export function readSkillSourceDir(folder: string, options: { hooks?: SkillFilesReadHooks } = {}): SkillSourceDir {
+export function readSkillSourceDir(folder: string, options: { overrides?: SkillSourceMeta; hooks?: SkillFilesReadHooks } = {}): SkillSourceDir {
   let root: string;
   try {
     root = realpathSync(folder);
@@ -888,15 +1030,19 @@ export function readSkillSourceDir(folder: string, options: { hooks?: SkillFiles
   const header = parseSkillMarkdownFrontMatter(skillMarkdown);
   const description = stringField(record, "description") ?? header.description;
   const id = stringField(record, "id") ?? header.name;
+  // The CLI's flags win over skill.json, which wins over the header.
+  const given = options.overrides ?? {};
   const meta: SkillSourceMeta = {
-    id,
-    label: stringField(record, "label") ?? firstHeading(skillMarkdown) ?? id,
-    description: description ? description.replace(/\s+/g, " ").trim() : undefined,
-    goal: stringField(record, "goal"),
-    whenToUse: stringListField(record, "whenToUse"),
-    outputs: stringListField(record, "outputs"),
-    safetyNotes: stringListField(record, "safetyNotes"),
-    version: stringField(record, "version") ?? header.version,
+    id: given.id ?? id,
+    label: given.label ?? stringField(record, "label") ?? firstHeading(skillMarkdown) ?? id,
+    description: given.description ?? (description ? description.replace(/\s+/g, " ").trim() : undefined),
+    goal: given.goal ?? stringField(record, "goal"),
+    whenToUse: given.whenToUse ?? stringListField(record, "whenToUse"),
+    outputs: given.outputs ?? stringListField(record, "outputs"),
+    safetyNotes: given.safetyNotes ?? stringListField(record, "safetyNotes"),
+    version: given.version ?? stringField(record, "version") ?? header.version,
   };
+  const textProblem = skillSourceTextProblem(meta, skillMarkdown);
+  if (textProblem) return { ok: false, error: textProblem };
   return { ok: true, layout, skillMarkdown, meta, files: files.entries, manifest: files.manifest, totalBytes: files.totalBytes };
 }
