@@ -567,7 +567,7 @@ permission (`admin/permissions.json`).
 | `knowledgebases.available` | list of install KB ids | Admin KBs added to the agent's recall and `kb_search`. The install's own `documents` KB can never be listed: it holds the Admin's uploads (4.1 row 10). |
 | `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. A request body never names a key. |
 | `overrides.<userKey>.perAgent.<ua-id>` | narrowing keys | One agent's narrowing. Kept apart from the role keys under `agents` (`create`, `max`), so the two never merge. The agent must be owned by that User. |
-| `overrides.<userKey>.perAgent.<ua-id>.rankedRecall` | `false` only | The Admin's per-agent Ranked Recall switch (#395 Q3). Kept here, not in the agent's record, so the Owner's switch can't undo it. |
+| `overrides.<userKey>.perAgent.<ua-id>.rankedRecall` | `false` only | The Admin's per-agent Ranked Recall switch (#395 Q3). Kept here, not in the agent's record, so the Owner's switch can't undo it. Removing it (Ranked Recall back on) is free, and like the "off" it is Admin-only and audited. |
 | `adminAgentAccess.<id>.users` | list of userKeys | "Chosen Users" for a configured Admin agent (#534): the Users who may chat with it beyond `routing.nonOwnerAgents`. A chosen chat is plain chat (Q3 A), still `non_owner`. Written only by the Agents page's access routes, in an order that never leaves an Admin agent wider than that page shows; the policy routes carry it over unchanged and refuse a different value. `default` can't be chosen (it is always addressable). The reader ignores an entry whose agent isn't configured. |
 
 **Not in version 1, on purpose:** `sandbox`, its limits, and `computerUse`. Each would be a
@@ -629,6 +629,11 @@ default is a User's override, so the Admin can give one User web search without 
 User. Even that stays inside the install envelope: no level grants what the install doesn't have,
 or has turned off. (This replaces the draft's "the most specific level wins, but it can never grant
 beyond the User level".)
+
+**Ranked Recall back on is not a memory widening.** When the Admin removes their per-agent "off",
+the agent returns to the approved default (Ranked Recall is on for Users' agents) and reads only its
+own memory, so it needs no advanced settings; #395 Q1's memory widening means memory beyond the
+agent's own (shared or Admin memory), and that still needs them.
 
 **Personas bring only their text (#395 Q1).** On a User's agent, a persona's own lists (its
 `skills`, its `knowledgebases` and its workflow steps' KB lists) are intersected with the User's
@@ -1774,9 +1779,11 @@ they don't collide with the numbering above. Section 5 is amended to match.
 **#395 Q1. Which widenings need the advanced-settings permission?** Widening web, MCP, delegation,
 memory, Admin skills or Admin KBs needs it. Everything else is free, and narrowing is always free.
 Granting personas is free, on one condition: on a User's agent, a persona's own skill and KB lists
-are intersected with the User's grants, so a persona brings only its text (5.1). This document
-reads the Admin's per-agent Ranked Recall switch turned back on as a memory widening, so it needs
-the permission, as `memory.autoRecall` turned back on does today.
+are intersected with the User's grants, so a persona brings only its text (5.1). The memory
+widening that needs the permission is memory beyond the agent's own (shared or Admin memory).
+Turning the Admin's per-agent Ranked Recall switch back on is free: it returns the agent to the
+approved default and reads only the agent's own memory. Like the "off", it is Admin-only and
+audited.
 
 **#395 Q2. Can the Admin see agent names on the per-agent permissions view?** No. Per-agent rows
 show the creation date, the model and the Owner, never the agent's name, as Q10 A decided. To be
