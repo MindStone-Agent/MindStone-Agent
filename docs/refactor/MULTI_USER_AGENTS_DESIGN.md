@@ -713,7 +713,8 @@ carries (skills and KBs) is intersected with the User's grants.
 `skill.json` and `SKILL.md` are present and readable, every other entry under its folder (at any
 depth) is a directory or a regular file, never a link, and every regular file is named `*.md`,
 `*.txt`, `*.json`, `*.png`, `*.jpg`, `*.jpeg`, `*.gif` or `*.webp`, with no file #403 defines as
-code. `.DS_Store` and the skill writer's own temporary names are ignored. Every other skill is
+code. `.DS_Store` and the skill writer's own temporary names are ignored, and `.mindstone-install.json`
+("Grants follow the item", below) is an ordinary text file to this check. Every other skill is
 code-running:
 - a grant naming it is refused (`422`, `skill_runs_code`, naming the file);
 - every turn drops it from every list a User's agent reads (the skills block, `skill_load`, a
@@ -753,7 +754,13 @@ and never blocks a write; removing it is free.
 install identity, checked where grants are read, as MCP grants are bound to the tool:
 - Every product path that installs or creates a skill, persona or KB (the admin API, the CLI, a
   shared skill's approval, pack install) writes a random install id into a small file in the item's
-  folder, `.mindstone-install.json`, which goes when the folder goes.
+  folder, `.mindstone-install.json`, which goes when the folder goes. Install paths always write a
+  fresh id, replacing any `.mindstone-install.json` the source carried, and pack validation refuses
+  an archive that contains that file name at any depth, so the name is reserved. The reader never
+  accepts the value `builtin` from a file: that identity belongs only to skills that come from code.
+- The file is ordinary text to the rest of the product: it passes the code-running check (a regular
+  `.json` file), and KB recall never indexes it (only markdown files are indexed, and dotfiles are
+  skipped). No other rule should treat it as unexpected, or every granted item would be hidden.
 - The policy stores, beside each id it lists, the install id it was granted under. The gateway
   records it when a write adds the id or carries "Allow again", first writing one for an item that
   has none (one made by hand on the host).
