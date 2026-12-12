@@ -11,4 +11,6 @@ if [[ ! -f "${PI_CLI}" ]]; then
   exit 1
 fi
 
-exec node "${PI_CLI}" "$@"
+# Only the subscription sign-ins MindStone offers (#497): ChatGPT Plus/Pro. Loaded before any
+# other extension; Pi loads an extension given with --extension even with --no-extensions.
+exec node "${PI_CLI}" --extension "${SCRIPT_DIR}/pi-sign-in-filter.ts" "$@"
