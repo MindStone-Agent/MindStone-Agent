@@ -293,6 +293,13 @@ const signedChat = ({ ts, method = "POST", url = "/v1/chat/completions", headers
   }
   const emptyList = { gateway: { consoleIdentity: { publicKeys: [] } } };
   expect("E1 an empty key list leaves enforcement off", !core.consoleIdentityEnforced(emptyList) && (await checkAt(now).check(unsignedClaim(), emptyList)) === undefined, "on");
+  // An empty key list turns enforcement off only with Users' agents off: with them on it is enforced, and nothing verifies.
+  const emptyListFlagOn = { gateway: { consoleIdentity: { publicKeys: [] } }, multiUser: { enabled: true } };
+  const emptyOnUnsigned = await checkAt(now).check(unsignedClaim(), emptyListFlagOn);
+  const emptyOnSigned = await checkAt(now).check(signedChat({ ts: now }), emptyListFlagOn);
+  expect("E1 an empty key list with multiUser on: enforced, locked out", core.consoleIdentityEnforced(emptyListFlagOn) && core.consoleIdentityLockedOut(emptyListFlagOn), "not enforced");
+  expect("E1 an empty key list with multiUser on: an unsigned claim refused", emptyOnUnsigned?.code === "identity_signature_required", JSON.stringify(emptyOnUnsigned));
+  expect("E1 an empty key list with multiUser on: a signed claim refused", emptyOnSigned?.code === "identity_signature_invalid", JSON.stringify(emptyOnSigned));
   // Any of the five headers makes a request identity-bearing.
   for (const header of ["x-mindstone-conversation-id", "x-mindstone-history", "x-mindstone-parent-message-id"]) {
     const alone = await checkAt(now).check(fakeRequest({ method: "POST", url: "/v1/chat/completions", headers: { [header]: "x" } }), config("A"));
