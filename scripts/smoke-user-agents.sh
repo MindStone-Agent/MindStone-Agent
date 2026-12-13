@@ -17,8 +17,10 @@ set -euo pipefail
 #       and nowhere else; a fact stays in its own store; the default store is unchanged by User turns; Ranked Recall
 #       off is off
 #   GU2 refusals: another User, an Admin and the install naming a User agent, on every entry point, get the same 404
-#       as an unknown id, with nothing stored; an agent folder holding a link is refused
-#   GU3 session keys on disk; a "user:" session key named by anyone is refused
+#       as an unknown id, with nothing stored; an agent folder holding a link is refused; an Admin's signed
+#       metadata.agentId is dropped (#394), so the turn is the Admin's own and never reaches a User agent's store
+#   GU3 session keys on disk; a "user:" session key named by anyone is refused (an Admin's signed metadata.sessionKey
+#       is dropped, #394, so its turn stays in its own session)
 #   GU4 a User agent turn's tools, identity, persona and install documents (and the Admin turn's, as the control)
 #   GU5 the model fixed at creation: the stub sees the agent's model; a request naming another gets the readable answer
 #   GU6 approvals: a User agent's proposal is not listed, shown or decidable on the Admin routes
@@ -343,6 +345,27 @@ TS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then npx tsx "${UNIT_DIR}/units.mts" || echo "FAIL UA: the units did not all pass (see above)" >&2; else npx tsx "${UNIT_DIR}/units.mts" || fail UA "units (see above)"; fi
 
 # --- Gateway phase: pi-session on a local model stub, Users' agents on ---
+# Signed identity (#394): with Users' agents on, the gateway enforces it. The gateway gets the public key of a test
+# Console key pair this run makes, and every request below that names a user is signed as the Console signs it
+# (scripts/lib/sign-identity.mjs): the chat scope on the two OpenAI turn routes and /v1/models, bound to the body's
+# model; the request scope everywhere else, bound to the method, path, query and exact body. A request with no identity
+# headers is sent as before: the bare service token, the install caller.
+UA_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
+export UA_IDENTITY_KEYS
+cat >"${UNIT_DIR}/identity.mjs" <<'JS'
+const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
+const { privateKey } = JSON.parse(process.env.UA_IDENTITY_KEYS);
+const CHAT_SCOPE_PATHS = new Set(["/v1/chat/completions", "/v1/responses", "/v1/models"]);
+/** The headers as sent, with the Console's signature when they name a user (or any other identity header). */
+export function signFor(method, target, bodyText, headers) {
+  const identity = Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name.toLowerCase())));
+  if (Object.keys(identity).length === 0) return headers;
+  const scope = CHAT_SCOPE_PATHS.has(target.split("?")[0])
+    ? { scope: "chat", model: bodyText ? JSON.parse(bodyText).model ?? null : null }
+    : { scope: "request", method, target, body: bodyText ?? null };
+  return { ...headers, ...signedHeaders({ privateKey, headers: identity, ...scope }) };
+}
+JS
 export STUB_LEARNING_RECORD="${TEMP_RUNTIME}/stub.jsonl" STUB_LEARNING_RECORD_PROMPT=1
 : >"${STUB_LEARNING_RECORD}"
 node scripts/stub-memory-learning.mjs >"${TEMP_RUNTIME}/stub.json" 2>"${LOG_DIR}/stub.log" &
@@ -376,6 +399,8 @@ c["memory"].pop("embeddingProvider", None)
 c["personas"] = {"active": "house"}
 c["multiUser"] = {"enabled": True}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "UA_GATEWAY_TOKEN"}
+# The Console's public key (#394): requests that name a user are signed with the matching test key.
+c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["UA_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["admin"] = {"tokenEnv": "UA_ADMIN_TOKEN"}
 c["gateway"]["http"] = {"chatCompletions": {"enabled": True}, "responses": {"enabled": True}}
 json.dump(c, open(p, "w"), indent=2)
@@ -436,6 +461,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { signFor } from "./identity.mjs";
 const D = process.env.DATA;
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 // SMOKE_CONTINUE=1 (base-vs-new runs): a failed check ends its group only, and every group is tried.
@@ -457,8 +483,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const auth = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json" };
 const who = (role, user, conv) => ({ ...(role ? { "x-mindstone-user-role": role } : {}), ...(user ? { "x-mindstone-user-id": user } : {}), ...(conv ? { "x-mindstone-conversation-id": conv } : {}) });
 const adminHeaders = { "x-mindstone-admin-token": process.env.UA_ADMIN_TOKEN, ...who("admin", "user-admin") };
-const post = async (path, body, headers = {}) => { const res = await fetch(process.env.BASE + path, { method: "POST", headers: { ...auth, ...headers }, body: JSON.stringify(body) }); return { status: res.status, text: await res.text() }; };
-const get = async (path, headers = {}) => { const res = await fetch(process.env.BASE + path, { headers: { ...auth, ...headers } }); return { status: res.status, text: await res.text() }; };
+const post = async (path, body, headers = {}) => { const text = JSON.stringify(body); const res = await fetch(process.env.BASE + path, { method: "POST", headers: signFor("POST", path, text, { ...auth, ...headers }), body: text }); return { status: res.status, text: await res.text() }; };
+const get = async (path, headers = {}) => { const res = await fetch(process.env.BASE + path, { headers: signFor("GET", path, null, { ...auth, ...headers }) }); return { status: res.status, text: await res.text() }; };
 const records = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.role === "chat");
 const chat = async (role, user, model, conv, text, extra = {}) => {
   const before = records().length;
@@ -575,7 +601,6 @@ const oaiCases = [
   ["User 2 naming Atlas", { model: "mindstone/ua-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas in another case", { model: "mindstone/UA-a1" }, who("user", "user-two", "r1")],
   ["an Admin naming Atlas", { model: "mindstone/ua-a1" }, who("admin", "user-admin", "r1")],
-  ["an Admin naming Atlas in metadata", { model: "mindstone/default", metadata: { agentId: "ua-a1" } }, who("admin", "user-admin", "r1")],
   ["the install naming Atlas in metadata", { model: "mindstone/default", metadata: { agentId: "ua-a1" } }, {}],
   ["User 1 naming an agent whose folder holds a link", { model: "mindstone/ua-l1" }, who("user", "user-one", "r1")],
   ["User 2 naming Atlas with the prefix in another case", { model: "MindStone/ua-a1" }, who("user", "user-two", "r1")],
@@ -592,6 +617,15 @@ for (const [label, body, headers] of oaiCases) {
   const s = await post("/v1/responses", { ...body, input: "REFUSED-PROBE" }, headers);
   if (s.status !== 404 || s.text !== unknownResp.text) F("GU2", `responses, ${label}: ${s.status} ${s.text.slice(0, 200)}`);
 }
+// An Admin naming Atlas in metadata (#394): a signed request's metadata.agentId is dropped for every role, so the turn
+// is the Admin's own, on the agent its model names (the default), and never reaches Atlas or any User agent's store.
+for (const [label, path, body] of [["chat completions", "/v1/chat/completions", { model: "mindstone/default", metadata: { agentId: "ua-a1" }, messages: [{ role: "user", content: "LEARN-NONE ADMIN-METADATA-PROBE" }] }], ["responses", "/v1/responses", { model: "mindstone/default", metadata: { agentId: "ua-a1" }, input: "LEARN-NONE ADMIN-METADATA-PROBE" }]]) {
+  const r = await post(path, body, who("admin", "user-admin", "r1"));
+  if (r.status !== 200) F("GU2", `${label}, an Admin naming Atlas in metadata: ${r.status} ${r.text.slice(0, 200)}`);
+}
+const adminProbe = grepData("ADMIN-METADATA-PROBE");
+if (!adminProbe.some((f) => f.startsWith("transcripts/"))) F("GU2", `control: an Admin naming Atlas in metadata did not run as the Admin's own turn: ${adminProbe.join(", ")}`);
+if (adminProbe.some((f) => f.startsWith("agents/"))) F("GU2", `an Admin naming Atlas in metadata reached a User agent's store: ${adminProbe.join(", ")}`);
 // A User can't redirect a turn with metadata: User 2's agentId naming Atlas is dropped, and the turn is Delta's.
 const redirected = await post("/v1/chat/completions", { model: "mindstone/ua-b1", metadata: { agentId: "ua-a1" }, messages: [{ role: "user", content: "LEARN-NONE redirect" }] }, who("user", "user-two", "r9"));
 if (redirected.status !== 200 || grepData("LEARN-NONE redirect").some((f) => !f.startsWith("agents/ua-b1/")) || !transcriptKeys("ua-b1").includes("user:user-two:ua-b1:r9")) F("GU2", `User 2 metadata naming Atlas: ${redirected.status} ${redirected.text.slice(0, 200)}`);
@@ -612,6 +646,13 @@ for (const [label, call] of installCases) {
   const r = await call();
   if (r.status !== 404 || !r.text.includes("agent_unavailable")) F("GU2", `${label} for a listed User agent: ${r.status} ${r.text.slice(0, 200)}`);
 }
+// The owner's own headers without a signature (#394): refused at the request's entry, 401 identity_signature_required,
+// before any User agent is looked up, on both turn routes.
+for (const [path, body] of [["/v1/chat/completions", { model: "mindstone/ua-a1", messages: [{ role: "user", content: "REFUSED-PROBE" }] }], ["/v1/responses", { model: "mindstone/ua-a1", input: "REFUSED-PROBE" }]]) {
+  const res = await fetch(process.env.BASE + path, { method: "POST", headers: { ...auth, ...who("user", "user-one", "r1") }, body: JSON.stringify(body) });
+  const text = await res.text();
+  if (res.status !== 401 || !text.includes("identity_signature_required")) F("GU2", `${path}, User 1 naming Atlas unsigned: ${res.status} ${text.slice(0, 200)}`);
+}
 const stored = grepData("REFUSED-PROBE");
 if (stored.length) F("GU2", `a refused request stored something: ${stored.join(", ")}`);
 console.log("GU2 ok");
@@ -625,8 +666,10 @@ if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:shared-c") || !transc
 if (transcriptKeys("ua-a1").some((k) => !k.startsWith("user:user-one:ua-a1:"))) F("GU3", `a key in Atlas store is not its own: ${transcriptKeys("ua-a1").join(", ")}`);
 await chat("user", "user-one", "mindstone/ua-a1", undefined, "LEARN-NONE no conversation");
 if (!transcriptKeys("ua-a1").includes("user:user-one:ua-a1:%no-conversation")) F("GU3", `with no conversation id (single-session mode): ${transcriptKeys("ua-a1").join(", ")}`);
+// The Console routes keep metadata.sessionKey only for the install caller (#394: a signed request's is dropped, below),
+// so the install names the key there.
 const reserved = [
-  ["the Admin metadata", () => post("/v1/chat/completions", { model: "mindstone/default", metadata: { sessionKey: "user:user-one:ua-a1:a1-c1" }, messages: [{ role: "user", content: "x" }] }, who("admin", "user-admin", "r2"))],
+  ["chat completions metadata", () => post("/v1/chat/completions", { model: "mindstone/default", metadata: { sessionKey: "user:user-one:ua-a1:a1-c1" }, messages: [{ role: "user", content: "x" }] })],
   ["REST chat/send", () => post("/chat/send", { text: "x", sessionKey: "user:user-one:ua-a1:a1-c1" })],
   ["REST chat/abort", () => post("/chat/abort", { sessionKey: "USER:user-one:ua-a1:a1-c1" })],
   ["RPC chat.send", () => post("/rpc", { id: 1, method: "chat.send", params: { message: "x", sessionKey: "user:user-one:ua-a1:a1-c1" } })],
@@ -641,6 +684,11 @@ for (const [label, call] of reserved) {
   const r = await call();
   if (r.status !== 400 || !r.text.includes("reserved_session_key")) F("GU3", `a user: session key from ${label}: ${r.status} ${r.text.slice(0, 200)}`);
 }
+// The Admin naming a user: key in metadata (#394): a signed request's metadata.sessionKey is dropped, so the turn is the
+// Admin's own, in its own session, and never reaches User 1's.
+const adminKey = await post("/v1/chat/completions", { model: "mindstone/default", metadata: { sessionKey: "user:user-one:ua-a1:a1-c1" }, messages: [{ role: "user", content: "LEARN-NONE ADMIN-SESSION-PROBE" }] }, who("admin", "user-admin", "r2"));
+if (adminKey.status !== 200) F("GU3", `control: the Admin's turn naming a user: key in metadata: ${adminKey.status} ${adminKey.text.slice(0, 200)}`);
+if (grepData("ADMIN-SESSION-PROBE").some((f) => f.startsWith("agents/"))) F("GU3", "a user: session key from the Admin metadata reached a User agent's session");
 console.log("GU3 ok");
 });
 
@@ -823,13 +871,15 @@ start_gateway GU9
 cat >"${UNIT_DIR}/nomodel.mjs" <<'JS'
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { signFor } from "./identity.mjs";
 const F = (what) => { console.error(`FAIL GU9: ${what}`); process.exit(1); };
 // (GU9 is one group: SMOKE_CONTINUE needs nothing more here.)
 const headers = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": "n1-c1" };
 const chats = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).filter((l) => JSON.parse(l).role === "chat").length;
 const before = chats();
 for (const [path, body] of [["/v1/chat/completions", { model: "mindstone/ua-n1", messages: [{ role: "user", content: "LEARN-NONE hello" }] }], ["/v1/responses", { model: "mindstone/ua-n1", input: "LEARN-NONE hello" }]]) {
-  const res = await fetch(process.env.BASE + path, { method: "POST", headers, body: JSON.stringify(body) });
+  const text0 = JSON.stringify(body);
+  const res = await fetch(process.env.BASE + path, { method: "POST", headers: signFor("POST", path, text0, headers), body: text0 });
   const text = await res.text();
   if (res.status !== 200 || !text.includes("This agent has no model to run on")) F(`${path}: ${res.status} ${text.slice(0, 300)}`);
 }
@@ -861,6 +911,7 @@ cat >"${UNIT_DIR}/unconfigured.mjs" <<'JS'
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { signFor } from "./identity.mjs";
 const { SETUP_INCOMPLETE_STATUS, SETUP_INCOMPLETE_USER_TEXT } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
 const { runConfiguredRoute, turnAgentStore } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
 const { turnCallerOf, unavailableUserAgentModelText, NO_USER_AGENT_MODEL_TEXT } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/user-agents.js`);
@@ -870,7 +921,7 @@ const D = process.env.DATA;
 const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
 const auth = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json" };
 const who = (user, conv) => ({ "x-mindstone-user-role": "user", "x-mindstone-user-id": user, "x-mindstone-conversation-id": conv });
-const post = async (path, body, headers) => { const res = await fetch(process.env.BASE + path, { method: "POST", headers: { ...auth, ...headers }, body: JSON.stringify(body) }); return { status: res.status, text: await res.text() }; };
+const post = async (path, body, headers) => { const text = JSON.stringify(body); const res = await fetch(process.env.BASE + path, { method: "POST", headers: signFor("POST", path, text, { ...auth, ...headers }), body: text }); return { status: res.status, text: await res.text() }; };
 const chats = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).filter((l) => JSON.parse(l).role === "chat").length;
 const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); const s = statSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
 const hashes = (dir) => Object.fromEntries(walk(dir).sort().map((f) => [relative(D, f), createHash("sha256").update(readFileSync(f)).digest("hex")]));
