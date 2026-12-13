@@ -15,8 +15,9 @@
 #   (e) the other stack's containers are stopped: still refused
 #   (f) a COMPOSE_PROJECT_NAME left in the shell: the check uses the name compose gets (from the installer)
 #   (g) several folders for one name; a container with no folder label; docker ps -a failing (with and
-#       without a message); a name compose can't use; label lines with a trailing CR or space, and a
-#       line that isn't a label
+#       without a message); a name compose can't use; a label line ending in a CR; a line that isn't
+#       a label (the rest of one with a line break); a folder whose name ends in a space; a label
+#       recorded through a link since pointed at this folder
 #   (h) install-stack.ps1, checked by its text (pwsh, where installed, also parses it)
 #   (i) where the sh check runs: at a terminal, before a port is checked and before anything is asked
 # Every install folder here has a space in its path. Ports: MINDSTONE_SMOKE_PORT_BASE+1 to +5 (+5 is
@@ -85,9 +86,11 @@ t("a different folder refuses, and the same one goes on", /if \(-not \(Test-Same
 t("a container with no folder label refuses", /if \(-not \$dir\) \{\s*\n\s*Exit-Install "[^"\n]*no folder label/.test(body));
 t("docker ps -a failing refuses, with docker's own error when it gave one", /if \(\$listed\.ExitCode -ne 0\) \{\s*\n\s*\$why = \(\$listed\.Errors \+ ' ' \+ \$listed\.Output\)\.Trim\(\)\s*\n\s*if \(\$why\) \{ \$why = ": \$why" \}\s*\n\s*Exit-Install "The installer couldn't list Docker's containers[^"\n]*exit code \$\(\$listed\.ExitCode\)\$why\)/.test(body));
 t("the name is checked as one compose can use before the check prints it", /\n\s+\$S\.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'\n\s+if \(\$S\.Project -cnotmatch '\\A\[a-z0-9\]\[a-z0-9_-\]\*\\z'\) \{ Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _\.' \}\n(\s+#[^\n]*\n)*\s+Assert-ProjectOwner \$S\.Project\n/.test(s));
-t("label lines are trimmed at the end, and a line that isn't a dir= label is skipped", /\$line = \$line\.TrimEnd\(\)\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{ continue \}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(body));
-t("this install's own folder, deleted, goes on: resolved the same way, before the deleted-folder refusal",
-  /\$found = Resolve-PhysicalDir -Path \$dir -FollowLast\n(\s+#[^\n]*\n)*\s+if \(\$found\.Code -eq 0 -and \[IO\.Path\]::IsPathRooted\(\$dir\) -and -not \[IO\.Directory\]::Exists\(\$found\.Path\) -and \(Test-SamePath \$found\.Path \$here\)\) \{ continue \}\n\s+if \(\$found\.Code -ne 0 -or/.test(body));
+const loop = body.slice(body.indexOf("foreach ($line"));
+t("label lines keep a trailing space (nothing trims them), and a line that isn't a dir= label refuses",
+  loop.length > 0 && !/Trim(End)?\(/.test(loop) && /if \(-not \$line\) \{ continue \}\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{\s*\n\s*Exit-Install "[^"\n]*holds a line break[^"\n]*"\s*\n\s*\}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(loop));
+t("this install's own folder, deleted, goes on: the exact path only, before the deleted-folder refusal",
+  /\$found = Resolve-PhysicalDir -Path \$dir -FollowLast\n(\s+#[^\n]*\n)*\s+if \(-not \[IO\.Directory\]::Exists\(\$dir\) -and \(Test-SamePath \$dir \$here\)\) \{ continue \}\n\s+if \(\$found\.Code -ne 0 -or/.test(body));
 const gone = body.indexOf("a folder that no longer exists");
 const lineEnd = body.indexOf("\n", gone);
 const msg = gone < 0 ? "" : body.slice(gone, lineEnd);
@@ -405,12 +408,23 @@ BAD='Bad"$(name)'
 printf 'running|%s|%s\n' "${BAD}" "${TMP_DIR}/nowhere" >"${ROWS}"
 run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT="${BAD}" -- --dir "${A}"
 check "(g) a name compose can't use is refused as such, before the check could print it in a command" '[[ "${rc}" != 0 && "${out}" == *"MINDSTONE_PROJECT must be lowercase letters, digits, - and _."* && "${out}" != *"docker rm -f"* ]] && nothing_ran'
-printf 'running|mindstone-stack|%s\r  \n' "${A}" >"${ROWS}"
+printf 'running|mindstone-stack|%s\r\n' "${A}" >"${ROWS}"
 run_install pipe "${ELSEWHERE}" -- --dir "${A}"
-check "(g) this folder's label line ending in a carriage return and spaces: the same folder, goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
+check "(g) this folder's label line ending in a carriage return: the same folder, goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
 printf 'running|mindstone-stack|%s\n' "${A}" >"${ROWS}"
-run_install pipe "${ELSEWHERE}" PS_EXTRA_LINE="not a label line" -- --dir "${A}"
-check "(g) a line that isn't a dir= label is no folder: the same folder goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
+run_install pipe "${ELSEWHERE}" PS_EXTRA_LINE="other" -- --dir "${A}"
+check "(g) a line that isn't a dir= label (the rest of a label with a line break): refused" '[[ "${rc}" != 0 && "${out}" == *"with a folder label the installer can'"'"'t read (it holds a line break)"* ]] && nothing_ran'
+# A folder whose name ends in a space is another folder: a stack there holds the name.
+SP="${TMP_DIR}/space end"; SPS="${TMP_DIR}/space end "
+mkdir -p "${SPS}"; printf 'running|mindstone-stack|%s\n' "${SPS}" >"${ROWS}"
+run_install pipe "${ELSEWHERE}" -- --dir "${SP}" --console-port "${P3}" --gateway-port "${P4}"
+check "(g) a stack at a folder whose name ends in a space: an install into the name without it is refused" '[[ "${rc}" != 0 && "${out}" == *"already installed at ${SPS}."* && ! -e "${SP}" ]] && nothing_ran'
+# A label recorded through a link that has since been pointed at this new folder: not this folder.
+mkdir -p "${TMP_DIR}/was/link self" "${TMP_DIR}/now"; ln -s "${TMP_DIR}/was" "${TMP_DIR}/a link"
+printf 'running|mindstone-stack|%s\n' "${TMP_DIR}/a link/link self" >"${ROWS}"
+rm "${TMP_DIR}/a link"; ln -s "${TMP_DIR}/now" "${TMP_DIR}/a link"
+run_install pipe "${ELSEWHERE}" -- --dir "${TMP_DIR}/now/link self" --console-port "${P3}" --gateway-port "${P4}"
+check "(g) a label through a link now pointed at this new folder: refused, naming the label" '[[ "${rc}" != 0 && "${out}" == *"installed at ${TMP_DIR}/a link/link self, a folder that no longer exists"* && ! -e "${TMP_DIR}/now/link self" ]] && nothing_ran'
 
 echo "== (i) where the sh check runs =="
 order="$(awk '/^  COMPOSE_PROJECT_NAME="\$\(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack\)"$/ { n = NR } /^ *check_project_owner / { c = NR; cc++ } /^  choose_port CONSOLE_PORT / && !p { p = NR } END { print n + 0, c + 0, cc + 0, p + 0 }' "${INSTALLER}")"

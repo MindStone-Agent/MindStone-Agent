@@ -460,15 +460,18 @@ check_project_owner() {
     fail "The installer couldn't list Docker's containers to check that the project name ${name} isn't another install's (docker ps -a failed with exit code ${rc}${why:+: ${why}}). Nothing was changed."
   fi
   while IFS= read -r line; do
-    # A trailing carriage return or space is not part of the folder; a line that isn't one of the
-    # labels asked for (dir=...) is not a folder at all.
-    while [[ "${line}" == *[[:space:]] ]]; do line="${line%?}"; done
-    [[ "${line}" == dir=* ]] || continue
+    # A line ending (CR) is not part of the folder; a space is (a folder's name may end in one).
+    line="${line%$'\r'}"
+    [[ -n "${line}" ]] || continue
+    # docker prints one dir= line per container: a line without it is the rest of a label that holds a
+    # line break, so that container's folder can't be read.
+    [[ "${line}" == dir=* ]] || fail "A container in Docker carries the compose project name ${name} with a folder label the installer can't read (it holds a line break), so it can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
     dir="${line#dir=}"
     [[ -n "${dir}" ]] || fail "A container in Docker carries the compose project name ${name} but no folder label, so the installer can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
-    # This install's own folder, deleted since and installed into again, is still this folder: resolved
-    # the way INSTALL_DIR was (resolve_dir), it goes on, as an update does.
-    [[ -e "${dir}" || "${dir}" != /* || "$(resolve_dir "${dir}" 2>/dev/null)" != "${here}" ]] || continue
+    # This install's own folder, deleted since and installed into again, is still this folder: the label
+    # is the very path this run installs into (the installer records the path it resolved), and it goes
+    # on, as an update does. Only that exact path counts: no symlink or ".." is followed here.
+    [[ -e "${dir}" || "${dir}" != "${here}" ]] || continue
     resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)" ||
       fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). Nothing was changed."
     [[ "${resolved}" == "${here}" ]] ||

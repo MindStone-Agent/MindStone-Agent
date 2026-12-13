@@ -1009,18 +1009,21 @@ leaves the folder, if you added files of your own such as compose.override.yml.)
             Exit-Install "The installer couldn't list Docker's containers to check that the project name $Name isn't another install's (docker ps -a failed with exit code $($listed.ExitCode)$why). Nothing was changed."
         }
         foreach ($line in ($listed.Output -split "\r?\n")) {
-            # A trailing carriage return or space is not part of the folder; a line that isn't one of
-            # the labels asked for (dir=...) is not a folder at all.
-            $line = $line.TrimEnd()
-            if (-not $line.StartsWith('dir=', [StringComparison]::Ordinal)) { continue }
+            # The split takes off the line ending (CR); a space is part of the folder. docker prints one
+            # dir= line per container: a line without it is the rest of a label that holds a line break.
+            if (-not $line) { continue }
+            if (-not $line.StartsWith('dir=', [StringComparison]::Ordinal)) {
+                Exit-Install "A container in Docker carries the compose project name $Name with a folder label the installer can't read (it holds a line break), so it can't tell which install it belongs to. Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>'. Nothing was changed."
+            }
             $dir = $line.Substring(4)
             if (-not $dir) {
                 Exit-Install "A container in Docker carries the compose project name $Name but no folder label, so the installer can't tell which install it belongs to. Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>'. Nothing was changed."
             }
             $found = Resolve-PhysicalDir -Path $dir -FollowLast
-            # This install's own folder, deleted since and installed into again, is still this folder:
-            # resolved the way the install folder was, it goes on, as an update does.
-            if ($found.Code -eq 0 -and [IO.Path]::IsPathRooted($dir) -and -not [IO.Directory]::Exists($found.Path) -and (Test-SamePath $found.Path $here)) { continue }
+            # This install's own folder, deleted since and installed into again, is still this folder: the
+            # label is the very path this run installs into, and it goes on, as an update does. Only that
+            # exact path counts (case ignored on Windows): no link or ".." is followed here.
+            if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { continue }
             if ($found.Code -ne 0 -or -not [IO.Directory]::Exists($found.Path)) {
                 Exit-Install "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists (or can't be read). Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Or remove the old stack's containers first: docker rm -f (docker ps -aq --filter `"label=com.docker.compose.project=$Name`") (its data volumes ${Name}_* are kept). Nothing was changed."
             }

@@ -156,7 +156,11 @@ all_mutants() {
   mutant sh i check-after-the-questions "${CALL}" "${NAME_ONLY}" "${MAKE_DIR}" "${CHECK_CALL}${MAKE_DIR}"
   mutant sh a2 check-only-for-the-default-name "${LOCALS}" "${LOCALS}"$'  [[ "${name}" == mindstone-stack ]] || return 0\n'
   mutant sh a2 default-folder-skips-check "${LOCALS}" "${LOCALS}"$'  [[ "${INSTALL_DIR}" != "${HOME_PHYSICAL}/.mindstone-stack" ]] || return 0\n'
-  mutant sh d2 own-deleted-folder-refused '[[ -e "${dir}" || "${dir}" != /* || "$(resolve_dir "${dir}" 2>/dev/null)" != "${here}" ]] || continue' ':'
+  mutant sh d2 own-deleted-folder-refused '[[ -e "${dir}" || "${dir}" != "${here}" ]] || continue' ':'
+  # (second review of #583) exact path for this install's own deleted folder; spaces kept; a broken label refuses
+  mutant sh g own-deleted-folder-through-links '[[ -e "${dir}" || "${dir}" != "${here}" ]] || continue' '[[ -e "${dir}" || "$(resolve_dir "${dir}" 2>/dev/null)" != "${here}" ]] || continue'
+  mutant sh g trailing-spaces-trimmed "line=\"\${line%\$'\\r'}\"" 'while [[ "${line}" == *[[:space:]] ]]; do line="${line%?}"; done'
+  mutant sh g non-label-line-skipped '[[ "${line}" == dir=* ]] || fail' '[[ "${line}" == dir=* ]] || continue; : fail'
   mutant sh g name-validated-after-check "${CALL}" "${NAME_ONLY%"${VALIDATE}"}${CHECK_CALL}${VALIDATE}"
   # --- install-stack.ps1, by its text
   mutant ps1 h ps1-compare-to-script-folder '$here = $S.InstallDir' '$here = $PSScriptRoot'
@@ -169,7 +173,10 @@ all_mutants() {
   mutant ps1 h ps1-stopped-containers-not-listed "@('ps', '-a', '--filter'" "@('ps', '--filter'"
   mutant ps1 h ps1-empty-folder-label-let-through 'if (-not $dir) {' 'if ($false) {'
   mutant ps1 h ps1-docker-ps-failure-let-through 'if ($listed.ExitCode -ne 0) {' 'if ($false) {'
-  mutant ps1 h ps1-own-deleted-folder-refused '-and (Test-SamePath $found.Path $here)) { continue }' '-and (Test-SamePath $found.Path $here)) { }'
+  mutant ps1 h ps1-own-deleted-folder-refused 'if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { continue }' 'if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { }'
+  mutant ps1 h ps1-own-deleted-folder-through-links 'if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { continue }' 'if ($found.Code -eq 0 -and -not [IO.Directory]::Exists($found.Path) -and (Test-SamePath $found.Path $here)) { continue }'
+  mutant ps1 h ps1-trailing-spaces-trimmed '            if (-not $line) { continue }' '            $line = $line.TrimEnd(); if (-not $line) { continue }'
+  mutant ps1 h ps1-non-label-line-skipped $'if (-not $line.StartsWith(\'dir=\', [StringComparison]::Ordinal)) {\n                Exit-Install "A container' $'if (-not $line.StartsWith(\'dir=\', [StringComparison]::Ordinal)) {\n                continue; "A container'
   mutant ps1 h ps1-name-validated-after-check "${PS_VALIDATE}${PS_CALL}" "${PS_CALL}" "${PS_PIN}" "${PS_VALIDATE}${PS_PIN}"
 }
 
