@@ -6,15 +6,21 @@
 # A case can also write that file itself (a fixture).
 #   (a) two folders: the second refuses by default, goes ahead with MINDSTONE_PROJECT=other, and the
 #       first is left as it was (its files, its containers, no compose call names it)
+#   (a2) the same under a name of your own, and for an install into the default folder (no --dir)
 #   (b) an update of the same folder goes ahead: run as `bash -s` (curl | bash) and as `bash <file>`,
 #       from a folder that is neither the install nor the script's
 #   (c) the folder recorded through a symlink: the same folder goes ahead; a link to another one refuses
 #   (d) the recorded folder no longer exists: refused, naming it, the other name first, then the removal
+#   (d2) this install's own folder was deleted and is installed into again: it goes ahead, as before
 #   (e) the other stack's containers are stopped: still refused
 #   (f) a COMPOSE_PROJECT_NAME left in the shell: the check uses the name compose gets (from the installer)
-#   (g) several folders for one name; a container with no folder label; docker ps -a failing
+#   (g) several folders for one name; a container with no folder label; docker ps -a failing (with and
+#       without a message); a name compose can't use; label lines with a trailing CR or space, and a
+#       line that isn't a label
 #   (h) install-stack.ps1, checked by its text (pwsh, where installed, also parses it)
-# Every install folder here has a space in its path. Ports: MINDSTONE_SMOKE_PORT_BASE+1 to +4.
+#   (i) where the sh check runs: at a terminal, before a port is checked and before anything is asked
+# Every install folder here has a space in its path. Ports: MINDSTONE_SMOKE_PORT_BASE+1 to +5 (+5 is
+# held by a listener of the smoke's own, as a busy port).
 # INSTALLER and PS1_INSTALLER run other copies (the mutation harness does); SMOKE_ONLY=ps1 runs (h)
 # alone; SMOKE_KEEP_GOING=1 reports every failed check, then exits 1. Exit 0: passed. Exit 2: SKIP, a
 # port it needs is in use here, nothing was checked. Any other non-zero: a check failed.
@@ -27,7 +33,11 @@ PS1_INSTALLER="${PS1_INSTALLER:-${ROOT}/install-stack.ps1}"
 # Absolute: the installer runs from other folders.
 INSTALLER="$(cd "$(dirname "${INSTALLER}")" && pwd)/$(basename "${INSTALLER}")"
 TMP_DIR="$(cd -P "$(mktemp -d)" && pwd -P)"
-cleanup() { rm -rf "${TMP_DIR}"; }
+HOLDER=""
+cleanup() {
+  if [[ -n "${HOLDER}" ]]; then kill "${HOLDER}" >/dev/null 2>&1 || true; wait "${HOLDER}" >/dev/null 2>&1 || true; fi
+  rm -rf "${TMP_DIR}"
+}
 trap 'status=$?; cleanup; if [[ "${status}" -eq 0 && "${SMOKE_REACHED_END:-}" != "1" ]]; then echo "Install project smoke stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 cd "${ROOT}"
 
@@ -73,7 +83,11 @@ t("a recorded folder that no longer exists refuses",
   /if \(\$found\.Code -ne 0 -or -not \[IO\.Directory\]::Exists\(\$found\.Path\)\) \{\s*\n\s*Exit-Install "[^"\n]*a folder that no longer exists/.test(body));
 t("a different folder refuses, and the same one goes on", /if \(-not \(Test-SamePath \$found\.Path \$here\)\) \{\s*\n\s*Exit-Install "A MindStone stack named \$Name is already installed at \$dir\./.test(body));
 t("a container with no folder label refuses", /if \(-not \$dir\) \{\s*\n\s*Exit-Install "[^"\n]*no folder label/.test(body));
-t("docker ps -a failing refuses, with docker's own error", /if \(\$listed\.ExitCode -ne 0\) \{\s*\n\s*\$why = \(\$listed\.Errors \+ ' ' \+ \$listed\.Output\)\.Trim\(\)\s*\n\s*Exit-Install "The installer couldn't list Docker's containers[^"\n]*\$why/.test(body));
+t("docker ps -a failing refuses, with docker's own error when it gave one", /if \(\$listed\.ExitCode -ne 0\) \{\s*\n\s*\$why = \(\$listed\.Errors \+ ' ' \+ \$listed\.Output\)\.Trim\(\)\s*\n\s*if \(\$why\) \{ \$why = ": \$why" \}\s*\n\s*Exit-Install "The installer couldn't list Docker's containers[^"\n]*exit code \$\(\$listed\.ExitCode\)\$why\)/.test(body));
+t("the name is checked as one compose can use before the check prints it", /\n\s+\$S\.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'\n\s+if \(\$S\.Project -cnotmatch '\\A\[a-z0-9\]\[a-z0-9_-\]\*\\z'\) \{ Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _\.' \}\n(\s+#[^\n]*\n)*\s+Assert-ProjectOwner \$S\.Project\n/.test(s));
+t("label lines are trimmed at the end, and a line that isn't a dir= label is skipped", /\$line = \$line\.TrimEnd\(\)\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{ continue \}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(body));
+t("this install's own folder, deleted, goes on: resolved the same way, before the deleted-folder refusal",
+  /\$found = Resolve-PhysicalDir -Path \$dir -FollowLast\n(\s+#[^\n]*\n)*\s+if \(\$found\.Code -eq 0 -and \[IO\.Path\]::IsPathRooted\(\$dir\) -and -not \[IO\.Directory\]::Exists\(\$found\.Path\) -and \(Test-SamePath \$found\.Path \$here\)\) \{ continue \}\n\s+if \(\$found\.Code -ne 0 -or/.test(body));
 const gone = body.indexOf("a folder that no longer exists");
 const lineEnd = body.indexOf("\n", gone);
 const msg = gone < 0 ? "" : body.slice(gone, lineEnd);
@@ -103,10 +117,10 @@ fi
 
 # --- Ports: the installs here are given theirs, so they must be free --------------------------------
 BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
-P1=$((BASE + 1)); P2=$((BASE + 2)); P3=$((BASE + 3)); P4=$((BASE + 4))
+P1=$((BASE + 1)); P2=$((BASE + 2)); P3=$((BASE + 3)); P4=$((BASE + 4)); P5=$((BASE + 5))
 in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 busy=""
-for port in "${P1}" "${P2}" "${P3}" "${P4}"; do ! in_use "${port}" || busy="${busy} ${port}"; done
+for port in "${P1}" "${P2}" "${P3}" "${P4}" "${P5}"; do ! in_use "${port}" || busy="${busy} ${port}"; done
 if [[ -n "${busy}" ]]; then
   echo "SKIP: in use on this machine:${busy}. Free them, or set MINDSTONE_SMOKE_PORT_BASE; nothing was checked." >&2
   exit 2
@@ -156,6 +170,7 @@ case "$1" in
       esac
     done
     if [[ -n "${PS_FAIL:-}" && "${all}" == 1 ]]; then echo "Cannot connect to the Docker daemon (stub)" >&2; exit 1; fi
+    if [[ -n "${PS_FAIL_QUIET:-}" && "${all}" == 1 ]]; then exit 1; fi
     label='{{.Label "com.docker.compose.project.working_dir"}}'
     # Only the folder label is answered; the ports query ({{.Ports}}) finds nothing published.
     [[ "${format}" == *"${label}"* ]] || exit 0
@@ -166,6 +181,8 @@ case "$1" in
       # A stack has several containers: each prints its own line.
       for _ in 1 2 3; do printf '%s%s%s\n' "${pre}" "${dir}" "${post}"; done
     done <"${ROWS}"
+    # A line docker might print that isn't one of the labels asked for.
+    [[ -z "${PS_EXTRA_LINE:-}" ]] || printf '%s\n' "${PS_EXTRA_LINE}"
     exit 0 ;;
   compose)
     d=""; prev=""
@@ -192,7 +209,7 @@ EOF
 for tool in launchctl systemctl loginctl; do printf '#!/usr/bin/env bash\nexit 1\n' >"${STUB}/${tool}"; done
 chmod +x "${STUB}"/*
 export HOME="${TMP_DIR}/home"; mkdir -p "${HOME}"
-unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTONE_REF CONSOLE_REF MINDSTONE_PROJECT COMPOSE_PROJECT_NAME PS_FAIL
+unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTONE_REF CONSOLE_REF MINDSTONE_PROJECT COMPOSE_PROJECT_NAME PS_FAIL PS_FAIL_QUIET PS_EXTRA_LINE
 
 # The installer in a session of its own (no /dev/tty, as under automation), in a given folder, with a
 # given stdin; killed after 120 s. Output and exit code go to files.
@@ -221,22 +238,57 @@ while True:
     time.sleep(0.05)
 open(rcfile, "w").write(str(os.waitstatus_to_exitcode(status)))
 EOF
+# The installer at a terminal made for it, the answers typed ahead, input not echoed.
+cat >"${TMP_DIR}/drive-tty.py" <<'EOF'
+import os, pty, select, signal, sys, termios, time
+outfile, rcfile, cwd, answers = sys.argv[1:5]
+cmd = sys.argv[5:]
+pid, master = pty.fork()
+if pid == 0:
+    os.chdir(cwd)
+    attrs = termios.tcgetattr(0); attrs[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, attrs)
+    os.execvp(cmd[0], cmd)
+os.write(master, open(answers, "rb").read())
+chunks = []
+deadline = time.time() + 60
+while True:
+    if time.time() > deadline:
+        os.kill(pid, signal.SIGKILL)
+        chunks.append(b"\n[smoke: no answer at the terminal after 60 s]\n")
+        deadline = time.time() + 600
+    ready, _, _ = select.select([master], [], [], 1)
+    if not ready:
+        continue
+    try:
+        data = os.read(master, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    chunks.append(data)
+_, status = os.waitpid(pid, 0)
+open(outfile, "wb").write(b"".join(chunks).replace(b"\r\n", b"\n"))
+open(rcfile, "w").write(str(os.waitstatus_to_exitcode(status)))
+EOF
 
 SHA=1111111111111111111111111111111111111111
 ELSEWHERE="${TMP_DIR}/elsewhere"; mkdir -p "${ELSEWHERE}"
 # run_install MODE CWD [NAME=VALUE ...] -- ARGS...: one installer run; sets out and rc.
 #   MODE file: bash <installer> ARGS. MODE pipe: the installer on stdin, as curl | bash -s -- ARGS.
+#   MODE tty: bash <installer> ARGS at a terminal, with ${TTY_ANSWERS} typed ahead and no --admin-email,
+#   so the installer would ask for the admin's details.
 run_install() {
-  local mode="$1" cwd="$2" stdin=/dev/null
+  local mode="$1" cwd="$2" stdin=/dev/null driver="${TMP_DIR}/drive.py"
   shift 2
   local envs=()
   while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
   shift
-  local cmd=(bash "${INSTALLER}")
+  local cmd=(bash "${INSTALLER}") admin=(--admin-email owner@example.com)
   if [[ "${mode}" == pipe ]]; then cmd=(bash -s --); stdin="${INSTALLER}"; fi
+  if [[ "${mode}" == tty ]]; then driver="${TMP_DIR}/drive-tty.py"; stdin="${TTY_ANSWERS}"; admin=(); fi
   : >"${CALLS}"
-  perl -e 'alarm 180; exec @ARGV' env PATH="${STUB}:${PATH}" ${envs[@]+"${envs[@]}"} python3 "${TMP_DIR}/drive.py" "${TMP_DIR}/out" "${TMP_DIR}/rc" "${cwd}" "${stdin}" \
-    "${cmd[@]}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com "$@" || true
+  perl -e 'alarm 180; exec @ARGV' env PATH="${STUB}:${PATH}" ${envs[@]+"${envs[@]}"} python3 "${driver}" "${TMP_DIR}/out" "${TMP_DIR}/rc" "${cwd}" "${stdin}" \
+    "${cmd[@]}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater ${admin[@]+"${admin[@]}"} "$@" || true
   out="$(cat "${TMP_DIR}/out" 2>/dev/null || true)"; rc="$(cat "${TMP_DIR}/rc" 2>/dev/null || echo 999)"
   # A run that broke (bash's own error, not the installer's) is reported: the mutation harness counts
   # no kill from it.
@@ -272,6 +324,16 @@ check "(a) the first is still untouched" '[[ "$(tree_hash "${A}")" == "${a_tree}
 run_install pipe "${ELSEWHERE}" -- --dir "${B}"
 check "(a) the second, re-run with no variable, keeps its name from .env and goes ahead" '[[ "${rc}" == 0 && "$(value "${B}" COMPOSE_PROJECT_NAME)" == other ]] && compose_named "${B}"'
 
+echo "== (a2) a name of your own, and the default folder =="
+T1="${TMP_DIR}/team one"; T2="${TMP_DIR}/team two"
+run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT=team -- --dir "${T1}" --console-port "${P3}" --gateway-port "${P4}"
+check "(a2) a first install under a name of your own (team) goes ahead" '[[ "${rc}" == 0 && "$(rows_for team)" == "running|team|${T1}" ]]'
+t1_tree="$(tree_hash "${T1}")"
+run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT=team -- --dir "${T2}" --console-port "${P3}" --gateway-port "${P4}"
+check "(a2) a second folder under that name: refused, the first untouched" '[[ "${rc}" != 0 && "${out}" == *"A MindStone stack named team is already installed at ${T1}."* && ! -e "${T2}" && "$(tree_hash "${T1}")" == "${t1_tree}" && "$(rows_for team)" == "running|team|${T1}" ]] && nothing_ran'
+run_install pipe "${ELSEWHERE}" -- --console-port "${P3}" --gateway-port "${P4}"
+check "(a2) the default folder (no --dir), its name held by another folder: refused, no folder made" '[[ "${rc}" != 0 && "${out}" == *"A MindStone stack named mindstone-stack is already installed at ${A}."* && ! -e "${HOME}/.mindstone-stack" ]] && nothing_ran'
+
 echo "== (b) an update of the same folder goes ahead =="
 run_install pipe "${ELSEWHERE}" -- --dir "${A}"
 check "(b) as curl | bash -s, from another folder: goes ahead and updates the stack" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]] && compose_named "${A}" && grep -qE "^docker compose .* up -d" "${CALLS}"'
@@ -302,6 +364,17 @@ check "(d) nothing ran and no folder was made" 'nothing_ran && [[ ! -e "${D}" ]]
 run_install pipe "${ELSEWHERE}" -- --dir "${A}"
 check "(d) the same for an update of another existing folder" '[[ "${rc}" != 0 && "${out}" == *"installed at ${GONE}, a folder that no longer exists"* ]] && nothing_ran'
 
+echo "== (d2) this install's own folder was deleted, its containers remain =="
+G="${TMP_DIR}/deleted self"
+run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT=selfgone -- --dir "${G}" --console-port "${P3}" --gateway-port "${P4}"
+check "(d2) a first install (selfgone) goes ahead" '[[ "${rc}" == 0 && "$(rows_for selfgone)" == "running|selfgone|${G}" ]]'
+rm -rf "${G}"
+run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT=selfgone -- --dir "${G}" --console-port "${P3}" --gateway-port "${P4}"
+check "(d2) installing again into the same, deleted folder goes ahead, as before" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && -d "${G}" && "$(rows_for selfgone)" == "running|selfgone|${G}" ]]'
+rm -rf "${G}"
+run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT=selfgone -- --dir "${TMP_DIR}/not deleted self" --console-port "${P3}" --gateway-port "${P4}"
+check "(d2) another folder, with that deleted folder recorded: still refused, naming it" '[[ "${rc}" != 0 && "${out}" == *"installed at ${G}, a folder that no longer exists"* && ! -e "${TMP_DIR}/not deleted self" ]] && nothing_ran'
+
 echo "== (e) the other stack is stopped =="
 printf 'exited|mindstone-stack|%s\n' "${A}" >"${ROWS}"
 E="${TMP_DIR}/e folder"
@@ -324,8 +397,45 @@ check "(g) a container with no folder label: refused, even run from inside the i
 printf 'running|mindstone-stack|%s\n' "${A}" >"${ROWS}"
 run_install pipe "${ELSEWHERE}" PS_FAIL=1 -- --dir "${A}"
 check "(g) docker ps -a failing: refused, saying the check could not list containers, with docker's error" '[[ "${rc}" != 0 && "${out}" == *"The installer couldn'"'"'t list Docker'"'"'s containers to check that the project name mindstone-stack isn'"'"'t another install'"'"'s (docker ps -a failed with exit code 1: Cannot connect to the Docker daemon (stub)). Nothing was changed."* ]] && nothing_ran'
+run_install pipe "${ELSEWHERE}" PS_FAIL_QUIET=1 -- --dir "${A}"
+check "(g) docker ps -a failing with no message: refused, the message whole" '[[ "${rc}" != 0 && "${out}" == *"(docker ps -a failed with exit code 1). Nothing was changed."* ]] && nothing_ran'
 run_install pipe "${ELSEWHERE}" -- --dir "${A}"
 check "(g) with docker answering again, the same folder goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
+BAD='Bad"$(name)'
+printf 'running|%s|%s\n' "${BAD}" "${TMP_DIR}/nowhere" >"${ROWS}"
+run_install pipe "${ELSEWHERE}" MINDSTONE_PROJECT="${BAD}" -- --dir "${A}"
+check "(g) a name compose can't use is refused as such, before the check could print it in a command" '[[ "${rc}" != 0 && "${out}" == *"MINDSTONE_PROJECT must be lowercase letters, digits, - and _."* && "${out}" != *"docker rm -f"* ]] && nothing_ran'
+printf 'running|mindstone-stack|%s\r  \n' "${A}" >"${ROWS}"
+run_install pipe "${ELSEWHERE}" -- --dir "${A}"
+check "(g) this folder's label line ending in a carriage return and spaces: the same folder, goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
+printf 'running|mindstone-stack|%s\n' "${A}" >"${ROWS}"
+run_install pipe "${ELSEWHERE}" PS_EXTRA_LINE="not a label line" -- --dir "${A}"
+check "(g) a line that isn't a dir= label is no folder: the same folder goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
+
+echo "== (i) where the sh check runs =="
+order="$(awk '/^  COMPOSE_PROJECT_NAME="\$\(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack\)"$/ { n = NR } /^ *check_project_owner / { c = NR; cc++ } /^  choose_port CONSOLE_PORT / && !p { p = NR } END { print n + 0, c + 0, cc + 0, p + 0 }' "${INSTALLER}")"
+check "(i) sh text: the check is called once, right after the name is resolved, before the ports are chosen" 'read -r n c cc p <<<"${order}"; [[ "${cc}" == 1 && "${n}" -gt 0 && "${c}" -gt "${n}" && "${c}" -le $((n + 3)) && "${p}" -gt "${c}" ]]'
+# A busy port of the smoke's own, and the admin's details typed ahead at a terminal.
+python3 -c 'import socket,sys
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(5)
+while True:
+    s.accept()[0].close()' "${P5}" &
+HOLDER=$!
+for _ in $(seq 1 50); do in_use "${P5}" && break; sleep 0.1; done
+in_use "${P5}" || { echo "the listener on ${P5} did not start" >&2; exit 1; }
+TTY_ANSWERS="${TMP_DIR}/tty-answers"
+printf 'owner@example.com\nAdmin\npassword123\npassword123\n' >"${TTY_ANSWERS}"
+printf 'running|mindstone-stack|%s\n' "${A}" >"${ROWS}"
+I="${TMP_DIR}/i folder"
+run_install tty "${ELSEWHERE}" -- --dir "${I}" --console-port "${P5}" --gateway-port "${P4}"
+check "(i) at a terminal, given a busy port: refused for the project, before the port is checked" '[[ "${rc}" != 0 && "${out}" == *"A MindStone stack named mindstone-stack is already installed at ${A}."* && "${out}" != *"in use"* && ! -e "${I}" ]] && nothing_ran'
+run_install tty "${ELSEWHERE}" -- --dir "${I}" --console-port "${P3}" --gateway-port "${P4}"
+check "(i) at a terminal with no --admin-email: refused before the admin is asked anything" '[[ "${rc}" != 0 && "${out}" == *"already installed at ${A}."* && "${out}" != *"Email:"* && ! -e "${I}" ]] && nothing_ran'
+# Controls: with a name nobody holds, the same runs do reach the port check and the questions.
+run_install tty "${ELSEWHERE}" MINDSTONE_PROJECT=ttyfree -- --dir "${I}" --console-port "${P5}" --gateway-port "${P4}"
+check "(i) control: with a free name, the busy port is what stops the run" '[[ "${rc}" != 0 && "${out}" == *"Port ${P5} on 127.0.0.1 is already in use (--console-port)"* ]]'
+run_install tty "${ELSEWHERE}" MINDSTONE_PROJECT=ttyfree -- --dir "${I}" --console-port "${P3}" --gateway-port "${P4}"
+check "(i) control: with a free name, the admin is asked, and the install goes ahead" '[[ "${rc}" == 0 && "${out}" == *"Email:"* && "${out}" == *"MindStone is running."* ]]'
 
 ps1_checks
 

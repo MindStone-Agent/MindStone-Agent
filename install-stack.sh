@@ -455,13 +455,20 @@ check_project_owner() {
   listed="$(docker ps -a --filter "label=com.docker.compose.project=${name}" --format 'dir={{.Label "com.docker.compose.project.working_dir"}}' 2>"${errfile}")" || rc=$?
   why="$(tr '\n' ' ' <"${errfile}")"
   rm -f "${errfile}"
+  why="${why%"${why##*[![:space:]]}"}"
   if [[ "${rc}" != 0 ]]; then
-    fail "The installer couldn't list Docker's containers to check that the project name ${name} isn't another install's (docker ps -a failed with exit code ${rc}: ${why% }). Nothing was changed."
+    fail "The installer couldn't list Docker's containers to check that the project name ${name} isn't another install's (docker ps -a failed with exit code ${rc}${why:+: ${why}}). Nothing was changed."
   fi
   while IFS= read -r line; do
-    [[ -n "${line}" ]] || continue
+    # A trailing carriage return or space is not part of the folder; a line that isn't one of the
+    # labels asked for (dir=...) is not a folder at all.
+    while [[ "${line}" == *[[:space:]] ]]; do line="${line%?}"; done
+    [[ "${line}" == dir=* ]] || continue
     dir="${line#dir=}"
     [[ -n "${dir}" ]] || fail "A container in Docker carries the compose project name ${name} but no folder label, so the installer can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    # This install's own folder, deleted since and installed into again, is still this folder: resolved
+    # the way INSTALL_DIR was (resolve_dir), it goes on, as an update does.
+    [[ -e "${dir}" || "${dir}" != /* || "$(resolve_dir "${dir}" 2>/dev/null)" != "${here}" ]] || continue
     resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)" ||
       fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). Nothing was changed."
     [[ "${resolved}" == "${here}" ]] ||
@@ -778,6 +785,7 @@ MSG
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
   fi
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
+  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   # The name compose will use is this folder's, or the run stops here (#483).
   check_project_owner "${COMPOSE_PROJECT_NAME}"
 
@@ -876,7 +884,6 @@ MSG
   previous_ollama_url="$(env_get "${ENV_FILE}" OLLAMA_BASE_URL)"
   ollama_url="$(setting OLLAMA_BASE_URL "${ollama_url}" MINDSTONE_OLLAMA_BASE_URL "${HOST_OLLAMA_URL}")"
 
-  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   for ref in "${MINDSTONE_REF}" "${CONSOLE_REF}"; do
     # The refs go into download URLs and into git: no "..", which a URL path collapses into
     # another repository, no leading "-", no empty path segment.

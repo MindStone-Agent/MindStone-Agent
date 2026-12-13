@@ -123,10 +123,17 @@ mutant() { # mutant sh|ps1 CASE NAME OLD NEW [OLD NEW ...]
   killed=$((killed + 1))
 }
 
-CALL=$'  COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"\n  # The name compose will use is this folder\'s, or the run stops here (#483).\n  check_project_owner "${COMPOSE_PROJECT_NAME}"\n'
-NAME_ONLY=$'  COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"\n'
+VALIDATE=$'  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."\n'
+CHECK_CALL=$'  # The name compose will use is this folder\'s, or the run stops here (#483).\n  check_project_owner "${COMPOSE_PROJECT_NAME}"\n'
+NAME_ONLY=$'  COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"\n'"${VALIDATE}"
+CALL="${NAME_ONLY}${CHECK_CALL}"
+LOCALS=$'  local name="$1" here="${INSTALL_DIR}" errfile listed line dir resolved why rc=0\n'
+PORTS_DONE=$'  local profiles ollama_url\n'
+MAKE_DIR=$'  make_install_dir\n'
 UP=$'  dc up -d --build --remove-orphans\n'
 PS_CALL=$'        # The name compose will use is this folder\'s, or the run stops here (#483).\n        Assert-ProjectOwner $S.Project\n'
+PS_VALIDATE=$'        if ($S.Project -cnotmatch \'\\A[a-z0-9][a-z0-9_-]*\\z\') { Exit-Install \'MINDSTONE_PROJECT must be lowercase letters, digits, - and _.\' }\n'
+PS_PIN=$'        foreach ($gitRef in @($agentGitRef, $consoleGitRef)) {\n'
 PS_UP=$'        if ($code -ne 0) { Exit-Install "docker compose up failed (exit code $code). See the output above; then run this again." }\n'
 
 all_mutants() {
@@ -144,6 +151,13 @@ all_mutants() {
   # The guard removed: the empty label reaches cd, which stays in the current folder.
   mutant sh g empty-folder-label-let-through '[[ -n "${dir}" ]] || fail "A container in Docker' ': || fail "A container in Docker'
   mutant sh g docker-ps-failure-let-through '2>"${errfile}")" || rc=$?' '2>"${errfile}")" || true'
+  # (review of #583) where the check runs, which names it covers, and this install's own deleted folder
+  mutant sh i check-after-port-choice "${CALL}" "${NAME_ONLY}" "${PORTS_DONE}" "${CHECK_CALL}${PORTS_DONE}"
+  mutant sh i check-after-the-questions "${CALL}" "${NAME_ONLY}" "${MAKE_DIR}" "${CHECK_CALL}${MAKE_DIR}"
+  mutant sh a2 check-only-for-the-default-name "${LOCALS}" "${LOCALS}"$'  [[ "${name}" == mindstone-stack ]] || return 0\n'
+  mutant sh a2 default-folder-skips-check "${LOCALS}" "${LOCALS}"$'  [[ "${INSTALL_DIR}" != "${HOME_PHYSICAL}/.mindstone-stack" ]] || return 0\n'
+  mutant sh d2 own-deleted-folder-refused '[[ -e "${dir}" || "${dir}" != /* || "$(resolve_dir "${dir}" 2>/dev/null)" != "${here}" ]] || continue' ':'
+  mutant sh g name-validated-after-check "${CALL}" "${NAME_ONLY%"${VALIDATE}"}${CHECK_CALL}${VALIDATE}"
   # --- install-stack.ps1, by its text
   mutant ps1 h ps1-compare-to-script-folder '$here = $S.InstallDir' '$here = $PSScriptRoot'
   mutant ps1 h ps1-compare-to-current-folder '$here = $S.InstallDir' '$here = (Get-Location).ProviderPath'
@@ -155,6 +169,8 @@ all_mutants() {
   mutant ps1 h ps1-stopped-containers-not-listed "@('ps', '-a', '--filter'" "@('ps', '--filter'"
   mutant ps1 h ps1-empty-folder-label-let-through 'if (-not $dir) {' 'if ($false) {'
   mutant ps1 h ps1-docker-ps-failure-let-through 'if ($listed.ExitCode -ne 0) {' 'if ($false) {'
+  mutant ps1 h ps1-own-deleted-folder-refused '-and (Test-SamePath $found.Path $here)) { continue }' '-and (Test-SamePath $found.Path $here)) { }'
+  mutant ps1 h ps1-name-validated-after-check "${PS_VALIDATE}${PS_CALL}" "${PS_CALL}" "${PS_PIN}" "${PS_VALIDATE}${PS_PIN}"
 }
 
 all_mutants

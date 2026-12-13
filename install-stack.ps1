@@ -1005,16 +1005,22 @@ leaves the folder, if you added files of your own such as compose.override.yml.)
         $listed = Invoke-Native -FilePath $S.Docker -Capture -ArgumentList @('ps', '-a', '--filter', "label=com.docker.compose.project=$Name", '--format', 'dir={{.Label "com.docker.compose.project.working_dir"}}')
         if ($listed.ExitCode -ne 0) {
             $why = ($listed.Errors + ' ' + $listed.Output).Trim()
-            Exit-Install "The installer couldn't list Docker's containers to check that the project name $Name isn't another install's (docker ps -a failed with exit code $($listed.ExitCode): $why). Nothing was changed."
+            if ($why) { $why = ": $why" }
+            Exit-Install "The installer couldn't list Docker's containers to check that the project name $Name isn't another install's (docker ps -a failed with exit code $($listed.ExitCode)$why). Nothing was changed."
         }
         foreach ($line in ($listed.Output -split "\r?\n")) {
-            if (-not $line) { continue }
-            $dir = $line
-            if ($dir.StartsWith('dir=', [StringComparison]::Ordinal)) { $dir = $dir.Substring(4) }
+            # A trailing carriage return or space is not part of the folder; a line that isn't one of
+            # the labels asked for (dir=...) is not a folder at all.
+            $line = $line.TrimEnd()
+            if (-not $line.StartsWith('dir=', [StringComparison]::Ordinal)) { continue }
+            $dir = $line.Substring(4)
             if (-not $dir) {
                 Exit-Install "A container in Docker carries the compose project name $Name but no folder label, so the installer can't tell which install it belongs to. Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>'. Nothing was changed."
             }
             $found = Resolve-PhysicalDir -Path $dir -FollowLast
+            # This install's own folder, deleted since and installed into again, is still this folder:
+            # resolved the way the install folder was, it goes on, as an update does.
+            if ($found.Code -eq 0 -and [IO.Path]::IsPathRooted($dir) -and -not [IO.Directory]::Exists($found.Path) -and (Test-SamePath $found.Path $here)) { continue }
             if ($found.Code -ne 0 -or -not [IO.Directory]::Exists($found.Path)) {
                 Exit-Install "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists (or can't be read). Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Or remove the old stack's containers first: docker rm -f (docker ps -aq --filter `"label=com.docker.compose.project=$Name`") (its data volumes ${Name}_* are kept). Nothing was changed."
             }
@@ -1253,6 +1259,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
         }
         $S.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'
+        if ($S.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _.' }
         # The name compose will use is this folder's, or the run stops here (#483).
         Assert-ProjectOwner $S.Project
 
@@ -1352,7 +1359,6 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         $previousOllamaUrl = Get-EnvValue $S.EnvFile 'OLLAMA_BASE_URL'
         $gatewayOllamaUrl = Get-Setting 'OLLAMA_BASE_URL' $gatewayOllamaUrl 'MINDSTONE_OLLAMA_BASE_URL' $HostOllamaUrl
 
-        if ($S.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _.' }
         foreach ($gitRef in @($agentGitRef, $consoleGitRef)) {
             if (-not (Test-GitRef $gitRef)) { Exit-Install "Not a git ref: $gitRef" }
         }
