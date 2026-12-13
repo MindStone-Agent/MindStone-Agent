@@ -54,6 +54,7 @@ import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
 import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -67,6 +68,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
@@ -404,6 +406,8 @@ import {
   resolveConnectorCredential,
   shouldTriggerConnectorReply,
   isConnectorOwnerTurn,
+  isOwnerDirectMessage,
+  connectorOwnerSenders,
   isConnectorToolSender,
   trustConnectorContextForToolTurn,
   formatConnectorContextBlock,
@@ -491,6 +495,10 @@ import {
   loadMindStoneSkill,
   loadMindStoneSkillArtifact,
   parseSkillProposal,
+  SKILL_FILES_LIMITS,
+  SKILL_FILES_SANDBOX_ROOT,
+  decodeSkillFilesUpload,
+  type SkillFileEntry,
   buildMindStoneSkillsPrompt,
   skillsLoadOnDemand,
   skillDraftsDir,
@@ -1251,6 +1259,8 @@ function userApiDeps(): UserApiDeps {
  * install no longer has. Undefined: the turn may run.
  */
 async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): Promise<string | undefined> {
+  // The turn's order at the entry points too (#561): an unconfigured install answers with the setup line, never a model refusal.
+  if (isSetupIncomplete(config)) return undefined;
   const locked = userAgentModel(config, record);
   if (!locked) return NO_USER_AGENT_MODEL_TEXT;
   if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);
@@ -1446,7 +1456,22 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
     // The stack's egress proxy (#220), present when the gateway writes its allow-list.
     ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
+    // Installed skills' files (#403), read-only at /skills, when the gateway mirrors them.
+    ...(env.MINDSTONE_SKILL_FILES_DIR ? { skillFiles: true } : {}),
   };
+}
+
+/**
+ * Where a turn's skill_load may point at skills' files (#403): the sandbox's /skills, on an owner's turn
+ * in sandbox mode, with the mirror configured, and a sandbox tool that can read (read or bash). Only a
+ * version the mirror holds now is pointed at (isPublished).
+ */
+export function skillFilesAccessForTurn(config: MindStoneConfig | undefined, audience: RouteAudience, env: NodeJS.ProcessEnv = process.env): { root?: string; isPublished?: (id: string, fingerprint: string) => boolean } {
+  if (audience !== "owner" || config?.sandbox?.enabled !== true || !env.MINDSTONE_SKILL_FILES_DIR) return {};
+  const tools = gatewaySandboxOptions(config, env).tools;
+  if (!tools.includes("read") && !tools.includes("bash")) return {};
+  const sync = activeSkillFilesSync;
+  return { root: SKILL_FILES_SANDBOX_ROOT, isPublished: (id, fingerprint) => sync?.isPublished(id, fingerprint) === true };
 }
 
 export function piSessionRunnerOptions(
@@ -3153,6 +3178,36 @@ function classificationRefused(body: unknown): boolean {
   return field?.outcome === "refuse";
 }
 
+/** A turn the gateway answered itself with the setup-incomplete line (#561): no model was asked, so it never reaches the session. */
+function setupIncompleteAnswered(body: unknown): boolean {
+  return (body as { setupIncomplete?: unknown } | undefined)?.setupIncomplete === true;
+}
+
+/** A turn that asked no model and wrote nothing into the session: classification refused it, or setup isn't finished. */
+function turnNotAsked(body: unknown): boolean {
+  return classificationRefused(body) || setupIncompleteAnswered(body);
+}
+
+/**
+ * The answer on an install with no model or routing set up (#561), for a caller that is not the Console's chat:
+ * a 503 `setup_incomplete`, never a 501 or anything a provider could have said. `x-should-retry: false` keeps an
+ * OpenAI client from retrying it. The text is the same on every surface; a regular User's never names where setup is.
+ */
+const SETUP_INCOMPLETE_HEADERS = { "x-should-retry": "false" };
+
+/** Records the setup-incomplete line as a transcript event, and returns it (its text is what a chat shows). */
+function recordSetupIncomplete(params: { sessionKey: string; agentId: string; audience: RouteAudience; source: TranscriptEntry["source"]; parentId?: string; paths?: AgentPaths; metadata: Record<string, unknown> }): TranscriptEntry {
+  return appendTranscriptEntry({
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+    role: "event",
+    text: setupIncompleteText(params.audience === "owner" ? "owner" : "non_owner"),
+    ...(params.parentId ? { parentId: params.parentId } : {}),
+    source: params.source,
+    metadata: { event: "setup_incomplete", ...params.metadata },
+  }, params.paths ? { paths: params.paths } : undefined);
+}
+
 /**
  * When each turn being answered now started: a background KB re-embed waits
  * while any runs (#156 review), unless it has run so long it may never end (#158).
@@ -3289,6 +3344,10 @@ async function runConfiguredRouteUncounted(input: {
   if (isUserAgentStore(agentPaths) !== (input.audience === "agent_owner")) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   // A User agent's store is that agent's only: its identity, record and files are read for the agent the turn names.
   if (isUserAgentStore(agentPaths) && agentPaths.agentId !== input.agentId) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // Order (#391, #561): the 404s first, so a caller who doesn't own the agent learns nothing, not even "not set up"; then
+  // setup-incomplete, so an unconfigured install answers with the setup line, never a model-lock 409.
+  // No model or routing set up (#561): the placeholder path. isSetupIncomplete names exactly the modes resolveProvider has no provider for.
+  if (isSetupIncomplete(input.config)) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
   // What a User agent's turn may use (design §5.3); undefined for every other turn, which nothing below changes.
   const agentRecord = isUserAgentStore(agentPaths) ? userAgentRecord(agentPaths.dataDir, input.agentId) : undefined;
   const capabilities = capabilitiesForTurn(input.config, agentPaths, agentRecord);
@@ -3298,7 +3357,7 @@ async function runConfiguredRouteUncounted(input: {
   // another way, since Pi would run a model id it doesn't know on another model.
   if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return { routed: true, status: 409, body: { ok: false, error: unavailableUserAgentModelText(lockedModel), code: "model_unavailable" } };
   const provider = resolveProvider(input.config, agentPaths);
-  if (!provider) return { routed: false, status: 501, body: undefined };
+  if (!provider) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
 
   let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience, lockedModel);
   const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
@@ -3723,7 +3782,7 @@ async function runConfiguredRouteUncounted(input: {
         paths: agentPaths,
       }),
       // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
-      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills, files: skillFilesAccessForTurn(input.config, input.audience) }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -4397,6 +4456,8 @@ async function runConfiguredRouteUncounted(input: {
 type GatewayRpcExecution = {
   status: number;
   body: unknown;
+  /** Extra response headers (HTTP only; a WebSocket frame has none). */
+  headers?: Record<string, string>;
 };
 
 async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExecution> {
@@ -4495,20 +4556,12 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner", paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) } });
     return {
-      status: 200,
-      body: rpcSuccess(id, {
-        ok: false,
-        code: "not_implemented",
+      status: SETUP_INCOMPLETE_STATUS,
+      headers: SETUP_INCOMPLETE_HEADERS,
+      body: {
+        ...(rpcError(id, SETUP_INCOMPLETE_CODE, setupIncompleteText("owner")) as Record<string, unknown>),
         persisted: true,
         promptWindow: {
           mode: promptWindow.policy.mode,
@@ -4520,7 +4573,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
           autoCompact: promptWindow.autoCompactEvent,
         },
         entries: [userEntry, eventEntry],
-      }),
+      },
     };
   }
 
@@ -4565,7 +4618,7 @@ async function handleGatewayRpc(req: IncomingMessage, res: ServerResponse): Prom
   }
 
   const result = await executeGatewayRpc(body as GatewayRpcRequest);
-  sendJson(res, result.status, result.body);
+  sendJson(res, result.status, result.body, result.headers ?? {});
 }
 
 function writeWebSocketFrame(socket: Socket, opcode: number, payload: Buffer): void {
@@ -5506,6 +5559,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
       ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
+      // A skill with files (#403): how many and their bytes; GET /admin/skills/<id> has the manifest.
+      ...(skill.fileCount ? { fileCount: skill.fileCount, fileBytes: skill.fileBytes } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
     sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
@@ -5922,7 +5977,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "POST" && url.pathname === "/admin/skills/drafts") {
     // Build a skill draft (#104): from a built-in, or from scratch with an id,
     // label, description and goal. A draft does nothing until it is installed.
-    const body = await readAdminBody(req, res);
+    // A skill with files (#403) sends them as `files: [{ path, contentBase64, sha256? }]`, in a body of up
+    // to 12 MiB; without `files` the body keeps the admin API's 256 KB. Absent `files` on a from-scratch
+    // draft carries forward the files of the skill it replaces; `files: []` means none.
+    const body = await readSkillDraftBody(req, res);
     if (!body) return;
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
     const fromBuiltin = typeof body.fromBuiltin === "string" && body.fromBuiltin ? body.fromBuiltin : undefined;
@@ -5980,13 +6038,29 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     }
+    // The files, decoded and checked before the lock (core skills/code.ts, the one module that checks skill files).
+    let files: SkillFileEntry[] | undefined;
+    if (body.files !== undefined) {
+      const decoded = decodeSkillFilesUpload(body.files);
+      if (!decoded.ok) {
+        refuse(400, { error: publicSkillText(decoded.error, skillsDir), code: "invalid_files", ...(decoded.path !== undefined ? { path: publicSkillText(decoded.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+        return;
+      }
+      files = decoded.entries;
+    }
     await withAdminWriteLock(() => {
-      const result = buildMindStoneSkillDraft(draftInput);
+      const result = buildMindStoneSkillDraft({ ...draftInput, ...(files !== undefined ? { files } : {}) });
       if (!result.ok) {
+        if (result.code === "invalid_files") {
+          refuse(400, { error: publicSkillText(result.error, skillsDir), code: "invalid_files", ...(result.path !== undefined ? { path: publicSkillText(result.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+          return;
+        }
         refuse(409, { error: publicSkillText(result.error, skillsDir) }, { reason: "skill_draft", skill: draftInput.id ?? fromBuiltin });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin });
+      const fileCount = result.artifact.files?.length ?? 0;
+      const fileBytes = (result.artifact.files ?? []).reduce((sum, entry) => sum + entry.size, 0);
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin, ...(fileCount ? { fileCount, fileBytes } : {}) });
       sendJson(res, 200, { ok: true, skill: { ...result.artifact, source: "draft" } });
     });
     return;
@@ -6025,17 +6099,26 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
-      if (!result.ok) {
-        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422.
-        const exists = /already installed/.test(result.error);
-        const missing = !existsSync(join(skillDraftsDir(skillsDir), id, "skill.json"));
-        const [status, code] = exists ? [409, "skill_exists"] : missing ? [404, "not_found"] : [422, "invalid_skill"];
-        refuse(status, { error: publicSkillText(result.error, skillsDir), code }, { reason: code, skill: id });
+      let result: ReturnType<typeof installMindStoneSkill>;
+      try {
+        result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `skill "${id}" could not be installed; check the skills directory on the gateway host`, code: "install_failed" }, { reason: "install_failed", skill: id });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
-      sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+      if (!result.ok) {
+        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422. A
+        // draft whose files don't match its manifest, or break the rules (#403): 422 invalid_files.
+        const status = result.code === "skill_exists" ? 409 : result.code === "not_found" ? 404 : 422;
+        refuse(status, { error: publicSkillText(result.error, skillsDir), code: result.code, ...(result.path !== undefined ? { path: result.path.slice(0, 100) } : {}) }, { reason: result.code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id, ...(result.fileCount ? { fileCount: result.fileCount, fileBytes: result.fileBytes } : {}) });
+      // Its files reach the sandbox's /skills before the answer does.
+      syncSkillFilesNow();
+      // What was approved: each file's path, size and sha256, so the caller can show it (#403).
+      sendJson(res, 200, { ok: true, skill: { id, source: "installed", ...(result.files.length ? { files: result.files } : {}) } });
     });
     return;
   }
@@ -6069,6 +6152,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: enable ? "skill_enabled" : "skill_disabled", skill: id, ...(result.changed ? {} : { unchanged: true }) });
+      // A disabled skill's files leave the sandbox's /skills; enabled, they come back (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id, disabled: result.disabled });
     });
     return;
@@ -6098,6 +6183,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_uninstalled", skill: id });
+      // Its files leave the sandbox's /skills too (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id });
     });
     return;
@@ -8767,6 +8854,18 @@ function readLogTail(path: string, count: number): string[] | undefined {
 /** The running gateway's egress allow-list sync (#220), so an approved domain is written at once. */
 let activeEgressSync: EgressAllowSync | undefined;
 
+/** The running gateway's skill-files mirror for the sandbox (#403), so an admin's install shows at once. */
+let activeSkillFilesSync: SkillFilesSync | undefined;
+
+/** Bring the sandbox's /skills up to date after an admin change (#403). Never fails the request around it. */
+function syncSkillFilesNow(): void {
+  try {
+    activeSkillFilesSync?.syncNow();
+  } catch {
+    // syncNow logs its own failures; the next tick tries again.
+  }
+}
+
 /** /admin/approvals/<id> and /admin/approvals/<id>/(approve|reject): ids are UUIDs, or a unique prefix of at least 8. */
 const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|reject))?$/;
 
@@ -9383,6 +9482,48 @@ async function readKbSourceBody(req: IncomingMessage, res: ServerResponse): Prom
   return record;
 }
 
+/**
+ * The body of POST /admin/skills/drafts (#403). A draft with files is one JSON object of up to
+ * SKILL_FILES_LIMITS.maxRequestBytes (the files as base64); a longer body is refused (413
+ * request_too_large) as soon as its declared length or the bytes read pass that, and nothing past the
+ * limit is kept. A body without `files` keeps the admin API's 256 KB.
+ */
+async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined> {
+  let raw: Buffer | "too_large";
+  try {
+    raw = await readBodyCapped(req, SKILL_FILES_LIMITS.maxRequestBytes);
+  } catch {
+    return undefined;
+  }
+  if (raw === "too_large") {
+    // The rest of the upload is read and dropped for a moment, so the answer reaches the sender, then the connection goes.
+    req.on("data", () => undefined);
+    req.resume();
+    setTimeout(() => req.destroy(), 2000).unref();
+    sendJson(res, 413, { ok: false, error: `This skill is too large to send: a draft with files is at most ${Math.round(SKILL_FILES_LIMITS.maxRequestBytes / 1024 / 1024)} MiB as JSON (its files at most ${Math.round(SKILL_FILES_LIMITS.maxTotalBytes / 1024 / 1024)} MiB).`, code: "request_too_large" }, { connection: "close" });
+    return undefined;
+  }
+  let body: unknown;
+  try {
+    const text = raw.toString("utf-8");
+    body = text.trim().length > 0 ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
+  } catch {
+    // Never the parser's own message: it quotes a piece of the body back.
+    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    return undefined;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    return undefined;
+  }
+  const record = body as Record<string, unknown>;
+  if (record.files === undefined && raw.byteLength > 256 * 1024) {
+    sendJson(res, 400, { ok: false, error: "request body too large" });
+    return undefined;
+  }
+  return record;
+}
+
 /** A request body of at most `maxBytes`, or "too_large": decided from the declared length, then while reading. */
 function readBodyCapped(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
   const declared = Number(req.headers["content-length"]);
@@ -9906,16 +10047,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }
-    sendJson(res, 501, {
+    const runEventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-app-engine", memoryScope } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "No routable provider configured for App Engine runs (routing.mode placeholder)",
-      code: "not_implemented",
+      error: setupIncompleteText(scope.appId || scope.tenantId || scope.userId ? "non_owner" : "owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       scope,
       memoryScope,
       sessionKey,
-      entries: [userEntry],
-    });
+      entries: [userEntry, runEventEntry],
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9973,19 +10115,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rest", threadId: stringParam(input.threadId) },
-    }, { paths: store.paths });
-    sendJson(res, 501, {
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rest", threadId: stringParam(input.threadId) } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "MindStone routing is not implemented yet",
-      code: "not_implemented",
+      error: setupIncompleteText("owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       promptWindow: {
         mode: promptWindow.policy.mode,
@@ -9997,7 +10131,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         autoCompact: promptWindow.autoCompactEvent,
       },
       entries: [userEntry, eventEntry],
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10257,21 +10391,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenResponses-compatible responses are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-responses", model },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-responses", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenResponses-compatible responses are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -10286,7 +10409,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10829,10 +10952,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    if (!routed.routed && roleHeaderSent) {
+      // No model or routing set up (#561), asked by the Console (it forwards the user's role): the Console shows
+      // any non-2xx answer as a model provider failure, so this one is the assistant's reply, in the chat itself.
+      routed = {
+        routed: true,
+        status: 200,
+        body: { ok: true, setupIncomplete: true, provider: "placeholder", model, entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } }) },
+      };
+    }
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
-    if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
+    if (identityFormation && !(routed.routed && routed.status === 200 && !turnNotAsked(routed.body))) releaseIdentityFormation(agentId);
     // (A route that came back whole stored its own reply: nothing is kept on top of it.)
     if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
@@ -10840,7 +10972,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     // A turn data classification refused never reached the session: the path isn't moved on, so it
     // keeps agreeing with the session (an edit afterwards then matches what the session holds).
-    if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
+    if (!turnNotAsked(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && (routedTurnCutOff(routed) || modelReturnedNoText(routed.body) || classificationStoppedTurn(routed, shown.shown))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
@@ -10906,21 +11038,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenAI-compatible chat completions are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-chat-completions", model },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenAI-compatible chat completions are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -10935,7 +11056,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -11370,10 +11491,14 @@ async function handleConnectorInbound(params: {
   } else {
     const routed = outcome.routed;
     if (!routed.routed) {
-      // No model provider is configured, so nothing ran.
-      recordFailure("an inbound message was not answered: no model provider is configured");
-      if (!answerEveryTrigger) return;
-      replyText = noAnswer("no model provider is configured");
+      // No model or routing is set up, so nothing ran (#561). Never silence, never a provider error: the sender
+      // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
+      recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
+      // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
+      const setupAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      replyText = setupIncompleteText(setupAudience);
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
+      recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
       // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.
@@ -11765,6 +11890,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Installed skills' files for the sandbox (#403): mirrored into the folder the sandbox mounts read-only at /skills.
+  const skillFilesDir = process.env.MINDSTONE_SKILL_FILES_DIR;
+  const skillFilesSync = skillFilesDir ? startSkillFilesSync({ dir: skillFilesDir, load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir }) : undefined;
+  activeSkillFilesSync = skillFilesSync;
   // Release checks (#322): read-only, off with updates.check false.
   const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
   // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
@@ -11782,6 +11911,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
+    skillFilesSync?.stop();
+    if (activeSkillFilesSync === skillFilesSync) activeSkillFilesSync = undefined;
   });
   queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the

@@ -379,7 +379,7 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 
 **Check:**
 - that prints `200` (only if you use Ollama on this machine);
-- before setup, `docker compose exec gateway ./scripts/mindstone doctor` ends with `Result: ok`. Its two warnings are expected until setup finishes: `routing.mode` shows `placeholder`, and `memory.sqlite` has no index yet;
+- before setup, `docker compose exec gateway ./scripts/mindstone doctor` ends with `Result: failed`, and its one failure is `routing.mode: No model configured`, with the fix (expected until setup finishes); `memory.sqlite` warns that it has no index yet;
 - once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer; the doctor still ends with `Result: ok`, and its `piSession.isolation` line passes with a note: the agent dir is `/home/node/.pi/agent`, but in the container that is the stack's own `pi-agent` volume (#242).
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
@@ -580,7 +580,7 @@ This path needs no interactive terminal (TTY): steps B3 and B5 are still shell c
 
 Until then the gateway reports itself as not onboarded, and the Console shows a **Set up MindStone** banner.
 
-**Check:** `mindstone doctor` ends with `Result: ok`. Its `routing.mode` line is a warning showing `placeholder`, which is expected until the Console's guided setup finishes.
+**Check:** `mindstone doctor` ends with `Result: failed` and one failure, `routing.mode: No model configured`. That is expected until the Console's guided setup finishes; any other failure is not.
 
 #### B3. Start the gateway
 
@@ -641,7 +641,7 @@ The gateway side works on either path from step B2: after `mindstone onboard` (B
    On Linux, use `sha256sum` in place of `shasum -a 256`. Don't add a `routing` section: onboarding (B2(a)) or the Console's guided setup (B2(b)) sets it.
 4. **Check the route.** Run `mindstone doctor` and find the `routing.mode` line.
    - **Console-first install (B2(b)):** `placeholder` is expected. The Console's guided setup sets the route, so go on to B5.5. Console chat works once guided setup finishes.
-   - **After `mindstone onboard` (B2(a)):** it should be `pi-session`. If it shows `placeholder`, onboarding didn't set a route: run `mindstone config --section routing` in a terminal, or finish setup in the Console instead. Without a route, Console chat fails.
+   - **After `mindstone onboard` (B2(a)):** it should be `pi-session`. If it shows `placeholder`, onboarding didn't set a route: run `mindstone config --section routing` in a terminal, or finish setup in the Console instead. Without a route, Console chat answers that MindStone isn't set up yet.
 5. **Let the Console's container reach the gateway.** The gateway listens on `127.0.0.1:19789`. The address and port it listens on come from environment variables, not from config (see "Using another port" in step B3).
    - **Docker Desktop (macOS):** it reaches the gateway as `host.docker.internal`, so nothing needs to change.
    - **Linux:** a container can't reach the host's loopback. Start the gateway bound to the Docker bridge address, and use the same variable on every restart:
@@ -1065,7 +1065,7 @@ the core agent identity — an overlay never overrides `IDENTITY.md`/`USER.md`,
 user boundaries, or safety rules.
 
 - **Personas** — role/domain overlays that reference their own skills, workflows, and knowledgebases.
-- **Skills**: a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it, plus the built-in personas' skills below.
+- **Skills**: a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it, plus the built-in personas' skills below. A skill can also carry files (references, scripts), which the agent reads read-only in its sandbox at `/skills/<id>/` (`mindstone skill build --from-dir <folder>`, which also takes a Claude-style skill folder; see `SKILLS.md`, "Skills with files").
 - **Knowledgebases** — curated markdown sources with a deterministic, citation-preserving, extractive index and a dedicated search path.
 - **Workflows** — a deterministic router that forces persona/skill/KB selection from conditions rather than model judgment, before inference.
 
@@ -1188,7 +1188,7 @@ See `docs/operations/CONNECTORS.md`, `EMAIL_CONNECTOR.md`, and
 What it keeps, and where (in the install folder, `~/.mindstone-stack` by default):
 - **Secrets:** `gateway.env` (the gateway token and the admin credential's sha256), `console.env` (the Console's secrets, the gateway token, the admin credential and the search key) and `search.env` (the search key), all mode 600. The gateway's entrypoint writes the token to `secrets/gateway-token` (600) in its runtime and doesn't pass the variable on to the agent's processes.
 - **Settings:** `.env` holds the refs, ports, project name and UID/GID, and no secrets. Compose reads it, so plain `docker compose` commands in the folder use the same settings, unless your shell exports `COMPOSE_*`, `OLLAMA_BASE_URL` or a port variable: an exported variable overrides `.env`, so unset it first.
-- **Data:** the Docker volumes (the project is `mindstone-stack` unless `MINDSTONE_PROJECT` says otherwise) `<project>_gateway-runtime` (config, memory, transcripts), `<project>_pi-agent` and `<project>_pi-sessions` (Pi's isolated state), `<project>_sandbox-token` (the sandbox's token) and `<project>_egress-config` (the egress allow-list), `<project>_console-data` and `<project>_meili-data` (the search index, rebuilt from the database if lost), and `<project>_ollama-models` with `--with-ollama`; the Console's database, uploads, chat images and logs are in `data/`. With `install-stack.ps1` the database is in the volume `<project>_mongo-data` instead (`MINDSTONE_MONGO_DATA` and `MINDSTONE_MONGO_USER` in `.env`), and `data/` holds the uploads, chat images and logs.
+- **Data:** the Docker volumes (the project is `mindstone-stack` unless `MINDSTONE_PROJECT` says otherwise) `<project>_gateway-runtime` (config, memory, transcripts), `<project>_pi-agent` and `<project>_pi-sessions` (Pi's isolated state), `<project>_sandbox-token` (the sandbox's token), `<project>_egress-config` (the egress allow-list) and `<project>_skill-files` (installed skills' files for the sandbox, copied from the skills directory), `<project>_console-data` and `<project>_meili-data` (the search index, rebuilt from the database if lost), and `<project>_ollama-models` with `--with-ollama`; the Console's database, uploads, chat images and logs are in `data/`. With `install-stack.ps1` the database is in the volume `<project>_mongo-data` instead (`MINDSTONE_MONGO_DATA` and `MINDSTONE_MONGO_USER` in `.env`), and `data/` holds the uploads, chat images and logs.
 
 Networks: the gateway, the Console and the optional Ollama share the `app` network; MongoDB and the search index are on an internal `db` network with the Console only, so the gateway and Ollama can't reach them. The gateway, the sandbox and the egress proxy share the internal `sandbox` network, which has no route out; only the egress proxy is also on `outbound`, which has one.
 
