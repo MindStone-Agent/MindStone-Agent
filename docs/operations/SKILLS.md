@@ -239,7 +239,7 @@ path. Absent (or `[]`) means a text-only skill, exactly as before.
 ## Skills with files
 
 A skill can carry files: reference documents, scripts and small data files
-(#403, slice 1). They sit in the skill's `files/` folder, beside `skill.json`
+(#403). They sit in the skill's `files/` folder, beside `skill.json`
 and `SKILL.md`, and the agent reads them, read-only, in its sandbox at
 `/skills/<id>/`. A text-only skill is unchanged.
 
@@ -268,10 +268,15 @@ seconds.
 | Clashes | refused | Two paths that are the same once case is ignored (`A.md`, `a.md`): one would overwrite the other on a disk that ignores case. A path that is also a folder of another (`a` and `a/b`). |
 | `SKILL.md` from `--from-dir` | 200,000 characters | It is read on every load. The admin API keeps its own limit (below). |
 
-**What is refused, on every way in.** Besides the limits: a link of any kind
+**What is refused.** Besides the limits, wherever MindStone reads a skill's
+files from disk (the CLI's `--from-dir`, a draft's files at install, a
+re-draft that keeps a skill's files, the sandbox's copy): a link of any kind
 (a linked file, a linked folder, a `files/` folder that is a link), a hard link
 (a file with another name elsewhere), and anything that isn't a regular file or
-a folder (a FIFO, a socket, a device). What holds while the files are read: the
+a folder (a FIFO, a socket, a device). The admin API receives file contents
+only, so the gateway has no link to refuse in an upload; the Console refuses a
+zip that stores a link, and can't see one in a chosen folder (see "From the
+Console" below). What holds while the files are read: the
 `files/` folder is opened without following a link; every folder below it is
 held open from before it is listed until every file is read, and must be the
 folder its parent's listing showed; every entry is looked at without following
@@ -356,7 +361,76 @@ built from scratch without `files` over a skill that has them keeps them (the
 Console's Edit sends every field from scratch); `files: []` removes them.
 `instructions` stay at most 16,000 characters through the API, so a longer
 `SKILL.md` comes in with `--from-dir` (up to 200,000). See [API_REFERENCE.md](../gateway/API_REFERENCE.md) for the
-answers and error codes.
+answers and error codes. `POST /admin/skills/<id>/install` answers with the
+installed files' paths, sizes and sha256, as `mindstone skill install` prints
+them.
+
+**From the Console.** On the Skills page, an Admin uses **Upload a skill with
+files**:
+
+1. Choose the skill's folder, or a zip of it. Both layouts the CLI reads are
+   read here: MindStone's (`SKILL.md`, an optional `skill.json`, a `files/`
+   folder) and the Claude-style one (`SKILL.md` with a YAML header, and
+   everything else beside it). A zip whose skill sits inside one folder is
+   read from that folder; for a folder upload, the chosen folder's own name is
+   taken off every path. A `version` in `skill.json` isn't carried: the gateway
+   sets the draft's version as for an edit (a new id starts at `0.1.0`; over an
+   installed skill, its next patch version; over a draft alone, that draft's
+   version).
+2. Review what the page read: the id, label and description (plain fields you
+   can change), every file's path and size, and anything left out. Nothing is
+   written until you choose **Create draft**.
+3. Create the draft. The draft and an installed skill then show the gateway's
+   own file list, with each file's path, size and sha256. Install checks the
+   files against that list, so read it before you choose **Install**. If a
+   draft or an installed skill already has that id, the page offers **Replace
+   it with this upload**: it replaces the draft, or makes a new draft over the
+   installed skill, which stays as it is until you install the draft (Install
+   asks first).
+4. Install. The skill list shows "N files, X bytes" for a skill with files.
+
+*The rules are the gateway's.* The page checks the count and size limits,
+plainly wrong paths and duplicates before it sends anything, so you get
+feedback early. Those checks are not the rule: whatever they let through, the
+gateway decides, and a file it refuses is shown with its path and the
+gateway's reason, when you create the draft and when you install it. A request too large to send is
+said so, and an install the gateway refuses for lack of the advanced-settings
+permission shows the gateway's words.
+
+*`SKILL.md` is at most 16,000 characters* through the admin API, and so from
+the Console, as for `instructions` above. A longer one is refused, and the
+message points to `mindstone skill build --from-dir` on the gateway host, which
+takes up to 200,000.
+
+*macOS metadata.* A top-level `__MACOSX/` folder in a zip, and `.DS_Store` at
+any depth, are left out of the skill, and the review lists how many. Every
+other hidden file or folder (a name starting with a dot) is refused with its
+path: remove it and choose again.
+
+*Links.* A skill's files are regular files and folders only.
+
+- A zip that stores a link is refused.
+- A browser can't tell a link from a file in a chosen folder, so a folder
+  upload sends the contents of any file a link points to, as an ordinary file.
+  Neither the page nor the gateway can see that it was a link. The page says
+  so before the folder picker.
+- So review the page's file list before you create the draft, and the
+  gateway's file list before you install.
+- The CLI refuses a link anywhere below the folder it reads (the folder
+  itself may be a link; it is resolved once). The admin API takes file
+  contents, not links, so the gateway can't tell whether a file a client sent
+  was read through a link; a client that reads a folder must refuse links
+  itself, as the CLI does. Install reads the draft's files
+  again and refuses a link it finds there.
+
+*Uninstall.* **Uninstall** on the Skills page deletes the installed skill and
+its files, and on the Docker stack takes them out of the sandbox's `/skills`
+before it answers; a draft of the same id is left alone. Its confirmation says
+the files are deleted with it.
+
+*Who can.* The Skills page is for an Admin only. Install needs the
+advanced-settings permission, which the gateway checks itself; the button
+stays disabled until you unlock advanced settings.
 
 **Running scripts.** The files have no exec bit and `/skills` is read-only,
 so the agent runs a script through its interpreter
@@ -389,17 +463,23 @@ sandbox) but it is not the supported setup.
 
 **Chat proposals and packs.** An approved chat proposal can't replace a skill
 that has files, with or without force (`409`, `skill_has_files`): the proposal
-carries text only. Replace it from the CLI or the admin API. Packs can't carry
+carries text only. Replace it from the Console's upload, the CLI or the admin API. Packs can't carry
 skill files yet: a pack with a skill's `files/` folder, or a `files` list in a
 packed `skill.json`, is refused, and so is a pack that would replace an
 installed skill that has files. Defaults and built-in personas never replace an
 installed skill.
 
-**What slice 1 doesn't do.**
+**Limits that remain.**
 
-- The Console's Skills page doesn't upload or show files yet; the admin API
-  shows the manifest (`GET /admin/skills/<id>`) but not the files' contents.
-  Review them in the draft's folder on the gateway host before installing.
+- The Console and the admin API show a skill's file list (path, size and
+  sha256, from `GET /admin/skills/<id>`), but not the files' contents. To read
+  a file before installing, open the draft's folder on the gateway host.
+- A folder upload on the Console sends the contents of any file a link points
+  to, as an ordinary file, and neither the Console nor the gateway can tell it
+  was a link. That is a stated limit, not a refusal: the page says so before
+  the folder picker, and you review the page's file list before you create the
+  draft and the gateway's file list before you install. A zip that stores a
+  link is refused.
 - **The rule until #396:** the `skill-files` volume is mounted only into the
   owner's sandbox, never into a User's sandbox or a second agent's. Today every
   owner turn in sandbox mode sees every enabled installed skill's files in
@@ -407,9 +487,6 @@ installed skill.
   only because the sandbox is the owner's alone (see [SANDBOX.md](SANDBOX.md)).
   Per-agent sandboxes, where an agent sees only the skills it may use and a
   User's private skill never reaches another agent, come with #396.
-- `POST /admin/skills/<id>/install` answers with the installed files' paths,
-  sizes and sha256, and `mindstone skill install` prints them; the Console
-  doesn't show them yet (slice 2a).
 - Packs can't carry files.
 ## Draft → install approval path
 
@@ -445,6 +522,7 @@ again, install a draft of it: one that is already there, or a new one (for a
 built-in, `skill build --from-builtin <id>` or the Console's Skills page). A
 custom skill with no draft has to be written again, so copy its text first if
 you may want it back (`mindstone skill load <id>`, or `GET /admin/skills/<id>`).
+A skill's files aren't served by any API, so keep the folder or zip you uploaded.
 
 Uninstalling a skill that is not installed is refused: `404` from the API
 (`not_found`), an error from the CLI. A skill folder that is a link is never
