@@ -225,7 +225,16 @@ export const SLACK_CONNECTOR: MindStoneConnector = {
 
       await new Promise<void>((resolve, reject) => {
         ws.onopen = () => resolve();
-        const failTimer = setTimeout(() => reject(new ConnectorTransientError("Slack Socket Mode connection timed out")), 10_000);
+        const failTimer = setTimeout(() => {
+          // Nothing will ever stop a socket that never opened: close it here, so a
+          // gateway retry doesn't find the first one still trying.
+          try {
+            ws.close();
+          } catch {
+            // already closed
+          }
+          reject(new ConnectorTransientError("Slack Socket Mode connection timed out"));
+        }, 10_000);
         ws.addEventListener("open", () => clearTimeout(failTimer), { once: true });
         ws.addEventListener("error", () => {
           clearTimeout(failTimer);
@@ -234,7 +243,20 @@ export const SLACK_CONNECTOR: MindStoneConnector = {
       });
     };
 
-    await connect();
+    try {
+      await connect();
+    } catch (error) {
+      // A failed start hands back no handle, so nothing could ever stop what
+      // connect() armed: take it down here, or a gateway retry runs beside it.
+      stopped = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try {
+        socket?.close();
+      } catch {
+        // already closed
+      }
+      throw error;
+    }
 
     return {
       stop: () => {

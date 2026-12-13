@@ -4,7 +4,13 @@
 // sendMessage) plus test control endpoints:
 //   POST /_test/push   {update}          -> queue an update for getUpdates
 //   POST /_test/fail   {count}           -> fail the next N sendMessage calls (HTTP 500)
-//   POST /_test/fail-starts {count, status} -> fail the next N API calls with that status (#486)
+//   POST /_test/fail-starts {count, status, echoPath} -> fail the next N API calls with
+//                                        that status (#486); echoPath quotes the request path,
+//                                        which holds the token, in the refusal
+//   POST /_test/hold-starts {count}      -> hold the next N getMe calls until released (#486)
+//   POST /_test/accept-token {token}     -> also accept this token (a start can then be
+//                                        made to fail transiently while its token is quoted)
+//   POST /_test/release                  -> answer every held call normally
 //   GET  /_test/sent                     -> messages accepted by sendMessage
 //   GET  /_test/stats                    -> calls served, per API method
 // Token check: any /bot<token>/ path where <token> === STUB_TELEGRAM_TOKEN
@@ -14,6 +20,7 @@ import { createServer } from "node:http";
 
 const PORT = Number(process.env.STUB_TELEGRAM_PORT ?? "19813");
 const TOKEN = process.env.STUB_TELEGRAM_TOKEN ?? "stub-token";
+const acceptedTokens = new Set([TOKEN]);
 
 let updates = [];
 let sent = [];
@@ -24,6 +31,10 @@ let updateSeq = 1;
 // can be made to fail transiently (503/429/408) before it succeeds.
 let failNextApi = 0;
 let failApiStatus = 500;
+let failApiEchoPath = false;
+// Start-retry smoke (#486): hold getMe answers, so a start can be caught mid-await.
+let holdNextApi = 0;
+let held = [];
 const calls = {};
 
 function json(res, status, body) {
@@ -37,6 +48,8 @@ async function readBody(req) {
   const raw = Buffer.concat(chunks).toString("utf-8");
   return raw ? JSON.parse(raw) : {};
 }
+
+const getMeResult = { id: 999001, is_bot: true, first_name: "StubBot", username: "mindstone_stub_bot" };
 
 const server = createServer(async (req, res) => {
   try {
@@ -60,7 +73,27 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req);
       failNextApi = Number(body.count ?? 0);
       failApiStatus = Number(body.status ?? 503);
-      json(res, 200, { ok: true, failNextApi, status: failApiStatus });
+      failApiEchoPath = body.echoPath === true;
+      json(res, 200, { ok: true, failNextApi, status: failApiStatus, echoPath: failApiEchoPath });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/_test/accept-token") {
+      const body = await readBody(req);
+      acceptedTokens.add(String(body.token ?? ""));
+      json(res, 200, { ok: true, accepted: [...acceptedTokens].length });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/_test/hold-starts") {
+      const body = await readBody(req);
+      holdNextApi = Number(body.count ?? 0);
+      json(res, 200, { ok: true, holdNextApi });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/_test/release") {
+      const pending = held;
+      held = [];
+      for (const entry of pending) json(entry.res, 200, { ok: true, result: getMeResult });
+      json(res, 200, { ok: true, released: pending.length });
       return;
     }
     if (req.method === "GET" && url.pathname === "/_test/sent") {
@@ -79,7 +112,7 @@ const server = createServer(async (req, res) => {
     }
     // Counted before the token is checked: a refused start is a request served too (#486).
     calls[botMatch[2]] = (calls[botMatch[2]] ?? 0) + 1;
-    if (botMatch[1] !== TOKEN) {
+    if (!acceptedTokens.has(botMatch[1])) {
       // Quotes the path it was asked for, as some servers do: the path holds the token as the URL parser wrote it.
       json(res, 401, { ok: false, description: `Unauthorized: ${url.pathname}` });
       return;
@@ -87,12 +120,19 @@ const server = createServer(async (req, res) => {
     const method = botMatch[2];
     if (failNextApi > 0) {
       failNextApi -= 1;
-      json(res, failApiStatus, { ok: false, description: "stub-injected transient failure" });
+      // A server that quotes the request path in its error quotes the bot token with it.
+      const description = failApiEchoPath ? `stub-injected transient failure at ${url.pathname}` : "stub-injected transient failure";
+      json(res, failApiStatus, { ok: false, description });
+      return;
+    }
+    if (holdNextApi > 0) {
+      holdNextApi -= 1;
+      held.push({ res, path: url.pathname });
       return;
     }
 
     if (method === "getMe") {
-      json(res, 200, { ok: true, result: { id: 999001, is_bot: true, first_name: "StubBot", username: "mindstone_stub_bot" } });
+      json(res, 200, { ok: true, result: getMeResult });
       return;
     }
     if (method === "getUpdates") {

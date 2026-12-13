@@ -61,21 +61,30 @@ start is now retried when the failure is transient, and only then
 | A WebSocket the platform refused or never opened in time (Slack Socket Mode, the Discord gateway) | retried |
 | HTTP 5xx, 429, 408 | retried |
 | HTTP 401/403 and any other 4xx (`invalid_client`, bad token, forbidden) | **not** retried |
+| A TLS code this gateway won't accept (`CERT_*`, `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `ERR_TLS_*`) | **not** retried (`config`) |
 | A configuration problem (missing/unresolved secret, bad setting, refused host) | **not** retried |
 | Anything else | **not** retried |
 
 The verdict is read from facts the error carries (the status of the
 connector's typed `ConnectorHttpError`, its `ConnectorConfigError`, the code
 on a failed fetch's `cause`), never from the message text, so a provider
-wording its 401 as "timed out" is still not retried. Slack and Discord start
-over a WebSocket rather than HTTP, so there is no status to read: their socket
-helper throws `ConnectorTransientError`, which is retried. That matters
-because their REST calls can answer (the token is good) while the gateway
-socket is briefly refused, and a start left `unclassified` would be the same
-"down until the next restart" this section is about. A provider that answers
-`200` but with no usable payload (no Socket Mode URL, no `/gateway/bot`
-URL, no `access_token`) is still not retried: the connection worked and the
-answer is the problem.
+wording its 401 as "timed out" is still not retried. A fetch `TypeError` is
+not by itself a network gap: undici throws it for a self-signed certificate, a
+redirect the request refused and an invalid URL too, and retrying those every
+5 minutes fixes nothing, so only a listed code (or a named abort/timeout)
+counts, and the TLS certificate codes above are a configuration verdict. Slack
+and Discord start over a WebSocket rather than HTTP, so there is no status to
+read: their socket helper throws `ConnectorTransientError`, which is retried.
+That matters because their REST calls can answer (the token is good) while the
+gateway socket is briefly refused, and a start left `unclassified` would be the
+same "down until the next restart" this section is about. A failed socket
+start tears its socket down: it sets its `stopped` flag, clears the reconnect
+timer it armed and closes the socket, and the fail-timer branch (a socket that
+never opens) closes it before it throws. So a failed start leaves no reconnect
+loop to open a second session beside the gateway's retry. A provider that
+answers `200` but with no usable payload (no Socket
+Mode URL, no `/gateway/bot` URL, no `access_token`) is still not retried: the
+connection worked and the answer is the problem.
 
 Waits after the 1st, 2nd, 3rd and later failed attempts are 5 s, 15 s, 1 min,
 then every 5 min (the last wait repeats). While a connector waits, its status
@@ -103,7 +112,28 @@ doesn't make a connector that is already running look like a failed one.
 Pending retries are canceled by `stopConfiguredConnectors` (gateway
 shutdown, and so a restart, which is how a new setting or `enabled: false` takes
 effect): the connector's status becomes `stopped` and keeps no
-`retryAttempt`/`nextRetryAt`. Every connector that starts through
+`retryAttempt`/`nextRetryAt`. Saving a setting cancels it too: an admin
+`PATCH /admin/config` that touches `channels.<id>` (turning the connector off,
+say) clears the retry as it writes, and a config edited on the gateway host is
+caught by the retry's own re-read when it fires, which compares the connector's
+section with the one the retry was armed with. Either way the status becomes
+`stopped` with
+`settings changed while a start retry was pending; they apply after the gateway restarts`
+in `lastError`, so a connector that was waiting does not come up with settings
+that were already replaced.
+
+A start is an await, so a stop can land while a connector is mid-start and has
+no handle to take down yet. The boot counts its generation into every attempt:
+the attempt checks it when the connector's own start returns, and on a stop (or
+another boot) since then it stops the handle it just got, takes down the
+routes it registered and returns without registering the connector, its drain
+timer or a `running` status. The stop writes `stopped` for each attempt under
+way, so a connector whose start the stop cut off neither stays `retrying` nor
+turns up `running` and polling behind a stopped gateway. A retry a previous
+boot armed is dropped the same way, by its own timer's generation check, so
+starting twice in one process leaves one session.
+
+Every connector that starts through
 `startConfiguredConnectors` (Telegram, Slack, Discord, email, calendar,
 Microsoft Teams, loopback, and any connector added later) gets this
 behavior; Synapse is the exception, since its own poll loop already
@@ -118,10 +148,20 @@ the loop). The same smoke
 runs Slack, Discord, email and calendar's own start paths in process, with
 `fetch` and `WebSocket` replaced, so the rule is checked where it is hardest
 (a refused socket, an OAuth token endpoint that fails, an `invalid_grant`)
-without binding a port. The schedule can be
+without binding a port; there a socket that fails fires `error` then `close`, as
+a real one does, and the leg checks that no second socket appears on its own and
+that exactly one is open after the retry. It also holds the stub's `getMe`
+across a stop (no poll after the stop, in one process, a restart included),
+checks that the stop cancels the timer it armed, that a retry armed by an
+earlier boot stands down, that saving `enabled: false` through `/admin/config`
+and a hand edit both leave the connector stopped with the settings reason, that
+a missing secret fails fast as `not retried: config`, and that the retry path's
+log line is redacted like the rest. The schedule can be
 shortened for tests only, with `MINDSTONE_CONNECTOR_START_RETRY_MS`
 (comma-separated milliseconds, last entry repeating); the defaults above apply
-when it is unset.
+when it is unset, and so does anything that is not a list of whole
+milliseconds from 100 to 600000 (a fraction, `0`, a stray entry), since a
+value like that would otherwise retry about every millisecond or never.
 
 ## Loopback reference connector
 

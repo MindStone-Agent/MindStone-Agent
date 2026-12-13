@@ -7688,6 +7688,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const configTarget = realConfigPath(configPath);
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
+      // A saved connector setting cancels its pending start retry (#486 review):
+      // the settings apply at the next boot, so a connector waiting to start
+      // again stands down now rather than coming up with the old ones.
+      for (const path of changed) {
+        const connectorId = /^channels\.([^.]+)(\.|$)/.exec(path)?.[1];
+        if (connectorId) cancelConnectorStartRetryForSettings(connectorId);
+      }
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
       // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
       const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
@@ -11269,6 +11276,14 @@ async function handleConnectorInbound(params: {
 const connectorStartRetries = new Map<string, ReturnType<typeof setTimeout>>();
 /** Bumped at every boot and every stop: a retry scheduled before then never runs. */
 let connectorStartGeneration = 0;
+/**
+ * Start attempts under way (#486 review): an attempt awaits the connector's own
+ * start, so a stop can land while it does and has no handle to take down yet.
+ */
+const connectorStartsInFlight = new Set<RunningConnector>();
+
+/** Said in the status of a connector whose pending retry a saved setting canceled (#486). */
+const CONNECTOR_RETRY_SETTINGS_CHANGED = "settings changed while a start retry was pending; they apply after the gateway restarts";
 
 /** Cancel a connector's pending start retry, if it has one. */
 function forgetConnectorStartRetry(connectorId: string): void {
@@ -11278,12 +11293,77 @@ function forgetConnectorStartRetry(connectorId: string): void {
   connectorStartRetries.delete(connectorId);
 }
 
+/** Record that a connector waiting to start again is stopped, keeping no retry to show. */
+function recordConnectorRetryStopped(connectorId: string, lastError?: string): void {
+  const previous = readConnectorRuntimeStatus(connectorId);
+  recordConnectorStatus({
+    ...previous,
+    connectorId,
+    state: "stopped",
+    stoppedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    retryAttempt: undefined,
+    nextRetryAt: undefined,
+    ...(lastError ? { lastError } : {}),
+  });
+}
+
+/**
+ * A saved setting cancels a pending retry (#486 review): the settings only apply
+ * at the next boot, so a connector that was waiting to start stands down now
+ * instead of coming up with the settings it was armed with.
+ */
+function cancelConnectorStartRetryForSettings(connectorId: string): void {
+  if (!connectorStartRetries.has(connectorId)) return;
+  forgetConnectorStartRetry(connectorId);
+  recordConnectorRetryStopped(connectorId, CONNECTOR_RETRY_SETTINGS_CHANGED);
+}
+
+/**
+ * A value as text with its keys sorted, so a config written back with its keys in
+ * another order reads as the same settings.
+ */
+function canonicalChannelJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalChannelJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalChannelJson(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Whether a pending retry still matches the settings it was armed with (#486
+ * review): a retry fires with nobody watching, and a saved setting applies after
+ * a restart, so a connector since turned off, removed or re-configured stands down.
+ */
+function connectorStartRetryStillWanted(connectorId: string, armed: ReturnType<typeof loadGatewayConfig>): boolean {
+  const current = loadGatewayConfig();
+  const armedSection = ((armed.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  const currentSection = ((current.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  // Gone, or turned off, as configuredConnectorIds reads it.
+  if (!currentSection || typeof currentSection !== "object") return false;
+  if ((currentSection as Record<string, unknown>).enabled === false) return false;
+  return canonicalChannelJson(armedSection ?? null) === canonicalChannelJson(currentSection);
+}
+
 function scheduleConnectorStartRetry(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number, waitMs: number): void {
   forgetConnectorStartRetry(connectorId);
   const generation = connectorStartGeneration;
   const timer = setTimeout(() => {
-    connectorStartRetries.delete(connectorId);
+    // Only this timer's own entry: a timer a later schedule replaced is inert but
+    // still fires, and must not take the live one's place in the map with it.
+    if (connectorStartRetries.get(connectorId) === timer) connectorStartRetries.delete(connectorId);
     if (generation !== connectorStartGeneration) return;
+    // The settings may have changed while this retry waited: they apply at the
+    // next boot, so the attempt is dropped rather than run with the old ones.
+    if (!connectorStartRetryStillWanted(connectorId, loadedConfig)) {
+      recordConnectorRetryStopped(connectorId, CONNECTOR_RETRY_SETTINGS_CHANGED);
+      return;
+    }
     // A retry runs outside every caller's await: a rejection here would be
     // unhandled, which is fatal, so it is reported and the loop continues (#486 review).
     void attemptConnectorStart(connectorId, loadedConfig, failedAttempts).catch((error) => {
@@ -11299,8 +11379,9 @@ function scheduleConnectorStartRetry(connectorId: string, loadedConfig: ReturnTy
 
 export async function startConfiguredConnectors(): Promise<void> {
   const loadedConfig = loadGatewayConfig();
-  // A new boot cancels any retry a previous one left pending (#486).
-  for (const timer of connectorStartRetries.values()) clearTimeout(timer);
+  // A new boot owns every connector from here on: a retry armed by an earlier boot
+  // is dropped by its own timer's generation check. That check is the guard, and a
+  // second boot is what shows it (the stop below clears its timers outright).
   connectorStartRetries.clear();
   connectorStartGeneration += 1;
   for (const connectorId of configuredConnectorIds(loadedConfig.config)) {
@@ -11319,17 +11400,10 @@ export async function startConfiguredConnectors(): Promise<void> {
 async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number): Promise<void> {
   const generation = connectorStartGeneration;
   try {
-    await startOneConnector(connectorId, loadedConfig);
-    // The gateway stopped while this attempt was starting: take it down again,
-    // so a retry never leaves a connector running past the stop.
-    if (generation !== connectorStartGeneration) {
-      const started = runningConnectors.get(connectorId);
-      if (started) {
-        runningConnectors.delete(connectorId);
-        await Promise.resolve(started.handle.stop()).catch(() => undefined);
-      }
-      return;
-    }
+    const started = await startOneConnector(connectorId, loadedConfig, generation);
+    // false: the gateway stopped (or another boot began) while this attempt was
+    // starting, and that stop owns the connector now: it is stopped and untracked.
+    if (!started) return;
     forgetConnectorStartRetry(connectorId);
     if (failedAttempts > 0) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: started after ${failedAttempts} failed attempt(s)\n`);
   } catch (error) {
@@ -11363,8 +11437,12 @@ async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnTy
   }
 }
 
-/** The start itself: everything one connector does to come up, throwing on any failure. */
-async function startOneConnector(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>): Promise<void> {
+/**
+ * The start itself: everything one connector does to come up, throwing on any
+ * failure. Returns false when the gateway stopped while the start was awaiting,
+ * in which case the connector was taken down and nothing was registered.
+ */
+async function startOneConnector(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, generation: number): Promise<boolean> {
   const channels = (loadedConfig.config?.channels ?? {}) as Record<string, Record<string, unknown>>;
   const connector = getConnector(connectorId);
   // Configuration problems are typed, so the retry rule can tell them from a network gap.
@@ -11447,18 +11525,33 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
     },
   };
   startingConnectors.add(running);
-  running.handle = await connector.startInbound(ctx, (message) =>
-    handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "running",
-        lastError: `inbound handling failed: ${error instanceof Error ? error.message : String(error)}`,
-        inboundCount: running.inboundCount,
-        deniedCount: running.deniedCount,
-        updatedAt: new Date().toISOString(),
-      });
-    }),
-  ).finally(() => startingConnectors.delete(running));
+  connectorStartsInFlight.add(running);
+  let handle: ConnectorInboundHandle;
+  try {
+    handle = await connector.startInbound(ctx, (message) =>
+      handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
+        writeConnectorRuntimeStatus({
+          connectorId,
+          state: "running",
+          lastError: `inbound handling failed: ${error instanceof Error ? error.message : String(error)}`,
+          inboundCount: running.inboundCount,
+          deniedCount: running.deniedCount,
+          updatedAt: new Date().toISOString(),
+        });
+      }),
+    ).finally(() => startingConnectors.delete(running));
+  } finally {
+    connectorStartsInFlight.delete(running);
+  }
+  // A stop (or another boot) while this start was awaiting owns the connector
+  // now: it is stopped, so registering it, starting its drain timer or writing
+  // `running` here would hand a stopped gateway a live connector (#486 review).
+  if (generation !== connectorStartGeneration) {
+    for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
+    await Promise.resolve(handle.stop()).catch(() => undefined);
+    return false;
+  }
+  running.handle = handle;
   runningConnectors.set(connectorId, running);
   const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
   running.drainTimer = setInterval(() => {
@@ -11488,6 +11581,7 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
     deniedCount: 0,
     updatedAt: new Date().toISOString(),
   });
+  return true;
 }
 
 export async function stopConfiguredConnectors(): Promise<void> {
@@ -11517,6 +11611,27 @@ export async function stopConfiguredConnectors(): Promise<void> {
     }
   }
   connectorStartRetries.clear();
+  // An attempt under way has no handle yet, and the check it makes when it
+  // returns leaves it down: write its stopped status now, so a connector whose
+  // start the stop cut off neither stays `retrying` nor turns up `running` (#486 review).
+  for (const attempt of connectorStartsInFlight) {
+    try {
+      const previous = readConnectorRuntimeStatus(attempt.connectorId);
+      writeConnectorRuntimeStatus({
+        ...previous,
+        connectorId: attempt.connectorId,
+        state: "stopped",
+        stoppedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        retryAttempt: undefined,
+        nextRetryAt: undefined,
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[mindstone-gateway] connector ${attempt.connectorId}: could not record that it stopped while starting (${error instanceof Error ? error.message : String(error)})\n`,
+      );
+    }
+  }
   // A reply still waiting to be queued is held only in memory: say it's lost.
   for (const pending of pendingReplyRetries) {
     pending.stopped = true;

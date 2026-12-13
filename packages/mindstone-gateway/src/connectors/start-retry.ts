@@ -96,7 +96,22 @@ function errorChain(error: unknown): unknown[] {
   return chain;
 }
 
-/** A request that never got an HTTP answer: a connection/DNS error, an abort or a timeout. */
+/**
+ * Node's codes for a TLS handshake this gateway won't accept: a self-signed or
+ * otherwise untrusted certificate, a name that doesn't match, a protocol the
+ * endpoint won't speak. Another attempt meets the same certificate, so these are
+ * a configuration verdict (not retried), not a network gap.
+ */
+function isTlsConfigCode(code: string): boolean {
+  return code.startsWith("CERT_") || code.includes("SELF_SIGNED") || code.startsWith("UNABLE_TO_") || code.startsWith("ERR_TLS_");
+}
+
+/**
+ * A request that never got an HTTP answer: a connection/DNS error, an abort or a
+ * timeout. Only a code from the list above (or a named abort/timeout) counts:
+ * undici reports a self-signed certificate, a refused redirect and an invalid URL
+ * as a TypeError too, and retrying those every 5 minutes fixes nothing.
+ */
 function isNetworkError(error: unknown): boolean {
   for (const link of errorChain(error)) {
     const name = (link as { name?: unknown }).name;
@@ -104,10 +119,16 @@ function isNetworkError(error: unknown): boolean {
     const code = (link as { code?: unknown }).code;
     if (typeof code === "string" && NETWORK_ERROR_CODES.has(code)) return true;
   }
-  // Undici reports every failed request as TypeError("fetch failed"), with the
-  // real error (a code above, usually) on `cause`; a fetch TypeError is never a
-  // provider answer.
-  return error instanceof TypeError && (error as { cause?: unknown }).cause instanceof Error;
+  return false;
+}
+
+/** A certificate, protocol or name the gateway won't accept: another attempt can't fix it. */
+function isTlsConfigError(error: unknown): boolean {
+  for (const link of errorChain(error)) {
+    const code = (link as { code?: unknown }).code;
+    if (typeof code === "string" && isTlsConfigCode(code)) return true;
+  }
+  return false;
 }
 
 /**
@@ -121,6 +142,7 @@ export function classifyConnectorStartFailure(error: unknown): ConnectorStartFai
     return { retry, label: `http ${error.status}`, reason };
   }
   if (error instanceof ConnectorTransientError) return { retry: true, label: "network", reason };
+  if (isTlsConfigError(error)) return { retry: false, label: "config", reason };
   if (isNetworkError(error)) return { retry: true, label: "network", reason };
   if (error instanceof ConnectorConfigError) return { retry: false, label: "config", reason };
   return { retry: false, label: "unclassified", reason };
@@ -142,14 +164,22 @@ export function connectorStartRetryDelayMs(failedAttempts: number, env: NodeJS.P
   return schedule[index]!;
 }
 
+/** The shortest and longest wait the override may set, in whole milliseconds. */
+const RETRY_OVERRIDE_MIN_MS = 100;
+const RETRY_OVERRIDE_MAX_MS = 600_000;
+
+/**
+ * The schedule to use, the override only when it is a list of whole milliseconds
+ * from 100 to 600000. Anything else (a fraction, 0, a huge value, a stray entry)
+ * would otherwise fire about every millisecond or never, so the defaults stand.
+ */
 function retrySchedule(env: NodeJS.ProcessEnv): number[] {
   const configured = env[CONNECTOR_START_RETRY_ENV];
   if (typeof configured !== "string" || !configured.trim()) return [...CONNECTOR_START_RETRY_MS];
-  const parsed = configured
-    .split(",")
-    .map((entry) => Number(entry.trim()))
-    .filter((value) => Number.isFinite(value) && value > 0);
-  return parsed.length > 0 ? parsed : [...CONNECTOR_START_RETRY_MS];
+  const entries = configured.split(",").map((entry) => entry.trim());
+  const parsed = entries.map((entry) => (/^\d+$/.test(entry) ? Number(entry) : Number.NaN));
+  const usable = parsed.every((value) => Number.isInteger(value) && value >= RETRY_OVERRIDE_MIN_MS && value <= RETRY_OVERRIDE_MAX_MS);
+  return usable ? parsed : [...CONNECTOR_START_RETRY_MS];
 }
 
 /** A wait as an operator reads it: `300ms`, `1.5s`, `1m`, `5m`. */
