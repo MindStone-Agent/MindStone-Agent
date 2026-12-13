@@ -61,6 +61,10 @@
 #     usable; a block under a misspelled name (consoleidentity, consoleIdentiy): the doctor warns and names it.
 #   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
 #     Admin agent; the doctor fails (identity.consoleKey); the start log says so.
+#   Mode "an empty key list, flag on" (16b): gateway.consoleIdentity is {"publicKeys": []} with Users' agents on, so
+#     signed identity is enforced with nothing to verify: User 1's unsigned (forged) turn to their own User agent and
+#     their unsigned /v1/models are 401 identity_signature_required, a signed turn is 401 identity_signature_invalid,
+#     nothing is stored, the bare token answers on the Admin agent and the doctor fails.
 # Binds gateway port base+140. SKIP_BUILD=1 skips the build; SMOKE_MODULE_ONLY=1 runs the module checks only. Every assertion prints "ok" or "FAIL"; the run goes on
 # after a failure and exits 1 at the end if any failed.
 set -euo pipefail
@@ -753,6 +757,45 @@ finish();
 JS
 doctor_lock="$(doctor_identity)"
 if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_lock}"; then echo "ok 16 the doctor fails: identity.consoleKey"; else echo "FAIL 16 the doctor doesn't fail on the flag with no key: '${doctor_lock}'"; failed_blocks=$((failed_blocks + 1)); fi
+stop_gateway
+
+# ---------------------------------------------------------------------------------------------------------------------
+echo "-- mode: an empty key list, flag on (16b)"
+configure none on
+python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone"
+p = root / "config.json"
+c = json.loads(p.read_text())
+c["gateway"]["consoleIdentity"] = {"publicKeys": []}
+p.write_text(json.dumps(c, indent=2) + "\n")
+d = root / "agents"
+d.mkdir(parents=True, exist_ok=True)
+rec = {"id": "ua-e1", "ownerKey": "console:6650f1c2a9b3e4d5f6a7b802", "name": "Empty", "description": "", "model": "mindstone/mock", "rankedRecall": True, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": "2026-12-13T00:00:00Z", "updatedAt": "2026-12-13T00:00:00Z"}
+(d / "index.json").write_text(json.dumps({"version": 2, "agents": [rec]}))
+(d / "ua-e1").mkdir(exist_ok=True)
+PY
+start_gateway
+block client <<'JS'
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { USER1, bare, chat, check, finish, raw } from "./client.mjs";
+const D = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone");
+const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); const s = statSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
+const holding = (needle) => walk(D).filter((f) => { try { return readFileSync(f, "utf8").includes(needle); } catch { return false; } });
+const forged = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "empty-c1" }, model: "mindstone/ua-e1", text: "EMPTY16B-MARK", signature: null });
+check("16b an empty key list, flag on: an unsigned owner turn to their User agent: 401", forged.status === 401 && forged.body.code === "identity_signature_required", forged);
+const signed = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "empty-c1" }, model: "mindstone/ua-e1", text: "EMPTY16B-MARK" });
+check("16b an empty key list, flag on: a signed owner turn (no key to verify it): 401", signed.status === 401 && signed.body.code === "identity_signature_invalid", signed);
+const models = await raw("GET", "/v1/models", USER1);
+check("16b an empty key list, flag on: an unsigned /v1/models: 401, no User agent listed", models.status === 401 && models.body.code === "identity_signature_required" && !JSON.stringify(models.body).includes("ua-e1"), models);
+check("16b an empty key list, flag on: nothing stored", holding("EMPTY16B-MARK").length === 0 && walk(join(D, "agents", "ua-e1")).length === 0, holding("EMPTY16B-MARK"));
+const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
+check("16b an empty key list, flag on: the bare token still answers on the Admin agent", bareTurn.status === 200, bareTurn);
+finish();
+JS
+doctor_empty="$(doctor_identity)"
+if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_empty}"; then echo "ok 16b the doctor fails: identity.consoleKey"; else echo "FAIL 16b the doctor doesn't fail on an empty key list with the flag on: '${doctor_empty}'"; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 if [[ "${failed_blocks}" -gt 0 ]]; then

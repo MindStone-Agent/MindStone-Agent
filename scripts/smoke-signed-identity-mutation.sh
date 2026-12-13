@@ -368,6 +368,10 @@ mutate "${DOCTOR}" '    if (privatePlaces.length) check(' '    if (false) check(
 run_mutant M84 "9b the doctor fails on a private key beside the keys, by place"
 mutate "${CORE_IDENTITY}" 'const LOOKS_LIKE_KEY_SETTING = (key: string): boolean => /^console/i.test(key) || /identity/i.test(key);' 'const LOOKS_LIKE_KEY_SETTING = (key: string): boolean => /identity/i.test(key);'
 run_mutant M85 "18 a misspelled block name \(consoleIdentiy\): the doctor warns and names it"
+mutate "${CORE_IDENTITY}" '  return consoleIdentitySet(config) || multiUserEnabled(config);' '  const block = (config?.gateway as { consoleIdentity?: { publicKeys?: unknown } } | undefined)?.consoleIdentity;
+  if (block && Array.isArray(block.publicKeys) && block.publicKeys.length === 0) return false;
+  return consoleIdentitySet(config) || multiUserEnabled(config);'
+run_mutant M86 "E1 an empty key list with multiUser on: an unsigned claim refused && 16b an empty key list, flag on: an unsigned owner turn to their User agent: 401 && 16b an empty key list, flag on: nothing stored"
 
 # --- The readers
 mutate "${MODULE}" '  const headers = recordedHeaders(req);
@@ -384,7 +388,7 @@ run_mutant UM16 "U1 usageAttributionOf reads the record" module
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=86
+EXPECTED_MUTANTS=87
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi
