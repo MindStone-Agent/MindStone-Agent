@@ -440,6 +440,35 @@ port_is_ours() {
     grep -q "127.0.0.1:$1->"
 }
 
+# A compose project belongs to one install folder (#483). Compose labels every container with the
+# folder it ran for (com.docker.compose.project.working_dir: INSTALL_DIR, which dc passes as
+# --project-directory). Containers of this project from another folder, from one that no longer
+# exists, or with no folder recorded stop the run before anything is written or started. Stopped
+# containers count (-a). Both sides are compared as physical paths, one line at a time (a path may
+# hold spaces). An update of the same folder goes on as before.
+check_project_owner() {
+  local name="$1" here="${INSTALL_DIR}" errfile listed line dir resolved why rc=0
+  if [[ -d "${here}" ]]; then
+    here="$(CDPATH='' cd -P -- "${here}" && pwd -P)" || fail "${INSTALL_DIR} can't be read."
+  fi
+  errfile="$(mktemp "${TMPDIR:-/tmp}/mindstone-ps.XXXXXX")"
+  listed="$(docker ps -a --filter "label=com.docker.compose.project=${name}" --format 'dir={{.Label "com.docker.compose.project.working_dir"}}' 2>"${errfile}")" || rc=$?
+  why="$(tr '\n' ' ' <"${errfile}")"
+  rm -f "${errfile}"
+  if [[ "${rc}" != 0 ]]; then
+    fail "The installer couldn't list Docker's containers to check that the project name ${name} isn't another install's (docker ps -a failed with exit code ${rc}: ${why% }). Nothing was changed."
+  fi
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    dir="${line#dir=}"
+    [[ -n "${dir}" ]] || fail "A container in Docker carries the compose project name ${name} but no folder label, so the installer can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)" ||
+      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). Nothing was changed."
+    [[ "${resolved}" == "${here}" ]] ||
+      fail "A MindStone stack named ${name} is already installed at ${dir}. Update that one (run this installer with --dir \"${dir}\"), or install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+  done <<<"${listed}"
+}
+
 # -------------------------------------------------------------------------
 # The host updater (#322 part C): a launchd agent (macOS) or a systemd user timer (Linux) that
 # runs <dir>/updater/mindstone-updater.sh every minute, as this user.
@@ -749,6 +778,8 @@ MSG
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
   fi
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
+  # The name compose will use is this folder's, or the run stops here (#483).
+  check_project_owner "${COMPOSE_PROJECT_NAME}"
 
   # -------------------------------------------------------------------------
   # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.

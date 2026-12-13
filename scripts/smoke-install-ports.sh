@@ -94,6 +94,7 @@ case "$*" in
   info*) exit 0 ;;
   "compose version --short") echo 2.33.1 ;;
   "volume inspect "*) exit 1 ;;
+  "ps -a "*) ;; # the project-owner check (#483): no containers of this project
   ps\ *) cat "${PS_OUT}" ;;
   *mongosh*"findOne({ email:"*) echo "OK:$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}" | grep . || echo none)" ;;
   *mongosh*"countDocuments({})"*) echo "OK:$(wc -l <"${USERS_DB}" | tr -d ' ')" ;;

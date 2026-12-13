@@ -140,6 +140,7 @@ cat >"${BIN}/docker" <<SH
 echo "docker \$*" >>"${T}/docker.log"
 case " \$* " in
   *" compose version --short "*) echo 2.33.1 ;;
+  " ps -a "*) ;; # the project-owner check (#483): no containers of this project
   " ps "*) echo "127.0.0.1:${GW_PORT}->19789/tcp, 127.0.0.1:${CON_PORT}->3080/tcp" ;;
   *" cp gateway:"*) [[ -f "${T}/container/update-request.json" ]] || exit 1; cp "${T}/container/update-request.json" "\${@: -1}" ;;
   *" exec -T gateway rm -f "*) rm -f "${T}/container/update-request.json" ;;

@@ -988,6 +988,42 @@ leaves the folder, if you added files of your own such as compose.override.yml.)
         return ($result.ExitCode -eq 0 -and $result.Output.Contains("127.0.0.1:$Port->"))
     }
 
+    # A compose project belongs to one install folder (#483). Compose labels every container with
+    # the folder it ran for (com.docker.compose.project.working_dir: the install folder, which
+    # Invoke-Compose passes as --project-directory). Containers of this project from another folder,
+    # from one that no longer exists, or with no folder recorded stop the run before anything is
+    # written or started. Stopped containers count (-a). Both sides are compared as physical paths
+    # (links and junctions followed; case ignored on Windows), one line at a time. An update of the
+    # same folder goes on as before.
+    function Assert-ProjectOwner([string]$Name) {
+        $here = $S.InstallDir
+        if ([IO.Directory]::Exists($here)) {
+            $again = Resolve-PhysicalDir -Path $here -FollowLast
+            if ($again.Code -ne 0) { Exit-Install "$($S.InstallDir) can't be read." }
+            $here = $again.Path
+        }
+        $listed = Invoke-Native -FilePath $S.Docker -Capture -ArgumentList @('ps', '-a', '--filter', "label=com.docker.compose.project=$Name", '--format', 'dir={{.Label "com.docker.compose.project.working_dir"}}')
+        if ($listed.ExitCode -ne 0) {
+            $why = ($listed.Errors + ' ' + $listed.Output).Trim()
+            Exit-Install "The installer couldn't list Docker's containers to check that the project name $Name isn't another install's (docker ps -a failed with exit code $($listed.ExitCode): $why). Nothing was changed."
+        }
+        foreach ($line in ($listed.Output -split "\r?\n")) {
+            if (-not $line) { continue }
+            $dir = $line
+            if ($dir.StartsWith('dir=', [StringComparison]::Ordinal)) { $dir = $dir.Substring(4) }
+            if (-not $dir) {
+                Exit-Install "A container in Docker carries the compose project name $Name but no folder label, so the installer can't tell which install it belongs to. Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>'. Nothing was changed."
+            }
+            $found = Resolve-PhysicalDir -Path $dir -FollowLast
+            if ($found.Code -ne 0 -or -not [IO.Directory]::Exists($found.Path)) {
+                Exit-Install "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists (or can't be read). Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Or remove the old stack's containers first: docker rm -f (docker ps -aq --filter `"label=com.docker.compose.project=$Name`") (its data volumes ${Name}_* are kept). Nothing was changed."
+            }
+            if (-not (Test-SamePath $found.Path $here)) {
+                Exit-Install "A MindStone stack named $Name is already installed at $dir. Update that one (run this installer with -Dir $(Format-Quoted $dir)), or install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>'. Nothing was changed."
+            }
+        }
+    }
+
     function Test-TruthyEnv([string]$Name) {
         $value = [Environment]::GetEnvironmentVariable($Name)
         return ($null -ne $value -and $value -match '^(1|true|yes|on)$')
@@ -1217,6 +1253,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
         }
         $S.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'
+        # The name compose will use is this folder's, or the run stops here (#483).
+        Assert-ProjectOwner $S.Project
 
         # ---------------------------------------------------------------------
         # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.
