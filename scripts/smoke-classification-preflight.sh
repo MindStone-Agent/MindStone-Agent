@@ -603,6 +603,10 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   same(stubCalls().length, before, "unknown model: nothing was sent to the default model");
   same((core.readConversationSidecar(sessionOf("c-unknown")).sidecar?.raises ?? []).length, 0, "unknown model: the raise made before the run is dropped (nothing was sent)");
   check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1 isn't cleared for Restricted"), `unknown model: refused naming the model it would have reached: ${a.reply}`);
+  // Streamed too: nothing was shown before the refusal, so its notice is the reply, not a stopped line.
+  const s = await turn("c-unknown-stream", [U(`with ${TOKEN}`)], { stream: true, body: { model: "stub/m9", stream: true } });
+  const text = s.raw.split("\n\n").filter((f) => f.startsWith("data: {")).map((f) => JSON.parse(f.slice(6)).choices[0].delta?.content ?? "").join("");
+  check(text.startsWith("Not sent.") && !text.includes("The reply stopped here"), `unknown model, streamed: the notice is the reply: ${JSON.stringify(text)}`);
 }
 
 // The REST surface: the refusal's way out is a new session; the response carries the field.

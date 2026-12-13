@@ -123,7 +123,8 @@ export type LearningDeps = {
  * route, not a delegated child's (its message is the asking agent's, not the owner's words).
  */
 export function memoryLearningEligible(input: { mode: string; audience: string; scope?: Record<string, string>; delegateChild: boolean }): boolean {
-  return input.mode === "pi-session" && input.audience === "owner" && !input.scope && !input.delegateChild;
+  // A User agent's own owner too (#391), on that agent's own store: its own memory (design §5.3).
+  return input.mode === "pi-session" && (input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !input.delegateChild;
 }
 
 /**

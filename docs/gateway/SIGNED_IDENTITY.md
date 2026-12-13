@@ -178,6 +178,8 @@ A response never echoes the signature, the message, or which field failed. The g
 most once a minute with a count of the ones it held back: the code, the method, the path without its query, the key id,
 and the first 8 hex characters of SHA-256 over the claimed user id. Never the signature, a key, the message or a header
 value.
+The `[identity] refused` line's `user=` field is that privacy hash, sha256(userId) cut to its first 8 hex characters
+(`-` when the request names no user), never the user id itself.
 
 ## 8. Signer requirements (the Console)
 

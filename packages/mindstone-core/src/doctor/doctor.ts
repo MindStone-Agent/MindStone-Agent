@@ -12,10 +12,11 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
-import { USER_AGENT_ID_PREFIX, USER_AGENT_TURNS_TEST_ENV, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
+import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, checkSkillFilesMirrorRoot, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -38,7 +39,7 @@ import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
-import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
+import { CONFIG_NOT_AN_OBJECT, loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import { agentDescriptionProblem } from "../config/agent-description.js";
 import { agentDelegationIssues } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
@@ -252,7 +253,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   check(checks, "pass", "config.exists", "Config file exists", loadedConfig.path);
   if (loadedConfig.error) {
-    check(checks, "fail", "config.parse", "Config parses as JSON", loadedConfig.error);
+    check(checks, "fail", "config.parse", loadedConfig.error === CONFIG_NOT_AN_OBJECT ? "Config is a JSON object" : "Config parses as JSON", loadedConfig.error);
     const summary = summarize(checks);
     return { ok: summary.fail === 0, checks, summary };
   }
@@ -321,8 +322,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
       );
     }
-    // The test-only switch that lets a listed User agent's turn run with no owner check (#504 review): never on an install.
-    if (env[USER_AGENT_TURNS_TEST_ENV] === "1") check(checks, "fail", "multiUser.testTurns", `${USER_AGENT_TURNS_TEST_ENV} is set: User agents' turns run with no owner check; it is for the agent-paths smoke only, so unset it and restart the gateway`);
+    // Who a request is for is read from headers the Console forwards, and they aren't signed yet (#394): any holder of
+    // the service token can name any user. Users' agents must not be released before that is fixed.
+    if (on) check(checks, "warn", "multiUser.identityUnsigned", "Users' agents are on, but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
     const marker = readMultiUserMigrationMarker(paths.dataDir);
     if (marker.state === "bad") check(checks, "fail", "multiUser.migration", "The multi-user migration marker can't be read", `${multiUserMigrationMarkerPath(paths.dataDir)}: ${marker.reason}`);
     else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");
@@ -673,9 +675,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   const routingMode = config?.routing?.mode ?? "placeholder";
   if (!(["placeholder", "mock", "pi", "pi-session"] as string[]).includes(routingMode)) {
-    check(checks, "fail", "routing.mode", "Routing mode is valid", routingMode);
+    check(checks, "fail", "routing.mode", "Routing mode is valid", `${routingMode} is not a routing mode, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX}`);
+  } else if (isSetupIncomplete(config)) {
+    // No model or routing set up (#561): every chat is answered that setup isn't finished, so this is a failure.
+    check(checks, "fail", "routing.mode", "No model configured", `routing.mode is ${routingMode}, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX}`);
   } else {
-    check(checks, routingMode === "placeholder" ? "warn" : "pass", "routing.mode", "Routing mode is configured", routingMode);
+    check(checks, "pass", "routing.mode", "Routing mode is configured", routingMode);
   }
   if ((routingMode === "pi" || routingMode === "pi-session") && !config?.routing?.defaultModel) {
     check(checks, "warn", "routing.model", "Pi routing default model is configured", "routing.defaultModel is unset");
@@ -1126,6 +1131,29 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
             ? `routing.mode is ${config?.routing?.mode ?? "placeholder"}, which runs no gateway tools: every skill's full text is in the prompt, within the budget`
             : "routing.pi.noExtensions is set, which takes away skill_load: every skill's full text is in the prompt, within the budget",
     );
+  }
+
+  // Skills with files (#403): their files reach the agent only through the sandbox's read-only /skills mount,
+  // which the gateway fills from MINDSTONE_SKILL_FILES_DIR. Said when an installed skill has files and they
+  // can't reach it, and a folder the gateway would refuse to manage fails.
+  const skillsWithFiles = skills.filter((skill) => skill.source === "installed" && !skill.error && (skill.fileCount ?? 0) > 0);
+  if (skillsWithFiles.length > 0) {
+    const ids = skillsWithFiles.map((skill) => skill.id).join(", ");
+    const mirror = env.MINDSTONE_SKILL_FILES_DIR;
+    if (!mirror) {
+      check(checks, "warn", "skills.files", "Skills' files reach the sandbox", `installed skills with files (${ids}), but this gateway has no skill-files folder (MINDSTONE_SKILL_FILES_DIR, set by the Docker stack): the agent can't read their files, and is told so`);
+    } else if (config?.sandbox?.enabled !== true) {
+      check(checks, "warn", "skills.files", "Skills' files reach the sandbox", `installed skills with files (${ids}), but sandbox.enabled is not true: only the sandbox mounts their files, so the agent can't read them`);
+    } else {
+      const root = checkSkillFilesMirrorRoot(mirror, { dataDir: paths.dataDir, skillsDir });
+      check(
+        checks,
+        root.ok ? "pass" : "fail",
+        "skills.files",
+        "Skills' files reach the sandbox",
+        root.ok ? `${skillsWithFiles.length} installed skill(s) with files, published read-only at /skills in the sandbox: ${ids}` : `${root.error}; the gateway won't publish skills' files until it is fixed`,
+      );
+    }
   }
 
   // Pack checks (design §9). Never contacts a registry — receipt/lock/trust state only.

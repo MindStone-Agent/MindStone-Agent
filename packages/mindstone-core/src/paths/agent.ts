@@ -40,16 +40,7 @@ export const USER_AGENT_ID = /^ua-[a-z0-9]+$/;
 /** The prefix every User agent id starts with; a `config.agents` key may not take it (configReservedAgentIdIssues). */
 export const USER_AGENT_ID_PREFIX = "ua-";
 
-/**
- * Test only (#504 review): with this set to "1" in the gateway's environment, a listed User agent's turn runs, though
- * no caller is checked against an agent's owner yet (turnAgentStore refuses every User agent otherwise). Only
- * scripts/smoke-agent-paths.sh sets it, to show a User agent's turn keeps to its own store. The gateway logs a warning
- * at start while it is set, and `mindstone doctor` fails (`multiUser.testTurns`). Never set it on an install. It is
- * deleted in the PR that adds the owner check (MSA-2): from then on the smoke runs User turns as their owners.
- */
-export const USER_AGENT_TURNS_TEST_ENV = "MINDSTONE_TEST_USER_AGENT_TURNS";
-
-/** Why an id has no store, for a caller to turn into a refusal (MSA-2's routes); never a crash. */
+/** Why an id has no store (or no store this caller may use), for a caller to turn into a refusal; never a crash. */
 export type AgentPathsErrorCode = "invalid_agent_id" | "unknown_agent" | "multi_user_off" | "not_allowed" | "store_outside";
 
 /** A typed refusal: an id that claims to be a User agent but has no store. The message names no path. */
@@ -160,6 +151,7 @@ function isConfiguredAgentId(config: MindStoneConfig | undefined, id: string): b
 const USER_AGENT_STORE_ENTRIES = [
   "memory", "memory/learned", "journals", "LOG.md", "vectors", "transcripts", "pi-sessions", "memory-weights", "logs", "working-notes",
   "todos", "files", "console", "console/paths", "classification", "knowledgebases", "knowledgebases/documents", "agent-saves",
+  "IDENTITY.md", "USER.md",
 ];
 
 /**
@@ -169,7 +161,8 @@ const USER_AGENT_STORE_ENTRIES = [
  * case on a case-insensitive disk, is refused. Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must
  * be that entry itself, not a link; anything below them isn't checked. Checked when the store is resolved: a link
  * someone with write access to the host's data folder plants below the top level, or afterwards, isn't caught (the
- * host's data folder is the trust boundary; opening files without following links is MSA-2's).
+ * host's data folder is the trust boundary). The files the gateway reads by name in a User agent's folder (IDENTITY.md
+ * and USER.md) are opened without following links.
  */
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;
@@ -229,9 +222,24 @@ export function installPathsOf(paths: MindStoneRuntimePaths): MindStoneRuntimePa
   return { root, runtimeDir, piAgentDir, piSessionDir, dataDir, tokenDir, vectorDir, transcriptDir, memoryDir, journalDir, logPath, memoryIndexPath };
 }
 
-// --- The agent index (§4.2): `<dataDir>/agents/index.json`. Read and checked here; nothing in MSA-1 writes it.
+// --- The agent index (§4.2): `<dataDir>/agents/index.json`. Read and checked here (versions 1 and 2); the routes that
+// create agents write version 2.
 
-export type UserAgentRecord = { id: string; ownerKey: string; name: string; createdAt: string };
+/** One User agent: its owner, its name, and the model chosen when it was created. */
+export type UserAgentRecord = {
+  id: string;
+  /** The owner's key: `console:<user part>` (consoleUserOwnerKey of the forwarded user id). */
+  ownerKey: string;
+  name: string;
+  createdAt: string;
+  /** What the agent is for (version 2; empty when not given). */
+  description: string;
+  /** The model chosen when the agent was created, locked to it (version 2). A version 1 entry has none (null). */
+  model: string | null;
+  /** Ranked Recall: on unless deliberately turned off (version 2; a version 1 entry is on). */
+  rankedRecall: boolean;
+  updatedAt?: string;
+};
 export type UserAgentIndex = {
   /** Whether the file exists. */
   exists: boolean;
@@ -241,16 +249,22 @@ export type UserAgentIndex = {
   problems: Array<{ place: string; reason: string }>;
 };
 
-export const USER_AGENT_INDEX_VERSION = 1;
+/** The version the index is written in. Version 1 (`id, ownerKey, name, createdAt`) is still read. */
+export const USER_AGENT_INDEX_VERSION = 2;
+const USER_AGENT_INDEX_VERSIONS_READ: readonly number[] = [1, 2];
+/** A model id as an agent records it: `provider/model`, one line, at most 200 characters. */
+const RECORD_MODEL_ID = /^[^/\s]+\/\S+$/;
 
 export function userAgentIndexPath(dataDir: string): string {
   return join(dataDir, "agents", "index.json");
 }
 
 /**
- * The User agents listed in `<dataDir>/agents/index.json` (version 1: `{ version, agents: [{ id, ownerKey, name,
- * createdAt }] }`). An entry with a bad id, a repeated id or a missing field is left out and named in `problems`; a
- * file that isn't readable or isn't version 1 lists no agents.
+ * The User agents listed in `<dataDir>/agents/index.json`: version 2 (`{ version: 2, agents: [{ id, ownerKey, name,
+ * description, model, rankedRecall, enabledPersonas, skills, sandbox, createdAt, updatedAt }] }`), or version 1 (`{ id,
+ * ownerKey, name, createdAt }`, read with no model and Ranked Recall on). An entry with a bad id, a repeated id or a
+ * missing or malformed field is left out and named in `problems`; a file that isn't readable or isn't a version this
+ * build reads lists no agents.
  */
 export function readUserAgentIndex(dataDir: string): UserAgentIndex {
   const path = userAgentIndexPath(dataDir);
@@ -262,9 +276,10 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
     return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }] };
   }
   const file = parsed as { version?: unknown; agents?: unknown } | null;
-  if (!file || typeof file !== "object" || Array.isArray(file) || file.version !== USER_AGENT_INDEX_VERSION || !Array.isArray(file.agents)) {
-    return { exists: true, agents: [], problems: [{ place: "the file", reason: `it isn't a version ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
+  if (!file || typeof file !== "object" || Array.isArray(file) || !USER_AGENT_INDEX_VERSIONS_READ.includes(file.version as number) || !Array.isArray(file.agents)) {
+    return { exists: true, agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
   }
+  const v2 = file.version === 2;
   const agents: UserAgentRecord[] = [];
   const problems: UserAgentIndex["problems"] = [];
   const seen = new Set<string>();
@@ -277,11 +292,30 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
     for (const field of ["ownerKey", "name", "createdAt"] as const) {
       if (typeof entry[field] !== "string" || !(entry[field] as string).trim()) return problems.push({ place, reason: `it has no ${field}` });
     }
+    if (v2) {
+      if (typeof entry.model !== "string" || entry.model.length > 200 || !RECORD_MODEL_ID.test(entry.model)) return problems.push({ place, reason: "its model isn't a model id written as provider/model" });
+      if (typeof entry.rankedRecall !== "boolean") return problems.push({ place, reason: "its rankedRecall isn't true or false" });
+      if (entry.description !== undefined && typeof entry.description !== "string") return problems.push({ place, reason: "its description isn't text" });
+    }
     seen.add(entry.id);
-    agents.push({ id: entry.id, ownerKey: entry.ownerKey as string, name: entry.name as string, createdAt: entry.createdAt as string });
+    agents.push({
+      id: entry.id,
+      ownerKey: entry.ownerKey as string,
+      name: entry.name as string,
+      createdAt: entry.createdAt as string,
+      description: v2 && typeof entry.description === "string" ? entry.description : "",
+      model: v2 ? (entry.model as string) : null,
+      rankedRecall: v2 ? (entry.rankedRecall as boolean) : true,
+      ...(typeof entry.updatedAt === "string" ? { updatedAt: entry.updatedAt } : {}),
+    });
     return undefined;
   });
   return { exists: true, agents, problems };
+}
+
+/** One listed User agent's record, or undefined. */
+export function userAgentRecord(dataDir: string, id: string): UserAgentRecord | undefined {
+  return readUserAgentIndex(dataDir).agents.find((agent) => agent.id === id);
 }
 
 // --- The migration marker (§13): `<dataDir>/admin/multi-user-migration.json`. Read only in MSA-1; the migration PR

@@ -433,7 +433,7 @@ export async function runWebSearch(input: { provider: "searxng" | "brave"; url?:
 
 export type WebToolsInput = {
   config: MindStoneConfig | undefined;
-  audience: "owner" | "non_owner" | "tenant";
+  audience: "owner" | "non_owner" | "tenant" | "agent_owner";
   scope?: unknown;
   /** The turn's classification, when classification is on. */
   classified?: TurnClassification;
@@ -475,7 +475,7 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
   const settings = webToolsSettings(input.config);
   // `routing.pi.noExtensions` is the admin's "no tools" switch: it takes these away as it does the memory tools.
   if (!settings.enabled || input.config?.routing?.mode !== "pi-session" || input.config?.routing?.pi?.noExtensions) return [];
-  if (!settings.audiences.includes(input.audience) || input.scope !== undefined) return [];
+  if (!(settings.audiences as readonly string[]).includes(input.audience) || input.scope !== undefined) return [];
   const policy = input.classified?.loaded.policy;
   // A delegated child's level is its task's alone until the parent's level carries over (classification
   // PR 7): a Confidential parent could otherwise hand the content to a child that sends it to the web.
