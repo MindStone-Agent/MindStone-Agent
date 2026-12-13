@@ -16,6 +16,9 @@
 //   POST /_test/fail   {count}  -> fail the next N reply POSTs with HTTP 503
 //   GET  /_test/sent           -> reply activities accepted (with their path + auth check)
 //   POST /_test/fail-tokens {statuses} -> fail the next token requests, one status each (#486)
+//   POST /_test/hold-tokens {count} -> hold the next N token requests until released (#486
+//                                        review: a start caught mid-await on its token)
+//   POST /_test/release            -> answer every held token request normally
 //   GET  /_test/stats          -> token requests served / refused, signing-key fetches
 
 import { createServer } from "node:http";
@@ -39,6 +42,9 @@ let jwksFetches = 0;
 let failNextReplies = 0;
 // Start-retry smoke (#486): the statuses the next token requests fail with, in order.
 let failTokenPlan = [];
+// Start-retry smoke (#486 review): token requests held so a start can be caught mid-await.
+let holdNextTokens = 0;
+let heldTokenRequests = [];
 const sent = [];
 
 function json(res, status, body) {
@@ -53,6 +59,25 @@ async function readRaw(req) {
 }
 
 const b64url = (value) => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
+
+/** One token request's answer: a planned failure, a refusal, or a token. */
+function answerToken(res, form) {
+  if (failTokenPlan.length > 0) {
+    const status = failTokenPlan.shift();
+    return json(res, status, { error: "temporarily_unavailable", error_description: `stub: induced HTTP ${status} failure` });
+  }
+  if (
+    form.get("grant_type") !== "client_credentials" ||
+    form.get("client_id") !== APP_ID ||
+    form.get("client_secret") !== APP_PASSWORD ||
+    form.get("scope") !== "https://api.botframework.com/.default"
+  ) {
+    tokenRefusals += 1;
+    return json(res, 401, { error: "invalid_client", error_description: "stub: bad client credentials" });
+  }
+  issuedToken = `stub-bot-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+  return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
+}
 
 function signJwt(activity, options = {}) {
   const now = Math.floor(Date.now() / 1000);
@@ -86,21 +111,12 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/tenant/oauth2/v2.0/token") {
       const form = new URLSearchParams(await readRaw(req));
       tokenRequests += 1;
-      if (failTokenPlan.length > 0) {
-        const status = failTokenPlan.shift();
-        return json(res, status, { error: "temporarily_unavailable", error_description: `stub: induced HTTP ${status} failure` });
+      if (holdNextTokens > 0) {
+        holdNextTokens -= 1;
+        heldTokenRequests.push({ res, form });
+        return undefined;
       }
-      if (
-        form.get("grant_type") !== "client_credentials" ||
-        form.get("client_id") !== APP_ID ||
-        form.get("client_secret") !== APP_PASSWORD ||
-        form.get("scope") !== "https://api.botframework.com/.default"
-      ) {
-        tokenRefusals += 1;
-        return json(res, 401, { error: "invalid_client", error_description: "stub: bad client credentials" });
-      }
-      issuedToken = `stub-bot-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
-      return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
+      return answerToken(res, form);
     }
     const reply = /^\/teams\/v3\/conversations\/([^/]+)\/activities$/.exec(url.pathname);
     if (req.method === "POST" && reply) {
@@ -127,13 +143,24 @@ const server = createServer(async (req, res) => {
       failTokenPlan = Array.isArray(body.statuses) ? body.statuses.map((s) => Number(s)) : [];
       return json(res, 200, { ok: true, failTokenPlan });
     }
+    if (req.method === "POST" && url.pathname === "/_test/hold-tokens") {
+      const body = JSON.parse((await readRaw(req)) || "{}");
+      holdNextTokens = Number(body.count) || 0;
+      return json(res, 200, { ok: true, holdNextTokens });
+    }
+    if (req.method === "POST" && url.pathname === "/_test/release") {
+      const pending = heldTokenRequests;
+      heldTokenRequests = [];
+      for (const entry of pending) answerToken(entry.res, entry.form);
+      return json(res, 200, { ok: true, released: pending.length });
+    }
     if (req.method === "POST" && url.pathname === "/_test/fail") {
       const { count } = JSON.parse((await readRaw(req)) || "{}");
       failNextReplies = Number(count) || 0;
       return json(res, 200, { ok: true });
     }
     if (req.method === "GET" && url.pathname === "/_test/sent") return json(res, 200, { sent });
-    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches });
+    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches, heldTokens: heldTokenRequests.length });
     return json(res, 404, { error: "not found" });
   } catch (error) {
     return json(res, 500, { error: String(error) });

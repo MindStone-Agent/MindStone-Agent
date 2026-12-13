@@ -103,7 +103,13 @@ function errorChain(error: unknown): unknown[] {
  * a configuration verdict (not retried), not a network gap.
  */
 function isTlsConfigCode(code: string): boolean {
-  return code.startsWith("CERT_") || code.includes("SELF_SIGNED") || code.startsWith("UNABLE_TO_") || code.startsWith("ERR_TLS_");
+  return (
+    code.startsWith("CERT_") ||
+    code.includes("SELF_SIGNED") ||
+    code.startsWith("UNABLE_TO_") ||
+    code.startsWith("ERR_TLS_") ||
+    code.startsWith("ERR_SSL_")
+  );
 }
 
 /**
@@ -132,11 +138,26 @@ function isTlsConfigError(error: unknown): boolean {
 }
 
 /**
+ * A failed start's reason as an operator reads it (#486 review): a failed fetch
+ * says only `fetch failed`, and the fact that matters (the refused connection,
+ * the certificate, the DNS answer) is the cause's code and message. A cause that
+ * is not an Error adds nothing, and the text is capped so a huge provider answer
+ * can't fill the log or the status file.
+ */
+function describe(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+  if (!(cause instanceof Error)) return message;
+  const code = (cause as { code?: unknown }).code;
+  return `${message}: ${typeof code === "string" ? `${code} ` : ""}${cause.message}`.slice(0, 300);
+}
+
+/**
  * What a failed connector start means: retry it, or fail fast, and the label an
  * operator reads in the log.
  */
 export function classifyConnectorStartFailure(error: unknown): ConnectorStartFailure {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = describe(error);
   if (error instanceof ConnectorHttpError) {
     const retry = error.status >= 500 || TRANSIENT_HTTP_STATUSES.has(error.status);
     return { retry, label: `http ${error.status}`, reason };

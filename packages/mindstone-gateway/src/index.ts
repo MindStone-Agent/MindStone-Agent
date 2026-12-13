@@ -11041,6 +11041,15 @@ function sendConnectorRouteResponse(res: ServerResponse, response: { status: num
   }
 }
 
+/**
+ * Which connector serves an HTTP route on this gateway, or undefined (#486). A
+ * start a stop or a later boot cut off takes down only its own routes, so the
+ * smoke that checks that reads the path's owner here rather than binding a port.
+ */
+export function connectorHttpRouteOwner(path: string): string | undefined {
+  return connectorHttpRoutes.get(path)?.connectorId;
+}
+
 /** Serve a connector's route, if one owns this path. True when the request was handled. */
 async function handleConnectorHttpRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   const owned = connectorHttpRoutes.get(url.pathname);
@@ -11673,7 +11682,7 @@ export async function startConfiguredConnectors(): Promise<void> {
 async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number): Promise<void> {
   const generation = connectorStartGeneration;
   try {
-    const started = await startOneConnector(connectorId, loadedConfig, generation);
+    const started = await startOneConnector(connectorId, loadedConfig, generation, failedAttempts > 0);
     // false: the gateway stopped (or another boot began) while this attempt was
     // starting, and that stop owns the connector now: it is stopped and untracked.
     if (!started) return;
@@ -11692,7 +11701,14 @@ async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnTy
     if (!failure.retry) {
       // Said in the log too: a connector that does not start was only visible in its status file.
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: start failed (not retried: ${failure.label}): ${reason}\n`);
-      recordConnectorStatus({ connectorId, state: "error", lastError: failure.reason, updatedAt: new Date().toISOString() });
+      // The status says so too (#486 review): a reader of the file alone can tell a
+      // failure nobody will retry from one that is about to be tried again.
+      recordConnectorStatus({
+        connectorId,
+        state: "error",
+        lastError: `${failure.reason} (not retried: ${failure.label})`,
+        updatedAt: new Date().toISOString(),
+      });
       return;
     }
     const attempt = failedAttempts + 1;
@@ -11714,8 +11730,19 @@ async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnTy
  * The start itself: everything one connector does to come up, throwing on any
  * failure. Returns false when the gateway stopped while the start was awaiting,
  * in which case the connector was taken down and nothing was registered.
+ *
+ * `isRetry` marks an attempt a scheduled start retry made (#486 review): a retry
+ * fires with nobody awaiting it, so nobody is left to notice that its settings
+ * were replaced while it ran. Such an attempt checks the settings again once the
+ * connector's own start returns, and a connector turned off meanwhile (or given
+ * new settings) stands down instead of coming up.
  */
-async function startOneConnector(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, generation: number): Promise<boolean> {
+async function startOneConnector(
+  connectorId: string,
+  loadedConfig: ReturnType<typeof loadGatewayConfig>,
+  generation: number,
+  isRetry = false,
+): Promise<boolean> {
   const channels = (loadedConfig.config?.channels ?? {}) as Record<string, Record<string, unknown>>;
   const connector = getConnector(connectorId);
   // Configuration problems are typed, so the retry rule can tell them from a network gap.
@@ -11752,6 +11779,11 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
       if (value) secrets.add(value);
     },
     registerHttpRoute: (route) => {
+      // A start a stop or another boot cut off registers nothing (#486 review): the
+      // connector's own start may return after the gateway moved on, and a route
+      // registered then would keep the path from the boot that owns it, or serve
+      // requests behind a stopped gateway's back.
+      if (generation !== connectorStartGeneration) throw new Error(`connector ${connectorId}: start superseded by a stop or a new boot`);
       // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
       if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
         throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
@@ -11826,6 +11858,16 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
   if (generation !== connectorStartGeneration) {
     for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
     await Promise.resolve(handle.stop()).catch(() => undefined);
+    return false;
+  }
+  // A retry whose settings were replaced while it was starting (#486 review): the
+  // admin save and the retry timer's own re-read only cover a retry still waiting,
+  // so an attempt already awaiting the connector's start would otherwise finish and
+  // register. It stands down the way a waiting one does, and only its own routes go.
+  if (isRetry && !connectorStartRetryStillWanted(connectorId, loadedConfig)) {
+    for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
+    await Promise.resolve(handle.stop()).catch(() => undefined);
+    recordConnectorRetryStopped(connectorId, CONNECTOR_RETRY_SETTINGS_CHANGED);
     return false;
   }
   running.handle = handle;

@@ -26,7 +26,18 @@ set -euo pipefail
 #       gateway's back, so a gateway retry is the only session
 #   (l) a start the stop interrupts mid-await leaves no handle running, no
 #       poll after the stop (a restart in one process included), and the stop
-#       cancels every timer it armed
+#       cancels every timer it armed, which is unref'd so it never holds the
+#       process open
+#   (m) turning the connector off stands down a retry attempt already in flight,
+#       not only one still waiting
+#   (n) a Teams start a stop and start cut off registers nothing: one live
+#       session, and /api/messages stays with the boot that owns it; a connector
+#       whose route path comes from its settings keeps the live boot's route when
+#       the cut-off start returns
+#   (o) a cut-off start that fails after a stop and start leaves the later boot's
+#       status, retry timer and log alone
+#   (p) a failure that isn't retried carries its cause and says so in the status
+#       file and in the doctor's line for the connector (a TLS-coded fetch error)
 #   Binds gateway port base+83, Telegram stub base+84, Teams stub base+85:
 #   serialize per smoke protocol. The back-off is shortened here only: the
 #   gateway's own defaults stay 5s/15s/1m/5m.
@@ -157,7 +168,7 @@ const badUrl = classifyConnectorStartFailure(new TypeError("Failed to parse URL 
 assert.equal(badUrl.retry, false, "an invalid URL is not a network gap");
 assert.equal(badUrl.label, "unclassified");
 // The other TLS codes take the same config verdict.
-for (const code of ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "SELF_SIGNED_CERT_IN_CHAIN"]) {
+for (const code of ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "SELF_SIGNED_CERT_IN_CHAIN", "ERR_SSL_WRONG_VERSION_NUMBER"]) {
   const failure = classifyConnectorStartFailure(new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) }));
   assert.equal(failure.retry, false, `${code} must not be retried`);
   assert.equal(failure.label, "config", `${code} should be labeled config, got ${failure.label}`);
@@ -506,6 +517,10 @@ telegram_calls() { # method
 
 teams_stat() { # name
   curl -s "${TEAMS_STUB_URL}/_test/stats" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d)[process.argv[1]]||0))" "$1"
+}
+
+telegram_stat() { # calls.<method> | held
+  curl -s "${TELEGRAM_STUB_URL}/_test/stats" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const s=JSON.parse(d);const key=process.argv[1];console.log(key.startsWith('calls.')?((s.calls||{})[key.slice(6)]||0):(s[key]||0));})" "$1"
 }
 
 # --- 3. (a) Telegram: two transient 503s at start, then it comes up ---
@@ -979,6 +994,10 @@ process.env.MINDSTONE_CONNECTOR_START_RETRY_MS = "1100";
 await startConfiguredConnectors();
 assert.equal(readStatus().state, "retrying", "the stub still answers 503: the start should be retrying");
 assert.equal(pendingWithDelay(1100), 1, "the retry should be armed with its wait");
+// The timer is unref'd: a pending retry never keeps the gateway's process alive by itself.
+const retryTimer = armed.find((entry) => entry.delay === 1100)!.timer as { hasRef?: () => boolean };
+assert.equal(typeof retryTimer.hasRef, "function", "the retry should be armed with a real Node timer");
+assert.equal(retryTimer.hasRef!(), false, "(l) a pending retry should be unref'd, so it never holds the process open");
 await stopConfiguredConnectors();
 assert.equal(pendingWithDelay(1100), 0, "(l) the stop left the pending retry timer armed");
 
@@ -1061,6 +1080,331 @@ if grep -Eq 'nhandled|retry attempt ended unexpectedly' "${GATEWAY_LOG}"; then
   exit 1
 fi
 stop_gateway
+
+# --- 12. (m) Turning the connector off stands down a retry already in flight ---
+# A retry fires with nobody awaiting it. The admin save and the timer's own re-read
+# only cover a retry still waiting, so this leg lets the retry fire, holds the getMe
+# it is waiting on, saves `enabled: false` while it hangs and only then releases it:
+# the attempt must stand down instead of registering a running connector that polls.
+write_config telegram
+node -e '
+  const fs = require("node:fs");
+  const path = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+  const config = JSON.parse(fs.readFileSync(path, "utf8"));
+  // The gateway host auth, so /admin/config answers this smoke at all.
+  config.gateway = { ...(config.gateway ?? {}), auth: { mode: "token", tokenEnv: "SMOKE_GATEWAY_TOKEN" }, admin: { tokenEnv: "SMOKE_ADMIN_TOKEN" } };
+  fs.writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+'
+rm -rf "$(status_file telegram)"
+TELEGRAM_SMOKE_TOKEN="stub-token"
+export TELEGRAM_SMOKE_TOKEN
+# The boot's getMe is failed, and the hold is left for the retry's own getMe: the
+# stub checks the failure count first, so the order here is what puts the call in
+# flight when the setting is saved.
+fail_telegram_starts 1 503
+curl -s -X POST "${TELEGRAM_STUB_URL}/_test/hold-starts" -H 'Content-Type: application/json' -d '{"count":1}' >/dev/null
+start_gateway gateway-m.log MINDSTONE_CONNECTOR_START_RETRY_MS=900
+wait_for_status_json telegram 's.state === "retrying" && s.retryAttempt === 1' || {
+  echo "(m) telegram should be retrying before the retry fires" >&2
+  exit 1
+}
+held_now=0
+for _ in $(seq 1 200); do
+  held_now="$(telegram_stat held)"
+  [[ "${held_now}" -ge 1 ]] && break
+  sleep 0.05
+done
+[[ "${held_now}" -ge 1 ]] || { echo "(m) the retry's getMe should be in flight: $(cat "${GATEWAY_LOG}" | cut -c1-600)" >&2; exit 1; }
+ADMIN=(-H "Authorization: Bearer ${SMOKE_GATEWAY_TOKEN}" -H "x-mindstone-admin-token: ${SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
+PATCH_CODE="$(curl -s -o "${TEMP_LOGS}/m-patch.json" -w '%{http_code}' -X PATCH "${ADMIN[@]}" --data '{"telegram":{"enabled":false}}' "${GATEWAY_URL}/admin/config/channels")"
+test "${PATCH_CODE}" = "200" || { echo "(m) turning the connector off should be saved: HTTP ${PATCH_CODE} $(cut -c1-300 "${TEMP_LOGS}/m-patch.json")" >&2; exit 1; }
+# The retry is in flight, not waiting: its timer already fired, so only the attempt's
+# own check can stand it down.
+wait_for_status_json telegram 's.state === "retrying"' 20 || { echo "(m) the in-flight retry should not have changed the status yet: $(cat "$(status_file telegram)")" >&2; exit 1; }
+curl -s -X POST "${TELEGRAM_STUB_URL}/_test/release" -H 'Content-Type: application/json' -d '{}' >/dev/null
+wait_for_status_json telegram 's.state === "stopped" && typeof s.lastError === "string" && s.lastError.includes("settings changed")' || {
+  echo "(m) an attempt in flight when the connector was turned off came up anyway: $(cat "$(status_file telegram)")" >&2
+  cat "${GATEWAY_LOG}" >&2
+  exit 1
+}
+polls_before="$(telegram_calls getUpdates)"
+sleep 1.2
+test "$(telegram_calls getUpdates)" = "${polls_before}" || { echo "(m) a connector turned off while its retry was in flight went on polling" >&2; exit 1; }
+if grep -q 'connector telegram: started after 1 failed attempt(s)' "${GATEWAY_LOG}"; then
+  echo "(m) an attempt stood down should not be logged as a start" >&2
+  exit 1
+fi
+stop_gateway
+echo "(m) turning the connector off stood down a retry that was already in flight"
+
+# --- 13. (n) A Teams start a stop and start cut off leaves one live session ---
+# Two boots in one process, both waiting on the same held token request: the connector
+# shares one token request per app between starts, so the held call is both boots' await.
+# The cut-off boot's continuation registers /api/messages first; without the guard the
+# live boot then fails with it "already served", an unclassified error it never retries,
+# and Teams stays down. Here the cut-off start registers nothing and the live boot owns
+# the path.
+write_config teams
+TEAMS_SMOKE_APP_PASSWORD="stub-app-password"
+export TEAMS_SMOKE_APP_PASSWORD
+rm -rf "$(status_file teams)"
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import {
+  connectorHttpRouteOwner,
+  startConfiguredConnectors,
+  stopConfiguredConnectors,
+} from "./packages/mindstone-gateway/src/index.ts";
+
+const stub = `http://127.0.0.1:${process.env.STUB_TEAMS_PORT}`;
+const statusPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/connectors/teams/status.json`;
+const readStatus = (): Record<string, unknown> => {
+  try {
+    return JSON.parse(readFileSync(statusPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const post = async (path: string, body: unknown) => {
+  await fetch(`${stub}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+};
+const heldTokens = async (): Promise<number> => {
+  const stats = (await (await fetch(`${stub}/_test/stats`)).json()) as { heldTokens?: number };
+  return stats.heldTokens ?? 0;
+};
+
+await post("/_test/hold-tokens", { count: 1 });
+const cutOffBoot = startConfiguredConnectors();
+for (let i = 0; i < 100 && (await heldTokens()) < 1; i += 1) await sleep(50);
+assert.equal(await heldTokens(), 1, "(n) the first boot's token request should be held");
+
+await stopConfiguredConnectors();
+assert.equal(readStatus().state, "stopped", `(n) the stop should leave teams stopped: ${JSON.stringify(readStatus())}`);
+
+// The live boot: it joins the same held token request, so it is mid-start too when the
+// token arrives. Its continuation is queued behind the cut-off boot's.
+const liveBoot = startConfiguredConnectors();
+await sleep(200);
+assert.equal(readStatus().state, "stopped", `(n) the live boot should still be starting: ${JSON.stringify(readStatus())}`);
+
+// The token arrives for both. Only the live boot may register the route.
+await post("/_test/release", {});
+await Promise.all([cutOffBoot, liveBoot]);
+await sleep(200);
+assert.equal(readStatus().state, "running", `(n) the live boot should bring teams up: ${JSON.stringify(readStatus())}`);
+assert.equal(connectorHttpRouteOwner("/api/messages"), "teams", "(n) the live boot should serve /api/messages");
+
+await stopConfiguredConnectors();
+console.log("(n) a Teams start cut off by a stop and start left the live boot's session alone");
+TS
+
+# --- 14. (n) A cut-off start removes only its own routes, never the live boot's ---
+# Same shape with a route path that comes from the connector's settings, so the two
+# boots register different paths: the cut-off start takes down its own path and
+# leaves the live boot's alone. It fails if the removal deletes every route with the
+# connector's id.
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { registerConnector } from "@mindstone-agent/core";
+import {
+  connectorHttpRouteOwner,
+  startConfiguredConnectors,
+  stopConfiguredConnectors,
+} from "./packages/mindstone-gateway/src/index.ts";
+
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const setRoutePath = (routePath: string) => {
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.channels = { smokeroute: { enabled: true, routePath } };
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+};
+const readStatus = (): Record<string, unknown> => {
+  try {
+    return JSON.parse(readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/connectors/smokeroute/status.json`, "utf8")) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A minimal connector whose only job is to register the route path its settings name,
+// and to be held after registering it, so a stop and a second boot can land mid-start.
+let releaseStart: (() => void) | undefined;
+let heldGate: Promise<void> | undefined;
+registerConnector({
+  id: "smokeroute",
+  meta: { id: "smokeroute", label: "Smoke route connector" },
+  capabilities: {},
+  async startInbound(ctx) {
+    const routePath = String(ctx.channelConfig.routePath ?? "/api/smoke");
+    const unregister = ctx.registerHttpRoute!({ method: "POST", path: routePath, handle: async () => ({ status: 200, body: { ok: true } }) });
+    if (heldGate) {
+      const gate = heldGate;
+      heldGate = undefined;
+      await gate;
+    }
+    return { stop: () => unregister() };
+  },
+  async sendOutbound() {
+    // Nothing is delivered in this leg.
+  },
+});
+
+setRoutePath("/api/smoke-a");
+heldGate = new Promise<void>((resolve) => (releaseStart = resolve));
+const cutOffBoot = startConfiguredConnectors();
+await sleep(300);
+assert.equal(connectorHttpRouteOwner("/api/smoke-a"), "smokeroute", "the first boot should register its own path");
+
+await stopConfiguredConnectors();
+// The saved setting comes into effect at the next boot, which registers another path.
+setRoutePath("/api/smoke-b");
+await startConfiguredConnectors();
+assert.equal(readStatus().state, "running", `the live boot should be running: ${JSON.stringify(readStatus())}`);
+assert.equal(connectorHttpRouteOwner("/api/smoke-b"), "smokeroute", "the live boot should serve its own path");
+
+releaseStart!();
+await cutOffBoot;
+assert.equal(connectorHttpRouteOwner("/api/smoke-a"), undefined, "(n) the cut-off start should take its own path down");
+assert.equal(connectorHttpRouteOwner("/api/smoke-b"), "smokeroute", "(n) the cut-off start removed the live boot's route");
+assert.equal(readStatus().state, "running", `(n) the cut-off start overwrote the live boot's status: ${JSON.stringify(readStatus())}`);
+
+await stopConfiguredConnectors();
+console.log("(n) a cut-off start removed only its own route");
+TS
+
+# --- 15. (o) A cut-off start that fails leaves the later boot's status and timers alone ---
+# The catch of a start attempt checks the generation too. Without that, a start cut
+# off by a stop and start, whose held call then fails, would write `retrying` over the
+# live boot's `running`, arm a retry of its own and log a failure that isn't happening.
+write_config telegram
+TELEGRAM_SMOKE_TOKEN="stub-token"
+export TELEGRAM_SMOKE_TOKEN
+rm -rf "$(status_file telegram)"
+# A long wait, so a retry armed by the cut-off attempt would still be pending at the end.
+MINDSTONE_CONNECTOR_START_RETRY_MS=60000 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { startConfiguredConnectors, stopConfiguredConnectors } from "./packages/mindstone-gateway/src/index.ts";
+
+const stub = `http://127.0.0.1:${process.env.STUB_TELEGRAM_PORT}`;
+const statusPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/connectors/telegram/status.json`;
+const readStatus = (): Record<string, unknown> => {
+  try {
+    return JSON.parse(readFileSync(statusPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const post = async (path: string, body: unknown) => {
+  await fetch(`${stub}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+};
+const stats = async (): Promise<{ calls?: Record<string, number>; held?: number }> => (await (await fetch(`${stub}/_test/stats`)).json()) as { calls?: Record<string, number>; held?: number };
+const polls = async () => (await stats()).calls?.getUpdates ?? 0;
+
+// The retry timer the gateway arms, counted through the process's own setTimeout.
+const armed: Array<{ timer: unknown; delay: number }> = [];
+const dropArmed = (timer: unknown) => {
+  const at = armed.findIndex((entry) => entry.timer === timer);
+  if (at >= 0) armed.splice(at, 1);
+};
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+(globalThis as unknown as { setTimeout: unknown }).setTimeout = (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+  let timer: unknown;
+  timer = realSetTimeout(
+    (...fired: unknown[]) => {
+      dropArmed(timer);
+      fn(...fired);
+    },
+    delay,
+    ...args,
+  );
+  armed.push({ timer, delay: Number(delay ?? 0) });
+  return timer;
+};
+(globalThis as unknown as { clearTimeout: unknown }).clearTimeout = (timer: unknown) => {
+  dropArmed(timer);
+  return realClearTimeout(timer as never);
+};
+const pendingWithDelay = (delay: number) => armed.filter((entry) => entry.delay === delay).length;
+
+// Every reason the gateway writes to its log, so a line from the cut-off start is seen.
+const logged: string[] = [];
+const realStderrWrite = process.stderr.write.bind(process.stderr);
+(process.stderr as unknown as { write: unknown }).write = (chunk: unknown, ...rest: unknown[]) => {
+  logged.push(String(chunk));
+  return (realStderrWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+};
+
+await post("/_test/fail-starts", { count: 0 });
+await post("/_test/hold-starts", { count: 1 });
+
+// The first boot waits on a held getMe; the stop cuts it off and the second boot
+// starts for real.
+const cutOffBoot = startConfiguredConnectors();
+for (let i = 0; i < 100 && ((await stats()).held ?? 0) < 1; i += 1) await sleep(50);
+assert.equal((await stats()).held, 1, "the first boot's getMe should be held");
+await stopConfiguredConnectors();
+await startConfiguredConnectors();
+assert.equal(readStatus().state, "running", `the live boot should be running: ${JSON.stringify(readStatus())}`);
+const pollsAtStart = await polls();
+
+// The held call now fails transiently, hours after the stop in the real case.
+await post("/_test/release", { status: 503 });
+await cutOffBoot;
+await sleep(300);
+assert.equal(readStatus().state, "running", `(o) a cut-off start that failed overwrote the live boot's status: ${JSON.stringify(readStatus())}`);
+assert.equal(readStatus().retryAttempt, undefined, "(o) a cut-off start that failed armed a retry on the live boot");
+assert.equal(pendingWithDelay(60_000), 0, "(o) a cut-off start that failed left a retry timer pending");
+assert.equal(
+  logged.filter((line) => line.includes("connector telegram: start failed")).length,
+  0,
+  `(o) a cut-off start that failed logged a failure of the live connector: ${logged.filter((line) => line.includes("connector telegram")).join(" | ")}`,
+);
+await sleep(300);
+assert.ok((await polls()) > pollsAtStart, "(o) the live boot's polling should have gone on");
+assert.equal(readStatus().state, "running", "(o) the live boot's status should still be running");
+
+await stopConfiguredConnectors();
+console.log("(o) a cut-off start that failed left the live boot's status, timer and log alone");
+TS
+
+# --- 16. (p) A failure that isn't retried says why, and so does the doctor ---
+# A failed fetch says only `fetch failed`; the cause's code is what an operator needs.
+# A certificate the gateway won't accept is a configuration verdict, so this is also
+# the case that must never retry, and the status and the doctor both have to say so.
+write_config telegram
+TELEGRAM_SMOKE_TOKEN="stub-token"
+export TELEGRAM_SMOKE_TOKEN
+rm -rf "$(status_file telegram)"
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { startConfiguredConnectors, stopConfiguredConnectors } from "./packages/mindstone-gateway/src/index.ts";
+
+// The shape undici throws for a certificate it won't accept: the message is
+// `fetch failed` and everything useful is on the cause.
+(globalThis as unknown as { fetch: unknown }).fetch = async () => {
+  throw new TypeError("fetch failed", { cause: Object.assign(new Error("self-signed certificate"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }) });
+};
+
+await startConfiguredConnectors();
+const status = JSON.parse(readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/connectors/telegram/status.json`, "utf8")) as Record<string, unknown>;
+const reason = String(status.lastError ?? "");
+assert.equal(status.state, "error", `(p) a certificate failure should not be retried: ${JSON.stringify(status)}`);
+assert.ok(reason.includes("DEPTH_ZERO_SELF_SIGNED_CERT"), `(p) the status should carry the cause's code: ${reason}`);
+assert.ok(reason.includes("not retried"), `(p) the status should say it will not be retried: ${reason}`);
+await stopConfiguredConnectors();
+console.log("(p) a failure that isn't retried carries its cause and says so in the status");
+TS
+DOCTOR_OUT="$(./scripts/mindstone doctor 2>&1 || true)"
+grep -q 'DEPTH_ZERO_SELF_SIGNED_CERT' <<<"${DOCTOR_OUT}" || { echo "(p) the doctor should carry the cause's code" >&2; echo "${DOCTOR_OUT}" >&2; exit 1; }
+grep -q 'not retried' <<<"${DOCTOR_OUT}" || { echo "(p) the doctor should say the failure is not retried" >&2; echo "${DOCTOR_OUT}" >&2; exit 1; }
 
 SMOKE_REACHED_END=1
 echo "Connector start retry smoke test passed."

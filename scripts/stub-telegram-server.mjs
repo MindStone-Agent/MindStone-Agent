@@ -10,7 +10,8 @@
 //   POST /_test/hold-starts {count}      -> hold the next N getMe calls until released (#486)
 //   POST /_test/accept-token {token}     -> also accept this token (a start can then be
 //                                        made to fail transiently while its token is quoted)
-//   POST /_test/release                  -> answer every held call normally
+//   POST /_test/release {status?}        -> answer every held call normally, or with that
+//                                        status (#486 review: a held start that then fails)
 //   GET  /_test/sent                     -> messages accepted by sendMessage
 //   GET  /_test/stats                    -> calls served, per API method
 // Token check: any /bot<token>/ path where <token> === STUB_TELEGRAM_TOKEN
@@ -90,9 +91,15 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (req.method === "POST" && url.pathname === "/_test/release") {
+      const body = await readBody(req);
+      const status = Number(body.status ?? 0);
       const pending = held;
       held = [];
-      for (const entry of pending) json(entry.res, 200, { ok: true, result: getMeResult });
+      for (const entry of pending) {
+        // A held call released with a status fails the way a provider's answer does.
+        if (status >= 400) json(entry.res, status, { ok: false, description: `stub-injected released failure (HTTP ${status})` });
+        else json(entry.res, 200, { ok: true, result: getMeResult });
+      }
       json(res, 200, { ok: true, released: pending.length });
       return;
     }
@@ -101,7 +108,7 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (req.method === "GET" && url.pathname === "/_test/stats") {
-      json(res, 200, { ok: true, calls });
+      json(res, 200, { ok: true, calls, held: held.length });
       return;
     }
 
