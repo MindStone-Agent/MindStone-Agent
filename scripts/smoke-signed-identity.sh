@@ -45,8 +45,17 @@
 #        token's turn uses the main session; the User's transcript is unchanged); the doctor names it.
 #     2 (header alone). An unsigned request with only a conversation id: 401.
 #   Mode "key, flag on": Users and the Admin signed; 19. a model-rule refusal is logged; unsigned refused; the bare token answers; the doctor has no
-#     identity failure. Pending until #552 merges (Users' agents): the owner's agent answers its owner only, the bare
-#     token can't reach a User agent, and /v1/models lists a User agent to its owner only.
+#     identity failure. 20. Users' agents (#552), User 1 owning ua-s1a1 and User 2 owning ua-s2b1:
+#     20a. User 1's signed turn reaches ua-s1a1, in its own store and session; nothing in the default store or User 2's.
+#     20b. The same turn unsigned, or signed with a key the gateway doesn't hold: 401, the same bytes for a listed agent
+#        and an unknown id, and nothing stored for either agent.
+#     20c. User 1's valid signature naming User 2's agent: the same 404 bytes as an unknown id, on both turn routes,
+#        and nothing stored for User 2's agent; the bare token naming User 1's agent (model or metadata): the same;
+#        User 1's signature sent with User 2's headers: 401.
+#     20d. A session key of User 2's agent: named by the bare token, 400 reserved_session_key on chat completions,
+#        REST and RPC history; named in a signed User 1 turn's metadata, dropped (the turn stays in User 1's session),
+#        and User 2's transcript unchanged.
+#     20e. /v1/models lists a User agent to its owner only; the bare token is listed none.
 #   Mode "key setting not readable as keys" (18): publicKeys as a string, a misspelled publicKey, then null: an
 #     unsigned and a signed claim are refused, the bare token answers, the doctor fails, the start log says no key is
 #     usable; a block under a misspelled name (consoleidentity, consoleIdentiy): the doctor warns and names it.
@@ -568,6 +577,17 @@ stop_gateway
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- mode: key, flag on"
 configure key on
+# Users' agents (#552): User 1 owns ua-s1a1 and User 2 owns ua-s2b1, each with its own folder.
+python3 - <<'PY'
+import json, os, pathlib
+d = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "agents"
+d.mkdir(parents=True, exist_ok=True)
+def rec(i, owner, name):
+    return {"id": i, "ownerKey": "console:" + owner, "name": name, "description": "", "model": "mindstone/mock", "rankedRecall": True, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": "2026-12-12T00:00:00Z", "updatedAt": "2026-12-12T00:00:00Z"}
+(d / "index.json").write_text(json.dumps({"version": 2, "agents": [rec("ua-s1a1", "6650f1c2a9b3e4d5f6a7b802", "One"), rec("ua-s2b1", "6650f1c2a9b3e4d5f6a7b803", "Two")]}))
+for i in ["ua-s1a1", "ua-s2b1"]:
+    (d / i).mkdir(exist_ok=True)
+PY
 start_gateway
 block client <<'JS'
 import { ADMIN, USER1, USER2, bare, chat, check, finish, gatewayLog } from "./client.mjs";
@@ -579,12 +599,86 @@ const unsigned = await chat({ identity: USER1, signature: null });
 check("on: an unsigned claim is refused", unsigned.status === 401 && unsigned.body.code === "identity_signature_required", unsigned);
 const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "bare" }] });
 check("on: the bare token answers on the Admin agent", bareTurn.status === 200, bareTurn);
-console.log("pending (after #552): the owner's User agent answers its owner only; the bare token can't reach a User agent; /v1/models lists a User agent to its owner only");
 // 19. A model-rule refusal is logged like the check's own (the signature verified, so only the model rule refuses).
 const wrongModel = await chat({ identity: { ...USER1, "x-mindstone-conversation-id": "on-19" }, signedModel: "mindstone/default", model: "mindstone/research" });
 check("19 a model-rule refusal: 401", wrongModel.status === 401 && wrongModel.body.code === "identity_signature_invalid", wrongModel);
 const sinceStart = gatewayLog().split("--- gateway start").pop();
 check("19 a model-rule refusal is logged", new RegExp(`\\[identity\\] refused identity_signature_invalid: POST /v1/chat/completions kid=${process.env.SMOKE_KID} user=[0-9a-f]{8}`).test(sinceStart), sinceStart.split("\n").filter((l) => l.includes("[identity]")));
+finish();
+JS
+# 20. Users' agents (#552) behind signed identity.
+block client <<'JS'
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { OTHER_KEY, SIGNATURE_HEADER, USER1, USER2, bare, chat, check, finish, raw, signIdentity } from "./client.mjs";
+const D = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone");
+// Background work (the recall index, learning) adds and removes files while this runs: one gone meanwhile is skipped.
+const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); const s = statSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
+const read = (f) => { try { return readFileSync(f, "utf8"); } catch { return ""; } };
+const holding = (dir, needle) => walk(dir).filter((f) => read(f).includes(needle));
+const sessionKeys = (agent) => walk(join(D, "agents", agent, "transcripts")).filter((f) => f.endsWith(".jsonl")).map((f) => Buffer.from(f.split("/").at(-1).replace(/\.jsonl$/, ""), "base64url").toString());
+const u1 = USER1["x-mindstone-user-id"], u2 = USER2["x-mindstone-user-id"];
+const one = (conv) => ({ ...USER1, "x-mindstone-conversation-id": conv });
+const two = (conv) => ({ ...USER2, "x-mindstone-conversation-id": conv });
+
+// 20a. User 1's signed turn reaches ua-s1a1, in its own store and session.
+const own = await chat({ identity: one("ua-c1"), model: "mindstone/ua-s1a1", text: "UA20A-MARK hello" });
+check("20a a signed User agent turn answers its owner", own.status === 200, own);
+check("20a it runs in the agent's own session", sessionKeys("ua-s1a1").includes(`user:${u1}:ua-s1a1:ua-c1`), sessionKeys("ua-s1a1"));
+check("20a its message is in the agent's own store only", holding(join(D, "agents", "ua-s1a1"), "UA20A-MARK").length > 0 && holding(join(D, "transcripts"), "UA20A-MARK").length === 0 && holding(join(D, "agents", "ua-s2b1"), "UA20A-MARK").length === 0, holding(D, "UA20A-MARK"));
+
+// 20b. Unsigned or forged: 401 before any User agent is resolved (the same bytes for a listed agent and an unknown id).
+for (const [label, options, code] of [["unsigned", { signature: null }, "identity_signature_required"], ["signed with a key the gateway doesn't hold", { key: OTHER_KEY }, "identity_signature_invalid"]]) {
+  const listed = await chat({ identity: one("ua-c2"), model: "mindstone/ua-s1a1", text: "UA20B-MARK", ...options });
+  const unknown = await chat({ identity: one("ua-c2"), model: "mindstone/ua-zzz9", text: "UA20B-MARK", ...options });
+  check(`20b a User agent turn ${label}: 401 ${code}`, listed.status === 401 && listed.body.code === code, listed);
+  check(`20b ${label}: the same refusal for a listed agent and an unknown id`, unknown.status === 401 && JSON.stringify(unknown.body) === JSON.stringify(listed.body), [listed.body, unknown.body]);
+}
+check("20b nothing stored for a refused User agent turn", holding(D, "UA20B-MARK").length === 0, holding(D, "UA20B-MARK"));
+
+// 20c. User 1's valid signature can't reach User 2's agent: the same 404 bytes as an unknown id.
+for (const path of ["/v1/chat/completions", "/v1/responses"]) {
+  const other = await chat({ path, identity: one("ua-c3"), model: "mindstone/ua-s2b1", text: "UA20C-MARK" });
+  const unknown = await chat({ path, identity: one("ua-c3"), model: "mindstone/ua-zzz9", text: "UA20C-MARK" });
+  check(`20c ${path}: the unknown-id control is 404`, unknown.status === 404, unknown);
+  check(`20c ${path}: User 1 naming User 2's agent gets the unknown-id 404`, other.status === 404 && JSON.stringify(other.body) === JSON.stringify(unknown.body), [other, unknown]);
+}
+check("20c nothing stored for User 2's agent", holding(D, "UA20C-MARK").length === 0 && sessionKeys("ua-s2b1").length === 0, holding(D, "UA20C-MARK"));
+for (const [label, body] of [["as the model", { model: "mindstone/ua-s1a1" }], ["in metadata", { model: "mindstone/default", metadata: { agentId: "ua-s1a1" } }]]) {
+  const named = await bare("POST", "/v1/chat/completions", { ...body, messages: [{ role: "user", content: "UA20C-MARK" }] });
+  const unknown = await bare("POST", "/v1/chat/completions", { ...body, ...(body.metadata ? { metadata: { agentId: "ua-zzz9" } } : { model: "mindstone/ua-zzz9" }), messages: [{ role: "user", content: "UA20C-MARK" }] });
+  check(`20c the bare token naming User 1's agent ${label}: the unknown-id 404`, named.status === 404 && unknown.status === 404 && JSON.stringify(named.body) === JSON.stringify(unknown.body), [named, unknown]);
+}
+const swapped = await chat({ identity: one("ua-c3"), sendHeaders: two("ua-c3"), model: "mindstone/ua-s2b1", text: "UA20C-MARK" });
+check("20c User 1's signature sent with User 2's headers: 401", swapped.status === 401 && swapped.body.code === "identity_signature_invalid", swapped);
+
+// 20d. A session key of User 2's agent can't be named.
+const theirs = await chat({ identity: two("ua-c4"), model: "mindstone/ua-s2b1", text: "UA20D-OWNER" });
+check("20d control: User 2's own turn", theirs.status === 200, theirs);
+const theirKey = `user:${u2}:ua-s2b1:ua-c4`;
+check("20d control: User 2's session is on disk", sessionKeys("ua-s2b1").includes(theirKey), sessionKeys("ua-s2b1"));
+const before = walk(join(D, "agents", "ua-s2b1", "transcripts")).sort().map((f) => [f, read(f)]);
+for (const [label, send] of [
+  ["chat completions metadata", () => bare("POST", "/v1/chat/completions", { model: "mindstone/default", metadata: { sessionKey: theirKey }, messages: [{ role: "user", content: "UA20D-MARK" }] })],
+  ["REST chat/history", () => bare("GET", `/chat/history?sessionKey=${encodeURIComponent(theirKey)}`)],
+  ["RPC chat.history", () => bare("POST", "/rpc", { id: 1, method: "chat.history", params: { sessionKey: theirKey } })],
+]) {
+  const r = await send();
+  check(`20d the bare token naming User 2's agent session (${label}): 400 reserved_session_key`, r.status === 400 && JSON.stringify(r.body).includes("reserved_session_key"), r);
+}
+const moved = await chat({ identity: one("ua-c5"), model: "mindstone/ua-s1a1", metadata: { sessionKey: theirKey }, text: "UA20D-MARK signed" });
+check("20d User 1's signed turn naming it in metadata stays in User 1's own session", moved.status === 200 && sessionKeys("ua-s1a1").includes(`user:${u1}:ua-s1a1:ua-c5`), [moved.status, sessionKeys("ua-s1a1")]);
+const after = walk(join(D, "agents", "ua-s2b1", "transcripts")).sort().map((f) => [f, read(f)]);
+check("20d User 2's transcript unchanged", JSON.stringify(after) === JSON.stringify(before) && holding(join(D, "agents", "ua-s2b1"), "UA20D-MARK").length === 0, holding(D, "UA20D-MARK"));
+
+// 20e. /v1/models lists a User agent to its owner only.
+const listFor = async (identity) => {
+  const r = await raw("GET", "/v1/models", identity ? { ...identity, [SIGNATURE_HEADER]: signIdentity({ privateKey: process.env.SMOKE_PRIVATE_KEY, scope: "chat", model: null, headers: identity }) } : {});
+  return (r.body.data ?? []).map((m) => m.id).filter((id) => id.startsWith("mindstone/ua-"));
+};
+const l1 = await listFor(USER1), l2 = await listFor(USER2), l0 = await listFor(undefined);
+check("20e /v1/models lists each User their own agent only", JSON.stringify(l1) === JSON.stringify(["mindstone/ua-s1a1"]) && JSON.stringify(l2) === JSON.stringify(["mindstone/ua-s2b1"]), [l1, l2]);
+check("20e the bare token is listed no User agent", l0.length === 0, l0);
 finish();
 JS
 doctor_on="$(doctor_identity)"
