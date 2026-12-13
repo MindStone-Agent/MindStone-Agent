@@ -19,7 +19,7 @@ import {
   type ForwardedUser,
   type IdentityRefusal,
 } from "./identity-signature.js";
-import { consoleIdentityEnforced, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
+import { consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
 import {
   maskUrlCredentials,
   resolveAdminDigest,
@@ -11929,11 +11929,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on (with
-  // no usable key, logConsoleIdentityAtStart says so above). Said only if Users' agents are on and enforcement is off.
+  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on. With
+  // no usable Console key nothing can verify it, so every request that names a user is refused: said at every start, as
+  // the doctor's multiUser.identity line says it.
   {
     const startConfig = loadGatewayConfig().config;
-    if (multiUserEnabled(startConfig) && !consoleIdentityEnforced(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but signed identity isn't enforced, so the user a request names can't be verified. Configure the Console's public key (gateway.consoleIdentity.publicKeys) on the gateway host, or turn multiUser.enabled off. See the doctor.");
+    if (multiUserEnabled(startConfig) && consoleIdentityLockedOut(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set (gateway.consoleIdentity.publicKeys), so the user a request names can't be verified and every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off. See the doctor (multiUser.identity).");
   }
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();

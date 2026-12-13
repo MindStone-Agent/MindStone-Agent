@@ -40,7 +40,7 @@ echo "unmutated copy: smoke passes"
 # Retired with #391's second slice, with reasons:
 # - "P3 the test switch not reported by the doctor" and "P6 the blanket refusal of User agents dropped": the test switch
 #   and the blanket refusal are gone; the owner check replaces them (its mutants are in smoke-user-agents-mutation.sh;
-#   "P6 the removed test switch's variable bypasses the owner check" and "P3 the unsigned identity warning dropped" here).
+#   "P6 the removed test switch's variable bypasses the owner check" and "P3 the Users' agents identity line passes without a usable Console key" here).
 # - "M3 a connector reads its rotation from the default store": a connector can no longer run as a User agent (it owns
 #   none), so its rotation is only ever read from the default store; G5 now checks the refusal ("G5 a connector runs a
 #   listed User agent").

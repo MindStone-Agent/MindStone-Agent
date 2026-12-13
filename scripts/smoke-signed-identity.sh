@@ -60,11 +60,12 @@
 #     unsigned and a signed claim are refused, the bare token answers, the doctor fails, the start log says no key is
 #     usable; a block under a misspelled name (consoleidentity, consoleIdentiy): the doctor warns and names it.
 #   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
-#     Admin agent; the doctor fails (identity.consoleKey); the start log says so.
+#     Admin agent; the doctor fails (identity.consoleKey); the start log says so, and has the warning for Users' agents
+#     with no usable Console key (absent in mode "key, flag on").
 #   Mode "an empty key list, flag on" (16b): gateway.consoleIdentity is {"publicKeys": []} with Users' agents on, so
 #     signed identity is enforced with nothing to verify: User 1's unsigned (forged) turn to their own User agent and
 #     their unsigned /v1/models are 401 identity_signature_required, a signed turn is 401 identity_signature_invalid,
-#     nothing is stored, the bare token answers on the Admin agent and the doctor fails.
+#     nothing is stored, the bare token answers on the Admin agent and the doctor fails; the start log has the warning.
 # Binds gateway port base+140. SKIP_BUILD=1 skips the build; SMOKE_MODULE_ONLY=1 runs the module checks only. Every assertion prints "ok" or "FAIL"; the run goes on
 # after a failure and exits 1 at the end if any failed.
 set -euo pipefail
@@ -238,6 +239,13 @@ start_gateway() {
 client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
 # Only a failure or a warning: the doctor also has a pass line for identity.consoleKey (#394 key provisioning).
 doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep -E "\[(fail|warn)\] identity\.consoleKey" || true; }
+# The gateway log since its last start, and the start-log warning for Users' agents with no usable Console key.
+since_start() { awk '/^--- gateway start/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "${GATEWAY_LOG}"; }
+NO_KEY_WARNING="[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set"
+start_warning() { # $1 = case label, $2 = present|absent
+  if since_start | grep -qF "${NO_KEY_WARNING}"; then local seen=present; else local seen=absent; fi
+  if [[ "${seen}" == "$2" ]]; then echo "ok $1 the start log's no-key warning for Users' agents: $2"; else echo "FAIL $1 the start log's no-key warning for Users' agents: $2 expected, $seen"; failed_blocks=$((failed_blocks + 1)); fi
+}
 
 # ---------------------------------------------------------------------------------------------------------------------
 echo "-- mode: no key, flag off (enforcement off)"
@@ -593,6 +601,7 @@ for i in ["ua-s1a1", "ua-s2b1"]:
     (d / i).mkdir(exist_ok=True)
 PY
 start_gateway
+start_warning on absent
 block client <<'JS'
 import { ADMIN, USER1, USER2, bare, chat, check, finish, gatewayLog } from "./client.mjs";
 for (const [name, identity] of [["the Admin", ADMIN], ["User 1", USER1], ["User 2", USER2]]) {
@@ -739,6 +748,7 @@ stop_gateway
 echo "-- mode: no key, flag on (16)"
 configure none on
 start_gateway
+start_warning 16 present
 if grep -q "\[identity\] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off." "${GATEWAY_LOG}"; then echo "ok 16 the start log says every Console request naming a user is refused, and names both fixes"; else echo "FAIL 16 no start log line for the flag on with no key"; failed_blocks=$((failed_blocks + 1)); fi
 block client <<'JS'
 import { ADMIN, SIGNATURE_HEADER, USER1, KEY, bare, call, chat, check, finish, raw, signIdentity } from "./client.mjs";
@@ -777,6 +787,7 @@ rec = {"id": "ua-e1", "ownerKey": "console:6650f1c2a9b3e4d5f6a7b802", "name": "E
 (d / "ua-e1").mkdir(exist_ok=True)
 PY
 start_gateway
+start_warning 16b present
 block client <<'JS'
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
