@@ -9,9 +9,11 @@ set -euo pipefail
 #   (c) a bad token (401), a 403 and Teams `invalid_client` are tried exactly
 #       once, are logged `not retried`, and are never retried
 #   (d) a retrying connector blocks neither /health nor another connector
-#   (e) a stop cancels a pending retry
+#   (e) a stop cancels a pending retry: after the gateway process stops, and (in
+#       a process that stays up) after the stop itself, past the retry's due time
 #   (f) a start error that quotes the credential is logged and stored redacted
-#   (g) doctor and `mindstone status` show a retrying connector as retrying
+#   (g) doctor and `mindstone status` show a retrying connector as retrying, and
+#       the doctor does not put it in its troubled list
 #   (h) a status write that fails when a retry fires neither kills the gateway
 #       (an unhandled rejection here is fatal) nor stalls the retry loop
 #   Binds gateway port base+83, Telegram stub base+84, Teams stub base+85:
@@ -515,6 +517,28 @@ wait_for_status_json telegram 's.state === "retrying"' || { echo "(g) telegram s
 DOCTOR_OUT="$(./scripts/mindstone doctor 2>&1 || true)"
 grep -q "connectors.catalog" <<<"${DOCTOR_OUT}" || { echo "(g) doctor should report the connector check" >&2; echo "${DOCTOR_OUT}" >&2; exit 1; }
 grep -q "retrying (not a failure): telegram" <<<"${DOCTOR_OUT}" || { echo "(g) doctor should say the connector is retrying, not failed" >&2; echo "${DOCTOR_OUT}" >&2; exit 1; }
+# What the doctor prints for a connector it counts as troubled is
+# `troubled: <id> (<reason>)`, in the connectors.catalog detail. So the negative
+# check reads that line, not the word "error": the reason here is
+# "Telegram getMe failed: HTTP 503 …", which never holds it, so a `grep -qi
+# "telegram.*error"` would pass with the connector counted as troubled too.
+CATALOG_LINE="$(grep -m1 'connectors.catalog' <<<"${DOCTOR_OUT}")"
+CATALOG_DETAIL="$(grep -A1 -m1 'connectors.catalog' <<<"${DOCTOR_OUT}" | tail -n 1)"
+grep -q '^! \[warn\] connectors.catalog:' <<<"${CATALOG_LINE}" || {
+  echo "(g) the connector check should be a warning, not a failure: ${CATALOG_LINE}" >&2
+  echo "${DOCTOR_OUT}" >&2
+  exit 1
+}
+grep -q 'retrying (not a failure): telegram (attempt ' <<<"${CATALOG_DETAIL}" || {
+  echo "(g) the connector detail should say telegram is retrying: ${CATALOG_DETAIL}" >&2
+  echo "${DOCTOR_OUT}" >&2
+  exit 1
+}
+if grep -q 'troubled:' <<<"${CATALOG_DETAIL}"; then
+  echo "(g) doctor counted the retrying connector as troubled: ${CATALOG_DETAIL}" >&2
+  echo "${DOCTOR_OUT}" >&2
+  exit 1
+fi
 if grep -qi "telegram.*error" <<<"${DOCTOR_OUT}"; then
   echo "(g) doctor should not report the retrying connector as an error" >&2
   echo "${DOCTOR_OUT}" >&2
@@ -549,6 +573,51 @@ node -e '
 # Nothing attempts again after the stop, and the stopped status keeps no retry to show.
 sleep 3
 test "$(telegram_calls getMe)" = "${calls_before}" || { echo "(e) a retry ran after the gateway stopped" >&2; exit 1; }
+
+# --- 10b. (e) The stop itself cancels the pending retry, not the process exit ---
+# A process that exits takes its timers with it, so section 10 would pass even if
+# stopConfiguredConnectors() left the retry pending. Here the gateway's own start
+# and stop run in this one process, which then stays alive past the retry's due
+# time: only the cancellation can keep the second attempt from happening.
+write_config telegram
+rm -f "$(status_file telegram)"
+fail_telegram_starts 1000 503
+get_me_before="$(telegram_calls getMe)"
+# The stub counts every leg's calls: this one compares against that starting point.
+SMOKE_GETME_BEFORE="${get_me_before}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" MINDSTONE_CONNECTOR_START_RETRY_MS=700 npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { startConfiguredConnectors, stopConfiguredConnectors } from "./packages/mindstone-gateway/src/index.ts";
+
+const stub = `http://127.0.0.1:${process.env.STUB_TELEGRAM_PORT}`;
+const statusPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/connectors/telegram/status.json`;
+const readStatus = () => JSON.parse(readFileSync(statusPath, "utf8")) as Record<string, unknown>;
+const getMeCalls = async (): Promise<number> => {
+  const stats = (await (await fetch(`${stub}/_test/stats`)).json()) as { calls?: Record<string, number> };
+  return stats.calls?.getMe ?? 0;
+};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const baseline = Number(process.env.SMOKE_GETME_BEFORE ?? 0);
+const attempts = async () => (await getMeCalls()) - baseline;
+
+await startConfiguredConnectors();
+assert.equal(readStatus().state, "retrying", "the stub still answers 503: the start should be retrying");
+assert.equal(await attempts(), 1, "the boot start should have made exactly one getMe call");
+
+// The stop happens here, with the retry 700 ms away, and this process stays up.
+await stopConfiguredConnectors();
+assert.equal(readStatus().state, "stopped", "a stopped connector should say so");
+
+// Past the retry's due time several times over: a pending timer would have fired.
+await sleep(2_600);
+assert.equal(await attempts(), 1, "(e) a retry ran after the in-process stop: the stop left the timer pending");
+const status = readStatus();
+assert.equal(status.state, "stopped", `(e) a fired retry rewrote the stopped status: ${JSON.stringify(status)}`);
+assert.equal(status.retryAttempt, undefined, "a stopped connector keeps no retry attempt");
+assert.equal(status.nextRetryAt, undefined, "a stopped connector keeps no next retry time");
+console.log("(e) an in-process stop canceled the pending retry");
+TS
+test "$(telegram_calls getMe)" = "$(( get_me_before + 1 ))" || { echo "(e) the in-process boot should have made exactly one getMe call, saw $(( $(telegram_calls getMe) - get_me_before ))" >&2; exit 1; }
 
 # --- 11. (h) A status write that fails when a retry fires: no crash, no stall ---
 # The dangerous moment is a *retry*, not the boot: it runs with no caller to catch
