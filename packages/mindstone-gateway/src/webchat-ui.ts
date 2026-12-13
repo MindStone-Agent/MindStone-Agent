@@ -184,7 +184,8 @@ async function api(path, init = {}) {
   const text = await response.text();
   let body;
   try { body = text ? JSON.parse(text) : {}; } catch { body = { text }; }
-  if (!response.ok && !(path === "/chat/send" && response.status === 501 && body.persisted)) {
+  // A message sent while no model is set up is stored, and the gateway answers 503 setup_incomplete (#561): not a failed send.
+  if (!response.ok && !(path === "/chat/send" && response.status === 503 && body.code === "setup_incomplete" && body.persisted)) {
     throw new Error(body.error || body?.error?.message || (response.status + " " + response.statusText));
   }
   return { status: response.status, body };
@@ -231,7 +232,7 @@ async function sendMessage(event) {
   $("message").value = "";
   $("status").textContent = "sending…";
   try {
-    await api("/chat/send", {
+    const sent = await api("/chat/send", {
       method: "POST",
       body: JSON.stringify({
         agentId: state.agentId || "default",
@@ -241,6 +242,8 @@ async function sendMessage(event) {
       }),
     });
     await refresh();
+    // The stored message and the setup event are shown by the refresh; the status line says why there is no answer.
+    if (sent.body.code === "setup_incomplete") $("status").textContent = sent.body.error;
   } catch (error) {
     $("status").textContent = "error: " + error.message;
   }

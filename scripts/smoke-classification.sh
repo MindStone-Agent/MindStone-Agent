@@ -398,6 +398,8 @@ NODE
 export MINDSTONE_AGENT_RUNTIME_DIR="$TMP_DIR/runtime"
 unset MINDSTONE_AGENT_CONFIG
 ./scripts/init-runtime.sh >/dev/null
+# A configured route (#561): a fresh install's doctor fails "No model configured", and this leg checks only the classification lines.
+node -e 'const fs=require("fs");const p=process.env.MINDSTONE_AGENT_RUNTIME_DIR+"/mindstone/config.json";const c=JSON.parse(fs.readFileSync(p,"utf8"));c.routing={...(c.routing??{}),mode:"mock",defaultModel:"mindstone/mock"};fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n")'
 before="$(./scripts/mindstone doctor)"
 if grep -q "classification" <<<"$before"; then
   echo "doctor shows a classification line with no classification block" >&2

@@ -12,6 +12,7 @@ import { todoConfigIssues } from "../tools/todo.js";
 import { skillsConfigIssues } from "../skills/prompt.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
+import { configWriteTarget, writeFileAtomicSync } from "../config/write.js";
 import type {
   GatewayAuthConfig,
   MindStoneApprovalMode,
@@ -312,9 +313,10 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   return issues;
 }
 
+/** Writes the config whole (never partly written, for a reader at the same moment), through a link to its target, keeping its mode. */
 export function writeMindStoneConfig(configPath: string, config: MindStoneConfig): void {
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, stableJson(config), "utf-8");
+  const { target, mode, owner } = configWriteTarget(configPath);
+  writeFileAtomicSync(target, stableJson(config), mode, owner);
 }
 
 function withDefaultOnboardingConfig(config: MindStoneConfig): MindStoneConfig {

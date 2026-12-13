@@ -5,6 +5,7 @@ import type { ConnectorOutboundMessage } from "./connector.js";
 import { ApprovalStore, sanitizeMemoryProposalPath, summaryText, type ProposedAction } from "./approval.js";
 import { ConnectorDeliveryQueue } from "./queue.js";
 import { composeMindStoneSkillDraft, validateSkillId, writeInstalledMindStoneSkill } from "../skills/artifacts.js";
+import { installedSkillHasFiles } from "../skills/code.js";
 import { PersonaExistsError, writeProposedPersona } from "../persona/create.js";
 import { addPersonaComponentId, checkPersonaComponents, PersonaComposeError, writePrivateKnowledgebase } from "../persona/compose.js";
 import { isRealDirectory, personaKnowledgebasesDir } from "../persona/components.js";
@@ -36,7 +37,7 @@ export class ApprovalActionError extends Error {
       | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
       | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing"
-      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed",
+      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed" | "skill_has_files",
     readonly status: number,
     /** For callers outside this host (the Console): the same refusal without host paths or CLI hints. */
     readonly publicMessage: string = message,
@@ -169,8 +170,16 @@ export type ApprovalCheck = { action: ProposedAction; repair: boolean };
  * re-queued: one that was queued, or approved before queueState existed, is
  * refused like any decided action (#77 review).
  */
-export function checkApprovable(store: ApprovalStore, id: string): ApprovalCheck {
-  const action = store.get(id);
+/**
+ * Whether this decider may see or decide an action (#391): an install proposal, anyone with the admin API or the CLI;
+ * a User agent's proposal (ownerKey set), only its owner, by key. Anyone else is told it doesn't exist.
+ */
+export function approvalVisibleTo(action: ProposedAction, ownerKey: string | undefined): boolean {
+  return action.ownerKey === undefined || (ownerKey !== undefined && action.ownerKey === ownerKey);
+}
+
+export function checkApprovable(store: ApprovalStore, id: string, options: { ownerKey?: string } = {}): ApprovalCheck {
+  const action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
   if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
   const repair = action.status === "approved" && action.queueState === "queuing" && approvalQueueTarget(action) !== undefined;
   if (!repair && action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
@@ -425,6 +434,15 @@ export function approveProposedAction(
         409,
       );
     }
+    // A skill with files (#403) is never replaced by a chat proposal, force or not: the proposal carries text
+    // only, and pairing an agent's new text with files an admin approved is not what either approved.
+    if (installedSkillHasFiles(options.skillsDir, skill.id)) {
+      throw new ApprovalActionError(
+        `skill "${skill.id}" is installed with files, and a chat proposal can't replace it; replace it from the CLI or the admin API`,
+        "skill_has_files",
+        409,
+      );
+    }
     if (existsSync(join(options.skillsDir, skill.id, "skill.json")) && !options.force) {
       throw new ApprovalActionError(
         `skill "${skill.id}" is already installed at ${join(options.skillsDir, skill.id)} (re-run with --force to replace it)`,
@@ -647,9 +665,9 @@ export function approveProposedAction(
 export function rejectProposedAction(
   store: ApprovalStore,
   id: string,
-  options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook },
+  options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook; ownerKey?: string },
 ): ProposedAction {
-  let action = store.get(id);
+  let action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
   if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
   // An approve that was interrupted before its send was queued (#91) can be rejected instead of
   // completed, once its process is gone or its claim has run out: the approval is undone under the
@@ -674,7 +692,7 @@ export function rejectProposedAction(
     if (!undone) {
       throw new ApprovalActionError(`a send for ${approved.id} is already queued, or the approval changed, so rejecting it wouldn't stop it; check the ${interrupted.connectorId} queue`, "already_queued", 409);
     }
-    action = store.get(id) ?? approved;
+    action = store.get(approved.id) ?? approved;
   }
   if (action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
   const rejectQueue = action.kind === "connector_send" ? action.connectorId : action.kind === "connector_mutation" ? action.mutation?.connectorId : undefined;
