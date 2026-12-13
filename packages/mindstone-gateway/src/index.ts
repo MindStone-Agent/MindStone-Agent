@@ -69,6 +69,7 @@ import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
 import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -82,7 +83,25 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { AgentPathsError, USER_AGENT_TURNS_TEST_ENV, agentDataDir, agentPathsOf, agentStoreKey, defaultAgentPaths, tryPathsForAgent, type AgentPaths } from "@mindstone-agent/core";
+import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
+import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
+import {
+  INSTALL_CALLER,
+  NO_USER_AGENT_MODEL_TEXT,
+  userAgentTurnComponents,
+  unavailableUserAgentModelText,
+  RESERVED_SESSION_KEY_CODE,
+  RESERVED_SESSION_KEY_TEXT,
+  callerOwns,
+  capabilitiesForTurn,
+  claimsUserAgent,
+  lockedModelRefusalText,
+  reservedSessionKey,
+  storeSessionKey,
+  turnCallerOf,
+  userAgentSessionKey,
+  type TurnCaller,
+} from "./user-agents.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -400,6 +419,8 @@ import {
   resolveConnectorCredential,
   shouldTriggerConnectorReply,
   isConnectorOwnerTurn,
+  isOwnerDirectMessage,
+  connectorOwnerSenders,
   isConnectorToolSender,
   trustConnectorContextForToolTurn,
   formatConnectorContextBlock,
@@ -413,6 +434,8 @@ import {
   getMindStoneSystemStatus,
   listTranscriptSessions,
   loadMindStoneConfig,
+  loadMindStoneConfigKeepingLast,
+  writeFileAtomicSync,
   validateMindStoneConfig,
   modelAllowlist,
   modelAllowed,
@@ -485,6 +508,10 @@ import {
   loadMindStoneSkill,
   loadMindStoneSkillArtifact,
   parseSkillProposal,
+  SKILL_FILES_LIMITS,
+  SKILL_FILES_SANDBOX_ROOT,
+  decodeSkillFilesUpload,
+  type SkillFileEntry,
   buildMindStoneSkillsPrompt,
   skillsLoadOnDemand,
   skillDraftsDir,
@@ -572,10 +599,37 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
   res.end(html);
 }
 
+/**
+ * The one reader every gateway decision reads the config through (status and doctor report the file as it is, through
+ * core): the file as it loads now, or, when it doesn't (removed, unreadable, caught
+ * mid-write, not a JSON object), the last config that loaded from the same path, with `error` set. So a read that fails
+ * never changes what the gateway does, its checks included; a route that writes the config, or reports on it, still
+ * refuses on `error`. Logged once each time the file stops or starts loading, and once before the first load when the
+ * file doesn't load at start (never the file's text). Every gateway decision reads through here, main.ts's included.
+ */
+let configFallbackLogged = false;
+export function readGatewayConfigFile(configPath: string): ReturnType<typeof loadMindStoneConfigKeepingLast> {
+  const loaded = loadMindStoneConfigKeepingLast(configPath);
+  if (loaded.lastGood && !configFallbackLogged) {
+    configFallbackLogged = true;
+    console.error(`[config] ${loaded.path} doesn't load; the gateway keeps the last config that loaded until it does. Run mindstone doctor on the gateway host.`);
+  } else if (!loaded.config && !configFallbackLogged) {
+    configFallbackLogged = true;
+    console.error(`[config] ${loaded.path} doesn't load; requests behind the service-token check answer 503 until it does. Run mindstone doctor on the gateway host.`);
+  } else if (!loaded.lastGood && loaded.config && configFallbackLogged) {
+    configFallbackLogged = false;
+    console.log(`[config] ${loaded.path} loads again`);
+  }
+  return loaded;
+}
+
+/** Answer while no config has ever loaded: nothing behind the service-token check is served. */
+const NO_CONFIG_LOADED = "the gateway's config file doesn't load, so requests that need the gateway's credentials are refused; run mindstone doctor on the gateway host";
+
 function loadGatewayConfig(): ReturnType<typeof loadMindStoneConfig> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  return loadMindStoneConfig(configPath);
+  return readGatewayConfigFile(configPath);
 }
 
 /**
@@ -707,6 +761,8 @@ const APPROVALS_NOTE = CONSOLE_APPROVALS_NOTE;
  */
 function approvalsNoteFor(source: { substrate?: string } | undefined, audience: RouteAudience, scope: Record<string, string> | undefined, repliesHeldForApproval?: boolean): string | undefined {
   const substrate = source?.substrate;
+  // A User agent's own turn (#391): the Admin's Approvals page isn't theirs, so nothing points there.
+  if (audience === "agent_owner") return undefined;
   // The Console's surface keeps its own line, whoever the turn is (#272).
   if (substrate === "openai") return APPROVALS_NOTE;
   if (audience !== "owner" || scope) return undefined;
@@ -728,6 +784,41 @@ const MODEL_NO_TEXT_REASON = "no_text";
 
 function modelReturnedNoText(body: unknown): boolean {
   return modelCallFailed(body) && (body as { reason?: unknown }).reason === MODEL_NO_TEXT_REASON;
+}
+
+/**
+ * True when a routed turn's result says its last model call ended in an error (#551):
+ * the text the turn wrote before it is not a finished answer. The Pi session records
+ * it once, on the turn's result, from the same model-call events the streamed reply's
+ * break events come from (#147). A turn a client stopped is not this case: the gateway
+ * stops it itself, and answers a failed turn rather than a cut-off one.
+ */
+function turnResultCutOff(result: { raw?: unknown }): boolean {
+  const piSession = (result.raw as { piSession?: { lastCallBrokeOff?: unknown } } | undefined)?.piSession;
+  return piSession?.lastCallBrokeOff === true;
+}
+
+/**
+ * True when a routed turn was cut off (#551): its last model call failed, so the
+ * text the turn wrote before it is not a finished answer. One signal for both
+ * answer paths, so a streamed reply and a JSON one can't disagree about the same
+ * turn. A route that failed before writing anything says it too: its model never
+ * answered (#147).
+ */
+function routedTurnCutOff(routed: { status: number; body: unknown }): boolean {
+  if ((routed.body as { cutOff?: unknown } | undefined)?.cutOff === true) return true;
+  return modelCallFailed(routed.body);
+}
+
+/**
+ * True when data classification refused a model call mid-turn, after the turn had already
+ * written text (#324, #551): what was shown is not a finished reply, so a streamed answer
+ * stops there as it does after a failed call. A refusal before anything was shown (a
+ * preflight, the model check, a required rewind, a first call the backstop refused) is
+ * answered with the notice, streamed like any other reply.
+ */
+function classificationStoppedTurn(routed: { status: number; body: unknown }, shownText: string): boolean {
+  return classificationRefused(routed.body) && shownText !== "";
 }
 
 /** True when a model's result has no text a reply could be made of. (No provider returns `content`; a reply is its text.) */
@@ -1109,13 +1200,53 @@ function resolveRoutingMode(config: MindStoneConfig | undefined): "placeholder" 
  *   (the per-agent setting wins, #118).
  * A non-owner turn can't choose the model (#118).
  */
-function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>, audience: RouteAudience = "owner"): MindStoneModelInfo {
+function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>, audience: RouteAudience = "owner", lockedModel?: string): MindStoneModelInfo {
   const requested = audience === "owner" && typeof metadata?.model === "string" ? metadata.model : undefined;
   return {
-    id: resolveAgentModelId({ config, agentId, requested }),
+    // A User agent runs on the model it was created with, whatever the request says (#391, #417).
+    id: lockedModel ?? resolveAgentModelId({ config, agentId, requested }),
     provider: resolveRoutingMode(config),
     contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata, audience),
   };
+}
+
+/**
+ * A User agent's model (#391): the one chosen when it was created, else (a version 1 record, which has none) the
+ * install's routing.defaultModel. Never Pi's own default: undefined when there is neither, and the turn is refused.
+ */
+function userAgentModel(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined): string | undefined {
+  if (record?.model) return record.model;
+  const fallback = config?.routing?.defaultModel;
+  return fallback && !isAgentModelAlias(fallback, config) ? fallback : undefined;
+}
+
+/**
+ * Whether a User agent's model is one Pi knows, on the Pi routes (#391): Pi would run an id it doesn't know on another
+ * model (the install default, or the first it has), and a User agent's model is fixed. Other routes have no model list.
+ */
+async function userAgentModelAvailable(config: MindStoneConfig | undefined, model: string): Promise<boolean> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return true;
+  try {
+    return await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).hasModel(model);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The answer a User agent's turn gets in place of running (#417): its model is fixed, so a request naming another model
+ * (other than this agent's own alias) is refused readably, and so is an agent with no model, or one whose model the
+ * install no longer has. Undefined: the turn may run.
+ */
+async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): Promise<string | undefined> {
+  // The turn's order at the entry points too (#561): an unconfigured install answers with the setup line, never a model refusal.
+  if (isSetupIncomplete(config)) return undefined;
+  const locked = userAgentModel(config, record);
+  if (!locked) return NO_USER_AGENT_MODEL_TEXT;
+  if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);
+  if (!(await userAgentModelAvailable(config, locked))) return unavailableUserAgentModelText(locked);
+  return undefined;
 }
 
 function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
@@ -1167,7 +1298,9 @@ function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: Agent
  * user; it gets the non-owner treatment for the owner's context (no USER.md,
  * memory index, private invariants or handoff) but keeps its scoped recall.
  */
-type RouteAudience = "owner" | "non_owner" | "tenant";
+type RouteAudience = "owner" | "non_owner" | "tenant" | "agent_owner";
+// "agent_owner" (#391): a User agent's own owner, on that agent's own store. Every check written for "owner" is false
+// for it unless the check opens it on purpose (capabilitiesForTurn): a missed check gives a User less, never more.
 
 /** Whose turn a file comes from (#219): kept in the file's meta, so per-user access can come later. */
 export type GatewayTurnInfo = {
@@ -1181,7 +1314,7 @@ export type GatewayTurnInfo = {
 
 /** The files.ttlHours the config sets now, read when a file is stored. */
 function fileTtlHours(paths: MindStoneRuntimePaths): unknown {
-  const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+  const loaded = readGatewayConfigFile(resolveConfigPath(process.env, paths));
   return loaded.config?.files?.ttlHours;
 }
 
@@ -1203,7 +1336,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
     // the config may have changed since, so it is read now.
     readSecret: (name) => {
       const configPath = resolveConfigPath(process.env, paths);
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) return undefined;
       const read = readProviderSecret(name, loaded.config, configPath, paths);
       return "error" in read ? undefined : read.value;
@@ -1304,7 +1437,22 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
     // The stack's egress proxy (#220), present when the gateway writes its allow-list.
     ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
+    // Installed skills' files (#403), read-only at /skills, when the gateway mirrors them.
+    ...(env.MINDSTONE_SKILL_FILES_DIR ? { skillFiles: true } : {}),
   };
+}
+
+/**
+ * Where a turn's skill_load may point at skills' files (#403): the sandbox's /skills, on an owner's turn
+ * in sandbox mode, with the mirror configured, and a sandbox tool that can read (read or bash). Only a
+ * version the mirror holds now is pointed at (isPublished).
+ */
+export function skillFilesAccessForTurn(config: MindStoneConfig | undefined, audience: RouteAudience, env: NodeJS.ProcessEnv = process.env): { root?: string; isPublished?: (id: string, fingerprint: string) => boolean } {
+  if (audience !== "owner" || config?.sandbox?.enabled !== true || !env.MINDSTONE_SKILL_FILES_DIR) return {};
+  const tools = gatewaySandboxOptions(config, env).tools;
+  if (!tools.includes("read") && !tools.includes("bash")) return {};
+  const sync = activeSkillFilesSync;
+  return { root: SKILL_FILES_SANDBOX_ROOT, isPublished: (id, fingerprint) => sync?.isPublished(id, fingerprint) === true };
 }
 
 export function piSessionRunnerOptions(
@@ -1508,7 +1656,7 @@ function maybeRecordPromptWindowEvent(input: {
 /** Personas as models: one entry per configured agent, `mindstone/<agentId>`, so an OpenAI-compatible
  *  client's model picker is the persona selector. An agent's `defaultModel` and `routing.defaultModel`
  *  are listed too when they differ, for clients that were configured against them. */
-function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner"): unknown {
+function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner", caller: TurnCaller = INSTALL_CALLER): unknown {
   // A regular user's list holds the agents they may address (#137).
   const agents = Object.fromEntries(Object.entries(config?.agents ?? {}).filter(([agentId]) => mayAddressAgent(config, agentId, audience)));
   const ids: string[] = [];
@@ -1516,7 +1664,29 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
   for (const [agentId, agent] of Object.entries(agents)) { push(`mindstone/${agentId}`); push(agent.defaultModel); }
   push(config?.routing?.defaultModel);
   if (ids.length === 0) ids.push("mindstone/default");
-  return { object: "list", data: ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" })) };
+  const data: Array<Record<string, unknown> & { id: string }> = ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" }));
+  // The caller's own User agents, with their names (#391): never anyone else's, and none for the install's own client.
+  for (const agent of ownedUserAgents(config, caller)) {
+    const created = Date.parse(agent.createdAt);
+    data.push({ id: `mindstone/${agent.id}`, object: "model", created: Number.isFinite(created) ? Math.floor(created / 1000) : 0, owned_by: "mindstone-agent", name: agent.name });
+  }
+  return { object: "list", data };
+}
+
+/**
+ * Whether a conversation title or summary reads the named conversation's stored level (#324 PR 3). A brief names no
+ * agent (#391): for someone who owns a User agent, the conversation may be in that agent's store, so its stored level
+ * can't be read here, and the brief is taken to be at the top level (as with no conversation named) until the briefs
+ * read the agent's store (#531).
+ */
+export function briefReadsStoredLevel(config: MindStoneConfig | undefined, caller: TurnCaller, conversationId: string | undefined): boolean {
+  return Boolean(conversationId) && ownedUserAgents(config, caller).length === 0;
+}
+
+/** The User agents this caller owns and can use (#391): none with Users' agents off or for a caller with no user id. */
+function ownedUserAgents(config: MindStoneConfig | undefined, caller: TurnCaller): UserAgentRecord[] {
+  if (!multiUserEnabled(config) || !caller.ownerKey) return [];
+  return readUserAgentIndex(runtimePathsFromEnv().dataDir).agents.filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok);
 }
 
 /**
@@ -1537,8 +1707,8 @@ export const CLIENT_CONTEXT_TOKENS = 1_000_000;
  * builds its token budget from these two only when every model has both; without them the Console
  * guessed 32,000 tokens.
  */
-export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience): unknown {
-  const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
+export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience, caller: TurnCaller = INSTALL_CALLER): unknown {
+  const list = openAiModels(config, audience, caller) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
   for (const entry of list.data) {
     entry.context_length = CLIENT_CONTEXT_TOKENS;
     entry.pricing = { prompt: "0", completion: "0" };
@@ -1729,8 +1899,25 @@ async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId
 export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
+  // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
+  // resolved (turnAgentStore), and anyone else is refused. A model that spells one another way than `mindstone/<id>`
+  // (another case, full-width forms, spaces, zero-width or control characters, more than one slash, no "mindstone/") is
+  // refused too: never the default agent. Other strings that are not a ua- id keep the fallback to "default".
+  if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
+  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   return "default";
+}
+
+/** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
+const NOT_A_USER_AGENT_ID = "ua-";
+
+/** A model id that spells a User agent's, folded as below, with or without "mindstone/" (the hyphen only). */
+function looksLikeUserAgentModel(model: string): boolean {
+  // Folded the way session keys are (#391): whatever its case, full-width forms, spaces, or zero-width and control
+  // characters, a spelling of a ua- id is answered as an agent this request can't use.
+  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
+  return /^(mindstone\/+)?ua-/.test(folded);
 }
 
 /**
@@ -1964,7 +2151,7 @@ function scheduleLastRecalled(
   hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
   turn: { config?: MindStoneConfig; paths: AgentPaths; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
 ): void {
-  if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
+  if ((turn.audience !== "owner" && turn.audience !== "agent_owner") || turn.scoped || turn.delegateChild) return;
   // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
   const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
   setImmediate(() => {
@@ -2322,7 +2509,26 @@ class ConsoleOwnerUser {
   constructor(readonly userId: string) {}
 }
 
-/** Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. */
+/**
+ * Marks a User agent's own turn (#391, design §4.1 row 3): the forwarded user owns the agent, as the gateway checked
+ * it. An instance of a class only this module makes, so a request's JSON metadata can't name it. The save tools and
+ * experiential weighting read who the turn is for from it.
+ */
+const AGENT_OWNER_METADATA_KEY = "mindstoneAgentOwner";
+class AgentOwnerUser {
+  constructor(readonly userId: string) {}
+}
+
+function agentOwnerOfTurn(metadata: Record<string, unknown> | undefined): AgentOwnerUser | undefined {
+  const owner = metadata?.[AGENT_OWNER_METADATA_KEY];
+  return owner instanceof AgentOwnerUser ? owner : undefined;
+}
+
+/**
+ * Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. A User
+ * agent's owner (#391) carries no Console admin marker, so theirs is the install owner key: in their agent's store
+ * every session is theirs, and its memories read as that store's own owner (memoryOwnerKeyOfSession), the same key.
+ */
 function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined): string {
   const user = metadata?.[CONSOLE_OWNER_USER_METADATA_KEY];
   return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);
@@ -2331,6 +2537,8 @@ function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined)
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
   | { error: string; status?: number; code?: string }
   | {
+      /** Who asked (#391): the store check and a User agent's session use it. */
+      caller: TurnCaller;
       forwarded: ReturnType<typeof forwardedUser>;
       roleHeaderSent: boolean;
       audience: RouteAudience;
@@ -2358,7 +2566,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
-    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY && key !== AGENT_OWNER_METADATA_KEY)),
     ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
     ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     // The Console's logged-in admin (#342 PR B): both headers, never the body.
@@ -2367,6 +2575,32 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
+  // A session key kept for Users' agents can't be named (#391): only the gateway makes one, for the agent's owner.
+  if (reservedSessionKey(config, metadata.sessionKey)) return { error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE };
+  const caller = turnCallerOf(forwarded, roleHeaderSent);
+  // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
+  // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
+  // the entry point's store check, which refuses it before anything is stored.
+  if (multiUserEnabled(config) && claimsUserAgent(agentId) && caller.userId) {
+    const owned = turnAgentStore(agentId, config, caller);
+    if (owned.ok && owned.paths.store === "user") {
+      const ownerMetadata: Record<string, unknown> = {
+        ...Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== "sessionKey" && key !== "agentId" && key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+        [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(caller.userId),
+      };
+      return {
+        caller,
+        forwarded,
+        roleHeaderSent,
+        audience: "agent_owner",
+        metadata: ownerMetadata,
+        model,
+        agentId,
+        senderId: caller.userId,
+        sessionKey: userAgentSessionKey(caller, agentId, forwarded.conversationId),
+      };
+    }
+  }
   const senderId = audience === "owner"
     ? forwarded.userId ?? (typeof input.user === "string" ? input.user : model)
     : `non-owner:${forwarded.userId}`;
@@ -2386,7 +2620,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   });
   // The install caller's and an owner's session (a User's own turn builds its key here, never names it).
   if (audience === "owner" && refusesUserSession(config, metadata.sessionKey, sessionKey)) return { error: USER_SESSION_REFUSED.error, status: 403, code: USER_SESSION_REFUSED.code };
-  return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+  return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
 }
 
 /**
@@ -2650,9 +2884,14 @@ function sendIdentityRefusal(res: ServerResponse, refusal: IdentityRefusal): voi
 function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const loadedConfig = loadMindStoneConfig(configPath);
+  const loadedConfig = readGatewayConfigFile(configPath);
+  // No config has loaded yet: refused (503) until one does.
+  if (!loadedConfig.config) {
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
+    return false;
+  }
   const requirement = resolveGatewayAuthRequirement({
-    config: loadedConfig.config?.gateway?.auth,
+    config: loadedConfig.config.gateway?.auth,
     configPath,
   });
   const decision = decideGatewayAuth(requirement, req.headers);
@@ -2686,7 +2925,7 @@ function labelMessage(label: unknown, message: string): string {
   return typeof label === "string" && label.trim() ? `[${label.trim()}]\n\n${message}` : message;
 }
 
-const runManager = new GatewayRunManager();
+export const runManager = new GatewayRunManager();
 
 /** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
 let mcpListingQueue: Promise<void> = Promise.resolve();
@@ -2697,10 +2936,16 @@ const MCP_MAX_LISTINGS_HELD = 8;
 /** A request keeps its place in the queue until its answer is sent, and never longer than this. */
 const MCP_LISTING_HOLD_MS = 60_000;
 
-function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+/**
+ * Stops a session's runs, or one run by id, in one agent store only (#391): a run in another store (a User agent's) is
+ * "not found" here, and isn't echoed back.
+ */
+export function abortGatewayRuns(paths: AgentPaths, sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+  const storeKey = agentStoreKey(paths);
+  const byId = typeof runId === "string" && runId.trim() ? runManager.get(runId.trim()) : undefined;
   const results = typeof runId === "string" && runId.trim()
-    ? [runManager.abort(runId.trim())]
-    : runManager.abortSession(sessionKey);
+    ? [byId && byId.storeKey !== storeKey ? { aborted: false as const, reason: "not_found" as const } : runManager.abort(runId.trim())]
+    : runManager.abortSession(sessionKey, storeKey);
   const aborted = results.some((result) => result.aborted);
   const firstMiss = results.find((result) => !result.aborted);
   return {
@@ -2776,12 +3021,25 @@ function loadRouteIdentityContext(input: {
   };
 }
 
-/** A non-owner turn keeps the agent's IDENTITY.md but not the owner's USER.md (#61). */
+/** A User agent's identity context (#391): its own IDENTITY.md and USER.md, read without following links. */
+function loadUserAgentIdentityContext(agentId: string, paths: AgentPaths, record: UserAgentRecord): ReturnType<typeof loadRouteIdentityContext> {
+  const loaded = loadUserAgentIdentity(agentId, paths.agentRoot, record.name);
+  if (!loaded.identity) return undefined;
+  return {
+    name: loaded.identity.name,
+    identityMarkdown: loaded.identity.identityMarkdown,
+    userMarkdown: loaded.identity.userMarkdown,
+    identityPath: loaded.identityPath,
+    userPath: loaded.userPath,
+  };
+}
+
+/** A non-owner turn keeps the agent's IDENTITY.md but not the owner's USER.md (#61). A User agent's owner keeps their own. */
 function withoutOwnerProfile(
   context: ReturnType<typeof loadRouteIdentityContext>,
   audience: RouteAudience,
 ): ReturnType<typeof loadRouteIdentityContext> {
-  if (!context || audience === "owner") return context;
+  if (!context || audience === "owner" || audience === "agent_owner") return context;
   return { ...context, userMarkdown: undefined, userPath: undefined };
 }
 
@@ -2951,13 +3209,43 @@ function classificationRefused(body: unknown): boolean {
   return field?.outcome === "refuse";
 }
 
+/** A turn the gateway answered itself with the setup-incomplete line (#561): no model was asked, so it never reaches the session. */
+function setupIncompleteAnswered(body: unknown): boolean {
+  return (body as { setupIncomplete?: unknown } | undefined)?.setupIncomplete === true;
+}
+
+/** A turn that asked no model and wrote nothing into the session: classification refused it, or setup isn't finished. */
+function turnNotAsked(body: unknown): boolean {
+  return classificationRefused(body) || setupIncompleteAnswered(body);
+}
+
+/**
+ * The answer on an install with no model or routing set up (#561), for a caller that is not the Console's chat:
+ * a 503 `setup_incomplete`, never a 501 or anything a provider could have said. `x-should-retry: false` keeps an
+ * OpenAI client from retrying it. The text is the same on every surface; a regular User's never names where setup is.
+ */
+const SETUP_INCOMPLETE_HEADERS = { "x-should-retry": "false" };
+
+/** Records the setup-incomplete line as a transcript event, and returns it (its text is what a chat shows). */
+function recordSetupIncomplete(params: { sessionKey: string; agentId: string; audience: RouteAudience; source: TranscriptEntry["source"]; parentId?: string; paths?: AgentPaths; metadata: Record<string, unknown> }): TranscriptEntry {
+  return appendTranscriptEntry({
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+    role: "event",
+    text: setupIncompleteText(params.audience === "owner" ? "owner" : "non_owner"),
+    ...(params.parentId ? { parentId: params.parentId } : {}),
+    source: params.source,
+    metadata: { event: "setup_incomplete", ...params.metadata },
+  }, params.paths ? { paths: params.paths } : undefined);
+}
+
 /**
  * When each turn being answered now started: a background KB re-embed waits
  * while any runs (#156 review), unless it has run so long it may never end (#158).
  */
 const turnsInFlight = new Map<symbol, number>();
 
-async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
+export async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
@@ -2984,18 +3272,18 @@ export const AGENT_UNAVAILABLE_CODE = "agent_unavailable";
 
 /**
  * The store a turn for this agent runs in (#391): the default store for "default", a configured agent or any other id
- * without the "ua-" prefix, exactly as today. An id with the prefix is refused here with a typed error the caller turns
- * into a 404, never a throw that ends the request: a bad id, an unlisted one, any while multiUser is off, and in this
- * release every User agent, since no caller is checked against an agent's owner yet (that check comes with the
- * routes that let a User reach their agent).
+ * without the "ua-" prefix, exactly as today. A User agent's store only for its owner (the caller's owner key is the
+ * record's). Every other "ua-" id is refused here with a typed error the caller turns into a 404, never a throw that
+ * ends the request: a bad id, an unlisted one, any while multiUser is off, and someone else's (the install's own
+ * client owns none). The answer never says which.
  */
-export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined): { ok: true; paths: AgentPaths } | { ok: false; error: AgentPathsError } {
+export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined, caller: TurnCaller): { ok: true; paths: AgentPaths; record?: UserAgentRecord } | { ok: false; error: AgentPathsError } {
   const resolved = tryPathsForAgent(agentId, { config });
   if (!resolved.ok) return resolved;
-  // No owner check yet: every User agent is refused. The one exception is a test switch the agent-paths smoke sets
-  // (USER_AGENT_TURNS_TEST_ENV, never on an install; the doctor fails while it is set).
-  if (resolved.paths.store === "user" && process.env[USER_AGENT_TURNS_TEST_ENV] !== "1") return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
-  return resolved;
+  if (resolved.paths.store !== "user") return resolved;
+  const record = userAgentRecord(resolved.paths.dataDir, agentId);
+  if (!callerOwns(caller, record)) return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
+  return { ok: true, paths: resolved.paths, record };
 }
 
 /** The refusal body (REST and the turn): the same bytes for every reason. */
@@ -3079,13 +3367,30 @@ async function runConfiguredRouteUncounted(input: {
   body: unknown;
 }> {
   // The turn's agent store (#391), before anything is read or written: every per-agent file below is read through it.
-  const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config);
+  const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config, INSTALL_CALLER);
   if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   const agentPaths = store.paths;
+  // A User agent's store holds only its owner's own turns, and "agent_owner" is only ever such a turn (#391): anything
+  // else is refused as an agent this request can't use.
+  if (isUserAgentStore(agentPaths) !== (input.audience === "agent_owner")) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // A User agent's store is that agent's only: its identity, record and files are read for the agent the turn names.
+  if (isUserAgentStore(agentPaths) && agentPaths.agentId !== input.agentId) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // Order (#391, #561): the 404s first, so a caller who doesn't own the agent learns nothing, not even "not set up"; then
+  // setup-incomplete, so an unconfigured install answers with the setup line, never a model-lock 409.
+  // No model or routing set up (#561): the placeholder path. isSetupIncomplete names exactly the modes resolveProvider has no provider for.
+  if (isSetupIncomplete(input.config)) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
+  // What a User agent's turn may use (design §5.3); undefined for every other turn, which nothing below changes.
+  const agentRecord = isUserAgentStore(agentPaths) ? userAgentRecord(agentPaths.dataDir, input.agentId) : undefined;
+  const capabilities = capabilitiesForTurn(input.config, agentPaths, agentRecord);
+  const lockedModel = capabilities ? userAgentModel(input.config, agentRecord) : undefined;
+  if (capabilities && !lockedModel) return { routed: true, status: 409, body: { ok: false, error: NO_USER_AGENT_MODEL_TEXT, code: "no_model" } };
+  // The entry points check this before anything is stored; the turn checks it again for any caller that reaches it
+  // another way, since Pi would run a model id it doesn't know on another model.
+  if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return { routed: true, status: 409, body: { ok: false, error: unavailableUserAgentModelText(lockedModel), code: "model_unavailable" } };
   const provider = resolveProvider(input.config, agentPaths);
-  if (!provider) return { routed: false, status: 501, body: undefined };
+  if (!provider) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
 
-  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
+  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience, lockedModel);
   const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
   const currentHandoff = readCurrentHandoff(agentPaths);
   // The handoff is the verbatim tail of an owner session: never replayed into
@@ -3093,7 +3398,8 @@ async function runConfiguredRouteUncounted(input: {
   // A handoff is replayed only into the session that wrote it (#38): with a
   // session per Console conversation, a runtime-wide replay would hand one
   // conversation's tail to every new one.
-  const handoffReplay = input.audience === "owner" && !input.scope && currentHandoff
+  // A User agent's own handoff, in its own store, for its owner (#391, design §4.1 row 15).
+  const handoffReplay = (input.audience === "owner" || input.audience === "agent_owner") && !input.scope && currentHandoff
     && handoffSessionKey(currentHandoff.text) === input.sessionKey
     && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
@@ -3139,7 +3445,7 @@ async function runConfiguredRouteUncounted(input: {
   // One turn at a time per conversation decides and records its level, so a concurrent turn never
   // reads a level that is about to rise. A level that can't be recorded throws: nothing is sent.
   // Off, none of this runs.
-  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
+  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(storeSessionKey(agentPaths, input.sessionKey), async () => {
     const decided = await classifyTurn({ paths: agentPaths,
       loaded: classification,
       sessionKey: input.sessionKey,
@@ -3180,6 +3486,7 @@ async function runConfiguredRouteUncounted(input: {
   const run = runManager.start({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
+    storeKey: agentStoreKey(agentPaths),
     metadata: { provider: provider.id, model: model.id },
   });
   input.onRunStarted?.(run.id);
@@ -3290,7 +3597,7 @@ async function runConfiguredRouteUncounted(input: {
     }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
-    if ((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) {
+    if (((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) || capabilities?.rankedRecall) {
       await awaitRecallIndex(agentPaths);
     }
     // Walked once and shared: the recall provider and the invariant tier both
@@ -3303,7 +3610,8 @@ async function runConfiguredRouteUncounted(input: {
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona
     // (#534) > config rules/active.
-    const personaResult = input.route?.personaId
+    // A User agent's turn has no persona (#391, design §5.3: none available until the Admin makes one so, #395).
+    const personaResult: ReturnType<typeof resolveRoutePersonaContext> = capabilities ? {} : input.route?.personaId
       ? loadRoutePersonaContextById({
           config: input.config,
           personaId: input.route.personaId,
@@ -3328,7 +3636,9 @@ async function runConfiguredRouteUncounted(input: {
     // (#177): its own workflow could pick another step from the task's words, so nothing is worked out
     // again for it. A child whose agent has its own persona (#534) gets that persona's, with no workflow
     // step of its own, capped at its parent's: never more than the asking turn had.
-    const turnComponents = input.componentBounds ?? (input.componentCap
+    // A User agent's turn: no skills and no knowledge base lists at all (an absent list means "every one"), so no
+    // consumer can reach the install's skills or KBs through a gate it forgets (#391).
+    const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds ?? (input.componentCap
       ? capTurnComponents(resolveTurnComponents({
           persona: personaResult.persona,
           failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
@@ -3342,9 +3652,9 @@ async function runConfiguredRouteUncounted(input: {
         }));
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
-    // No delegation from a User agent's turn (#504 review): the install's agents are the Admin's, and a child loads its
-    // agent's identity and the owner profile. Which agents a User agent may ask, as whom, is MSA-2's decision.
-    const delegateAgents = delegateChild || agentPaths.store === "user" ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
+    // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
+    // whatever routing.delegation says: the install's agents are the Admin's, and a child loads its agent's identity.
+    const delegateAgents = delegateChild || capabilities?.delegate === false ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
     const delegateTool = delegateAgents.length > 0
       ? createDelegateTool({
           agents: delegateAgents,
@@ -3425,7 +3735,8 @@ async function runConfiguredRouteUncounted(input: {
         ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
-      ...webToolsForTurn({
+      // Off for a User agent's turn (design §5.3), whatever tools.web.audiences says; #395 makes it a grant.
+      ...(capabilities?.web === false ? [] : webToolsForTurn({
         config: input.config,
         audience: input.audience,
         scope: input.scope,
@@ -3439,12 +3750,12 @@ async function runConfiguredRouteUncounted(input: {
           // Read at call time with the same guards as a provider key: the config may have changed since.
           const paths = runtimePathsFromEnv();
           const configPath = resolveConfigPath(process.env, paths);
-          const loaded = loadMindStoneConfig(configPath);
+          const loaded = readGatewayConfigFile(configPath);
           if (loaded.error) return { error: "the config can't be read" };
           const read = readProviderSecret(name, loaded.config, configPath, paths);
           return "error" in read ? { error: String(read.error) } : { value: read.value };
         },
-      }),
+      })),
       // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
       ...agentSaveToolsForTurn({
         config: input.config,
@@ -3455,7 +3766,8 @@ async function runConfiguredRouteUncounted(input: {
         entries,
         rewindRequested: rewindRequest !== undefined,
         rewind: rewindRequest,
-        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        // The Console's admin, or a User agent's own owner (#391) as the gateway marked the turn.
+        consoleOwner: isConsoleOwnerTurn(input.metadata) || (input.audience === "agent_owner" && agentOwnerOfTurn(input.metadata) !== undefined),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         runId: run.id,
@@ -3474,7 +3786,7 @@ async function runConfiguredRouteUncounted(input: {
         delegateChild,
         entries,
         rewindRequested: rewindRequest !== undefined,
-        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        consoleOwner: isConsoleOwnerTurn(input.metadata) || (input.audience === "agent_owner" && agentOwnerOfTurn(input.metadata) !== undefined),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         runId: run.id,
@@ -3501,7 +3813,7 @@ async function runConfiguredRouteUncounted(input: {
         paths: agentPaths,
       }),
       // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
-      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills, files: skillFilesAccessForTurn(input.config, input.audience) }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -3513,8 +3825,9 @@ async function runConfiguredRouteUncounted(input: {
         entries,
         model,
         provider,
+        // A User agent's own IDENTITY.md and USER.md, from its folder (#391, design §4.1 rows 13-14).
         identityContext: withoutOwnerProfile(
-          loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
+          agentRecord ? loadUserAgentIdentityContext(input.agentId, agentPaths, agentRecord) : loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
           input.audience,
         ),
         personaContext: personaResult.context,
@@ -3526,14 +3839,18 @@ async function runConfiguredRouteUncounted(input: {
         // With this install's ids, so a proposal never copies the example's (#160).
         ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
         memoryRecall: {
-          enabled: (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
+          // A User agent's Ranked Recall is its record's (#391): on unless its owner turned it off.
+          enabled: capabilities ? capabilities.rankedRecall : (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
           provider: ((embedder) => selectMemoryRecallProvider({
             sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ paths: agentPaths, config: input.config, embeddingProvider: embedder }) : undefined,
-            localDocuments: input.config?.memory?.localDocuments,
+            // The install's own documents are the Admin's: never a User agent's (#391).
+            localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
             knowledgebases: createKnowledgebaseRecallProvider({
               config: input.config,
+              // A User agent's turn reads only its own Documents knowledge base (#530).
+              ...(capabilities ? { paths: agentPaths } : {}),
               only: turnComponents.globalKnowledgebases,
               step: turnComponents.stepKnowledgebases,
               private: turnComponents.privateKnowledgebases,
@@ -3543,7 +3860,8 @@ async function runConfiguredRouteUncounted(input: {
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,
           // A tenant run never gets the owner's chats, whatever its scope holds (#106 review).
-          excludeOwnerTranscripts: input.audience !== "owner",
+          // A User agent's owner recalls their own chats with it, in its own store (#391).
+          excludeOwnerTranscripts: input.audience !== "owner" && input.audience !== "agent_owner",
           // The recall check (#317 PR C): off unless opted into; the owner's own turn only, never a delegated child's.
           check: recallCheckForTurn({ config: input.config, audience: input.audience, delegateChild }, { gate: decisionGate }),
           paths: agentPaths,
@@ -3552,13 +3870,14 @@ async function runConfiguredRouteUncounted(input: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
           // Owner-authored rules reach a non-owner turn only when marked
           // `invariant_audience: all` (#61).
-          documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
-            (document) => input.audience === "owner" || document.metadata?.invariantAudience === "all",
+          // A User agent's own memory files are its owner's; the install's local documents never reach it (#391).
+          documents: [...(capabilities ? [] : input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
+            (document) => input.audience === "owner" || input.audience === "agent_owner" || document.metadata?.invariantAudience === "all",
           ),
           maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
         },
         memoryIndex: {
-          enabled: input.audience === "owner" && input.config?.memory?.index?.enabled !== false,
+          enabled: (input.audience === "owner" || input.audience === "agent_owner") && input.config?.memory?.index?.enabled !== false,
           documents: fileMemoryDocuments,
           maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
         },
@@ -3666,8 +3985,8 @@ async function runConfiguredRouteUncounted(input: {
       await inCallScope(() => appendAutoCompactTranscriptEvent({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
-        // A non-owner session never writes the shared handoff file (#61).
-        event: input.audience === "owner"
+        // A non-owner session never writes the shared handoff file (#61). A User agent's owner writes its own (#391).
+        event: input.audience === "owner" || input.audience === "agent_owner"
           ? autoCompactEvent
           : { ...autoCompactEvent, emergencyAutoHandoff: false },
         entries: route.promptWindow.entries,
@@ -3830,7 +4149,7 @@ async function runConfiguredRouteUncounted(input: {
           ...(report.refusals.length ? { refusals: report.refusals.map((line) => line.slice(0, 200)) } : {}),
           ...(report.failure ? { failure: report.failure.slice(0, 200) } : {}),
         },
-      });
+      }, { paths: agentPaths });
       console.info(`[mindstone] proposal repair ${outcome} (${report.kinds.join(", ")}) in run ${run.id}`);
     };
     if (repairCandidates.length > 0) {
@@ -3873,6 +4192,10 @@ async function runConfiguredRouteUncounted(input: {
       repeatedBlocksOnce,
       sessionKey: input.sessionKey,
       agentId: input.agentId,
+      // A User agent's proposals are its owner's alone (#391, design §4.1 row 19).
+      ...(input.audience === "agent_owner" ? { ownerKey: consoleUserOwnerKey(agentOwnerOfTurn(input.metadata)?.userId ?? "") } : {}),
+      // A User agent's owner can't act through the install's connectors (#391).
+      allowConnectorMutations: input.audience !== "agent_owner",
       origin: source?.substrate ?? "gateway",
       source,
       runId: run.id,
@@ -3984,8 +4307,8 @@ async function runConfiguredRouteUncounted(input: {
           } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id, agentPaths);
             noteState = added.state;
-            if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
-              workingNoteCeilingLogged.add(input.sessionKey);
+            if (added.dropped && !workingNoteCeilingLogged.has(storeSessionKey(agentPaths, input.sessionKey))) {
+              workingNoteCeilingLogged.add(storeSessionKey(agentPaths, input.sessionKey));
               console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
             }
           } else {
@@ -4025,7 +4348,7 @@ async function runConfiguredRouteUncounted(input: {
     }
     // The automatic use check (#199 part 1, opt-in): the owner's own unscoped turn from the Console or the chat APIs,
     // not a delegated child's, with memories injected; queued after the reply (experiential-weighting.ts).
-    if (input.audience === "owner" && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
+    if ((input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
       const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
       if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
         const weighSettings = experientialWeightingSettings(input.config);
@@ -4054,6 +4377,9 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
+        // The turn's last model call broke off (#551): what it wrote before that is not a finished answer,
+        // and neither answer path may say it was. Said here once, so the two read one signal.
+        ...(turnResultCutOff(route.result) ? { cutOff: true } : {}),
         ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
         ...(delegateChild && "dropped" in proposalDiscipline && proposalDiscipline.dropped ? { delegateProposalsDropped: true } : {}),
         // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
@@ -4161,6 +4487,8 @@ async function runConfiguredRouteUncounted(input: {
 type GatewayRpcExecution = {
   status: number;
   body: unknown;
+  /** Extra response headers (HTTP only; a WebSocket frame has none). */
+  headers?: Record<string, string>;
 };
 
 async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExecution> {
@@ -4194,7 +4522,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     });
     if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     // An agent with no store this request may use (#391): refused, and nothing is read.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history
     const limit = typeof params.limit === "number" ? params.limit : undefined;
     return {
@@ -4214,7 +4544,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
     // An agent with no store this request may use (#391): refused before anything is stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.inject
     // An injected entry is at `injectLevel`, raised by detectors (§2.3).
     const injectedLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: labelMessage(params.label, message), floor: classificationPolicyFor(loadedConfig.config).policy.injectLevel });
@@ -4242,7 +4574,9 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     }
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
     // read and write below, and the turn, use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.send
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
@@ -4259,20 +4593,12 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner", paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) } });
     return {
-      status: 200,
-      body: rpcSuccess(id, {
-        ok: false,
-        code: "not_implemented",
+      status: SETUP_INCOMPLETE_STATUS,
+      headers: SETUP_INCOMPLETE_HEADERS,
+      body: {
+        ...(rpcError(id, SETUP_INCOMPLETE_CODE, setupIncompleteText("owner")) as Record<string, unknown>),
         persisted: true,
         promptWindow: {
           mode: promptWindow.policy.mode,
@@ -4284,7 +4610,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
           autoCompact: promptWindow.autoCompactEvent,
         },
         entries: [userEntry, eventEntry],
-      }),
+      },
     };
   }
 
@@ -4295,9 +4621,11 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.abort
-    const abort = abortGatewayRuns(sessionKey, params.runId);
+    const abort = abortGatewayRuns(store.paths, sessionKey, params.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -4328,7 +4656,7 @@ async function handleGatewayRpc(req: IncomingMessage, res: ServerResponse): Prom
   }
 
   const result = await executeGatewayRpc(body as GatewayRpcRequest);
-  sendJson(res, result.status, result.body);
+  sendJson(res, result.status, result.body, result.headers ?? {});
 }
 
 function writeWebSocketFrame(socket: Socket, opcode: number, payload: Buffer): void {
@@ -4400,9 +4728,14 @@ function rejectWebSocket(socket: Socket, status: number, message: string): void 
 function authorizeGatewayUpgrade(req: IncomingMessage, socket: Socket): boolean {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const loadedConfig = loadMindStoneConfig(configPath);
+  const loadedConfig = readGatewayConfigFile(configPath);
+  // No config has loaded yet: refused (503) until one does.
+  if (!loadedConfig.config) {
+    rejectWebSocket(socket, 503, "the gateway's config file doesn't load");
+    return false;
+  }
   const requirement = resolveGatewayAuthRequirement({
-    config: loadedConfig.config?.gateway?.auth,
+    config: loadedConfig.config.gateway?.auth,
     configPath,
   });
   const decision = decideGatewayAuth(requirement, req.headers);
@@ -4568,7 +4901,7 @@ async function handlePriceTableRequest(
   where: { configPath: string; dataDir: string; userId: string | undefined },
 ): Promise<void> {
   if (req.method === "GET") {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4603,7 +4936,7 @@ async function handlePriceTableRequest(
   }
   const nextPrices = body.prices as unknown[];
   await withAdminWriteLock(() => {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4673,7 +5006,7 @@ async function handleShellToolsRequest(
 ): Promise<void> {
   const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability() });
   if (req.method === "GET") {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4702,7 +5035,7 @@ async function handleShellToolsRequest(
       refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced", errors: [{ path: "tools.shell", error: "needs the advanced-settings permission" }] }, { reason: "advanced", mode });
       return;
     }
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4739,7 +5072,7 @@ async function handleShellToolsRequest(
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const gateConfig = loadMindStoneConfig(configPath);
+  const gateConfig = readGatewayConfigFile(configPath);
   const userId = forwardedUser(req).userId;
   // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
   // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
@@ -5155,7 +5488,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // The web search provider (#342), capped like the others.
       withTimeout(probeWebSearch(gateConfig.config, (name) => {
         const configPath = resolveConfigPath(process.env, paths);
-        const loaded = loadMindStoneConfig(configPath);
+        const loaded = readGatewayConfigFile(configPath);
         if (loaded.error) return { error: "the config can't be read" };
         const read = readProviderSecret(name, loaded.config, configPath, paths);
         return "error" in read ? { error: String(read.error) } : { value: read.value };
@@ -5164,7 +5497,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
     const credentialConfigPath = resolveConfigPath(process.env, paths);
-    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const credentialConfig = readGatewayConfigFile(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
     // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
     // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
@@ -5216,13 +5549,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Proposed actions (#84): pending by default, every one with ?all=1. The
     // list carries no draft text; GET /admin/approvals/<id> does.
     const store = new ApprovalStore();
-    const actions = url.searchParams.get("all") === "1" ? store.list() : store.pending();
-    sendJson(res, 200, { ok: true, status: store.status(), actions: actions.map(approvalSummary) });
+    // A User agent's proposals are its owner's (#391, design §4.4): never listed or counted here.
+    const visible = store.list().filter((action) => approvalVisibleTo(action, undefined));
+    const actions = url.searchParams.get("all") === "1" ? visible : visible.filter((action) => action.status === "pending");
+    const status = { pending: visible.filter((action) => action.status === "pending").length, approved: visible.filter((action) => action.status === "approved").length, rejected: visible.filter((action) => action.status === "rejected").length };
+    sendJson(res, 200, { ok: true, status, actions: actions.map(approvalSummary) });
     return;
   }
   const approvalMatch = APPROVAL_PATH.exec(url.pathname);
   if (req.method === "GET" && approvalMatch && !approvalMatch[2]) {
-    const action = new ApprovalStore().get(approvalMatch[1]!);
+    // A User agent's proposal is the same "no match" as one that doesn't exist (#391), and never makes a prefix ambiguous.
+    const action = new ApprovalStore().get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined));
     if (!action) {
       sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"` });
       return;
@@ -5231,7 +5568,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // persona would run, as the CLI shows it; a missing one is null.
     const listedWorkflows = action.components?.workflows.length
       ? (() => {
-          const workflowsDir = workflowsDirFromConfig(loadMindStoneConfig(configPath).config, paths);
+          const workflowsDir = workflowsDirFromConfig(readGatewayConfigFile(configPath).config, paths);
           return action.components!.workflows.map((id) => {
             // As the approval finds it: that exact folder name only (#125 review).
             const loaded = isRealWorkflowDir(workflowsDir, id) ? loadMindStoneWorkflow(workflowsDir, id) : undefined;
@@ -5270,6 +5607,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
       ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
+      // A skill with files (#403): how many and their bytes; GET /admin/skills/<id> has the manifest.
+      ...(skill.fileCount ? { fileCount: skill.fileCount, fileBytes: skill.fileBytes } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
     sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
@@ -5593,7 +5932,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(403, { error: "changing USER.md needs the advanced-settings permission" }, { reason: "advanced", target: "user_md" });
         return;
       }
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -5686,7 +6025,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "POST" && url.pathname === "/admin/skills/drafts") {
     // Build a skill draft (#104): from a built-in, or from scratch with an id,
     // label, description and goal. A draft does nothing until it is installed.
-    const body = await readAdminBody(req, res);
+    // A skill with files (#403) sends them as `files: [{ path, contentBase64, sha256? }]`, in a body of up
+    // to 12 MiB; without `files` the body keeps the admin API's 256 KB. Absent `files` on a from-scratch
+    // draft carries forward the files of the skill it replaces; `files: []` means none.
+    const body = await readSkillDraftBody(req, res);
     if (!body) return;
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
     const fromBuiltin = typeof body.fromBuiltin === "string" && body.fromBuiltin ? body.fromBuiltin : undefined;
@@ -5744,13 +6086,29 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     }
+    // The files, decoded and checked before the lock (core skills/code.ts, the one module that checks skill files).
+    let files: SkillFileEntry[] | undefined;
+    if (body.files !== undefined) {
+      const decoded = decodeSkillFilesUpload(body.files);
+      if (!decoded.ok) {
+        refuse(400, { error: publicSkillText(decoded.error, skillsDir), code: "invalid_files", ...(decoded.path !== undefined ? { path: publicSkillText(decoded.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+        return;
+      }
+      files = decoded.entries;
+    }
     await withAdminWriteLock(() => {
-      const result = buildMindStoneSkillDraft(draftInput);
+      const result = buildMindStoneSkillDraft({ ...draftInput, ...(files !== undefined ? { files } : {}) });
       if (!result.ok) {
+        if (result.code === "invalid_files") {
+          refuse(400, { error: publicSkillText(result.error, skillsDir), code: "invalid_files", ...(result.path !== undefined ? { path: publicSkillText(result.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+          return;
+        }
         refuse(409, { error: publicSkillText(result.error, skillsDir) }, { reason: "skill_draft", skill: draftInput.id ?? fromBuiltin });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin });
+      const fileCount = result.artifact.files?.length ?? 0;
+      const fileBytes = (result.artifact.files ?? []).reduce((sum, entry) => sum + entry.size, 0);
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin, ...(fileCount ? { fileCount, fileBytes } : {}) });
       sendJson(res, 200, { ok: true, skill: { ...result.artifact, source: "draft" } });
     });
     return;
@@ -5789,17 +6147,26 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
-      if (!result.ok) {
-        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422.
-        const exists = /already installed/.test(result.error);
-        const missing = !existsSync(join(skillDraftsDir(skillsDir), id, "skill.json"));
-        const [status, code] = exists ? [409, "skill_exists"] : missing ? [404, "not_found"] : [422, "invalid_skill"];
-        refuse(status, { error: publicSkillText(result.error, skillsDir), code }, { reason: code, skill: id });
+      let result: ReturnType<typeof installMindStoneSkill>;
+      try {
+        result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `skill "${id}" could not be installed; check the skills directory on the gateway host`, code: "install_failed" }, { reason: "install_failed", skill: id });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
-      sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+      if (!result.ok) {
+        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422. A
+        // draft whose files don't match its manifest, or break the rules (#403): 422 invalid_files.
+        const status = result.code === "skill_exists" ? 409 : result.code === "not_found" ? 404 : 422;
+        refuse(status, { error: publicSkillText(result.error, skillsDir), code: result.code, ...(result.path !== undefined ? { path: result.path.slice(0, 100) } : {}) }, { reason: result.code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id, ...(result.fileCount ? { fileCount: result.fileCount, fileBytes: result.fileBytes } : {}) });
+      // Its files reach the sandbox's /skills before the answer does.
+      syncSkillFilesNow();
+      // What was approved: each file's path, size and sha256, so the caller can show it (#403).
+      sendJson(res, 200, { ok: true, skill: { id, source: "installed", ...(result.files.length ? { files: result.files } : {}) } });
     });
     return;
   }
@@ -5833,6 +6200,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: enable ? "skill_enabled" : "skill_disabled", skill: id, ...(result.changed ? {} : { unchanged: true }) });
+      // A disabled skill's files leave the sandbox's /skills; enabled, they come back (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id, disabled: result.disabled });
     });
     return;
@@ -5862,6 +6231,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_uninstalled", skill: id });
+      // Its files leave the sandbox's /skills too (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id });
     });
     return;
@@ -5928,7 +6299,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       try {
         const input = parseOwnerPersonaInput(body, "create");
-        const current = loadMindStoneConfig(configPath).config;
+        const current = readGatewayConfigFile(configPath).config;
         const created = createOwnerPersona({
           ...composeDirs(),
           input,
@@ -5957,7 +6328,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         updateOwnerPersona({ ...dirs, id, input, updatedBy: userId, now: new Date().toISOString() });
         appendAdminAudit(paths.dataDir, { userId, action: "persona_edited", persona: id, fields: Object.keys(body).sort() });
         // An edit to the active persona applies from its next turn.
-        sendJson(res, 200, { ok: true, persona: { id, active: loadMindStoneConfig(configPath).config?.personas?.active === id } });
+        sendJson(res, 200, { ok: true, persona: { id, active: readGatewayConfigFile(configPath).config?.personas?.active === id } });
       } catch (error) {
         if (!composeRefusal(error, { persona: id })) throw error;
       }
@@ -5977,7 +6348,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         // An id the config already runs (workflows.active, a route rule), or a
         // persona already lists, would take effect on save.
-        if (workflowIdsInUse(loadMindStoneConfig(configPath).config, paths).has(id)) {
+        if (workflowIdsInUse(readGatewayConfigFile(configPath).config, paths).has(id)) {
           throw new WorkflowWriteError(`the config or a persona already names a workflow "${id}", so creating it would take effect with no switch; choose another id`, "workflow_referenced", 409);
         }
         const personasDir = personasDirFromConfig(gateConfig.config, paths);
@@ -6227,13 +6598,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     };
     // Installing a skill changes what the agent is told on every turn, so it
     // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
     // Letting the sandbox reach a domain opens it to the internet there, so it needs the
     // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
@@ -6244,7 +6615,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // embeds, which can take minutes, and must not hold up other writes.
         // Its key is taken under the lock, so no admin ingest of it overlaps.
         const approved = await withAdminWriteLock(async () => {
-          const current = loadMindStoneConfig(configPath).config;
+          const current = readGatewayConfigFile(configPath).config;
           const result = approveProposedAction(store, checkApprovable(store, approvalMatch[1]!), {
             decidedBy: `console:${userId}`,
             memoryDir: paths.memoryDir,
@@ -6330,7 +6701,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const body = req.method === "POST" ? await readAdminBody(req, res) : {};
     if (!body) return;
     await withAdminWriteLock(async () => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error || !loaded.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", provider: providerId });
         return;
@@ -6445,7 +6816,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const action = req.method === "DELETE" ? "remove" : mcpMatch[2] ?? "save";
     const body = req.method === "DELETE" ? {} : await readAdminBody(req, res);
     if (!body) return;
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6678,7 +7049,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: info.providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6839,7 +7210,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: "send { model?: \"<model id>\" }" }, { reason: "invalid", provider: providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6881,7 +7252,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(404, { error: `no enterprise provider named ${providerId}` }, { reason: "not_found", provider: providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6928,7 +7299,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: presetId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7058,7 +7429,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       answers[key] = typeof value === "string" && value.trim() ? value.trim() : undefined;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -7130,7 +7501,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -7174,7 +7545,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -7220,7 +7591,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "checking an embedding provider needs the advanced-settings permission" }, { reason: "advanced" });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7278,7 +7649,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     // The embedding address the check used (#411): with the saved config, so a registered Ollama provider is
     // read from the agent directory the gateway uses (routing.pi.agentDir when it is set).
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7364,7 +7735,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7438,7 +7809,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Read the config and the permission only now, after the body, under the
     // write lock: a slow body can't write back a stale copy (#38 review).
     await withAdminWriteLock(() => {
-      const loadedConfig = loadMindStoneConfig(configPath);
+      const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -7642,7 +8013,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const target = resolvePath(secretsDir, name);
       // Fail closed: without the config, the gateway's own credential files
       // aren't known, so nothing is deleted (#92).
-      const loadedConfig = loadMindStoneConfig(configPath);
+      const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error || !loadedConfig.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", secret: name });
         return;
@@ -7703,7 +8074,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // The gateway's own credentials are set on the host, never from the Console.
       // Fail closed: without the config, the gateway's own credential files
       // and the connectors' token files aren't known, so nothing is written (#92).
-      const loadedSecrets = loadMindStoneConfig(configPath);
+      const loadedSecrets = readGatewayConfigFile(configPath);
       if (loadedSecrets.error || !loadedSecrets.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", secret: name });
         return;
@@ -8531,6 +8902,18 @@ function readLogTail(path: string, count: number): string[] | undefined {
 /** The running gateway's egress allow-list sync (#220), so an approved domain is written at once. */
 let activeEgressSync: EgressAllowSync | undefined;
 
+/** The running gateway's skill-files mirror for the sandbox (#403), so an admin's install shows at once. */
+let activeSkillFilesSync: SkillFilesSync | undefined;
+
+/** Bring the sandbox's /skills up to date after an admin change (#403). Never fails the request around it. */
+function syncSkillFilesNow(): void {
+  try {
+    activeSkillFilesSync?.syncNow();
+  } catch {
+    // syncNow logs its own failures; the next tick tries again.
+  }
+}
+
 /** /admin/approvals/<id> and /admin/approvals/<id>/(approve|reject): ids are UUIDs, or a unique prefix of at least 8. */
 const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|reject))?$/;
 
@@ -8757,7 +9140,7 @@ function kbIndexRunDue(target: KbTarget, pending: string[], documents: KbDocumen
 function queueSharedDocumentsIndexAtStart(): void {
   try {
     const paths = runtimePathsFromEnv();
-    const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+    const config = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config;
     const located = locateKbTarget(SHARED_DOCUMENTS_TARGET, config, paths);
     if (!located || located.readsOutside) return;
     const documents = listKbDocuments(located.dir);
@@ -8788,7 +9171,7 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
     PRIVATE_KB_INGESTS.add(key);
     try {
       // Read now, not when the document came in: the config or the permission may have changed since.
-      const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+      const config = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config;
       if (target.kind === "private" && !adminPersonaOnDisk(personasDirFromConfig(config, paths), target.personaId)) throw new PersonaComposeError("The persona is no longer there.", "not_found", 404);
       const located = locateKbTarget(target, config, paths);
       if (!located) throw new PersonaComposeError("The knowledge base is no longer there.", "not_found", 404);
@@ -9147,6 +9530,48 @@ async function readKbSourceBody(req: IncomingMessage, res: ServerResponse): Prom
   return record;
 }
 
+/**
+ * The body of POST /admin/skills/drafts (#403). A draft with files is one JSON object of up to
+ * SKILL_FILES_LIMITS.maxRequestBytes (the files as base64); a longer body is refused (413
+ * request_too_large) as soon as its declared length or the bytes read pass that, and nothing past the
+ * limit is kept. A body without `files` keeps the admin API's 256 KB.
+ */
+async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined> {
+  let raw: Buffer | "too_large";
+  try {
+    raw = await readBodyCapped(req, SKILL_FILES_LIMITS.maxRequestBytes);
+  } catch {
+    return undefined;
+  }
+  if (raw === "too_large") {
+    // The rest of the upload is read and dropped for a moment, so the answer reaches the sender, then the connection goes.
+    req.on("data", () => undefined);
+    req.resume();
+    setTimeout(() => req.destroy(), 2000).unref();
+    sendJson(res, 413, { ok: false, error: `This skill is too large to send: a draft with files is at most ${Math.round(SKILL_FILES_LIMITS.maxRequestBytes / 1024 / 1024)} MiB as JSON (its files at most ${Math.round(SKILL_FILES_LIMITS.maxTotalBytes / 1024 / 1024)} MiB).`, code: "request_too_large" }, { connection: "close" });
+    return undefined;
+  }
+  let body: unknown;
+  try {
+    const text = raw.toString("utf-8");
+    body = text.trim().length > 0 ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
+  } catch {
+    // Never the parser's own message: it quotes a piece of the body back.
+    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    return undefined;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    return undefined;
+  }
+  const record = body as Record<string, unknown>;
+  if (record.files === undefined && raw.byteLength > 256 * 1024) {
+    sendJson(res, 400, { ok: false, error: "request body too large" });
+    return undefined;
+  }
+  return record;
+}
+
 /** A request body of at most `maxBytes`, or "too_large": decided from the declared length, then while reading. */
 function readBodyCapped(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
   // A body the identity check already read (#394), under this route's own limit.
@@ -9324,22 +9749,9 @@ function adminUserFile(
   }
 }
 
+/** Written whole (core's writeFileAtomicSync: a temporary file, flushed, renamed); the temporary file never outlives a failure (#78). */
 function writeFileAtomic(path: string, content: string, mode: number): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
-  try {
-    writeFileSync(temp, content, { mode });
-    chmodSync(temp, mode);
-    renameSync(temp, path);
-  } catch (error) {
-    // Don't leave the content (a secret, for the secrets endpoint) behind (#78).
-    try {
-      unlinkSync(temp);
-    } catch {
-      // Never written, or already gone.
-    }
-    throw error;
-  }
+  writeFileAtomicSync(path, content, mode);
 }
 
 /** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
@@ -9567,7 +9979,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     // An agent with no store this request may use (#391): refused, and nothing is read.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, url.searchParams.get("sessionKey"))) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/history
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9639,7 +10056,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: the
     // message and the turn use this store.
-    const store = turnAgentStore(agentId, config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, config, INSTALL_CALLER);
     if (!store.ok) { // app engine run
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9680,16 +10102,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }
-    sendJson(res, 501, {
+    const runEventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-app-engine", memoryScope } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "No routable provider configured for App Engine runs (routing.mode placeholder)",
-      code: "not_implemented",
+      error: setupIncompleteText(scope.appId || scope.tenantId || scope.userId ? "non_owner" : "owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       scope,
       memoryScope,
       sessionKey,
-      entries: [userEntry],
-    });
+      entries: [userEntry, runEventEntry],
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9725,7 +10148,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
     // read and write below, and the turn, use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/send
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9746,19 +10174,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rest", threadId: stringParam(input.threadId) },
-    }, { paths: store.paths });
-    sendJson(res, 501, {
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rest", threadId: stringParam(input.threadId) } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "MindStone routing is not implemented yet",
-      code: "not_implemented",
+      error: setupIncompleteText("owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       promptWindow: {
         mode: promptWindow.policy.mode,
@@ -9770,7 +10190,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         autoCompact: promptWindow.autoCompactEvent,
       },
       entries: [userEntry, eventEntry],
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9792,12 +10212,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/abort
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
     }
-    const abort = abortGatewayRuns(sessionKey, input.runId);
+    const abort = abortGatewayRuns(store.paths, sessionKey, input.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -9845,7 +10270,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     // An agent with no store this request may use (#391): refused before anything is stored.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) { // rest chat/inject
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
@@ -9878,7 +10308,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), roleHeaderSentOf(req))));
     return;
   }
 
@@ -9912,7 +10342,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-responses");
     if ("error" in caller) {
       if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
-      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -9920,9 +10350,25 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
     // read and write below, and the turn, use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);
     if (!store.ok) { // openai responses
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+      return;
+    }
+    // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
+    // answered in words, with nothing stored and no model asked.
+    const responsesModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    if (responsesModelRefusal) {
+      sendJson(res, 200, {
+        id: `resp_notice_${Date.now().toString(36)}`,
+        object: "response",
+        created_at: Math.floor(Date.now() / 1000),
+        status: "completed",
+        model,
+        output: [{ id: `msg_notice_${Date.now().toString(36)}`, type: "message", role: "assistant", content: [{ type: "output_text", text: responsesModelRefusal }] }],
+        output_text: responsesModelRefusal,
+        mindstone: { persisted: false },
+      });
       return;
     }
     // A Console user's input is their own words only: assistant, system and
@@ -9955,7 +10401,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           model,
           ...withoutClientClassification(entry.metadata, responsesClassification.enabled),
           // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
-          ownerTurn: audience === "owner",
+          ownerTurn: audience === "owner" || audience === "agent_owner",
         },
         ...(entryLabel ? { classification: entryLabel } : {}),
       }, { paths: store.paths });
@@ -9965,11 +10411,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       const outputText = routedBody.entry?.text ?? "";
+      // The turn's last model call broke off (#551): the text stops where the turn did, so the response is
+      // incomplete, and mindstone.cutOff says so in the same words as chat completions.
+      const cutOff = routedTurnCutOff(routed);
       sendJson(res, 200, {
         id: `resp_${routedBody.runId ?? Date.now().toString(36)}`,
         object: "response",
         created_at: Math.floor(Date.now() / 1000),
-        status: "completed",
+        status: cutOff ? "incomplete" : "completed",
+        ...(cutOff ? { incomplete_details: { reason: "error" } } : {}),
         model,
         output: [
           {
@@ -9988,6 +10438,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
           // What data classification decided (§4.3), only when it is on.
           ...(routedBody.classification ? { classification: routedBody.classification } : {}),
+          // The turn was cut off (#551): only present on a turn that was.
+          ...(cutOff ? { cutOff: { reason: "model_call_failed" } } : {}),
         },
       });
       return;
@@ -9998,21 +10450,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenResponses-compatible responses are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-responses", model },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-responses", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenResponses-compatible responses are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -10027,7 +10468,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10067,7 +10508,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-chat-completions");
     if ("error" in caller) {
       if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
-      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -10075,11 +10516,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // An agent with no store this request may use (#391): refused before anything is stored, a title request included.
     // Resolved once: every read and write below, the conversation path and the turn use this store.
-    const store = turnAgentStore(agentId, loadedConfig.config);
+    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);
     if (!store.ok) { // openai chat completions
       sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
       return;
     }
+    // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
+    // answered in words, with nothing stored and no model asked.
+    const chatModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    if (chatModelRefusal) {
+      const id = `chatcmpl-notice-${Date.now().toString(36)}`;
+      if (input.stream === true) {
+        sendOpenAiStream(res, { id, model, content: chatModelRefusal });
+        return;
+      }
+      sendJson(res, 200, {
+        id,
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, message: { role: "assistant", content: chatModelRefusal }, finish_reason: "stop" }],
+        mindstone: { persisted: false },
+      });
+      return;
+    }
+    const briefConversationNamed = briefReadsStoredLevel(loadedConfig.config, caller.caller, forwarded.conversationId);
 
     // A conversation title (#205): answered here, before anything is stored or run.
     if (isTitleRequest(loadedConfig.config, input.model)) {
@@ -10094,7 +10555,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loaded: classificationPolicyFor(loadedConfig.config),
         config: loadedConfig.config,
         sessionKey,
-        conversationNamed: Boolean(forwarded.conversationId),
+        conversationNamed: briefConversationNamed,
         userKey: senderId,
         sourceText: titleSource,
         messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
@@ -10165,7 +10626,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loaded: classificationPolicyFor(loadedConfig.config),
         config: loadedConfig.config,
         sessionKey,
-        conversationNamed: Boolean(forwarded.conversationId),
+        conversationNamed: briefConversationNamed,
         userKey: senderId,
         sourceText: summarySource,
         messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
@@ -10244,7 +10705,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source: "openai-chat-completions",
       model,
       // Whose turn it was (#106): the recall index leaves out turns that weren't the owner's.
-      ownerTurn: audience === "owner",
+      ownerTurn: audience === "owner" || audience === "agent_owner",
       ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
       ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     };
@@ -10394,8 +10855,6 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       heldTimer = undefined;
       heldSaid = false;
     };
-    // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
-    let endedOnFailure = false;
     // When this turn began: an approval this session recorded since then is this turn's (failStream's note).
     const turnStartedAt = new Date().toISOString();
     const recordedApprovalThisTurn = (): boolean => {
@@ -10507,9 +10966,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   live.note(event.text);
                 } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
-                  endedOnFailure = event.failed;
                 } else {
-                  endedOnFailure = false;
                   const more = shown.push(event.text);
                   live.write(more);
                   // Held: the read holds (#416), or the line being written hides proposal text. A hold is timed
@@ -10546,10 +11003,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    if (!routed.routed && roleHeaderSent) {
+      // No model or routing set up (#561), asked by the Console (it forwards the user's role): the Console shows
+      // any non-2xx answer as a model provider failure, so this one is the assistant's reply, in the chat itself.
+      routed = {
+        routed: true,
+        status: 200,
+        body: { ok: true, setupIncomplete: true, provider: "placeholder", model, entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } }) },
+      };
+    }
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
-    if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
+    if (identityFormation && !(routed.routed && routed.status === 200 && !turnNotAsked(routed.body))) releaseIdentityFormation(agentId);
     // (A route that came back whole stored its own reply: nothing is kept on top of it.)
     if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
@@ -10557,12 +11023,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     // A turn data classification refused never reached the session: the path isn't moved on, so it
     // keeps agreeing with the session (an edit afterwards then matches what the session holds).
-    if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
+    if (!turnNotAsked(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
+    if (live && routed.routed && (routedTurnCutOff(routed) || modelReturnedNoText(routed.body) || classificationStoppedTurn(routed, shown.shown))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
-      // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
+      // says why the reply is empty. The same line when the model finished and wrote nothing (#260), and
+      // when data classification refused a call after the turn had written text (#324, #551): the refusal
+      // notice replaces a whole reply, but it can't replace text the client already has.
       failStream(routed.status === 200 ? undefined : routed.body, routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : undefined);
       return;
     }
@@ -10574,12 +11042,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       live.end();
       return;
     }
-    if (live?.started) {
+    if (live && routed.routed) {
+      // The streamed turn ended without a reply, and not on a broken-off call: it was stopped from another
+      // surface (`chat.abort`), or it failed before anything was written (a session lock that timed out,
+      // say). The client asked for a stream, so it gets one that ends with the stopped line; before #551
+      // only a stopped turn did, and a failure was answered with its error status.
       failStream();
       return;
     }
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
+      // The turn's last model call broke off (#551): the text is what it wrote before that, not a finished
+      // answer, so it isn't answered as one. The finish reason says so to a reader who knows only the
+      // OpenAI shape, and mindstone.cutOff says it again, in the same words the streamed reply's line uses.
+      const cutOff = routedTurnCutOff(routed);
       sendJson(res, 200, {
         id: `chatcmpl-${routedBody.runId ?? Date.now().toString(36)}`,
         object: "chat.completion",
@@ -10589,7 +11065,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           {
             index: 0,
             message: { role: "assistant", content: routedBody.entry?.text ?? "" },
-            finish_reason: "stop",
+            finish_reason: cutOff ? "error" : "stop",
           },
         ],
         mindstone: {
@@ -10600,6 +11076,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
           // What data classification decided (§4.3), only when it is on.
           ...(routedBody.classification ? { classification: routedBody.classification } : {}),
+          // The turn was cut off (#551): the reply stops where the turn did, and the reason is the same one
+          // the streamed reply gives. Only present on a turn that was.
+          ...(cutOff ? { cutOff: { reason: "model_call_failed" } } : {}),
         },
       });
       return;
@@ -10610,21 +11089,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenAI-compatible chat completions are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-chat-completions", model },
-    }, { paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenAI-compatible chat completions are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -10639,7 +11107,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10918,7 +11386,8 @@ async function handleConnectorInbound(params: {
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
   // The agent's store, resolved once (#391): the message, its context and the turn are all in it. A default agent id
   // with no store a connector may use (a "ua-" id) takes nothing: the message is not stored or answered.
-  const store = turnAgentStore(agentId, ctx.config);
+  // A connector has no User: it owns no User agent (#391).
+  const store = turnAgentStore(agentId, ctx.config, INSTALL_CALLER);
   if (!store.ok) {
     console.warn(`[mindstone] connector ${connectorId}: a message was not stored or answered: routing.defaultAgentId names an agent a connector can't use`);
     return;
@@ -11073,10 +11542,14 @@ async function handleConnectorInbound(params: {
   } else {
     const routed = outcome.routed;
     if (!routed.routed) {
-      // No model provider is configured, so nothing ran.
-      recordFailure("an inbound message was not answered: no model provider is configured");
-      if (!answerEveryTrigger) return;
-      replyText = noAnswer("no model provider is configured");
+      // No model or routing is set up, so nothing ran (#561). Never silence, never a provider error: the sender
+      // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
+      recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
+      // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
+      const setupAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      replyText = setupIncompleteText(setupAudience);
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
+      recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
       // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.
@@ -11377,7 +11850,7 @@ async function recordOllamaCapabilitiesAtStart(): Promise<void> {
   try {
     const paths = runtimePathsFromEnv();
     const configPath = resolveConfigPath(process.env, paths);
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) return;
     const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     await recordMissingOllamaCapabilities({
@@ -11400,9 +11873,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Enterprise endpoints never follow a redirect with their key (#126).
   {
     const paths = runtimePathsFromEnv();
-    guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    guardEnterpriseEndpoints(readGatewayConfigFile(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
-    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    const routingMode = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config?.routing?.mode;
     if (routingMode === "pi" || routingMode === "pi-session") {
       const problem = await providerKeySourceHookProblem(paths.root);
       if (problem) console.error(`[mindstone] ${problem}`);
@@ -11410,23 +11883,26 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.
-  // Cached by the file's size and change time, so a call doesn't read the config each time; a config that
-  // can't be read keeps the last one that could (a moment mid-edit never turns the check off).
+  // Cached by the file's size and change time, so a call doesn't read the config each time. While the file
+  // doesn't load (removed, unparseable, not a JSON object), the policy is the last config that loaded.
   {
     let cached: { stamp: string; loaded: ReturnType<typeof classificationPolicyFor> } | undefined;
     setClassificationConfigSource(() => {
+      const path = resolveConfigPath(process.env, runtimePathsFromEnv());
+      let stamp: string | undefined;
       try {
-        const path = resolveConfigPath(process.env, runtimePathsFromEnv());
         const stat = statSync(path);
-        const stamp = `${stat.size}:${stat.mtimeMs}`;
-        if (cached?.stamp === stamp) return cached.loaded;
-        const loaded = loadMindStoneConfig(path);
-        if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
-        cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
-        return cached.loaded;
+        stamp = `${stat.size}:${stat.mtimeMs}`;
       } catch {
-        return cached?.loaded ?? classificationPolicyFor(undefined);
+        stamp = undefined;
       }
+      if (stamp !== undefined && cached?.stamp === stamp) return cached.loaded;
+      // While the file doesn't load: the last config that loaded (readGatewayConfigFile).
+      const loaded = readGatewayConfigFile(path);
+      if (!loaded.config) return cached?.loaded ?? classificationPolicyFor(undefined);
+      const policy = classificationPolicyFor(loaded.config);
+      if (!loaded.error && stamp !== undefined) cached = { stamp, loaded: policy };
+      return policy;
     });
   }
   // The usage ledger (#323): every model call from here on is counted.
@@ -11453,13 +11929,18 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  if (process.env[USER_AGENT_TURNS_TEST_ENV] === "1") console.warn(`[mindstone] ${USER_AGENT_TURNS_TEST_ENV} is set: a listed User agent's turn runs with no owner check (test only; unset it on an install)`);
+  // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
+  if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Installed skills' files for the sandbox (#403): mirrored into the folder the sandbox mounts read-only at /skills.
+  const skillFilesDir = process.env.MINDSTONE_SKILL_FILES_DIR;
+  const skillFilesSync = skillFilesDir ? startSkillFilesSync({ dir: skillFilesDir, load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir }) : undefined;
+  activeSkillFilesSync = skillFilesSync;
   // Release checks (#322): read-only, off with updates.check false.
   const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
   // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
@@ -11477,6 +11958,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
+    skillFilesSync?.stop();
+    if (activeSkillFilesSync === skillFilesSync) activeSkillFilesSync = undefined;
   });
   queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the

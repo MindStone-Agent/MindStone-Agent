@@ -4,6 +4,8 @@ export type GatewayRun = {
   id: string;
   sessionKey: string;
   agentId: string;
+  /** The agent store the run is in (#391): "default", or a User agent's id (agentStoreKey). */
+  storeKey: string;
   status: GatewayRunStatus;
   startedAt: string;
   updatedAt: string;
@@ -15,6 +17,8 @@ export type StartGatewayRunInput = {
   id?: string;
   sessionKey: string;
   agentId: string;
+  /** The agent store (agentStoreKey); absent: the default store. */
+  storeKey?: string;
   metadata?: Record<string, unknown>;
 };
 
@@ -35,6 +39,7 @@ export class GatewayRunManager {
       id: input.id ?? createRunId(),
       sessionKey: input.sessionKey,
       agentId: input.agentId,
+      storeKey: input.storeKey ?? "default",
       status: "running",
       startedAt: now,
       updatedAt: now,
@@ -49,8 +54,9 @@ export class GatewayRunManager {
     return this.#runs.get(runId);
   }
 
-  listActive(sessionKey?: string): GatewayRun[] {
-    return [...this.#runs.values()].filter((run) => run.status === "running" && (!sessionKey || run.sessionKey === sessionKey));
+  /** Running runs, of one session (and, given, one agent store) or all of them. */
+  listActive(sessionKey?: string, storeKey?: string): GatewayRun[] {
+    return [...this.#runs.values()].filter((run) => run.status === "running" && (!sessionKey || run.sessionKey === sessionKey) && (storeKey === undefined || run.storeKey === storeKey));
   }
 
   complete(runId: string): GatewayRun | undefined {
@@ -71,8 +77,9 @@ export class GatewayRunManager {
     return { aborted: true, run };
   }
 
-  abortSession(sessionKey: string): AbortGatewayRunResult[] {
-    const activeRuns = this.listActive(sessionKey);
+  /** Stops the session's running runs in one agent store (#391): a session key in another store is another session. */
+  abortSession(sessionKey: string, storeKey = "default"): AbortGatewayRunResult[] {
+    const activeRuns = this.listActive(sessionKey, storeKey);
     if (activeRuns.length === 0) return [{ aborted: false, reason: "not_found" }];
     return activeRuns.map((run) => this.abort(run.id));
   }

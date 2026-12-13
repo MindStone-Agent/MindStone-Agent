@@ -24,13 +24,14 @@ ENV PI_CODING_AGENT_DIR=/home/node/.pi/agent \
     PI_SKIP_VERSION_CHECK=1 \
     PI_OFFLINE=1
 
-# .mindstone-sandbox holds the sandbox's token (#218), and .mindstone-egress the sandbox's egress
-# allow-list (#220); the stack mounts a volume on each, which takes this folder's owner (node, uid 1000,
-# the sandbox's and the egress proxy's uid too) on first use.
-RUN mkdir -p /home/node/.pi/agent /home/node/.pi-sessions /home/node/.mindstone-agent /home/node/.mindstone-sandbox /home/node/.mindstone-egress \
-  && chown -R node:node /workspace/MindStone-Agent /home/node/.pi /home/node/.pi-sessions /home/node/.mindstone-agent /home/node/.mindstone-sandbox /home/node/.mindstone-egress \
+# .mindstone-sandbox holds the sandbox's token (#218), .mindstone-egress the sandbox's egress
+# allow-list (#220), and .mindstone-skill-files installed skills' files for the sandbox (#403); the stack
+# mounts a volume on each, which takes this folder's owner (node, uid 1000, the sandbox's and the egress
+# proxy's uid too) on first use.
+RUN mkdir -p /home/node/.pi/agent /home/node/.pi-sessions /home/node/.mindstone-agent /home/node/.mindstone-sandbox /home/node/.mindstone-egress /home/node/.mindstone-skill-files \
+  && chown -R node:node /workspace/MindStone-Agent /home/node/.pi /home/node/.pi-sessions /home/node/.mindstone-agent /home/node/.mindstone-sandbox /home/node/.mindstone-egress /home/node/.mindstone-skill-files \
   && chmod 700 /home/node/.mindstone-sandbox \
-  && chmod 755 /home/node/.mindstone-egress
+  && chmod 755 /home/node/.mindstone-egress /home/node/.mindstone-skill-files
 USER node
 
 RUN cd vendor/pi && npm install && npm run build

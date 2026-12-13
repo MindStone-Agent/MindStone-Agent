@@ -31,6 +31,8 @@ import {
   knowledgebaseRecallSettings,
   KnowledgebaseRecallProvider,
   knowledgebasesDirFromConfig,
+  userAgentKnowledgebasesDir,
+  isUserAgentStore,
   loadMindStoneKnowledgebase,
   logRecallUsage,
   maskDetectorHits,
@@ -66,7 +68,7 @@ export type KbSearchTurn = {
   config: MindStoneConfig | undefined;
   /** The turn's agent store (#391): its recall-usage log gets the search's line. Absent: the default store. */
   paths?: MindStoneRuntimePaths;
-  audience: "owner" | "non_owner" | "tenant";
+  audience: "owner" | "non_owner" | "tenant" | "agent_owner";
   /** The turn's recall scope (recallScope, else scope): hits are filtered by it as recall filters them. */
   scope?: Record<string, string>;
   /** The turn's components (resolveTurnComponents, or a delegated child's parent's). */
@@ -81,6 +83,8 @@ export type KbSearchTurn = {
 function turnRecall(turn: KbSearchTurn, embedder?: MemoryEmbeddingProvider) {
   return discoverKnowledgebaseRecall({
     config: turn.config,
+    // A User agent's turn reads only its own Documents knowledge base (#530); the store decides that.
+    ...(isUserAgentStore(turn.paths) ? { paths: turn.paths } : {}),
     only: turn.components.globalKnowledgebases,
     step: turn.components.stepKnowledgebases,
     private: turn.components.privateKnowledgebases,
@@ -99,7 +103,7 @@ function knowledgebasesOf(documents: Array<{ metadata?: Record<string, unknown> 
     const personaId = typeof document.metadata?.personaId === "string" ? document.metadata.personaId : undefined;
     const key = `${personaId ?? ""}:${id}`;
     if (seen.has(key)) continue;
-    const dir = personaId ? turn.components.privateKnowledgebases?.dir : knowledgebasesDirFromConfig(turn.config);
+    const dir = personaId ? turn.components.privateKnowledgebases?.dir : isUserAgentStore(turn.paths) ? userAgentKnowledgebasesDir(turn.paths!) : knowledgebasesDirFromConfig(turn.config);
     const loaded = dir ? loadMindStoneKnowledgebase(dir, id) : undefined;
     const kb = loaded?.ok ? loaded.kb : undefined;
     seen.set(key, { id, ...(personaId ? { personaId } : {}), name: kb?.name ?? id, ...(kb?.description ? { description: kb.description } : {}) });
@@ -155,7 +159,8 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
   // A no-extensions install gets no tools the gateway adds, as with the memory tools.
   if (config?.routing?.pi?.noExtensions) return [];
   // The audiences KB recall serves (index.ts memoryRecall.enabled): never a non-owner's turn.
-  if (turn.audience !== "owner" && turn.audience !== "tenant") return [];
+  // A User agent's own turn too (#391), on its own Documents knowledge base only (turnRecall).
+  if (turn.audience !== "owner" && turn.audience !== "tenant" && turn.audience !== "agent_owner") return [];
   const offered = turnRecall(turn);
   // Nothing to search: no tool (knowledgebases.recall.enabled false, no indexed KB, a persona that failed to load).
   if (offered.documents.length === 0) return [];

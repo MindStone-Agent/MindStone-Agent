@@ -4,6 +4,7 @@ import type { MindStoneConfig } from "../config/types.js";
 import { memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "../memory/embedding.js";
 import type { MemoryDocument } from "../memory/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
 import type {
   MindStoneKbIndex,
   MindStoneKbIndexEntry,
@@ -1001,6 +1002,14 @@ export function discoverKnowledgebaseRecallDocuments(options: KnowledgebaseRecal
   return discoverKnowledgebaseRecall(options).documents;
 }
 
+/** The one knowledge base a User agent's turn reads (#530): its own Documents KB (SHARED_DOCUMENTS_KB in shared.ts). */
+export const USER_AGENT_DOCUMENTS_KB_ID = "documents";
+
+/** The folder a User agent's own knowledge bases are in: `<dataDir>/agents/<id>/knowledgebases` (documentsKbRoot). */
+export function userAgentKnowledgebasesDir(paths: MindStoneRuntimePaths): string {
+  return join(agentDataDir(paths), "knowledgebases");
+}
+
 /** The recall documents, plus each one's entry vectors where the KB has usable ones (#125 §5). */
 export function discoverKnowledgebaseRecall(options: KnowledgebaseRecallOptions = {}): KnowledgebaseRecall {
   const loaders: VectorLoader[] = [];
@@ -1016,6 +1025,20 @@ export function discoverKnowledgebaseRecall(options: KnowledgebaseRecallOptions 
     },
   };
   if (options.config?.knowledgebases?.recall?.enabled === false) return recall;
+  // A User agent's turn (#391, #530): only that agent's own Documents knowledge base, never the install's knowledge
+  // bases (the install's Documents KB included) or a persona's private ones. Links in it are left out.
+  if (isUserAgentStore(options.paths)) {
+    knowledgebaseRecallDocuments(recall, loaders, userAgentKnowledgebasesDir(options.paths!), {
+      only: [USER_AGENT_DOCUMENTS_KB_ID],
+      embedder: options.embedder,
+      noLinks: true,
+      idPrefix: "kb:",
+      label: "Knowledgebase",
+      titleTag: "KB",
+      searchCommand: "kb_search",
+    });
+    return recall;
+  }
   knowledgebaseRecallDocuments(recall, loaders, knowledgebasesDirFromConfig(options.config, options.paths), {
     only: options.only,
     step: options.step,
