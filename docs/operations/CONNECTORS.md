@@ -75,8 +75,10 @@ redirect the request refused and an invalid URL too, and retrying those every
 counts, and the TLS certificate codes above are a configuration verdict. That
 includes `CERT_HAS_EXPIRED` and `CERT_NOT_YET_VALID`, which are read the same
 way on purpose: another attempt meets the same certificate, and a "not yet
-valid" one usually means the gateway host's own clock is wrong, which is worth
-seeing in the status rather than hiding behind a retry loop. Slack
+valid" one usually means the gateway host's own clock is wrong (a host with no
+real-time clock, before NTP syncs), which is worth seeing in the status rather
+than hiding behind a retry loop. Such a start is not retried: restart the
+gateway once the clock is right. Slack
 and Discord start over a WebSocket rather than HTTP, so there is no status to
 read: their socket helper throws `ConnectorTransientError`, which is retried.
 That matters because their REST calls can answer (the token is good) while the
