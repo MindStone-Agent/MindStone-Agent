@@ -297,6 +297,7 @@ console.log("U2 ok");
 
 # --- U3 (P3). The readers, the doctor lines, the reserved prefix ---
 npx tsx -e '
+import { generateKeyPairSync } from "node:crypto";
 import { cpSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 (async () => {
@@ -347,10 +348,13 @@ if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; }), "config
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; c.multiUser = { enabled: true }; }), "config.agentIds.reserved") !== "fail") F("a ua- key with multiUser on does not fail");
 if (sev(doctorFor((c) => { c.routing = { ...c.routing, defaultAgentId: "ua-x1" }; }), "config.agentIds.reserved") !== "warn") F("a ua- default agent id with multiUser off is not a warning");
 // The test-only switch is gone (#391, second slice): setting its old variable adds no doctor line. With User agents on, the
-// doctor warns that the forwarded user is not signed yet (#394).
+// doctor says whether the user a request names can be verified (#394): it passes only with a usable Console public key.
 if (doctorFor(undefined, { MINDSTONE_TEST_USER_AGENT_TURNS: "1" }).line("multiUser.testTurns")) F("the doctor still has a line for the removed test switch");
-if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identityUnsigned") !== "warn") F("on: no warning that the forwarded user is not signed");
-if (doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a warning about the forwarded user");
+const consoleKey = "ed25519:" + generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [consoleKey] } }; }), "multiUser.identity") !== "pass") F("on with a Console key: the user a request names is not reported verified");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identity") !== "fail") F("on with no Console key: the doctor does not fail saying the user cannot be verified");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [] } }; }), "multiUser.identity") !== "fail") F("on with an empty key list: the doctor does not fail saying the user cannot be verified");
+if (doctorFor(undefined).line("multiUser.identity") || doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a line about the forwarded user");
 
 // F3: a new ua- key is refused; one already there never blocks a save.
 const withKey = { agents: { default: {}, "ua-new": {} } };
@@ -645,7 +649,10 @@ if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fai
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G3 "the gateway did not start"
-grep -q "the user a request is for isn't signed yet" "${LOG_DIR}/gateway-g3.log" || fail G3 "the gateway did not warn that Users' agents trust unsigned identity"
+# Signed identity is enforced with the Console's key (#394): the start log says so, and has no line saying the user
+# can't be verified.
+grep -q "\[identity\] Console identity is enforced with 1 key(s)" "${LOG_DIR}/gateway-g3.log" || fail G3 "the start log does not say signed identity is enforced with the Console's key"
+if grep -q "can't be verified" "${LOG_DIR}/gateway-g3.log"; then fail G3 "the start log says the user a request names can't be verified, with the Console's key configured"; fi
 BASE="${BASE}" node --input-type=module <<'JS' || fail G3 "a User agent turn (see above)"
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";

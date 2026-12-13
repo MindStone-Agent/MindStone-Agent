@@ -396,7 +396,7 @@ and `knowledgebases.dir` settings apply to the default store only. Earlier draft
 and Pi sessions under their own override folders; one root is one place to confine and check, a
 smaller surface for the isolation tests. The cost: an install that keeps transcripts or Pi
 sessions on a separate volume through those settings gets a User agent's under `<dataDir>`
-(a known limit until #394).
+(a known limit).
 
 **The default store.** `default`, every configured agent and any id without the `ua-` prefix keep
 today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `^ua-[a-z0-9]+$`,

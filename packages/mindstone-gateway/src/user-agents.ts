@@ -2,10 +2,10 @@
  * Users' agents at turn time (#391, MULTI_USER_AGENTS_DESIGN.md §4.1 rows 1-3, §5.3): who is asking, whether they own
  * the agent they name, the session a User agent's conversation is kept in, and what such a turn may use.
  *
- * - The caller comes from what the gateway already reads: the Console's forwarded user id and role, or no role header
- *   at all (the install's own client: the CLI, a script, REST, RPC, App Engine). Those headers aren't signed yet: any
- *   holder of the service token can name any user (#394). Users' agents stay behind `multiUser.enabled`, which is not
- *   released before that.
+ * - The caller comes from the identity the gateway's check recorded (#394, identity-signature.ts): the user id and role
+ *   the Console signed, or no identity at all (the install's own client: the CLI, a script, REST, RPC, App Engine).
+ *   With `multiUser.enabled` on, signed identity is enforced, so a request that names a user without a valid signature
+ *   is refused before a User agent is looked up.
  * - Ownership is by owner key (`console:<user part>`), never by role: an Admin who owns a User agent reaches it, and no
  *   one reaches someone else's. The install caller owns none.
  */

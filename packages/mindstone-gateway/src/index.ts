@@ -11929,8 +11929,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
-  if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on (with
+  // no usable key, logConsoleIdentityAtStart says so above). Said only if Users' agents are on and enforcement is off.
+  {
+    const startConfig = loadGatewayConfig().config;
+    if (multiUserEnabled(startConfig) && !consoleIdentityEnforced(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but signed identity isn't enforced, so the user a request names can't be verified. Configure the Console's public key (gateway.consoleIdentity.publicKeys) on the gateway host, or turn multiUser.enabled off. See the doctor.");
+  }
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

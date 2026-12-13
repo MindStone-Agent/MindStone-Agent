@@ -322,9 +322,15 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
       );
     }
-    // Who a request is for is read from headers the Console forwards, and they aren't signed yet (#394): any holder of
-    // the service token can name any user. Users' agents must not be released before that is fixed.
-    if (on) check(checks, "warn", "multiUser.identityUnsigned", "Users' agents are on, but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+    // Who a request is for (#394): with Users' agents on, signed identity is enforced, and the user a request names is
+    // the one the Console signed. That holds only with a usable Console public key; without one it can't be verified.
+    if (on) {
+      if (consoleIdentityEnforced(config) && !consoleIdentityLockedOut(config)) {
+        check(checks, "pass", "multiUser.identity", "Users' agents are on, and the user a request names is verified: a Console request that names a user needs a valid signature");
+      } else {
+        check(checks, "fail", "multiUser.identity", "Users' agents are on, but the user a request names can't be verified: there is no usable Console public key (gateway.consoleIdentity.publicKeys). Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off");
+      }
+    }
     const marker = readMultiUserMigrationMarker(paths.dataDir);
     if (marker.state === "bad") check(checks, "fail", "multiUser.migration", "The multi-user migration marker can't be read", `${multiUserMigrationMarkerPath(paths.dataDir)}: ${marker.reason}`);
     else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");
