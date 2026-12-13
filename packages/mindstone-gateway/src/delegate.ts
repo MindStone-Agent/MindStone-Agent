@@ -23,7 +23,7 @@ const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_MAX_PER_TURN = 8;
 const DEFAULT_TIMEOUT_SECONDS = 300;
 
-export type DelegateAudience = "owner" | "non_owner" | "tenant";
+export type DelegateAudience = "owner" | "non_owner" | "tenant" | "agent_owner";
 export type DelegationLimits = { maxConcurrent: number; maxPerTurn: number; timeoutMs: number };
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; details?: Record<string, unknown> };

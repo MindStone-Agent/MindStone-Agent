@@ -70,6 +70,8 @@ export function todoTurnAllowed(turn: Pick<TodoTurn, "config" | "mode" | "audien
   if (turn.config?.routing?.pi?.noExtensions === true) return false;
   if (turn.scope !== undefined) return false;
   if (turn.delegateChild) return false;
+  // A User agent's own owner (#391, design §5.3): on whenever the tool is, whatever tools.todo.audiences lists.
+  if (turn.audience === "agent_owner") return true;
   return (settings.audiences as readonly string[]).includes(turn.audience);
 }
 

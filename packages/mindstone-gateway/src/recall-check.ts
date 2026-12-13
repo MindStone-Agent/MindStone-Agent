@@ -51,7 +51,8 @@ export function recallCheckForTurn(
   input: { config: MindStoneConfig | undefined; audience: string; delegateChild: boolean },
   deps: { gate: RecallCheckGate; budgetMs?: number; now?: () => number },
 ): MemoryRecallCheck | undefined {
-  if (input.audience !== "owner" || input.delegateChild) return undefined;
+  // The owner's own turn, or a User agent's own owner on its own store (#391).
+  if ((input.audience !== "owner" && input.audience !== "agent_owner") || input.delegateChild) return undefined;
   const settings = recallCheckSettings(input.config);
   // The framing's own Definition (memory.recallCheck.framing; "direct" by default).
   const definition = RECALL_RELEVANCE_DEFINITIONS[recallCheckFraming(input.config)];
