@@ -63,6 +63,10 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "FAIL $1: $2" >&2; exit 1; }
+# SMOKE_CONTINUE=1 (base-vs-new runs): a failed phase is counted and the run goes on; it still exits 1 at the end, with
+# the number of failed groups (each gateway-phase group counts, from the count gateway.mjs leaves).
+continue_failed=0
+continue_fail() { echo "$1" >&2; continue_failed=$((continue_failed + ${2:-1})); }
 
 RAND="$(node -e 'console.log(require("node:crypto").randomBytes(12).toString("hex"))')"
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
@@ -342,7 +346,7 @@ const withDefault = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "
 if (withDefault.status === 409) F("UA10", "control: a version 1 agent with routing.defaultModel set was refused");
 console.log("UA10 ok");
 TS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then npx tsx "${UNIT_DIR}/units.mts" || echo "FAIL UA: the units did not all pass (see above)" >&2; else npx tsx "${UNIT_DIR}/units.mts" || fail UA "units (see above)"; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then npx tsx "${UNIT_DIR}/units.mts" || continue_fail "FAIL UA: the units did not all pass (see above)"; else npx tsx "${UNIT_DIR}/units.mts" || fail UA "units (see above)"; fi
 
 # --- Gateway phase: pi-session on a local model stub, Users' agents on ---
 # Signed identity (#394): with Users' agents on, the gateway enforces it. The gateway gets the public key of a test
@@ -458,7 +462,7 @@ start_gateway GU1
 
 cat >"${UNIT_DIR}/gateway.mjs" <<'JS'
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { signFor } from "./identity.mjs";
@@ -753,10 +757,13 @@ if (logs.status !== 200 || !JSON.parse(logs.text).available) F("GU8", `control: 
 for (const mark of ["4417-ZEBRA", "BIKE-7731", "locker code", "PROPOSE-MARK"]) if (logs.text.includes(mark)) F("GU8", `the gateway log holds User message text (${mark})`);
 console.log("GU8 ok");
 });
-if (failedGroups) process.exit(1);
+if (failedGroups) {
+  writeFileSync(join(process.env.UNIT_DIR, "gateway-failed-groups"), String(failedGroups));
+  process.exit(1);
+}
 
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/gateway.mjs" || echo "FAIL GU: some groups failed (see above)" >&2; else node "${UNIT_DIR}/gateway.mjs" || fail GU "the gateway phase (see above)"; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/gateway.mjs" || continue_fail "FAIL GU: some groups failed (see above)" "$(cat "${UNIT_DIR}/gateway-failed-groups" 2>/dev/null || echo 1)"; else node "${UNIT_DIR}/gateway.mjs" || fail GU "the gateway phase (see above)"; fi
 
 # GU10: the turn itself gives a User agent's turn its own empty lists. Called directly with tools allowed (no entry
 # point does this for a User agent today), an installed skill still never reaches the turn's prompt; the Admin's
@@ -791,7 +798,7 @@ for (const [label, agentId, caller, audience, sessionKey, probe] of [
 console.log("GU10 ok");
 process.exit(0);
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/components.mjs" || echo "FAIL GU10: (see above)" >&2; else node "${UNIT_DIR}/components.mjs" || fail GU10 "turn components (see above)"; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/components.mjs" || continue_fail "FAIL GU10: (see above)"; else node "${UNIT_DIR}/components.mjs" || fail GU10 "turn components (see above)"; fi
 
 # GU11: the turn checks a User agent's model itself, as well as the two entry points: called directly, an agent whose
 # model Pi doesn't know is answered readably, and no model is asked (Pi would run another one).
@@ -818,7 +825,7 @@ for (const [agentId, probe] of [["ua-m1", "GU11-MISSING-PROBE"], ["ua-a2", "GU11
 console.log("GU11 ok");
 process.exit(0);
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/model.mjs" || echo "FAIL GU11: (see above)" >&2; else node "${UNIT_DIR}/model.mjs" || fail GU11 "the model check in the turn (see above)"; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/model.mjs" || continue_fail "FAIL GU11: (see above)"; else node "${UNIT_DIR}/model.mjs" || fail GU11 "the model check in the turn (see above)"; fi
 
 # GU12: data classification still decides a User agent's turn. The agent's model is fixed, except where a
 # classification route sends restricted content to its configured model: a turn holding a card number (Confidential,
@@ -854,7 +861,7 @@ if (record?.model !== "stub/chat") F(`the route changed the agent's model: ${rec
 console.log("GU12 ok");
 process.exit(0);
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/classified.mjs" || echo "FAIL GU12: (see above)" >&2; else node "${UNIT_DIR}/classified.mjs" || fail GU12 "a classification route on a User agent's turn (see above)"; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/classified.mjs" || continue_fail "FAIL GU12: (see above)"; else node "${UNIT_DIR}/classified.mjs" || fail GU12 "a classification route on a User agent's turn (see above)"; fi
 
 # --- GU9: no model to run on (a version 1 record, no routing.defaultModel) ---
 kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
@@ -887,7 +894,7 @@ if (chats() !== before) F("an agent with no model ran on a model");
 if (existsSync(join(process.env.DATA, "agents", "ua-n1", "transcripts"))) F("an agent with no model stored a message");
 console.log("GU9 ok");
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || echo "FAIL GU9: (see above)" >&2; else node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || continue_fail "FAIL GU9: (see above)"; else node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"; fi
 
 # --- GU13: an unconfigured install (no routing mode, #561), Users' agents on ---
 # The order in the turn: the ownership 404s, then setup-incomplete, then the model lock. Someone who doesn't own the agent
@@ -1000,7 +1007,7 @@ if (chats() !== stubBefore) F(`the model stub was asked on an unconfigured insta
 console.log("GU13 ok");
 process.exit(0);
 JS
-if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/unconfigured.mjs" || echo "FAIL GU13: (see above)" >&2; echo "User agents smoke test finished (SMOKE_CONTINUE: every FAIL line above is a failed group)."; exit 0; fi
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/unconfigured.mjs" || continue_fail "FAIL GU13: (see above)"; if [[ "${continue_failed}" -gt 0 ]]; then echo "User agents smoke test failed (SMOKE_CONTINUE): ${continue_failed} group(s) failed (named in the FAIL lines above)."; exit 1; fi; echo "User agents smoke test finished (SMOKE_CONTINUE): every group passed."; exit 0; fi
 node "${UNIT_DIR}/unconfigured.mjs" || fail GU13 "an unconfigured install (see above)"
 
 echo "User agents smoke test passed."
