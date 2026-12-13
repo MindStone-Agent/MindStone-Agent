@@ -11468,6 +11468,9 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
   connectorRejectReasons.delete(connectorId);
   let lastRejectWriteAt = 0;
   let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
+  // The routes this start registered: a start a stop cut off removes only these,
+  // never a route a later boot registered for the same connector.
+  const ownRoutes = new Set<{ connectorId: string; route: ConnectorHttpRoute }>();
   const ctx: ConnectorContext = {
     config: loadedConfig.config,
     channelConfig,
@@ -11484,6 +11487,7 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
       if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
       const entry = { connectorId, route };
       connectorHttpRoutes.set(route.path, entry);
+      ownRoutes.add(entry);
       return () => {
         if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
       };
@@ -11547,7 +11551,7 @@ async function startOneConnector(connectorId: string, loadedConfig: ReturnType<t
   // now: it is stopped, so registering it, starting its drain timer or writing
   // `running` here would hand a stopped gateway a live connector (#486 review).
   if (generation !== connectorStartGeneration) {
-    for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
+    for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
     await Promise.resolve(handle.stop()).catch(() => undefined);
     return false;
   }
