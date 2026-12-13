@@ -141,15 +141,17 @@ function isTlsConfigError(error: unknown): boolean {
  * A failed start's reason as an operator reads it (#486 review): a failed fetch
  * says only `fetch failed`, and the fact that matters (the refused connection,
  * the certificate, the DNS answer) is the cause's code and message. A cause that
- * is not an Error adds nothing, and the text is capped so a huge provider answer
- * can't fill the log or the status file.
+ * is not an Error adds nothing. The text comes back whole and uncapped: the
+ * caller redacts it first and caps what is left (#486 review), because redaction
+ * matches whole credentials and a cap applied first would keep the half of one
+ * that crossed the cut.
  */
 function describe(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
   if (!(cause instanceof Error)) return message;
   const code = (cause as { code?: unknown }).code;
-  return `${message}: ${typeof code === "string" ? `${code} ` : ""}${cause.message}`.slice(0, 300);
+  return `${message}: ${typeof code === "string" ? `${code} ` : ""}${cause.message}`;
 }
 
 /**

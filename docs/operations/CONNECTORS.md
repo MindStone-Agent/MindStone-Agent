@@ -111,6 +111,13 @@ retry never holds the process open. Every reason written to the log or the
 status file goes through `redactConnectorText`, so a provider echoing the
 credential back cannot store it.
 
+The log and the status file keep at most 300 characters of a reason, and
+redaction is applied before that cut, never after: `redactConnectorText`
+replaces whole credentials, so a cap applied first would keep whatever part of
+one happened to cross the cut. The text that is written is therefore the
+redacted text, capped, and nothing of a credential survives either the log line
+or `lastError`.
+
 A retry fires with nobody awaiting it, so it must not throw: a status write
 that fails there (a full or read-only runtime directory, hours into a retry
 loop) is reported on stderr as `connector <id>: could not record its status (…)`
@@ -127,10 +134,17 @@ effect): the connector's status becomes `stopped` and keeps no
 say) clears the retry as it writes, and a config edited on the gateway host is
 caught by the retry's own re-read when it fires, which compares the connector's
 section with the one the retry was armed with. Either way the status becomes
-`stopped` with
-`settings changed while a start retry was pending; they apply after the gateway restarts`
-in `lastError`, so a connector that was waiting does not come up with settings
-that were already replaced. The same holds for a retry that was already under
+`stopped`, so a connector that was waiting does not come up with settings that
+were already replaced, and `lastError` says which case it was:
+
+- a connector the current settings no longer configure, or that they disable,
+  reads `turned off while a start retry was waiting or under way`, and
+  promises no return;
+- a connector that is still configured and enabled, given other settings,
+  reads `settings changed while a start retry was waiting or under way; it
+  starts again when the gateway restarts with the new settings`.
+
+The same holds for a retry that was already under
 way: the timer's own re-read cannot cover an attempt that has fired and is
 awaiting the connector, so the attempt checks the settings again when its start
 returns and stands down the same way, `stopped` with that message and no

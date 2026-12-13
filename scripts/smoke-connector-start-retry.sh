@@ -11,7 +11,8 @@ set -euo pipefail
 #   (d) a retrying connector blocks neither /health nor another connector
 #   (e) a stop cancels a pending retry: after the gateway process stops, and (in
 #       a process that stays up) after the stop itself, past the retry's due time
-#   (f) a start error that quotes the credential is logged and stored redacted
+#   (f) a start error that quotes the credential is logged and stored redacted, and
+#       a credential that crosses the 300-character cap is redacted before the cap
 #   (g) doctor and `mindstone status` show a retrying connector as retrying, and
 #       the doctor does not put it in its troubled list
 #   (h) a status write that fails when a retry fires neither kills the gateway
@@ -20,7 +21,9 @@ set -euo pipefail
 #       one attempt, `state: error`, logged `not retried: config`
 #   (j) saving a setting while a retry is pending (turning the connector off
 #       through /admin/config, or a hand edit of the same section) stands the
-#       retry down and leaves the connector stopped
+#       retry down and leaves the connector stopped, saying it was turned off;
+#       a changed setting on a connector left enabled says it starts again at
+#       the next restart
 #   (k) a failed Slack or Discord start leaks no socket: the socket fires error
 #       then close, as a real one does, and nothing reconnects behind the
 #       gateway's back, so a gateway retry is the only session
@@ -631,6 +634,53 @@ stop_gateway
 TELEGRAM_SMOKE_TOKEN="stub-token"
 export TELEGRAM_SMOKE_TOKEN
 
+# --- 5c. (f) A reason is redacted before it is capped (#486 review) ---
+# The log and the status file keep the first 300 characters of a reason, and redaction
+# matches whole credentials: a cap applied first keeps whatever part of a credential
+# crossed the cut, so the reason has to be redacted first. Here the token starts at
+# character 290 of the reason and ten of its characters would survive a cap first.
+write_config telegram
+TELEGRAM_SMOKE_TOKEN="12345:CAP-SENTINEL-486-ABCDEFGH"
+export TELEGRAM_SMOKE_TOKEN
+rm -rf "$(status_file telegram)"
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" MINDSTONE_CONNECTOR_START_RETRY_MS=60000 npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { startConfiguredConnectors, stopConfiguredConnectors } from "./packages/mindstone-gateway/src/index.ts";
+
+const token = "12345:CAP-SENTINEL-486-ABCDEFGH";
+// `fetch failed: ENOTFOUND ` is exactly what describe() puts before the cause's
+// message, so the padding puts the credential at character 290 of the reason.
+const lead = "fetch failed: ENOTFOUND ".length;
+const causeMessage = `${'x'.repeat(290 - lead)}${token} and then some more text`;
+(globalThis as unknown as { fetch: unknown }).fetch = async () => {
+  throw new TypeError("fetch failed", { cause: Object.assign(new Error(causeMessage), { code: "ENOTFOUND" }) });
+};
+const log: string[] = [];
+const realWrite = process.stderr.write.bind(process.stderr);
+(process.stderr as unknown as { write: unknown }).write = (chunk: unknown, ...rest: unknown[]) => {
+  log.push(String(chunk));
+  return (realWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+};
+
+await startConfiguredConnectors();
+const statusText = readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/connectors/telegram/status.json`, "utf8");
+const status = JSON.parse(statusText) as Record<string, unknown>;
+await stopConfiguredConnectors();
+assert.equal(status.state, "retrying", `(f) a network failure should be retried: ${statusText}`);
+// A cap applied before redaction leaves roughly the first ten characters of the token here.
+for (let i = 0; i + 8 <= token.length; i += 1) {
+  const slice = token.slice(i, i + 8);
+  assert.ok(!statusText.includes(slice), `(f) the status kept ${JSON.stringify(slice)} of the token: ${statusText}`);
+  assert.ok(!log.join("").includes(slice), `(f) the log kept ${JSON.stringify(slice)} of the token: ${log.join("")}`);
+}
+assert.ok(statusText.includes("***"), `(f) the reason should keep the redacted token: ${statusText}`);
+assert.ok(String(status.lastError ?? "").length <= 300, `(f) the reason should still be capped: ${String(status.lastError ?? "").length} characters`);
+console.log("(f) the reason is redacted before it is capped");
+TS
+TELEGRAM_SMOKE_TOKEN="stub-token"
+export TELEGRAM_SMOKE_TOKEN
+
 # --- 6. (c) A 403 is a refusal too: one attempt, no retry ---
 write_config telegram
 rm -f "$(status_file telegram)"
@@ -796,8 +846,8 @@ PATCH_CODE="$(curl -s -o "${TEMP_LOGS}/j-patch.json" -w '%{http_code}' -X PATCH 
 test "${PATCH_CODE}" = "200" || { echo "(j) turning the connector off should be saved: HTTP ${PATCH_CODE} $(cut -c1-300 "${TEMP_LOGS}/j-patch.json")" >&2; exit 1; }
 grep -q '"channels.telegram.enabled"' "${TEMP_LOGS}/j-patch.json" || { echo "(j) the save should report the changed setting: $(cat "${TEMP_LOGS}/j-patch.json")" >&2; exit 1; }
 # The pending retry is gone, not merely harmless: the connector says it stopped, and why.
-wait_for_status_json telegram 's.state === "stopped" && typeof s.lastError === "string" && s.lastError.includes("settings changed")' || {
-  echo "(j) a saved setting should stand the pending retry down: $(cat "$(status_file telegram)")" >&2
+wait_for_status_json telegram 's.state === "stopped" && s.lastError === "turned off while a start retry was waiting or under way"' || {
+  echo "(j) a saved setting should stand the pending retry down and say the connector was turned off: $(cat "$(status_file telegram)")" >&2
   exit 1
 }
 calls_before="$(telegram_calls getMe)"
@@ -806,7 +856,7 @@ test "$(telegram_calls getMe)" = "${calls_before}" || { echo "(j) a retry ran af
 node -e '
   const status = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
   if (status.retryAttempt !== undefined || status.nextRetryAt !== undefined) { console.error("(j) a canceled retry left a retry to show", status); process.exit(1); }
-  if (!String(status.lastError ?? "").includes("restarts")) { console.error("(j) the status should say the settings apply after a restart", status); process.exit(1); }
+  if (String(status.lastError ?? "").includes("restarts")) { console.error("(j) a connector turned off should not say it starts again", status); process.exit(1); }
 ' "$(status_file telegram)"
 stop_gateway
 
@@ -826,11 +876,36 @@ node -e '
   config.channels.telegram.enabled = false;
   fs.writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
 '
-wait_for_status_json telegram 's.state === "stopped" && typeof s.lastError === "string" && s.lastError.includes("settings changed")' 200 || {
+wait_for_status_json telegram 's.state === "stopped" && s.lastError === "turned off while a start retry was waiting or under way"' 200 || {
   echo "(j) a retry should re-read the settings and stand down: $(cat "$(status_file telegram)")" >&2
   exit 1
 }
 test "$(telegram_calls getMe)" = "${calls_before}" || { echo "(j) a retry ran on settings the save had already replaced" >&2; exit 1; }
+stop_gateway
+
+# --- 10a3. (j) A changed setting on a connector left enabled says when it comes back ---
+# The two legs above end on a connector that is no longer enabled, and the status they
+# leave must not promise a return. This one keeps `enabled: true` and changes a setting:
+# the same stand-down has to say the connector starts again when the gateway restarts
+# with the new settings (#486 review).
+write_config telegram
+rm -rf "$(status_file telegram)"
+fail_telegram_starts 1000 503
+start_gateway gateway-j3.log MINDSTONE_CONNECTOR_START_RETRY_MS=1500
+wait_for_status_json telegram 's.state === "retrying"' || { echo "(j) telegram should be retrying before the setting changes" >&2; exit 1; }
+calls_before="$(telegram_calls getMe)"
+node -e '
+  const fs = require("node:fs");
+  const path = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+  const config = JSON.parse(fs.readFileSync(path, "utf8"));
+  config.channels.telegram.pollIntervalMs = 400;
+  fs.writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+'
+wait_for_status_json telegram 's.state === "stopped" && s.lastError === "settings changed while a start retry was waiting or under way; it starts again when the gateway restarts with the new settings"' 200 || {
+  echo "(j) a changed setting on an enabled connector should say it comes back after a restart: $(cat "$(status_file telegram)")" >&2
+  exit 1
+}
+test "$(telegram_calls getMe)" = "${calls_before}" || { echo "(j) a retry ran on settings that had already changed" >&2; exit 1; }
 stop_gateway
 
 # --- 10b. (e) The stop itself cancels the pending retry, not the process exit ---
@@ -1122,7 +1197,7 @@ test "${PATCH_CODE}" = "200" || { echo "(m) turning the connector off should be 
 # own check can stand it down.
 wait_for_status_json telegram 's.state === "retrying"' 20 || { echo "(m) the in-flight retry should not have changed the status yet: $(cat "$(status_file telegram)")" >&2; exit 1; }
 curl -s -X POST "${TELEGRAM_STUB_URL}/_test/release" -H 'Content-Type: application/json' -d '{}' >/dev/null
-wait_for_status_json telegram 's.state === "stopped" && typeof s.lastError === "string" && s.lastError.includes("settings changed")' || {
+wait_for_status_json telegram 's.state === "stopped" && s.lastError === "turned off while a start retry was waiting or under way"' || {
   echo "(m) an attempt in flight when the connector was turned off came up anyway: $(cat "$(status_file telegram)")" >&2
   cat "${GATEWAY_LOG}" >&2
   exit 1

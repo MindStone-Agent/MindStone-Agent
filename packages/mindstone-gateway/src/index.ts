@@ -11045,6 +11045,8 @@ function sendConnectorRouteResponse(res: ServerResponse, response: { status: num
  * Which connector serves an HTTP route on this gateway, or undefined (#486). A
  * start a stop or a later boot cut off takes down only its own routes, so the
  * smoke that checks that reads the path's owner here rather than binding a port.
+ *
+ * @internal Read by the start-retry smoke; not an extension point.
  */
 export function connectorHttpRouteOwner(path: string): string | undefined {
   return connectorHttpRoutes.get(path)?.connectorId;
@@ -11564,8 +11566,29 @@ let connectorStartGeneration = 0;
  */
 const connectorStartsInFlight = new Set<RunningConnector>();
 
-/** Said in the status of a connector whose pending retry a saved setting canceled (#486). */
-const CONNECTOR_RETRY_SETTINGS_CHANGED = "settings changed while a start retry was pending; they apply after the gateway restarts";
+/**
+ * Said in the status of a connector whose pending retry became a connector that is
+ * no longer configured or is turned off (#486 review).
+ */
+const CONNECTOR_RETRY_TURNED_OFF = "turned off while a start retry was waiting or under way";
+/**
+ * Said in the status of a connector whose pending retry met new settings while it
+ * stayed configured and enabled (#486 review): the settings apply at the next boot.
+ */
+const CONNECTOR_RETRY_SETTINGS_CHANGED =
+  "settings changed while a start retry was waiting or under way; it starts again when the gateway restarts with the new settings";
+
+/**
+ * Why a retry stood down (#486 review): a connector that is gone, turned off or
+ * disabled says so and names no return; one that is still configured and enabled
+ * but was given other settings says when it comes back.
+ */
+function connectorStartStandDownReason(connectorId: string): string {
+  const current = loadGatewayConfig();
+  const section = ((current.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  const stillOn = Boolean(section) && typeof section === "object" && (section as Record<string, unknown>).enabled !== false;
+  return stillOn ? CONNECTOR_RETRY_SETTINGS_CHANGED : CONNECTOR_RETRY_TURNED_OFF;
+}
 
 /** Cancel a connector's pending start retry, if it has one. */
 function forgetConnectorStartRetry(connectorId: string): void {
@@ -11598,7 +11621,7 @@ function recordConnectorRetryStopped(connectorId: string, lastError?: string): v
 function cancelConnectorStartRetryForSettings(connectorId: string): void {
   if (!connectorStartRetries.has(connectorId)) return;
   forgetConnectorStartRetry(connectorId);
-  recordConnectorRetryStopped(connectorId, CONNECTOR_RETRY_SETTINGS_CHANGED);
+  recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
 }
 
 /**
@@ -11643,7 +11666,7 @@ function scheduleConnectorStartRetry(connectorId: string, loadedConfig: ReturnTy
     // The settings may have changed while this retry waited: they apply at the
     // next boot, so the attempt is dropped rather than run with the old ones.
     if (!connectorStartRetryStillWanted(connectorId, loadedConfig)) {
-      recordConnectorRetryStopped(connectorId, CONNECTOR_RETRY_SETTINGS_CHANGED);
+      recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
       return;
     }
     // A retry runs outside every caller's await: a rejection here would be
@@ -11696,8 +11719,10 @@ async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnTy
     for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
     forgetConnectorStartRetry(connectorId);
     const failure = classifyConnectorStartFailure(error);
-    // Every reason an operator reads (the log and the status file) is redacted (#95).
-    const reason = redactConnectorText(connectorId, failure.reason);
+    // Every reason an operator reads (the log and the status file) is redacted (#95),
+    // and only then capped (#486 review): redaction matches whole credentials, so a
+    // cap applied first keeps the part of one that crossed the cut.
+    const reason = redactConnectorText(connectorId, failure.reason).slice(0, 300);
     if (!failure.retry) {
       // Said in the log too: a connector that does not start was only visible in its status file.
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: start failed (not retried: ${failure.label}): ${reason}\n`);
@@ -11706,7 +11731,7 @@ async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnTy
       recordConnectorStatus({
         connectorId,
         state: "error",
-        lastError: `${failure.reason} (not retried: ${failure.label})`,
+        lastError: `${reason} (not retried: ${failure.label})`,
         updatedAt: new Date().toISOString(),
       });
       return;
@@ -11719,7 +11744,7 @@ async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnTy
       state: "retrying",
       retryAttempt: attempt,
       nextRetryAt: new Date(Date.now() + waitMs).toISOString(),
-      lastError: failure.reason,
+      lastError: reason,
       updatedAt: new Date().toISOString(),
     });
     scheduleConnectorStartRetry(connectorId, loadedConfig, attempt, waitMs);
@@ -11867,7 +11892,7 @@ async function startOneConnector(
   if (isRetry && !connectorStartRetryStillWanted(connectorId, loadedConfig)) {
     for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
     await Promise.resolve(handle.stop()).catch(() => undefined);
-    recordConnectorRetryStopped(connectorId, CONNECTOR_RETRY_SETTINGS_CHANGED);
+    recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
     return false;
   }
   running.handle = handle;
