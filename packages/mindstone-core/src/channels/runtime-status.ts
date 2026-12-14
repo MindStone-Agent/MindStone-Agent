@@ -13,12 +13,16 @@ import { resolveConnectorSendPolicy, type ConnectorSendPolicy } from "./approval
  * CLI READ it from any process. Failures land here instead of crashing the
  * Gateway — that is the visibility contract.
  */
-export type ConnectorRuntimeState = "running" | "stopped" | "error" | "never_started";
+export type ConnectorRuntimeState = "running" | "stopped" | "error" | "never_started" | "retrying";
 
 export type ConnectorRuntimeStatusFile = {
   connectorId: string;
   state: ConnectorRuntimeState;
   lastError?: string;
+  /** State `retrying` (#486): the failed start attempts so far. */
+  retryAttempt?: number;
+  /** State `retrying` (#486): when the next start attempt runs (ISO time). */
+  nextRetryAt?: string;
   startedAt?: string;
   stoppedAt?: string;
   inboundCount?: number;

@@ -46,6 +46,169 @@ handler writes its error into `connectors/<id>/status.json` — the Gateway HTTP
 surface stays up regardless (smoke-proven: `/health` 200 with broken
 connectors configured; doctor reports `connectors.catalog` as a warn).
 
+### Start retries (#486)
+
+A connector that cannot start at boot used to stay down until the next
+restart, so a token request that failed while the network or the identity
+provider was briefly unreachable (seen with Microsoft Teams, Telegram and
+email) took the connector out until someone restarted the gateway. The
+start is now retried when the failure is transient, and only then
+(`packages/mindstone-gateway/src/connectors/start-retry.ts`):
+
+| Start failure | Verdict |
+| --- | --- |
+| Network error (`ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`, `ETIMEDOUT`, `ECONNRESET`, …, or a `fetch failed` whose cause is one), an abort or a timeout | retried |
+| A WebSocket the platform refused or never opened in time (Slack Socket Mode, the Discord gateway) | retried |
+| HTTP 5xx, 429, 408 | retried |
+| HTTP 401/403 and any other 4xx (`invalid_client`, bad token, forbidden) | **not** retried |
+| A TLS code this gateway won't accept (`CERT_*`, `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `ERR_TLS_*`, `ERR_SSL_*`) | **not** retried (`config`) |
+| A configuration problem (missing/unresolved secret, bad setting, refused host) | **not** retried |
+| Anything else | **not** retried |
+
+The verdict is read from facts the error carries (the status of the
+connector's typed `ConnectorHttpError`, its `ConnectorConfigError`, the code
+on a failed fetch's `cause`), never from the message text, so a provider
+wording its 401 as "timed out" is still not retried. A fetch `TypeError` is
+not by itself a network gap: undici throws it for a self-signed certificate, a
+redirect the request refused and an invalid URL too, and retrying those every
+5 minutes fixes nothing, so only a listed code (or a named abort/timeout)
+counts, and the TLS certificate codes above are a configuration verdict. That
+includes `CERT_HAS_EXPIRED` and `CERT_NOT_YET_VALID`, which are read the same
+way on purpose: another attempt meets the same certificate, and a "not yet
+valid" one usually means the gateway host's own clock is wrong (a host with no
+real-time clock, before NTP syncs), which is worth seeing in the status rather
+than hiding behind a retry loop. Such a start is not retried: restart the
+gateway once the clock is right. Slack
+and Discord start over a WebSocket rather than HTTP, so there is no status to
+read: their socket helper throws `ConnectorTransientError`, which is retried.
+That matters because their REST calls can answer (the token is good) while the
+gateway socket is briefly refused, and a start left `unclassified` would be the
+same "down until the next restart" this section is about. A failed socket
+start tears its socket down: it sets its `stopped` flag, clears the reconnect
+timer it armed and closes the socket, and the fail-timer branch (a socket that
+never opens) closes it before it throws. So a failed start leaves no reconnect
+loop to open a second session beside the gateway's retry. A provider that
+answers `200` but with no usable payload (no Socket
+Mode URL, no `/gateway/bot` URL, no `access_token`) is still not retried: the
+connection worked and the answer is the problem.
+
+Waits after the 1st, 2nd, 3rd and later failed attempts are 5 s, 15 s, 1 min,
+then every 5 min (the last wait repeats). While a connector waits, its status
+is `state: "retrying"` with `retryAttempt` and `nextRetryAt` (ISO) and the
+latest reason in `lastError`; when an attempt succeeds it becomes `running`
+and the log says `started after N failed attempt(s)`. `doctor` and
+`mindstone status` show a retrying connector as retrying (a warn/note with
+the next retry time), never as a failure. A failure that is not retried stays
+`state: "error"` with its reason and says no retry is coming, `… (not retried:
+config)`, so the status file alone tells the two apart. The reason also carries
+what a failed fetch only says on its cause: `fetch failed` alone names neither
+the code nor the certificate, so the status and the log read `fetch failed:
+DEPTH_ZERO_SELF_SIGNED_CERT self-signed certificate`.
+
+Nothing waits on a retry: the retry is a single unref'd timer, so the
+Gateway's start, `/health`, and every other connector come up at once, and a
+retry never holds the process open. Every reason written to the log or the
+status file goes through `redactConnectorText`, so a provider echoing the
+credential back cannot store it.
+
+The log and the status file keep at most 300 characters of a reason, and
+redaction is applied before that cut, never after: `redactConnectorText`
+replaces whole credentials, so a cap applied first would keep whatever part of
+one happened to cross the cut. The text that is written is therefore the
+redacted text, capped, and nothing of a credential survives either the log line
+or `lastError`.
+
+A retry fires with nobody awaiting it, so it must not throw: a status write
+that fails there (a full or read-only runtime directory, hours into a retry
+loop) is reported on stderr as `connector <id>: could not record its status (…)`
+and the retry is scheduled anyway, rather than becoming an unhandled rejection
+that would take down the whole gateway, or leaving the connector `retrying`
+with no timer, stuck until the next restart. The same write failing at boot
+doesn't make a connector that is already running look like a failed one.
+
+Pending retries are canceled by `stopConfiguredConnectors` (gateway
+shutdown, and so a restart, which is how a new setting or `enabled: false` takes
+effect): the connector's status becomes `stopped` and keeps no
+`retryAttempt`/`nextRetryAt`. Saving a setting cancels it too: an admin
+`PATCH /admin/config` that touches `channels.<id>` (turning the connector off,
+say) clears the retry as it writes, and a config edited on the gateway host is
+caught by the retry's own re-read when it fires, which compares the connector's
+section with the one the retry was armed with. Either way the status becomes
+`stopped`, so a connector that was waiting does not come up with settings that
+were already replaced, and `lastError` says which case it was:
+
+- a connector the current settings no longer configure, or that they disable,
+  reads `turned off while a start retry was waiting or under way`, and
+  promises no return;
+- a connector that is still configured and enabled, given other settings,
+  reads `settings changed while a start retry was waiting or under way; it
+  starts again when the gateway restarts with the new settings`.
+
+The same holds for a retry that was already under
+way: the timer's own re-read cannot cover an attempt that has fired and is
+awaiting the connector, so the attempt checks the settings again when its start
+returns and stands down the same way, `stopped` with that message and no
+session. Turning a connector off therefore takes effect for an attempt in
+flight, not only for one still waiting.
+
+A start is an await, so a stop can land while a connector is mid-start and has
+no handle to take down yet. The boot counts its generation into every attempt:
+the attempt checks it when the connector's own start returns, and on a stop (or
+another boot) since then it stops the handle it just got, takes down the
+routes it registered and returns without registering the connector, its drain
+timer or a `running` status. The stop writes `stopped` for each attempt under
+way, so a connector whose start the stop cut off neither stays `retrying` nor
+turns up `running` and polling behind a stopped gateway. A retry a previous
+boot armed is dropped the same way, by its own timer's generation check, so
+starting twice in one process leaves one session.
+
+Two more checks cover the start that got furthest, where a connector registers
+its HTTP route and then returns. The registration itself is refused once a stop
+or a new boot has happened (`connector <id>: start superseded by a stop or a new
+boot`), so a start cut off this way registers nothing: it cannot take
+`/api/messages` from the boot that owns it, which before this turned into
+`already served`, an unclassified failure the live boot never retried, leaving
+Teams up but unreachable. And the routes such a start takes down are only the
+ones it registered itself, so a path a later boot has claimed since stays
+served.
+
+Every connector that starts through
+`startConfiguredConnectors` (Telegram, Slack, Discord, email, calendar,
+Microsoft Teams, loopback, and any connector added later) gets this
+behavior; Synapse is the exception, since its own poll loop already
+reconnects.
+
+Back-off is checked by `npm run smoke:connector-start-retry` (stub Telegram and
+Teams: a 503/429/408 start failure comes up without a restart, a 401/403/
+`invalid_client` is tried exactly once, a retrying connector blocks nothing,
+a stop cancels the wait, doctor/status show retrying, and a status write that
+fails when a retry fires is reported without killing the gateway or stalling
+the loop). The same smoke
+runs Slack, Discord, email and calendar's own start paths in process, with
+`fetch` and `WebSocket` replaced, so the rule is checked where it is hardest
+(a refused socket, an OAuth token endpoint that fails, an `invalid_grant`)
+without binding a port; there a socket that fails fires `error` then `close`, as
+a real one does, and the leg checks that no second socket appears on its own and
+that exactly one is open after the retry. It also holds the stub's `getMe`
+across a stop (no poll after the stop, in one process, a restart included),
+checks that the stop cancels the timer it armed, that a retry armed by an
+earlier boot stands down, that saving `enabled: false` through `/admin/config`
+and a hand edit both leave the connector stopped with the settings reason, that
+a missing secret fails fast as `not retried: config`, and that the retry path's
+log line is redacted like the rest. The later legs check the cuts the first
+round missed: a retry already in flight when the connector is turned off comes
+up stopped and never polls; a Teams start a stop and start cut off registers
+nothing, so one session is live and `/api/messages` stays with the boot that
+owns it; a start whose route path comes from its settings takes down its own
+path only; a cut-off start that then fails leaves the live boot's status, timer
+and log alone; and a certificate failure carries its cause's code and `not
+retried` into both the status file and `mindstone doctor`. The schedule can be
+shortened for tests only, with `MINDSTONE_CONNECTOR_START_RETRY_MS`
+(comma-separated milliseconds, last entry repeating); the defaults above apply
+when it is unset, and so does anything that is not a list of whole
+milliseconds from 100 to 600000 (a fraction, `0`, a stray entry), since a
+value like that would otherwise retry about every millisecond or never.
+
 ## Loopback reference connector
 
 Transport is a local file spool — no network, no external service — so the
@@ -75,7 +238,10 @@ connector source metadata in the transcript → mock-routed reply in the outbox
 with `inReplyToMessageId` correlation), and failure visibility (no-impl and
 credential-unresolved connectors error in status/doctor while `/health` stays
 200). No live external-service claims — those are per-connector issues
-(#17–#22) with live legs in `LIVE_UAT_RUNBOOK.md`.
+(#17–#22) with live legs in `LIVE_UAT_RUNBOOK.md`. Start retries (#486) are
+smoke-tested non-live too (`npm run smoke:connector-start-retry`, 2026-12-12,
+stub Telegram and Teams, plus Slack, Discord, email and calendar's start
+paths in process): see *Start retries* above.
 
 ## Microsoft Teams (#32)
 

@@ -9,6 +9,7 @@ import {
   type MindStoneConfig,
 } from "@mindstone-agent/core";
 import { connectorEndpoint } from "./endpoints.js";
+import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
 
 /**
  * Telegram connector MVP (issue #17), built on the #16 framework: credential
@@ -53,7 +54,7 @@ function apiBase(ctx: ConnectorContext): string {
 }
 
 async function callTelegram<T>(ctx: ConnectorContext, method: string, body?: Record<string, unknown>): Promise<T> {
-  if (!ctx.credential) throw new Error("Telegram bot token is not resolved (configure tokenEnv or tokenFile)");
+  if (!ctx.credential) throw new ConnectorConfigError("Telegram bot token is not resolved (configure tokenEnv or tokenFile)");
   const response = await fetch(`${apiBase(ctx)}/bot${ctx.credential}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -61,7 +62,7 @@ async function callTelegram<T>(ctx: ConnectorContext, method: string, body?: Rec
   });
   const payload = (await response.json().catch(() => undefined)) as { ok?: boolean; result?: T; description?: string } | undefined;
   if (!response.ok || !payload?.ok) {
-    throw new Error(`Telegram ${method} failed: HTTP ${response.status}${payload?.description ? ` — ${payload.description}` : ""}`);
+    throw new ConnectorHttpError(response.status, `Telegram ${method} failed: HTTP ${response.status}${payload?.description ? ` — ${payload.description}` : ""}`);
   }
   return payload.result as T;
 }
