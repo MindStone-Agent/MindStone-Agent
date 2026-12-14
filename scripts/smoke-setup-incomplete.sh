@@ -129,8 +129,16 @@ expect_log_lines() {
     fi
   done
   # One line per answer (L_LOG_COUNT): each surface's lines equal its setup_incomplete events in the transcripts.
+  # A helper that fails, or finds nothing where answers were logged, fails the check: it never skips it.
   local counts surf events lines
-  counts="$(node scripts/smoke-setup-incomplete-log-counts.mjs "${TEMP_RUNTIME}" "${TEMP_RUNTIME}/gateway.log")"
+  if ! counts="$(node scripts/smoke-setup-incomplete-log-counts.mjs "${TEMP_RUNTIME}" "${TEMP_RUNTIME}/gateway.log")"; then
+    echo "FAIL[L_LOG_COUNT]: ${label}: the log-count helper failed, so the line counts were not checked" >&2
+    failed=1
+    counts=""
+  elif [[ "${want}" == present && -z "${counts}" ]]; then
+    echo "FAIL[L_LOG_COUNT]: ${label}: the log-count helper found no setup_incomplete events and no lines" >&2
+    failed=1
+  fi
   while IFS=$'\t' read -r surf events lines; do
     [[ -n "${surf}" ]] || continue
     if [[ "${SHOW_ONLY}" == 1 ]]; then
