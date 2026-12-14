@@ -108,6 +108,29 @@ run_doctor() { # run_doctor <unconfigured|configured> <expected count>
   expect_run "doctor ${1}" "$2" PHASE=doctor MODE="$1" DOCTOR_OUT="${TEMP_RUNTIME}/doctor.out" DOCTOR_RC="${rc}"
 }
 
+# expect_log_lines <label> <present|absent>: the gateway's log line for a chat answered with the setup line (#593),
+# one per surface the checks drive, or none on a configured install. The line names the surface, never the user.
+LOGGED_SURFACES=(openai-chat-completions openai-responses gateway-rpc gateway-rest gateway-app-engine)
+expect_log_lines() {
+  local label="$1" want="$2" surface found
+  for surface in "${LOGGED_SURFACES[@]}"; do
+    found="$(grep -c "\[mindstone\] setup_incomplete: a ${surface} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log" || true)"
+    if [[ "${SHOW_ONLY}" == 1 ]]; then
+      echo "OBSERVED log ${label}: ${surface}: ${found} line(s)" | tee -a "${LOG}"
+    elif [[ "${want}" == present && "${found}" -lt 1 ]]; then
+      echo "SMOKE FAILED: ${label}: the gateway logged no setup_incomplete line for ${surface}" >&2
+      failed=1
+    elif [[ "${want}" == absent && "${found}" -ne 0 ]]; then
+      echo "SMOKE FAILED: ${label}: a configured install logged a setup_incomplete line for ${surface}" >&2
+      failed=1
+    fi
+  done
+  if [[ "${SHOW_ONLY}" != 1 && "${want}" == present ]] && grep "setup_incomplete: a " "${TEMP_RUNTIME}/gateway.log" | grep -qE "u-admin|u-user|hello"; then
+    echo "SMOKE FAILED: ${label}: a setup_incomplete log line named a user or the message" >&2
+    failed=1
+  fi
+}
+
 if [[ "${SHOW_ONLY}" != 1 ]]; then
   expect_run "detection, texts, status and memory" 15 PHASE=unit
 fi
@@ -118,6 +141,7 @@ for mode in placeholder unset; do
   start_gateway
   expect_run "unconfigured (${mode})" 22 PHASE=unconfigured
   stop_gateway
+  expect_log_lines "unconfigured (${mode})" present
   run_doctor unconfigured 3
   # The state each phase starts from: a fresh runtime, so one phase's transcript is not the next's.
   rm -rf "${TEMP_RUNTIME}/mindstone/sessions" "${TEMP_RUNTIME}/mindstone/transcripts" 2>/dev/null || true
@@ -136,6 +160,7 @@ if [[ "${SHOW_ONLY}" != 1 ]]; then
   start_gateway
   expect_run "configured (mock)" 8 PHASE=configured
   stop_gateway
+  expect_log_lines "configured (mock)" absent
   run_doctor configured 1
 fi
 
