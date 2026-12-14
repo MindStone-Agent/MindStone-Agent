@@ -130,7 +130,7 @@ CALL="${NAME_ONLY}${CHECK_CALL}"
 LOCALS=$'  local name="$1" here="${INSTALL_DIR}" errfile listed line dir resolved why rc=0\n'
 PORTS_DONE=$'  local profiles ollama_url\n'
 MAKE_DIR=$'  make_install_dir\n'
-UP=$'  dc up -d --build --remove-orphans\n'
+UP=$'  dc up -d --remove-orphans\n'
 PS_CALL=$'        # The name compose will use is this folder\'s, or the run stops here (#483).\n        Assert-ProjectOwner $S.Project\n'
 PS_VALIDATE=$'        if ($S.Project -cnotmatch \'\\A[a-z0-9][a-z0-9_-]*\\z\') { Exit-Install \'MINDSTONE_PROJECT must be lowercase letters, digits, - and _.\' }\n'
 PS_PIN=$'        foreach ($gitRef in @($agentGitRef, $consoleGitRef)) {\n'
