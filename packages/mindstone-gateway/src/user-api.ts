@@ -107,7 +107,9 @@ export async function userModelChoices(
 ): Promise<{ ok: true; models: string[] } | { ok: false; code: "no_models" | "model_list_invalid"; error: string }> {
   if (allowlist.kind === "invalid") return { ok: false, code: "model_list_invalid", error: MODEL_LIST_INVALID_TEXT };
   const fallback = config?.routing?.defaultModel;
-  const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback && !isAgentModelAlias(fallback, config) ? [fallback] : [];
+  // Never an agent alias (mindstone/<agent>), from the list or as the default: it names an agent, not a model, and a
+  // turn reads it as "this agent's model" (core's resolveAgentModelId), which a User agent's fixed model can't be.
+  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !isAgentModelAlias(model, config));
   const models: string[] = [];
   // Only a model an agent's record can keep (provider/model), and that the install can run.
   for (const model of candidates) if (isRecordModelId(model) && (await available(model))) models.push(model);

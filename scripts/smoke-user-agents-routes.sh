@@ -18,7 +18,8 @@ set -euo pipefail
 #   everywhere else, the /user routes included. A request with no identity headers is the install caller.
 #   GR0 the /user routes need a signed identity: unsigned headers (a User's and an Admin's) on every route get 401
 #       identity_signature_required and never an agent, with nothing changed; a header changed after signing gets 401
-#       identity_signature_invalid; a chat-scope signature gets 403 identity_signature_scope
+#       identity_signature_invalid and a chat-scope signature gets 403 identity_signature_scope, each on every route,
+#       as a User and as an Admin
 #   GR1 two Users: create, list, rename, purpose, Ranked Recall, delete; files and modes on disk; each sees only their
 #       own; a created agent answers its owner only; the default store is unchanged by all of it
 #   GR2 refusals: each code, readable; another User's id, an unknown, a removed and a malformed id get the same 404
@@ -26,7 +27,8 @@ set -euo pipefail
 #       the routes and on a turn; the routes off, without the admin credential, and without a user (the install caller)
 #   GR3 the cap: 5 and the readable refusal; ten creates at once make 5; multiUser.maxAgentsPerUser; the index lock held
 #   GR4 the model: only the allowed choice offered; another refused; fixed after creation (the route and the turn);
-#       with the install's list (routing.availableModels), a model outside it refused and one in it accepted;
+#       with the install's list (routing.availableModels), a model outside it refused (another case or a padded id
+#       included: compared exactly) and one in it accepted; an agent alias is never offered (UR3);
 #       no routing.defaultModel and no list refuses creation readably
 #   GR5 links: an index.json link and an agents folder link refuse creation, with nothing written through them
 #   GR6 removing an agent while it answers is refused; afterwards its folder and record are gone and its id is a 404
@@ -229,6 +231,11 @@ console.log("UR2 ok");
   if (!/routing\.defaultModel/.test(api.NO_MODELS_TEXT) || !/administrator/.test(api.NO_MODELS_TEXT)) F("UR3", "the no-models text does not tell the Admin what to set");
   const listed = await api.userModelChoices(cfg, { kind: "list", ids: new Set(["stub/a", "stub/b"]) }, async (m: string) => m === "stub/b");
   if (!listed.ok || listed.models.join() !== "stub/b") F("UR3", `a list's choices are not its members the install can run: ${JSON.stringify(listed)}`);
+  // An agent alias in the install's list is not a model either: never offered, as with no list.
+  const aliased = await api.userModelChoices(cfg, { kind: "list", ids: new Set(["mindstone/default", "mindstone/helper", "stub/chat"]) }, yes);
+  if (!aliased.ok || aliased.models.join() !== "stub/chat") F("UR3", `an agent alias in the install's list was offered: ${JSON.stringify(aliased)}`);
+  const aliasOnly = await api.userModelChoices(cfg, { kind: "list", ids: new Set(["mindstone/default"]) }, yes);
+  if (aliasOnly.ok || aliasOnly.code !== "no_models") F("UR3", `an agent alias in the install's list was offered: ${JSON.stringify(aliasOnly)}`);
   const invalid = await api.userModelChoices(cfg, { kind: "invalid", problem: "x" }, yes);
   if (invalid.ok || invalid.code !== "model_list_invalid") F("UR3", `a list that can't be read gave choices: ${JSON.stringify(invalid)}`);
   const unkept = await api.userModelChoices({ routing: { defaultModel: "mock" } }, unset, yes);
@@ -585,6 +592,22 @@ await group("GR0", async () => {
   const chatRes = await fetch(process.env.BASE + "/user/agents", { headers: chatSigned });
   const chatText = await chatRes.text();
   if (chatRes.status !== 403 || !chatText.includes("identity_signature_scope") || chatText.includes(agent.id)) F("GR0", `a chat-scope signature on /user/agents: ${chatRes.status} ${chatText.slice(0, 200)}`);
+  // The same two refusals on every route shape, as a User and as an Admin.
+  for (const role of ["user", "admin"]) {
+    for (const [method, path, body, extra] of shapes) {
+      const bodyText = body === undefined ? null : JSON.stringify(body);
+      const sent = { ...auth, ...as("user-zero", role), ...(extra ?? {}) };
+      const changed = { ...signFor(method, path, bodyText, sent), "x-mindstone-user-role": role === "admin" ? "user" : "admin" };
+      const c1 = await fetch(process.env.BASE + path, { method, headers: changed, ...(bodyText === null ? {} : { body: bodyText }) });
+      const t1 = await c1.text();
+      if (c1.status !== 401 || !t1.includes("identity_signature_invalid") || t1.includes(agent.id)) F("GR0", `a role header changed after signing (${role}) on ${method} ${path}: ${c1.status} ${t1.slice(0, 200)}`);
+      const chatScoped = { ...sent, ...signAs({ headers: identityOf(as("user-zero", role)), scope: "chat", model: null }) };
+      const c2 = await fetch(process.env.BASE + path, { method, headers: chatScoped, ...(bodyText === null ? {} : { body: bodyText }) });
+      const t2 = await c2.text();
+      if (c2.status !== 403 || !t2.includes("identity_signature_scope") || t2.includes(agent.id)) F("GR0", `a chat-scope signature (${role}) on ${method} ${path}: ${c2.status} ${t2.slice(0, 200)}`);
+    }
+  }
+  if (readFileSync(join(D, "agents", "index.json"), "utf8") !== indexBefore || readdirSync(join(D, "agents")).sort().join() !== foldersBefore) F("GR0", "a forged or chat-scope request changed the index or the agents folder");
 });
 
 await group("GR1", async () => {
@@ -789,7 +812,11 @@ await group("GR4", async () => {
   const listOptions = (await call("GET", "/user/agents/options", as("user-list"))).json;
   const outside = await create("user-list", { name: "Outside", model: "stub/chat" });
   const inside = await create("user-list", { name: "Inside", model: "stub/other" });
+  // Compared exactly, as #546 compares: another case, or a padded id, is outside the list.
+  const variants = [];
+  for (const model of ["STUB/OTHER", "Stub/Other", " stub/other", "stub/other ", "other"]) variants.push([model, await create("user-list", { name: `Variant ${variants.length}`, model })]);
   editConfig((c) => { delete c.routing.availableModels; });
+  for (const [model, r] of variants) if (r.status !== 422 || r.json?.code !== "model_not_allowed") F("GR4", `with the install's list, ${JSON.stringify(model)}: ${r.status} ${r.text.slice(0, 200)}`);
   if (listOptions?.models?.map((m) => m.id).join() !== "stub/other") F("GR4", `with the install's list, the choices are not its members: ${JSON.stringify(listOptions?.models)}`);
   if (outside.status !== 422 || outside.json?.code !== "model_not_allowed" || !outside.json.error.includes("stub/other")) F("GR4", `with the install's list, a model outside it: ${outside.status} ${outside.text.slice(0, 200)}`);
   if (inside.status !== 201 || inside.json?.agent?.model?.id !== "stub/other" || core.readUserAgentIndex(D).agents.find((x) => x.id === inside.json?.agent?.id)?.model !== "stub/other") F("GR4", `with the install's list, a model in it: ${inside.status} ${inside.text.slice(0, 200)}`);
