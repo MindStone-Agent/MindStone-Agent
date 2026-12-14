@@ -6,6 +6,21 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { Socket } from "node:net";
 import { MockMindStoneProvider } from "./mock-provider.js";
 import {
+  consoleIdentityKeys,
+  forwardedIdentityCheck,
+  forwardedIdentityOf,
+  forwardedUserOf,
+  identityStatusOf,
+  requestAudienceOf,
+  roleHeaderSentOf,
+  signedModelAllowed,
+  stashedRequestBody,
+  usageAttributionOf,
+  type ForwardedUser,
+  type IdentityRefusal,
+} from "./identity-signature.js";
+import { consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
+import {
   maskUrlCredentials,
   resolveAdminDigest,
   AdminPatchError,
@@ -2401,11 +2416,12 @@ async function awaitRecallIndex(paths: AgentPaths, ms = 5_000): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-/** Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown role is not the owner. */
+/**
+ * Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown
+ * role is not the owner. Read from the identity check's record (#394), never the raw headers.
+ */
 function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
-  const forwarded = forwardedUser(req);
-  if (forwarded.userRole) return forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner";
-  return req.headers["x-mindstone-user-role"] !== undefined ? "non_owner" : "owner";
+  return requestAudienceOf(req);
 }
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
@@ -2438,9 +2454,25 @@ function isFirstMessage(forwarded: { history?: string; parentMessageId?: string 
   return sendsWholeConversation(forwarded.history) && forwarded.parentMessageId === CONSOLE_FIRST_MESSAGE_PARENT;
 }
 
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string; parentMessageId?: string } {
-  const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history"), parentMessageId: h("x-mindstone-parent-message-id") };
+/** The forwarded user, from the identity check's record (#394): signed where it is enforced, never the raw headers. */
+function forwardedUser(req: IncomingMessage): ForwardedUser {
+  return forwardedUserOf(req);
+}
+
+/**
+ * Admin surfaces must not serve Users' chats (#394). Where signed identity is enforced, a session key a caller names (or
+ * the key it resolves to) that opens a User's Console conversation is refused. `namesUserConsoleSession` reads it as a
+ * disk that ignores letter case would.
+ */
+function refusesUserSession(config: MindStoneConfig | undefined, ...sessionKeys: unknown[]): boolean {
+  return consoleIdentityEnforced(config) && sessionKeys.some((key) => namesUserConsoleSession(key));
+}
+
+const USER_SESSION_REFUSED = { ok: false, error: "that session isn't available here", code: "session_not_available" } as const;
+
+/** A session list without Users' Console conversations, where signed identity is enforced. */
+function sessionsForInstallCaller<T extends { sessionKey: string }>(config: MindStoneConfig | undefined, sessions: T[]): T[] {
+  return consoleIdentityEnforced(config) ? sessions.filter((session) => !namesUserConsoleSession(session.sessionKey)) : sessions;
 }
 
 /**
@@ -2504,7 +2536,7 @@ function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined)
 }
 
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
-  | { error: string; code?: string }
+  | { error: string; status?: number; code?: string }
   | {
       /** Who asked (#391): the store check and a User agent's session use it. */
       caller: TurnCaller;
@@ -2518,10 +2550,20 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       sessionKey: string;
     } {
   const forwarded = forwardedUser(req);
-  const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
+  const roleHeaderSent = roleHeaderSentOf(req);
   const audience: RouteAudience = requestAudience(req);
+  const identity = forwardedIdentityOf(req);
+  // The model rule (#394): a chat signature names the model it was made for, and on a turn the body must name the same
+  // one. The gateway's own title and summary requests are the exception (the Console signs them with the chat's model);
+  // a signature with no model is for the model list only.
+  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {
+    if (identity.state === "signed") forwardedIdentityCheck.logRefusal("identity_signature_invalid", req, identity.kid, identity.headers["x-mindstone-user-id"]);
+    return { error: "The request's identity signature isn't valid.", status: 401, code: "identity_signature_invalid" };
+  }
   const requestMetadata = withoutClientClassification(requestBodyMetadata(input.metadata), classificationPolicyFor(config).enabled) ?? {};
-  const metadata0 = audience === "owner"
+  // A signed request's agent and session come from what was signed (#394): its model and conversation. The body's
+  // metadata.agentId and metadata.sessionKey are dropped for every role, so a captured signature can't be moved.
+  const metadata0 = audience === "owner" && identity.state !== "signed"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
@@ -2577,6 +2619,8 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     chatType: "internal",
     senderId,
   });
+  // The install caller's and an owner's session (a User's own turn builds its key here, never names it).
+  if (audience === "owner" && refusesUserSession(config, metadata.sessionKey, sessionKey)) return { error: USER_SESSION_REFUSED.error, status: 403, code: USER_SESSION_REFUSED.code };
   return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
 }
 
@@ -2793,6 +2837,13 @@ function openResponsesInputToTranscriptInputs(input: unknown): OpenResponsesTran
 export const CHAT_COMPLETIONS_BODY_MAX_BYTES = 32 * 1024 * 1024;
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
+  // A body the identity check already read (#394), under this route's own limit.
+  const stashed = stashedRequestBody(req);
+  if (stashed) {
+    if (stashed.byteLength > maxBytes) throw new Error("request body too large");
+    const text = stashed.toString("utf-8");
+    return text.trim().length > 0 ? JSON.parse(text) : {};
+  }
   const chunks: Buffer[] = [];
   let bytes = 0;
   let tooLarge = false;
@@ -2811,6 +2862,24 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promi
   if (tooLarge) throw new Error("request body too large");
   const text = Buffer.concat(chunks).toString("utf-8");
   return text.trim().length > 0 ? JSON.parse(text) : {};
+}
+
+/** Says at start whether signed forwarded identity is enforced (#394), and when it can't verify anything. */
+function logConsoleIdentityAtStart(config: MindStoneConfig | undefined): void {
+  if (!consoleIdentityEnforced(config)) return;
+  const usable = consoleIdentityKeys(config).size;
+  if (usable === 0 && !consoleIdentitySet(config)) {
+    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off. See the doctor.");
+  } else if (usable === 0) {
+    console.error("[identity] gateway.consoleIdentity is set but holds no usable ed25519 public key: every Console request that names a user is refused. See the doctor.");
+  } else {
+    console.log(`[identity] Console identity is enforced with ${usable} key(s)`);
+  }
+}
+
+/** An identity check's refusal (#394), in the service-token check's shape with a code. */
+function sendIdentityRefusal(res: ServerResponse, refusal: IdentityRefusal): void {
+  sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code }, refusal.status === 413 ? { connection: "close" } : {});
 }
 
 function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean {
@@ -4431,9 +4500,12 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     return { status: 400, body: rpcError(id, "invalid_request", "method is required") };
   }
 
+  // Admin surfaces must not serve Users' chats (#394): where signed identity is enforced, these methods never name or
+  // list a User's Console conversation, by the key the caller names or the key it resolves to.
+  const sessionRefused = () => ({ status: 403, body: rpcError(id, USER_SESSION_REFUSED.code, USER_SESSION_REFUSED.error) });
   if (method === "chat.sessions") {
     // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
-    return { status: 200, body: rpcSuccess(id, { sessions: listTranscriptSessions({ paths: defaultAgentPaths() }) }) };
+    return { status: 200, body: rpcSuccess(id, { sessions: sessionsForInstallCaller(loadGatewayConfig().config, listTranscriptSessions({ paths: defaultAgentPaths() })) }) };
   }
 
   if (method === "chat.history") {
@@ -4449,6 +4521,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       senderId: params.senderId,
       threadId: params.threadId,
     });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     // An agent with no store this request may use (#391): refused, and nothing is read.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
@@ -4466,6 +4539,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     const message = typeof params.message === "string" ? params.message : typeof params.text === "string" ? params.text : "";
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
@@ -4494,6 +4568,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     const message = typeof params.message === "string" ? params.message : typeof params.text === "string" ? params.text : "";
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
@@ -4545,6 +4620,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
@@ -4750,11 +4826,18 @@ function handleGatewayUpgrade(req: IncomingMessage, socket: Socket): void {
     return;
   }
   if (!authorizeGatewayUpgrade(req, socket)) return;
-  if (!acceptWebSocket(req, socket)) {
-    rejectWebSocket(socket, 400, "bad websocket request");
-    return;
-  }
-  attachGatewayRpcWebSocket(socket);
+  // Signed forwarded identity (#394): an upgrade carrying identity is checked like any request, and refused the same way.
+  void forwardedIdentityCheck.checkUpgrade(req, loadGatewayConfig().config).then((refusal) => {
+    if (refusal) {
+      rejectWebSocket(socket, refusal.status, refusal.code);
+      return;
+    }
+    if (!acceptWebSocket(req, socket)) {
+      rejectWebSocket(socket, 400, "bad websocket request");
+      return;
+    }
+    attachGatewayRpcWebSocket(socket);
+  }, () => rejectWebSocket(socket, 500, "internal error"));
 }
 
 /**
@@ -4999,7 +5082,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   {
     const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
     if (planPath) {
-      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
       if (!planGate.allowed) {
         sendJson(res, planGate.status, { ok: false, error: planGate.error });
         return;
@@ -5040,7 +5123,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   // The admin credential is still required (the Console server holds it and forwards who asks); any
   // role passes the gate, and a non-admin is held to their own rows server side.
   if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
-    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
     if (!usageGate.allowed) {
       sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
       return;
@@ -5070,7 +5153,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     });
     return;
   }
-  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
+  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole });
   if (!gate.allowed) {
     // Only callers past the admin credential are audited: a 404 means there is
     // no admin API, and auditing 401s would let any service-token holder grow
@@ -5101,6 +5184,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ...(evidence ? { supervisorConfirmed: evidence.ok, supervisorDetail: evidence.detail } : {}),
       startedAt: GATEWAY_STARTED_AT,
       recentStarts: recentGatewayStarts(paths).length,
+      // Signed forwarded identity (#394): whether this request's signature verified, and with which key.
+      identity: identityStatusOf(req),
     });
     return;
   }
@@ -5111,7 +5196,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    // The Console's key ids beside the config (#394): which keys verify, without the config having to carry them.
+    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})), consoleIdentity: { keyIds: [...consoleIdentityKeys(gateConfig.config).keys()] } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/config/classification") {
@@ -8096,7 +8182,7 @@ const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway 
  *   host-only too, so one added later is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
-  /^gateway\.(auth|admin)(\.|$)/,
+  /^gateway\.(auth|admin|consoleIdentity)(\.|$)/,
   /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
   /^routing\.mock\.captureFile(\.|$)/,
   /^workspace\.root(\.|$)/,
@@ -9496,6 +9582,9 @@ async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Pr
 
 /** A request body of at most `maxBytes`, or "too_large": decided from the declared length, then while reading. */
 function readBodyCapped(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
+  // A body the identity check already read (#394), under this route's own limit.
+  const stashed = stashedRequestBody(req);
+  if (stashed) return Promise.resolve(stashed.byteLength > maxBytes ? "too_large" : stashed);
   const declared = Number(req.headers["content-length"]);
   if (Number.isFinite(declared) && declared > maxBytes) return Promise.resolve("too_large");
   return new Promise((resolve, reject) => {
@@ -9820,6 +9909,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // Signed forwarded identity (#394): checked once, right after the service token, and recorded for every reader below.
+  const identityRefusal = await forwardedIdentityCheck.check(req, loadGatewayConfig().config);
+  if (identityRefusal) {
+    sendIdentityRefusal(res, identityRefusal);
+    return;
+  }
+  // Who this request's model calls count against: the verified user and conversation (#323). Set here, after the
+  // check, never from the raw headers.
+  updateUsageAttribution(usageAttributionOf(req));
+
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
     try {
       await handleAdminRequest(req, res, url);
@@ -9863,8 +9962,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/chat/sessions") {
     sendJson(res, 200, {
       ok: true,
+      // Admin surfaces must not serve Users' chats (#394).
       // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
-      sessions: listTranscriptSessions({ paths: defaultAgentPaths() }),
+      sessions: sessionsForInstallCaller(loadGatewayConfig().config, listTranscriptSessions({ paths: defaultAgentPaths() })),
     });
     return;
   }
@@ -9882,6 +9982,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       senderId: url.searchParams.get("senderId"),
       threadId: url.searchParams.get("threadId"),
     });
+    if (refusesUserSession(loadedConfig.config, url.searchParams.get("sessionKey"), sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     // An agent with no store this request may use (#391): refused, and nothing is read.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, url.searchParams.get("sessionKey"))) {
@@ -9941,6 +10045,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       agentId,
     });
     const sessionKey = stringParam(input.sessionKey)?.trim() || scopedSessionKey(scope);
+    if (refusesUserSession(loadGatewayConfig().config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     if (!scopeSessionKeyAllowed(scope, sessionKey)) {
       // A scoped run may not read or write the owner's or another tenant's session (#70).
       sendJson(res, 403, { ok: false, error: `sessionKey ${sessionKey} is outside this run's scope` });
@@ -10029,6 +10137,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     const text = typeof input.text === "string" ? input.text : "";
     if (!text.trim()) {
       sendJson(res, 400, { ok: false, error: "text is required" });
@@ -10103,6 +10215,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
@@ -10152,6 +10268,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     const role = input.role;
     if (!isTranscriptRole(role)) {
       sendJson(res, 400, { ok: false, error: "valid role is required" });
@@ -10196,7 +10316,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), roleHeaderSentOf(req))));
     return;
   }
 
@@ -10229,7 +10349,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The same audience and session rules as chat completions (#112 review).
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-responses");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -10394,7 +10515,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-chat-completions");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -12089,10 +12211,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // The usage ledger (#323): every model call from here on is counted.
   startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {
-    // Who a request's model calls count against: the user and conversation a client forwards (the
-    // Console's). A turn adds its run, agent and persona; a connector's turn its sender.
-    const forwarded = forwardedUser(req);
-    void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
+    // Who a request's model calls count against: set by handleRequest once the forwarded identity is checked (#394),
+    // never from the raw headers. A turn adds its run, agent and persona; a connector's turn its sender.
+    void withUsageAttribution({}, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
     });
   });
@@ -12107,11 +12228,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  logConsoleIdentityAtStart(loadGatewayConfig().config);
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
-  if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on. With
+  // no usable Console key nothing can verify it, so every request that names a user is refused: said at every start, as
+  // the doctor's multiUser.identity line says it.
+  {
+    const startConfig = loadGatewayConfig().config;
+    if (multiUserEnabled(startConfig) && consoleIdentityLockedOut(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set (gateway.consoleIdentity.publicKeys), so the user a request names can't be verified and every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off. See the doctor (multiUser.identity).");
+  }
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
