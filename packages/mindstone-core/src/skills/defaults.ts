@@ -1,7 +1,7 @@
 /**
  * Skills installed by default (#342 item 4, #462). Every built-in skill is installed once; only `qa` is on
  * (#462: QA is the one built-in on by default). The others are installed off by default
- * (disabled.json's `offByDefault`): out of every turn until an Admin turns one on with Enable, or a persona or
+ * (disabled.json's `offByDefault`): out of every turn until an Admin turns one on with Turn on, or a persona or
  * workflow step whose list names it answers.
  *
  * Each built-in is installed once and remembered in `<skillsDir>/defaults-seeded.json`: an admin who uninstalls

@@ -308,7 +308,7 @@ export const AVAILABLE_SKILL_GROUP_TITLE: Readonly<Record<AvailableSkillGroup, s
 
 /** How an Admin turns on a skill of each group (#462): the words the block, skill_load's refusal and skill_describe use. */
 export const AVAILABLE_SKILL_TURN_ON: Readonly<Record<AvailableSkillGroup, string>> = {
-  off: "an Admin turns it on with Enable on the Skills page of the MindStone Console (it needs advanced settings), or it comes on while a persona or workflow that lists it is answering",
+  off: "an Admin turns it on with the Turn on button on the Skills page of the MindStone Console (it needs advanced settings), or it comes on while a persona or workflow that lists it is answering",
   outside_list: "an Admin adds it to that persona's skills on the Personas page of the MindStone Console, or makes another persona active",
   disabled: "an Admin turns it on again with Enable on the Skills page of the MindStone Console (it needs advanced settings)",
   not_installed: "an Admin installs it on the Skills page of the MindStone Console: under Built-in skills, Build a skill from this, then Install (it needs advanced settings)",

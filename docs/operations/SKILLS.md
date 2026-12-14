@@ -10,7 +10,7 @@ template the artifact schema generalizes.
 
 Fifteen skills ship with MindStone, and a new install has all fifteen installed. **Only `qa` is on**
 (#342 item 4, #462). The other fourteen are installed **off by default**: an Admin turns one on with
-**Enable** on the Console's Skills page (it needs advanced settings), and a persona or workflow step whose
+**Turn on** on the Console's Skills page (it needs advanced settings), and a persona or workflow step whose
 skill list names one brings it on while that persona or step answers (docs/operations/PERSONAS.md). Adding a
 persona that stays inactive turns nothing on. The agent still knows what each skill that is off does, and how
 it is turned on ("Available to turn on", below). See "Default skills" for installs upgraded from an earlier
@@ -96,8 +96,8 @@ for the others.
 
 - **Off by default** is its own list, `offByDefault` in `<skills dir>/disabled.json`, beside an Admin's
   `disabled`. A skill on it is out of every turn unless the turn's skill list (the active persona's, or a
-  workflow step's) names it. An Admin's Disable wins over the list. **Enable** takes a skill off both lists, so
-  it is on everywhere. The entry is written before the skill's folder, so a stop part-way leaves the skill off,
+  workflow step's) names it. An Admin's Disable wins over the list. **Turn on** (the Enable action,
+  `POST /admin/skills/<id>/enable`) takes a skill off both lists, so it is on everywhere. The entry is written before the skill's folder, so a stop part-way leaves the skill off,
   never on.
 - **Uninstalling or disabling a built-in afterwards sticks**: a restart doesn't bring it back. On an install
   from before `defaults-seeded.json` existed, an uninstall the admin audit log records counts too. Deleting
@@ -248,7 +248,7 @@ capped), grouped by how the skill is turned on:
 
 | Group | Which skills | How it is turned on (the words the agent is given) |
 | --- | --- | --- |
-| Off here | installed, off by default, and not named by this turn's list | Enable on the Skills page (advanced settings), or a persona or workflow that lists it; the line names those, "comes on with: ..." |
+| Off here | installed, off by default, and not named by this turn's list | Turn on on the Skills page (advanced settings), or a persona or workflow that lists it; the line names those, "comes on with: ..." |
 | On here, but not in this turn's list | on, but left out by the active persona's or workflow step's list | an Admin adds it to that persona's skills on the Personas page, or makes another persona active |
 | Disabled by an Admin | on the `disabled` list | Enable on the Skills page (advanced settings) |
 | Built in, not installed here | a built-in an Admin uninstalled | on the Skills page, under Built-in skills: Build a skill from this, then Install |

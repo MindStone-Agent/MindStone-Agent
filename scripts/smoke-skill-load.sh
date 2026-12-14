@@ -316,10 +316,10 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
     const before = core.loadMindStoneSkillForTurn(dir, id);
     check(`U9 ${id} is off before it is turned on`, !before.ok && before.reason === "off", JSON.stringify(before));
   }
-  // Turned on the way an Admin does it (Enable on the Skills page): each loads with its own text.
+  // Turned on the way an Admin does it (Turn on on the Skills page, the enable action): each loads with its own text.
   for (const id of all) {
     const enabled = core.setMindStoneSkillDisabled(dir, id, false);
-    check(`U9 ${id} turns on with Enable`, enabled.ok === true && enabled.changed === true, JSON.stringify(enabled));
+    check(`U9 ${id} turns on with Turn on (the enable action)`, enabled.ok === true && enabled.changed === true, JSON.stringify(enabled));
   }
   const catalog = core.buildMindStoneSkillsPrompt(dir, { loadOnDemand: true }).promptText;
   const tool = core.createSkillLoadTool({ skillsDir: dir });
