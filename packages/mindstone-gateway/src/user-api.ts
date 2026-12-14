@@ -6,8 +6,11 @@
  * - Behind `multiUser.enabled` (host-only): off, every `/user/*` path is the gateway's plain "not found".
  * - The Console server calls these with the admin credential and forwards who is asking (`x-mindstone-user-id`,
  *   `x-mindstone-user-role`); any role passes, an Admin included (an Admin may own User agents too). The owner is
- *   always the forwarded user's owner key, never anything in the body. Those headers aren't signed until #394, so the
- *   flag must not be released before it.
+ *   always the forwarded user's owner key, never anything in the body. Who is asking is read from the identity check's
+ *   record (#394, identity-signature.ts), never the raw headers: with `multiUser.enabled` on, signed identity is always
+ *   enforced, so these routes take a `request` signature, headers sent unsigned are refused (401
+ *   `identity_signature_required`) before any route here runs, and a request with no identity headers is the install
+ *   caller, which owns nothing (400 `user_required`).
  * - Every route that names an agent resolves it through the turn's owner check (turnAgentStore): an agent of someone
  *   else, an unknown id, a removed one and a malformed one all get the same 404 bytes as a turn does, and nothing is
  *   stored.
@@ -56,6 +59,8 @@ export type UserApiDeps = {
   readConfig: (configPath: string) => { config?: MindStoneConfig };
   /** Who is asking, exactly as a turn resolves it (the forwarded user, read as the turn reads it, then turnCallerOf). */
   callerOf: (req: IncomingMessage) => TurnCaller;
+  /** The forwarded role as the identity check recorded it (#394): signed where it is enforced, never the raw header. */
+  userRoleOf: (req: IncomingMessage) => string | undefined;
   audit: (dataDir: string, event: Record<string, unknown>) => void;
   /** The turn's owner check (turnAgentStore, #391 part a). */
   agentStore: (agentId: string, config: MindStoneConfig | undefined, caller: TurnCaller) => { ok: true; paths: AgentPaths; record?: UserAgentRecord } | { ok: false; error: unknown };
@@ -217,7 +222,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   const config = deps.readConfig(configPath).config;
   // Off (or no config has ever loaded): the routes don't exist, byte for byte the gateway's own "not found".
   if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);
-  const gate = decideAdminAccess({ config, configPath, headers: req.headers, anyRole: true });
+  // The role as the identity check recorded it (#394), as the gateway's other any-role routes (usage, a plan) read it.
+  const gate = decideAdminAccess({ config, configPath, headers: req.headers, userRole: deps.userRoleOf(req), anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
   const caller = deps.callerOf(req);
   if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });

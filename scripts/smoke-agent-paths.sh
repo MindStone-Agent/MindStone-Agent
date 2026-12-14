@@ -66,6 +66,10 @@ if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null
 DATA="${TEMP_RUNTIME}/mindstone"
 CONFIG="${DATA}/config.json"
 export DATA CONFIG UNIT_DIR PROJECT_ROOT
+# A test Console key pair, made in this run (#394): with multiUser on the gateway enforces signed identity, so G3 and
+# G4 give the gateway its public key and sign the owner's turns as the Console does (scripts/lib/sign-identity.mjs).
+AGENT_PATHS_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
+export AGENT_PATHS_IDENTITY_KEYS
 
 # --- U1 (P1). The default store, byte for byte ---
 npx tsx -e '
@@ -293,6 +297,7 @@ console.log("U2 ok");
 
 # --- U3 (P3). The readers, the doctor lines, the reserved prefix ---
 npx tsx -e '
+import { generateKeyPairSync } from "node:crypto";
 import { cpSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 (async () => {
@@ -343,10 +348,13 @@ if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; }), "config
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; c.multiUser = { enabled: true }; }), "config.agentIds.reserved") !== "fail") F("a ua- key with multiUser on does not fail");
 if (sev(doctorFor((c) => { c.routing = { ...c.routing, defaultAgentId: "ua-x1" }; }), "config.agentIds.reserved") !== "warn") F("a ua- default agent id with multiUser off is not a warning");
 // The test-only switch is gone (#391, second slice): setting its old variable adds no doctor line. With User agents on, the
-// doctor warns that the forwarded user is not signed yet (#394).
+// doctor says whether the user a request names can be verified (#394): it passes only with a usable Console public key.
 if (doctorFor(undefined, { MINDSTONE_TEST_USER_AGENT_TURNS: "1" }).line("multiUser.testTurns")) F("the doctor still has a line for the removed test switch");
-if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identityUnsigned") !== "warn") F("on: no warning that the forwarded user is not signed");
-if (doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a warning about the forwarded user");
+const consoleKey = "ed25519:" + generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [consoleKey] } }; }), "multiUser.identity") !== "pass") F("on with a Console key: the user a request names is not reported verified");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identity") !== "fail") F("on with no Console key: the doctor does not fail saying the user cannot be verified");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [] } }; }), "multiUser.identity") !== "fail") F("on with an empty key list: the doctor does not fail saying the user cannot be verified");
+if (doctorFor(undefined).line("multiUser.identity") || doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a line about the forwarded user");
 
 // F3: a new ua- key is refused; one already there never blocks a save.
 const withKey = { agents: { default: {}, "ua-new": {} } };
@@ -632,6 +640,8 @@ c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": True, "implicitLearning": {"enabled": True}}
 c["memory"].pop("embeddingProvider", None)
 c["multiUser"] = {"enabled": True}
+# The Console's public key (#394): the owner's turns below are signed with the matching test key.
+c.setdefault("gateway", {})["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["AGENT_PATHS_IDENTITY_KEYS"])["publicKey"]]}
 json.dump(c, open(p, "w"), indent=2)
 PY
 if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fail G3 "ua-abc1 is not listed"; fi
@@ -639,13 +649,19 @@ if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fai
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G3 "the gateway did not start"
-grep -q "the user a request is for isn't signed yet" "${LOG_DIR}/gateway-g3.log" || fail G3 "the gateway did not warn that Users' agents trust unsigned identity"
+# Signed identity is enforced with the Console's key (#394): the start log says so, and has no line saying the user
+# can't be verified.
+grep -q "\[identity\] Console identity is enforced with 1 key(s)" "${LOG_DIR}/gateway-g3.log" || fail G3 "the start log does not say signed identity is enforced with the Console's key"
+if grep -q "can't be verified" "${LOG_DIR}/gateway-g3.log"; then fail G3 "the start log says the user a request names can't be verified, with the Console's key configured"; fi
 BASE="${BASE}" node --input-type=module <<'JS' || fail G3 "a User agent turn (see above)"
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { signedHeaders } from "./scripts/lib/sign-identity.mjs";
 const F = (what) => { console.error(`FAIL G3: ${what}`); process.exit(1); };
+// The owner's identity headers, signed as the Console signs a chat turn (#394): the chat scope, bound to the model.
+const owner = (conversationId, model) => signedHeaders({ privateKey: JSON.parse(process.env.AGENT_PATHS_IDENTITY_KEYS).privateKey, scope: "chat", model, headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": conversationId } });
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const D = process.env.DATA;
 const R = join(D, "agents", "ua-abc1");
@@ -661,7 +677,7 @@ await sleep(1500);
 const before = snapshot();
 const res = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-1" },
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", ...owner("ua-conv-1", "mindstone/ua-abc1") },
   body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
 });
 const raw = await res.text();
@@ -703,7 +719,7 @@ await sleep(2000);
 // A second User agent turn whose reply proposes a memory write: the proposal event is in the User store.
 const res2 = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-2" },
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", ...owner("ua-conv-2", "mindstone/ua-abc1") },
   body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
 });
 if (res2.status !== 200) F(`the proposing User agent turn: ${res2.status} ${(await res2.text()).slice(0, 300)}`);
@@ -741,7 +757,9 @@ gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
 DEFAULT_BEFORE="$(transcripts)"
-post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -d "$2" "${BASE}$1"; }
+# The owner's turn, signed as the Console signs a chat turn (#394): the chat scope, bound to the model the body names.
+owner_signature() { node --input-type=module -e 'import { signIdentity } from "./scripts/lib/sign-identity.mjs"; console.log(signIdentity({ privateKey: JSON.parse(process.env.AGENT_PATHS_IDENTITY_KEYS).privateKey, scope: "chat", model: process.argv[1], headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "pw-conv" } }));' "$1"; }
+post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -H "x-mindstone-identity-signature: $(owner_signature mindstone/ua-abc1)" -d "$2" "${BASE}$1"; }
 # The owner's Console turn (#561): an unconfigured install answers it in the chat, with the User setup line.
 [[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 200 ]] || fail G4 "the owner's not-routed Console turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 BODY_FILE="${LOG_DIR}/body" node -e '

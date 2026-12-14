@@ -1,0 +1,2 @@
+signed-identity-v1
+This release of the gateway verifies the Console's signed forwarded identity (docs/gateway/SIGNED_IDENTITY.md).

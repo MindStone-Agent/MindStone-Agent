@@ -48,6 +48,7 @@ import { agentDelegationIssues } from "../config/agent-entry.js";
 import { modelAllowlistProblem } from "../config/model-allowlist.js";
 import { configReservedAgentIdIssues } from "../paths/agent.js";
 import { MAX_AGENTS_PER_USER_LIMIT } from "../paths/user-agent-index.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -287,6 +288,16 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     else if (multiUser !== undefined && (multiUser as { enabled?: unknown }).enabled !== undefined && typeof (multiUser as { enabled?: unknown }).enabled !== "boolean") issues.push("multiUser.enabled must be true or false");
     const maxAgents: unknown = multiUser && typeof multiUser === "object" ? (multiUser as { maxAgentsPerUser?: unknown }).maxAgentsPerUser : undefined;
     if (maxAgents !== undefined && (typeof maxAgents !== "number" || !Number.isInteger(maxAgents) || maxAgents < 1 || maxAgents > MAX_AGENTS_PER_USER_LIMIT)) issues.push(`multiUser.maxAgentsPerUser must be a whole number from 1 to ${MAX_AGENTS_PER_USER_LIMIT}`);
+  }
+
+  // Signed forwarded identity (#394): the Console's public keys, and, where it is enforced, a default session that
+  // would open a User's Console conversation (only when this write sets or changes it).
+  issues.push(...consoleIdentityConfigIssues(config, options.before));
+  const defaultSessionKey: unknown = typeof config.session?.defaultSessionKey === "string" ? config.session.defaultSessionKey.trim() : config.session?.defaultSessionKey;
+  const storedDefault: unknown = (options.before as MindStoneConfig | undefined)?.session?.defaultSessionKey;
+  const beforeDefault: unknown = typeof storedDefault === "string" ? storedDefault.trim() : storedDefault;
+  if (consoleIdentityEnforced(config) && defaultSessionKey !== beforeDefault && namesUserConsoleSession(defaultSessionKey)) {
+    issues.push("session.defaultSessionKey can't be a User's Console conversation");
   }
 
   // The usage price table and retention (#323).
