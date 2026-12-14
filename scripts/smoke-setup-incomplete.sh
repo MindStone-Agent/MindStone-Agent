@@ -109,24 +109,28 @@ run_doctor() { # run_doctor <unconfigured|configured> <expected count>
 }
 
 # expect_log_lines <label> <present|absent>: the gateway's log line for a chat answered with the setup line (#593),
-# one per surface the checks drive, or none on a configured install. The line names the surface, never the user.
+# one per surface the checks drive, or none on a configured install. Every such line must be exactly the template
+# (L_LOG_EXACT): anything added to it, a user, a session key or the message, fails.
 LOGGED_SURFACES=(openai-chat-completions openai-responses gateway-rpc gateway-rest gateway-app-engine)
+SETUP_LOG_PREFIX='[mindstone] setup_incomplete: a '
+SETUP_LOG_EXACT='^\[mindstone\] setup_incomplete: a (openai-chat-completions|openai-responses|gateway-rpc|gateway-rest|gateway-app-engine) turn was answered with the setup line, not a model reply: no model or routing is set up\. Fix: Open MindStone settings in the Console and choose Set up MindStone\.$'
 expect_log_lines() {
-  local label="$1" want="$2" surface found
+  local label="$1" want="$2" surface found odd
   for surface in "${LOGGED_SURFACES[@]}"; do
-    found="$(grep -c "\[mindstone\] setup_incomplete: a ${surface} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log" || true)"
+    found="$(grep -cF "${SETUP_LOG_PREFIX}${surface} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log" || true)"
     if [[ "${SHOW_ONLY}" == 1 ]]; then
       echo "OBSERVED log ${label}: ${surface}: ${found} line(s)" | tee -a "${LOG}"
     elif [[ "${want}" == present && "${found}" -lt 1 ]]; then
-      echo "SMOKE FAILED: ${label}: the gateway logged no setup_incomplete line for ${surface}" >&2
+      echo "FAIL[L_LOG]: ${label}: the gateway logged no setup_incomplete line for ${surface}" >&2
       failed=1
     elif [[ "${want}" == absent && "${found}" -ne 0 ]]; then
-      echo "SMOKE FAILED: ${label}: a configured install logged a setup_incomplete line for ${surface}" >&2
+      echo "FAIL[L_LOG_ABSENT]: ${label}: a configured install logged a setup_incomplete line for ${surface}" >&2
       failed=1
     fi
   done
-  if [[ "${SHOW_ONLY}" != 1 && "${want}" == present ]] && grep "setup_incomplete: a " "${TEMP_RUNTIME}/gateway.log" | grep -qE "u-admin|u-user|hello"; then
-    echo "SMOKE FAILED: ${label}: a setup_incomplete log line named a user or the message" >&2
+  odd="$(grep -F "${SETUP_LOG_PREFIX}" "${TEMP_RUNTIME}/gateway.log" | grep -vE "${SETUP_LOG_EXACT}" | head -n 1 || true)"
+  if [[ "${SHOW_ONLY}" != 1 && -n "${odd}" ]]; then
+    echo "FAIL[L_LOG_EXACT]: ${label}: a setup_incomplete log line is not exactly the template (it may name a user, a session or the message): ${odd:0:200}" >&2
     failed=1
   fi
 }

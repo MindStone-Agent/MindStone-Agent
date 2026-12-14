@@ -155,15 +155,17 @@ run_checks() { # run_checks <phase label> <expected count> <env...>
   fi
 }
 run_checks "connectors (email on the auto send policy)" 25 PHASE=connectors
-# The gateway's log line for each connector's setup answer (#593): it names the connector, never the sender.
+# The gateway's log line for each connector's setup answer (#593): it names the connector, never the sender. Every such
+# line must be exactly the template (C_LOG_EXACT): anything added to it, a sender, a session key or the message, fails.
 for connector in telegram slack discord teams synapse email; do
-  if ! grep -q "\[mindstone\] setup_incomplete: a connector ${connector} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log"; then
-    echo "SMOKE FAILED: the gateway logged no setup_incomplete line for the ${connector} connector" >&2
+  if ! grep -qF "[mindstone] setup_incomplete: a connector ${connector} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log"; then
+    echo "FAIL[C_LOG]: the gateway logged no setup_incomplete line for the ${connector} connector" >&2
     failed=1
   fi
 done
-if grep "setup_incomplete: a connector" "${TEMP_RUNTIME}/gateway.log" | grep -q "@"; then
-  echo "SMOKE FAILED: a setup_incomplete log line named a sender" >&2
+odd="$(grep -F '[mindstone] setup_incomplete: a ' "${TEMP_RUNTIME}/gateway.log" | grep -vE '^\[mindstone\] setup_incomplete: a connector (telegram|slack|discord|teams|synapse|email) turn was answered with the setup line, not a model reply: no model or routing is set up\. Fix: Open MindStone settings in the Console and choose Set up MindStone\.$' | head -n 1 || true)"
+if [[ -n "${odd}" ]]; then
+  echo "FAIL[C_LOG_EXACT]: a setup_incomplete log line is not exactly the template (it may name a sender, a session or the message): ${odd:0:200}" >&2
   failed=1
 fi
 
