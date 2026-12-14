@@ -37,7 +37,7 @@ system's):
 
 Adding a built-in persona is adding a folder there; its skills.json may list only built-in skills.
 
-**What this changes on every install.** On a new install, with no persona active, the owner's turns carry only
+**What this changes on every install.** On a new install, with no persona active, an Admin's turns carry only
 `qa`'s catalog line; the personas' skills are listed under "Available to turn on" with what each does and that it
 comes on with its persona. With a persona active, its skills are in the turn's catalog (about 400 characters each with
 skills on demand, the gateway's default; `mindstone chat` and routes without skills on demand put each skill's full
