@@ -116,6 +116,11 @@ createServer((req, res) => {
       refuse(res, PLAIN_BODY, { "retry-after": "1" });
       return;
     }
+    if (/PLAINLIMIT/.test(text)) {
+      // The second control: the same 429 of no captured shape, without Retry-After.
+      refuse(res, PLAIN_BODY);
+      return;
+    }
     if (/OPENAIQUOTA/.test(text)) {
       refuse(res, OPENAI_BODY);
       return;

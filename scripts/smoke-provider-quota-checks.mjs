@@ -328,6 +328,17 @@ if (PHASE === "surfaces") {
   check("control retried", controlCalls > 1, `an ordinary failed model call is retried, but the provider was called ${controlCalls} time(s)`);
   eq("control no quota event", quotaEvents().length, refusedTurns);
 
+  // The same control without Retry-After: a 429 of no captured shape is still an ordinary failed call, retried.
+  const plainBefore = stubCalls();
+  const plain = await request("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "PLAINLIMIT hello" }] }, { ...ADMIN, "x-mindstone-conversation-id": "smoke-plain-limit" });
+  bodies.push(plain.text);
+  const plainCalls = stubCalls() - plainBefore;
+  observe("control, an unrecognized 429 without Retry-After", { status: plain.status, calls: plainCalls, text: plain.text.slice(0, 400) });
+  eq("plain control status", plain.status, 500);
+  eq("plain control code", plain.json?.error?.code, "routing_error");
+  check("plain control retried", plainCalls > 1, `an ordinary failed model call without Retry-After is retried, but the provider was called ${plainCalls} time(s)`);
+  eq("plain control no quota event", quotaEvents().length, refusedTurns);
+
   // Nothing of the provider's answer anywhere: not in an answer, not in the transcript, not in a file the turn
   // wrote, and never as a reply.
   const markerOf = (text) => /SMOKE-ACCOUNT-MARKER|SK-SMOKEKEYMARKER/.test(text);
