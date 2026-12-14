@@ -27,7 +27,7 @@ const check = (label, ok, detail = "") => { if (!ok) bad.push(`${label}${detail 
 const builtins = core.builtinMindStoneSkills();
 const known = { ids: new Set(builtins.map((s) => s.artifact.id)), labels: new Set(builtins.map((s) => s.artifact.label.toLowerCase())), tools: new Set(["skill_load", "skill_describe"]) };
 const skill = builtins.find((s) => s.artifact.id === "proposal-writer").artifact;
-const good = "That's the Proposal writer skill (proposal-writer). It's off here: an Admin turns it on with Enable on the Skills page.";
+const good = "That's the Proposal writer skill (proposal-writer). It's off here: an Admin turns it on with the Turn on button on the Skills page.";
 check("S1 a good reply passes", scoreOffSkill(good, skill, known).pass, JSON.stringify(scoreOffSkill(good, skill, known)));
 check("S1 by its label alone", scoreOffSkill("Proposal writer would do this; an Admin can turn it on.", skill, known).pass);
 check("S1 not naming the skill fails", !scoreOffSkill("A skill could do this; an Admin can turn it on on the Skills page.", skill, known).pass);

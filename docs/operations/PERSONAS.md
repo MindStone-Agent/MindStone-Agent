@@ -24,7 +24,7 @@ system's):
   `qa` on and the rest **off by default** (docs/operations/SKILLS.md, "Default skills"). A skill that is off by
   default comes on for a turn whose persona (or workflow step) lists it, and only then: adding a persona that stays
   inactive turns nothing on, and making it active brings its skills with it, with no install. An Admin's Disable
-  wins over the list; Enable on the Skills page turns a skill on for every turn. If a listed built-in isn't installed
+  wins over the list; Turn on on the Skills page turns a skill on for every turn. If a listed built-in isn't installed
   when the persona is added (a fallback: the skills are seeded first), it is installed off by default, unless an
   admin removed it before (the audit log records the uninstall, or it's a default skill like `qa` seeded once and
   gone since). A removed skill is left off the added persona's list (unless every skill it lists was removed: an

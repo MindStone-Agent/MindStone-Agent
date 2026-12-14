@@ -212,7 +212,7 @@ try {
   check("A3 the groups, in order", JSON.stringify(groups) === JSON.stringify([...expectOff.map((id) => `off:${id}`), "outside_list:on-custom", "disabled:off-custom", "not_installed:integration-builder"]), JSON.stringify(groups));
   for (const id of expectOff) check(`A3 ${id} has its full line`, block.includes(core.renderMindStoneSkillCatalogEntry(core.loadMindStoneSkillArtifact(dir, id, "installed").skill.artifact)));
   check("A3 a skill the list brings on is in the active part, not the block", active.includes("- proposal-writer (") && !block.includes("- proposal-writer ("));
-  check("A3 how each group is turned on", block.includes("Off here: an Admin turns it on with Enable on the Skills page") && block.includes("Disabled by an Admin: an Admin turns it on again with Enable") && block.includes("Built in, but not installed here: an Admin installs it") && block.includes("On here, but not in the skill list"), block.slice(0, 3000));
+  check("A3 how each group is turned on", block.includes("Off here: an Admin turns it on with the Turn on button on the Skills page") && block.includes("Disabled by an Admin: an Admin turns it on again with Enable") && block.includes("Built in, but not installed here: an Admin installs it") && block.includes("On here, but not in the skill list"), block.slice(0, 3000));
   check("A3 comes on with", block.includes("[comes on with: Business Development Specialist, the Research workflow]"));
   check("A3 skill_describe is named when offered", block.includes("Call skill_describe with its id"));
   check("A3 the reply rules", block.includes("name it (its name and id)") && block.includes("never make one up") && block.includes("Skill Builder") && block.includes("bring these up only when a request needs one"));
@@ -288,7 +288,7 @@ try {
   const md = builtins.find((s) => s.artifact.id === "market-research").skillMarkdown;
   check("A4 an off skill's fields", d.ok && d.state === "off" && d.text.includes("Description: Researches a market") && d.text.includes("When to use:") && d.text.includes("Outputs:") && d.text.includes("Safety notes:"), d.text);
   check("A4 what it needs", d.text.includes("Needs:\n- Web search and pages"), d.text);
-  check("A4 how it is turned on", d.text.includes("State: Off here: an Admin turns it on with Enable on the Skills page") && d.text.includes("You can't load it on this turn"), d.text);
+  check("A4 how it is turned on", d.text.includes("State: Off here: an Admin turns it on with the Turn on button on the Skills page") && d.text.includes("You can't load it on this turn"), d.text);
   check("A4 never its instructions", !d.text.includes(md.split("\n").find((line) => line.trim().length > 40) ?? "zzzz"), d.text);
   check("A4 wrapped", d.text.startsWith('<skill-description id="market-research">') && d.text.trimEnd().endsWith("</skill-description>"));
   check("A4 an on skill says load it", core.describeMindStoneSkillForTurn(dir, "qa").state === "on" && core.describeMindStoneSkillForTurn(dir, "qa").text.includes("Load it with skill_load"));
@@ -307,7 +307,7 @@ try {
   check("A4 a built-in that isn't installed is described from the built-in", core.describeMindStoneSkillForTurn(uninstalled, "deck-builder").state === "not_installed");
   // A5.
   const refused = core.loadMindStoneSkillForTurn(dir, "proposal-writer");
-  check("A5 skill_load refuses an off skill, saying how it is turned on", !refused.ok && refused.reason === "off" && refused.text.includes("is off here: an Admin turns it on with Enable on the Skills page") && refused.text.includes("Skills you can load: qa.") && !refused.text.includes("<skill id="), refused.text);
+  check("A5 skill_load refuses an off skill, saying how it is turned on", !refused.ok && refused.reason === "off" && refused.text.includes("is off here: an Admin turns it on with the Turn on button on the Skills page") && refused.text.includes("Skills you can load: qa.") && !refused.text.includes("<skill id="), refused.text);
   const listed = core.loadMindStoneSkillForTurn(dir, "proposal-writer", { only: ["proposal-writer"] });
   check("A5 with a list that names it, it loads", listed.ok && listed.text.includes('<skill id="proposal-writer">'));
 }
@@ -514,7 +514,7 @@ check("G4 qa loads", toolResult(t).startsWith('The skill "qa", loaded.'), toolRe
 check("G4 and the load is recorded", Boolean(core.readMindStoneSkillUsage(skillsDir).lastLoaded.qa));
 t = "M-CALL skill_load {\"id\":\"proposal-writer\"}";
 await chat("admin", t);
-check("G5 an off skill is refused, saying how it is turned on", toolResult(t).includes("is off here: an Admin turns it on with Enable on the Skills page"), toolResult(t));
+check("G5 an off skill is refused, saying how it is turned on", toolResult(t).includes("is off here: an Admin turns it on with the Turn on button on the Skills page"), toolResult(t));
 check("G5 and its refusal isn't recorded as a use", !core.readMindStoneSkillUsage(skillsDir).lastLoaded["proposal-writer"]);
 
 // G6. Enable turns one on.
