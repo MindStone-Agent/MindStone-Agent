@@ -11,6 +11,7 @@ import {
   type MindStoneConfig,
 } from "@mindstone-agent/core";
 import { connectorEndpoint } from "./endpoints.js";
+import { ConnectorConfigError, ConnectorHttpError, ConnectorTransientError } from "./start-retry.js";
 
 /**
  * Slack connector MVP (issue #18) on the shared connector framework.
@@ -59,7 +60,7 @@ async function callSlack<T extends { ok?: boolean; error?: string }>(ctx: Connec
   });
   const payload = (await response.json().catch(() => undefined)) as T | undefined;
   if (!response.ok || !payload?.ok) {
-    throw new Error(`Slack ${method} failed: HTTP ${response.status}${payload?.error ? ` — ${payload.error}` : ""}`);
+    throw new ConnectorHttpError(response.status, `Slack ${method} failed: HTTP ${response.status}${payload?.error ? ` — ${payload.error}` : ""}`);
   }
   return payload;
 }
@@ -71,7 +72,7 @@ function resolveAppToken(ctx: ConnectorContext): string {
   } as Record<string, unknown>);
   const resolved = resolveConnectorCredential(ref);
   if (!resolved.present) {
-    throw new Error(`Slack app-level token unresolved (appTokenEnv/appTokenFile): ${!resolved.present ? resolved.error : ""}`);
+    throw new ConnectorConfigError(`Slack app-level token unresolved (appTokenEnv/appTokenFile): ${!resolved.present ? resolved.error : ""}`);
   }
   ctx.registerSecret?.(resolved.value);
   return resolved.value;
@@ -157,7 +158,7 @@ export const SLACK_CONNECTOR: MindStoneConnector = {
   setup: SLACK_SETUP,
 
   async startInbound(ctx, onMessage): Promise<ConnectorInboundHandle> {
-    if (!ctx.credential) throw new Error("Slack bot token is not resolved (configure tokenEnv or tokenFile)");
+    if (!ctx.credential) throw new ConnectorConfigError("Slack bot token is not resolved (configure tokenEnv or tokenFile)");
     const botToken = ctx.credential;
     const appToken = resolveAppToken(ctx);
 
@@ -224,16 +225,38 @@ export const SLACK_CONNECTOR: MindStoneConnector = {
 
       await new Promise<void>((resolve, reject) => {
         ws.onopen = () => resolve();
-        const failTimer = setTimeout(() => reject(new Error("Slack Socket Mode connection timed out")), 10_000);
+        const failTimer = setTimeout(() => {
+          // Nothing will ever stop a socket that never opened: close it here, so a
+          // gateway retry doesn't find the first one still trying.
+          try {
+            ws.close();
+          } catch {
+            // already closed
+          }
+          reject(new ConnectorTransientError("Slack Socket Mode connection timed out"));
+        }, 10_000);
         ws.addEventListener("open", () => clearTimeout(failTimer), { once: true });
         ws.addEventListener("error", () => {
           clearTimeout(failTimer);
-          reject(new Error("Slack Socket Mode connection failed"));
+          reject(new ConnectorTransientError("Slack Socket Mode connection failed"));
         }, { once: true });
       });
     };
 
-    await connect();
+    try {
+      await connect();
+    } catch (error) {
+      // A failed start hands back no handle, so nothing could ever stop what
+      // connect() armed: take it down here, or a gateway retry runs beside it.
+      stopped = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try {
+        socket?.close();
+      } catch {
+        // already closed
+      }
+      throw error;
+    }
 
     return {
       stop: () => {
@@ -249,7 +272,7 @@ export const SLACK_CONNECTOR: MindStoneConnector = {
   },
 
   async sendOutbound(ctx, message: ConnectorOutboundMessage): Promise<void> {
-    if (!ctx.credential) throw new Error("Slack bot token is not resolved");
+    if (!ctx.credential) throw new ConnectorConfigError("Slack bot token is not resolved");
     if (!message.chatId) throw new Error("Slack outbound requires chatId (channel)");
     // Reply in-thread: an existing thread wins; otherwise channel replies root a
     // thread on the triggering message (polite default); DMs stay flat.
@@ -263,7 +286,7 @@ export const SLACK_CONNECTOR: MindStoneConnector = {
 
   async probe(ctx) {
     try {
-      if (!ctx.credential) throw new Error("bot token unresolved");
+      if (!ctx.credential) throw new ConnectorConfigError("bot token unresolved");
       const identity = await callSlack<{ ok: boolean; user?: string; user_id?: string }>(ctx, ctx.credential, "auth.test");
       return { ok: true, detail: `bot ${identity.user ?? identity.user_id}` };
     } catch (error) {

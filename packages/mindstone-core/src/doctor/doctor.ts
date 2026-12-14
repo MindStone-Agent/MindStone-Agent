@@ -1271,14 +1271,27 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const troubled = connectorStatuses.filter(
       (status) => status.runtime.state === "error" || (status.credential.configured && !status.credential.present),
     );
+    // A connector waiting to start again (#486) is not a failure: its start
+    // failed transiently and is being retried.
+    const retrying = connectorStatuses.filter((status) => status.runtime.state === "retrying");
     const deadLetters = connectorStatuses.filter((status) => status.queue.dead > 0);
     check(
       checks,
-      troubled.length > 0 || deadLetters.length > 0 ? "warn" : "pass",
+      troubled.length > 0 || retrying.length > 0 || deadLetters.length > 0 ? "warn" : "pass",
       "connectors.catalog",
       "Channel connectors healthy",
       [
         `${connectorStatuses.length} configured`,
+        ...(retrying.length
+          ? [
+              `retrying (not a failure): ${retrying
+                .map(
+                  (status) =>
+                    `${status.connectorId} (attempt ${status.runtime.retryAttempt ?? "?"}, next retry at ${status.runtime.nextRetryAt ?? "unknown"}${status.runtime.lastError ? `: ${status.runtime.lastError}` : ""})`,
+                )
+                .join("; ")}`,
+            ]
+          : []),
         ...(troubled.length
           ? [
               `troubled: ${troubled
