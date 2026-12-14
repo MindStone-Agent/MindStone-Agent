@@ -92,6 +92,12 @@ CONFIG_JSON_COMPACT="${TMP_DIR}/config-json-compact"; CONFIG_IMAGES_GATEWAY_FIRS
 # Image tags (one per line) whose `docker tag` fails (the image it should name is gone), whose `docker tag` exits 0 but
 # changes nothing, and whose `docker image rm` changes nothing.
 TAG_FAIL="${TMP_DIR}/tag-fail"; TAG_NOOP="${TMP_DIR}/tag-noop"; RM_FAIL="${TMP_DIR}/rm-fail"
+# INSPECT_DAEMON_ERR: docker image inspect -f, tag and image rm fail as with a daemon that doesn't answer (exit 1, as
+# "No such image" does); INSPECT_ERR_AFTER_BUILD sets it at the end of a build. TERM_AT_TAG: the first docker tag sends
+# the installer a TERM first. CONFIG_JSON_FAIL: `config --format json` exits 1 (a Compose without the flags).
+# CONFIG_IMAGES_SUBSTRING: `config --images gateway` lists <project>-gateway-x, not <project>-gateway.
+INSPECT_DAEMON_ERR="${TMP_DIR}/inspect-daemon-err"; INSPECT_ERR_AFTER_BUILD="${TMP_DIR}/inspect-err-after-build"
+TERM_AT_TAG="${TMP_DIR}/term-at-tag"; CONFIG_JSON_FAIL="${TMP_DIR}/config-json-fail"; CONFIG_IMAGES_SUBSTRING="${TMP_DIR}/config-images-substring"
 CRASH_AFTER_BUILD="${TMP_DIR}/crash-after-build"; MKTEMP_FAIL_GATEWAY_ENV="${TMP_DIR}/mktemp-fail-gateway-env"
 GATEWAY_CHECK_FAIL="${TMP_DIR}/gateway-check-fail"; INT_AT_CHECK="${TMP_DIR}/int-at-check"
 INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"; CP_FAIL_LIBRECHAT="${TMP_DIR}/cp-fail-librechat"
@@ -99,6 +105,7 @@ OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
 export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
 export CONFIG_JSON_COMPACT CONFIG_IMAGES_GATEWAY_FIRST TAG_FAIL TAG_NOOP RM_FAIL
+export INSPECT_DAEMON_ERR INSPECT_ERR_AFTER_BUILD TERM_AT_TAG CONFIG_JSON_FAIL CONFIG_IMAGES_SUBSTRING
 export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD CP_FAIL_LIBRECHAT
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -155,8 +162,14 @@ case "$*" in
   "compose version --short") echo 2.33.1; exit 0 ;;
   "volume inspect "*) grep -qxF "$3" "${VOLUMES}"; exit $? ;;
   # The stack's image tags: IMAGE_IDS holds "name id" lines; a build gives each built service a new id.
-  "image inspect -f {{.Id}} "*) awk -v n="$5" '$1 == n { print $2; f = 1 } END { exit !f }' "${IMAGE_IDS}"; exit $? ;;
+  "image inspect -f {{.Id}} "* | "tag "* | "image rm "*)
+    if [[ -e "${INSPECT_DAEMON_ERR}" ]]; then echo "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory" >&2; exit 1; fi ;;
+esac
+case "$*" in
+  # A tag that names no image: Docker's own words, exit 1.
+  "image inspect -f {{.Id}} "*) awk -v n="$5" '$1 == n { print $2; f = 1 } END { exit !f }' "${IMAGE_IDS}" && exit 0; echo "Error response from daemon: No such image: $5" >&2; exit 1 ;;
   "tag "*)
+    if [[ -e "${TERM_AT_TAG}" && -s "${INSTALLER_PID_FILE}" ]]; then rm -f "${TERM_AT_TAG}"; kill -TERM "$(cat "${INSTALLER_PID_FILE}")"; sleep 1; fi
     if [[ -f "${TAG_FAIL}" ]] && grep -qxF "$3" "${TAG_FAIL}"; then echo "Error response from daemon: No such image: $2" >&2; exit 1; fi
     if [[ -f "${TAG_NOOP}" ]] && grep -qxF "$3" "${TAG_NOOP}"; then exit 0; fi
     { grep -v "^$3 " "${IMAGE_IDS}"; echo "$3 $2"; } >"${IMAGE_IDS}.new"; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"; exit 0 ;;
@@ -233,6 +246,9 @@ config_json() {
           "required": true
         }
       },
+      "labels": {
+        "image": "decoy/a-label-not-the-image:1"
+      },
       "networks": {
         "app": null,
         "db": null
@@ -282,7 +298,8 @@ JSON
 }
 case "$*" in
   # CONFIG_IMAGES_EMPTY: a Compose whose config prints nothing (the installer falls back to <project>-<service>).
-  *" config --format json")
+  *" config --format json"*)
+    if [[ -e "${CONFIG_JSON_FAIL}" ]]; then echo "unknown flag: --no-env-resolution" >&2; exit 1; fi
     [[ ! -e "${CONFIG_IMAGES_EMPTY}" ]] || exit 0
     if [[ -e "${CONFIG_JSON_COMPACT}" ]]; then config_json | node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0, "utf8"))) + "\n")'; else config_json; fi
     exit 0 ;;
@@ -294,6 +311,8 @@ case "$*" in
     if [[ "${svc}" == console ]]; then
       if [[ -e "${CONFIG_IMAGES_GATEWAY_FIRST}" ]]; then printf '%s\n' "$(image_name gateway)" "$(image_name console)" getmeili/meilisearch:v1.35.1 mongo:8.0.20
       else printf '%s\n' getmeili/meilisearch:v1.35.1 "$(image_name gateway)" "$(image_name console)" mongo:8.0.20; fi
+    elif [[ "${svc}" == gateway && -e "${CONFIG_IMAGES_SUBSTRING}" ]]; then
+      printf '%s-x\n' "$(image_name gateway)"
     else
       image_name "${svc}"
     fi
@@ -307,6 +326,7 @@ case "$*" in
       if [[ -e "${BUILD_HALF_FAIL}" ]]; then echo "stub: the console's build failed" >&2; exit 1; fi
     done
     [[ ! -e "${CRASH_AFTER_BUILD}" ]] || : >"${MKTEMP_FAIL_GATEWAY_ENV}"
+    [[ ! -e "${INSPECT_ERR_AFTER_BUILD}" ]] || : >"${INSPECT_DAEMON_ERR}"
     exit 0 ;;
   *" run --rm --no-deps -T --entrypoint node gateway -")
     # The check of the gateway image just built: its node, in its working folder. GATEWAY_CHECK_FAIL: it can't run.
@@ -541,6 +561,14 @@ touch "${DERIVE_NO_ENV}"
 run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
 rm -f "${DERIVE_NO_ENV}" "${RM_FAIL}"
 check "(retag) a tag the build added that can't be taken off: named, and the stack never called as it was" '[[ "${rc}" != 0 && "${out}" == *"The image freshnokeyproj-egress couldn'"'"'t be taken off (it wasn'"'"'t there before this run): remove it before the next docker compose up."* && "${out}" != *"as they were before this run"* ]] && grep -q "^freshnokeyproj-egress " "${IMAGE_IDS}"'
+grep -v "^freshnokeyproj-" "${IMAGE_IDS}" >"${IMAGE_IDS}.new" || true; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"
+# The daemon stops answering after the build: tag, rm and inspect fail (exit 1, as "No such image" does). Tags the build
+# added can't be read back, so they count as not taken off.
+touch "${DERIVE_NO_ENV}" "${INSPECT_ERR_AFTER_BUILD}"
+run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
+rm -f "${DERIVE_NO_ENV}" "${INSPECT_ERR_AFTER_BUILD}" "${INSPECT_DAEMON_ERR}"
+check "(daemon) docker not answering during the rollback, a first install: each tag the build added named, never as they were" '[[ "${rc}" != 0 && "${out}" == *"The image freshnokeyproj-console couldn'"'"'t be taken off (it wasn'"'"'t there before this run)"* && "${out}" == *"The image freshnokeyproj-gateway couldn'"'"'t be taken off"* && "${out}" != *"as they were before this run"* ]]'
+grep -v "^freshnokeyproj-" "${IMAGE_IDS}" >"${IMAGE_IDS}.new" || true; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"
 
 echo "== (entry) and (match): the gateway's start with that gateway.env =="
 FR="${TMP_DIR}/fresh-runtime"
@@ -560,6 +588,7 @@ echo "== (secrets) the private key is never shown or passed to the gateway =="
 check "(secrets) not in the installer's output, .env, gateway.env or the docker and curl calls" '! leaks "${F}" "${fresh_out}" "${F}/.env" "${F}/gateway.env" "${fresh_calls}"'
 check "(secrets) not in the entrypoint's output or the doctor's" '! leaks "${F}" "${fresh_entry_out}" "${fresh_doctor}"'
 check "(secrets) not in the gateway's config.json" '! leaks "${F}" "${FR}/data/config.json"'
+check "(secrets) the image names are read with config --format json --no-env-resolution (console.env not resolved), never without it" 'grep -qE "compose.* config --format json --no-env-resolution$" <<<"${fresh_calls}" && ! grep -qE "compose.* config --format json$" <<<"${fresh_calls}"'
 
 echo "== (rerun) a re-run keeps the key =="
 key_before="$(value "${F}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY | shasum -a 256)"
@@ -568,6 +597,21 @@ run "${F}" freshproj
 check "(rerun) the re-run goes ahead" '[[ "${rc}" == 0 ]]'
 check "(rerun) console.env keeps its key, and gateway.env the same public key" '[[ "$(value "${F}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY | shasum -a 256)" == "${key_before}" && "$(value "${F}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" == "${pub_before}" ]]'
 check "(secrets) the re-run doesn't show it either" '! leaks "${F}" "${out}" "${CALLS}" "${F}/gateway.env"'
+# A Compose whose config --format json fails (no --no-env-resolution, say): Compose's own names, and the run goes on.
+touch "${CONFIG_JSON_FAIL}"
+run "${F}" freshproj
+rm -f "${CONFIG_JSON_FAIL}"
+check "(fallback) config --format json fails: the install goes on with Compose's own names, built and started, no warning" '[[ "${rc}" == 0 && "${out}" != *"may not be put back"* ]] && grep -qE "compose.* build$" "${CALLS}" && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+# config --images lists <project>-gateway-x for the gateway: a name that only contains the chosen one isn't it.
+touch "${CONFIG_IMAGES_SUBSTRING}"
+run "${F}" freshproj
+rm -f "${CONFIG_IMAGES_SUBSTRING}"
+check "(crosscheck) config --images lists freshproj-gateway-x, not freshproj-gateway: the warning names the gateway" '[[ "${rc}" == 0 && "${out}" == *"docker compose config --images doesn'"'"'t list freshproj-gateway for the gateway service"* && "$(grep -c "may not be put back" <<<"${out}")" == 1 ]]'
+# Docker not answering before the build: the images can't be recorded, so nothing is built.
+touch "${INSPECT_DAEMON_ERR}"
+run "${F}" freshproj
+rm -f "${INSPECT_DAEMON_ERR}"
+check "(daemon) docker not answering when the images are recorded: stops before the build, saying so" '[[ "${rc}" != 0 && "${out}" == *"The stack'"'"'s images couldn'"'"'t be read (docker image inspect freshproj-gateway failed with an error other than No such image): is the Docker daemon answering? Nothing was built"* ]] && ! grep -qE "compose.* (build|up)( |$)" "${CALLS}"'
 
 echo "== (upgrade) an install made by v0.3.9-beta's installer =="
 U="${TMP_DIR}/upgrade"
@@ -666,6 +710,12 @@ rm -f "${DERIVE_NO_SIGNER}" "${TAG_NOOP}"
 check "(retag) docker tag exits 0 but the tag stays on the image just built: the tag named, never as they were" '[[ "${rc}" != 0 && "${out}" == *"The image olderflagproj-sandbox couldn'"'"'t be put back to ${sandbox_before}: tag it back before the next docker compose up."* && "${out}" != *"as they were before this run"* ]]'
 docker_stub_tag "${sandbox_before}" olderflagproj-sandbox
 check "(retag) setup: the stack's tags back where they were before these two runs" '[[ "$(images_of olderflagproj)" == "${imgs_before}" ]]'
+cp "${IMAGE_IDS}" "${TMP_DIR}/image-ids-before-daemon"
+touch "${DERIVE_NO_SIGNER}" "${INSPECT_ERR_AFTER_BUILD}"
+run "${OF}" olderflagproj --console-source "${CON_NEW}" --console-port "${OTHER_PORT}"
+rm -f "${DERIVE_NO_SIGNER}" "${INSPECT_ERR_AFTER_BUILD}" "${INSPECT_DAEMON_ERR}"
+check "(daemon) docker not answering during the rollback of a running stack: the Console's tag named, never as they were" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* && "${out}" == *"The image olderflagproj-console couldn'"'"'t be put back to ${console_before}: tag it back before the next docker compose up."* && "${out}" != *"as they were before this run"* ]]'
+cp "${TMP_DIR}/image-ids-before-daemon" "${IMAGE_IDS}"
 
 echo "== (clone) the Console cloned at its ref, Users' agents on =="
 CL="${TMP_DIR}/clone-flag"
@@ -775,6 +825,11 @@ touch "${DERIVE_ODD}"
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
 rm -f "${DERIVE_ODD}"
 check "(stop) a derive line that only contains NO_SIGNER isn't the answer: refused as an unreadable key, put back" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* && "${out}" != *"enforcement stays off"* && "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
+# A TERM while a refusal's rollback runs (sent by its first docker tag): the rollback runs to its end.
+touch "${DERIVE_ODD}" "${TERM_AT_TAG}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${DERIVE_ODD}" "${TERM_AT_TAG}"
+check "(interrupt) a TERM during a refusal's rollback: it runs to its end, the images and files put back, as they were said" '[[ "${rc}" != 0 && ! -e "${TERM_AT_TAG}" && "${out}" == *"as they were before this run"* && "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]] && grep -q "^docker tag " "${CALLS}"'
 # A copy-back that fails part-way (a full disk on librechat.yaml).
 file_sum() { if [[ -f "$1" ]]; then shasum -a 256 <"$1"; else echo none; fi; }
 cp "${GW}/librechat.yaml" "${TMP_DIR}/librechat-before.yaml"

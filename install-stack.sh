@@ -120,9 +120,12 @@ ROLLBACK_FILES_DIR=""
 ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
 rollback_refused_build() {
   local name id now images_failed=""
+  # A rollback can't be cut short by Ctrl-C or a TERM: it always runs to its end (the docker calls in it too).
+  trap '' INT TERM
   ROLLBACK_ARMED=""
   # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it should
-  # name may be gone). One that isn't back is named, and the stack isn't called as it was.
+  # name may be gone). One that isn't back, or that docker can't read back, is named, and the stack isn't called as it
+  # was.
   while read -r name id; do
     [[ -n "${name}" ]] || continue
     if [[ -n "${id}" ]]; then
@@ -130,7 +133,7 @@ rollback_refused_build() {
     else
       docker image rm "${name}" >/dev/null 2>&1 </dev/null || true
     fi
-    now="$(docker image inspect -f '{{.Id}}' "${name}" 2>/dev/null </dev/null || true)"
+    now="$(image_id "${name}")" || now="(unreadable)"
     [[ "${now}" != "${id}" ]] || continue
     images_failed+=" ${name}"
     if [[ -n "${id}" ]]; then
@@ -164,6 +167,14 @@ rollback_refused_build() {
   elif [[ -z "${images_failed}" ]]; then
     printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
   fi
+}
+# image_id NAME: the id of the image the tag NAME names, or nothing when docker says there is no such image. Returns 1
+# when docker can't say (the daemon not answering, say): a failed inspect counts as "no such image" only when docker
+# says so, since both exit 1.
+image_id() {
+  local id
+  if id="$(docker image inspect -f '{{.Id}}' "$1" 2>/dev/null </dev/null)"; then printf '%s' "${id}"; return 0; fi
+  [[ "$(docker image inspect -f '{{.Id}}' "$1" 2>&1 >/dev/null </dev/null)" == *"No such image"* ]]
 }
 # A service's own image in `docker compose config --format json` on stdin (indented two spaces a level, as Compose
 # prints it): its image:, or nothing when it names none. Read only inside that service's block of services.
@@ -1424,8 +1435,10 @@ MSG
   # interrupt puts them back (rollback_refused_build). Each service's own image: its image: in the resolved config
   # (compose.override.yml's included), else Compose's own name, <project>-<service>. Never a line of `config --images`
   # for it, which lists the service's dependencies too, in no set order; that list only cross-checks the name.
-  local service image_name config_json listed
-  config_json="$(dc config --format json 2>/dev/null)" || config_json=""
+  # Read without resolving env_file (--no-env-resolution): the image names need none of console.env's secrets. A Compose
+  # that can't do this falls back to Compose's own names, with the cross-check below.
+  local service image_name image_id_before config_json listed
+  config_json="$(dc config --format json --no-env-resolution 2>/dev/null)" || config_json=""
   ROLLBACK_IMAGES=""
   for service in gateway sandbox egress console; do
     image_name="$(service_image "${service}" <<<"${config_json}")"
@@ -1434,7 +1447,8 @@ MSG
     if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then
       warn "docker compose config --images doesn't list ${image_name} for the ${service} service: if this run stops before the stack starts, the ${service} image may not be put back."
     fi
-    ROLLBACK_IMAGES+="${image_name} $(docker image inspect -f '{{.Id}}' "${image_name}" 2>/dev/null || true)"$'\n'
+    image_id_before="$(image_id "${image_name}")" || fail "The stack's images couldn't be read (docker image inspect ${image_name} failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is."
+    ROLLBACK_IMAGES+="${image_name} ${image_id_before}"$'\n'
   done
   ROLLBACK_ARMED=1
   dc build || fail "docker compose build failed (see above). Run this again."
