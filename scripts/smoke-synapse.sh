@@ -2084,7 +2084,7 @@ NOPROV_ID="$(push '{"channel":"general","sender_handle":"alice","body":"@assista
 wait_for_posted "$((BEFORE + 1))" 80
 [[ "$(last_post_field reply_to)" == "${NOPROV_ID}" && "$(last_post_field body)" == *"This agent isn't set up yet. Ask your Admin to finish setup in the Console." ]] || fail "with no model set up the mention did not get the setup line: $(last_post_field body)"
 [[ "$(last_post_field body)" != *"settings"* ]] || fail "a regular sender was told where setup is: $(last_post_field body)"
-grep -q "was answered with the setup-incomplete line (no model or routing is set up)" "${GATEWAY_LOG}" || fail "the missing setup was not logged"
+grep -qxF "[mindstone] setup_incomplete: a connector synapse turn was answered with the setup line, not a model reply: no model or routing is set up. Fix: Open MindStone settings in the Console and choose Set up MindStone." "${GATEWAY_LOG}" || fail "the missing setup was not logged as one setup_incomplete line (#593)"
 stop_gateway
 kill "${tool_stub_pid}" >/dev/null 2>&1 || true
 echo "ok: a turn with no final text posts one fixed no-answer reply, never intermediate text"
