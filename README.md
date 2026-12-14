@@ -94,7 +94,7 @@ whole-suite number.
 **In the Console, proven by the fresh-install journey on main (December 2026).** The journey (`e2e/mindstone-journey` in the Console repo) installs the whole stack from scratch and drives it through the browser only. As of 2026-12-05 it passes on main:
 - one-command install; guided setup in the browser (provider, model, persona, memory with a live embedding test, optional connector, About you); every setup choice can be changed later in MindStone settings;
 - MindStone settings opens on an **Overview** (where setup stands, your choices, what the agent knows about you); configuration, secrets and restart sit under **Advanced**, behind a one-hour advanced-settings permission;
-- **Skills page:** view, edit, install, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals** (the page can also turn on a built-in that is Off, MindStone-Agent #462, which the journey doesn't drive yet);
+- **Skills page:** view, edit, install, turn on, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals**;
 - personas built in the Console or by the agent, approved in the Console;
 - **automatic recall on by default**, across chats; regular users never see the owner's memory or documents.
 
