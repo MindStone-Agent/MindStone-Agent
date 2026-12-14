@@ -26,6 +26,11 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **Building a draft from a built-in under its own id now needs force** (#462): every built-in is installed (on or off), so the draft would replace it. Give the draft a new id to keep the built-in.
 - **The tool-use eval sets `skills.listAvailable` false** and counts every built-in as seeded, so its cases' prompts and tools are what they were.
 
+### Fixed
+- **A chat answered with the setup line is now in the gateway's log** (#593). On an install that isn't set up, the gateway logged nothing when it answered a Console, API, RPC, REST or App Engine chat with the setup line, so "no error in the log" couldn't tell an answered chat from one that never arrived. Every such answer, connectors included, is now exactly one line, `[mindstone] setup_incomplete: a <surface> turn was answered with the setup line, ...`, naming the surface (`openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>`) and the fix, never the user, the sender or the message.
+  - **Connectors:** this line replaces the one they already wrote, `[mindstone-gateway] connector <id>: the message <id> was answered with the setup-incomplete line ...`, which also named the platform's message id. A log search for the old text finds the new line by `setup_incomplete: a connector`.
+  - `npm run smoke:setup-incomplete` and `npm run smoke:setup-incomplete-connectors` require one line per setup answer on every surface and connector they drive (as many lines as `setup_incomplete` events), and none on a configured install.
+
 ## [0.3.11-beta] - 2026-12-14
 
 Tested with **MindStone Console 0.2.8-beta**.
