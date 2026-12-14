@@ -656,6 +656,45 @@ port_is_ours() {
     grep -q "127.0.0.1:$1->"
 }
 
+# A compose project belongs to one install folder (#483). Compose labels every container with the
+# folder it ran for (com.docker.compose.project.working_dir: INSTALL_DIR, which dc passes as
+# --project-directory). Containers of this project from another folder, from one that no longer
+# exists, or with no folder recorded stop the run before anything is written or started. Stopped
+# containers count (-a). Both sides are compared as physical paths, one line at a time (a path may
+# hold spaces). An update of the same folder goes on as before.
+check_project_owner() {
+  local name="$1" here="${INSTALL_DIR}" errfile listed line dir resolved why rc=0
+  if [[ -d "${here}" ]]; then
+    here="$(CDPATH='' cd -P -- "${here}" && pwd -P)" || fail "${INSTALL_DIR} can't be read."
+  fi
+  errfile="$(mktemp "${TMPDIR:-/tmp}/mindstone-ps.XXXXXX")"
+  listed="$(docker ps -a --filter "label=com.docker.compose.project=${name}" --format 'dir={{.Label "com.docker.compose.project.working_dir"}}' 2>"${errfile}")" || rc=$?
+  why="$(tr '\n' ' ' <"${errfile}")"
+  rm -f "${errfile}"
+  why="${why%"${why##*[![:space:]]}"}"
+  if [[ "${rc}" != 0 ]]; then
+    fail "The installer couldn't list Docker's containers to check that the project name ${name} isn't another install's (docker ps -a failed with exit code ${rc}${why:+: ${why}}). Nothing was changed."
+  fi
+  while IFS= read -r line; do
+    # A line ending (CR) is not part of the folder; a space is (a folder's name may end in one).
+    line="${line%$'\r'}"
+    [[ -n "${line}" ]] || continue
+    # docker prints one dir= line per container: a line without it is the rest of a label that holds a
+    # line break, so that container's folder can't be read.
+    [[ "${line}" == dir=* ]] || fail "A container in Docker carries the compose project name ${name} with a folder label the installer can't read (it holds a line break), so it can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    dir="${line#dir=}"
+    [[ -n "${dir}" ]] || fail "A container in Docker carries the compose project name ${name} but no folder label, so the installer can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    # This install's own folder, deleted since and installed into again, is still this folder: the label
+    # is the very path this run installs into (the installer records the path it resolved), and it goes
+    # on, as an update does. Only that exact path counts: no symlink or ".." is followed here.
+    [[ -e "${dir}" || "${dir}" != "${here}" ]] || continue
+    resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)" ||
+      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). Nothing was changed."
+    [[ "${resolved}" == "${here}" ]] ||
+      fail "A MindStone stack named ${name} is already installed at ${dir}. Update that one (run this installer with --dir \"${dir}\"), or install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+  done <<<"${listed}"
+}
+
 # -------------------------------------------------------------------------
 # The host updater (#322 part C): a launchd agent (macOS) or a systemd user timer (Linux) that
 # runs <dir>/updater/mindstone-updater.sh every minute, as this user.
@@ -965,6 +1004,9 @@ MSG
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
   fi
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
+  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
+  # The name compose will use is this folder's, or the run stops here (#483).
+  check_project_owner "${COMPOSE_PROJECT_NAME}"
 
   # -------------------------------------------------------------------------
   # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.
@@ -1061,7 +1103,6 @@ MSG
   previous_ollama_url="$(env_get "${ENV_FILE}" OLLAMA_BASE_URL)"
   ollama_url="$(setting OLLAMA_BASE_URL "${ollama_url}" MINDSTONE_OLLAMA_BASE_URL "${HOST_OLLAMA_URL}")"
 
-  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   for ref in "${MINDSTONE_REF}" "${CONSOLE_REF}"; do
     # The refs go into download URLs and into git: no "..", which a URL path collapses into
     # another repository, no leading "-", no empty path segment.
