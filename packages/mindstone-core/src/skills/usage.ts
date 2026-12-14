@@ -11,6 +11,10 @@
  *   a gateway turn on an install configured that way, and every terminal turn (`mindstone chat`, the TUI,
  *   App Engine from the CLI, the Pi adapter), each in the skills directory it read its skills from.
  *
+ * - `write-failed.json`: the last time a record couldn't be written, kept where it can be, so a restart doesn't
+ *   forget it. Whether the folder can be written at all is checked again (probeMindStoneSkillUsageWritable) at a
+ *   gateway start and each time the Skills page reads its note: a folder that can't be written means unknown.
+ *
  * Writing is best effort and never fails a turn; a write that fails is reported to the caller, which must
  * then treat usage as unknown. Reading never throws.
  */
@@ -32,6 +36,8 @@ export type MindStoneSkillUsage = {
   lastLoaded: Record<string, string>;
   /** Files that are there but can't be read: whatever they held is unknown. */
   unreadable: string[];
+  /** The last time a record couldn't be written (write-failed.json). */
+  writeFailedAt?: string;
 };
 
 function usageDir(skillsDir: string): string {
@@ -87,6 +93,33 @@ function touch(skillsDir: string, name: string, now: number): boolean {
     writeAt(dir, name, new Date(now).toISOString());
     return true;
   } catch {
+    noteWriteFailed(skillsDir, now);
+    return false;
+  }
+}
+
+/** Remembers on disk, where it can, that a record couldn't be written: best effort, never throws. */
+function noteWriteFailed(skillsDir: string, now: number): void {
+  try {
+    writeAt(ensureUsageDir(skillsDir), "write-failed.json", new Date(now).toISOString());
+  } catch {
+    // The folder can't be written at all: the probe finds that again at every check.
+  }
+}
+
+/**
+ * Whether usage can be recorded here now: the folder is made if missing, and a file is written into it and removed.
+ * False (and remembered where it can be) when not. Callers count a false as usage unknown.
+ */
+export function probeMindStoneSkillUsageWritable(skillsDir: string, now: number = Date.now()): boolean {
+  try {
+    const dir = ensureUsageDir(skillsDir);
+    const probe = join(dir, `.probe.${process.pid}.${randomBytes(4).toString("hex")}`);
+    writeFileSync(probe, "", { mode: 0o600 });
+    rmSync(probe, { force: true });
+    return true;
+  } catch {
+    noteWriteFailed(skillsDir, now);
     return false;
   }
 }
@@ -107,6 +140,11 @@ export function recordMindStoneSkillsFullForm(skillsDir: string, now: number = D
  * when it couldn't be read or written (usage is then unknown).
  */
 export function ensureMindStoneSkillUsageSince(skillsDir: string, now: number = Date.now()): { ok: boolean; since?: string } {
+  // A folder that can't be written is not "ok" even with since.json there: nothing more will be recorded.
+  if (!probeMindStoneSkillUsageWritable(skillsDir, now)) {
+    const since = readAt(join(usageDir(skillsDir), "since.json")).at;
+    return { ok: false, ...(since ? { since } : {}) };
+  }
   try {
     const dir = ensureUsageDir(skillsDir);
     const current = readAt(join(dir, "since.json"));
@@ -142,6 +180,7 @@ export function readMindStoneSkillUsage(skillsDir: string): MindStoneSkillUsage 
     if (!read.at) continue;
     if (name === "since.json") out.since = read.at;
     else if (name === "full-form.json") out.fullFormAt = read.at;
+    else if (name === "write-failed.json") out.writeFailedAt = read.at;
     else {
       const match = /^loaded-(.+)\.json$/.exec(name);
       if (match && !validateSkillId(match[1]!)) out.lastLoaded[match[1]!] = read.at;

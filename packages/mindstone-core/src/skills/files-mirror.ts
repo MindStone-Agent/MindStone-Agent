@@ -14,6 +14,8 @@ function skillsToPublish(skillsDir: string): Map<string, SkillToPublish> {
   // The same list a turn uses: installed, loading, a valid id, not disabled; an unreadable disabled list is none.
   const active = resolveTurnMindStoneSkills(skillsDir);
   // Off by default (#462) is not off for a turn whose persona or workflow step lists the skill: its files are there too.
+  // So the sandbox has an off skill's files while skill_load refuses it. No built-in ships files today and only
+  // built-ins are off by default; a built-in that ships files needs a per-turn decision here first.
   for (const id of [...active.skills.map((summary) => summary.id), ...active.offByDefault]) {
     const summary = { id };
     const loaded = loadMindStoneSkillArtifact(skillsDir, summary.id, "installed");

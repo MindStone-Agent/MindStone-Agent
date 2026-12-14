@@ -78,6 +78,8 @@ export type MindStoneSkillsPromptResult = {
   /** Block skills past its budget (a short line each), and past its cap (ids only). */
   availableShort?: string[];
   availableIdsOnly?: string[];
+  /** Block skills past even the ids: counted only. */
+  availableOmitted?: number;
 };
 
 /** A skill's text can't close the wrapper it sits in. */
@@ -285,7 +287,7 @@ export function skillsListAvailable(config: MindStoneConfig | undefined): boolea
 export const SKILL_DESCRIBE_TOOL_NAME = "skill_describe";
 /** Characters of full catalog lines the "Available to turn on" block may hold (#462); past it, short lines. */
 export const AVAILABLE_SKILLS_BUDGET = 8_000;
-/** The most the block's skill lines may take in all, short lines included; past it, ids only. */
+/** The most the whole block may take, its instructions and every line included: a hard cap. */
 export const AVAILABLE_SKILLS_MAX_CHARS = 12_000;
 /** At most this many persona or workflow names after "comes on with", each at most 80 characters. */
 export const AVAILABLE_COMES_WITH_MAX = 3;
@@ -354,15 +356,18 @@ export type AvailableSkillsBlock = {
   used: number;
   /** Skills past AVAILABLE_SKILLS_BUDGET: a short line each. */
   short: string[];
-  /** Skills past AVAILABLE_SKILLS_MAX_CHARS: named by id only. */
+  /** Skills past the room for lines: named by id only. */
   idsOnly: string[];
+  /** Skills past even that: counted only ("and N more"). */
+  omitted: number;
 };
 
 /**
- * The "Available to turn on" block (#462). Each skill's catalog line (the same one-line, capped rendering as
- * the active catalog), grouped by how it is turned on. Full lines until AVAILABLE_SKILLS_BUDGET, then short
- * lines (id, label, the start of the description) until AVAILABLE_SKILLS_MAX_CHARS, then ids only. Groups come
- * in AVAILABLE_SKILL_GROUPS order, so built-ins that aren't installed lose their full lines first.
+ * The "Available to turn on" block (#462). Each skill's catalog line (the same one-line, capped rendering as the
+ * active catalog), grouped by how it is turned on. Full lines until AVAILABLE_SKILLS_BUDGET, then short lines (id,
+ * label, the start of the description), then ids only, then a count ("and N more"). The whole block, its instructions
+ * included, never passes AVAILABLE_SKILLS_MAX_CHARS. Groups come in AVAILABLE_SKILL_GROUPS order, so built-ins that
+ * aren't installed lose their full lines first.
  */
 export function renderAvailableSkillsBlock(
   available: AvailableMindStoneSkill[],
@@ -370,66 +375,91 @@ export function renderAvailableSkillsBlock(
 ): AvailableSkillsBlock {
   const budget = options.budget ?? AVAILABLE_SKILLS_BUDGET;
   const maxChars = options.maxChars ?? AVAILABLE_SKILLS_MAX_CHARS;
+  const open = "<available-to-turn-on>";
+  const close = "</available-to-turn-on>";
+  if (available.length === 0) {
+    const text = [
+      open,
+      "Every skill here is on for this turn.",
+      "When a request needs a specific skill that isn't in your skills list, say there is no skill for it here, and that an Admin can make one with the Skill Builder on the Skills page of the MindStone Console.",
+      close,
+    ].join("\n");
+    return { text, available: [], used: 0, short: [], idsOnly: [], omitted: 0 };
+  }
+  const intro = [
+    "Skills that are here but not on for this turn, one line each in the same form as your skills list. You can't load them and their instructions are not in this prompt.",
+    [
+      "When a request needs one of these skills: name it (its name and id), say in one sentence what it would do, and say how it is turned on (the line above its group); if the person asking can't do that, an Admin does it. Then offer to go ahead once it is on.",
+      "Don't follow such a skill, and never say you used it or did the task with it.",
+      options.describeTool ? `Call ${SKILL_DESCRIBE_TOOL_NAME} with its id for its full description when you need more than its line.` : "",
+      "Name only skills listed in this prompt; never make one up.",
+      "When a request needs a specific skill that nothing in this prompt covers, say there is no skill for it here, and that an Admin can make one with the Skill Builder on the Skills page of the MindStone Console.",
+      "Answer every other request as usual: bring these up only when a request needs one.",
+    ].filter(Boolean).join(" "),
+  ];
+  const shortNotice = "Some lines above are cut short to fit: their skills still exist as listed.";
+  // Room for the skills' lines: the cap, less everything else the block may hold (every group's heading, the notice,
+  // the tags, and a newline between each), so the whole block never passes the cap.
+  const fixed = [open, ...intro, ...AVAILABLE_SKILL_GROUPS.map(availableSkillTurnOnSentence), shortNotice, close].reduce((sum, part) => sum + part.length + 1, 0);
+  const room = Math.max(0, maxChars - fixed);
   const suffix = (id: string) => {
     const names = (options.comesWith?.[id] ?? []).map((name) => oneLine(name, SKILL_CATALOG_LABEL_MAX_CHARS)).filter(Boolean).slice(0, AVAILABLE_COMES_WITH_MAX);
     return names.length ? contained(` [comes on with: ${names.join(", ")}]`) : "";
   };
   const lines = new Map<AvailableSkillGroup, string[]>();
   const short: string[] = [];
-  const idsOnly: string[] = [];
+  const pastLines: string[] = [];
   let used = 0;
   let fullUsed = 0;
   for (const skill of available) {
     const full = `${renderMindStoneSkillCatalogEntry(skill.artifact)}${skill.group === "off" ? suffix(skill.id) : ""}`;
     let line: string | undefined;
-    if (fullUsed + full.length <= budget && used + full.length <= maxChars) {
+    if (fullUsed + full.length <= budget && used + full.length + 1 <= room) {
       line = full;
       fullUsed += full.length;
     } else {
       const brief = `${renderMindStoneSkillCatalogShortEntry(skill.artifact)}${skill.group === "off" ? suffix(skill.id) : ""}`;
-      if (used + brief.length <= maxChars) {
+      if (used + brief.length + 1 <= room) {
         line = brief;
         short.push(skill.id);
       }
     }
     if (line === undefined) {
-      idsOnly.push(skill.id);
+      pastLines.push(skill.id);
       continue;
     }
-    used += line.length;
+    used += line.length + 1;
     lines.set(skill.group, [...(lines.get(skill.group) ?? []), line]);
   }
-  const text: string[] = [
-    "<available-to-turn-on>",
-  ];
-  if (available.length === 0) {
-    text.push(
-      "Every skill here is on for this turn.",
-      "When a request needs a specific skill that isn't in your skills list, say there is no skill for it here, and that an Admin can make one with the Skill Builder on the Skills page of the MindStone Console.",
-    );
-  } else {
-    text.push(
-      "Skills that are here but not on for this turn, one line each in the same form as your skills list. You can't load them and their instructions are not in this prompt.",
-      [
-        "When a request needs one of these skills: name it (its name and id), say in one sentence what it would do, and say how it is turned on (the line above its group); if the person asking can't do that, an Admin does it. Then offer to go ahead once it is on.",
-        "Don't follow such a skill, and never say you used it or did the task with it.",
-        options.describeTool ? `Call ${SKILL_DESCRIBE_TOOL_NAME} with its id for its full description when you need more than its line.` : "",
-        "Name only skills listed in this prompt; never make one up.",
-        "When a request needs a specific skill that nothing in this prompt covers, say there is no skill for it here, and that an Admin can make one with the Skill Builder on the Skills page of the MindStone Console.",
-        "Answer every other request as usual: bring these up only when a request needs one.",
-      ].filter(Boolean).join(" "),
-    );
-    for (const group of AVAILABLE_SKILL_GROUPS) {
-      const groupLines = lines.get(group);
-      if (!groupLines?.length) continue;
-      text.push(availableSkillTurnOnSentence(group), ...groupLines);
+  // Past the room for lines: ids, as many as fit, then a count. Ids are lowercase letters, digits and hyphens.
+  const idsOnly: string[] = [];
+  let tail: string | undefined;
+  if (pastLines.length) {
+    const head = "Also here, past the space for their lines (ids only): ";
+    const more = (n: number) => `${idsOnly.length ? ", and" : "Also here:"} ${n} more skill${n === 1 ? "" : "s"}; an Admin can see them all on the Skills page of the MindStone Console.`;
+    const reserve = more(pastLines.length).length + 8;
+    let length = head.length;
+    for (const id of pastLines) {
+      const next = length + (idsOnly.length ? 2 : 0) + id.length;
+      if (used + next + reserve + 1 > room) break;
+      idsOnly.push(id);
+      length = next;
     }
-    if (short.length) text.push("Some lines above are cut short to fit: their skills still exist as listed.");
-    // Ids only: lowercase letters, digits and hyphens, never a skill's text.
-    if (idsOnly.length) text.push(`Also here, past the space for their lines (ids only): ${idsOnly.join(", ")}.`);
+    const omitted = pastLines.length - idsOnly.length;
+    tail = idsOnly.length
+      ? `${head}${idsOnly.join(", ")}${omitted ? more(omitted) : "."}`
+      : more(omitted);
   }
-  text.push("</available-to-turn-on>");
-  return { text: text.join("\n"), available: available.map(({ id, group }) => ({ id, group })), used, short, idsOnly };
+  const text: string[] = [open, ...intro];
+  for (const group of AVAILABLE_SKILL_GROUPS) {
+    const groupLines = lines.get(group);
+    if (!groupLines?.length) continue;
+    text.push(availableSkillTurnOnSentence(group), ...groupLines);
+  }
+  if (short.length) text.push(shortNotice);
+  if (tail) text.push(tail);
+  text.push(close);
+  return { text: text.join("\n"), available: available.map(({ id, group }) => ({ id, group })), used, short, idsOnly, omitted: pastLines.length - idsOnly.length };
 }
 
 /**
@@ -552,6 +582,6 @@ export function buildMindStoneSkillsPrompt(
     ...(turn.missing ? { missing: turn.missing } : {}),
     ...(disabled.length ? { disabled } : {}),
     ...(turn.disabledUnreadable ? { disabledUnreadable: true } : {}),
-    ...(availableBlock ? { available: availableBlock.available, availableUsed: availableBlock.used, availableShort: availableBlock.short, availableIdsOnly: availableBlock.idsOnly } : {}),
+    ...(availableBlock ? { available: availableBlock.available, availableUsed: availableBlock.used, availableShort: availableBlock.short, availableIdsOnly: availableBlock.idsOnly, availableOmitted: availableBlock.omitted } : {}),
   };
 }

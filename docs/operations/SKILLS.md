@@ -115,11 +115,21 @@ for the others.
 
 **Installs upgraded from an earlier release keep what is on** (#462). Earlier releases turned on the built-in
 personas' thirteen skills with the personas. An upgrade never turns a skill off: those skills, `qa` and any
-skill an Admin installed stay exactly as they were, on or off. The only built-in an upgrade adds is one it
-didn't have (`integration-builder`), off. The first start of this release writes
-`<skills dir>/defaults-policy.json` once, before anything is seeded: `builtinsOnBefore` lists the built-ins
-other than `qa` that were on then. A fresh install's list is empty; an upgraded install's names the skills
-earlier releases turned on, and the gateway logs how many stay on.
+skill an Admin installed stay exactly as they were, on or off. A default built-in of those releases (`qa` and the
+thirteen persona skills, `PRE_462_DEFAULT_SKILL_IDS`) that is gone from an upgraded install was removed by an Admin
+(with the admin API, the CLI, whose releases wrote no audit line, or by hand): it is never installed again, and a
+persona that lists it doesn't bring it back. The only built-in an upgrade adds is one those releases never
+installed (`integration-builder`), off, unless the audit log records an Admin uninstalling it. The first start of
+this release writes `<skills dir>/defaults-policy.json` once, before anything is seeded: `upgradedInstall` says
+whether the install predates the rule (skills, or seeded skills or personas, were there), and `builtinsOnBefore`
+lists the built-ins other than `qa` that were on then (never one that is off by default). A fresh install's list is
+empty; an upgraded install's names the skills earlier releases turned on, and the gateway logs how many stay on.
+When the list of disabled skills can't be read, no marker is written and the next start tries again.
+`mindstone skill install` and `uninstall` write the admin audit log, as the admin API does.
+
+**Going back to an earlier release, then forward again.** An earlier release doesn't know off by default, so it
+turns every installed built-in on; a Disable or Enable made there rewrites `disabled.json` without the off list, so
+coming back to this release keeps those skills on (and, since the marker is already written, shows no note).
 
 ## How skills reach the prompt
 
@@ -241,8 +251,9 @@ These are instructions to the model; what the code enforces is below.
   block. MindStone has no skills a User installs: Users' own agents get no skills at all (#391), and their turns
   get no block.
 - **Its own budget.** Full lines up to 8,000 characters, then short lines (id, label and the start of the
-  description) up to 12,000, then ids only. The fourteen built-ins' lines take about 6,200 characters (the
-  block, with its instructions, under 2,000 tokens). The groups come in the order of the table, so built-ins that aren't installed, then disabled skills,
+  description), then ids only, then a count: "and N more skills; an Admin can see them all on the Skills page".
+  The whole block, its instructions included, never passes 12,000 characters, however many skills there are. The
+  fourteen built-ins' lines take about 6,200 characters (the block, with its instructions, under 2,000 tokens). The groups come in the order of the table, so built-ins that aren't installed, then disabled skills,
   lose their full lines first. The block never takes from the 24,000 characters of the turn's own skills.
 - **`skill_describe`.** On the turns that get the catalog and `skill_load`, a read-only tool returns a skill's
   full description: label, description, goal, when to use, outputs, safety notes, what a built-in needs (web
@@ -292,7 +303,9 @@ So an Admin can later turn off the built-ins no one uses, the gateway records wh
 when a persona the config can make answer, or a workflow, lists it. Nothing else counts, and nothing is ever
 counted as unused for want of a record. Usage is **unknown**, and no skill is suggested as unused, until recording
 has run 30 days, and for 30 days after any turn that carried skills in full (gateway or terminal). It is also
-unknown while a usage record can't be read or the gateway failed to write one, and while a persona, a workflow or
+unknown while a usage record can't be read, while the `.usage` folder can't be written (checked at every gateway
+start and every time the Skills page reads its note), for 30 days after a record couldn't be written (kept in
+`.usage/write-failed.json` where it can be, so a restart remembers), and while a persona, a workflow or
 the admin audit log can't be read.
 
 **Where a terminal turn's marker goes.** Into the skills directory the turn read its skills from, the one its config
@@ -717,6 +730,9 @@ skills can be disabled; every built-in is installed on a new install.
 - Uninstalling a disabled skill takes it off the list; a fresh install of that
   id starts enabled. Replacing a disabled skill with a new version keeps it
   disabled until an admin enables it.
+- A skill that is off by default keeps its files in the sandbox's `/skills` (a persona or workflow that lists it
+  brings it on), so with shell tools on they can be read while `skill_load` refuses it. No built-in ships files
+  today, and only built-ins are off by default, so nothing is exposed; a built-in with files would need this settled.
 - A disabled skill's files leave the sandbox's `/skills`, and come back when it
   is enabled (at once from the admin API).
 

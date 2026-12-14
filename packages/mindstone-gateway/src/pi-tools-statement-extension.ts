@@ -106,7 +106,7 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
       options.owner !== false
         // No setting names beyond the off list (#462), and only when a request needs one: the agent repeated them unprompted.
         ? offToolsLines(options.off).length
-          ? "If a request needs something you can't do without a tool, say so plainly in a sentence. This conversation is the owner's: name where it is turned on from the list below. Do not make up other steps."
+          ? "If a request needs something you can't do without a tool, say so plainly in a sentence. This conversation is the Admin's: name where it is turned on from the list below. Do not make up other steps."
           : "If a request needs something you can't do without a tool, say so plainly in a sentence (for example: I can't browse the web in this setup). This conversation is the owner's: you can add that an admin can enable it in the MindStone Console. Do not name settings or make up other steps."
         : "If a request needs something you can't do without a tool, say so in a sentence, and that they can ask an administrator of this MindStone install, who decides which tools a conversation has. Do not tell the user how to turn tools on or how to change this install's setup.",
       ...(options.owner !== false ? offToolsLines(options.off) : []),
