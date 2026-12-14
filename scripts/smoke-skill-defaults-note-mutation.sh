@@ -56,6 +56,7 @@ trim leaves the note open|G5 the note is closed|packages/mindstone-gateway/src/i
 keep leaves the note open|G8 keep closes the note|packages/mindstone-gateway/src/index.ts|          closeSkillDefaultsNote(skillsDir, "kept");|          void 0;
 a refusal comes without the note|G4 an unknown id is refused, with the note|packages/mindstone-gateway/src/index.ts|{ error: checked.error, code: checked.code, ...(checked.status === 409 ? { note } : {}) }|{ error: checked.error, code: checked.code }
 GET /admin/skills loses listedBy|G2 GET /admin/skills carries listedBy|packages/mindstone-gateway/src/index.ts|      ...(skill.source === "installed" && listers.bySkill[skill.id]?.length ? { listedBy:|      ...(false && listers.bySkill[skill.id]?.length ? { listedBy:
+a terminal turn records nothing, so the note suggests|T after a terminal turn, usage is unknown and nothing is suggested|packages/mindstone-core/src/chat/run.ts|, onFullForm: () => recordTerminalSkillsFullForm(skillsDirFromConfig(input.config)) },| },
 EOT
 
 killed=0

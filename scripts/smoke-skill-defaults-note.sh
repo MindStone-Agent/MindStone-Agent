@@ -17,6 +17,8 @@
 #       note as it is now; the Admin turns off three never-used skills and exactly those go off (off by default, not
 #       disabled, not uninstalled), each audited with the user and the reason; a persona-listed skill is tagged
 #       admin_chose, and its persona still turns it on; Enable turns one back on; keep closes the note.
+#   T.  A terminal turn (mindstone chat) on the same install makes usage unknown: the note then suggests nothing.
+#   I.  With signed identity enforced, an unsigned identity on GET, trim and keep is 401, and nothing changes.
 # Binds gateway port base+144. Synthetic strings only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -280,4 +282,54 @@ fs.renameSync(`${marker}.aside`, marker);
 if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process.exit(1); }
 console.log("gateway ok");
 JS
+# --- T. A terminal turn makes usage unknown: `mindstone chat` on the same install carries skills in full and writes the
+# full-form marker (part A), and the note then suggests nothing.
+BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module -e '
+const r = await fetch(process.env.BASE + "/admin/skill-defaults", { headers: { authorization: "Bearer " + process.env.NOTE_TOKEN, "x-mindstone-admin-token": process.env.NOTE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin" } });
+const note = (await r.json()).note;
+if (!note.usage.known || !note.skills.some((s) => s.unused)) { console.error("control: before the terminal turn, some skill should be suggested: " + JSON.stringify(note.usage)); process.exit(1); }' || fail "T control"
+./scripts/mindstone chat --once "a terminal question" --json >"${TEMP}/terminal.json" 2>"${TEMP}/terminal.err" < /dev/null || { cat "${TEMP}/terminal.err" >&2; fail "T the terminal turn failed"; }
+BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module -e '
+const r = await fetch(process.env.BASE + "/admin/skill-defaults", { headers: { authorization: "Bearer " + process.env.NOTE_TOKEN, "x-mindstone-admin-token": process.env.NOTE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin" } });
+const note = (await r.json()).note;
+if (note.usage.known !== false || note.usage.unknownReason !== "full_form" || note.skills.some((s) => s.unused)) { console.error("FAIL T after a terminal turn, usage is unknown and nothing is suggested: " + JSON.stringify({ usage: note.usage, unused: note.skills.filter((s) => s.unused).map((s) => s.id) })); process.exit(1); }' || fail "T after a terminal turn, usage is unknown and nothing is suggested"
+echo "terminal ok"
+
+# --- I. Signed identity (#394) on the new routes: with enforcement on (a Console public key on the gateway host), an
+# admin request that names a user without a signature is refused with 401, and nothing changes.
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; gateway_pid=""
+node --input-type=module -e '
+import fs from "node:fs";
+const vectors = JSON.parse(fs.readFileSync("scripts/fixtures/identity-signature-vectors.json", "utf8"));
+const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
+const c = JSON.parse(fs.readFileSync(p, "utf8"));
+c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [vectors.keys.A.publicKey] } };
+fs.writeFileSync(p, JSON.stringify(c, null, 2));'
+./scripts/start-gateway.sh >"${TEMP}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; kill -0 "${gateway_pid}" 2>/dev/null || break; sleep 0.5; done
+curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "I the gateway did not start with signed identity on"
+BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail "I signed identity (see above)"
+import fs from "node:fs";
+import path from "node:path";
+import * as core from "./packages/mindstone-core/dist/index.js";
+const p = core.runtimePathsFromEnv();
+const skills = core.skillsDirFromConfig(core.loadMindStoneConfig(core.resolveConfigPath(process.env, p)).config, p);
+const audit = path.join(p.dataDir, "admin", "audit.jsonl");
+const before = { list: fs.readFileSync(path.join(skills, "disabled.json"), "utf8"), marker: fs.readFileSync(path.join(skills, "defaults-policy.json"), "utf8"), turnedOff: (fs.readFileSync(audit, "utf8").match(/skill_turned_off/g) ?? []).length };
+const headers = { authorization: `Bearer ${process.env.NOTE_TOKEN}`, "x-mindstone-admin-token": process.env.NOTE_ADMIN_TOKEN, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin" };
+const bad = [];
+for (const [route, body] of [["/admin/skill-defaults/trim", { skills: ["email-triage"], etag: "\"any\"" }], ["/admin/skill-defaults/keep", {}]]) {
+  const res = await fetch(`${process.env.BASE}${route}`, { method: "POST", headers, body: JSON.stringify(body) });
+  const json = await res.json();
+  if (res.status !== 401 || json.code !== "identity_signature_required") bad.push(`I an unsigned identity on ${route} should be 401 identity_signature_required: ${res.status} ${JSON.stringify(json)}`);
+}
+const get = await fetch(`${process.env.BASE}/admin/skill-defaults`, { headers });
+if (get.status !== 401) bad.push(`I an unsigned identity on GET /admin/skill-defaults should be 401: ${get.status}`);
+const after = { list: fs.readFileSync(path.join(skills, "disabled.json"), "utf8"), marker: fs.readFileSync(path.join(skills, "defaults-policy.json"), "utf8"), turnedOff: (fs.readFileSync(audit, "utf8").match(/skill_turned_off/g) ?? []).length };
+if (JSON.stringify(after) !== JSON.stringify(before)) bad.push("I nothing changes after the refused requests: " + JSON.stringify({ before, after }));
+if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process.exit(1); }
+console.log("signed identity ok");
+JS
+
 echo "PASS: the upgraded install's note lists the built-ins on with their use, unknown is never unused, and the Admin's trim turns off exactly the chosen skills, audited"
