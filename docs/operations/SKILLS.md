@@ -359,7 +359,8 @@ Console's Skills page offers a way back to the new default, once (#462, `GET /ad
   of disabled skills that can't be read (`409`, `list_unreadable`); each `409` carries the note as it is now. Each skill is audited on its own line, `skill_turned_off` with the user and a reason:
   `unused_30_days` when it was in the unused set when checked, otherwise `admin_chose`.
 - **Keeping them** (`POST /admin/skill-defaults/keep`, `{}`): nothing changes; audited
-  (`skill_defaults_note_kept`). Keeping or turning any off closes the note for good (`note.state` in
+  (`skill_defaults_note_kept`). A note already kept or trimmed elsewhere is refused (`409`, `note_closed`, with the
+  note as it is now) and stays as it was; with no marker, `409` (`no_note`). Keeping or turning any off closes the note for good (`note.state` in
   `defaults-policy.json`).
 - Both need the Admin role and, like every admin write, the user id (signed, where the gateway enforces signed
   identity). Neither needs advanced settings: they only turn skills off.

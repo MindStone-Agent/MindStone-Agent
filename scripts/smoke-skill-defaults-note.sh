@@ -16,7 +16,8 @@
 #       carries listedBy; the trim and keep routes are Admin only and need the user id; the refusals come with the
 #       note as it is now; the Admin turns off three never-used skills and exactly those go off (off by default, not
 #       disabled, not uninstalled), each audited with the user and the reason; a persona-listed skill is tagged
-#       admin_chose, and its persona still turns it on; Enable turns one back on; keep closes the note.
+#       admin_chose, and its persona still turns it on; Enable turns one back on; keep closes the note, and a Keep or trim
+#       on a note closed since it was read is refused with the note.
 #   T.  A terminal turn (mindstone chat) on the same install makes usage unknown: the note then suggests nothing.
 #   I.  With signed identity enforced, an unsigned identity on GET, trim and keep is 401, and nothing changes.
 # Binds gateway port base+144. Synthetic strings only.
@@ -27,8 +28,11 @@ TEMP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-skill-defaults-note-smoke.XXX
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 144))"
 cleanup() {
+  local rc=$?
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
   rm -rf "${TEMP}"
+  # bash 3.2 exits 0 through an EXIT trap after a parse error part-way down the file: only a run that reached its end passes.
+  if [[ "${completed:-}" != 1 ]]; then echo "FAIL: the smoke stopped before its end" >&2; exit $(( rc == 0 ? 1 : rc )); fi
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; tail -n 30 "${TEMP}/gateway.log" >&2 2>/dev/null || true; exit 1; }
@@ -298,6 +302,11 @@ const listBefore = fs.readFileSync(path.join(skills, "disabled.json"), "utf8");
 got = await api("POST", "/admin/skill-defaults/trim", { skills: ["email-triage"], etag: note.etag });
 check("G5 a trim after the note closed is refused, with the note", got.status === 409 && got.body.code === "note_closed" && got.body.note?.state === "trimmed", JSON.stringify(got).slice(0, 300));
 check("G5 and nothing changes", fs.readFileSync(path.join(skills, "disabled.json"), "utf8") === listBefore);
+// And a Keep from that tab: refused too, with the note, and the note stays trimmed (Keep never rewrites a closed note).
+const trimmedMarker = fs.readFileSync(path.join(skills, "defaults-policy.json"), "utf8");
+got = await api("POST", "/admin/skill-defaults/keep", {});
+check("G5 a Keep after the note closed is refused, with the note", got.status === 409 && got.body.code === "note_closed" && got.body.note?.state === "trimmed", JSON.stringify(got).slice(0, 300));
+check("G5 and the note stays trimmed", fs.readFileSync(path.join(skills, "defaults-policy.json"), "utf8") === trimmedMarker && !fs.readFileSync(auditPath, "utf8").includes('"action":"skill_defaults_note_kept"'));
 
 // G6. A persona-listed skill, chosen by the Admin (the note opened again for this test).
 const markerPath = path.join(skills, "defaults-policy.json");
@@ -322,6 +331,9 @@ const beforeKeep = (await api("GET", "/admin/skill-defaults")).body.note;
 got = await api("POST", "/admin/skill-defaults/keep", {});
 check("G8 keep closes the note", got.status === 200 && got.body.note?.state === "kept" && got.body.note?.show === false && fs.readFileSync(auditPath, "utf8").includes('"action":"skill_defaults_note_kept"'), JSON.stringify(got.body).slice(0, 300));
 const keptList = fs.readFileSync(path.join(skills, "disabled.json"), "utf8");
+const keptMarker = fs.readFileSync(markerPath, "utf8");
+const secondKeep = await api("POST", "/admin/skill-defaults/keep", {});
+check("G8 a second Keep is refused, with the note", secondKeep.status === 409 && secondKeep.body.code === "note_closed" && secondKeep.body.note?.state === "kept" && fs.readFileSync(markerPath, "utf8") === keptMarker, JSON.stringify(secondKeep).slice(0, 300));
 const stale = await api("POST", "/admin/skill-defaults/trim", { skills: ["email-triage"], etag: beforeKeep.etag });
 check("G8 after Keep, a trim from the list read before is refused", stale.status === 409 && stale.body.code === "note_closed" && stale.body.note?.state === "kept", JSON.stringify(stale).slice(0, 300));
 check("G8 and turns nothing off", fs.readFileSync(path.join(skills, "disabled.json"), "utf8") === keptList && core.resolveTurnMindStoneSkills(skills).skills.some((x) => x.id === "email-triage"));
@@ -384,4 +396,5 @@ if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process
 console.log("signed identity ok");
 JS
 
+completed=1
 echo "PASS: the upgraded install's note lists the built-ins on with their use, unknown is never unused, and the Admin's trim turns off exactly the chosen skills, audited"

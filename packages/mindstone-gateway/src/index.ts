@@ -6256,9 +6256,16 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       const config = readGatewayConfigFile(configPath).config;
       const note = skillDefaultsNoteNow(config, paths);
+      // Every 409 here carries the note as it is now, so the Skills page shows what changed.
+      const conflict = (code: string, error: string, now = note) => refuse(409, { error, code, note: now }, { reason: code, target: "skill_defaults" });
       if (keep) {
         if (!readSkillDefaultsPolicy(skillsDir)) {
-          refuse(409, { error: "there is no note to close on this install", code: "no_note" }, { reason: "no_note", target: "skill_defaults" });
+          conflict("no_note", "there is no note to close on this install");
+          return;
+        }
+        if (note.state !== "open") {
+          // Closed elsewhere (trimmed or kept): Keep never reopens or rewrites it.
+          conflict("note_closed", `the note was closed (${note.state}) since it was read; nothing changed`);
           return;
         }
         try {
@@ -6273,7 +6280,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       const checked = checkSkillDefaultsTrim(note, body);
       if (!checked.ok) {
-        refuse(checked.status, { error: checked.error, code: checked.code, ...(checked.status === 409 ? { note } : {}) }, { reason: checked.code, target: "skill_defaults" });
+        if (checked.status === 409) conflict(checked.code, checked.error);
+        else refuse(checked.status, { error: checked.error, code: checked.code }, { reason: checked.code, target: "skill_defaults" });
         return;
       }
       let listed: ReturnType<typeof setMindStoneSkillsOffByDefault>;
@@ -6284,8 +6292,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       if (!listed.ok) {
-        // Like every 409 here, with the note as it is now (the list can't be read, so it shows no skill on).
-        refuse(409, { error: listed.error, code: listed.code, note: skillDefaultsNoteNow(config, paths) }, { reason: listed.code, target: "skill_defaults" });
+        // The note as it is now (the list can't be read, so it shows no skill on).
+        conflict(listed.code, listed.error, skillDefaultsNoteNow(config, paths));
         return;
       }
       // Each skill on its own line, with why: the Admin chose it, or it was in the unused set when checked.
