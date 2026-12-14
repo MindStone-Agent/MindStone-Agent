@@ -95,6 +95,10 @@ case "$*" in
   "compose version --short") echo 2.33.1 ;;
   "volume inspect "*) exit 1 ;;
   ps\ *) cat "${PS_OUT}" ;;
+  # The derive step (#394): the fixture Console has no signer's marker, so its image answers as an older Console does.
+  *" run --rm --no-deps -T --entrypoint node console -") echo NO_SIGNER ;;
+  # The gateway image just built (#394): this checkout's, which carries the verifier.
+  *" run --rm --no-deps -T --entrypoint node gateway -") echo HAS_VERIFIER ;;
   *mongosh*"findOne({ email:"*) echo "OK:$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}" | grep . || echo none)" ;;
   *mongosh*"countDocuments({})"*) echo "OK:$(wc -l <"${USERS_DB}" | tr -d ' ')" ;;
   *mongosh*"countDocuments({ username:"*) echo "OK:0" ;;

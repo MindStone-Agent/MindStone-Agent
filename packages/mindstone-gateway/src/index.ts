@@ -19,7 +19,7 @@ import {
   type ForwardedUser,
   type IdentityRefusal,
 } from "./identity-signature.js";
-import { consoleIdentityEnforced, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
+import { consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
 import {
   maskUrlCredentials,
   resolveAdminDigest,
@@ -2868,7 +2868,7 @@ function logConsoleIdentityAtStart(config: MindStoneConfig | undefined): void {
   if (!consoleIdentityEnforced(config)) return;
   const usable = consoleIdentityKeys(config).size;
   if (usable === 0 && !consoleIdentitySet(config)) {
-    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. See the doctor.");
+    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off. See the doctor.");
   } else if (usable === 0) {
     console.error("[identity] gateway.consoleIdentity is set but holds no usable ed25519 public key: every Console request that names a user is refused. See the doctor.");
   } else {
@@ -11929,8 +11929,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
-  if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on. With
+  // no usable Console key nothing can verify it, so every request that names a user is refused: said at every start, as
+  // the doctor's multiUser.identity line says it.
+  {
+    const startConfig = loadGatewayConfig().config;
+    if (multiUserEnabled(startConfig) && consoleIdentityLockedOut(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set (gateway.consoleIdentity.publicKeys), so the user a request names can't be verified and every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off. See the doctor (multiUser.identity).");
+  }
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
