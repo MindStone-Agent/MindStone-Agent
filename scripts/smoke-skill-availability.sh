@@ -253,9 +253,10 @@ try {
   check("A3 the whole block stays within its cap with 400 skills", cappedBlock.length <= core.AVAILABLE_SKILLS_MAX_CHARS, String(cappedBlock.length));
   check("A3 and counts the rest", capped.availableOmitted > 0 && cappedBlock.includes(` ${capped.availableOmitted} more skills; an Admin can see them all on the Skills page`), JSON.stringify({ omitted: capped.availableOmitted, ids: capped.availableIdsOnly.length }));
   // The count-only tail: every line is short and no id fits, so the block ends with only "and N more". Its sentence is
-  // reserved inside the cap, with the count's widest form (128 skills, 800-char multibyte descriptions, every group).
+  // reserved inside the cap, with the count's widest form (128 skills with 14-character ids, 800-char multibyte
+  // descriptions, every group: 11,857 characters, and 12,060 with the reserve left out).
   const tailOnly = core.renderAvailableSkillsBlock(Array.from({ length: 128 }, (_, i) => {
-    const id = `s${String(i).padStart(3, "0")}-${"x".repeat(20)}`;
+    const id = `s${String(i).padStart(3, "0")}-${"x".repeat(10)}`;
     return { id, group: core.AVAILABLE_SKILL_GROUPS[i % core.AVAILABLE_SKILL_GROUPS.length], artifact: { id, label: "é".repeat(60), description: "é".repeat(800), whenToUse: ["é".repeat(200)], outputs: [], safetyNotes: [], origin: "custom" } };
   }), { describeTool: true });
   check("A3 control: the case reaches the count-only tail", tailOnly.idsOnly.length === 0 && tailOnly.omitted > 0, JSON.stringify({ ids: tailOnly.idsOnly.length, omitted: tailOnly.omitted }));
