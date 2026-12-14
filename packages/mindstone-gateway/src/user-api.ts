@@ -42,9 +42,11 @@ import {
   updateUserAgentIndex,
   writeUserAgentIdentity,
   isRecordModelId,
+  modelAllowlist,
   userAgentNameKey,
   type AgentPaths,
   type MindStoneConfig,
+  type ModelAllowlist,
   type ProposedAction,
   type UserAgentRecord,
 } from "@mindstone-agent/core";
@@ -79,16 +81,15 @@ export type UserApiDeps = {
   indexMemoryNow: (config: MindStoneConfig | undefined, paths: AgentPaths) => void;
 };
 
-// --- Models Users may choose (a minimal list: routing.defaultModel alone until the install has a list) ---
+// --- Models Users may choose (the install's list, or routing.defaultModel alone when there is none) ---
 
 /**
- * The install's list of models agents may use, in the shape `modelAllowlist` (core/config/model-allowlist.ts, #546)
- * returns. #546 isn't merged into this branch yet, so the list reads as unset and Users get routing.defaultModel only
- * (the minimal choice). When #546 is merged in, this returns `modelAllowlist(config)` and nothing else changes.
+ * The install's list of models agents may use (`routing.availableModels`, #546): core's `modelAllowlist`, the same
+ * reading every other place that checks a model against the list uses.
  */
-export type InstallModelAllowlist = { kind: "unset" } | { kind: "list"; ids: ReadonlySet<string> } | { kind: "invalid"; problem: string };
-export function installModelAllowlist(_config: MindStoneConfig | undefined): InstallModelAllowlist {
-  return { kind: "unset" };
+export type InstallModelAllowlist = ModelAllowlist;
+export function installModelAllowlist(config: MindStoneConfig | undefined): InstallModelAllowlist {
+  return modelAllowlist(config);
 }
 
 export const NO_MODELS_TEXT = "There is no model to choose for a new agent. Ask your administrator to set a default model (routing.defaultModel) or a list of available models.";

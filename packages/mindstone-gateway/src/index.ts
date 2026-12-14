@@ -1248,8 +1248,8 @@ async function piModelDetails(config: MindStoneConfig | undefined): Promise<Read
   }
 }
 
-/** What the /user routes (user-api.ts) take from the gateway. */
-function userApiDeps(): UserApiDeps {
+/** What the /user routes (user-api.ts) take from the gateway. Exported for the routes smoke's check of who is asking. */
+export function userApiDeps(): UserApiDeps {
   return {
     sendJson,
     readBody: readAdminBody,

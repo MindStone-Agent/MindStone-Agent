@@ -10,13 +10,23 @@ set -euo pipefail
 #   UR3 the models a User may choose: routing.defaultModel alone with no list; a list's members the install can run;
 #       none (readably) with neither, or with a list that can't be read; never every model
 #   UR4 fields: names, etags, the cap setting and its validation
+#   UR6 who is asking, as the gateway gives it to the routes (userApiDeps): read from the identity check's record
+#       (#394), never the raw headers, even where the two differ
+#   Signed identity (#394): with Users' agents on, the gateway always enforces it. The gateway gets the public key of a
+#   test Console key pair this run makes, and every request below that names a user is signed as the Console signs it
+#   (scripts/lib/sign-identity.mjs): the chat scope on the two OpenAI turn routes and /v1/models, the request scope
+#   everywhere else, the /user routes included. A request with no identity headers is the install caller.
+#   GR0 the /user routes need a signed identity: unsigned headers (a User's and an Admin's) on every route get 401
+#       identity_signature_required and never an agent, with nothing changed; a header changed after signing gets 401
+#       identity_signature_invalid; a chat-scope signature gets 403 identity_signature_scope
 #   GR1 two Users: create, list, rename, purpose, Ranked Recall, delete; files and modes on disk; each sees only their
 #       own; a created agent answers its owner only; the default store is unchanged by all of it
 #   GR2 refusals: each code, readable; another User's id, an unknown, a removed and a malformed id get the same 404
-#       bytes, with nothing changed; an owner key in the body is ignored; the routes off, without the admin credential,
-#       and without a user
+#       bytes, with nothing changed; an owner key in the body is ignored; a signed user id ending in 0xA0 is refused on
+#       the routes and on a turn; the routes off, without the admin credential, and without a user (the install caller)
 #   GR3 the cap: 5 and the readable refusal; ten creates at once make 5; multiUser.maxAgentsPerUser; the index lock held
 #   GR4 the model: only the allowed choice offered; another refused; fixed after creation (the route and the turn);
+#       with the install's list (routing.availableModels), a model outside it refused and one in it accepted;
 #       no routing.defaultModel and no list refuses creation readably
 #   GR5 links: an index.json link and an agents folder link refuse creation, with nothing written through them
 #   GR6 removing an agent while it answers is refused; afterwards its folder and record are gone and its id is a 404
@@ -209,7 +219,7 @@ console.log("UR2 ok");
   const yes = async () => true;
   const cfg = { routing: { defaultModel: "stub/chat" }, agents: { helper: {} } };
   const unset = api.installModelAllowlist(cfg);
-  if (unset.kind !== "unset") F("UR3", "the install list is not unset before #546 is merged in");
+  if (unset.kind !== "unset") F("UR3", "with no routing.availableModels, the install list is not unset");
   const a = await api.userModelChoices(cfg, unset, yes);
   if (!a.ok || a.models.join() !== "stub/chat") F("UR3", `with no list, the choices are not routing.defaultModel alone: ${JSON.stringify(a)}`);
   for (const [label, config] of [["no routing.defaultModel", { routing: {} }], ["an agent alias as the default", { routing: { defaultModel: "mindstone/helper" }, agents: { helper: {} } }]] as const) {
@@ -253,6 +263,33 @@ console.log("UR5 ok");
 TS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then npx tsx "${UNIT_DIR}/units.mts" || echo "FAIL UR: the units did not all pass (see above)" >&2; else npx tsx "${UNIT_DIR}/units.mts" || fail UR "units (see above)"; fi
 rm -rf "${OUTSIDE:?}"/*
+
+# UR6: who is asking, as the gateway gives it to the routes (userApiDeps, from the build). Over HTTP the identity check
+# records exactly the headers the request carries, so a reader of the raw headers can't be told apart there; here a
+# request's record is set apart from its raw headers, and the caller and the gate's role must follow the record.
+cat >"${UNIT_DIR}/caller.mjs" <<'JS'
+const { userApiDeps } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
+const { recordForwardedIdentity } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/identity-signature.js`);
+const F = (what) => { console.error(`FAIL UR6: ${what}`); process.exit(1); };
+const deps = userApiDeps();
+const recorded = (headers) => ({ state: "signed", scope: "request", kid: "0000000000000000", model: null, headers: { "x-mindstone-user-id": null, "x-mindstone-user-role": null, "x-mindstone-conversation-id": null, "x-mindstone-history": null, "x-mindstone-parent-message-id": null, ...headers } });
+const request = (raw, record) => { const req = { method: "GET", url: "/user/agents", headers: raw }; if (record) recordForwardedIdentity(req, record); return req; };
+const show = (caller) => JSON.stringify(caller);
+// Raw headers naming User 1, nothing recorded (the check never saw them): the install caller, which owns nothing.
+const none = request({ "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one" });
+if (show(deps.callerOf(none)) !== JSON.stringify({ role: "install" })) F(`raw headers with nothing recorded gave ${show(deps.callerOf(none))}, not the install caller`);
+if (deps.userRoleOf(none) !== undefined) F(`raw headers with nothing recorded gave the gate the role ${deps.userRoleOf(none)}`);
+// Raw headers naming the Admin and User 1, the record naming User 2 as a User: User 2, a User, everywhere.
+const differ = request({ "x-mindstone-user-role": "admin", "x-mindstone-user-id": "user-one" }, recorded({ "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-two" }));
+if (deps.callerOf(differ).ownerKey !== "console:user-two" || deps.callerOf(differ).role !== "user") F(`a record naming User 2 under raw headers naming the Admin gave ${show(deps.callerOf(differ))}`);
+if (deps.userRoleOf(differ) !== "user") F(`the gate's role is ${deps.userRoleOf(differ)}, not the recorded user`);
+// A role header sent raw but not in the record: no role was sent, so the install caller, never User 2.
+const noRole = request({ "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-two" }, recorded({ "x-mindstone-user-id": "user-two" }));
+if (deps.callerOf(noRole).ownerKey !== undefined) F(`a role header that isn't in the record selected a caller: ${show(deps.callerOf(noRole))}`);
+console.log("UR6 ok");
+process.exit(0);
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/caller.mjs" || echo "FAIL UR6: (see above)" >&2; else node "${UNIT_DIR}/caller.mjs" || fail UR6 "who is asking (see above)"; fi
 
 # --- Gateway phase: pi-session on a local model stub, Users' agents on ---
 export STUB_RECORD="${TEMP_RUNTIME}/stub.jsonl"
@@ -328,6 +365,29 @@ import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js"
 const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat", contextWindow: 32000 }, { id: "other" }] }, { replace: true });
 if (!r.wrote) { console.error("could not register the stub provider: " + r.error); process.exit(1); }' || fail GR1 "the stub provider was not registered"
 
+# Signed identity (#394): a test Console key pair made for this run; the gateway gets its public key, and every request
+# that names a user is signed with its private key, as the Console signs it.
+UR_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
+export UR_IDENTITY_KEYS
+cat >"${UNIT_DIR}/identity.mjs" <<'JS'
+const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
+const { privateKey } = JSON.parse(process.env.UR_IDENTITY_KEYS);
+const CHAT_SCOPE_PATHS = new Set(["/v1/chat/completions", "/v1/responses", "/v1/models"]);
+/** The identity headers in a header map (any case), as the signer takes them. */
+export const identityOf = (headers) => Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name.toLowerCase())).map(([name, value]) => [name.toLowerCase(), value]));
+/** The headers as sent, with the Console's signature when they name a user (or any other identity header). */
+export function signFor(method, target, bodyText, headers) {
+  const identity = identityOf(headers);
+  if (Object.keys(identity).length === 0) return headers;
+  const scope = CHAT_SCOPE_PATHS.has(target.split("?")[0])
+    ? { scope: "chat", model: bodyText ? JSON.parse(bodyText).model ?? null : null }
+    : { scope: "request", method, target, body: bodyText ?? null };
+  return { ...headers, ...signedHeaders({ privateKey, headers: identity, ...scope }) };
+}
+/** A signature in another scope than its route takes, for the refusals. */
+export const signAs = (options) => signedHeaders({ privateKey, ...options });
+JS
+
 python3 - <<'PY'
 import json, os
 p = os.environ["CONFIG"]
@@ -343,6 +403,8 @@ c["memory"].pop("embeddingProvider", None)
 c["multiUser"] = {"enabled": True}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "UR_GATEWAY_TOKEN"}
 c["gateway"]["admin"] = {"tokenEnv": "UR_ADMIN_TOKEN"}
+# The Console's public key (#394): requests that name a user are signed with the matching test key.
+c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["UR_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["http"] = {"chatCompletions": {"enabled": True}, "responses": {"enabled": True}}
 json.dump(c, open(p, "w"), indent=2)
 # A version 1 index already on disk (GR9): one agent of User 1's, and an entry the reader leaves out.
@@ -353,10 +415,15 @@ PY
 export MINDSTONE_TEST_TURN_PAUSE_FILE="${UNIT_DIR}/turn-pause"
 start_gateway() {
   mkdir -p "${DATA}/gateway"
+  local up
   ./scripts/start-gateway.sh >>"${DATA}/gateway/gateway.log" 2>&1 &
   gateway_pid=$!
   for _ in $(seq 1 60); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
   curl -s "${BASE}/health" >/dev/null || fail "$1" "the gateway did not start"
+  # A request signature dated within 2 s of the gateway process's start is refused (identity_signature_before_restart,
+  # #394). The process started before it first answered, so the first signed request waits until 3 s past that second.
+  up="$(date +%s)"
+  while [[ "$(date +%s)" -le "$((up + 3))" ]]; do sleep 0.25; done
 }
 start_gateway GR1
 
@@ -367,6 +434,7 @@ import { join, relative } from "node:path";
 import { connect } from "node:net";
 import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
+import { identityOf, signAs, signFor } from "./identity.mjs";
 const D = process.env.DATA;
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const OUT = process.env.OUTSIDE;
@@ -385,7 +453,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const auth = { authorization: `Bearer ${process.env.UR_GATEWAY_TOKEN}`, "content-type": "application/json" };
 const ADMIN_TOKEN = { "x-mindstone-admin-token": process.env.UR_ADMIN_TOKEN };
 const as = (user, role = "user") => ({ ...ADMIN_TOKEN, "x-mindstone-user-role": role, "x-mindstone-user-id": user });
+// Every request that names a user is signed (identity.mjs); `unsignedCall` sends the same headers with no signature.
 const call = async (method, path, headers = {}, body) => {
+  const text = body === undefined ? undefined : JSON.stringify(body);
+  const res = await fetch(process.env.BASE + path, { method, headers: signFor(method, path, text ?? null, { ...auth, ...headers }), ...(text === undefined ? {} : { body: text }) });
+  const out = await res.text();
+  let json; try { json = JSON.parse(out); } catch {}
+  return { status: res.status, text: out, json };
+};
+const unsignedCall = async (method, path, headers = {}, body) => {
   const res = await fetch(process.env.BASE + path, { method, headers: { ...auth, ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   const text = await res.text();
   let json; try { json = JSON.parse(text); } catch {}
@@ -431,11 +507,13 @@ const rawCall = (method, path, headerLines, body) => new Promise((resolve, rejec
   });
 });
 const padded = (user) => Buffer.concat([Buffer.from(`x-mindstone-user-id: ${user}`, "latin1"), Buffer.from([0xa0])]);
-// A PATCH whose body is sent only after `between` runs: the route checks the owner on the headers, then waits for the body.
+// A PATCH whose body is sent only after `between` runs. The identity check (#394) reads a signed request's whole body
+// before any route runs, so the route sees this change only once the body is in, after `between`.
 const slowPatch = (user, id, etag, body, between) => new Promise((resolve) => {
   const url = new URL(process.env.BASE);
   const text = JSON.stringify(body);
-  const req = httpRequest({ host: url.hostname, port: url.port, path: `/user/agents/${id}`, method: "PATCH", headers: { ...auth, ...as(user), "if-match": etag, "content-length": Buffer.byteLength(text) } }, (res) => {
+  const path = `/user/agents/${id}`;
+  const req = httpRequest({ host: url.hostname, port: url.port, path, method: "PATCH", headers: signFor("PATCH", path, text, { ...auth, ...as(user), "if-match": etag, "content-length": Buffer.byteLength(text) }) }, (res) => {
     let out = "";
     res.on("data", (c) => { out += c; });
     res.on("end", () => resolve({ status: res.statusCode, text: out }));
@@ -468,6 +546,45 @@ await group("GR9", async () => {
   if (indexFile().version !== 1) F("GR9", "control: the index on disk is not version 1");
   const mine = await list("user-one");
   if (mine.length !== 1 || mine[0].id !== "ua-legacy1" || mine[0].model.follows !== "install-default" || mine[0].model.id !== null || mine[0].rankedRecall !== true) F("GR9", `a version 1 agent is not listed as one: ${JSON.stringify(mine)}`);
+});
+
+// GR0: the /user routes need a signed identity (#394). With Users' agents on, signed identity is always enforced: the
+// identity check runs before any route, and the /user routes take a request-scope signature, as the gateway's other
+// any-role routes do. Headers sent without one never reach a User's agents.
+await group("GR0", async () => {
+  const made = await create("user-zero", { name: "Signed", model: "stub/chat" });
+  if (made.status !== 201) F("GR0", `control: a signed create: ${made.status} ${made.text.slice(0, 200)}`);
+  const agent = made.json.agent;
+  if (!(await list("user-zero")).some((x) => x.id === agent.id)) F("GR0", "control: a signed list doesn't show the agent");
+  const indexBefore = readFileSync(join(D, "agents", "index.json"), "utf8");
+  const foldersBefore = readdirSync(join(D, "agents")).sort().join();
+  const shapes = [
+    ["GET", "/user/agents"],
+    ["GET", "/user/agents/options"],
+    ["POST", "/user/agents", { name: "Unsigned", model: "stub/chat" }],
+    ["PATCH", `/user/agents/${agent.id}`, { name: "Unsigned" }, { "if-match": agent.etag }],
+    ["DELETE", `/user/agents/${agent.id}`, undefined, { "if-match": agent.etag }],
+    ["GET", `/user/agents/${agent.id}/approvals`],
+    ["POST", `/user/agents/${agent.id}/approvals/abcdef12/approve`, {}],
+  ];
+  for (const role of ["user", "admin"]) {
+    for (const [method, path, body, extra] of shapes) {
+      const r = await unsignedCall(method, path, { ...as("user-zero", role), ...(extra ?? {}) }, body);
+      if (r.status !== 401 || r.json?.code !== "identity_signature_required" || r.text.includes(agent.id) || r.text.includes("Signed")) F("GR0", `unsigned headers (${role}) on ${method} ${path}: ${r.status} ${r.text.slice(0, 200)}`);
+    }
+  }
+  if (readFileSync(join(D, "agents", "index.json"), "utf8") !== indexBefore || readdirSync(join(D, "agents")).sort().join() !== foldersBefore) F("GR0", "an unsigned request changed the index or the agents folder");
+  if ((await list("user-zero")).find((x) => x.id === agent.id)?.etag !== agent.etag) F("GR0", "an unsigned request changed the agent");
+  // Signed as a User, sent as the Admin: the role header changed after signing.
+  const forged = { ...signFor("GET", "/user/agents", null, { ...auth, ...as("user-zero") }), "x-mindstone-user-role": "admin" };
+  const forgedRes = await fetch(process.env.BASE + "/user/agents", { headers: forged });
+  const forgedText = await forgedRes.text();
+  if (forgedRes.status !== 401 || !forgedText.includes("identity_signature_invalid") || forgedText.includes(agent.id)) F("GR0", `a role header changed after signing: ${forgedRes.status} ${forgedText.slice(0, 200)}`);
+  // A chat-scope signature (the Console's model calls) on a /user route: the wrong scope.
+  const chatSigned = { ...auth, ...as("user-zero"), ...signAs({ headers: identityOf(as("user-zero")), scope: "chat", model: null }) };
+  const chatRes = await fetch(process.env.BASE + "/user/agents", { headers: chatSigned });
+  const chatText = await chatRes.text();
+  if (chatRes.status !== 403 || !chatText.includes("identity_signature_scope") || chatText.includes(agent.id)) F("GR0", `a chat-scope signature on /user/agents: ${chatRes.status} ${chatText.slice(0, 200)}`);
 });
 
 await group("GR1", async () => {
@@ -582,12 +699,15 @@ await group("GR2", async () => {
   readable(await call("GET", `/user/agents/${ids.research1}`, as("user-one")), 405, "method_not_allowed", "GET on one agent");
   readable(await call("GET", `/user/agents/${ids.research1}/approvals/abcdef12/approve`, as("user-one")), 405, "method_not_allowed", "GET on a decision");
   readable(await call("POST", `/user/agents/${ids.research1}/approvals`, as("user-one"), {}), 405, "method_not_allowed", "POST on the approvals list");
-  // A user id ending in 0xA0 reaches the gateway (HTTP strips only spaces and tabs) and is trimmed by the one function routes
-  // and turns share: the same owner on both.
-  const paddedList = await rawCall("GET", "/user/agents", [`x-mindstone-admin-token: ${process.env.UR_ADMIN_TOKEN}`, "x-mindstone-user-role: user", padded("user-one")]);
-  if (paddedList.status !== 200 || paddedList.json?.agents?.map((x) => x.id).join() !== (await list("user-one")).map((x) => x.id).join()) F("GR2", `a padded user id is not the same owner on the routes: ${paddedList.status} ${paddedList.text.slice(0, 200)}`);
-  const paddedTurn = await rawCall("POST", "/v1/chat/completions", ["x-mindstone-user-role: user", padded("user-one"), "x-mindstone-conversation-id: padded-c1"], { model: `mindstone/${ids.research1}`, messages: [{ role: "user", content: "hello" }] });
-  if (paddedTurn.status !== 200) F("GR2", `a padded user id is not the same owner on a turn: ${paddedTurn.status} ${paddedTurn.text.slice(0, 200)}`);
+  // A user id ending in 0xA0 reaches the gateway (HTTP strips only spaces and tabs), and the gateway trims what it acts
+  // on. Signed, it is refused (#394: a signed value the gateway would change is identity_signature_invalid), on the routes
+  // and on a turn alike, so it never authenticates as the plain id.
+  const paddedSignature = (scope) => signAs({ headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one ", ...(scope.conversation ? { "x-mindstone-conversation-id": scope.conversation } : {}) }, ...scope.sign })["x-mindstone-identity-signature"];
+  const paddedList = await rawCall("GET", "/user/agents", [`x-mindstone-admin-token: ${process.env.UR_ADMIN_TOKEN}`, "x-mindstone-user-role: user", padded("user-one"), `x-mindstone-identity-signature: ${paddedSignature({ sign: { scope: "request", method: "GET", target: "/user/agents" } })}`]);
+  if (paddedList.status !== 401 || paddedList.json?.code !== "identity_signature_invalid" || paddedList.text.includes("agents")) F("GR2", `a signed padded user id on the routes: ${paddedList.status} ${paddedList.text.slice(0, 200)}`);
+  const paddedBody = { model: `mindstone/${ids.research1}`, messages: [{ role: "user", content: "hello" }] };
+  const paddedTurn = await rawCall("POST", "/v1/chat/completions", ["x-mindstone-user-role: user", padded("user-one"), "x-mindstone-conversation-id: padded-c1", `x-mindstone-identity-signature: ${paddedSignature({ conversation: "padded-c1", sign: { scope: "chat", model: paddedBody.model } })}`], paddedBody);
+  if (paddedTurn.status !== 401 || paddedTurn.json?.code !== "identity_signature_invalid") F("GR2", `a signed padded user id on a turn: ${paddedTurn.status} ${paddedTurn.text.slice(0, 200)}`);
   if ((await list("user-one")).find((x) => x.id === ids.research1)?.etag !== research.etag) F("GR2", "a refused change changed the agent");
   // The routes: off with Users' agents off (the gateway's own not found), the admin credential, a user.
   const plain = await call("GET", "/no-such-route", as("user-one"));
@@ -663,6 +783,17 @@ await group("GR4", async () => {
   const before = stubCalls().length;
   const turn = await chat("user-two", `mindstone/${ids.research2}`, "use the other model", "user", { metadata: { model: "stub/other" } });
   if (turn.status !== 200 || !turn.text.includes("This agent uses stub/chat, chosen when it was created") || stubCalls().length !== before) F("GR4", `a turn naming another model: ${turn.status} ${turn.text.slice(0, 300)}`);
+  // The install's list of models (routing.availableModels, #546): the choices are its members, not routing.defaultModel.
+  // A model outside it (here the default, stub/chat) is refused; one in it (stub/other) makes the agent, on that model.
+  editConfig((c) => { c.routing.availableModels = ["stub/other"]; });
+  const listOptions = (await call("GET", "/user/agents/options", as("user-list"))).json;
+  const outside = await create("user-list", { name: "Outside", model: "stub/chat" });
+  const inside = await create("user-list", { name: "Inside", model: "stub/other" });
+  editConfig((c) => { delete c.routing.availableModels; });
+  if (listOptions?.models?.map((m) => m.id).join() !== "stub/other") F("GR4", `with the install's list, the choices are not its members: ${JSON.stringify(listOptions?.models)}`);
+  if (outside.status !== 422 || outside.json?.code !== "model_not_allowed" || !outside.json.error.includes("stub/other")) F("GR4", `with the install's list, a model outside it: ${outside.status} ${outside.text.slice(0, 200)}`);
+  if (inside.status !== 201 || inside.json?.agent?.model?.id !== "stub/other" || core.readUserAgentIndex(D).agents.find((x) => x.id === inside.json?.agent?.id)?.model !== "stub/other") F("GR4", `with the install's list, a model in it: ${inside.status} ${inside.text.slice(0, 200)}`);
+  if (core.readUserAgentIndex(D).agents.some((x) => x.name === "Outside")) F("GR4", "with the install's list, an agent was made on a model outside it");
   // Neither routing.defaultModel nor a list: creation refused, readably, telling the Admin what to set.
   editConfig((c) => { delete c.routing.defaultModel; delete c.agents.default.defaultModel; });
   const none = await create("user-two", { name: "None", model: "stub/chat" });
@@ -796,7 +927,10 @@ await group("GR6c", async () => {
   if (retry.status !== 200 || existsSync(join(D, "agents", stuck.id)) || JSON.stringify(JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8")).agents).includes(stuck.id)) F("GR6c", `the owner's retry did not finish the removal: ${retry.status} ${retry.text}`);
   const again = await remove("user-nine", stuck.id, undefined);
   if (again.status !== 404 || again.text !== unknownRoute) F("GR6c", "a finished removal is not the unknown id's 404");
-  // A change whose body arrives after the agent was removed finds it gone: the unknown id's 404, nothing written.
+  // A change whose body arrives after the agent was removed finds it gone: the unknown id's 404, nothing written. With
+  // Users' agents on, signed identity is always enforced, and the identity check reads a signed request's whole body
+  // before any route runs (#394), so this change reaches the route after the removal and is refused by its owner check.
+  // The `gone` result under the index lock can't be reached this way over HTTP; it stays as defense in depth.
   const racer = (await create("user-nine", { name: "Racer", model: "stub/chat" })).json.agent;
   const raced = await slowPatch("user-nine", racer.id, racer.etag, { name: "Too late" }, async () => { await sleep(300); await remove("user-nine", racer.id, racer.etag); });
   if (raced.status !== 404 || raced.text !== unknownRoute || existsSync(join(D, "agents", racer.id))) F("GR6c", `a change that arrived after the removal: ${raced.status} ${raced.text}`);

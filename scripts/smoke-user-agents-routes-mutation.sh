@@ -47,8 +47,19 @@ run_smoke() {
 #   these only matter in a race with another writer to the host's data folder.
 # - the index read with O_NOFOLLOW: the lstat before it refuses a link first. U29 turns both off at once.
 # - the `gone` results under the index lock (PATCH and DELETE): a mutant that drops one can't compile, since the record
-#   is used right after; GR6c pins PATCH's (a change whose body arrives after the removal gets the 404). DELETE has no
-#   await between its owner check and the lock, so its `gone` is reached only by another process writing the index.
+#   is used right after. With Users' agents on, signed identity is always enforced (#394), and the identity check reads
+#   a signed request's whole body before any route runs, so a PATCH whose body arrives after a removal reaches the route
+#   after it and is refused by its owner check (GR6c checks the 404 and that nothing is written): PATCH's `gone` can't be
+#   reached over HTTP. DELETE has no await between its owner check and the lock, so its `gone` is reached only by
+#   another process writing the index.
+# - the owner key read untrimmed (the old U17c): the gateway's one reader of the forwarded user (forwardedUserOf, in
+#   identity-signature.ts since #394) still trims, but with Users' agents on, a signed value that trimming would change
+#   is refused by the identity check (identity_signature_invalid; GR2 sends a signed user id ending in 0xA0 to a route
+#   and a turn), so an untrimmed read can't change an owner here. That value rule is pinned by the signed identity
+#   smoke's own vectors and mutants (smoke-signed-identity-mutation.sh).
+# - C1 and C2 over HTTP: the identity check records exactly the headers the request carries, so a route reading the raw
+#   role header instead of the record behaves the same on every request that reaches it. UR6 kills both by calling the
+#   gateway's userApiDeps() with a request whose record differs from its raw headers.
 # - the `claimsUserAgent(id) ?` guard and `|| !owned.record` on each agent route: turnAgentStore gives a User agent's
 #   store only with its record, and any other id has no record, so each is behind the other (U2, U3, U19, U19b, W1).
 # - the PATCH's IDENTITY.md write turned into a refusal when it fails: no write fails in this smoke.
@@ -70,7 +81,7 @@ MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 U16 the routes with Users' agents off|packages/mindstone-gateway/src/user-api.ts|  if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);|  if (false) return deps.sendJson(res, 404, NOT_FOUND);|FAIL GR2: with Users' agents off
 U17 the routes without the admin credential|packages/mindstone-gateway/src/user-api.ts|  if (!gate.allowed) return deps.sendJson(|  if (!gate.allowed && process.env.NEVER_MUT === "1") return deps.sendJson(|FAIL GR2: without the admin credential
-U17b a request with no user gets an owner|packages/mindstone-gateway/src/index.ts|    callerOf: (req) => turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined),|    callerOf: (req) => turnCallerOf({ ...forwardedUser(req), userId: forwardedUser(req).userId ?? "anyone" }, true),|FAIL GR2: with no user
+U17b a request with no user gets an owner|packages/mindstone-gateway/src/index.ts|    callerOf: (req) => turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)),|    callerOf: (req) => turnCallerOf({ ...forwardedUser(req), userId: forwardedUser(req).userId ?? "anyone" }, true),|FAIL UR6: raw headers with nothing recorded
 U1 the list not filtered by owner|packages/mindstone-gateway/src/user-api.ts|    .filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok)|    .filter((agent) => tryPathsForAgent(agent.id, { config }).ok)|FAIL GR1: User 1's list
 U2 PATCH skips the owner check|packages/mindstone-gateway/src/user-api.ts|deps.agentStore(id, config, caller) : undefined; // patch|deps.agentStore(id, config, { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === id)?.ownerKey }) : undefined; // patch|FAIL GR2: User 2 renaming User 1's agent
 U3 DELETE skips the owner check|packages/mindstone-gateway/src/user-api.ts|deps.agentStore(id, config, caller) : undefined; // delete|deps.agentStore(id, config, { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === id)?.ownerKey }) : undefined; // delete|FAIL GR2: User 2 removing User 1's agent
@@ -143,7 +154,6 @@ U20d the owner's approve follows links (and writes 0644)|packages/mindstone-gate
 U34 approved memory written to the install|packages/mindstone-gateway/src/user-api.ts|          memoryDir: owned.paths.memoryDir,|          memoryDir: runtimePathsFromEnv().memoryDir,|FAIL GR8: approving into the agent's own memory
 U35 the decision noted in the default store|packages/mindstone-gateway/src/user-api.ts|        }, { paths: owned.paths });|        }, { paths: runtimePathsFromEnv() });|FAIL GR8: the decision is not noted
 U36 approved memory not indexed in the agent's store|packages/mindstone-gateway/src/user-api.ts|deps.indexMemoryNow(config, owned.paths);|void owned;|FAIL GR8: the approved memory is not indexed
-U17c the owner key read untrimmed|packages/mindstone-gateway/src/index.ts|return s && s.trim() ? s.trim() : undefined; };|return s && s.trim() ? s : undefined; };|FAIL GR2: a padded user id
 U17d a request with no user not refused|packages/mindstone-gateway/src/user-api.ts|  if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });\n  const ownerKey = caller.ownerKey;|  const ownerKey = caller.ownerKey ?? "console:";|FAIL GR2: with no user
 U25d a weak etag taken as the etag|packages/mindstone-gateway/src/user-api.ts|  if (!value {PIPE}{PIPE} value === "*" {PIPE}{PIPE} /(^{PIPE},)\s*W\//i.test(value)) return undefined;|  if (!value {PIPE}{PIPE} value === "*") return undefined;|FAIL GR2: a rename with a weak etag
 U37 a model no record can keep offered|packages/mindstone-gateway/src/user-api.ts|  for (const model of candidates) if (isRecordModelId(model) && (await available(model))) models.push(model);|  for (const model of candidates) if (await available(model)) models.push(model);|FAIL UR3: a default model an agent's record can't keep
@@ -187,6 +197,12 @@ S3c a start crashed by an audit log it can't write|packages/mindstone-gateway/sr
 S3d a removal finished at start without its audit line|packages/mindstone-gateway/src/user-api.ts|        return;\n      }\n      const withdrawn = await withdrawProposals(|      }\n      const withdrawn = await withdrawProposals(|FAIL GR12c: an unfinished removal was finished without its audit line
 R9 a removed entry read as a live agent|packages/mindstone-core/src/paths/agent.ts|    if (v2 && entry.removed === true) {|    if (v2 && entry.removed === true && process.env.NEVER_MUT === "1") {|FAIL UR1: an agent marked removed
 D3 the gateway doesn't say at start that the test pause is set|packages/mindstone-gateway/src/index.ts|  if (process.env.MINDSTONE_TEST_TURN_PAUSE_FILE) console.warn(|  if (false) console.warn(|FAIL GR11: the gateway doesn't say at start
+SG1 unsigned identity headers trusted on the /user routes|packages/mindstone-gateway/src/identity-signature.ts|    if (!consoleIdentityEnforced(config)) {\n      recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent });|    if (!consoleIdentityEnforced(config) {PIPE}{PIPE} (!signatureSent && (req.url ?? "").startsWith("/user/"))) {\n      recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent });|FAIL GR0: unsigned headers
+SG1b the signing requirement removed|packages/mindstone-gateway/src/identity-signature.ts|    if (!signatureSent) return refuse("identity_signature_required");|    if (!signatureSent) { recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent }); return undefined; }|FAIL GR0: unsigned headers
+SG3 a chat-scope signature accepted on the /user routes|packages/mindstone-gateway/src/identity-signature.ts|  return { chat: turn {PIPE}{PIPE} models, request: !turn };|  return { chat: turn {PIPE}{PIPE} models {PIPE}{PIPE} pathname.startsWith("/user/"), request: !turn };|FAIL GR0: a chat-scope signature
+C1 the caller chosen by the raw role header|packages/mindstone-gateway/src/index.ts|    callerOf: (req) => turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)),|    callerOf: (req) => turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined),|FAIL UR6: raw headers with nothing recorded
+C2 the gate's role read from the raw header|packages/mindstone-gateway/src/index.ts|    userRoleOf: (req) => forwardedUser(req).userRole,|    userRoleOf: (req) => (typeof req.headers["x-mindstone-user-role"] === "string" ? req.headers["x-mindstone-user-role"] : undefined),|FAIL UR6: raw headers with nothing recorded gave the gate
+A546 the install's list of models read as unset|packages/mindstone-gateway/src/user-api.ts|  return modelAllowlist(config);|  return { kind: "unset" };|FAIL GR4: with the install's list
 EOT
 
 # The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has
