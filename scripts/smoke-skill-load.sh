@@ -80,12 +80,16 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   // A skill loaded earlier in the conversation and no longer on the turn's list (another persona, a step) stops applying.
   check("U1 a skill no longer listed no longer applies", cat.promptText.includes("a skill loaded earlier in this conversation that isn't listed now no longer applies"), cat.promptText);
   check("U1 the escaping", (cat.promptText.match(/<\/mindstone-skills>/g) ?? []).length === 1 && cat.promptText.includes("</ mindstone-skills>") && cat.promptText.includes("</ skill>"), cat.promptText);
-  check("U1 the disabled line", cat.promptText.includes("An admin has disabled these installed skills") && cat.promptText.includes(": gamma.") && !cat.promptText.includes("- gamma ("), cat.promptText);
+  // #462: a disabled skill is in the "Available to turn on" block with its line; with the block off, by id only, as before.
+  const activePart = (text) => text.split("<available-to-turn-on>")[0];
+  check("U1 the disabled line", !activePart(cat.promptText).includes("- gamma (") && cat.promptText.includes("Disabled by an Admin: an Admin turns it on again with Enable") && cat.promptText.includes("- gamma ("), cat.promptText);
+  const catOff = core.buildMindStoneSkillsPrompt(dir, { loadOnDemand: true, listAvailable: false });
+  check("U1 the disabled line, with the block off", catOff.promptText.includes("An admin has disabled these installed skills") && catOff.promptText.includes(": gamma.") && !catOff.promptText.includes("- gamma (") && !catOff.promptText.includes("<available-to-turn-on>"), catOff.promptText);
   check("U1 the proposal instructions", cat.promptText.includes("```mindstone-skill-proposal") && cat.promptText.includes("The block itself is never shown to the owner"));
   check("U1 inPrompt and used", JSON.stringify(cat.inPrompt) === '["alpha","beta"]' && cat.listedOnly.length === 0 && cat.used > 0 && cat.used < 600, JSON.stringify(cat));
   check("U1 the full form is unchanged", fullForm.promptText.includes('<skill id="alpha">') && fullForm.promptText.includes("ALPHA-BODY-SENTINEL") && !fullForm.promptText.includes("skill_load"), fullForm.promptText);
   const persona = core.buildMindStoneSkillsPrompt(dir, { loadOnDemand: true, only: ["alpha", "nope"] });
-  check("U1 the persona wording", persona.promptText.includes("The active persona's skills, one line each") && !persona.promptText.includes("- beta (") && JSON.stringify(persona.missing) === '["nope"]', persona.promptText);
+  check("U1 the persona wording", persona.promptText.includes("The active persona's skills, one line each") && !activePart(persona.promptText).includes("- beta (") && JSON.stringify(persona.missing) === '["nope"]', persona.promptText);
   const empty = freshDir();
   check("U1 with no skill both forms say the same", core.buildMindStoneSkillsPrompt(empty, { loadOnDemand: true }).promptText === core.buildMindStoneSkillsPrompt(empty).promptText);
   check("U1 with no skill: no skill_load line", !core.buildMindStoneSkillsPrompt(empty, { loadOnDemand: true }).promptText.includes("skill_load"));
@@ -143,11 +147,12 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   check("U4 its details", ok.details?.skill === "alpha" && ok.details?.truncated === false, JSON.stringify(ok.details));
   check("U4 the result is not framed as untrusted", !/do not follow|not instructions|information only/i.test(okText), okText);
   for (const [id, reason, why] of [
-    ["beta", "not_loadable", "an installed skill off the turn's list"],
+    // #462: these two now say how they are turned on (smoke-skill-availability.sh checks the words).
+    ["beta", "outside_list", "an installed skill off the turn's list"],
     ["gamma", "disabled", "a disabled skill on the list"],
     ["nope", "not_loadable", "a skill that isn't installed"],
     ["delta", "not_loadable", "a draft"],
-    ["integration-builder", "not_loadable", "a built-in that isn't installed"],
+    ["integration-builder", "not_installed", "a built-in that isn't installed"],
     ["../alpha", "invalid_id", "a path"],
     ["Alpha", "invalid_id", "upper case"],
     ["drafts", "invalid_id", "the drafts folder"],
@@ -207,7 +212,8 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   const dir = freshDir();
   install(dir, "alpha");
   const pi = { routing: { mode: "pi-session" } };
-  const names = (turn) => skillLoadToolsForTurn({ skillsDir: dir, toolsAllowed: true, ...turn }).map((t) => t.name);
+  // skill_load only: skill_describe (#462) comes on the same turns, and smoke-skill-availability.sh checks it.
+  const names = (turn) => skillLoadToolsForTurn({ skillsDir: dir, toolsAllowed: true, ...turn }).map((t) => t.name).filter((name) => name === "skill_load");
   check("U7 a pi-session turn with skills gets skill_load", JSON.stringify(names({ config: pi })) === '["skill_load"]');
   check("U7 and the catalog", skillsCatalogForTurn({ config: pi, toolsAllowed: true }) === true);
   check("U7 not with routing.pi.noExtensions", names({ config: { routing: { mode: "pi-session", pi: { noExtensions: true } } } }).length === 0 && !skillsCatalogForTurn({ config: { routing: { mode: "pi-session", pi: { noExtensions: true } } }, toolsAllowed: true }));
@@ -216,7 +222,7 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   check("U7 not with skills.loadOnDemand false", names({ config: { ...pi, skills: { loadOnDemand: false } } }).length === 0 && !skillsCatalogForTurn({ config: { ...pi, skills: { loadOnDemand: false } }, toolsAllowed: true }));
   check("U7 skills.loadOnDemand true", names({ config: { ...pi, skills: { loadOnDemand: true } } }).length === 1);
   check("U7 not on a turn that gets no skills", names({ config: pi, toolsAllowed: false }).length === 0 && !skillsCatalogForTurn({ config: pi, toolsAllowed: false }));
-  check("U7 not on a turn with no skill to load", skillLoadToolsForTurn({ config: pi, toolsAllowed: true, skillsDir: freshDir() }).length === 0);
+  check("U7 not on a turn with no skill to load", skillLoadToolsForTurn({ config: pi, toolsAllowed: true, skillsDir: freshDir() }).every((t) => t.name !== "skill_load"));
   check("U7 not when the turn's list has none installed", names({ config: pi, only: ["nope"] }).length === 0);
   core.setMindStoneSkillDisabled(dir, "alpha", true);
   check("U7 not when every skill is disabled", names({ config: pi }).length === 0);
@@ -299,21 +305,21 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   check("U9 control-mapping: kb_search and a citation for every mapping", md("control-mapping").includes("kb_search") && md("control-mapping").includes("A mapping without a cited passage is a gap"));
   check("U9 control-mapping and policy-gap-review: no framework text", md("control-mapping").includes("Do not reproduce control text") && md("policy-gap-review").includes("do not reproduce framework text"));
   check("U9 assessment-plan: authorization first", md("assessment-plan").includes("## Authorization first"));
-  // Not defaults: a fresh install seeds only qa, and none of them loads until an admin installs it.
+  // Not defaults: a fresh install turns on only qa (#462: the others are installed off by default), and none of them
+  // loads until an Admin turns it on.
   check("U9 the defaults are only qa", JSON.stringify(core.DEFAULT_SKILL_IDS) === '["qa"]', JSON.stringify(core.DEFAULT_SKILL_IDS));
   const dir = freshDir();
   const seeded = core.seedDefaultMindStoneSkills(dir, { loadOnDemand: true });
-  check("U9 a fresh install seeds only qa", JSON.stringify(seeded.installed) === '["qa"]', JSON.stringify(seeded));
+  check("U9 a fresh install turns on only qa", JSON.stringify(seeded.installed) === '["qa"]' && JSON.stringify(core.resolveTurnMindStoneSkills(dir).skills.map((s) => s.id)) === '["qa"]', JSON.stringify(seeded));
   const all = Object.values(ANALYSTS).flat();
   for (const id of all) {
     const before = core.loadMindStoneSkillForTurn(dir, id);
-    check(`U9 ${id} is not loadable before it is installed`, !before.ok && before.reason === "not_loadable", JSON.stringify(before));
+    check(`U9 ${id} is off before it is turned on`, !before.ok && before.reason === "off", JSON.stringify(before));
   }
-  // Installed the way an admin does it (a draft from the built-in, then install): each loads with its own text.
+  // Turned on the way an Admin does it (Enable on the Skills page): each loads with its own text.
   for (const id of all) {
-    const draft = core.buildMindStoneSkillDraft({ skillsDir: dir, fromBuiltin: id });
-    const installed = draft.ok ? core.installMindStoneSkill(dir, id) : draft;
-    check(`U9 ${id} installs from the built-in`, installed.ok === true, JSON.stringify(installed));
+    const enabled = core.setMindStoneSkillDisabled(dir, id, false);
+    check(`U9 ${id} turns on with Enable`, enabled.ok === true && enabled.changed === true, JSON.stringify(enabled));
   }
   const catalog = core.buildMindStoneSkillsPrompt(dir, { loadOnDemand: true }).promptText;
   const tool = core.createSkillLoadTool({ skillsDir: dir });
@@ -358,8 +364,8 @@ for (const id of ["alpha", "beta", "gamma"]) core.writeInstalledMindStoneSkill(d
 core.setMindStoneSkillDisabled(dir, "gamma", true);
 // A skill whose full text is over the whole budget: in the full form it is listed only, in the catalog it fits.
 core.writeInstalledMindStoneSkill(dir, art("bigone"), `BIGONE-BODY ${"b".repeat(core.SKILLS_PROMPT_BUDGET)}`);
-// The default qa skill counts as seeded, so the catalog is exactly these skills.
-fs.writeFileSync(`${dir}/defaults-seeded.json`, JSON.stringify({ seeded: ["qa"] }));
+// Every built-in counts as seeded (#342 item 4: qa; #462: the others, off), so the catalog is exactly these skills.
+fs.writeFileSync(`${dir}/defaults-seeded.json`, JSON.stringify({ seeded: core.builtinMindStoneSkills().map((skill) => skill.artifact.id) }));
 JS
 # The built-in personas count as seeded too (persona/defaults.ts): seeding one installs its skills, which this smoke doesn't expect.
 node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
@@ -432,7 +438,8 @@ check("G2 a disabled skill is refused, naming what can be loaded", refused.start
 t = call({ id: "qa" }, "g2b");
 await chat("admin", t);
 refused = toolResult(t);
-check("G2 a skill that isn't installed is refused", refused.startsWith("Not loaded:") && refused.includes("is not a skill you can load on this turn") && refused.includes("Skills you can load: alpha, beta, bigone."), refused);
+// #462: a built-in that isn't installed is refused with how it is installed.
+check("G2 a skill that isn't installed is refused", refused.startsWith("Not loaded:") && refused.includes("is built in, but not installed here") && refused.includes("Skills you can load: alpha, beta, bigone."), refused);
 t = call({ id: "../gw-skills/alpha" }, "g2c");
 await chat("admin", t);
 refused = toolResult(t);

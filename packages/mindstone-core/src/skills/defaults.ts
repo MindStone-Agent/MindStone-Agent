@@ -1,23 +1,33 @@
 /**
- * Skills installed by default (#342 item 4): the built-in `qa` skill, so review and verification guidance is in the
- * owner's prompt on every install (Clint: QA is mandatory).
+ * Skills installed by default (#342 item 4, #462). Every built-in skill is installed once; only `qa` is on
+ * (#462: QA is the one built-in on by default). The others are installed off by default
+ * (disabled.json's `offByDefault`): out of every turn until an Admin turns one on with Enable, or a persona or
+ * workflow step whose list names it answers.
  *
- * Each default is installed once and remembered in `<skillsDir>/defaults-seeded.json`: an admin who uninstalls it
- * later keeps it uninstalled, a disabled one stays disabled (the disabled list is separate), and a custom skill
- * already installed under the same id is left alone (and counted as seeded, so it is never replaced). A default the
- * caller says was uninstalled before (the admin audit log, on an install from before this file) counts as seeded too.
+ * Each built-in is installed once and remembered in `<skillsDir>/defaults-seeded.json`: an admin who uninstalls
+ * one later keeps it uninstalled, a disabled one stays disabled, and a skill already installed under the same id
+ * (a custom one, or a built-in an earlier release installed and turned on) is left exactly as it is, on or off,
+ * and counted as seeded. A built-in the caller says was uninstalled before (the admin audit log, on an install
+ * from before this file) counts as seeded too. So an upgrade never turns a skill off.
  *
- * A default that would push an installed skill out of the skills prompt budget (or skills already over it) is skipped
- * and not remembered, so a later start tries again. The budget is measured in the form the install's turns use
- * (`loadOnDemand`, #342 item 5): with skills on demand a default takes one catalog line, not its full text.
+ * `qa`, which goes in on, is skipped (and not remembered, so a later start tries again) when it would push an
+ * installed skill out of the skills prompt budget (or skills are over it already). The budget is measured in the
+ * form the install's turns use (`loadOnDemand`, #342 item 5). The skills that go in off take no room on any turn
+ * until they are turned on.
+ *
+ * The policy marker (#462), `<skillsDir>/defaults-policy.json`, is written once, at the first start of a release
+ * with this rule, before anything is seeded: it records which built-ins other than `qa` were on then. A fresh
+ * install has none; an install upgraded from a release that turned the persona skills on lists them, and the
+ * Console's Skills page offers to turn those back to the default.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { builtinMindStoneSkills, writeInstalledMindStoneSkill } from "./artifacts.js";
+import { builtinMindStoneSkills, discoverMindStoneSkills, loadMindStoneSkillArtifact, validateSkillId, writeInstalledMindStoneSkill } from "./artifacts.js";
+import { readDisabledMindStoneSkills, setMindStoneSkillsOffByDefault } from "./disabled.js";
 import { buildMindStoneSkillsPrompt, renderMindStoneSkillCatalogEntry, renderMindStoneSkillForPrompt } from "./prompt.js";
 
-/** The built-in skills every install starts with. */
+/** The built-in skills every install starts with, on. Every other built-in is installed off by default (#462). */
 export const DEFAULT_SKILL_IDS: readonly string[] = ["qa"];
 
 function seededFile(skillsDir: string): string {
@@ -42,7 +52,10 @@ export type SeedDefaultSkillsOptions = {
 };
 
 export type SeedDefaultSkillsResult = {
+  /** Installed now, on (`qa`). */
   installed: string[];
+  /** Installed now, off by default (#462). */
+  installedOff: string[];
   seeded: string[];
   /** Defaults left out this time, with why; not remembered, so a later start tries again. */
   skipped: { id: string; reason: "over_budget" }[];
@@ -53,8 +66,16 @@ export function seedDefaultMindStoneSkills(skillsDir: string, options: SeedDefau
   const before = readSeededDefaultSkills(skillsDir);
   const seeded = new Set(before);
   const installed: string[] = [];
+  const installedOff: string[] = [];
   const skipped: SeedDefaultSkillsResult["skipped"] = [];
   const builtins = builtinMindStoneSkills();
+  const remember = () => {
+    if (seeded.size === readSeededDefaultSkills(skillsDir).length) return;
+    mkdirSync(skillsDir, { recursive: true });
+    const temp = `${seededFile(skillsDir)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(temp, `${JSON.stringify({ seeded: [...seeded].sort() }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temp, seededFile(skillsDir));
+  };
   for (const id of DEFAULT_SKILL_IDS) {
     if (seeded.has(id)) continue;
     const builtin = builtins.find((skill) => skill.artifact.id === id);
@@ -77,11 +98,96 @@ export function seedDefaultMindStoneSkills(skillsDir: string, options: SeedDefau
     installed.push(id);
     seeded.add(id);
   }
-  if (seeded.size !== before.length) {
-    mkdirSync(skillsDir, { recursive: true });
-    const temp = `${seededFile(skillsDir)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(temp, `${JSON.stringify({ seeded: [...seeded].sort() }, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temp, seededFile(skillsDir));
+  // Every other built-in, off by default (#462). Never over anything already under the id: an upgrade keeps
+  // each skill exactly as it was.
+  const offIds = builtins
+    .map((skill) => skill.artifact.id)
+    .filter((id) => !DEFAULT_SKILL_IDS.includes(id) && !seeded.has(id))
+    .filter((id) => {
+      if (existsSync(join(skillsDir, id)) || options.uninstalledBefore?.(id)) {
+        seeded.add(id);
+        return false;
+      }
+      return true;
+    });
+  if (offIds.length > 0) {
+    // The entries first, then the folders: a stop part-way leaves a skill off, never on. A list that can't be
+    // trusted is never rewritten; nothing is installed and a later start tries again.
+    const listed = setMindStoneSkillsOffByDefault(skillsDir, offIds);
+    if (listed.ok) {
+      for (const id of offIds) {
+        const builtin = builtins.find((skill) => skill.artifact.id === id)!;
+        writeInstalledMindStoneSkill(skillsDir, builtin.artifact, builtin.skillMarkdown ?? "", { offByDefault: true });
+        installedOff.push(id);
+        seeded.add(id);
+        remember();
+      }
+    }
   }
-  return { installed, seeded: [...seeded].sort(), skipped };
+  remember();
+  return { installed, installedOff, seeded: [...seeded].sort(), skipped };
+}
+
+/** The policy marker (#462): `<skillsDir>/defaults-policy.json`. */
+export const SKILL_DEFAULTS_POLICY_FILE = "defaults-policy.json";
+
+export type SkillDefaultsPolicy = {
+  /** "qa-only": only qa on by default. */
+  policy: "qa-only";
+  /** When this install first started with the rule. */
+  at: string;
+  /** The built-ins other than qa that were on then (an install upgraded from an earlier default); empty on a fresh install. */
+  builtinsOnBefore: string[];
+};
+
+/** The marker, or undefined when there is none or it can't be read. */
+export function readSkillDefaultsPolicy(skillsDir: string): SkillDefaultsPolicy | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(join(skillsDir, SKILL_DEFAULTS_POLICY_FILE), "utf8")) as Partial<SkillDefaultsPolicy>;
+    if (parsed.policy !== "qa-only" || typeof parsed.at !== "string" || !Array.isArray(parsed.builtinsOnBefore)) return undefined;
+    return { policy: "qa-only", at: parsed.at, builtinsOnBefore: parsed.builtinsOnBefore.filter((id): id is string => typeof id === "string" && !validateSkillId(id)) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The built-ins other than `qa` that are on here now (#462): installed as a built-in (origin "builtin"), loading,
+ * not disabled and not off by default. A list of disabled skills that can't be read means none is on (every
+ * installed skill is out, fail closed).
+ */
+export function builtinSkillsOnNow(skillsDir: string): string[] {
+  const disabled = readDisabledMindStoneSkills(skillsDir);
+  if (!disabled.ok) return [];
+  const builtinIds = new Set(builtinMindStoneSkills().map((skill) => skill.artifact.id));
+  let installed: string[];
+  try {
+    installed = discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed" && !skill.error).map((skill) => skill.id);
+  } catch {
+    return [];
+  }
+  return installed
+    .filter((id) => builtinIds.has(id) && !DEFAULT_SKILL_IDS.includes(id) && !disabled.ids.has(id) && !disabled.offByDefault.has(id))
+    .filter((id) => {
+      const loaded = loadMindStoneSkillArtifact(skillsDir, id, "installed");
+      return loaded.ok && loaded.skill.artifact.origin === "builtin";
+    })
+    .sort();
+}
+
+/**
+ * Writes the policy marker the first time a release with the rule starts here (#462), before any seeding: which
+ * built-ins other than qa are on now. Never rewritten once there. Throws when it can't be written (the caller
+ * logs it; the next start tries again).
+ */
+export function recordSkillDefaultsPolicy(skillsDir: string, now: Date = new Date()): { created: boolean; policy: SkillDefaultsPolicy } {
+  const existing = readSkillDefaultsPolicy(skillsDir);
+  if (existing) return { created: false, policy: existing };
+  const policy: SkillDefaultsPolicy = { policy: "qa-only", at: now.toISOString(), builtinsOnBefore: builtinSkillsOnNow(skillsDir) };
+  mkdirSync(skillsDir, { recursive: true });
+  const target = join(skillsDir, SKILL_DEFAULTS_POLICY_FILE);
+  const temp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temp, target);
+  return { created: true, policy };
 }

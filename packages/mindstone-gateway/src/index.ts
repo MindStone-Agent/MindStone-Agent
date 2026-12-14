@@ -63,7 +63,8 @@ import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
-import { skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
+import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
+import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -514,6 +515,13 @@ import {
   type SkillFileEntry,
   buildMindStoneSkillsPrompt,
   skillsLoadOnDemand,
+  skillsListAvailable,
+  skillListers,
+  skillComesWith,
+  recordMindStoneSkillLoad,
+  recordMindStoneSkillsFullForm,
+  ensureMindStoneSkillUsageSince,
+  recordSkillDefaultsPolicy,
   skillDraftsDir,
   skillsDirFromConfig,
   seedDefaultMindStoneSkills,
@@ -1505,6 +1513,8 @@ export function piSessionRunnerOptions(
   }
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
+  // What is off, and where it is turned on (#462): named in the owner's tools statement.
+  if (audience === "owner") options.offTools = offToolsForOwner(config);
   if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths, { ...turn, audience })] };
   return {
     ...options,
@@ -3712,6 +3722,11 @@ async function runConfiguredRouteUncounted(input: {
     // Skills on demand (#342 item 5): one decision for the skills block's form and the skill_load tool.
     const skillsDir = skillsDirFromConfig(input.config);
     const skillsCatalog = skillsCatalogForTurn({ config: input.config, toolsAllowed });
+    // The "Available to turn on" block (#462): which personas and workflows bring each off skill on, read only for a
+    // turn that gets skills and the block.
+    const skillsComesWith = toolsAllowed && skillsListAvailable(input.config)
+      ? skillComesWith(skillListers({ personasDir: personasDirFromConfig(input.config), workflowsDir: workflowsDirFromConfig(input.config) }))
+      : undefined;
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({
@@ -3813,7 +3828,8 @@ async function runConfiguredRouteUncounted(input: {
         paths: agentPaths,
       }),
       // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
-      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills, files: skillFilesAccessForTurn(input.config, input.audience) }),
+      // skill_describe (#462) with it, while the turn has a skill to describe; each load is recorded for "not used in 30 days".
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills, files: skillFilesAccessForTurn(input.config, input.audience), onLoaded: (id) => noteSkillUsageWrite(recordMindStoneSkillLoad(skillsDir, id)) }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -3885,7 +3901,18 @@ async function runConfiguredRouteUncounted(input: {
         // Proposing a skill stays the owner's (allowSkill below).
         // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
         // What happened to the skill proposal in the agent's last reply (#448), on a turn that may propose one.
-        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog, ...(input.audience === "owner" ? { lastProposalFeedback: lastSkillProposalFeedback(entries) } : {}) },
+        // The "Available to turn on" block (#462); a turn with skills in full is recorded, since nothing it uses is loaded.
+        skills: {
+          enabled: toolsAllowed,
+          skillsDir,
+          only: turnComponents.skills,
+          loadOnDemand: skillsCatalog,
+          listAvailable: skillsListAvailable(input.config),
+          describeTool: skillDescribeForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+          ...(skillsComesWith ? { comesWith: skillsComesWith } : {}),
+          onFullForm: () => noteSkillUsageWrite(recordMindStoneSkillsFullForm(skillsDir)),
+          ...(input.audience === "owner" ? { lastProposalFeedback: lastSkillProposalFeedback(entries) } : {}),
+        },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn, agentPaths),
         // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
@@ -5598,6 +5625,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
     // A list of them that can't be read counts every installed skill as disabled (fail closed).
     const disabledList = readDisabledMindStoneSkills(skillsDir);
+    // Off by default (#462): `offByDefault` says so, and `onWithPersona` names the active persona that brings it on
+    // now. Off now, it also reads `disabled: true`, so a Console from before #462 shows it off, with Enable.
+    const offByDefault = (id: string) => disabledList.ok && disabledList.offByDefault.has(id) && !disabledList.ids.has(id);
+    const onWithPersona = (id: string) => offByDefault(id) && personaSkills?.includes(id) === true;
     const skills = discoverMindStoneSkills(skillsDir).map((skill) => ({
       id: skill.id,
       label: skill.label,
@@ -5606,7 +5637,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
       ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
-      ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
+      ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id) || (offByDefault(skill.id) && !onWithPersona(skill.id))) ? { disabled: true } : {}),
+      ...(skill.source === "installed" && offByDefault(skill.id) ? { offByDefault: true } : {}),
+      ...(skill.source === "installed" && onWithPersona(skill.id) && activePersona?.ok ? { onWithPersona: activePersona.persona.name || activePersona.persona.id } : {}),
       // A skill with files (#403): how many and their bytes; GET /admin/skills/<id> has the manifest.
       ...(skill.fileCount ? { fileCount: skill.fileCount, fileBytes: skill.fileBytes } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
@@ -5640,8 +5673,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const skillMarkdown = loaded.skill.skillMarkdown ?? "";
     const outline = skillMarkdown.trim() === skillOutlineMarkdown(loaded.skill.artifact).trim();
     const disabledList = loaded.skill.source === "installed" ? readDisabledMindStoneSkills(skillsDir) : undefined;
-    const disabled = disabledList ? !disabledList.ok || disabledList.ids.has(id) : false;
-    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown, outline, ...(disabled ? { disabled: true } : {}) } });
+    // Off by default (#462) reads as disabled unless the active persona lists it, as in the list above.
+    const activeId = gateConfig.config?.personas?.active;
+    const active = activeId ? loadMindStonePersona(personasDirFromConfig(gateConfig.config, paths), activeId) : undefined;
+    const offByDefault = disabledList?.ok === true && disabledList.offByDefault.has(id) && !disabledList.ids.has(id);
+    const listedByActive = active?.ok === true && active.persona.skills.includes(id);
+    const disabled = disabledList ? !disabledList.ok || disabledList.ids.has(id) || (offByDefault && !listedByActive) : false;
+    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown, outline, ...(disabled ? { disabled: true } : {}), ...(offByDefault ? { offByDefault: true } : {}) } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/personas") {
@@ -9754,6 +9792,19 @@ function writeFileAtomic(path: string, content: string, mode: number): void {
   writeFileAtomicSync(path, content, mode);
 }
 
+/**
+ * When a usage record last failed to be written in this process (#462): from then on the Skills page can't tell
+ * which skills went unused, so it doesn't say any did. Kept in memory: the gateway runs as one process.
+ */
+let skillUsageWriteFailedAt: number | undefined;
+function noteSkillUsageWrite(ok: boolean): void {
+  if (!ok) skillUsageWriteFailedAt = Date.now();
+}
+/** When this process last failed to record skill usage (#462), if it did. */
+export function skillUsageWriteFailure(): number | undefined {
+  return skillUsageWriteFailedAt;
+}
+
 /** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
 function skillUninstalledBefore(dataDir: string, id: string): boolean {
   let text: string;
@@ -9786,14 +9837,30 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
     return;
   }
   await withAdminWriteLock(() => {
+    const skillsDir = skillsDirFromConfig(loaded.config, paths);
+    // Which built-ins were on before this release's defaults (#462), once, before anything is seeded: a fresh
+    // install records none, an upgraded one the skills an earlier release turned on.
     try {
-      const result = seedDefaultMindStoneSkills(skillsDirFromConfig(loaded.config, paths), {
+      const marker = recordSkillDefaultsPolicy(skillsDir);
+      if (marker.created) {
+        console.log(`[mindstone] skills default: only qa is on by default${marker.policy.builtinsOnBefore.length ? `; ${marker.policy.builtinsOnBefore.length} built-in skill(s) on here stay on` : ""}`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the skills default marker was not written: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // When recording which skills are used starts (#462): a skill counts as unused only after 30 days of record.
+    noteSkillUsageWrite(ensureMindStoneSkillUsageSince(skillsDir).ok);
+    try {
+      const result = seedDefaultMindStoneSkills(skillsDir, {
         uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
         // Measured in the form this install's turns use (#342 item 5): with skills on demand, one catalog line.
         loadOnDemand: skillsLoadOnDemand(loaded.config),
       });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill" });
       if (result.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${result.installed.join(", ")}`);
+      // The other built-ins, installed off (#462): available to turn on, on with a persona that lists them.
+      for (const id of result.installedOff) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill_off", offByDefault: true });
+      if (result.installedOff.length > 0) console.log(`[mindstone] installed the built-in skill(s), off by default: ${result.installedOff.join(", ")}`);
       for (const skip of result.skipped) {
         console.warn(`[mindstone] the default skill "${skip.id}" was not installed: it would push an installed skill out of the skills prompt budget`);
       }
@@ -9828,7 +9895,7 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
           ? loaded.config?.skills?.loadOnDemand !== false
           : skillsLoadOnDemand(loaded.config),
       });
-      for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona" });
+      for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona", offByDefault: true });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "persona_created", persona: id, reason: "default_persona" });
       if (result.installed.length > 0) console.log(`[mindstone] added the built-in persona(s), inactive: ${result.installed.join(", ")}`);
       for (const skip of result.skipped) {

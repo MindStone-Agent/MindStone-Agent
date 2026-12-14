@@ -66,6 +66,7 @@ import {
 } from "../transcript/index.js";
 import { applyActionProposalDiscipline, lastPersonaProposalFeedback, lastSkillProposalFeedback } from "../channels/approval.js";
 import { skillsDirFromConfig } from "../skills/artifacts.js";
+import { skillsListAvailable } from "../skills/prompt.js";
 
 export type MindStoneRunnerStreamTranscriptOptions = {
   persistTranscriptEvents?: boolean;
@@ -717,7 +718,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         // Installed skills, and how to propose one (#104): the owner's turns only. In full: a CLI chat runs no
         // gateway tools, so it has no skill_load to load a catalog's skills with (#342 item 5).
         // What happened to the skill proposal in the agent's last reply (#448), as on the gateway.
-        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false, lastProposalFeedback: ownerContext ? lastSkillProposalFeedback(entries) : undefined },
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false, lastProposalFeedback: ownerContext ? lastSkillProposalFeedback(entries) : undefined, listAvailable: skillsListAvailable(input.config) },
         signal: input.signal,
         // With classification on, the Pi provider's last check on the model it actually resolved.
         metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,

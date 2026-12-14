@@ -584,6 +584,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "tools.todo.enabled", value: isBool },
   // Skills on demand (#342 item 5): on or off, both free; either way only installed (admin-approved) skills reach the prompt.
   { pattern: "skills.loadOnDemand", value: isBool },
+  // The "Available to turn on" block and skill_describe (#462): on or off, both free; either way only installed and
+  // shipped skills' own descriptions reach the prompt, never a draft or a proposal.
+  { pattern: "skills.listAvailable", value: isBool },
   // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
   // or the key removed) needs the permission, like the working note.
   { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },

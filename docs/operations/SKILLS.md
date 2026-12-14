@@ -8,18 +8,18 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Fifteen skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
-"Default skills" below. The built-in personas' skills are installed with the persona the first time the gateway
-adds it (docs/operations/PERSONAS.md, "Built-in personas"). Any other built-in
-is in the agent's prompt only after an admin makes a draft from it and installs it
-(installing needs advanced settings turned on): on the Console's Skills page (build one
-from a built-in skill), or `mindstone skill build --from-builtin <id>` then
-`mindstone skill install <id>`.
+Fifteen skills ship with MindStone, and a new install has all fifteen installed. **Only `qa` is on**
+(#342 item 4, #462). The other fourteen are installed **off by default**: an Admin turns one on with
+**Enable** on the Console's Skills page (it needs advanced settings), and a persona or workflow step whose
+skill list names one brings it on while that persona or step answers (docs/operations/PERSONAS.md). Adding a
+persona that stays inactive turns nothing on. The agent still knows what each skill that is off does, and how
+it is turned on ("Available to turn on", below). See "Default skills" for installs upgraded from an earlier
+release, which keep every skill that was on.
 
 | Id | What it is for | Full text | Catalog line |
 | --- | --- | --- | --- |
-| `integration-builder` | Briefs and checklists for APIs, webhooks, channel adapters and tools. | about 2,900 characters | about 430 characters |
-| `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters | about 520 characters |
+| `integration-builder` | Plans a connection to an outside system (an API, a webhook, a chat app, a tool or an automation): a brief with the safety checks and an implementation checklist. | about 3,100 characters | about 600 characters |
+| `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. On by default. | about 9,300 characters | about 560 characters |
 | `market-research` | Business Development Specialist: market, competitor and customer research on the web, every claim cited to a page read; a plan for briefs with several parts. | about 2,700 characters | about 430 characters |
 | `proposal-writer` | Business Development Specialist: proposals and scopes of work (scope, deliverables, assumptions, exclusions, timeline) with marked blanks for every price and date the owner hasn't given. | about 2,500 characters | about 470 characters |
 | `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one. | about 1,800 characters | about 400 characters |
@@ -76,34 +76,50 @@ case's `skillId`), and one that names the subject only in passing, or asks a
 definition, expects no tool.
 
 Every built-in's id is reserved: `qa`, `integration-builder` and the thirteen above. A custom skill already
-installed under one of them stays as it is and shadows the built-in;
-`skill build --from-builtin` then needs `--force`. A persona proposal can't
-bring a new skill under a built-in's id.
+installed under one of them stays as it is and shadows the built-in. Since every built-in is installed (on or
+off), building a draft from one under its own id is refused as already installed unless it is forced
+(`--force`, or `force` in the admin API); give the draft a new id to keep the built-in as it is. A persona proposal can't bring a new
+skill under a built-in's id.
+
+**The descriptions are what the agent knows a skill by** (#462). Each built-in's description and when-to-use
+lines say plainly what it does and when, in the words of the person asking, and fit the catalog's limits (a
+description of at most 300 characters and 1 to 5 when-to-use lines of at most 160), so no catalog line is cut.
+`scripts/smoke-skill-availability.sh` (A8) fails a built-in that breaks this.
 
 ## Default skills
 
-The gateway installs the built-in `qa` skill the first time it starts on an install, once,
-and remembers that in `<skills dir>/defaults-seeded.json`. It needs no advanced-settings
-permission, and the admin audit log records it as `skill_installed` by user `system`.
+The gateway installs every built-in skill the first time it starts on an install, once, and remembers each in
+`<skills dir>/defaults-seeded.json`. `qa` goes in on; the other fourteen go in **off by default** (#462). It
+needs no advanced-settings permission, and the admin audit log records each as `skill_installed` by user
+`system`, with `reason: "default_skill"` for `qa` and `reason: "default_skill_off"` (and `offByDefault: true`)
+for the others.
 
-- **Uninstalling or disabling it afterwards sticks**: a restart doesn't bring it back.
-  On an install from before this file existed, an uninstall the admin audit log records
-  counts too. Deleting `defaults-seeded.json` (with no such audit entry) installs it again
-  at the next start.
-- **A skill already installed under the id `qa`** (a custom one) is never replaced.
-- **It never pushes another skill out of the prompt budget.** If installing it would
-  leave an installed skill over the budget (or skills are over it already), the gateway
-  skips it, logs a warning, and tries again at each start until there is room. Disabled
-  skills aren't counted, so enabling one later can still go over. The budget is measured
-  in the form the install's turns use at that start: with skills on demand, `qa` takes
-  its catalog line (about 520 characters), not its full text. Turning skills on demand
-  off later can leave a skill over the budget; `mindstone doctor` says so.
+- **Off by default** is its own list, `offByDefault` in `<skills dir>/disabled.json`, beside an Admin's
+  `disabled`. A skill on it is out of every turn unless the turn's skill list (the active persona's, or a
+  workflow step's) names it. An Admin's Disable wins over the list. **Enable** takes a skill off both lists, so
+  it is on everywhere. The entry is written before the skill's folder, so a stop part-way leaves the skill off,
+  never on.
+- **Uninstalling or disabling a built-in afterwards sticks**: a restart doesn't bring it back. On an install
+  from before `defaults-seeded.json` existed, an uninstall the admin audit log records counts too. Deleting
+  `defaults-seeded.json` (with no such audit entry) installs the missing built-ins again at the next start.
+- **A skill already installed under a built-in's id** (a custom one, or a built-in an earlier release installed)
+  is never replaced, and stays on or off as it was.
+- **`qa` never pushes another skill out of the prompt budget.** If installing it would leave an installed skill
+  over the budget (or skills are over it already), the gateway skips it, logs a warning, and tries again at each
+  start until there is room. The budget is measured in the form the install's turns use at that start: with
+  skills on demand, `qa` takes its catalog line (about 560 characters). The skills that go in off take no room
+  on any turn until they are on.
 - **A config file that doesn't load** installs nothing; the next start tries again.
-- **Who gets it:** like any installed skill, every turn that gets skills, which includes
-  the turns of channel senders allowed tools, not only the owner's own.
-- **Editing it:** it is installed, so building a draft from the built-in `qa` is refused
-  (`409`, "already installed") without force: `skill build --from-builtin qa --force`,
-  or uninstall it first.
+- **Who gets `qa`:** like any skill that is on, every turn that gets skills, which includes the turns of channel
+  senders allowed tools, not only the owner's own.
+
+**Installs upgraded from an earlier release keep what is on** (#462). Earlier releases turned on the built-in
+personas' thirteen skills with the personas. An upgrade never turns a skill off: those skills, `qa` and any
+skill an Admin installed stay exactly as they were, on or off. The only built-in an upgrade adds is one it
+didn't have (`integration-builder`), off. The first start of this release writes
+`<skills dir>/defaults-policy.json` once, before anything is seeded: `builtinsOnBefore` lists the built-ins
+other than `qa` that were on then. A fresh install's list is empty; an upgraded install's names the skills
+earlier releases turned on, and the gateway logs how many stay on.
 
 ## How skills reach the prompt
 
@@ -153,7 +169,9 @@ What `skill_load` enforces, whatever the model asks for:
 `skills.loadOnDemand: false`, for the `placeholder`, `mock` and `pi` routes,
 for `routing.pi.noExtensions` (which takes away every tool the gateway adds),
 for `mindstone chat`, and for the Pi adapter in the terminal. None of those has
-`skill_load`, so none of them gets the catalog.
+`skill_load`, so none of them gets the catalog. On the gateway the form is the
+install's, not the turn's: a Docker stack set up with guided setup (the
+`pi-session` route) gives every turn that gets skills the catalog.
 
 `skills.loadOnDemand` is set in the config file or with
 `PATCH /admin/config/skills`, and changing it needs no advanced-settings
@@ -195,6 +213,83 @@ uses and, with an active persona that has its own skill list, only that list.
 measured, and `overBudget: true` on a skill past the budget (as opposed to one
 left out by the persona's list). To make room, remove or shorten a skill, or give a persona its own
 skill list: a persona with one loads only those.
+
+## Available to turn on
+
+The agent knows every skill it could turn on, not only the ones that are on (#462). Each turn that gets skills
+also gets an **Available to turn on** block, after its own skills: one line per skill that is here but not on for
+that turn, in the same form as the catalog (id, label, description and when-to-use lines, each on one line and
+capped), grouped by how the skill is turned on:
+
+| Group | Which skills | How it is turned on (the words the agent is given) |
+| --- | --- | --- |
+| Off here | installed, off by default, and not named by this turn's list | Enable on the Skills page (advanced settings), or a persona or workflow that lists it; the line names those, "comes on with: ..." |
+| On here, but not in this turn's list | on, but left out by the active persona's or workflow step's list | an Admin adds it to that persona's skills on the Personas page, or makes another persona active |
+| Disabled by an Admin | on the `disabled` list | Enable on the Skills page (advanced settings) |
+| Built in, not installed here | a built-in an Admin uninstalled | on the Skills page, under Built-in skills: Build a skill from this, then Install |
+
+The block tells the agent, when a request needs one of these skills, to name it (its name and id), say in one
+sentence what it would do and how it is turned on (an Admin does it if the person asking can't), and offer to go
+ahead once it is on; never to follow such a skill or say it used one; to name only skills in its prompt; when
+nothing covers a request that needs a specific skill, to say so and point to the Skill Builder; and to bring none
+of this up otherwise. The reply is plain text, so it reads the same in the Console and over a connector (#429).
+These are instructions to the model; what the code enforces is below.
+
+- **Trusted text only.** The lines come from installed skills (an Admin installed each, with advanced settings,
+  or it shipped) and the shipped built-ins. Drafts (`<skills dir>/drafts/`) and pending skill proposals are never
+  read. Every line goes through the same one-line, capped rendering as the catalog, and no text can close the
+  block. MindStone has no skills a User installs: Users' own agents get no skills at all (#391), and their turns
+  get no block.
+- **Its own budget.** Full lines up to 8,000 characters, then short lines (id, label and the start of the
+  description) up to 12,000, then ids only. The fourteen built-ins' lines take about 6,200 characters (the
+  block, with its instructions, under 2,000 tokens). The groups come in the order of the table, so built-ins that aren't installed, then disabled skills,
+  lose their full lines first. The block never takes from the 24,000 characters of the turn's own skills.
+- **`skill_describe`.** On the turns that get the catalog and `skill_load`, a read-only tool returns a skill's
+  full description: label, description, goal, when to use, outputs, safety notes, what a built-in needs (web
+  search, a connector, the deck service, a knowledge base, memory saving), and whether it is on for this turn or
+  how it is turned on. Never its instructions: those come only from `skill_load`, for a skill that is on. An
+  unknown id, a draft, or an id that isn't a skill id gets "no skill by that id". It is offered while the turn
+  has a skill to describe.
+- **`skill_load` says how to turn a skill on.** Asked for a skill that is off here, not in the turn's list, or a
+  built-in that isn't installed, it refuses with the same words as the block, and the ids the turn can load.
+- **`skills.listAvailable`** (on unless set `false`, in the config file or with `PATCH /admin/config/skills`)
+  is an Admin setting. `false` takes the block and `skill_describe` away, so the agent knows only the skills that
+  are on, and a disabled skill is named by id only, as before. The tool-use eval sets it `false` so its cases'
+  prompts stay as they were.
+
+**Tools that are off** get the same treatment, on the owner's own turns (a Console Admin's, and a connector's
+`ownerSenders` in their direct messages). The turn's tools statement lists what is off on this install and where
+it is turned on: shell tools (MindStone settings, Shell tools for the agent), web search and pages (MindStone
+settings, Web search and pages, or a search provider there), Microsoft Teams (MindStone settings), and the email
+and Google Calendar connectors (set up on the gateway host). The agent is told to name them only when a request
+needs one. Other turns are told, as before, to ask an administrator, without the settings.
+
+**How it is checked.** `scripts/smoke-skill-availability.sh` checks the defaults, the block, `skill_describe`,
+the refusals, the usage records and an upgrade from the 0.3.11 layout, and
+`scripts/smoke-skill-availability-mutation.sh` breaks each rule in a copy and checks the smoke catches it.
+`scripts/probe-skill-availability.mjs` measures the agent itself: on a fresh install, one request for each of the
+fourteen skills that are off, in a Console chat and over a connector, counting how many replies name the right
+skill and where it is turned on, and any made-up skill name; plus a skill turned on first (it must load it), a
+request no skill covers, ordinary questions (no mention of skills), and shell tools and web search off. Run it
+against a model with `--base-url` and `--model`; `--stub` runs it against a scripted stub, which is what
+`scripts/smoke-skill-availability-probe.sh` does.
+
+## Which skills are used
+
+So an Admin can later turn off the built-ins no one uses, the gateway records which skills are loaded (#462), in
+`<skills dir>/.usage/` (a dot folder no skill id can name):
+
+- `since.json`: when recording started here, written once at the first start of this release (written again as
+  now if it is missing, can't be read, or is in the future, which can only shorten the record).
+- `loaded-<id>.json`: the last time `skill_load` loaded that skill on a gateway turn, written at most once an
+  hour. A refused load is not a use. Nothing about who loaded it, in which conversation, or how often is kept.
+- `full-form.json`: the last time a gateway turn carried skills in full (the install's own setting, see "How
+  skills reach the prompt"). On such a turn nothing is loaded, so nothing can be counted. Terminal chats
+  (`mindstone chat`, the TUI, the Pi adapter) always carry skills in full and are not recorded.
+
+No record goes back before this release: the usage ledger keeps only the tool's name, not which skill it
+loaded, and session transcripts are people's conversations, so neither is read for it. A failed write is
+remembered by the gateway, so a skill is never counted as unused for want of a record.
 
 ## Artifact layout
 
@@ -553,15 +648,17 @@ stays installed and listed (`disabled: true` in `GET /admin/skills`, "Disabled"
 on the Console's Skills page), and from the next turn it is out of every path
 to the agent: the owner's prompt, the active persona's skill list, any workflow
 step's skill list, and the ids the agent may name when it proposes a persona.
-The prompt names disabled skills by id only, so the agent can say a skill is
-disabled when the owner asks for it. Built-in skills reach the prompt only
-once installed, so only installed skills can be disabled.
+The prompt lists disabled skills under "Available to turn on" (by id only with `skills.listAvailable`
+false), so the agent can say a skill is disabled, and what it does, when the owner asks for it. Only installed
+skills can be disabled; every built-in is installed on a new install.
 
 - Admin API: `POST /admin/skills/<id>/disable` needs no advanced-settings
   permission (it only takes a skill out of the prompt, as uninstalling does).
   `POST /admin/skills/<id>/enable` puts it back and needs the permission, as
-  installing does. Both are audited (`skill_disabled`, `skill_enabled`).
-- The list is `<skills dir>/disabled.json` (`{"disabled": [ids]}`), outside the
+  installing does. Both are audited (`skill_disabled`, `skill_enabled`). Enable
+  also takes a skill off the off-by-default list (#462), so it turns on a
+  built-in a new install left off.
+- The list is `<skills dir>/disabled.json` (`{"disabled": [ids]}`, with `"offByDefault": [ids]` beside it, #462), outside the
   config, so a config patch can't change it. If it can't be read, isn't that
   JSON, or is a link, every installed skill is left out of the prompt until it
   is fixed or removed (fail closed); `mindstone doctor` warns about it.

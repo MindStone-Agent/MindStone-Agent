@@ -87,7 +87,7 @@ export function skillDraftsDir(skillsDir: string): string {
 export function builtinMindStoneSkills(): MindStoneSkill[] {
   return [
     {
-      artifact: { ...INTEGRATION_BUILDER_SKILL, version: "1.0.0", origin: "builtin" },
+      artifact: { ...INTEGRATION_BUILDER_SKILL, version: "1.0.1", origin: "builtin" },
       source: "builtin",
       skillMarkdown: formatIntegrationBuilderSkillMarkdown(),
     },
@@ -477,7 +477,16 @@ export function writeInstalledMindStoneSkill(
   skillsDir: string,
   artifact: MindStoneSkillArtifact,
   skillMarkdown: string,
-  options: { files?: SkillFileEntry[]; /** Internal, for the smoke's failure tests only. */ hooks?: { beforeSwap?: () => void; afterMoveOld?: () => void } } = {},
+  options: {
+    files?: SkillFileEntry[];
+    /**
+     * Installed off by default (#462): the caller put the id on the off-by-default list first, and a fresh
+     * install keeps it there. Without this, a fresh install takes the id off that list, so a skill an admin
+     * installs never arrives off because of an old entry.
+     */
+    offByDefault?: boolean;
+    /** Internal, for the smoke's failure tests only. */ hooks?: { beforeSwap?: () => void; afterMoveOld?: () => void };
+  } = {},
 ): string {
   const idError = validateSkillId(artifact.id);
   if (idError) throw new Error(idError);
@@ -519,7 +528,8 @@ export function writeInstalledMindStoneSkill(
   // without an uninstall (by hand, or by a pack) doesn't disable it (#287).
   // Replacing an installed skill keeps whatever it was: a new version of a
   // disabled skill stays disabled until an admin enables it.
-  if (fresh) forgetDisabledMindStoneSkill(skillsDir, artifact.id);
+  // A fresh install starts on (#462) unless the caller installs it off by default.
+  if (fresh) forgetDisabledMindStoneSkill(skillsDir, artifact.id, { keepOffByDefault: options.offByDefault === true });
   return installedDir;
 }
 

@@ -10,5 +10,7 @@ export * from "./defaults.js";
 export * from "./prompt.js";
 export * from "./disabled.js";
 export * from "./load-tool.js";
+export * from "./describe-tool.js";
 export * from "./code.js";
 export * from "./files-mirror.js";
+export * from "./usage.js";

@@ -1,7 +1,7 @@
 /**
  * Which installed skills the sandbox's /skills mount gets (#403, slice 1): installed skills that load, have
  * a valid id, list files, and are not disabled (the same list a turn uses, resolveTurnMindStoneSkills: an
- * unreadable disabled list publishes none). Everything about the files themselves, and the folder they
+ * unreadable disabled list publishes none), off-by-default ones included (#462: a persona can bring one on). Everything about the files themselves, and the folder they
  * are copied into, is in code.ts (syncSkillFilesMirror): this file only says which skills.
  * Lives in core so the smokes can drive it without a gateway.
  */
@@ -13,7 +13,9 @@ function skillsToPublish(skillsDir: string): Map<string, SkillToPublish> {
   const out = new Map<string, SkillToPublish>();
   // The same list a turn uses: installed, loading, a valid id, not disabled; an unreadable disabled list is none.
   const active = resolveTurnMindStoneSkills(skillsDir);
-  for (const summary of active.skills) {
+  // Off by default (#462) is not off for a turn whose persona or workflow step lists the skill: its files are there too.
+  for (const id of [...active.skills.map((summary) => summary.id), ...active.offByDefault]) {
+    const summary = { id };
     const loaded = loadMindStoneSkillArtifact(skillsDir, summary.id, "installed");
     if (!loaded.ok || !loaded.skill.dir) continue;
     const manifest = loaded.skill.artifact.files ?? [];

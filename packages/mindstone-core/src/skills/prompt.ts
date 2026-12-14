@@ -1,6 +1,6 @@
 import { estimatePromptTokens } from "../context/index.js";
 import type { MindStoneConfig } from "../config/types.js";
-import { discoverMindStoneSkills, loadMindStoneSkillArtifact, skillOutlineMarkdown, validateSkillId, type MindStoneSkillArtifact, type MindStoneSkillSummary } from "./artifacts.js";
+import { builtinMindStoneSkills, discoverMindStoneSkills, loadMindStoneSkillArtifact, skillOutlineMarkdown, validateSkillId, type MindStoneSkillArtifact, type MindStoneSkillSummary } from "./artifacts.js";
 import { readDisabledMindStoneSkills } from "./disabled.js";
 import { PROPOSAL_SHAPES } from "../channels/proposal-repair.js";
 
@@ -71,11 +71,18 @@ export type MindStoneSkillsPromptResult = {
   disabled?: string[];
   /** The list of disabled skills couldn't be trusted, so every installed skill was left out (fail closed). */
   disabledUnreadable?: boolean;
+  /** The "Available to turn on" block's skills, in its order (#462); absent when the block is off. */
+  available?: { id: string; group: AvailableSkillGroup }[];
+  /** Characters the block's skill lines take. */
+  availableUsed?: number;
+  /** Block skills past its budget (a short line each), and past its cap (ids only). */
+  availableShort?: string[];
+  availableIdsOnly?: string[];
 };
 
 /** A skill's text can't close the wrapper it sits in. */
 function contained(text: string): string {
-  return text.replace(/<\/(skill|mindstone-skills)\b/gi, "</ $1");
+  return text.replace(/<\/(skill|mindstone-skills|available-to-turn-on)\b/gi, "</ $1");
 }
 
 /** Text on one line: control characters, line and paragraph separators and runs of space become one space; cut to `max`. */
@@ -90,6 +97,12 @@ function oneLine(text: string, max: number): string {
  * disagree): installed skills that load and have a valid id, narrowed by `only` (the active persona's or a
  * workflow step's list), less the disabled ones. A disabled list that can't be trusted leaves every one out.
  * Never throws: an unreadable skills directory is no skills.
+ *
+ * Off by default (#462): a skill on the off-by-default list is on only for a turn whose `only` names it (a
+ * persona or workflow step brings its skills on while it answers); a turn without a list leaves it out. An
+ * admin's Disable wins over every list. What is left out, and why, is returned for the "Available to turn on"
+ * block and skill_load's refusals: `offByDefault` (off on this turn), `outsideList` (on, but not in `only`)
+ * and `allDisabled` (every disabled installed skill, listed or not).
  */
 export function resolveTurnMindStoneSkills(skillsDir: string, only?: string[]): {
   skills: MindStoneSkillSummary[];
@@ -97,27 +110,42 @@ export function resolveTurnMindStoneSkills(skillsDir: string, only?: string[]): 
   missing?: string[];
   disabled: string[];
   disabledUnreadable: boolean;
+  /** Installed skills off by default, and not brought on by this turn's list (#462). */
+  offByDefault: string[];
+  /** Installed skills that are on, but left out by this turn's list (#462). */
+  outsideList: string[];
+  /** Every installed skill an admin has disabled, whatever this turn's list says (#462). */
+  allDisabled: string[];
+  /** Every installed skill that loads, with a valid id, before any list or switch (#462). */
+  installed: MindStoneSkillSummary[];
 } {
-  let installed: MindStoneSkillSummary[] = [];
+  let everyInstalled: MindStoneSkillSummary[] = [];
   try {
-    installed = discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed" && !skill.error && !validateSkillId(skill.id));
+    everyInstalled = discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed" && !skill.error && !validateSkillId(skill.id));
   } catch {
-    installed = [];
+    everyInstalled = [];
   }
   const list = only ? [...new Set(only)] : undefined;
-  const missing = list ? list.filter((id) => !installed.some((skill) => skill.id === id)) : undefined;
-  if (list) installed = installed.filter((skill) => list.includes(skill.id));
+  const missing = list ? list.filter((id) => !everyInstalled.some((skill) => skill.id === id)) : undefined;
+  const installed = list ? everyInstalled.filter((skill) => list.includes(skill.id)) : everyInstalled;
   // Disabled skills (#287) are out, whatever lists them. A list that can't be
   // trusted leaves every installed skill out until it is fixed.
   const disabledList = readDisabledMindStoneSkills(skillsDir);
   const isDisabled = (id: string) => !disabledList.ok || disabledList.ids.has(id);
+  const isOffByDefault = (id: string) => disabledList.ok && disabledList.offByDefault.has(id);
   const disabled = installed.filter((skill) => isDisabled(skill.id)).map((skill) => skill.id);
+  // Off by default and not named by this turn's list: out. Named by the list: on (installed is already narrowed).
+  const offHere = (id: string) => !list && isOffByDefault(id);
   return {
-    skills: installed.filter((skill) => !isDisabled(skill.id)),
+    skills: installed.filter((skill) => !isDisabled(skill.id) && !offHere(skill.id)),
     ...(list ? { only: list } : {}),
     ...(missing?.length ? { missing } : {}),
     disabled,
     disabledUnreadable: !disabledList.ok,
+    offByDefault: everyInstalled.filter((skill) => !isDisabled(skill.id) && isOffByDefault(skill.id) && !(list?.includes(skill.id) ?? false)).map((skill) => skill.id),
+    outsideList: list ? everyInstalled.filter((skill) => !isDisabled(skill.id) && !isOffByDefault(skill.id) && !list.includes(skill.id)).map((skill) => skill.id) : [],
+    allDisabled: everyInstalled.filter((skill) => isDisabled(skill.id)).map((skill) => skill.id),
+    installed: everyInstalled,
   };
 }
 
@@ -237,8 +265,171 @@ export function skillsLoadOnDemand(config: MindStoneConfig | undefined): boolean
 export function skillsConfigIssues(skills: unknown): string[] {
   if (skills === undefined) return [];
   if (!skills || typeof skills !== "object" || Array.isArray(skills)) return ["skills must be an object"];
-  const value = (skills as { loadOnDemand?: unknown }).loadOnDemand;
-  return value !== undefined && typeof value !== "boolean" ? ["skills.loadOnDemand must be true or false"] : [];
+  const issues: string[] = [];
+  for (const key of ["loadOnDemand", "listAvailable"] as const) {
+    const value = (skills as Record<string, unknown>)[key];
+    if (value !== undefined && typeof value !== "boolean") issues.push(`skills.${key} must be true or false`);
+  }
+  return issues;
+}
+
+/**
+ * Whether turns get the "Available to turn on" block and skill_describe (#462): `skills.listAvailable`, on
+ * unless set false. Off, the agent knows only the skills that are on for the turn, as before #462.
+ */
+export function skillsListAvailable(config: MindStoneConfig | undefined): boolean {
+  return config?.skills?.listAvailable !== false;
+}
+
+/** The skill_describe tool (#462): an available skill's full description, never its instructions. */
+export const SKILL_DESCRIBE_TOOL_NAME = "skill_describe";
+/** Characters of full catalog lines the "Available to turn on" block may hold (#462); past it, short lines. */
+export const AVAILABLE_SKILLS_BUDGET = 8_000;
+/** The most the block's skill lines may take in all, short lines included; past it, ids only. */
+export const AVAILABLE_SKILLS_MAX_CHARS = 12_000;
+/** At most this many persona or workflow names after "comes on with", each at most 80 characters. */
+export const AVAILABLE_COMES_WITH_MAX = 3;
+
+/** Why a skill is in the "Available to turn on" block, in the block's order (the last group loses full lines first). */
+export type AvailableSkillGroup = "off" | "outside_list" | "disabled" | "not_installed";
+export const AVAILABLE_SKILL_GROUPS: readonly AvailableSkillGroup[] = ["off", "outside_list", "disabled", "not_installed"];
+
+export type AvailableMindStoneSkill = { id: string; group: AvailableSkillGroup; artifact: MindStoneSkillArtifact };
+
+/** How each group reads in the block (#462). */
+export const AVAILABLE_SKILL_GROUP_TITLE: Readonly<Record<AvailableSkillGroup, string>> = {
+  off: "Off here",
+  outside_list: "On here, but not in the skill list of the persona or workflow step answering this turn",
+  disabled: "Disabled by an Admin",
+  not_installed: "Built in, but not installed here",
+};
+
+/** How an Admin turns on a skill of each group (#462): the words the block, skill_load's refusal and skill_describe use. */
+export const AVAILABLE_SKILL_TURN_ON: Readonly<Record<AvailableSkillGroup, string>> = {
+  off: "an Admin turns it on with Enable on the Skills page of the MindStone Console (it needs advanced settings), or it comes on while a persona or workflow that lists it is answering",
+  outside_list: "an Admin adds it to that persona's skills on the Personas page of the MindStone Console, or makes another persona active",
+  disabled: "an Admin turns it on again with Enable on the Skills page of the MindStone Console (it needs advanced settings)",
+  not_installed: "an Admin installs it on the Skills page of the MindStone Console: under Built-in skills, Build a skill from this, then Install (it needs advanced settings)",
+};
+
+/** One sentence: the group, then how it is turned on. */
+export function availableSkillTurnOnSentence(group: AvailableSkillGroup): string {
+  return `${AVAILABLE_SKILL_GROUP_TITLE[group]}: ${AVAILABLE_SKILL_TURN_ON[group]}.`;
+}
+
+/**
+ * The skills a turn could have but doesn't (#462), from trusted text only: installed skills (an Admin
+ * installed each, or it shipped) and the shipped built-ins. Drafts and pending proposals are never read.
+ * Each skill appears once: installed copies win over the built-in of the same id, and a folder that is
+ * there but doesn't load hides the built-in too. Empty for a turn whose list is empty (a User agent's).
+ */
+export function availableMindStoneSkills(skillsDir: string, turn: ReturnType<typeof resolveTurnMindStoneSkills>): AvailableMindStoneSkill[] {
+  if (turn.only && turn.only.length === 0) return [];
+  const out: AvailableMindStoneSkill[] = [];
+  const add = (id: string, group: AvailableSkillGroup) => {
+    const loaded = loadMindStoneSkillArtifact(skillsDir, id, "installed");
+    if (loaded.ok) out.push({ id, group, artifact: loaded.skill.artifact });
+  };
+  for (const id of [...turn.offByDefault].sort()) add(id, "off");
+  for (const id of [...turn.outsideList].sort()) add(id, "outside_list");
+  // An unreadable list counts every installed skill as disabled (fail closed): none is offered as one to turn on.
+  if (!turn.disabledUnreadable) for (const id of [...turn.allDisabled].sort()) add(id, "disabled");
+  let present = new Set<string>();
+  try {
+    // Any entry under the id (a broken skill included): that id is not a built-in waiting to be installed.
+    present = new Set(discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed").map((skill) => skill.id));
+  } catch {
+    present = new Set(turn.installed.map((skill) => skill.id));
+  }
+  for (const builtin of builtinMindStoneSkills().sort((a, b) => a.artifact.id.localeCompare(b.artifact.id))) {
+    if (!present.has(builtin.artifact.id)) out.push({ id: builtin.artifact.id, group: "not_installed", artifact: builtin.artifact });
+  }
+  return out;
+}
+
+export type AvailableSkillsBlock = {
+  text: string;
+  available: { id: string; group: AvailableSkillGroup }[];
+  /** Characters the skills' lines take in all. */
+  used: number;
+  /** Skills past AVAILABLE_SKILLS_BUDGET: a short line each. */
+  short: string[];
+  /** Skills past AVAILABLE_SKILLS_MAX_CHARS: named by id only. */
+  idsOnly: string[];
+};
+
+/**
+ * The "Available to turn on" block (#462). Each skill's catalog line (the same one-line, capped rendering as
+ * the active catalog), grouped by how it is turned on. Full lines until AVAILABLE_SKILLS_BUDGET, then short
+ * lines (id, label, the start of the description) until AVAILABLE_SKILLS_MAX_CHARS, then ids only. Groups come
+ * in AVAILABLE_SKILL_GROUPS order, so built-ins that aren't installed lose their full lines first.
+ */
+export function renderAvailableSkillsBlock(
+  available: AvailableMindStoneSkill[],
+  options: { describeTool?: boolean; comesWith?: Readonly<Record<string, readonly string[]>>; budget?: number; maxChars?: number } = {},
+): AvailableSkillsBlock {
+  const budget = options.budget ?? AVAILABLE_SKILLS_BUDGET;
+  const maxChars = options.maxChars ?? AVAILABLE_SKILLS_MAX_CHARS;
+  const suffix = (id: string) => {
+    const names = (options.comesWith?.[id] ?? []).map((name) => oneLine(name, SKILL_CATALOG_LABEL_MAX_CHARS)).filter(Boolean).slice(0, AVAILABLE_COMES_WITH_MAX);
+    return names.length ? contained(` [comes on with: ${names.join(", ")}]`) : "";
+  };
+  const lines = new Map<AvailableSkillGroup, string[]>();
+  const short: string[] = [];
+  const idsOnly: string[] = [];
+  let used = 0;
+  let fullUsed = 0;
+  for (const skill of available) {
+    const full = `${renderMindStoneSkillCatalogEntry(skill.artifact)}${skill.group === "off" ? suffix(skill.id) : ""}`;
+    let line: string | undefined;
+    if (fullUsed + full.length <= budget && used + full.length <= maxChars) {
+      line = full;
+      fullUsed += full.length;
+    } else {
+      const brief = `${renderMindStoneSkillCatalogShortEntry(skill.artifact)}${skill.group === "off" ? suffix(skill.id) : ""}`;
+      if (used + brief.length <= maxChars) {
+        line = brief;
+        short.push(skill.id);
+      }
+    }
+    if (line === undefined) {
+      idsOnly.push(skill.id);
+      continue;
+    }
+    used += line.length;
+    lines.set(skill.group, [...(lines.get(skill.group) ?? []), line]);
+  }
+  const text: string[] = [
+    "<available-to-turn-on>",
+  ];
+  if (available.length === 0) {
+    text.push(
+      "Every skill here is on for this turn.",
+      "When a request needs a specific skill that isn't in your skills list, say there is no skill for it here, and that an Admin can make one with the Skill Builder on the Skills page of the MindStone Console.",
+    );
+  } else {
+    text.push(
+      "Skills that are here but not on for this turn, one line each in the same form as your skills list. You can't load them and their instructions are not in this prompt.",
+      [
+        "When a request needs one of these skills: name it (its name and id), say in one sentence what it would do, and say how it is turned on (the line above its group); if the person asking can't do that, an Admin does it. Then offer to go ahead once it is on.",
+        "Don't follow such a skill, and never say you used it or did the task with it.",
+        options.describeTool ? `Call ${SKILL_DESCRIBE_TOOL_NAME} with its id for its full description when you need more than its line.` : "",
+        "Name only skills listed in this prompt; never make one up.",
+        "When a request needs a specific skill that nothing in this prompt covers, say there is no skill for it here, and that an Admin can make one with the Skill Builder on the Skills page of the MindStone Console.",
+        "Answer every other request as usual: bring these up only when a request needs one.",
+      ].filter(Boolean).join(" "),
+    );
+    for (const group of AVAILABLE_SKILL_GROUPS) {
+      const groupLines = lines.get(group);
+      if (!groupLines?.length) continue;
+      text.push(availableSkillTurnOnSentence(group), ...groupLines);
+    }
+    if (short.length) text.push("Some lines above are cut short to fit: their skills still exist as listed.");
+    // Ids only: lowercase letters, digits and hyphens, never a skill's text.
+    if (idsOnly.length) text.push(`Also here, past the space for their lines (ids only): ${idsOnly.join(", ")}.`);
+  }
+  text.push("</available-to-turn-on>");
+  return { text: text.join("\n"), available: available.map(({ id, group }) => ({ id, group })), used, short, idsOnly };
 }
 
 /**
@@ -251,7 +442,18 @@ export function skillsConfigIssues(skills: unknown): string[] {
 export function buildMindStoneSkillsPrompt(
   skillsDir: string,
   /** `lastProposalFeedback`: what happened to the skill proposal in the agent's last reply (#448), said after the instructions. */
-  options: { budget?: number; only?: string[]; loadOnDemand?: boolean; lastProposalFeedback?: string } = {},
+  options: {
+    budget?: number;
+    only?: string[];
+    loadOnDemand?: boolean;
+    lastProposalFeedback?: string;
+    /** The "Available to turn on" block (#462): on unless false (skillsListAvailable). */
+    listAvailable?: boolean;
+    /** This turn is offered skill_describe (#462): the block says to call it. */
+    describeTool?: boolean;
+    /** For each off-by-default skill, the personas and workflows whose lists bring it on (#462). */
+    comesWith?: Readonly<Record<string, readonly string[]>>;
+  } = {},
 ): MindStoneSkillsPromptResult {
   const budget = options.budget ?? SKILLS_PROMPT_BUDGET;
   const mode: MindStoneSkillsPromptMode = options.loadOnDemand === true ? "catalog" : "full";
@@ -309,9 +511,15 @@ export function buildMindStoneSkillsPrompt(
     // `only` can come from the persona or from a workflow step that narrowed it: the words fit both.
     lines.push(only ? "Every skill on this turn's skill list is disabled." : "Every installed skill is disabled.");
   } else {
-    lines.push(only ? "The active persona has no installed skills." : "No skills are installed yet.");
+    lines.push(only ? "The active persona has no installed skills." : turn.installed.length ? "No skill is on for this turn." : "No skills are installed yet.");
   }
-  if (disabled.length) {
+  // Every skill the turn could have but doesn't (#462), with what it does and how it is turned on. Disabled
+  // skills are in it too, with their lines; without the block (or with a disabled list that can't be read),
+  // they are named by id only, as before.
+  const listAvailable = options.listAvailable !== false;
+  const availableBlock = listAvailable ? renderAvailableSkillsBlock(availableMindStoneSkills(skillsDir, turn), { describeTool: options.describeTool === true, comesWith: options.comesWith }) : undefined;
+  if (availableBlock && !(turn.only && turn.only.length === 0)) lines.push(availableBlock.text);
+  if (disabled.length && (!availableBlock || turn.disabledUnreadable)) {
     // Ids only: they are lowercase letters, digits and hyphens, never a skill's text.
     lines.push(
       `${only ? "This turn's skill list names these skills, but an admin has disabled them" : "An admin has disabled these installed skills"}, so their instructions aren't loaded and you must not act on them: ${disabled.join(", ")}. If the owner asks for one, say that the skill is disabled and that an admin can enable it again on the Skills page.`,
@@ -344,5 +552,6 @@ export function buildMindStoneSkillsPrompt(
     ...(turn.missing ? { missing: turn.missing } : {}),
     ...(disabled.length ? { disabled } : {}),
     ...(turn.disabledUnreadable ? { disabledUnreadable: true } : {}),
+    ...(availableBlock ? { available: availableBlock.available, availableUsed: availableBlock.used, availableShort: availableBlock.short, availableIdsOnly: availableBlock.idsOnly } : {}),
   };
 }

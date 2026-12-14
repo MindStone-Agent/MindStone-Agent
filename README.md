@@ -1145,7 +1145,7 @@ A base persona is picked during onboarding (`mindstone onboard`, or the Console'
 
 Their boundaries: the security persona plans and supports only testing the owner is authorized to do and gives no harmful operational guidance; the GRC persona's work is not legal advice and not a certification or audit opinion.
 
-Both also ship as persona overlays in `packages/mindstone-core/assets/personas/` (`security-assessment-analyst/`, `grc-compliance-analyst/`): `PERSONA.md`, `metadata.json`, `safety.md` with the boundaries above, and `skills.json` listing the persona's skills plus `qa`. Like the other built-in personas, the gateway adds each to the install's personas folder once, inactive, with the built-in skills its `skills.json` lists (`persona/defaults.ts`).
+Both also ship as persona overlays in `packages/mindstone-core/assets/personas/` (`security-assessment-analyst/`, `grc-compliance-analyst/`): `PERSONA.md`, `metadata.json`, `safety.md` with the boundaries above, and `skills.json` listing the persona's skills plus `qa`. Like the other built-in personas, the gateway adds each to the install's personas folder once, inactive (`persona/defaults.ts`). Its skills are installed off by default and come on while the persona answers (#462).
 
 Those skills are installed when the gateway adds the persona, unless an admin removed one before. Otherwise (`DEFAULT_SKILL_IDS` is `["qa"]`) an admin installs a built-in skill from the Console's Skills page (installing needs advanced settings turned on) or:
 
