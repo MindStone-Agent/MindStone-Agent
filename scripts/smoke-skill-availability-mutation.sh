@@ -63,6 +63,8 @@ skill_describe offered with listAvailable false|G9 and no skill_describe|package
 a non-owner is told the settings|A9 a non-owner's statement doesn't|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|    ...(options.owner !== false ? offToolsLines(options.off) : []),\n    ...whenToUse(names),|    ...offToolsLines(options.off),\n    ...whenToUse(names),
 the owner isn't told what is off|G2 the statement names what is off|packages/mindstone-gateway/src/index.ts|  if (audience === "owner") options.offTools = offToolsForOwner(config);|  if (audience === "owner") options.offTools = [];
 a built-in's catalog line is cut|A8 qa has 1 to 5 when-to-use lines within the limit|packages/mindstone-core/src/skills/qa.ts|    "Before a deploy, migration or destructive data change, or a change to authentication, credentials or other trust boundaries",|    "Before a deploy, migration or destructive data change",\n    "A change to authentication, credentials or other trust boundaries",
+a terminal turn records nothing|T a terminal chat turn with skills in full didn't record it|packages/mindstone-core/src/chat/run.ts|, onFullForm: () => recordTerminalSkillsFullForm(skillsDirFromConfig(input.config)) },| },
+the Pi adapter records nothing|T a Pi adapter turn with skills in full didn't record it|packages/mindstone-pi-adapter/src/index.ts|  if (skills.inPrompt.length + skills.listedOnly.length > 0) recordMindStoneSkillsFullForm(skillsDir);|  void recordMindStoneSkillsFullForm;
 EOT
 
 killed=0

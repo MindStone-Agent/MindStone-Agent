@@ -7,9 +7,9 @@
  *   written again as now, which can only shorten the record, never lengthen it).
  * - `loaded-<id>.json`: the last time `skill_load` loaded that skill on a gateway turn. One file per skill,
  *   overwritten, at most once an hour. No user, conversation or count is kept.
- * - `full-form.json`: the last time a gateway turn carried skills in full (no catalog, so no skill_load to
- *   count). Only gateway turns are recorded; a terminal chat (`mindstone chat`, the TUI, the Pi adapter)
- *   always carries skills in full and is not counted.
+ * - `full-form.json`: the last time a turn carried skills in full (no catalog, so no skill_load to count):
+ *   a gateway turn on an install configured that way, and every terminal turn (`mindstone chat`, the TUI,
+ *   App Engine from the CLI, the Pi adapter), each in the skills directory it read its skills from.
  *
  * Writing is best effort and never fails a turn; a write that fails is reported to the caller, which must
  * then treat usage as unknown. Reading never throws.
