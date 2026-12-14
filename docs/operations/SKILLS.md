@@ -119,10 +119,11 @@ skill an Admin installed stay exactly as they were, on or off. A default built-i
 thirteen persona skills, `PRE_462_DEFAULT_SKILL_IDS`) that is missing counts as removed by an Admin (with the admin
 API, the CLI, whose releases wrote no audit line, or by hand) only with evidence it was installed in this skills
 folder: this folder's `defaults-seeded.json` lists it (`qa`); or this folder has its own `defaults-seeded.json` and
-the admin audit log (`<data dir>/admin/audit.jsonl`) has a `skill_installed` line for it; or, when the audit log is
-missing, can't be read, or holds no seeding line (a `skill_installed` line with reason `default_skill`,
-`default_persona` or `default_skill_off`: deleted, emptied or rotated since), this folder has its own
-`defaults-seeded.json` and a seeded built-in persona lists it. A removed
+the admin audit log (`<data dir>/admin/audit.jsonl`) has a `skill_installed` line for it, whatever its reason; or,
+as well, when the audit log is missing, can't be read, or holds no seeding line (a `skill_installed` line with reason
+`default_skill`, `default_persona` or `default_skill_off`: deleted, emptied or rotated since), this folder has its
+own `defaults-seeded.json` and a seeded built-in persona lists it. The personas' lists are added to the log's install
+lines, never put in their place. A removed
 one is never installed again, and a persona that lists it doesn't bring it back. A skills folder without its own
 `defaults-seeded.json` was never seeded (a release before 0.3.1, or a new folder the config points at): nothing in
 it counts as removed, so the defaults come in as on a new install, `qa` on and the other built-ins off. The same

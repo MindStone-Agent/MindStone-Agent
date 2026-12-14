@@ -158,6 +158,9 @@ try {
   const rotatedLog = old(false);
   fs.writeFileSync(logOf(rotatedLog), JSON.stringify({ action: "skill_installed", skill: "my-own", userId: "a" }) + "\n");
   check("A1 a rotated audit log with no seeding line falls back to the seeded personas' lists", JSON.stringify(removed(rotatedLog, { dataDir: path.join(rotatedLog, "data"), personasDir: seededPersonas })) === '["email-triage"]', JSON.stringify(removed(rotatedLog, { dataDir: path.join(rotatedLog, "data"), personasDir: seededPersonas })));
+  // The fallback is added to the log's install lines, never put in their place: an Admin's install line in a log with
+  // no seeding line still counts, with no seeded personas to fall back on.
+  check("A1 an install line in a log with no seeding line still counts", (() => { const d = old(false); fs.writeFileSync(logOf(d), JSON.stringify({ action: "skill_installed", skill: "email-triage", userId: "admin" }) + "\n"); return JSON.stringify(removed(d, { dataDir: path.join(d, "data"), personasDir: fresh() })) === '["email-triage"]'; })());
   check("A1 qa listed as seeded counts as removed without an audit line", (() => { const d = old(false); fs.rmSync(path.join(d, "data", "admin", "audit.jsonl")); core.uninstallMindStoneSkill(d, "qa"); return JSON.stringify(removed(d, { dataDir: path.join(d, "data") })) === '["qa"]'; })());
   const brokenLog = old(false);
   fs.rmSync(path.join(brokenLog, "data", "admin", "audit.jsonl"));
