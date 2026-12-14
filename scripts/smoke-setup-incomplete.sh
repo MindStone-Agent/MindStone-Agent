@@ -108,6 +108,53 @@ run_doctor() { # run_doctor <unconfigured|configured> <expected count>
   expect_run "doctor ${1}" "$2" PHASE=doctor MODE="$1" DOCTOR_OUT="${TEMP_RUNTIME}/doctor.out" DOCTOR_RC="${rc}"
 }
 
+# expect_log_lines <label> <present|absent>: the gateway's log line for a chat answered with the setup line (#593),
+# one per surface the checks drive, or none on a configured install. Every such line must be exactly the template
+# (L_LOG_EXACT): anything added to it, a user, a session key or the message, fails.
+LOGGED_SURFACES=(openai-chat-completions openai-responses gateway-rpc gateway-rest gateway-app-engine)
+SETUP_LOG_PREFIX='[mindstone] setup_incomplete: a '
+SETUP_LOG_EXACT='^\[mindstone\] setup_incomplete: a (openai-chat-completions|openai-responses|gateway-rpc|gateway-rest|gateway-app-engine) turn was answered with the setup line, not a model reply: no model or routing is set up\. Fix: Open MindStone settings in the Console and choose Set up MindStone\.$'
+expect_log_lines() {
+  local label="$1" want="$2" surface found odd
+  for surface in "${LOGGED_SURFACES[@]}"; do
+    found="$(grep -cF "${SETUP_LOG_PREFIX}${surface} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log" || true)"
+    if [[ "${SHOW_ONLY}" == 1 ]]; then
+      echo "OBSERVED log ${label}: ${surface}: ${found} line(s)" | tee -a "${LOG}"
+    elif [[ "${want}" == present && "${found}" -lt 1 ]]; then
+      echo "FAIL[L_LOG]: ${label}: the gateway logged no setup_incomplete line for ${surface}" >&2
+      failed=1
+    elif [[ "${want}" == absent && "${found}" -ne 0 ]]; then
+      echo "FAIL[L_LOG_ABSENT]: ${label}: a configured install logged a setup_incomplete line for ${surface}" >&2
+      failed=1
+    fi
+  done
+  # One line per answer (L_LOG_COUNT): each surface's lines equal its setup_incomplete events in the transcripts.
+  # A helper that fails, or finds nothing where answers were logged, fails the check: it never skips it.
+  local counts surf events lines
+  if ! counts="$(node scripts/smoke-setup-incomplete-log-counts.mjs "${TEMP_RUNTIME}" "${TEMP_RUNTIME}/gateway.log")"; then
+    echo "FAIL[L_LOG_COUNT]: ${label}: the log-count helper failed, so the line counts were not checked" >&2
+    failed=1
+    counts=""
+  elif [[ "${want}" == present && -z "${counts}" ]]; then
+    echo "FAIL[L_LOG_COUNT]: ${label}: the log-count helper found no setup_incomplete events and no lines" >&2
+    failed=1
+  fi
+  while IFS=$'\t' read -r surf events lines; do
+    [[ -n "${surf}" ]] || continue
+    if [[ "${SHOW_ONLY}" == 1 ]]; then
+      echo "OBSERVED log count ${label}: ${surf}: ${events} event(s), ${lines} line(s)" | tee -a "${LOG}"
+    elif [[ "${events}" != "${lines}" ]]; then
+      echo "FAIL[L_LOG_COUNT]: ${label}: ${surf} has ${events} setup_incomplete event(s) but ${lines} log line(s); each answer is one line" >&2
+      failed=1
+    fi
+  done <<<"${counts}"
+  odd="$(grep -F "${SETUP_LOG_PREFIX}" "${TEMP_RUNTIME}/gateway.log" | grep -vE "${SETUP_LOG_EXACT}" | head -n 1 || true)"
+  if [[ "${SHOW_ONLY}" != 1 && -n "${odd}" ]]; then
+    echo "FAIL[L_LOG_EXACT]: ${label}: a setup_incomplete log line is not exactly the template (it may name a user, a session or the message): ${odd:0:200}" >&2
+    failed=1
+  fi
+}
+
 if [[ "${SHOW_ONLY}" != 1 ]]; then
   expect_run "detection, texts, status and memory" 15 PHASE=unit
 fi
@@ -118,6 +165,7 @@ for mode in placeholder unset; do
   start_gateway
   expect_run "unconfigured (${mode})" 22 PHASE=unconfigured
   stop_gateway
+  expect_log_lines "unconfigured (${mode})" present
   run_doctor unconfigured 3
   # The state each phase starts from: a fresh runtime, so one phase's transcript is not the next's.
   rm -rf "${TEMP_RUNTIME}/mindstone/sessions" "${TEMP_RUNTIME}/mindstone/transcripts" 2>/dev/null || true
@@ -136,6 +184,7 @@ if [[ "${SHOW_ONLY}" != 1 ]]; then
   start_gateway
   expect_run "configured (mock)" 8 PHASE=configured
   stop_gateway
+  expect_log_lines "configured (mock)" absent
   run_doctor configured 1
 fi
 

@@ -252,6 +252,10 @@ The role comes from the forwarded `x-mindstone-user-role` header, which is not s
 | `POST /agents/<id>/runs` | `503`, `{ ok: false, code: "setup_incomplete", error, persisted: true, entries }`. |
 | A connector message (Teams, Telegram, Slack, Discord, Synapse, email) | The text, posted in the conversation to the sender, as a reply, only when the connector's access policy admits the sender: a sender it rejects gets nothing (no reply, no event, no draft), so the line never confirms the bot exists or tells a stranger the install's state. The owner's direct message gets the first text; anyone else, and anyone in a shared or owner channel, the second. Synapse has no direct messages, so everyone there, the owner included, gets the second text. A connector whose replies wait for approval (`approval_required`, the email default) holds it as a draft like any other reply. An email sender whose address can't be verified is never the owner. |
 
+Every answer in the table is also one line in the gateway's log (#593), so the log shows that a chat arrived and was answered this way:
+`[mindstone] setup_incomplete: a <surface> turn was answered with the setup line, not a model reply: no model or routing is set up. Fix: Open MindStone settings in the Console and choose Set up MindStone.`
+The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>` (`connector telegram`, say), and each answer is exactly one line. The line never names the user, the sender, the session or the message: only a listed surface and a registered connector's id reach it. A connector sender the access policy rejects gets no answer, so no line.
+
 `mindstone doctor` reports `routing.mode` as a failure, `No model configured`, with the same fix. The admin status (`GET /admin/status`) counts the provider step as not done by the same rule, including for a hand-edited `routing.mode` that is not a routing mode. A `pi` or `pi-session` install with no model or credentials is not "not set up" by this rule: it still gets a provider error, and the doctor warns `routing.model`.
 
 ## Core endpoints

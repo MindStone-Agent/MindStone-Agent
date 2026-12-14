@@ -20,7 +20,9 @@ GATEWAY = "packages/mindstone-gateway/dist/index.js"
 CORE_MEMORY = "packages/mindstone-core/dist/memory/sqlite-memory.js"
 WEBCHAT = "packages/mindstone-gateway/dist/webchat-ui.js"
 ADMIN_API = "packages/mindstone-gateway/dist/admin-api.js"
-FILES = [CORE_DETECT, CORE_DOCTOR, CORE_MEMORY, WEBCHAT, ADMIN_API, GATEWAY]
+# The smokes' own log-count helper (#593): mutated to crash, so a count check that fails open is caught.
+COUNTS = "scripts/smoke-setup-incomplete-log-counts.mjs"
+FILES = [CORE_DETECT, CORE_DOCTOR, CORE_MEMORY, WEBCHAT, ADMIN_API, GATEWAY, COUNTS]
 HTTP = "scripts/smoke-setup-incomplete.sh"
 CONN = "scripts/smoke-setup-incomplete-connectors.sh"
 ALL_CONNECTORS = "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS,C_SYNAPSE,C_EMAIL"
@@ -60,6 +62,17 @@ MUTANTS = {
     "connector-silent": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(setupAudience);', "if (!answerEveryTrigger) return; replyText = noAnswer(\"no model provider is configured\");", CONN, ALL_CONNECTORS),
     "connector-owner-gets-user-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(setupAudience);', 'replyText = setupIncompleteText("non_owner");', CONN, "C_TELEGRAM,C_SLACK,C_DISCORD,C_TEAMS"),
     "connector-user-gets-admin-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", 'replyText = setupIncompleteText(setupAudience);', 'replyText = setupIncompleteText("owner");', CONN, ALL_CONNECTORS),
+    # the gateway's log line for a setup answer (#593): dropped, and one that names the session (and so the sender)
+    "setup-log-dropped": (GATEWAY, "function recordSetupIncomplete", "console.warn(setupIncompleteLogLine(params.metadata));", "void 0;", HTTP, "L_LOG"),
+    "setup-log-names-session": (GATEWAY, "function recordSetupIncomplete", "console.warn(setupIncompleteLogLine(params.metadata));", "console.warn(`${setupIncompleteLogLine(params.metadata)} (${params.sessionKey})`);", CONN, "C_LOG_EXACT"),
+    "setup-log-names-session-http": (GATEWAY, "function recordSetupIncomplete", "console.warn(setupIncompleteLogLine(params.metadata));", "console.warn(`${setupIncompleteLogLine(params.metadata)} (${params.sessionKey})`);", HTTP, "L_LOG_EXACT"),
+    # one answer logged twice: under the HTTP smoke and under the connectors smoke
+    "setup-log-doubled": (GATEWAY, "function recordSetupIncomplete", "console.warn(setupIncompleteLogLine(params.metadata));", "console.warn(setupIncompleteLogLine(params.metadata)); console.warn(setupIncompleteLogLine(params.metadata));", HTTP, "L_LOG_COUNT"),
+    # the count helper crashes: each smoke must fail its count check, not skip it
+    "setup-log-counts-crash": (COUNTS, "const [runtimeDir, gatewayLog]", "const [runtimeDir, gatewayLog] = process.argv.slice(2);", 'process.exit(1); const [runtimeDir, gatewayLog] = process.argv.slice(2);', HTTP, "L_LOG_COUNT"),
+    "setup-log-counts-crash-connector": (COUNTS, "const [runtimeDir, gatewayLog]", "const [runtimeDir, gatewayLog] = process.argv.slice(2);", 'process.exit(1); const [runtimeDir, gatewayLog] = process.argv.slice(2);', CONN, "C_LOG_COUNT"),
+    "setup-log-old-connector-line": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", "replyText = setupIncompleteText(setupAudience);", 'replyText = setupIncompleteText(setupAudience); process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\\n`);', CONN, "C_LOG_OLD"),
+    "setup-log-doubled-connector": (GATEWAY, "function recordSetupIncomplete", "console.warn(setupIncompleteLogLine(params.metadata));", "console.warn(setupIncompleteLogLine(params.metadata)); console.warn(setupIncompleteLogLine(params.metadata));", CONN, "C_LOG_COUNT"),
     "connector-event-not-recorded": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", "recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience,", "void ({ sessionKey, agentId, audience: setupAudience,", CONN, "C_EVENTS"),
     "connector-channel-gets-admin-text": (GATEWAY, "No model or routing is set up, so nothing ran (#561)", "ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId))", "ownerTurn", CONN, "C_SYNAPSE"),
     # the setup line sits after the access filter: a sender the policy rejects gets nothing (the mutant lets them through the filter)
