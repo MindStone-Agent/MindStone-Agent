@@ -145,7 +145,7 @@ try {
   fs.mkdirSync(path.join(brokenLog, "data", "admin", "audit.jsonl"));
   const seededPersonas = fresh();
   fs.writeFileSync(path.join(seededPersonas, "defaults-seeded.json"), JSON.stringify({ seeded: core.builtinPersonaIds() }));
-  check("A1 an brokenLog audit log falls back to the seeded personas' lists", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: seededPersonas }).includes("email-triage"));
+  check("A1 an unreadable audit log falls back to the seeded personas' lists", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: seededPersonas }).includes("email-triage"));
   check("A1 and without seeded personas, nothing is removed", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: fresh() }).length === 0);
   check("A1 an Admin's own skill under a built-in's id is never written over", ownSeed.installedOff.length === 0 && fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8") === ownBefore && on(own).includes("integration-builder"), JSON.stringify(ownSeed));
   // A persona seeded before the skills (the gateway seeds the skills first; this is the fallback) brings its skills in off.
