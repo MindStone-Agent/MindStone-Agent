@@ -136,15 +136,32 @@ try {
   const unseeded = old(false);
   fs.rmSync(path.join(unseeded, "defaults-seeded.json"));
   check("A1 a folder never seeded has nothing removed", removed(unseeded, { dataDir: path.join(unseeded, "data") }).length === 0, JSON.stringify(removed(unseeded, { dataDir: path.join(unseeded, "data") })));
+  const seededPersonas = fresh();
+  fs.writeFileSync(path.join(seededPersonas, "defaults-seeded.json"), JSON.stringify({ seeded: core.builtinPersonaIds() }));
+  const logOf = (d) => path.join(d, "data", "admin", "audit.jsonl");
+  // A log that speaks for this install (it holds seeding lines) but has no install line for the missing one.
   const quiet = old(false);
-  fs.rmSync(path.join(quiet, "data", "admin", "audit.jsonl"));
-  check("A1 with no install line, a missing built-in isn't removed", removed(quiet, { dataDir: path.join(quiet, "data") }).length === 0, JSON.stringify(removed(quiet, { dataDir: path.join(quiet, "data") })));
+  fs.writeFileSync(logOf(quiet), fs.readFileSync(logOf(quiet), "utf8").split("\n").filter((l) => !l.includes('"skill":"email-triage"')).join("\n"));
+  check("A1 with no install line in a log of seeding lines, a missing built-in isn't removed", removed(quiet, { dataDir: path.join(quiet, "data"), personasDir: seededPersonas }).length === 0, JSON.stringify(removed(quiet, { dataDir: path.join(quiet, "data"), personasDir: seededPersonas })));
+  // Only skill_installed is install evidence: a draft under a built-in's id (skill_drafted) or an uninstall line isn't.
+  const drafted = old(false);
+  fs.writeFileSync(logOf(drafted), [{ action: "skill_installed", skill: "qa", userId: "system", reason: "default_skill" }, { action: "skill_drafted", skill: "email-triage", userId: "a" }, { action: "skill_uninstalled", skill: "email-triage", userId: "a" }].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  check("A1 a draft or uninstall line isn't install evidence", removed(drafted, { dataDir: path.join(drafted, "data") }).length === 0, JSON.stringify(removed(drafted, { dataDir: path.join(drafted, "data") })));
+  // A log deleted, emptied or rotated since seeding can't speak for this install: the seeded personas' lists do.
+  const deletedLog = old(false);
+  fs.rmSync(logOf(deletedLog));
+  check("A1 a deleted audit log falls back to the seeded personas' lists", JSON.stringify(removed(deletedLog, { dataDir: path.join(deletedLog, "data"), personasDir: seededPersonas })) === '["email-triage"]', JSON.stringify(removed(deletedLog, { dataDir: path.join(deletedLog, "data"), personasDir: seededPersonas })));
+  check("A1 a deleted log with no seeded personas: nothing removed", removed(deletedLog, { dataDir: path.join(deletedLog, "data") }).length === 0);
+  const emptiedLog = old(false);
+  fs.writeFileSync(logOf(emptiedLog), "");
+  check("A1 an emptied audit log falls back to the seeded personas' lists", JSON.stringify(removed(emptiedLog, { dataDir: path.join(emptiedLog, "data"), personasDir: seededPersonas })) === '["email-triage"]', JSON.stringify(removed(emptiedLog, { dataDir: path.join(emptiedLog, "data"), personasDir: seededPersonas })));
+  const rotatedLog = old(false);
+  fs.writeFileSync(logOf(rotatedLog), JSON.stringify({ action: "skill_installed", skill: "my-own", userId: "a" }) + "\n");
+  check("A1 a rotated audit log with no seeding line falls back to the seeded personas' lists", JSON.stringify(removed(rotatedLog, { dataDir: path.join(rotatedLog, "data"), personasDir: seededPersonas })) === '["email-triage"]', JSON.stringify(removed(rotatedLog, { dataDir: path.join(rotatedLog, "data"), personasDir: seededPersonas })));
   check("A1 qa listed as seeded counts as removed without an audit line", (() => { const d = old(false); fs.rmSync(path.join(d, "data", "admin", "audit.jsonl")); core.uninstallMindStoneSkill(d, "qa"); return JSON.stringify(removed(d, { dataDir: path.join(d, "data") })) === '["qa"]'; })());
   const brokenLog = old(false);
   fs.rmSync(path.join(brokenLog, "data", "admin", "audit.jsonl"));
   fs.mkdirSync(path.join(brokenLog, "data", "admin", "audit.jsonl"));
-  const seededPersonas = fresh();
-  fs.writeFileSync(path.join(seededPersonas, "defaults-seeded.json"), JSON.stringify({ seeded: core.builtinPersonaIds() }));
   check("A1 an unreadable audit log falls back to the seeded personas' lists", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: seededPersonas }).includes("email-triage"));
   check("A1 and without seeded personas, nothing is removed", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: fresh() }).length === 0);
   check("A1 an Admin's own skill under a built-in's id is never written over", ownSeed.installedOff.length === 0 && fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8") === ownBefore && on(own).includes("integration-builder"), JSON.stringify(ownSeed));
@@ -240,6 +257,23 @@ try {
   }), { describeTool: true });
   check("A3 control: the case reaches the count-only tail", tailOnly.idsOnly.length === 0 && tailOnly.omitted > 0, JSON.stringify({ ids: tailOnly.idsOnly.length, omitted: tailOnly.omitted }));
   check("A3 the count-only tail stays within the cap", tailOnly.text.length <= core.AVAILABLE_SKILLS_MAX_CHARS, String(tailOnly.text.length));
+  // A seeded property loop: 400 random blocks (1 to 450 skills, ids of 3 to 60 characters, multibyte text, every group),
+  // none over the cap; the control shows one lands within 8 characters of it, so a reserve a few characters short fails.
+  {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+    let worst = 0;
+    for (let t = 0; t < 400; t += 1) {
+      const n = 1 + Math.floor(rnd() * 450), d = Math.floor(rnd() * 2000), w = Math.floor(rnd() * 300), idLen = 3 + Math.floor(rnd() * 58);
+      const av = Array.from({ length: n }, (_, i) => {
+        const id = `s${i}-${"x".repeat(idLen)}`.slice(0, 64).replace(/-$/, "a");
+        return { id, group: core.AVAILABLE_SKILL_GROUPS[i % core.AVAILABLE_SKILL_GROUPS.length], artifact: { id, label: "é".repeat(Math.floor(rnd() * 150)), description: "é".repeat(d), whenToUse: ["é".repeat(w)], outputs: [], safetyNotes: [], origin: "custom" } };
+      });
+      worst = Math.max(worst, core.renderAvailableSkillsBlock(av, { describeTool: rnd() < 0.5 }).text.length);
+    }
+    check("A3 no random block passes the cap", worst <= core.AVAILABLE_SKILLS_MAX_CHARS, String(worst));
+    check("A3 control: a random block lands within 8 of the cap", worst >= core.AVAILABLE_SKILLS_MAX_CHARS - 8, String(worst));
+  }
 }
 
 // A4. skill_describe. A5. skill_load's refusal.

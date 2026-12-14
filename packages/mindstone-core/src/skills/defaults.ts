@@ -139,9 +139,8 @@ export type SkillDefaultsPolicy = {
   /** When this install first started with the rule. */
   at: string;
   /**
-   * The install existed before this rule (it had skills, or seeded defaults or personas, at that first start). Such
-   * an install is never given back a built-in that an earlier release installed by default and that is gone now
-   * (PRE_462_DEFAULT_SKILL_IDS): its absence means an Admin removed it.
+   * The install existed before this rule (it had skills, or seeded defaults or personas, at that first start). A
+   * record for diagnosis only: what counts as removed is decided on evidence (builtinRemovedBefore462), not on this.
    */
   upgradedInstall: boolean;
   /** The built-ins other than qa that were on then (an install upgraded from an earlier default); empty on a fresh install. */
@@ -230,25 +229,37 @@ function installLayoutExists(skillsDir: string, personasDir?: string): boolean {
   }
 }
 
-/** The ids the admin audit log records as installed (any `skill_installed` line); undefined when the log can't be read. */
+/** Reasons default seeding has written on its `skill_installed` lines, from 0.3.1 through this release. */
+const SEEDING_REASONS = new Set(["default_skill", "default_persona", "default_skill_off"]);
+
+/**
+ * The ids the admin audit log records as installed (`skill_installed` lines only). Undefined when the log can't serve
+ * as evidence for this install: missing, unreadable, or holding no seeding line (deleted, emptied or rotated since
+ * 0.3.x seeded this folder). Only asked for a folder with its own defaults-seeded.json, which 0.3.1 to 0.3.11 never
+ * wrote without auditing the seeding.
+ */
 function auditInstalledSkills(dataDir: string): Set<string> | undefined {
   let text: string;
   try {
     text = readFileSync(join(dataDir, "admin", "audit.jsonl"), "utf8");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? new Set() : undefined;
+  } catch {
+    return undefined;
   }
   const ids = new Set<string>();
+  let seedingLines = 0;
   for (const line of text.split("\n")) {
-    if (!line.includes("skill_installed")) continue;
+    // Only lines that name a skill are parsed; the action decides what counts.
+    if (!line.includes('"skill"')) continue;
     try {
-      const event = JSON.parse(line) as { action?: unknown; skill?: unknown };
-      if (event.action === "skill_installed" && typeof event.skill === "string") ids.add(event.skill);
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown; reason?: unknown };
+      if (event.action !== "skill_installed" || typeof event.skill !== "string") continue;
+      ids.add(event.skill);
+      if (typeof event.reason === "string" && SEEDING_REASONS.has(event.reason)) seedingLines += 1;
     } catch {
       // A line cut short: the rest still count.
     }
   }
-  return ids;
+  return seedingLines > 0 ? ids : undefined;
 }
 
 /** The skills the seeded built-in personas list (the personas folder's defaults-seeded.json, their shipped lists). */
@@ -278,14 +289,15 @@ function seededPersonaSkills(personasDir: string | undefined): Set<string> {
  * 2. this folder has its own defaults-seeded.json (earlier seeding ran against it) and the admin audit log records it
  *    installed (`skill_installed`: 0.3.1 to 0.3.11 wrote `reason: "default_skill"` and `"default_persona"`, and the
  *    admin API and the CLI write the same action);
- * 3. only when the audit log can't be read: this folder has its own defaults-seeded.json and a seeded built-in persona
- *    lists it.
+ * 3. when the audit log is missing, unreadable, or holds no seeding line: this folder has its own
+ *    defaults-seeded.json and a seeded built-in persona lists it.
  * A folder without its own defaults-seeded.json was never seeded (a release before 0.3.1, or a new folder the config
  * points at): nothing in it counts as removed, as 0.3.11 would have seen it. Combine with the audit log's uninstalls
  * as `uninstalledBefore`.
  *
- * Known residual: when the config moved to a new skills folder and that folder was later seeded too, install lines the
- * audit log holds from the old folder still count for the new one.
+ * Known residuals: when the config moved to a new skills folder and that folder was later seeded too, install lines the
+ * audit log holds from the old folder still count for the new one; and a log an Admin cut down by hand that still holds
+ * some seeding lines is believed as it is.
  */
 export function builtinRemovedBefore462(skillsDir: string, options: { personasDir?: string; dataDir?: string } = {}): (id: string) => boolean {
   const ownSeeded = existsSync(seededFile(skillsDir));
