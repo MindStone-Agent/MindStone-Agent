@@ -1143,12 +1143,24 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
     $RollbackFiles = @('compose.yml', 'librechat.yaml', 'console.env.example')
     function Undo-RefusedBuild {
         $S.RollbackArmed = $false
+        # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it
+        # should name may be gone). One that isn't back, or that docker can't read back, is named, and the stack isn't
+        # called as it was.
+        $failedImages = ''
         foreach ($entry in @($S.RollbackImages)) {
             if ($entry.Id) {
-                $tagged = Invoke-Native -FilePath $S.Docker -ArgumentList @('tag', $entry.Id, $entry.Name) -Capture
-                if ($tagged.ExitCode -ne 0) { Write-InstallWarning "The image $($entry.Name) couldn't be put back to $($entry.Id): tag it back before the next docker compose up." }
+                [void](Invoke-Native -FilePath $S.Docker -ArgumentList @('tag', $entry.Id, $entry.Name) -Capture)
             } else {
                 [void](Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'rm', $entry.Name) -Capture)
+            }
+            $nowId = Get-ImageId $entry.Name
+            if ($null -eq $nowId) { $nowId = '(unreadable)' }
+            if ($nowId -ceq $entry.Id) { continue }
+            $failedImages += " $($entry.Name)"
+            if ($entry.Id) {
+                Write-InstallWarning "The image $($entry.Name) couldn't be put back to $($entry.Id): tag it back before the next docker compose up."
+            } else {
+                Write-InstallWarning "The image $($entry.Name) couldn't be taken off (it wasn't there before this run): remove it before the next docker compose up."
             }
         }
         # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old
@@ -1186,9 +1198,40 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
             Write-Host "Nothing was stopped or started, but$failed couldn't be put back: the copies from before this run are in $($S.RollbackFilesDir). Copy them into $($S.InstallDir) before the next docker compose up or Console restart."
             # Kept: the finally removes the folder only while this names it.
             $S.RollbackFilesDir = ''
-        } else {
+        } elseif (-not $failedImages) {
             Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run."
         }
+    }
+
+    # The id of the image a tag names, or '' when docker says there is no such image. $null when docker can't say (the
+    # daemon not answering, say): a failed inspect counts as "no such image" only when docker says so, since both exit 1.
+    function Get-ImageId([string]$Name) {
+        $inspected = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', '-f', '{{.Id}}', $Name) -Capture
+        if ($inspected.ExitCode -eq 0) { return $inspected.Output.Trim() }
+        if (([string]$inspected.Errors).Contains('No such image')) { return '' }
+        return $null
+    }
+
+    # A service's own image in `docker compose config --format json` (indented two spaces a level, as Compose prints
+    # it): its image:, or '' when it names none. Read only inside that service's block of services.
+    function Get-ServiceImage([string[]]$Lines, [string]$Service) {
+        $want = "    `"$Service`": {"
+        $inServices = $false
+        $inService = $false
+        foreach ($line in $Lines) {
+            if (-not $inServices) {
+                if ($line -ceq '  "services": {') { $inServices = $true }
+                continue
+            }
+            if (-not $inService) {
+                if ($line.StartsWith('  }', [StringComparison]::Ordinal)) { return '' }
+                if ($line -ceq $want) { $inService = $true }
+                continue
+            }
+            if ($line.StartsWith('    }', [StringComparison]::Ordinal)) { return '' }
+            if ($line.StartsWith('      "image": "', [StringComparison]::Ordinal)) { return ($line.Substring(16) -replace '",?$', '') }
+        }
+        return ''
     }
 
     # Renames a rollback copy over its target. A target Docker Desktop holds open (librechat.yaml, shared with the
@@ -1883,16 +1926,26 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # Build and start
         Write-InstallLog 'Building and starting the stack. The first build takes several minutes...'
         # The stack's images before the build (#394): every service the build builds, so a refusal, a failed build or an
-        # interrupt puts them back (Undo-RefusedBuild). Compose's own name when it names none.
+        # interrupt puts them back (Undo-RefusedBuild). Each service's own image: its image: in the resolved config
+        # (compose.override.yml's included), else Compose's own name, <project>-<service>. Never a line of
+        # `config --images` for it, which lists the service's dependencies too, in no set order; that list only
+        # cross-checks the name. Read without resolving env_file (--no-env-resolution): the image names need none of
+        # console.env's secrets. A Compose that can't do this falls back to Compose's own names, with the cross-check.
+        $configLines = @()
+        $config = Invoke-Compose -Capture -ArgumentList @('config', '--format', 'json', '--no-env-resolution')
+        if ($config.ExitCode -eq 0) { $configLines = @($config.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") }) }
         $S.RollbackImages = @()
         foreach ($service in @('gateway', 'sandbox', 'egress', 'console')) {
-            $named = Invoke-Compose -Capture -ArgumentList @('config', '--images', $service)
-            $imageName = ''
-            if ($named.ExitCode -eq 0) { $imageName = @($named.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
+            $imageName = Get-ServiceImage $configLines $service
             if (-not $imageName) { $imageName = "$($S.Project)-$service" }
-            $imageId = ''
-            $inspected = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', '-f', '{{.Id}}', $imageName) -Capture
-            if ($inspected.ExitCode -eq 0) { $imageId = $inspected.Output.Trim() }
+            $listed = Invoke-Compose -Capture -ArgumentList @('config', '--images', $service)
+            $listedNames = @()
+            if ($listed.ExitCode -eq 0) { $listedNames = @($listed.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+            if ($listedNames.Count -gt 0 -and $listedNames -cnotcontains $imageName) {
+                Write-InstallWarning "docker compose config --images doesn't list $imageName for the $service service: if this run stops before the stack starts, the $service image may not be put back."
+            }
+            $imageId = Get-ImageId $imageName
+            if ($null -eq $imageId) { Exit-Install "The stack's images couldn't be read (docker image inspect $imageName failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is." }
             $S.RollbackImages += @([pscustomobject]@{ Name = $imageName; Id = $imageId })
         }
         $S.RollbackArmed = $true
