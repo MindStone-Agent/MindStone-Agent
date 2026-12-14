@@ -157,8 +157,11 @@ that act as the install caller (`/chat/*`, the RPC methods over HTTP and WebSock
 chat completion's owner metadata) don't name, list or continue a User's Console conversation, and
 `session.defaultSessionKey` can't be set to one.
 
-A script that sends role or user headers with the service token gets 401 once enforcement is on. It keeps working by
-dropping them, as the install caller.
+A script that sends role or user headers with the service token gets 401 once enforcement is on. On the install-caller
+routes (`/chat/*`, the RPC methods, `POST /agents/<id>/runs`) it keeps working by dropping them, as the install caller.
+The admin API (`/admin/*`) needs a signed role, and admin writes also need a signed user id. A script that drops the
+headers is the install caller there, and the admin API refuses it with 403 ("the admin API needs the admin role"). Where
+enforcement is on, the admin API is the Console's surface; on the gateway host, use the CLI.
 
 ## 7. Errors
 
