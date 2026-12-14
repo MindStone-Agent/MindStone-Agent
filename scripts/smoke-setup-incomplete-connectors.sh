@@ -155,6 +155,41 @@ run_checks() { # run_checks <phase label> <expected count> <env...>
   fi
 }
 run_checks "connectors (email on the auto send policy)" 25 PHASE=connectors
+# The gateway's log line for each connector's setup answer (#593): it names the connector, never the sender. Every such
+# line must be exactly the template (C_LOG_EXACT): anything added to it, a sender, a session key or the message, fails.
+for connector in telegram slack discord teams synapse email; do
+  if ! grep -qF "[mindstone] setup_incomplete: a connector ${connector} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log"; then
+    echo "FAIL[C_LOG]: the gateway logged no setup_incomplete line for the ${connector} connector" >&2
+    failed=1
+  fi
+done
+# The connector path's own line before #593 named the platform message id; the setup_incomplete line replaced it (C_LOG_OLD).
+if grep -qF "was answered with the setup-incomplete line" "${TEMP_RUNTIME}/gateway.log"; then
+  echo "FAIL[C_LOG_OLD]: a connector setup answer was also logged the old way, with its message id: $(grep -F 'was answered with the setup-incomplete line' "${TEMP_RUNTIME}/gateway.log" | head -n 1 | cut -c1-200)" >&2
+  failed=1
+fi
+# One line per answer (C_LOG_COUNT): each connector's lines equal its setup_incomplete events in the transcripts.
+# A helper that fails, or finds nothing, fails the check: it never skips it.
+if ! log_counts="$(node scripts/smoke-setup-incomplete-log-counts.mjs "${TEMP_RUNTIME}" "${TEMP_RUNTIME}/gateway.log")"; then
+  echo "FAIL[C_LOG_COUNT]: the log-count helper failed, so the line counts were not checked" >&2
+  failed=1
+  log_counts=""
+elif [[ -z "${log_counts}" ]]; then
+  echo "FAIL[C_LOG_COUNT]: the log-count helper found no setup_incomplete events and no lines" >&2
+  failed=1
+fi
+while IFS=$'\t' read -r surface events lines; do
+  [[ -n "${surface}" ]] || continue
+  if [[ "${events}" != "${lines}" ]]; then
+    echo "FAIL[C_LOG_COUNT]: ${surface} has ${events} setup_incomplete event(s) but ${lines} log line(s); each answer is one line" >&2
+    failed=1
+  fi
+done <<<"${log_counts}"
+odd="$(grep -F '[mindstone] setup_incomplete: a ' "${TEMP_RUNTIME}/gateway.log" | grep -vE '^\[mindstone\] setup_incomplete: a connector (telegram|slack|discord|teams|synapse|email) turn was answered with the setup line, not a model reply: no model or routing is set up\. Fix: Open MindStone settings in the Console and choose Set up MindStone\.$' | head -n 1 || true)"
+if [[ -n "${odd}" ]]; then
+  echo "FAIL[C_LOG_EXACT]: a setup_incomplete log line is not exactly the template (it may name a sender, a session or the message): ${odd:0:200}" >&2
+  failed=1
+fi
 
 # Email again, on the DEFAULT send policy (approval_required): the setup line is a draft in Approvals, not a send. A verified owner
 # (the stub passes an Authentication-Results header) gets the Admin line, another admitted sender the User line, a stranger nothing.

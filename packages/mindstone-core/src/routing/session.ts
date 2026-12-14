@@ -1,6 +1,7 @@
 export * from "./run.js";
 
 import type { MindStoneConfig } from "../config/index.js";
+import { consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export const DEFAULT_MAIN_SESSION_KEY = "main";
 export const LEGACY_MINDSTONE_SESSION_ALIAS = "mindstone";
@@ -61,8 +62,19 @@ export function resolveSessionKey(input: SessionRouteInput): string {
     .join(":");
 }
 
+/**
+ * The stored `session.defaultSessionKey`, or undefined when there is none, or when it names a User's Console conversation
+ * where signed identity is enforced: Admin surfaces must not serve Users' chats (#394), so such a default is ignored,
+ * whenever it was set (the doctor says so). Every reader of the stored default goes through this.
+ */
+export function storedDefaultSessionKey(config: MindStoneConfig | undefined): string | undefined {
+  const configured = config?.session?.defaultSessionKey;
+  if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof configured === "string" ? configured.trim() : configured)) return undefined;
+  return configured;
+}
+
 export function resolveDefaultSessionKey(config: MindStoneConfig | undefined, agentId = config?.routing?.defaultAgentId ?? "default"): string {
-  return canonicalizeSessionKey(config?.session?.defaultSessionKey, agentId) ?? buildAgentMainSessionKey(agentId);
+  return canonicalizeSessionKey(storedDefaultSessionKey(config), agentId) ?? buildAgentMainSessionKey(agentId);
 }
 
 export function resolveConfiguredSessionKey(

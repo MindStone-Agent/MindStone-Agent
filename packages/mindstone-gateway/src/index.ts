@@ -6,6 +6,21 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { Socket } from "node:net";
 import { MockMindStoneProvider } from "./mock-provider.js";
 import {
+  consoleIdentityKeys,
+  forwardedIdentityCheck,
+  forwardedIdentityOf,
+  forwardedUserOf,
+  identityStatusOf,
+  requestAudienceOf,
+  roleHeaderSentOf,
+  signedModelAllowed,
+  stashedRequestBody,
+  usageAttributionOf,
+  type ForwardedUser,
+  type IdentityRefusal,
+} from "./identity-signature.js";
+import { consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
+import {
   maskUrlCredentials,
   resolveAdminDigest,
   AdminPatchError,
@@ -68,7 +83,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
+import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
@@ -192,6 +207,7 @@ export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
 export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
 import { connectorWriteProblems } from "./connectors/endpoints.js";
+import { ConnectorConfigError, classifyConnectorStartFailure, connectorStartRetryDelayMs, formatConnectorRetryWait } from "./connectors/start-retry.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
 export { SLACK_CONNECTOR, slackEventToInbound } from "./connectors/slack.js";
 export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInbound } from "./connectors/discord.js";
@@ -2400,11 +2416,12 @@ async function awaitRecallIndex(paths: AgentPaths, ms = 5_000): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-/** Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown role is not the owner. */
+/**
+ * Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown
+ * role is not the owner. Read from the identity check's record (#394), never the raw headers.
+ */
 function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
-  const forwarded = forwardedUser(req);
-  if (forwarded.userRole) return forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner";
-  return req.headers["x-mindstone-user-role"] !== undefined ? "non_owner" : "owner";
+  return requestAudienceOf(req);
 }
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
@@ -2437,9 +2454,25 @@ function isFirstMessage(forwarded: { history?: string; parentMessageId?: string 
   return sendsWholeConversation(forwarded.history) && forwarded.parentMessageId === CONSOLE_FIRST_MESSAGE_PARENT;
 }
 
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string; parentMessageId?: string } {
-  const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history"), parentMessageId: h("x-mindstone-parent-message-id") };
+/** The forwarded user, from the identity check's record (#394): signed where it is enforced, never the raw headers. */
+function forwardedUser(req: IncomingMessage): ForwardedUser {
+  return forwardedUserOf(req);
+}
+
+/**
+ * Admin surfaces must not serve Users' chats (#394). Where signed identity is enforced, a session key a caller names (or
+ * the key it resolves to) that opens a User's Console conversation is refused. `namesUserConsoleSession` reads it as a
+ * disk that ignores letter case would.
+ */
+function refusesUserSession(config: MindStoneConfig | undefined, ...sessionKeys: unknown[]): boolean {
+  return consoleIdentityEnforced(config) && sessionKeys.some((key) => namesUserConsoleSession(key));
+}
+
+const USER_SESSION_REFUSED = { ok: false, error: "that session isn't available here", code: "session_not_available" } as const;
+
+/** A session list without Users' Console conversations, where signed identity is enforced. */
+function sessionsForInstallCaller<T extends { sessionKey: string }>(config: MindStoneConfig | undefined, sessions: T[]): T[] {
+  return consoleIdentityEnforced(config) ? sessions.filter((session) => !namesUserConsoleSession(session.sessionKey)) : sessions;
 }
 
 /**
@@ -2503,7 +2536,7 @@ function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined)
 }
 
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
-  | { error: string; code?: string }
+  | { error: string; status?: number; code?: string }
   | {
       /** Who asked (#391): the store check and a User agent's session use it. */
       caller: TurnCaller;
@@ -2517,10 +2550,20 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       sessionKey: string;
     } {
   const forwarded = forwardedUser(req);
-  const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
+  const roleHeaderSent = roleHeaderSentOf(req);
   const audience: RouteAudience = requestAudience(req);
+  const identity = forwardedIdentityOf(req);
+  // The model rule (#394): a chat signature names the model it was made for, and on a turn the body must name the same
+  // one. The gateway's own title and summary requests are the exception (the Console signs them with the chat's model);
+  // a signature with no model is for the model list only.
+  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {
+    if (identity.state === "signed") forwardedIdentityCheck.logRefusal("identity_signature_invalid", req, identity.kid, identity.headers["x-mindstone-user-id"]);
+    return { error: "The request's identity signature isn't valid.", status: 401, code: "identity_signature_invalid" };
+  }
   const requestMetadata = withoutClientClassification(requestBodyMetadata(input.metadata), classificationPolicyFor(config).enabled) ?? {};
-  const metadata0 = audience === "owner"
+  // A signed request's agent and session come from what was signed (#394): its model and conversation. The body's
+  // metadata.agentId and metadata.sessionKey are dropped for every role, so a captured signature can't be moved.
+  const metadata0 = audience === "owner" && identity.state !== "signed"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
@@ -2576,6 +2619,8 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     chatType: "internal",
     senderId,
   });
+  // The install caller's and an owner's session (a User's own turn builds its key here, never names it).
+  if (audience === "owner" && refusesUserSession(config, metadata.sessionKey, sessionKey)) return { error: USER_SESSION_REFUSED.error, status: 403, code: USER_SESSION_REFUSED.code };
   return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
 }
 
@@ -2792,6 +2837,13 @@ function openResponsesInputToTranscriptInputs(input: unknown): OpenResponsesTran
 export const CHAT_COMPLETIONS_BODY_MAX_BYTES = 32 * 1024 * 1024;
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
+  // A body the identity check already read (#394), under this route's own limit.
+  const stashed = stashedRequestBody(req);
+  if (stashed) {
+    if (stashed.byteLength > maxBytes) throw new Error("request body too large");
+    const text = stashed.toString("utf-8");
+    return text.trim().length > 0 ? JSON.parse(text) : {};
+  }
   const chunks: Buffer[] = [];
   let bytes = 0;
   let tooLarge = false;
@@ -2810,6 +2862,24 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promi
   if (tooLarge) throw new Error("request body too large");
   const text = Buffer.concat(chunks).toString("utf-8");
   return text.trim().length > 0 ? JSON.parse(text) : {};
+}
+
+/** Says at start whether signed forwarded identity is enforced (#394), and when it can't verify anything. */
+function logConsoleIdentityAtStart(config: MindStoneConfig | undefined): void {
+  if (!consoleIdentityEnforced(config)) return;
+  const usable = consoleIdentityKeys(config).size;
+  if (usable === 0 && !consoleIdentitySet(config)) {
+    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off. See the doctor.");
+  } else if (usable === 0) {
+    console.error("[identity] gateway.consoleIdentity is set but holds no usable ed25519 public key: every Console request that names a user is refused. See the doctor.");
+  } else {
+    console.log(`[identity] Console identity is enforced with ${usable} key(s)`);
+  }
+}
+
+/** An identity check's refusal (#394), in the service-token check's shape with a code. */
+function sendIdentityRefusal(res: ServerResponse, refusal: IdentityRefusal): void {
+  sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code }, refusal.status === 413 ? { connection: "close" } : {});
 }
 
 function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean {
@@ -3157,9 +3227,26 @@ function turnNotAsked(body: unknown): boolean {
  */
 const SETUP_INCOMPLETE_HEADERS = { "x-should-retry": "false" };
 
-/** Records the setup-incomplete line as a transcript event, and returns it (its text is what a chat shows). */
+/**
+ * The log line for a chat answered with the setup line (#593): without it, a turn the gateway answered this way
+ * left nothing in the log, so "no error in the log" couldn't tell an answered turn from one that never arrived.
+ * It names the surface (and the connector), never the user or the message. Only a listed surface and a registered
+ * connector's id reach the line, so nothing a caller sends can, whatever else rides in the event's metadata.
+ */
+const SETUP_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector"]);
+function setupIncompleteLogLine(metadata: Record<string, unknown>): string {
+  const surface = typeof metadata.source === "string" && SETUP_LOG_SURFACES.has(metadata.source) ? metadata.source : "unlisted";
+  const connector = surface === "connector" && typeof metadata.connector === "string" && getConnector(metadata.connector as Parameters<typeof getConnector>[0]) ? ` ${metadata.connector}` : "";
+  return `[mindstone] setup_incomplete: a ${surface}${connector} turn was answered with the setup line, not a model reply: no model or routing is set up. Fix: ${SETUP_INCOMPLETE_FIX}`;
+}
+
+/**
+ * Records the setup-incomplete line as a transcript event, logs it (#593), and returns it (its text is what a chat shows).
+ * The line is logged only after the event is written: a write that throws fails the answer, and leaves no line saying
+ * the chat was answered.
+ */
 function recordSetupIncomplete(params: { sessionKey: string; agentId: string; audience: RouteAudience; source: TranscriptEntry["source"]; parentId?: string; paths?: AgentPaths; metadata: Record<string, unknown> }): TranscriptEntry {
-  return appendTranscriptEntry({
+  const entry = appendTranscriptEntry({
     sessionKey: params.sessionKey,
     agentId: params.agentId,
     role: "event",
@@ -3168,6 +3255,8 @@ function recordSetupIncomplete(params: { sessionKey: string; agentId: string; au
     source: params.source,
     metadata: { event: "setup_incomplete", ...params.metadata },
   }, params.paths ? { paths: params.paths } : undefined);
+  console.warn(setupIncompleteLogLine(params.metadata));
+  return entry;
 }
 
 /**
@@ -4430,9 +4519,12 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     return { status: 400, body: rpcError(id, "invalid_request", "method is required") };
   }
 
+  // Admin surfaces must not serve Users' chats (#394): where signed identity is enforced, these methods never name or
+  // list a User's Console conversation, by the key the caller names or the key it resolves to.
+  const sessionRefused = () => ({ status: 403, body: rpcError(id, USER_SESSION_REFUSED.code, USER_SESSION_REFUSED.error) });
   if (method === "chat.sessions") {
     // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
-    return { status: 200, body: rpcSuccess(id, { sessions: listTranscriptSessions({ paths: defaultAgentPaths() }) }) };
+    return { status: 200, body: rpcSuccess(id, { sessions: sessionsForInstallCaller(loadGatewayConfig().config, listTranscriptSessions({ paths: defaultAgentPaths() })) }) };
   }
 
   if (method === "chat.history") {
@@ -4448,6 +4540,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       senderId: params.senderId,
       threadId: params.threadId,
     });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     // An agent with no store this request may use (#391): refused, and nothing is read.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
@@ -4465,6 +4558,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     const message = typeof params.message === "string" ? params.message : typeof params.text === "string" ? params.text : "";
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
@@ -4493,6 +4587,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     const message = typeof params.message === "string" ? params.message : typeof params.text === "string" ? params.text : "";
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
@@ -4544,6 +4639,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
@@ -4749,11 +4845,18 @@ function handleGatewayUpgrade(req: IncomingMessage, socket: Socket): void {
     return;
   }
   if (!authorizeGatewayUpgrade(req, socket)) return;
-  if (!acceptWebSocket(req, socket)) {
-    rejectWebSocket(socket, 400, "bad websocket request");
-    return;
-  }
-  attachGatewayRpcWebSocket(socket);
+  // Signed forwarded identity (#394): an upgrade carrying identity is checked like any request, and refused the same way.
+  void forwardedIdentityCheck.checkUpgrade(req, loadGatewayConfig().config).then((refusal) => {
+    if (refusal) {
+      rejectWebSocket(socket, refusal.status, refusal.code);
+      return;
+    }
+    if (!acceptWebSocket(req, socket)) {
+      rejectWebSocket(socket, 400, "bad websocket request");
+      return;
+    }
+    attachGatewayRpcWebSocket(socket);
+  }, () => rejectWebSocket(socket, 500, "internal error"));
 }
 
 /**
@@ -4998,7 +5101,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   {
     const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
     if (planPath) {
-      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
       if (!planGate.allowed) {
         sendJson(res, planGate.status, { ok: false, error: planGate.error });
         return;
@@ -5039,7 +5142,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   // The admin credential is still required (the Console server holds it and forwards who asks); any
   // role passes the gate, and a non-admin is held to their own rows server side.
   if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
-    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
     if (!usageGate.allowed) {
       sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
       return;
@@ -5069,7 +5172,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     });
     return;
   }
-  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
+  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole });
   if (!gate.allowed) {
     // Only callers past the admin credential are audited: a 404 means there is
     // no admin API, and auditing 401s would let any service-token holder grow
@@ -5100,6 +5203,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ...(evidence ? { supervisorConfirmed: evidence.ok, supervisorDetail: evidence.detail } : {}),
       startedAt: GATEWAY_STARTED_AT,
       recentStarts: recentGatewayStarts(paths).length,
+      // Signed forwarded identity (#394): whether this request's signature verified, and with which key.
+      identity: identityStatusOf(req),
     });
     return;
   }
@@ -5110,7 +5215,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    // The Console's key ids beside the config (#394): which keys verify, without the config having to carry them.
+    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})), consoleIdentity: { keyIds: [...consoleIdentityKeys(gateConfig.config).keys()] } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/config/classification") {
@@ -7898,6 +8004,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const configTarget = realConfigPath(configPath);
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
+      // A saved connector setting cancels its pending start retry (#486 review):
+      // the settings apply at the next boot, so a connector waiting to start
+      // again stands down now rather than coming up with the old ones.
+      for (const path of changed) {
+        const connectorId = /^channels\.([^.]+)(\.|$)/.exec(path)?.[1];
+        if (connectorId) cancelConnectorStartRetryForSettings(connectorId);
+      }
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
       // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
       const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
@@ -8088,7 +8201,7 @@ const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway 
  *   host-only too, so one added later is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
-  /^gateway\.(auth|admin)(\.|$)/,
+  /^gateway\.(auth|admin|consoleIdentity)(\.|$)/,
   /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
   /^routing\.mock\.captureFile(\.|$)/,
   /^workspace\.root(\.|$)/,
@@ -9488,6 +9601,9 @@ async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Pr
 
 /** A request body of at most `maxBytes`, or "too_large": decided from the declared length, then while reading. */
 function readBodyCapped(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
+  // A body the identity check already read (#394), under this route's own limit.
+  const stashed = stashedRequestBody(req);
+  if (stashed) return Promise.resolve(stashed.byteLength > maxBytes ? "too_large" : stashed);
   const declared = Number(req.headers["content-length"]);
   if (Number.isFinite(declared) && declared > maxBytes) return Promise.resolve("too_large");
   return new Promise((resolve, reject) => {
@@ -9812,6 +9928,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // Signed forwarded identity (#394): checked once, right after the service token, and recorded for every reader below.
+  const identityRefusal = await forwardedIdentityCheck.check(req, loadGatewayConfig().config);
+  if (identityRefusal) {
+    sendIdentityRefusal(res, identityRefusal);
+    return;
+  }
+  // Who this request's model calls count against: the verified user and conversation (#323). Set here, after the
+  // check, never from the raw headers.
+  updateUsageAttribution(usageAttributionOf(req));
+
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
     try {
       await handleAdminRequest(req, res, url);
@@ -9855,8 +9981,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/chat/sessions") {
     sendJson(res, 200, {
       ok: true,
+      // Admin surfaces must not serve Users' chats (#394).
       // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
-      sessions: listTranscriptSessions({ paths: defaultAgentPaths() }),
+      sessions: sessionsForInstallCaller(loadGatewayConfig().config, listTranscriptSessions({ paths: defaultAgentPaths() })),
     });
     return;
   }
@@ -9874,6 +10001,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       senderId: url.searchParams.get("senderId"),
       threadId: url.searchParams.get("threadId"),
     });
+    if (refusesUserSession(loadedConfig.config, url.searchParams.get("sessionKey"), sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     // An agent with no store this request may use (#391): refused, and nothing is read.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, url.searchParams.get("sessionKey"))) {
@@ -9933,6 +10064,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       agentId,
     });
     const sessionKey = stringParam(input.sessionKey)?.trim() || scopedSessionKey(scope);
+    if (refusesUserSession(loadGatewayConfig().config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     if (!scopeSessionKeyAllowed(scope, sessionKey)) {
       // A scoped run may not read or write the owner's or another tenant's session (#70).
       sendJson(res, 403, { ok: false, error: `sessionKey ${sessionKey} is outside this run's scope` });
@@ -10021,6 +10156,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     const text = typeof input.text === "string" ? input.text : "";
     if (!text.trim()) {
       sendJson(res, 400, { ok: false, error: "text is required" });
@@ -10095,6 +10234,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     // An agent with no store this request may use (#391): refused before anything is stopped or stored.
     // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
     if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
@@ -10144,6 +10287,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     const role = input.role;
     if (!isTranscriptRole(role)) {
       sendJson(res, 400, { ok: false, error: "valid role is required" });
@@ -10188,7 +10335,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), roleHeaderSentOf(req))));
     return;
   }
 
@@ -10221,7 +10368,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The same audience and session rules as chat completions (#112 review).
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-responses");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -10386,7 +10534,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-chat-completions");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -11033,6 +11182,17 @@ function sendConnectorRouteResponse(res: ServerResponse, response: { status: num
   }
 }
 
+/**
+ * Which connector serves an HTTP route on this gateway, or undefined (#486). A
+ * start a stop or a later boot cut off takes down only its own routes, so the
+ * smoke that checks that reads the path's owner here rather than binding a port.
+ *
+ * @internal Read by the start-retry smoke; not an extension point.
+ */
+export function connectorHttpRouteOwner(path: string): string | undefined {
+  return connectorHttpRoutes.get(path)?.connectorId;
+}
+
 /** Serve a connector's route, if one owns this path. True when the request was handled. */
 async function handleConnectorHttpRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   const owned = connectorHttpRoutes.get(url.pathname);
@@ -11117,6 +11277,25 @@ function writeConnectorRuntimeStatus(status: Parameters<typeof writeConnectorRun
   const rejectReason = connectorRejectReasons.get(status.connectorId);
   if (rejectReason !== undefined && status.lastRejectReason === undefined) status = { ...status, lastRejectReason: rejectReason };
   return writeConnectorRuntimeStatusUnredacted(status.lastError ? { ...status, lastError: redactConnectorText(status.connectorId, status.lastError) } : status);
+}
+
+/**
+ * A status write is for the operator to read, never a way to fail the caller
+ * (#486 review). A retry fires hours after boot, with no caller to catch
+ * anything, and the runtime directory can be full or read-only by then: a throw
+ * there would be an unhandled rejection (fatal on this Node) that takes down
+ * every connector and every in-flight turn. It is reported on stderr instead,
+ * and whatever the caller does next, including scheduling the next retry,
+ * still happens.
+ */
+function recordConnectorStatus(status: Parameters<typeof writeConnectorRuntimeStatus>[0]): void {
+  try {
+    writeConnectorRuntimeStatus(status);
+  } catch (error) {
+    process.stderr.write(
+      `[mindstone-gateway] connector ${status.connectorId}: could not record its status (${error instanceof Error ? error.message : String(error)})\n`,
+    );
+  }
 }
 
 /** A connector's send, whose error is stored on the queue entry: never with the credential in it (#95). */
@@ -11426,7 +11605,7 @@ async function handleConnectorInbound(params: {
       // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
       const setupAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
       replyText = setupIncompleteText(setupAudience);
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
+      // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
       recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
@@ -11514,165 +11693,430 @@ async function handleConnectorInbound(params: {
   await drain(queue);
 }
 
+/**
+ * Pending start retries (#486), by connector: a timer and nothing else, so a
+ * connector waiting to start again holds neither the gateway's own start,
+ * `/health`, nor another connector.
+ */
+const connectorStartRetries = new Map<string, ReturnType<typeof setTimeout>>();
+/** Bumped at every boot and every stop: a retry scheduled before then never runs. */
+let connectorStartGeneration = 0;
+/**
+ * Start attempts under way (#486 review): an attempt awaits the connector's own
+ * start, so a stop can land while it does and has no handle to take down yet.
+ */
+const connectorStartsInFlight = new Set<RunningConnector>();
+
+/**
+ * Said in the status of a connector whose pending retry became a connector that is
+ * no longer configured or is turned off (#486 review).
+ */
+const CONNECTOR_RETRY_TURNED_OFF = "turned off while a start retry was waiting or under way";
+/**
+ * Said in the status of a connector whose pending retry met new settings while it
+ * stayed configured and enabled (#486 review): the settings apply at the next boot.
+ */
+const CONNECTOR_RETRY_SETTINGS_CHANGED =
+  "settings changed while a start retry was waiting or under way; it starts again when the gateway restarts with the new settings";
+
+/**
+ * Why a retry stood down (#486 review): a connector that is gone, turned off or
+ * disabled says so and names no return; one that is still configured and enabled
+ * but was given other settings says when it comes back.
+ */
+function connectorStartStandDownReason(connectorId: string): string {
+  const current = loadGatewayConfig();
+  const section = ((current.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  const stillOn = Boolean(section) && typeof section === "object" && (section as Record<string, unknown>).enabled !== false;
+  return stillOn ? CONNECTOR_RETRY_SETTINGS_CHANGED : CONNECTOR_RETRY_TURNED_OFF;
+}
+
+/** Cancel a connector's pending start retry, if it has one. */
+function forgetConnectorStartRetry(connectorId: string): void {
+  const timer = connectorStartRetries.get(connectorId);
+  if (!timer) return;
+  clearTimeout(timer);
+  connectorStartRetries.delete(connectorId);
+}
+
+/** Record that a connector waiting to start again is stopped, keeping no retry to show. */
+function recordConnectorRetryStopped(connectorId: string, lastError?: string): void {
+  const previous = readConnectorRuntimeStatus(connectorId);
+  recordConnectorStatus({
+    ...previous,
+    connectorId,
+    state: "stopped",
+    stoppedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    retryAttempt: undefined,
+    nextRetryAt: undefined,
+    ...(lastError ? { lastError } : {}),
+  });
+}
+
+/**
+ * A saved setting cancels a pending retry (#486 review): the settings only apply
+ * at the next boot, so a connector that was waiting to start stands down now
+ * instead of coming up with the settings it was armed with.
+ */
+function cancelConnectorStartRetryForSettings(connectorId: string): void {
+  if (!connectorStartRetries.has(connectorId)) return;
+  forgetConnectorStartRetry(connectorId);
+  recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
+}
+
+/**
+ * A value as text with its keys sorted, so a config written back with its keys in
+ * another order reads as the same settings.
+ */
+function canonicalChannelJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalChannelJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalChannelJson(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Whether a pending retry still matches the settings it was armed with (#486
+ * review): a retry fires with nobody watching, and a saved setting applies after
+ * a restart, so a connector since turned off, removed or re-configured stands down.
+ */
+function connectorStartRetryStillWanted(connectorId: string, armed: ReturnType<typeof loadGatewayConfig>): boolean {
+  const current = loadGatewayConfig();
+  const armedSection = ((armed.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  const currentSection = ((current.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  // Gone, or turned off, as configuredConnectorIds reads it.
+  if (!currentSection || typeof currentSection !== "object") return false;
+  if ((currentSection as Record<string, unknown>).enabled === false) return false;
+  return canonicalChannelJson(armedSection ?? null) === canonicalChannelJson(currentSection);
+}
+
+function scheduleConnectorStartRetry(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number, waitMs: number): void {
+  forgetConnectorStartRetry(connectorId);
+  const generation = connectorStartGeneration;
+  const timer = setTimeout(() => {
+    // Only this timer's own entry: a timer a later schedule replaced is inert but
+    // still fires, and must not take the live one's place in the map with it.
+    if (connectorStartRetries.get(connectorId) === timer) connectorStartRetries.delete(connectorId);
+    if (generation !== connectorStartGeneration) return;
+    // The settings may have changed while this retry waited: they apply at the
+    // next boot, so the attempt is dropped rather than run with the old ones.
+    if (!connectorStartRetryStillWanted(connectorId, loadedConfig)) {
+      recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
+      return;
+    }
+    // A retry runs outside every caller's await: a rejection here would be
+    // unhandled, which is fatal, so it is reported and the loop continues (#486 review).
+    void attemptConnectorStart(connectorId, loadedConfig, failedAttempts).catch((error) => {
+      process.stderr.write(
+        `[mindstone-gateway] connector ${connectorId}: retry attempt ended unexpectedly: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    });
+  }, waitMs);
+  // A pending retry never keeps the gateway's process alive by itself.
+  timer.unref?.();
+  connectorStartRetries.set(connectorId, timer);
+}
+
 export async function startConfiguredConnectors(): Promise<void> {
   const loadedConfig = loadGatewayConfig();
-  const channels = (loadedConfig.config?.channels ?? {}) as Record<string, Record<string, unknown>>;
+  // A new boot owns every connector from here on: a retry armed by an earlier boot
+  // is dropped by its own timer's generation check. That check is the guard, and a
+  // second boot is what shows it (the stop below clears its timers outright).
+  connectorStartRetries.clear();
+  connectorStartGeneration += 1;
   for (const connectorId of configuredConnectorIds(loadedConfig.config)) {
-    const connector = getConnector(connectorId);
-    if (!connector) {
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "error",
-        lastError: `no registered connector implementation for "${connectorId}"`,
-        updatedAt: new Date().toISOString(),
-      });
-      continue;
-    }
-    try {
-      const channelConfig = channels[connectorId] ?? {};
-      {
-        // Every connector, Microsoft Teams included.
-        const paths = runtimePathsFromEnv();
-        const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
-        if (problem) {
-          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused: a credential setting names ${problem}`, updatedAt: new Date().toISOString() });
-          continue;
-        }
-      }
-      const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-      let credential: string | undefined;
-      if (ref) {
-        const resolved = resolveConnectorCredential(ref);
-        if (!resolved.present) {
-          writeConnectorRuntimeStatus({
-            connectorId,
-            state: "error",
-            lastError: `credential unresolved: ${resolved.error}`,
-            updatedAt: new Date().toISOString(),
-          });
-          continue;
-        }
-        credential = resolved.value;
-      }
-      const secrets = new Set<string>(credential ? [credential] : []);
-      connectorCredentials.set(connectorId, secrets);
-      const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
-      connectorRejectedCounts.set(connectorId, 0);
-      connectorRejectReasons.delete(connectorId);
-      let lastRejectWriteAt = 0;
-      let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
-      const ctx: ConnectorContext = {
-        config: loadedConfig.config,
-        channelConfig,
-        credential,
-        registerSecret: (value) => {
-          if (value) secrets.add(value);
-        },
-        registerHttpRoute: (route) => {
-          // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
-          if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
-            throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
-          }
-          const existing = connectorHttpRoutes.get(route.path);
-          if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
-          const entry = { connectorId, route };
-          connectorHttpRoutes.set(route.path, entry);
-          return () => {
-            if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
-          };
-        },
-        recordRejected: (reason) => {
-          connectorRejectedCounts.set(connectorId, (connectorRejectedCounts.get(connectorId) ?? 0) + 1);
-          connectorRejectReasons.set(connectorId, reason.slice(0, 120));
-          // Anyone on the internet can send refused requests: the status file is
-          // written at most once a second, with the latest count and reason.
-          if (rejectWriteTimer) return;
-          const write = () => {
-            // Only while this connector is the running one: a refusal finishing after a stop keeps the stopped status.
-            if (runningConnectors.get(connectorId) !== running && !startingConnectors.has(running)) return;
-            // Keeps the last real error: refused traffic is counted, never put in lastError.
-            const previous = readConnectorRuntimeStatus(connectorId);
-            writeConnectorRuntimeStatus({
-              ...previous,
-              connectorId,
-              state: "running",
-              inboundCount: running.inboundCount,
-              deniedCount: running.deniedCount,
-              rejectedCount: connectorRejectedCounts.get(connectorId) ?? 0,
-              lastRejectReason: connectorRejectReasons.get(connectorId),
-              updatedAt: new Date().toISOString(),
-            });
-          };
-          const since = Date.now() - lastRejectWriteAt;
-          if (since >= 1000) {
-            lastRejectWriteAt = Date.now();
-            write();
-            return;
-          }
-          rejectWriteTimer = setTimeout(() => {
-            rejectWriteTimer = undefined;
-            lastRejectWriteAt = Date.now();
-            write();
-          }, 1000 - since);
-          rejectWriteTimer.unref?.();
-        },
-      };
-      startingConnectors.add(running);
-      running.handle = await connector.startInbound(ctx, (message) =>
-        handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
-          writeConnectorRuntimeStatus({
-            connectorId,
-            state: "running",
-            lastError: `inbound handling failed: ${error instanceof Error ? error.message : String(error)}`,
-            inboundCount: running.inboundCount,
-            deniedCount: running.deniedCount,
-            updatedAt: new Date().toISOString(),
-          });
-        }),
-      ).finally(() => startingConnectors.delete(running));
-      runningConnectors.set(connectorId, running);
-      const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
-      running.drainTimer = setInterval(() => {
-        const queue = new ConnectorDeliveryQueue(connectorId);
-        let pending: number;
-        try {
-          pending = queue.pending().length;
-        } catch (error) {
-          // An unreadable queue is reported, never read as empty (#77 review).
-          reportConnectorQueueError(connectorId, `delivery queue: ${error instanceof Error ? error.message : String(error)}`, running, { repeating: true });
-          return;
-        }
-        if (pending === 0) return;
-        void queue
-          .drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() })
-          .catch((error) => reportConnectorQueueError(connectorId, `delivery drain failed: ${error instanceof Error ? error.message : String(error)}`, running));
-      }, drainMs);
-      running.drainTimer.unref?.();
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "running",
-        startedAt: new Date().toISOString(),
-        inboundCount: 0,
-        deniedCount: 0,
-        updatedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      // A connector that failed to start serves nothing.
-      for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
-      const text = error instanceof Error ? error.message : String(error);
-      // Said in the log too: a connector that does not start was only visible in its status file.
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "error",
-        lastError: text,
-        updatedAt: new Date().toISOString(),
-      });
-    }
+    await attemptConnectorStart(connectorId, loadedConfig, 0);
   }
 }
 
+/**
+ * One start attempt for one connector (#486). A transient failure (a network
+ * error, a timeout, HTTP 5xx/429/408) is retried with backoff, so a short
+ * outage at boot no longer leaves the connector down until the next restart.
+ * Every other failure (a configuration problem, an `invalid_client` answer,
+ * any other 4xx) fails fast, as before. Never throws: nothing waits on a
+ * retrying connector, and a scheduled retry never holds the gateway's start.
+ */
+async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number): Promise<void> {
+  const generation = connectorStartGeneration;
+  try {
+    const started = await startOneConnector(connectorId, loadedConfig, generation, failedAttempts > 0);
+    // false: the gateway stopped (or another boot began) while this attempt was
+    // starting, and that stop owns the connector now: it is stopped and untracked.
+    if (!started) return;
+    forgetConnectorStartRetry(connectorId);
+    if (failedAttempts > 0) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: started after ${failedAttempts} failed attempt(s)\n`);
+  } catch (error) {
+    // A stop, or another boot, since this attempt began owns this connector now:
+    // it cleared the routes, the retry and the status, and nothing here may touch them.
+    if (generation !== connectorStartGeneration) return;
+    // A connector that failed to start serves nothing.
+    for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
+    forgetConnectorStartRetry(connectorId);
+    const failure = classifyConnectorStartFailure(error);
+    // Every reason an operator reads (the log and the status file) is redacted (#95),
+    // and only then capped (#486 review): redaction matches whole credentials, so a
+    // cap applied first keeps the part of one that crossed the cut.
+    const reason = redactConnectorText(connectorId, failure.reason).slice(0, 300);
+    if (!failure.retry) {
+      // Said in the log too: a connector that does not start was only visible in its status file.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: start failed (not retried: ${failure.label}): ${reason}\n`);
+      // The status says so too (#486 review): a reader of the file alone can tell a
+      // failure nobody will retry from one that is about to be tried again.
+      recordConnectorStatus({
+        connectorId,
+        state: "error",
+        lastError: `${reason} (not retried: ${failure.label})`,
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    const attempt = failedAttempts + 1;
+    const waitMs = connectorStartRetryDelayMs(attempt);
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: start failed (attempt ${attempt}): ${reason}; retrying in ${formatConnectorRetryWait(waitMs)}\n`);
+    recordConnectorStatus({
+      connectorId,
+      state: "retrying",
+      retryAttempt: attempt,
+      nextRetryAt: new Date(Date.now() + waitMs).toISOString(),
+      lastError: reason,
+      updatedAt: new Date().toISOString(),
+    });
+    scheduleConnectorStartRetry(connectorId, loadedConfig, attempt, waitMs);
+  }
+}
+
+/**
+ * The start itself: everything one connector does to come up, throwing on any
+ * failure. Returns false when the gateway stopped while the start was awaiting,
+ * in which case the connector was taken down and nothing was registered.
+ *
+ * `isRetry` marks an attempt a scheduled start retry made (#486 review): a retry
+ * fires with nobody awaiting it, so nobody is left to notice that its settings
+ * were replaced while it ran. Such an attempt checks the settings again once the
+ * connector's own start returns, and a connector turned off meanwhile (or given
+ * new settings) stands down instead of coming up.
+ */
+async function startOneConnector(
+  connectorId: string,
+  loadedConfig: ReturnType<typeof loadGatewayConfig>,
+  generation: number,
+  isRetry = false,
+): Promise<boolean> {
+  const channels = (loadedConfig.config?.channels ?? {}) as Record<string, Record<string, unknown>>;
+  const connector = getConnector(connectorId);
+  // Configuration problems are typed, so the retry rule can tell them from a network gap.
+  if (!connector) throw new ConnectorConfigError(`no registered connector implementation for "${connectorId}"`);
+  const channelConfig = channels[connectorId] ?? {};
+  {
+    // Every connector, Microsoft Teams included.
+    const paths = runtimePathsFromEnv();
+    const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
+    if (problem) throw new ConnectorConfigError(`credential refused: a credential setting names ${problem}`);
+  }
+  const ref = connectorCredentialRefFromChannelConfig(channelConfig);
+  let credential: string | undefined;
+  if (ref) {
+    const resolved = resolveConnectorCredential(ref);
+    if (!resolved.present) throw new ConnectorConfigError(`credential unresolved: ${resolved.error}`);
+    credential = resolved.value;
+  }
+  const secrets = new Set<string>(credential ? [credential] : []);
+  connectorCredentials.set(connectorId, secrets);
+  const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
+  connectorRejectedCounts.set(connectorId, 0);
+  connectorRejectReasons.delete(connectorId);
+  let lastRejectWriteAt = 0;
+  let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
+  // The routes this start registered: a start a stop cut off removes only these,
+  // never a route a later boot registered for the same connector.
+  const ownRoutes = new Set<{ connectorId: string; route: ConnectorHttpRoute }>();
+  const ctx: ConnectorContext = {
+    config: loadedConfig.config,
+    channelConfig,
+    credential,
+    registerSecret: (value) => {
+      if (value) secrets.add(value);
+    },
+    registerHttpRoute: (route) => {
+      // A start a stop or another boot cut off registers nothing (#486 review): the
+      // connector's own start may return after the gateway moved on, and a route
+      // registered then would keep the path from the boot that owns it, or serve
+      // requests behind a stopped gateway's back.
+      if (generation !== connectorStartGeneration) throw new Error(`connector ${connectorId}: start superseded by a stop or a new boot`);
+      // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
+      if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
+        throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
+      }
+      const existing = connectorHttpRoutes.get(route.path);
+      if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
+      const entry = { connectorId, route };
+      connectorHttpRoutes.set(route.path, entry);
+      ownRoutes.add(entry);
+      return () => {
+        if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
+      };
+    },
+    recordRejected: (reason) => {
+      connectorRejectedCounts.set(connectorId, (connectorRejectedCounts.get(connectorId) ?? 0) + 1);
+      connectorRejectReasons.set(connectorId, reason.slice(0, 120));
+      // Anyone on the internet can send refused requests: the status file is
+      // written at most once a second, with the latest count and reason.
+      if (rejectWriteTimer) return;
+      const write = () => {
+        // Only while this connector is the running one: a refusal finishing after a stop keeps the stopped status.
+        if (runningConnectors.get(connectorId) !== running && !startingConnectors.has(running)) return;
+        // Keeps the last real error: refused traffic is counted, never put in lastError.
+        const previous = readConnectorRuntimeStatus(connectorId);
+        writeConnectorRuntimeStatus({
+          ...previous,
+          connectorId,
+          state: "running",
+          inboundCount: running.inboundCount,
+          deniedCount: running.deniedCount,
+          rejectedCount: connectorRejectedCounts.get(connectorId) ?? 0,
+          lastRejectReason: connectorRejectReasons.get(connectorId),
+          updatedAt: new Date().toISOString(),
+        });
+      };
+      const since = Date.now() - lastRejectWriteAt;
+      if (since >= 1000) {
+        lastRejectWriteAt = Date.now();
+        write();
+        return;
+      }
+      rejectWriteTimer = setTimeout(() => {
+        rejectWriteTimer = undefined;
+        lastRejectWriteAt = Date.now();
+        write();
+      }, 1000 - since);
+      rejectWriteTimer.unref?.();
+    },
+  };
+  startingConnectors.add(running);
+  connectorStartsInFlight.add(running);
+  let handle: ConnectorInboundHandle;
+  try {
+    handle = await connector.startInbound(ctx, (message) =>
+      handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
+        writeConnectorRuntimeStatus({
+          connectorId,
+          state: "running",
+          lastError: `inbound handling failed: ${error instanceof Error ? error.message : String(error)}`,
+          inboundCount: running.inboundCount,
+          deniedCount: running.deniedCount,
+          updatedAt: new Date().toISOString(),
+        });
+      }),
+    ).finally(() => startingConnectors.delete(running));
+  } finally {
+    connectorStartsInFlight.delete(running);
+  }
+  // A stop (or another boot) while this start was awaiting owns the connector
+  // now: it is stopped, so registering it, starting its drain timer or writing
+  // `running` here would hand a stopped gateway a live connector (#486 review).
+  if (generation !== connectorStartGeneration) {
+    for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
+    await Promise.resolve(handle.stop()).catch(() => undefined);
+    return false;
+  }
+  // A retry whose settings were replaced while it was starting (#486 review): the
+  // admin save and the retry timer's own re-read only cover a retry still waiting,
+  // so an attempt already awaiting the connector's start would otherwise finish and
+  // register. It stands down the way a waiting one does, and only its own routes go.
+  if (isRetry && !connectorStartRetryStillWanted(connectorId, loadedConfig)) {
+    for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
+    await Promise.resolve(handle.stop()).catch(() => undefined);
+    recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
+    return false;
+  }
+  running.handle = handle;
+  runningConnectors.set(connectorId, running);
+  const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
+  running.drainTimer = setInterval(() => {
+    const queue = new ConnectorDeliveryQueue(connectorId);
+    let pending: number;
+    try {
+      pending = queue.pending().length;
+    } catch (error) {
+      // An unreadable queue is reported, never read as empty (#77 review).
+      reportConnectorQueueError(connectorId, `delivery queue: ${error instanceof Error ? error.message : String(error)}`, running, { repeating: true });
+      return;
+    }
+    if (pending === 0) return;
+    void queue
+      .drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() })
+      .catch((error) => reportConnectorQueueError(connectorId, `delivery drain failed: ${error instanceof Error ? error.message : String(error)}`, running));
+  }, drainMs);
+  running.drainTimer.unref?.();
+  // The connector is running and registered by now: a status write that fails
+  // must not make the start look failed, or leave a running connector marked as
+  // an error with its routes gone (#486 review).
+  recordConnectorStatus({
+    connectorId,
+    state: "running",
+    startedAt: new Date().toISOString(),
+    inboundCount: 0,
+    deniedCount: 0,
+    updatedAt: new Date().toISOString(),
+  });
+  return true;
+}
+
 export async function stopConfiguredConnectors(): Promise<void> {
+  // Pending start retries go with the gateway (#486): turning a connector off,
+  // and a restart (how a saved setting applies), cancels them all.
+  connectorStartGeneration += 1;
+  for (const [connectorId, timer] of connectorStartRetries) {
+    clearTimeout(timer);
+    connectorStartRetries.delete(connectorId);
+    try {
+      const previous = readConnectorRuntimeStatus(connectorId);
+      if (previous.state !== "retrying") continue;
+      writeConnectorRuntimeStatus({
+        ...previous,
+        connectorId,
+        state: "stopped",
+        stoppedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        retryAttempt: undefined,
+        nextRetryAt: undefined,
+      });
+    } catch (error) {
+      // Shutting down is not the moment to fail on a write; the retry is canceled either way.
+      process.stderr.write(
+        `[mindstone-gateway] connector ${connectorId}: could not record that its retry was canceled (${error instanceof Error ? error.message : String(error)})\n`,
+      );
+    }
+  }
+  connectorStartRetries.clear();
+  // An attempt under way has no handle yet, and the check it makes when it
+  // returns leaves it down: write its stopped status now, so a connector whose
+  // start the stop cut off neither stays `retrying` nor turns up `running` (#486 review).
+  for (const attempt of connectorStartsInFlight) {
+    try {
+      const previous = readConnectorRuntimeStatus(attempt.connectorId);
+      writeConnectorRuntimeStatus({
+        ...previous,
+        connectorId: attempt.connectorId,
+        state: "stopped",
+        stoppedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        retryAttempt: undefined,
+        nextRetryAt: undefined,
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[mindstone-gateway] connector ${attempt.connectorId}: could not record that it stopped while starting (${error instanceof Error ? error.message : String(error)})\n`,
+      );
+    }
+  }
   // A reply still waiting to be queued is held only in memory: say it's lost.
   for (const pending of pendingReplyRetries) {
     pending.stopped = true;
@@ -11786,10 +12230,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // The usage ledger (#323): every model call from here on is counted.
   startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {
-    // Who a request's model calls count against: the user and conversation a client forwards (the
-    // Console's). A turn adds its run, agent and persona; a connector's turn its sender.
-    const forwarded = forwardedUser(req);
-    void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
+    // Who a request's model calls count against: set by handleRequest once the forwarded identity is checked (#394),
+    // never from the raw headers. A turn adds its run, agent and persona; a connector's turn its sender.
+    void withUsageAttribution({}, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
     });
   });
@@ -11804,11 +12247,17 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  logConsoleIdentityAtStart(loadGatewayConfig().config);
   // Which Ollama models read images, for models registered without that answer (#296, #498). In the
   // background: it never holds the gateway's start or a request.
   void recordOllamaCapabilitiesAtStart();
-  // Users' agents trust the Console's forwarded user, which isn't signed yet (#394): said at every start while they are on.
-  if (multiUserEnabled(loadGatewayConfig().config)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on. With
+  // no usable Console key nothing can verify it, so every request that names a user is refused: said at every start, as
+  // the doctor's multiUser.identity line says it.
+  {
+    const startConfig = loadGatewayConfig().config;
+    if (multiUserEnabled(startConfig) && consoleIdentityLockedOut(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set (gateway.consoleIdentity.publicKeys), so the user a request names can't be verified and every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off. See the doctor (multiUser.identity).");
+  }
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

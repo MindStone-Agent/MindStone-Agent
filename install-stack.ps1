@@ -110,7 +110,7 @@ function Install-MindStoneStack {
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = '' }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null; RollbackFilesDir = '' }
 
     # -------------------------------------------------------------------------
     # Output
@@ -126,6 +126,7 @@ function Install-MindStoneStack {
     }
 
     function Exit-Install([string]$Message) {
+        if ($S.RollbackArmed) { Undo-RefusedBuild }
         $exception = New-Object System.Exception $Message
         $exception.Data['MindStoneInstallError'] = $true
         throw $exception
@@ -791,6 +792,11 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
                 Exit-Install "The Console at $GitRef is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."
             }
         }
+        # Signed identity (#394): a Console that can't sign, with Users' agents on, is refused before it replaces the stack's.
+        # (Refused or not decides whether the fetched files go: with Users' agents off, they replace the stack's as usual.)
+        if ((Test-ConsoleSignsIdentity $next) -eq 'no') {
+            try { Stop-ConsoleLockout } catch { Clear-Tree $next; throw }
+        }
         Clear-Tree $dir
         if ((Get-PathKind $dir).Kind -ne 'missing') {
             Clear-Tree $next
@@ -1036,6 +1042,256 @@ leaves the folder, if you added files of your own such as compose.override.yml.)
     function Test-TruthyEnv([string]$Name) {
         $value = [Environment]::GetEnvironmentVariable($Name)
         return ($null -ne $value -and $value -match '^(1|true|yes|on)$')
+    }
+
+    # -------------------------------------------------------------------------
+    # Signed identity (#394, docs/gateway/SIGNED_IDENTITY.md). The Console signs the identity it forwards with a key
+    # only it holds (console.env's MINDSTONE_IDENTITY_SIGNING_KEY); the gateway verifies with the public half. Both
+    # are set up here, in one run, and only when the Console and the gateway being installed both support it.
+    $GatewayIdentityMarker = 'deploy/markers/signed-identity-v1'
+    # Run with node in the Console image just built, which reads console.env: prints NO_SIGNER when the image doesn't
+    # carry the signer's marker (a Console older than signed identity), NO_KEY when console.env has no usable key, and
+    # otherwise the public key and its id. Never the private key. install-stack.sh runs the same script.
+    $DeriveConsoleKeyJs = @'
+const fs = require("fs");
+const crypto = require("crypto");
+if (!fs.existsSync("/app/packages/api/markers/signed-identity-signer-v1")) {
+  console.log("NO_SIGNER");
+  process.exit(0);
+}
+const match = /^ed25519-priv:([A-Za-z0-9+/]{43}=)$/.exec(process.env.MINDSTONE_IDENTITY_SIGNING_KEY || "");
+const seed = match ? Buffer.from(match[1], "base64") : Buffer.alloc(0);
+if (seed.length !== 32) {
+  console.log("NO_KEY");
+  process.exit(0);
+}
+try {
+  const privateKey = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
+  const spki = crypto.createPublicKey(privateKey).export({ format: "der", type: "spki" });
+  const raw = spki.subarray(spki.length - 32);
+  console.log("PUBLIC_KEY=ed25519:" + raw.toString("base64"));
+  console.log("KEY_ID=" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16));
+} catch {
+  console.log("NO_KEY");
+}
+'@
+    # Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether
+    # Users' agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet), or
+    # "unknown: " and why.
+    $UsersAgentsJs = @'
+const fs = require("fs");
+let text;
+try {
+  text = fs.readFileSync("/v/data/config.json", "utf8");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "off" : "unknown: it couldn't be opened (" + ((error && error.code) || "error") + ")");
+  process.exit(0);
+}
+let config;
+try {
+  config = JSON.parse(text.replace(/^\uFEFF/, ""));
+} catch {
+  console.log("unknown: it doesn't parse as JSON");
+  process.exit(0);
+}
+console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+'@
+
+    # Run with node in the MindStone-Agent image just built, in its working folder: whether it carries the gateway's
+    # verifier (signed identity's code, packages/mindstone-gateway/dist/identity-signature.js). Prints HAS_VERIFIER or
+    # NO_VERIFIER. This covers a build context or a compose.override.yml that the files' marker can't speak for.
+    $GatewayVerifierJs = @'
+const fs = require("fs");
+console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js") ? "HAS_VERIFIER" : "NO_VERIFIER");
+'@
+
+    # $Bytes bytes of randomness, as base64.
+    function Get-RandomBase64([int]$Bytes) {
+        $buffer = New-Object byte[] $Bytes
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($buffer) } finally { $rng.Dispose() }
+        return [Convert]::ToBase64String($buffer)
+    }
+
+    # Whether the MindStone-Agent being installed verifies signed identity: its files (a local checkout, or GitHub at
+    # the pinned ref) carry the marker. Returns 'yes' or 'no', or $null when GitHub can't be reached.
+    function Test-GatewayVerifiesIdentity([string]$Files) {
+        if ($Files -notmatch '^https?://') {
+            if ([IO.File]::Exists("$Files/$GatewayIdentityMarker")) { return 'yes' }
+            return 'no'
+        }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                [void](Invoke-WebRequest -Uri "$Files/$GatewayIdentityMarker" -UseBasicParsing -TimeoutSec 60)
+                return 'yes'
+            } catch {
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
+                if ($status -eq 404) { return 'no' }
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+            }
+        }
+        return $null
+    }
+
+    # Whether the Console being installed signs identity: its files (a local checkout, the installer's clone, or
+    # GitHub at the pinned ref) carry the signer's marker. Returns 'yes' or 'no', or $null when GitHub can't be reached.
+    $ConsoleSignerMarker = 'packages/api/markers/signed-identity-signer-v1'
+    function Test-ConsoleSignsIdentity([string]$Files) {
+        if ($Files -notmatch '^https?://') {
+            if ([IO.File]::Exists("$Files/$ConsoleSignerMarker")) { return 'yes' }
+            return 'no'
+        }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                [void](Invoke-WebRequest -Uri "$Files/$ConsoleSignerMarker" -UseBasicParsing -TimeoutSec 60)
+                return 'yes'
+            } catch {
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
+                if ($status -eq 404) { return 'no' }
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+            }
+        }
+        return $null
+    }
+
+    # Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data
+    # volume yet (a fresh install has no flag).
+    # Read with its own gateway image (the one its containers use, else the one compose built), without network.
+    function Get-UsersAgentsState {
+        $volume = "$($S.Project)_gateway-runtime"
+        $inspect = Invoke-Native -FilePath $S.Docker -ArgumentList @('volume', 'inspect', $volume) -Capture
+        if ($inspect.ExitCode -ne 0) { return 'off' }
+        $image = ''
+        if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
+            $images = Invoke-Compose -Capture -ArgumentList @('images', '-q', 'gateway')
+            if ($images.ExitCode -eq 0) { $image = @($images.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
+        }
+        if (-not $image) {
+            $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
+            if ($named.ExitCode -eq 0) { $image = "$($S.Project)-gateway" }
+        }
+        if (-not $image) { return 'unknown: there is no gateway image to read it with' }
+        $read = Invoke-Native -FilePath $S.Docker -ArgumentList @('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', "${volume}:/v:ro", $image, '-') -Capture -InputText $UsersAgentsJs
+        $answer = ''
+        if ($read.ExitCode -eq 0) { $answer = $read.Output.Trim() }
+        if ($answer -ceq 'on' -or $answer -ceq 'off' -or $answer.StartsWith('unknown: ', [StringComparison]::Ordinal)) { return $answer }
+        return "unknown: the gateway image couldn't read the volume"
+    }
+
+    # A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash,
+    # an interrupt): the stack's images go back to the ids they had before it (a tag the build added is taken off), and
+    # .env, compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or
+    # the Console's restart, which reads librechat.yaml) runs what was running, never what was refused. The install
+    # records them and arms this from just before the build until gateway.env has its key.
+    $RollbackFiles = @('compose.yml', 'librechat.yaml', 'console.env.example')
+    function Undo-RefusedBuild {
+        $S.RollbackArmed = $false
+        # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it
+        # should name may be gone). One that isn't back, or that docker can't read back, is named, and the stack isn't
+        # called as it was.
+        $failedImages = ''
+        foreach ($entry in @($S.RollbackImages)) {
+            if ($entry.Id) {
+                [void](Invoke-Native -FilePath $S.Docker -ArgumentList @('tag', $entry.Id, $entry.Name) -Capture)
+            } else {
+                [void](Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'rm', $entry.Name) -Capture)
+            }
+            $nowId = Get-ImageId $entry.Name
+            if ($null -eq $nowId) { $nowId = '(unreadable)' }
+            if ($nowId -ceq $entry.Id) { continue }
+            $failedImages += " $($entry.Name)"
+            if ($entry.Id) {
+                Write-InstallWarning "The image $($entry.Name) couldn't be put back to $($entry.Id): tag it back before the next docker compose up."
+            } else {
+                Write-InstallWarning "The image $($entry.Name) couldn't be taken off (it wasn't there before this run): remove it before the next docker compose up."
+            }
+        }
+        # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old
+        # one or the run's, never part of one (a full disk). A file that can't be put back doesn't stop the others; then
+        # the saved copies (.env's among them) are kept and named.
+        $failed = ''
+        if ($null -ne $S.RollbackEnvText -and [IO.File]::Exists($S.EnvFile)) {
+            try {
+                [IO.File]::WriteAllText("$($S.EnvFile).rollback", $S.RollbackEnvText, $Utf8NoBom)
+                Move-RollbackFile "$($S.EnvFile).rollback" $S.EnvFile
+            } catch {
+                try { [IO.File]::Delete("$($S.EnvFile).rollback") } catch { Write-Verbose 'The partial copy could not be removed.' }
+                $failed += ' .env'
+            }
+        }
+        if ($S.RollbackFilesDir -and $S.InstallDir) {
+            foreach ($file in $RollbackFiles) {
+                $kept = [IO.Path]::Combine($S.RollbackFilesDir, $file)
+                $target = [IO.Path]::Combine($S.InstallDir, $file)
+                try {
+                    if ([IO.File]::Exists($kept)) {
+                        [IO.File]::Copy($kept, "$target.rollback", $true)
+                        Move-RollbackFile "$target.rollback" $target
+                    } elseif ([IO.File]::Exists($target)) {
+                        [IO.File]::Delete($target)
+                    }
+                } catch {
+                    try { [IO.File]::Delete("$target.rollback") } catch { Write-Verbose 'The partial copy could not be removed.' }
+                    $failed += " $file"
+                }
+            }
+        }
+        if ($failed) {
+            Write-Host '[MindStone install error] ' -ForegroundColor Red -NoNewline
+            Write-Host "Nothing was stopped or started, but$failed couldn't be put back: the copies from before this run are in $($S.RollbackFilesDir). Copy them into $($S.InstallDir) before the next docker compose up or Console restart."
+            # Kept: the finally removes the folder only while this names it.
+            $S.RollbackFilesDir = ''
+        } elseif (-not $failedImages) {
+            Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run."
+        }
+    }
+
+    # The id of the image a tag names, or '' when docker says there is no such image. $null when docker can't say (the
+    # daemon not answering, say): a failed inspect counts as "no such image" only when docker says so, since both exit 1.
+    function Get-ImageId([string]$Name) {
+        $inspected = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', '-f', '{{.Id}}', $Name) -Capture
+        if ($inspected.ExitCode -eq 0) { return $inspected.Output.Trim() }
+        if (([string]$inspected.Errors).Contains('No such image')) { return '' }
+        return $null
+    }
+
+    # A service's own image in `docker compose config --format json` (indented two spaces a level, as Compose prints
+    # it): its image:, or '' when it names none. Read only inside that service's block of services.
+    function Get-ServiceImage([string[]]$Lines, [string]$Service) {
+        $want = "    `"$Service`": {"
+        $inServices = $false
+        $inService = $false
+        foreach ($line in $Lines) {
+            if (-not $inServices) {
+                if ($line -ceq '  "services": {') { $inServices = $true }
+                continue
+            }
+            if (-not $inService) {
+                if ($line.StartsWith('  }', [StringComparison]::Ordinal)) { return '' }
+                if ($line -ceq $want) { $inService = $true }
+                continue
+            }
+            if ($line.StartsWith('    }', [StringComparison]::Ordinal)) { return '' }
+            if ($line.StartsWith('      "image": "', [StringComparison]::Ordinal)) { return ($line.Substring(16) -replace '",?$', '') }
+        }
+        return ''
+    }
+
+    # Renames a rollback copy over its target. A target Docker Desktop holds open (librechat.yaml, shared with the
+    # running Console) can't be replaced: it is then written in place from the complete copy, as Save-Download does.
+    function Move-RollbackFile([string]$Copy, [string]$Target) {
+        if ([IO.File]::Exists($Target)) {
+            try {
+                [IO.File]::Replace($Copy, $Target, [NullString]::Value)
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                [IO.File]::WriteAllBytes($Target, [IO.File]::ReadAllBytes($Copy))
+                [IO.File]::Delete($Copy)
+            }
+        } else {
+            [IO.File]::Move($Copy, $Target)
+        }
     }
 
     # =========================================================================
@@ -1385,7 +1641,50 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consoleOtherContext) { $consoleGitRef = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
         # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
         # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
-        if ($consoleClone) { $null = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
+        $consoleRefCheck = ''
+        if ($consoleClone) { $consoleRefCheck = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
+        # Signed identity (#394): whether the MindStone-Agent being installed verifies it, which Users' agents need.
+        # Checked here on its files, before anything is written, and again on the image built (after the build, before
+        # anything stops or starts), which a build context or compose.override.yml can change.
+        # A refusal when Users' agents can't be read: Stop-UnreadableFlag STATE WHAT WAY_OUT.
+        function Stop-UnreadableFlag([string]$State, [string]$What, [string]$WayOut) {
+            Exit-Install "Whether Users' agents are on couldn't be read from the gateway's config.json (data/config.json in the $($S.Project)_gateway-runtime volume): $($State.Substring('unknown: '.Length)). $What, which Users' agents need. Fix config.json (the gateway's mindstone doctor names the problem; if its image is gone, start the stack once), or $WayOut, then re-run."
+        }
+        $identityFiles = "$RawMsa/$agentGitRef"
+        if ($msaCheckout) { $identityFiles = $msaCheckout }
+        $gatewayVerifies = Test-GatewayVerifiesIdentity $identityFiles
+        if ($null -eq $gatewayVerifies) { Exit-Install "github.com/$MsaRepo couldn't be reached to check MindStone-Agent at $agentRefName. Check this machine's internet connection and run this again." }
+        if ($gatewayVerifies -ne 'yes') {
+            $usersAgents = Get-UsersAgentsState
+            if ($usersAgents -eq 'on') {
+                Exit-Install "MindStone-Agent at $agentRefName predates signed identity (it has no $GatewayIdentityMarker), which Users' agents need: install a version that has it, or turn multiUser.enabled off first. Nothing was changed."
+            } elseif ($usersAgents -ne 'off') {
+                Stop-UnreadableFlag $usersAgents "MindStone-Agent at $agentRefName predates signed identity" 'install a version that has it'
+            }
+            $S.UsersAgents = $usersAgents
+        }
+        # A Console that can't sign, while Users' agents are on: the gateway would have no Console key and refuse every
+        # Console request that names a user. Refused, never installed with enforcement quietly off (#394). Checked as
+        # early as the Console's files can be read (a checkout here; a clone here on GitHub at its pinned commit, then its
+        # files before they replace the stack's), and in every case again in the Console image, before anything is
+        # stopped or started. A Console built from a git URL (CONSOLE_BUILD_CONTEXT in .env) is checked in its image
+        # only: GitHub's files at its ref aren't what compose builds there, so its build comes first.
+        function Stop-ConsoleLockout {
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -eq 'on') {
+                Exit-Install "Users' agents are on, but this Console can't sign requests: update the Console (-ConsoleRef) or turn multiUser.enabled off, then re-run."
+            } elseif ($S.UsersAgents -ne 'off') {
+                Stop-UnreadableFlag $S.UsersAgents "This Console can't sign requests" 'install a Console release that signs (-ConsoleRef)'
+            }
+        }
+        $consoleSigns = ''
+        if ($consoleCheckout) {
+            $consoleSigns = Test-ConsoleSignsIdentity $consoleCheckout
+        } elseif ($consoleClone) {
+            $consoleSigns = Test-ConsoleSignsIdentity "$RawConsole/$consoleRefCheck"
+            if ($null -eq $consoleSigns) { Exit-Install "github.com/$ConsoleRepo couldn't be reached to check the MindStone Console at $consoleRefName. Check this machine's internet connection and run this again." }
+        }
+        if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'
@@ -1486,6 +1785,15 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         if (-not [IO.File]::Exists($S.EnvFile)) { [IO.File]::WriteAllText($S.EnvFile, '', $Utf8NoBom) }
         Protect-Path $S.EnvFile
+        # .env as it was, for a refusal after the build (Undo-RefusedBuild). It holds no secrets.
+        $S.RollbackEnvText = [IO.File]::ReadAllText($S.EnvFile)
+        # The Console's clone (#174), before .env is written: its files are checked before they replace the stack's (#394).
+        $consoleCommit = ''
+        if ($consoleClone) {
+            Write-InstallLog "Cloning the Console at $consoleRefName..."
+            $consoleCommit = Sync-ConsoleClone $consoleRefName
+            Write-InstallLog "MindStone Console:  commit $consoleCommit"
+        }
 
         # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
         Write-EnvValue $S.EnvFile 'COMPOSE_PROJECT_NAME' $S.Project
@@ -1510,11 +1818,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         } elseif ($FromGitHub) {
             Clear-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT'
         }
-        $consoleCommit = ''
         if ($consoleClone) {
-            Write-InstallLog "Cloning the Console at $consoleRefName..."
-            $consoleCommit = Sync-ConsoleClone $consoleRefName
-            Write-InstallLog "MindStone Console:  commit $consoleCommit"
             # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
             $consoleGitRef = $consoleCommit
             Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
@@ -1567,6 +1871,15 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consoleCheckout) { $consoleFiles = $consoleCheckout }
         if ($consoleClone) { $consoleFiles = $cloneContext }
         Write-InstallLog "Getting the stack's files..."
+        # The files below as they were, for a rollback (Undo-RefusedBuild).
+        $S.RollbackFilesDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), "mindstone-install-files.$(Get-RandomHex 6)")
+        [void][IO.Directory]::CreateDirectory($S.RollbackFilesDir)
+        # .env as it was too, so a copy is kept if it can't be put back.
+        [IO.File]::WriteAllText([IO.Path]::Combine($S.RollbackFilesDir, '.env'), $S.RollbackEnvText, $Utf8NoBom)
+        foreach ($keptFile in $RollbackFiles) {
+            $source = [IO.Path]::Combine($S.InstallDir, $keptFile)
+            if ([IO.File]::Exists($source)) { [IO.File]::Copy($source, [IO.Path]::Combine($S.RollbackFilesDir, $keptFile), $true) }
+        }
         Save-Download "$msaFiles/deploy/docker/compose.yml" ([IO.Path]::Combine($S.InstallDir, 'compose.yml'))
         Save-Download "$consoleFiles/mindstone/librechat.yaml" ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml'))
         Save-Download "$consoleFiles/mindstone/.env.example" ([IO.Path]::Combine($S.InstallDir, 'console.env.example'))
@@ -1615,6 +1928,17 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
         }
 
+        # The Console's identity signing key (#394), an Ed25519 seed written as ed25519-priv:<base64 of 32 bytes>, only
+        # when console.env has none. Only a whole key is written; the count below stops the run when there is none.
+        function Add-SigningKeyIfEmpty([string]$Path) {
+            if (-not (Get-EnvValue $Path 'MINDSTONE_IDENTITY_SIGNING_KEY')) {
+                $seed = Get-RandomBase64 32
+                if ($seed -cmatch '\A[A-Za-z0-9+/]{43}=\z') { Write-EnvValue $Path 'MINDSTONE_IDENTITY_SIGNING_KEY' "ed25519-priv:$seed" }
+                $seed = $null
+            }
+        }
+        Add-SigningKeyIfEmpty $consoleEnv
+
         # The gateway token is the same in both files: gateway.env holds it.
         $gatewayToken = Get-EnvValue $gatewayEnv 'MINDSTONE_AGENT_GATEWAY_TOKEN'
         if ((Get-EnvValue $consoleEnv 'MINDSTONE_GATEWAY_TOKEN') -cne $gatewayToken) {
@@ -1640,18 +1964,104 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $consoleEnv 'ALLOW_ACCOUNT_DELETION' 'false'
         }
 
-        $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' }).Count
-        if ($secretCount -ne 7) { Exit-Install "console.env should have 7 secrets set; it has $secretCount." }
+        # The signing key counts only in its own form (ed25519-priv:<base64 of 32 bytes>).
+        $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^((CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+|MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:[A-Za-z0-9+/]{43}=)$' }).Count
+        if ($secretCount -ne 8) { Exit-Install "console.env should have 8 secrets set; it has $secretCount. A MINDSTONE_IDENTITY_SIGNING_KEY that isn't ed25519-priv:<base64 of 32 bytes> doesn't count: delete its line, and this run makes a new one." }
         Write-InstallLog "Secrets are in $consoleEnv, $gatewayEnv and $searchEnv (readable by you only)."
 
         # ---------------------------------------------------------------------
         # Build and start
         Write-InstallLog 'Building and starting the stack. The first build takes several minutes...'
+        # The stack's images before the build (#394): every service the build builds, so a refusal, a failed build or an
+        # interrupt puts them back (Undo-RefusedBuild). Each service's own image: its image: in the resolved config
+        # (compose.override.yml's included), else Compose's own name, <project>-<service>. Never a line of
+        # `config --images` for it, which lists the service's dependencies too, in no set order; that list only
+        # cross-checks the name. Read without resolving env_file (--no-env-resolution): the image names need none of
+        # console.env's secrets. A Compose that can't do this falls back to Compose's own names, with the cross-check.
+        $configLines = @()
+        $config = Invoke-Compose -Capture -ArgumentList @('config', '--format', 'json', '--no-env-resolution')
+        if ($config.ExitCode -eq 0) { $configLines = @($config.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") }) }
+        $S.RollbackImages = @()
+        foreach ($service in @('gateway', 'sandbox', 'egress', 'console')) {
+            $imageName = Get-ServiceImage $configLines $service
+            if (-not $imageName) { $imageName = "$($S.Project)-$service" }
+            $listed = Invoke-Compose -Capture -ArgumentList @('config', '--images', $service)
+            $listedNames = @()
+            if ($listed.ExitCode -eq 0) { $listedNames = @($listed.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+            if ($listedNames.Count -gt 0 -and $listedNames -cnotcontains $imageName) {
+                Write-InstallWarning "docker compose config --images doesn't list $imageName for the $service service: if this run stops before the stack starts, the $service image may not be put back."
+            }
+            $imageId = Get-ImageId $imageName
+            if ($null -eq $imageId) { Exit-Install "The stack's images couldn't be read (docker image inspect $imageName failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is." }
+            $S.RollbackImages += @([pscustomobject]@{ Name = $imageName; Id = $imageId })
+        }
+        $S.RollbackArmed = $true
+        $code = Invoke-Compose -ArgumentList @('build')
+        if ($code -ne 0) { Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again." }
+        # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
+        # Users' agents on (or unreadable), refused here, before anything stops or starts.
+        $gatewayBuilt = ''
+        $built = Invoke-Compose -Capture -InputText $GatewayVerifierJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', '-')
+        $builtLines = @($built.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        if ($built.ExitCode -eq 0 -and $builtLines -ccontains 'HAS_VERIFIER') { $gatewayBuilt = 'yes' }
+        elseif ($built.ExitCode -eq 0 -and $builtLines -ccontains 'NO_VERIFIER') { $gatewayBuilt = 'no' }
+        else { $gatewayBuilt = 'unchecked' }
+        # A check that couldn't run counts as no verifier (never as one): refused with Users' agents on, and no key otherwise.
+        if ($gatewayBuilt -eq 'unchecked') {
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -eq 'on') {
+                Exit-Install "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above), which Users' agents need. Run this again, or turn multiUser.enabled off first."
+            } elseif ($S.UsersAgents -ne 'off') {
+                Stop-UnreadableFlag $S.UsersAgents "The MindStone-Agent image just built couldn't be checked for signed identity" 'run this again once it can be checked'
+            }
+        } elseif ($gatewayBuilt -ne 'yes') {
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -eq 'on') {
+                Exit-Install "The MindStone-Agent image just built predates signed identity, which Users' agents need: build a version that has it (check MINDSTONE_BUILD_CONTEXT in .env and compose.override.yml), or turn multiUser.enabled off first."
+            } elseif ($S.UsersAgents -ne 'off') {
+                Stop-UnreadableFlag $S.UsersAgents 'The MindStone-Agent image just built predates signed identity' 'build a version that has it (MINDSTONE_BUILD_CONTEXT in .env, compose.override.yml)'
+            }
+        }
+        # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up
+        # only when that Console signs (its image carries the signer's marker) and the gateway image just built
+        # verifies. Otherwise gateway.env's MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS is left empty, and the gateway's
+        # entrypoint removes any key it had. Only the public key leaves the Console's container.
+        $identityPublicKey = ''
+        $identityNote = ''
+        if ($gatewayBuilt -eq 'yes') {
+            $derived = Invoke-Compose -Capture -InputText $DeriveConsoleKeyJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'console', '-')
+            if ($derived.ExitCode -ne 0) { Exit-Install "The Console's public key couldn't be read from its image (docker compose run console failed: $($derived.Errors.Trim())). The stack wasn't restarted; run this again." }
+            $derivedLines = @($derived.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+            $publicLine = @($derivedLines | Where-Object { $_ -cmatch '\APUBLIC_KEY=ed25519:[A-Za-z0-9+/]{43}=\z' }) | Select-Object -Last 1
+            $keyIdLine = @($derivedLines | Where-Object { $_ -cmatch '\AKEY_ID=[0-9a-f]{16}\z' }) | Select-Object -Last 1
+            if ($publicLine -and $keyIdLine) {
+                $identityPublicKey = $publicLine.Substring('PUBLIC_KEY='.Length)
+                Write-InstallLog "Signed identity: the gateway verifies the Console's key (key id $($keyIdLine.Substring('KEY_ID='.Length)))."
+            } elseif ($derivedLines -ccontains 'NO_SIGNER') {
+                # The backstop: a Console image that can't sign, with Users' agents on, is refused before anything stops.
+                Stop-ConsoleLockout
+                $identityNote = 'The Console in this stack is older than signed identity; enforcement stays off until it is updated.'
+                Write-InstallWarning $identityNote
+            } else {
+                Exit-Install "The Console in this stack signs identity, but its key in $consoleEnv couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key."
+            }
+            $derived = $null
+        } else {
+            if ($gatewayBuilt -eq 'unchecked') {
+                Write-InstallWarning "Signed identity: the MindStone-Agent image just built couldn't be checked for it, so no Console key is set up."
+            } else {
+                Write-InstallLog "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+            }
+        }
+        Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
+        # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
+        $S.RollbackArmed = $false
+        # Nothing is stopped or started before the checks above.
         if (-not $profiles) {
             # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
             [void](Invoke-Compose -Capture -ArgumentList @('--profile', 'ollama', 'rm', '--stop', '--force', 'ollama'))
         }
-        $code = Invoke-Compose -ArgumentList @('up', '-d', '--build', '--remove-orphans')
+        $code = Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')
         if ($code -ne 0) { Exit-Install "docker compose up failed (exit code $code). See the output above; then run this again." }
 
         function Wait-ForService([string]$Name, [string]$Url, [int]$Seconds) {
@@ -1738,6 +2148,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-Host ''
         Write-Host "  Open http://localhost:$consolePort"
         foreach ($note in $portNotes) { Write-Host "  $note" }
+        if ($identityNote) { Write-Host "  $identityNote" }
         switch ($adminStatus) {
             'generated' {
                 Write-Host "  Sign in as $AdminEmail. The password is in $passwordFile (readable by you only)."
@@ -1850,6 +2261,10 @@ COMPOSE_* or OLLAMA_BASE_URL set in this session overrides it, so remove those f
         # A script-terminating error, so powershell -File and -Command exit non-zero,
         # while an irm | iex session stays open (never exit, which would close it).
         throw 'The MindStone install stopped; see the message above.'
+    } finally {
+        # However the run stopped between the start of the build and the stack's start (Ctrl-C runs this, not catch).
+        if ($S.RollbackArmed) { Undo-RefusedBuild }
+        if ($S.RollbackFilesDir -and [IO.Directory]::Exists($S.RollbackFilesDir)) { [IO.Directory]::Delete($S.RollbackFilesDir, $true) }
     }
 }
 

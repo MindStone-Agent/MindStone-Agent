@@ -518,6 +518,12 @@ export type MindStoneConfig = {
     host?: string;
     port?: number;
     auth?: GatewayAuthConfig;
+    /**
+     * Signed forwarded identity (#394, docs/gateway/SIGNED_IDENTITY.md): the Console's Ed25519 public keys,
+     * `ed25519:<base64>`, one or two (two while a key is rotated). Set on the gateway host only. With a key here, or with
+     * `multiUser.enabled` on, identity a request forwards is accepted only with a valid signature.
+     */
+    consoleIdentity?: { publicKeys?: string[] };
     http?: {
       chatCompletions?: { enabled?: boolean };
       responses?: { enabled?: boolean };

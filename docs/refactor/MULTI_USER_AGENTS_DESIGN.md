@@ -396,7 +396,7 @@ and `knowledgebases.dir` settings apply to the default store only. Earlier draft
 and Pi sessions under their own override folders; one root is one place to confine and check, a
 smaller surface for the isolation tests. The cost: an install that keeps transcripts or Pi
 sessions on a separate volume through those settings gets a User agent's under `<dataDir>`
-(a known limit until #394).
+(a known limit).
 
 **The default store.** `default`, every configured agent and any id without the `ua-` prefix keep
 today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `^ua-[a-z0-9]+$`,
@@ -1214,14 +1214,27 @@ initialization only copies them unresolved (2.1). So issue 3b signs where the he
 resolved: in `resolveConfigHeaders` and `resolveHeaders`. That covers chat, titles, activity
 labels and the model list. The model list is signed too, because it names a User's agents.
 
-- **The signature.** An HMAC over `userId`, role, model, `conversationId` and a timestamp.
+- **The signature.** Ed25519, not an HMAC: an HMAC key would have to sit on the gateway too, and
+  the key must be the Console's only. The gateway holds public keys only. The contract, with test
+  vectors, is `docs/gateway/SIGNED_IDENTITY.md`.
+- **What is signed.** `userId`, role, model, `conversationId` and a timestamp, plus the history
+  and parent-message headers (they decide whether a request takes back recorded turns) and the
+  key id. Absent and empty headers sign differently.
 - **The key.** Only the Console holds it, and it is separate from the service token.
-- **No single-use nonce.** `run.ts` resolves the headers once at `:2340` and reuses them for
-  every model call in the run, so a single-use nonce would break multi-call runs. The gateway
-  instead accepts a signature until its timestamp window ends (proposal: 5 minutes). A replay
-  inside that window can only repeat the same user, role, model and conversation, which the
-  gateway would serve that user anyway.
-- **The Console's own proxy routes** sign the same way.
+- **No single-use nonce for chat.** `run.ts` resolves the headers once at `:2340` and reuses them
+  for every model call in the run, so a single-use nonce would break multi-call runs. The gateway
+  instead accepts a `chat` signature until its timestamp window ends (300 s back, 30 s ahead).
+  A replay inside that window can send any message to that User's agent in that conversation
+  and read the answer; this is a stated residual.
+- **The Console's own proxy routes** sign with a second scope, `request`, which also binds the
+  method, the path and query and the body, carries a random nonce, and is single-use within a
+  30 s window.
+- **Body metadata.** A signed request's `metadata.agentId` and `metadata.sessionKey` are ignored:
+  the signed model and conversation decide the agent and session.
+- **Where the gateway checks it.** Once per request, right after the service-token check, in
+  `packages/mindstone-gateway/src/identity-signature.ts`; every reader of who a request is for
+  reads that result. It is enforced where a Console key is configured or `multiUser.enabled` is
+  on, and there the install caller's session routes don't serve Users' Console conversations.
 
 | # | Threat | Today | Target mitigation |
 |---|---|---|---|
