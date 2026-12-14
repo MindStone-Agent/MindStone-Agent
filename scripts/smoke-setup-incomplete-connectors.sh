@@ -155,6 +155,17 @@ run_checks() { # run_checks <phase label> <expected count> <env...>
   fi
 }
 run_checks "connectors (email on the auto send policy)" 25 PHASE=connectors
+# The gateway's log line for each connector's setup answer (#593): it names the connector, never the sender.
+for connector in telegram slack discord teams synapse email; do
+  if ! grep -q "\[mindstone\] setup_incomplete: a connector ${connector} turn was answered with the setup line" "${TEMP_RUNTIME}/gateway.log"; then
+    echo "SMOKE FAILED: the gateway logged no setup_incomplete line for the ${connector} connector" >&2
+    failed=1
+  fi
+done
+if grep "setup_incomplete: a connector" "${TEMP_RUNTIME}/gateway.log" | grep -q "@"; then
+  echo "SMOKE FAILED: a setup_incomplete log line named a sender" >&2
+  failed=1
+fi
 
 # Email again, on the DEFAULT send policy (approval_required): the setup line is a draft in Approvals, not a send. A verified owner
 # (the stub passes an Authentication-Results header) gets the Admin line, another admitted sender the User line, a stranger nothing.
