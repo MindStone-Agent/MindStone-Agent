@@ -116,10 +116,20 @@ for the others.
 **Installs upgraded from an earlier release keep what is on** (#462). Earlier releases turned on the built-in
 personas' thirteen skills with the personas. An upgrade never turns a skill off: those skills, `qa` and any
 skill an Admin installed stay exactly as they were, on or off. A default built-in of those releases (`qa` and the
-thirteen persona skills, `PRE_462_DEFAULT_SKILL_IDS`) that is gone from an upgraded install was removed by an Admin
-(with the admin API, the CLI, whose releases wrote no audit line, or by hand): it is never installed again, and a
-persona that lists it doesn't bring it back. The only built-in an upgrade adds is one those releases never
-installed (`integration-builder`), off, unless the audit log records an Admin uninstalling it. The first start of
+thirteen persona skills, `PRE_462_DEFAULT_SKILL_IDS`) that is missing counts as removed by an Admin (with the admin
+API, the CLI, whose releases wrote no audit line, or by hand) only with evidence it was installed in this skills
+folder: this folder's `defaults-seeded.json` lists it (`qa`); or this folder has its own `defaults-seeded.json` and
+the admin audit log (`<data dir>/admin/audit.jsonl`) has a `skill_installed` line for it; or, only when the audit
+log can't be read, this folder has its own `defaults-seeded.json` and a seeded built-in persona lists it. A removed
+one is never installed again, and a persona that lists it doesn't bring it back. A skills folder without its own
+`defaults-seeded.json` was never seeded (a release before 0.3.1, or a new folder the config points at): nothing in
+it counts as removed, so the defaults come in as on a new install, `qa` on and the other built-ins off. The same
+holds for a default built-in with no evidence (a release that left the personas out over the budget, or a first
+start that stopped part-way). The built-in no earlier release installed (`integration-builder`) comes in off,
+unless the audit log records an Admin uninstalling it. Known gap: when the config moved to a new skills folder and
+that folder was later seeded too, `skill_installed` lines the audit log holds from the old folder still count for
+the new one, so a default built-in installed only in the old folder stays out of the new one (an Admin installs it
+from the Skills page). The first start of
 this release writes `<skills dir>/defaults-policy.json` once, before anything is seeded: `upgradedInstall` says
 whether the install predates the rule (skills, or seeded skills or personas, were there), and `builtinsOnBefore`
 lists the built-ins other than `qa` that were on then (never one that is off by default). A fresh install's list is
@@ -268,7 +278,7 @@ These are instructions to the model; what the code enforces is below.
   are on, and a disabled skill is named by id only, as before. The tool-use eval sets it `false` so its cases'
   prompts stay as they were.
 
-**Tools that are off** get the same treatment, on the owner's own turns (a Console Admin's, and a connector's
+**Tools that are off** get the same treatment, on an Admin's own turns (a Console Admin's, and a connector's
 `ownerSenders` in their direct messages). The turn's tools statement lists what is off on this install and where
 it is turned on: shell tools (MindStone settings, Shell tools for the agent), web search and pages (MindStone
 settings, Web search and pages, or a search provider there), Microsoft Teams (MindStone settings), and the email

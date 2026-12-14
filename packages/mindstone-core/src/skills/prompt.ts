@@ -314,6 +314,11 @@ export const AVAILABLE_SKILL_TURN_ON: Readonly<Record<AvailableSkillGroup, strin
   not_installed: "an Admin installs it on the Skills page of the MindStone Console: under Built-in skills, Build a skill from this, then Install (it needs advanced settings)",
 };
 
+/** The block's last line past the room for lines (#462): how many more skills there are, after the ids it names or alone. */
+export function availableMoreSentence(n: number, afterIds: boolean): string {
+  return `${afterIds ? ", and" : "Also here:"} ${n} more skill${n === 1 ? "" : "s"}; an Admin can see them all on the Skills page of the MindStone Console.`;
+}
+
 /** One sentence: the group, then how it is turned on. */
 export function availableSkillTurnOnSentence(group: AvailableSkillGroup): string {
   return `${AVAILABLE_SKILL_GROUP_TITLE[group]}: ${AVAILABLE_SKILL_TURN_ON[group]}.`;
@@ -400,7 +405,8 @@ export function renderAvailableSkillsBlock(
   const shortNotice = "Some lines above are cut short to fit: their skills still exist as listed.";
   // Room for the skills' lines: the cap, less everything else the block may hold (every group's heading, the notice,
   // the tags, and a newline between each), so the whole block never passes the cap.
-  const fixed = [open, ...intro, ...AVAILABLE_SKILL_GROUPS.map(availableSkillTurnOnSentence), shortNotice, close].reduce((sum, part) => sum + part.length + 1, 0);
+  // The count line too, at its longest (count only, every skill counted), from the same words the tail uses.
+  const fixed = [open, ...intro, ...AVAILABLE_SKILL_GROUPS.map(availableSkillTurnOnSentence), shortNotice, close, availableMoreSentence(available.length, false)].reduce((sum, part) => sum + part.length + 1, 0);
   const room = Math.max(0, maxChars - fixed);
   const suffix = (id: string) => {
     const names = (options.comesWith?.[id] ?? []).map((name) => oneLine(name, SKILL_CATALOG_LABEL_MAX_CHARS)).filter(Boolean).slice(0, AVAILABLE_COMES_WITH_MAX);
@@ -436,7 +442,7 @@ export function renderAvailableSkillsBlock(
   let tail: string | undefined;
   if (pastLines.length) {
     const head = "Also here, past the space for their lines (ids only): ";
-    const more = (n: number) => `${idsOnly.length ? ", and" : "Also here:"} ${n} more skill${n === 1 ? "" : "s"}; an Admin can see them all on the Skills page of the MindStone Console.`;
+    const more = (n: number) => availableMoreSentence(n, idsOnly.length > 0);
     const reserve = more(pastLines.length).length + 8;
     let length = head.length;
     for (const id of pastLines) {

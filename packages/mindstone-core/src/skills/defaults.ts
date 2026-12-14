@@ -26,6 +26,8 @@ import { randomBytes } from "node:crypto";
 import { builtinMindStoneSkills, discoverMindStoneSkills, loadMindStoneSkillArtifact, validateSkillId, writeInstalledMindStoneSkill } from "./artifacts.js";
 import { readDisabledMindStoneSkills, setMindStoneSkillsOffByDefault } from "./disabled.js";
 import { buildMindStoneSkillsPrompt, renderMindStoneSkillCatalogEntry, renderMindStoneSkillForPrompt } from "./prompt.js";
+import { builtinPersonaIds, builtinPersonasDir } from "../persona/defaults.js";
+import { loadMindStonePersona } from "../persona/load.js";
 
 /** The built-in skills every install starts with, on. Every other built-in is installed off by default (#462). */
 export const DEFAULT_SKILL_IDS: readonly string[] = ["qa"];
@@ -190,10 +192,11 @@ export function builtinSkillsOnNow(skillsDir: string, options: { strict?: boolea
 }
 
 /**
- * The built-in skills the releases before #462 installed by default (0.3.11 and earlier: `qa`, and the thirteen skills
- * of the four built-in personas, installed with them). On an install from before #462, one of these that isn't there
- * was removed by an Admin (with the admin API, the CLI, or by hand; the CLI of those releases wrote no audit line), so
- * it is never installed again, and a persona that lists it doesn't bring it back.
+ * The built-in skills the releases before #462 installed by default (0.3.1 to 0.3.11: `qa`, and the thirteen skills of
+ * the four built-in personas, installed with them). One of these that is missing from a skills folder those releases
+ * seeded was removed by an Admin (with the admin API, the CLI, or by hand; the CLI of those releases wrote no audit
+ * line), so it is never installed again, and a persona that lists it doesn't bring it back. builtinRemovedBefore462
+ * decides that on evidence it was installed in this folder.
  *
  * This list is fixed: it is what those releases installed, and it doesn't grow. A built-in added in a later release is
  * not on it, so every install, an upgraded one included, gets that skill installed once, off by default.
@@ -227,22 +230,70 @@ function installLayoutExists(skillsDir: string, personasDir?: string): boolean {
   }
 }
 
-/**
- * Whether this install predates #462's off-by-default rule: the marker says so, or, with no marker yet (its first start
- * with the rule, or a marker that couldn't be written), an install layout is already there.
- */
-export function installPredatesSkillDefaults(skillsDir: string, personasDir?: string): boolean {
-  const marker = readSkillDefaultsPolicy(skillsDir);
-  return marker ? marker.upgradedInstall : installLayoutExists(skillsDir, personasDir);
+/** The ids the admin audit log records as installed (any `skill_installed` line); undefined when the log can't be read. */
+function auditInstalledSkills(dataDir: string): Set<string> | undefined {
+  let text: string;
+  try {
+    text = readFileSync(join(dataDir, "admin", "audit.jsonl"), "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? new Set() : undefined;
+  }
+  const ids = new Set<string>();
+  for (const line of text.split("\n")) {
+    if (!line.includes("skill_installed")) continue;
+    try {
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown };
+      if (event.action === "skill_installed" && typeof event.skill === "string") ids.add(event.skill);
+    } catch {
+      // A line cut short: the rest still count.
+    }
+  }
+  return ids;
+}
+
+/** The skills the seeded built-in personas list (the personas folder's defaults-seeded.json, their shipped lists). */
+function seededPersonaSkills(personasDir: string | undefined): Set<string> {
+  const ids = new Set<string>();
+  if (!personasDir) return ids;
+  let seeded: unknown[] = [];
+  try {
+    const parsed = JSON.parse(readFileSync(join(personasDir, "defaults-seeded.json"), "utf8")) as { seeded?: unknown };
+    seeded = Array.isArray(parsed.seeded) ? parsed.seeded : [];
+  } catch {
+    return ids;
+  }
+  const builtinDir = builtinPersonasDir();
+  for (const personaId of seeded) {
+    if (typeof personaId !== "string" || !builtinPersonaIds(builtinDir).includes(personaId)) continue;
+    const loaded = loadMindStonePersona(builtinDir, personaId);
+    if (loaded.ok) for (const skillId of loaded.persona.skills) ids.add(skillId);
+  }
+  return ids;
 }
 
 /**
- * A built-in this start must not install (#462): on an install that predates the rule, one that the earlier releases
- * installed by default and that is gone now. Combine it with the audit log's uninstalls as `uninstalledBefore`.
+ * A built-in this start must not install (#462): a default of the earlier releases (PRE_462_DEFAULT_SKILL_IDS) that is
+ * missing here, with evidence it was installed in THIS skills folder, so an Admin removed it. Evidence is one of:
+ * 1. this folder's defaults-seeded.json lists it (`qa`);
+ * 2. this folder has its own defaults-seeded.json (earlier seeding ran against it) and the admin audit log records it
+ *    installed (`skill_installed`: 0.3.1 to 0.3.11 wrote `reason: "default_skill"` and `"default_persona"`, and the
+ *    admin API and the CLI write the same action);
+ * 3. only when the audit log can't be read: this folder has its own defaults-seeded.json and a seeded built-in persona
+ *    lists it.
+ * A folder without its own defaults-seeded.json was never seeded (a release before 0.3.1, or a new folder the config
+ * points at): nothing in it counts as removed, as 0.3.11 would have seen it. Combine with the audit log's uninstalls
+ * as `uninstalledBefore`.
+ *
+ * Known residual: when the config moved to a new skills folder and that folder was later seeded too, install lines the
+ * audit log holds from the old folder still count for the new one.
  */
-export function builtinRemovedBefore462(skillsDir: string, personasDir?: string): (id: string) => boolean {
-  const predates = installPredatesSkillDefaults(skillsDir, personasDir);
-  return (id) => predates && PRE_462_DEFAULT_SKILL_IDS.includes(id);
+export function builtinRemovedBefore462(skillsDir: string, options: { personasDir?: string; dataDir?: string } = {}): (id: string) => boolean {
+  const ownSeeded = existsSync(seededFile(skillsDir));
+  if (!ownSeeded) return () => false;
+  const listed = new Set(readSeededDefaultSkills(skillsDir));
+  const audited = options.dataDir ? auditInstalledSkills(options.dataDir) : new Set<string>();
+  const byPersona = audited === undefined ? seededPersonaSkills(options.personasDir) : new Set<string>();
+  return (id) => PRE_462_DEFAULT_SKILL_IDS.includes(id) && (listed.has(id) || (audited !== undefined ? audited.has(id) : byPersona.has(id)));
 }
 
 /**

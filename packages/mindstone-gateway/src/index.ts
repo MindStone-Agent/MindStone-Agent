@@ -9871,8 +9871,9 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
     // When recording which skills are used starts (#462): a skill counts as unused only after 30 days of record. A
     // folder that can't be written now is noted, so nothing is suggested while it can't.
     noteSkillUsageWrite(ensureMindStoneSkillUsageSince(skillsDir).ok);
-    // On an install from before #462, a default built-in that is gone was removed by an Admin: never installed again.
-    const removedBefore462 = builtinRemovedBefore462(skillsDir, personasDirFromConfig(loaded.config, paths));
+    // A default built-in of the earlier releases that was installed in this folder (on evidence) and is gone now was
+    // removed by an Admin: never installed again.
+    const removedBefore462 = builtinRemovedBefore462(skillsDir, { personasDir: personasDirFromConfig(loaded.config, paths), dataDir: paths.dataDir });
     try {
       const result = seedDefaultMindStoneSkills(skillsDir, {
         uninstalledBefore: (id) => removedBefore462(id) || skillUninstalledBefore(paths.dataDir, id),
@@ -9910,7 +9911,7 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
       const personasDir = personasDirFromConfig(loaded.config, paths);
       const skillsDir = skillsDirFromConfig(loaded.config, paths);
       // The same rule as the skills (#462): a default built-in removed from an install that predates it stays removed.
-      const removedBefore462 = builtinRemovedBefore462(skillsDir, personasDir);
+      const removedBefore462 = builtinRemovedBefore462(skillsDir, { personasDir, dataDir: paths.dataDir });
       const result = seedDefaultMindStonePersonas(personasDir, {
         skillsDir,
         referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
