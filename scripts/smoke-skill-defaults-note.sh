@@ -340,7 +340,7 @@ check("G8 and turns nothing off", fs.readFileSync(path.join(skills, "disabled.js
 const marker = markerPath;
 fs.renameSync(marker, `${marker}.aside`);
 got = await api("POST", "/admin/skill-defaults/keep", {});
-check("G8 no marker: nothing to close", got.status === 409 && got.body.code === "no_note", JSON.stringify(got));
+check("G8 no marker: nothing to close, with the note", got.status === 409 && got.body.code === "no_note" && typeof got.body.note === "object" && got.body.note !== null && got.body.note.show === false, JSON.stringify(got));
 fs.renameSync(`${marker}.aside`, marker);
 
 if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process.exit(1); }
