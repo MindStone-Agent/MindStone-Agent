@@ -25,6 +25,8 @@
 #       skill_load answer through the gateway; a load is recorded; Enable turns one on; an active persona brings its
 #       skills on (onWithPersona); a Console User's turn gets no block; skills.listAvailable false takes the block and
 #       skill_describe away.
+#   T.  Terminal turns (mindstone chat, the Pi adapter) carry skills in full and write the full-form marker, at most
+#       once an hour, in the skills folder they read; a turn with no skill in its prompt writes none.
 #   U.  An upgrade from the v0.3.11 layout (qa and the 13 persona skills installed and on, a custom skill on, one
 #       disabled): after a gateway start the skills on are exactly the same, the marker lists the 13, only
 #       integration-builder is added (off), and nothing on was turned off.
@@ -508,4 +510,44 @@ const before = JSON.parse(fs.readFileSync(path.join(process.env.MINDSTONE_AGENT_
 const on = core.resolveTurnMindStoneSkills(skills).skills.map((s) => s.id);
 if (JSON.stringify(on) !== JSON.stringify(before.on) || core.readSkillDefaultsPolicy(skills).builtinsOnBefore.length !== 13) { console.error("FAIL U a second start changed what is on: " + JSON.stringify(on)); process.exit(1); }' || fail "U a second start"
 stop_gateway
+# --- T. Terminal turns carry skills in full and record it (the same full-form marker as the gateway's), so the Skills
+# page counts the next 30 days as unknown: `mindstone chat` (core chat, as the TUI and App Engine use it) and the Pi
+# adapter, each in the skills folder it read its skills from.
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP}/terminal"
+export PI_CODING_AGENT_DIR="${MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent"
+mkdir -p "${MINDSTONE_AGENT_RUNTIME_DIR}"
+./scripts/init-runtime.sh >"${TEMP}/init-terminal.log"
+node --input-type=module <<'JS' || fail "T setting up the terminal runtime"
+import fs from "node:fs";
+import * as core from "./packages/mindstone-core/dist/index.js";
+const p = core.runtimePathsFromEnv();
+const configPath = core.resolveConfigPath(process.env, p);
+const c = JSON.parse(fs.readFileSync(configPath, "utf8"));
+c.routing = { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/mock", mock: { responsePrefix: "terminal-smoke" } };
+fs.writeFileSync(configPath, JSON.stringify(c, null, 2));
+const skills = core.skillsDirFromConfig(c, p);
+const qa = core.builtinMindStoneSkills().find((s) => s.artifact.id === "qa");
+core.writeInstalledMindStoneSkill(skills, qa.artifact, qa.skillMarkdown ?? "");
+JS
+SKILLS_T="$(node --input-type=module -e 'import * as core from "./packages/mindstone-core/dist/index.js"; const p = core.runtimePathsFromEnv(); console.log(core.skillsDirFromConfig(core.loadMindStoneConfig(core.resolveConfigPath(process.env, p)).config, p));')"
+[[ ! -e "${SKILLS_T}/.usage/full-form.json" ]] || fail "T control: a marker before any turn"
+./scripts/mindstone chat --once "hello from the terminal" --json >"${TEMP}/terminal-chat.json" 2>"${TEMP}/terminal-chat.err" < /dev/null || { cat "${TEMP}/terminal-chat.err" >&2; fail "T the terminal chat turn failed"; }
+[[ -f "${SKILLS_T}/.usage/full-form.json" ]] || fail "T a terminal chat turn with skills in full didn't record it"
+FIRST="$(cat "${SKILLS_T}/.usage/full-form.json")"
+./scripts/mindstone chat --once "and again" --json >/dev/null 2>&1 < /dev/null || fail "T the second terminal turn failed"
+[[ "$(cat "${SKILLS_T}/.usage/full-form.json")" == "${FIRST}" ]] || fail "T a second turn within the hour rewrote the marker"
+grep -q "couldn't record" "${TEMP}/terminal-chat.err" && fail "T a recorded turn warned"
+# The Pi adapter, in a skills folder of its own.
+rm -f "${SKILLS_T}/.usage/full-form.json"
+PROJECT_ROOT="${PROJECT_ROOT}" node --input-type=module -e '
+const adapter = await import(process.env.PROJECT_ROOT + "/packages/mindstone-pi-adapter/dist/index.js");
+const { details } = adapter.buildPiAdapterSkillsContext();
+if (details.mode !== "full" || details.inPrompt < 1) { console.error("control: the adapter should carry qa in full: " + JSON.stringify(details)); process.exit(1); }' || fail "T the Pi adapter"
+[[ -f "${SKILLS_T}/.usage/full-form.json" ]] || fail "T a Pi adapter turn with skills in full didn't record it"
+# No skill in the prompt, nothing to record.
+rm -rf "${SKILLS_T}/qa" "${SKILLS_T}/.usage/full-form.json"
+./scripts/mindstone chat --once "no skills now" --json >/dev/null 2>&1 < /dev/null || fail "T the turn with no skills failed"
+[[ ! -e "${SKILLS_T}/.usage/full-form.json" ]] || fail "T a turn with no skills in its prompt recorded a marker"
+echo "terminal ok"
+
 echo "PASS: only qa is on by default, the other built-ins are off and listed with how to turn them on, skill_describe and skill_load say so, and an upgrade keeps every skill as it was"

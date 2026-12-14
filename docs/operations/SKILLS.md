@@ -283,12 +283,32 @@ So an Admin can later turn off the built-ins no one uses, the gateway records wh
   now if it is missing, can't be read, or is in the future, which can only shorten the record).
 - `loaded-<id>.json`: the last time `skill_load` loaded that skill on a gateway turn, written at most once an
   hour. A refused load is not a use. Nothing about who loaded it, in which conversation, or how often is kept.
-- `full-form.json`: the last time a gateway turn carried skills in full (the install's own setting, see "How
-  skills reach the prompt"). On such a turn nothing is loaded, so nothing can be counted. Terminal chats
-  (`mindstone chat`, the TUI, the Pi adapter) always carry skills in full and are not recorded.
+- `full-form.json`: the last time a turn carried skills in full, written at most once an hour. On such a turn
+  nothing is loaded, so nothing can be counted. Two kinds of turn write it: a gateway turn on an install set up
+  that way (see "How skills reach the prompt"), and every terminal turn (`mindstone chat`, the TUI, App Engine from
+  the CLI, and the Pi adapter), which always carries skills in full.
+
+**What counts as used, and what is unknown.** A skill is used when `skill_load` loaded it in the last 30 days, or
+when a persona the config can make answer, or a workflow, lists it. Nothing else counts, and nothing is ever
+counted as unused for want of a record. Usage is **unknown**, and no skill is suggested as unused, until recording
+has run 30 days, and for 30 days after any turn that carried skills in full (gateway or terminal). It is also
+unknown while a usage record can't be read or the gateway failed to write one, and while a persona, a workflow or
+the admin audit log can't be read.
+
+**Where a terminal turn's marker goes.** Into the skills directory the turn read its skills from, the one its config
+names, so a terminal turn always marks the skills it could have used:
+
+- **Covered:** a native install, where the CLI and the gateway share one data folder; the Docker stack with the CLI
+  run inside the gateway's container (`docker compose exec gateway ./scripts/mindstone chat`), which reads the stack's
+  volume; and a CLI on the host whose config points `skills.dir` at the stack's skills folder.
+- **Not affected:** a CLI on the host with its own data folder reads its own skills folder, not the stack's, so its
+  turns can't use the stack's skills and its marker lands in its own folder.
+- **Not covered:** a terminal that reads a skills folder it can't write to (a host user without write access to the
+  stack's folder). Its turns use those skills but leave no marker; the CLI says so once, on stderr, and the
+  gateway can't see it. The Admin still chooses what to turn off, and each skill is one click back on.
 
 No record goes back before this release: the usage ledger keeps only the tool's name, not which skill it
-loaded, and session transcripts are people's conversations, so neither is read for it. A failed write is
+loaded, and session transcripts are people's conversations, so neither is read for it. A failed gateway write is
 remembered by the gateway, so a skill is never counted as unused for want of a record.
 
 ## Turning built-ins back to the default (upgraded installs)
