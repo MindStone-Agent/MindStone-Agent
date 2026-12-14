@@ -7,7 +7,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
-import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
@@ -342,6 +342,8 @@ type PiAgentSession = {
   prompt(text: string, options?: Record<string, unknown>): Promise<void>;
   compact?(customInstructions?: string): Promise<unknown>;
   abort?(): Promise<void>;
+  /** Cancels the wait before Pi's next automatic retry of a failed model call. */
+  abortRetry?(): void;
   subscribe?(listener: (event: PiAgentEvent) => void): () => void;
   dispose(): void;
   messages?: PiAgentMessage[];
@@ -1676,6 +1678,18 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const usageClock = { roundStartedAt: Date.now(), knownTools: new Set(((session as { getAllTools?(): PiToolInfoLike[] }).getAllTools?.() ?? []).map((tool) => tool.name)) };
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        // A provider quota refusal is never retried (#582): the account is out of quota, so every retry is refused the
+        // same way, and the sender waits for nothing. Pi retries a failed model call by itself, and 429 is one of the
+        // statuses it retries, so the wait before its next attempt is cancelled here.
+        //
+        // It is cancelled one microtask later, not now: Pi emits `auto_retry_start` BEFORE it creates the controller
+        // that wait is aborted with, so `abortRetry()` in this listener would find no wait to cancel (see
+        // vendor/pi/packages/coding-agent/src/core/agent-session.ts, `_prepareRetry`: `_emit({ type:
+        // "auto_retry_start", ... })`, then `this._retryAbortController = new AbortController()`). One microtask later
+        // that controller exists and the sleep is aborted, so the turn ends on the refusal it already had.
+        if (event.type === "auto_retry_start" && typeof event.errorMessage === "string" && providerQuotaKind(event.errorMessage) !== undefined) {
+          queueMicrotask(() => { session.abortRetry?.(); });
+        }
         // The usage ledger (#323): each model call the session makes (a reply, a tool round, a compaction).
         recordPiSessionUsageEvent(event, model, usageClock);
         // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call
@@ -1733,6 +1747,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // Turns were taken back for this one. It stands only if it was answered: a reply with no text
         // (the model call failed) leaves the client holding the old reply, so the session goes back to it.
         if (text.trim()) rewind.settle();
+        const lastCallError = piSessionFinalModelError(capture);
         return {
           role: "assistant",
           text,
@@ -1754,6 +1769,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
               // it is not a finished answer. Said on the result once, so a JSON answer and a streamed one
               // can't disagree about the same turn.
               lastCallBrokeOff: piSessionLastCallBrokeOff(capture),
+              // What the provider said when it broke off, for a turn that wrote text before it: the gateway
+              // reads a refusal out of it (#582) and answers that, instead of handing the text back as a
+              // finished reply. The same text the failure is stored with, never shown as it is.
+              ...(lastCallError !== undefined ? { lastCallError } : {}),
             },
           },
         };

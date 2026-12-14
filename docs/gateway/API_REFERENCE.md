@@ -258,6 +258,47 @@ The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `ga
 
 `mindstone doctor` reports `routing.mode` as a failure, `No model configured`, with the same fix. The admin status (`GET /admin/status`) counts the provider step as not done by the same rule, including for a hand-edited `routing.mode` that is not a routing mode. A `pi` or `pi-session` install with no model or credentials is not "not set up" by this rule: it still gets a provider error, and the doctor warns `routing.model`.
 
+### Provider quota refusals (#582)
+
+A provider can refuse a model call because the account behind it is out of usage quota: Ollama Cloud answers a `429` once the plan's week or session is spent, and the OpenAI API answers one with its `insufficient_quota` code. The gateway recognizes that refusal and answers it as its own thing, on every surface: `429` with code `provider_quota` and a text written for the asker. It is never retried, and it is not a routing failure.
+
+**What is recognized.** Only a `429`, and only from a field where the provider gives one:
+
+| Provider shape | Read from | Limit |
+| --- | --- | --- |
+| OpenAI API | `error.code` exactly `insufficient_quota` | unknown |
+| Ollama Cloud, captured 2026-12-13 | the answer's message saying `reached your weekly usage limit` | weekly |
+| Ollama Cloud, captured 2026-12-13 | the answer's message saying `reached your session usage limit` | session |
+
+Ollama Cloud's answer carries no code and no type, so its two phrases are the one shape matched by its words, word for word; the table is one list in `packages/mindstone-core/src/routing/provider-quota.ts`, each row with where it came from. A `429` of any other shape, and a body of one of these shapes on another status (a `400`, a `500`), is the failed model call it always was: it is retried as before and answered as `model_call_failed` (#147, #551). Nothing of the provider's answer is kept: not its account, not its message, not its URL, not its key.
+
+The text depends on who is asking, and is the same on every surface:
+
+| Asker | Text |
+| --- | --- |
+| The Admin: a forwarded role of `admin`, or a direct caller with no role header | `The model provider <provider> refused <model>: the account is out of quota (<weekly or session> limit). Add credits, wait for the limit to reset, or switch to another model or account.` The parenthesis is left out when the limit is unknown. |
+| Anyone else: any other forwarded role, a connector sender who is not the Admin, an app-, tenant- or user-scoped run | `The AI service for this agent is over its usage limit right now. Try again later, or ask your Admin.` |
+
+| Entry point | Answer |
+| --- | --- |
+| `POST /v1/chat/completions`, a request that forwards a role (the Console's chat) | `200`, with the text as the assistant's reply (`choices[0].message.content`, or the streamed content), by the rule [Setup incomplete](#setup-incomplete-561) follows: the Console shows every non-2xx model answer as "The model provider could not complete this request (status N)". The turn stored a `provider_quota` event, never a reply. |
+| `POST /v1/chat/completions`, any other caller | `429`, OpenAI-style `error` with `type` and `code` `provider_quota` and `message` the text. |
+| `POST /v1/chat/completions` with `stream: true`, nothing sent yet | The same `429`, since the stream's headers go out with its first byte and none has. |
+| `POST /v1/chat/completions` with `stream: true`, after part of the reply was sent (the refused call is a later round, after a tool result, say) | `200` and a stream that keeps what was sent and ends with an SSE error event carrying the same `code` and text, then `[DONE]` (below). |
+| `POST /v1/responses` | `429`, with the same OpenAI-style `error`. |
+| RPC `chat.send` (HTTP `/rpc`, and the WebSocket) | HTTP `429`, `{ ok: false, error: { code: "provider_quota", message }, persisted: true, entries }` (the message and the turn's event); the WebSocket frame has the same body. |
+| `POST /chat/send` | `429`, `{ ok: false, code: "provider_quota", error, persisted: true, userEntry, entry }`; the body also carries the refusal itself, `providerQuota: { provider, model, kind }`, as the Admin's answer may. |
+| `POST /agents/<id>/runs` | `429`, the same body for the Admin. A scoped run (`appId`, `tenantId` or `userId`) is told nothing about the provider, the model or the limit: its answer leaves out the turn's `entry` and the refusal's own `providerQuota` fields, as a failed model call's answer already leaves out the failure's text and `reason`. |
+| A connector message (Teams, Telegram, Slack, Discord, Synapse, email) | The text, posted in the conversation to the sender, as a reply: the Admin's direct message gets the first text, anyone else the second. It is posted like any other reply, so a connector whose sends wait for approval (`approval_required`, the email default) holds it as a draft. |
+
+**A refusal in the middle of a turn keeps what was sent.** When the refused model call is a later round of a turn that had already written text, a streamed answer keeps the text it sent and ends with `data: {"error":{"message":<text>,"type":"provider_quota","code":"provider_quota"}}`, then `data: [DONE]`, and no stop chunk: a client reads it as a refusal, not as the reply it saw begin. The text sent before it stays with the client and is stored nowhere: the transcript holds the turn's `provider_quota` event and no reply, because the model never finished one. Without `stream` the answer is the `429` above.
+
+Every answer in the table is also one line in the gateway's log, so the log shows that a turn was refused this way:
+`[mindstone] provider_quota: a <surface> turn was refused by provider <provider> for model <model> (<weekly or session> limit)`
+The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>`, and each refused turn is exactly one line. The line never names the user, the sender, the session, the message or anything the provider wrote: only the surface, the provider, the model and which limit it was (`(quota)` when the shape doesn't say). The refusal is not recorded for `mindstone doctor` or `GET /admin/status` in this change (#601).
+
+The answer carries no `Retry-After`: the provider's own is not passed on, and the text says what a person can do instead.
+
 ## Core endpoints
 
 ### `GET /health`
@@ -370,6 +411,7 @@ Behavior:
 - A turn whose last model call failed after it had written something answers with the text it had written and `cutOff: true` beside the run's result (#551): the reply stops where the turn did, and the result is still the answer this route gave it. The flag rides on that result, so an `/agents/<id>/runs` answer and RPC `chat.send` (over `/rpc` or `/ws`), which answer with it, carry it too. A turn that failed before writing anything is the other shape: an error status with `code: "model_call_failed"` (and `reason: "no_text"` when the model finished without text), as before (#147).
 - A turn that failed before writing anything is the other shape on that route too: an `/agents/<id>/runs` answer is an error status (`500`) with `ok: false` and `code: "model_call_failed"` (and `reason: "no_text"` for a model that finished without text), never with `cutOff`, as before (#147).
 - With no model or routing set up, records a `setup_incomplete` event and returns `503` with `code: "setup_incomplete"`, `error` the setup text and `persisted: true` (see [Setup incomplete](#setup-incomplete-561)).
+- A provider's quota refusal is answered `429` with `code: "provider_quota"`, `error` the text written for the asker and `persisted: true`, and the turn records a `provider_quota` event instead of a reply (#582, see [Provider quota refusals](#provider-quota-refusals-582)).
 
 Example:
 
@@ -521,6 +563,7 @@ Behavior:
 - Persists the new turn (and any kept client system prompt) to the canonical transcript.
 - In routed modes, returns a non-streaming `chat.completion` response and includes a `mindstone` metadata object.
 - With no model or routing set up, returns `503` with error `type` and `code` `setup_incomplete`, `x-should-retry: false`, `mindstone.persisted: true` and transcript entries (see [Setup incomplete](#setup-incomplete-561)).
+- A provider's quota refusal returns `429` with error `type` and `code` `provider_quota` (#582, see [Provider quota refusals](#provider-quota-refusals-582)); with `stream: true` and nothing sent yet it is the same `429`, and with part of the reply already sent the stream ends with an SSE `error` event carrying the same code and text.
 - With `stream: true`, the routed answer is sent as server-sent events in the OpenAI chunk format: content chunks, a stop chunk, then `[DONE]` (#209).
   - In `pi-session` routing the text goes out as the model writes it. In the other routed modes it goes out as one content chunk when the answer is ready.
   - Text the model writes before a tool call is sent too, and it stays in the reply: the stored reply of a streamed turn is every part the model wrote, each trimmed, with an empty line between. Without `stream` the stored reply is the last part with text, as before.
@@ -598,6 +641,7 @@ Behavior:
 - In routed modes, returns a non-streaming OpenResponses-style `response` object with `output` and `output_text`.
 - A turn whose last model call failed is `status: "incomplete"`, with `incomplete_details: { "reason": "error" }` and `mindstone.cutOff: { "reason": "model_call_failed" }`, as on `/v1/chat/completions` (#551). A turn that finished is `status: "completed"` with no `cutOff`. `error` is not a reason OpenResponses defines, as `finish_reason: "error"` is not an OpenAI finish reason: a client that validates responses strictly (the Python SDK's strict mode among them) raises on an incomplete response it cannot map, and one that would rather render it reads `output_text` and `mindstone.cutOff`.
 - With no model or routing set up, returns `503` with error `type` and `code` `setup_incomplete`, `x-should-retry: false`, `mindstone.persisted: true` and transcript entries (see [Setup incomplete](#setup-incomplete-561)).
+- A provider's quota refusal returns `429` with error `type` and `code` `provider_quota` and `message` the text written for the asker (#582, see [Provider quota refusals](#provider-quota-refusals-582)).
 - Streaming, tool-calling parity, and full OpenResponses API parity are not implemented yet.
 
 Example:
