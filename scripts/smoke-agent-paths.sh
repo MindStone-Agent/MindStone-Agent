@@ -66,6 +66,10 @@ if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null
 DATA="${TEMP_RUNTIME}/mindstone"
 CONFIG="${DATA}/config.json"
 export DATA CONFIG UNIT_DIR PROJECT_ROOT
+# A test Console key pair, made in this run (#394): with multiUser on the gateway enforces signed identity, so G3 and
+# G4 give the gateway its public key and sign the owner's turns as the Console does (scripts/lib/sign-identity.mjs).
+AGENT_PATHS_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
+export AGENT_PATHS_IDENTITY_KEYS
 
 # --- U1 (P1). The default store, byte for byte ---
 npx tsx -e '
@@ -632,6 +636,8 @@ c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": True, "implicitLearning": {"enabled": True}}
 c["memory"].pop("embeddingProvider", None)
 c["multiUser"] = {"enabled": True}
+# The Console's public key (#394): the owner's turns below are signed with the matching test key.
+c.setdefault("gateway", {})["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["AGENT_PATHS_IDENTITY_KEYS"])["publicKey"]]}
 json.dump(c, open(p, "w"), indent=2)
 PY
 if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fail G3 "ua-abc1 is not listed"; fi
@@ -645,7 +651,10 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { signedHeaders } from "./scripts/lib/sign-identity.mjs";
 const F = (what) => { console.error(`FAIL G3: ${what}`); process.exit(1); };
+// The owner's identity headers, signed as the Console signs a chat turn (#394): the chat scope, bound to the model.
+const owner = (conversationId, model) => signedHeaders({ privateKey: JSON.parse(process.env.AGENT_PATHS_IDENTITY_KEYS).privateKey, scope: "chat", model, headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": conversationId } });
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const D = process.env.DATA;
 const R = join(D, "agents", "ua-abc1");
@@ -661,7 +670,7 @@ await sleep(1500);
 const before = snapshot();
 const res = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-1" },
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", ...owner("ua-conv-1", "mindstone/ua-abc1") },
   body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
 });
 const raw = await res.text();
@@ -703,7 +712,7 @@ await sleep(2000);
 // A second User agent turn whose reply proposes a memory write: the proposal event is in the User store.
 const res2 = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-2" },
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", ...owner("ua-conv-2", "mindstone/ua-abc1") },
   body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
 });
 if (res2.status !== 200) F(`the proposing User agent turn: ${res2.status} ${(await res2.text()).slice(0, 300)}`);
@@ -741,7 +750,9 @@ gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
 DEFAULT_BEFORE="$(transcripts)"
-post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -d "$2" "${BASE}$1"; }
+# The owner's turn, signed as the Console signs a chat turn (#394): the chat scope, bound to the model the body names.
+owner_signature() { node --input-type=module -e 'import { signIdentity } from "./scripts/lib/sign-identity.mjs"; console.log(signIdentity({ privateKey: JSON.parse(process.env.AGENT_PATHS_IDENTITY_KEYS).privateKey, scope: "chat", model: process.argv[1], headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "pw-conv" } }));' "$1"; }
+post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -H "x-mindstone-identity-signature: $(owner_signature mindstone/ua-abc1)" -d "$2" "${BASE}$1"; }
 # The owner's Console turn (#561): an unconfigured install answers it in the chat, with the User setup line.
 [[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 200 ]] || fail G4 "the owner's not-routed Console turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 BODY_FILE="${LOG_DIR}/body" node -e '
