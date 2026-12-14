@@ -119,14 +119,24 @@ ROLLBACK_ENV_TEXT=""
 ROLLBACK_FILES_DIR=""
 ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
 rollback_refused_build() {
-  local name id
+  local name id now images_failed=""
   ROLLBACK_ARMED=""
+  # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it should
+  # name may be gone). One that isn't back is named, and the stack isn't called as it was.
   while read -r name id; do
     [[ -n "${name}" ]] || continue
     if [[ -n "${id}" ]]; then
-      docker tag "${id}" "${name}" >/dev/null 2>&1 || printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be put back to ${id}: tag it back before the next docker compose up." >&2
+      docker tag "${id}" "${name}" >/dev/null 2>&1 </dev/null || true
     else
-      docker image rm "${name}" >/dev/null 2>&1 || true
+      docker image rm "${name}" >/dev/null 2>&1 </dev/null || true
+    fi
+    now="$(docker image inspect -f '{{.Id}}' "${name}" 2>/dev/null </dev/null || true)"
+    [[ "${now}" != "${id}" ]] || continue
+    images_failed+=" ${name}"
+    if [[ -n "${id}" ]]; then
+      printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be put back to ${id}: tag it back before the next docker compose up." >&2
+    else
+      printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be taken off (it wasn't there before this run): remove it before the next docker compose up." >&2
     fi
   done <<<"${ROLLBACK_IMAGES}"
   # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old one or
@@ -151,9 +161,18 @@ rollback_refused_build() {
     printf '\033[31m[MindStone install error]\033[0m %s\n' "Nothing was stopped or started, but${failed} couldn't be put back: the copies from before this run are in ${ROLLBACK_FILES_DIR:-(none)}. Copy them into ${INSTALL_DIR:-the install folder} before the next docker compose up or Console restart." >&2
     # Kept: on_exit_rollback removes the folder only while this names it.
     ROLLBACK_FILES_DIR=""
-  else
+  elif [[ -z "${images_failed}" ]]; then
     printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
   fi
+}
+# A service's own image in `docker compose config --format json` on stdin (indented two spaces a level, as Compose
+# prints it): its image:, or nothing when it names none. Read only inside that service's block of services.
+service_image() {
+  awk -v want="    \"$1\": {" '
+    !in_s { if ($0 == "  \"services\": {") in_s = 1; next }
+    !in_v { if ($0 ~ /^  [}]/) exit; if ($0 == want) in_v = 1; next }
+    /^    [}]/ { exit }
+    /^      "image": "/ { sub(/^      "image": "/, ""); sub(/",?$/, ""); print; exit }'
 }
 # Armed means the build has started and the stack hasn't: however the run ends (a crash under set -e or set -u, an
 # interrupt, a kill), the rollback runs. Decided by ROLLBACK_ARMED, never by $?: bash 3.2 gives an EXIT trap status 0
@@ -1402,12 +1421,19 @@ MSG
   # Build and start
   log "Building and starting the stack. The first build takes several minutes..."
   # The stack's images before the build (#394): every service the build builds, so a refusal, a failed build or an
-  # interrupt puts them back (rollback_refused_build). Compose's own name when it names none.
-  local service image_name
+  # interrupt puts them back (rollback_refused_build). Each service's own image: its image: in the resolved config
+  # (compose.override.yml's included), else Compose's own name, <project>-<service>. Never a line of `config --images`
+  # for it, which lists the service's dependencies too, in no set order; that list only cross-checks the name.
+  local service image_name config_json listed
+  config_json="$(dc config --format json 2>/dev/null)" || config_json=""
   ROLLBACK_IMAGES=""
   for service in gateway sandbox egress console; do
-    image_name="$(dc config --images "${service}" 2>/dev/null | head -n 1)" || image_name=""
+    image_name="$(service_image "${service}" <<<"${config_json}")"
     [[ -n "${image_name}" ]] || image_name="${COMPOSE_PROJECT_NAME}-${service}"
+    listed="$(dc config --images "${service}" 2>/dev/null)" || listed=""
+    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then
+      warn "docker compose config --images doesn't list ${image_name} for the ${service} service: if this run stops before the stack starts, the ${service} image may not be put back."
+    fi
     ROLLBACK_IMAGES+="${image_name} $(docker image inspect -f '{{.Id}}' "${image_name}" 2>/dev/null || true)"$'\n'
   done
   ROLLBACK_ARMED=1

@@ -35,6 +35,11 @@
 #   T2  no EXIT trap (a crash after the build isn't put back)    T3  an interrupt (status 130) not put back
 #   S1  only the gateway and Console images recorded (sandbox and egress left as built)
 #   S2  a service Compose names no image for left out           F1  compose.yml and librechat.yaml not put back
+#   RB4 the first line of `config --images` taken as the service's image (the Console's dependencies come first)
+#   RB5 the image: read past the end of the service's block   RB6 the service's image: (compose.override.yml) ignored
+#   RB7 the tags not read back after the rollback (as they were said anyway)
+#   RB8 a tag judged by docker tag's exit code, not read back  RB9 a tag the build added not checked after its rm
+#   XC1 no cross-check of the chosen name against `config --images` (a reader that finds nothing says nothing)
 #   R6  NO_SIGNER matched anywhere in a line                     X7  a gateway check that can't run taken as a verifier
 #   X13 .env not put back when it was empty before the run
 #   C1  the copy-back written in place (a failure leaves part of a file)
@@ -228,7 +233,7 @@ installer_mutant G2 verifier '  elif [[ "${gateway_built}" != "yes" ]]; then
 installer_mutant G3 verifier '  if [[ "${gateway_built}" == "yes" ]]; then
     derived=' '  if [[ "${gateway_verifies}" == "yes" ]]; then
     derived='
-installer_mutant RB1 rollback '      docker tag "${id}" "${name}" >/dev/null 2>&1 ||' '      : "${id}" "${name}" ||'
+installer_mutant RB1 rollback '      docker tag "${id}" "${name}" >/dev/null 2>&1 </dev/null || true' '      : "${id}" "${name}" || true'
 entrypoint_mutant N1 entry '  const entries = consoleKeysVar === "" ? [] : consoleKeysVar.split(",").map((entry) => entry.trim());' '  const entries = consoleKeysVar.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");'
 entrypoint_mutant E1 entry '    return raw.length === 32 && raw.toString("base64") === match[1];' '    return raw.length === 32;'
 installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
@@ -264,6 +269,14 @@ installer_mutant T3 stop '  if [[ -n "${ROLLBACK_ARMED:-}" ]]; then
 '
 installer_mutant S1 rollback '  for service in gateway sandbox egress console; do' '  for service in gateway console; do'
 installer_mutant S2 stop '    [[ -n "${image_name}" ]] || image_name="${COMPOSE_PROJECT_NAME}-${service}"' '    [[ -n "${image_name}" ]] || continue'
+installer_mutant RB4 rollback '    image_name="$(service_image "${service}" <<<"${config_json}")"' '    image_name="$(dc config --images "${service}" 2>/dev/null | head -n 1)" || image_name=""'
+installer_mutant RB5 rollback '    /^    [}]/ { exit }
+' ''
+installer_mutant RB6 rollback '    image_name="$(service_image "${service}" <<<"${config_json}")"' '    image_name=""'
+installer_mutant RB7 retag '    [[ "${now}" != "${id}" ]] || continue' '    continue'
+installer_mutant RB8 retag '    now="$(docker image inspect -f '"'"'{{.Id}}'"'"' "${name}" 2>/dev/null </dev/null || true)"' '    if [[ -n "${id}" ]]; then docker tag "${id}" "${name}" >/dev/null 2>&1 </dev/null && now="${id}" || now=""; else now=""; fi'
+installer_mutant RB9 retag '    [[ "${now}" != "${id}" ]] || continue' '    [[ -n "${id}" && "${now}" != "${id}" ]] || continue'
+installer_mutant XC1 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then' '    if false; then'
 installer_mutant F1 stop '  if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then' '  if false; then'
 installer_mutant R6 stop '    elif grep -qx "NO_SIGNER" <<<"${derived}"; then' '    elif grep -q "NO_SIGNER" <<<"${derived}"; then'
 installer_mutant X7 unchecked '  else gateway_built=unchecked
@@ -285,7 +298,7 @@ doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.joi
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=53
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=60
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
