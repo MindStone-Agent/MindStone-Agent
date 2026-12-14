@@ -233,12 +233,14 @@ function installLayoutExists(skillsDir: string, personasDir?: string): boolean {
 const SEEDING_REASONS = new Set(["default_skill", "default_persona", "default_skill_off"]);
 
 /**
- * The ids the admin audit log records as installed (`skill_installed` lines only). Undefined when the log can't serve
- * as evidence for this install: missing, unreadable, or holding no seeding line (deleted, emptied or rotated since
- * 0.3.x seeded this folder). Only asked for a folder with its own defaults-seeded.json, which 0.3.1 to 0.3.11 never
- * wrote without auditing the seeding.
+ * What the admin audit log says about installs here (`skill_installed` lines only): the ids it records as installed,
+ * whatever the reason, and whether it holds a seeding line (reason default_skill, default_persona or
+ * default_skill_off). A log with no seeding line (deleted, emptied or rotated since 0.3.x seeded this folder) can't
+ * show what is absent, but the install lines it holds still count. Undefined when the log can't be read (missing
+ * included). Only asked for a folder with its own defaults-seeded.json, which 0.3.1 to 0.3.11 never wrote without
+ * auditing the seeding.
  */
-function auditInstalledSkills(dataDir: string): Set<string> | undefined {
+function auditInstalledSkills(dataDir: string): { installed: Set<string>; seeding: boolean } | undefined {
   let text: string;
   try {
     text = readFileSync(join(dataDir, "admin", "audit.jsonl"), "utf8");
@@ -259,7 +261,7 @@ function auditInstalledSkills(dataDir: string): Set<string> | undefined {
       // A line cut short: the rest still count.
     }
   }
-  return seedingLines > 0 ? ids : undefined;
+  return { installed: ids, seeding: seedingLines > 0 };
 }
 
 /** The skills the seeded built-in personas list (the personas folder's defaults-seeded.json, their shipped lists). */
@@ -289,8 +291,9 @@ function seededPersonaSkills(personasDir: string | undefined): Set<string> {
  * 2. this folder has its own defaults-seeded.json (earlier seeding ran against it) and the admin audit log records it
  *    installed (`skill_installed`: 0.3.1 to 0.3.11 wrote `reason: "default_skill"` and `"default_persona"`, and the
  *    admin API and the CLI write the same action);
- * 3. when the audit log is missing, unreadable, or holds no seeding line: this folder has its own
- *    defaults-seeded.json and a seeded built-in persona lists it.
+ * 3. as well, when the audit log is missing, unreadable, or holds no seeding line: this folder has its own
+ *    defaults-seeded.json and a seeded built-in persona lists it. The personas' lists are added to the log's install
+ *    lines, never put in their place.
  * A folder without its own defaults-seeded.json was never seeded (a release before 0.3.1, or a new folder the config
  * points at): nothing in it counts as removed, as 0.3.11 would have seen it. Combine with the audit log's uninstalls
  * as `uninstalledBefore`.
@@ -303,9 +306,12 @@ export function builtinRemovedBefore462(skillsDir: string, options: { personasDi
   const ownSeeded = existsSync(seededFile(skillsDir));
   if (!ownSeeded) return () => false;
   const listed = new Set(readSeededDefaultSkills(skillsDir));
-  const audited = options.dataDir ? auditInstalledSkills(options.dataDir) : new Set<string>();
-  const byPersona = audited === undefined ? seededPersonaSkills(options.personasDir) : new Set<string>();
-  return (id) => PRE_462_DEFAULT_SKILL_IDS.includes(id) && (listed.has(id) || (audited !== undefined ? audited.has(id) : byPersona.has(id)));
+  // With no data dir there is no audit evidence and no fallback.
+  const audit = options.dataDir ? auditInstalledSkills(options.dataDir) : { installed: new Set<string>(), seeding: true };
+  // A log that is missing, unreadable or holds no seeding line can't show what is absent: the seeded personas' lists
+  // are added to whatever install lines it holds.
+  const byPersona = audit === undefined || !audit.seeding ? seededPersonaSkills(options.personasDir) : new Set<string>();
+  return (id) => PRE_462_DEFAULT_SKILL_IDS.includes(id) && (listed.has(id) || audit?.installed.has(id) === true || byPersona.has(id));
 }
 
 /**
