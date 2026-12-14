@@ -15,6 +15,7 @@ import {
   type MindStoneConfig,
 } from "@mindstone-agent/core";
 import { connectorEndpoint } from "./endpoints.js";
+import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
 
 /**
  * Email connector MVP (issue #21), Gmail-first on the #16 framework via a
@@ -320,7 +321,7 @@ export class GmailProvider implements MailProvider {
     });
     const payload = (await response.json().catch(() => undefined)) as { access_token?: string; expires_in?: number; error?: string } | undefined;
     if (!response.ok || !payload?.access_token) {
-      throw new Error(`Gmail token exchange failed: HTTP ${response.status}${payload?.error ? ` — ${payload.error}` : ""}`);
+      throw new ConnectorHttpError(response.status, `Gmail token exchange failed: HTTP ${response.status}${payload?.error ? ` — ${payload.error}` : ""}`);
     }
     this.#accessToken = payload.access_token;
     this.#accessTokenExpiresAt = Date.now() + (payload.expires_in ?? 3600) * 1000;
@@ -344,7 +345,7 @@ export class GmailProvider implements MailProvider {
     const payload = (await response.json().catch(() => undefined)) as T | { error?: { message?: string } } | undefined;
     if (!response.ok) {
       const detail = (payload as { error?: { message?: string } } | undefined)?.error?.message;
-      throw new Error(`Gmail ${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` — ${detail}` : ""}`);
+      throw new ConnectorHttpError(response.status, `Gmail ${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` — ${detail}` : ""}`);
     }
     return payload as T;
   }
@@ -391,7 +392,7 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
   });
   const resolved = ref ? resolveConnectorCredential(ref) : undefined;
   if (!resolved?.present) {
-    throw new Error(`email ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present ? `: ${resolved.error}` : ""}`);
+    throw new ConnectorConfigError(`email ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present ? `: ${resolved.error}` : ""}`);
   }
   // The client id is not a secret; the client secret is.
   if (envKey === "clientSecretEnv") ctx.registerSecret?.(resolved.value);
@@ -399,7 +400,7 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
 }
 
 export function gmailProviderFromContext(ctx: ConnectorContext): GmailProvider {
-  if (!ctx.credential) throw new Error("email refresh token is not resolved (configure tokenEnv or tokenFile)");
+  if (!ctx.credential) throw new ConnectorConfigError("email refresh token is not resolved (configure tokenEnv or tokenFile)");
   // The access token goes to apiBaseUrl and the client secret and refresh token to tokenUrl, so each may only be
   // Google's own (connectors/endpoints.ts).
   const apiBaseUrl = connectorEndpoint("email", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "email").replace(/\/+$/, "");

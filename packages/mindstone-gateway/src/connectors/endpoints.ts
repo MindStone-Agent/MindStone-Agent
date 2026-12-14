@@ -12,6 +12,8 @@
  * admin write may give its token file); connectors/teams.ts adds its own checks on the values.
  */
 
+import { ConnectorConfigError } from "./start-retry.js";
+
 export const CONNECTOR_STUB_ENV = "MINDSTONE_CONNECTOR_ALLOW_STUB";
 
 function stubAllowed(): boolean {
@@ -143,7 +145,7 @@ export function connectorEndpoint(connectorId: string, field: string, value: unk
   if (fallback === undefined) throw new Error(`${label}: no endpoint rule for ${connectorId}.${field}`);
   const configured = typeof value === "string" && value.trim() ? value.trim() : undefined;
   const problem = connectorEndpointProblem(connectorId, field, configured);
-  if (problem) throw new Error(`${label} ${field} may only be ${fallback} (another host only through ${CONNECTOR_EXTRA_HOSTS_ENV}, and a loopback stand-in only with ${CONNECTOR_STUB_ENV}=1, both in the gateway's environment)`);
+  if (problem) throw new ConnectorConfigError(`${label} ${field} may only be ${fallback} (another host only through ${CONNECTOR_EXTRA_HOSTS_ENV}, and a loopback stand-in only with ${CONNECTOR_STUB_ENV}=1, both in the gateway's environment)`);
   return configured ?? fallback;
 }
 
