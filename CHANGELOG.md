@@ -6,7 +6,21 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.11-beta] - 2026-12-14
+
+Tested with **MindStone Console 0.2.8-beta**.
+
+### What's new for you
+- **The Console now signs who each request is for, and MindStone checks it.** The Console signs the user and role it passes to MindStone with a key only the Console holds, and MindStone refuses a request that names a user without a valid signature. Once this is on, someone who has only the service token can no longer act as one of your Users or as an Admin. The stack installer sets this up for you when the Console it installs signs, as MindStone Console 0.2.8-beta does. After that, the admin API answers only the Console: use the Console, or the `mindstone` command on the gateway host.
+- **Skills can bring their own files.** A skill can now carry reference documents, scripts and small data files, and the agent reads them, read-only, in its sandbox. On the Console's Skills page, upload the skill's folder or a zip, check the list of files, then install. For now the files reach only the install's own agent sandbox, not Users' agents.
+- **An install that isn't set up yet says so.** Before a model was set up, every chat in the Console failed with "The model provider could not complete this request (status 501)". Now an Admin is told to open MindStone settings in the Console and choose Set up MindStone, and anyone else is told to ask their Admin. Teams, Telegram, Slack, Discord and email answer with the same line instead of staying silent.
+- **Users' own agents, the first part.** With Users' agents turned on, an agent made for a User answers that User only, keeps its own conversations and memory, and stays on the model it was made with. Creating these agents from the Console comes next; for now they are listed by hand on the gateway host.
+- **Apps that use MindStone's chat API can tell a reply that broke off from a finished one.** When a reply stops because its last model call failed, the answer now says so instead of looking finished.
+
 ### Before you upgrade
+- **With Users' agents on, update the Console to 0.2.8-beta first** (#394). An older Console can't sign requests, so while `multiUser.enabled` is on the stack installers refuse it: "Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run." Pass `--console-ref v0.2.8-beta` (`-ConsoleRef v0.2.8-beta` to install-stack.ps1).
+- **The stack installers turn signed identity on** (#394) when the Console they install signs and the MindStone-Agent they install verifies. They make the Console's key pair once: the private key only in `console.env`, the public key in `gateway.env`. From then on, the scripts item below applies to that install.
+- **A Console you run yourself must sign before you turn enforcement on** (#394). With `gateway.consoleIdentity.publicKeys` set or `multiUser.enabled` on, the requests an older Console sends that name a user (its chats and its admin pages) are refused with 401 `identity_signature_required`. Update it to 0.2.8-beta and give it the private key (`MINDSTONE_IDENTITY_SIGNING_KEY`, README B5 step 7) first.
 - **An install with no model set up answers with `setup_incomplete`, not `not_implemented`** (#561). Not set up means `routing.mode` is unset, `placeholder`, or any value that is not `mock`, `pi` or `pi-session`.
   - `/v1/chat/completions` (a caller that forwards no `x-mindstone-user-role`), `/v1/responses`, `POST /chat/send` and `POST /agents/<id>/runs` answer `503` (was `501`) with `x-should-retry: false`, error code `setup_incomplete`.
   - A `/v1/chat/completions` caller that forwards `x-mindstone-user-role` (the Console does, on every chat; any value, a blank one included) now gets `200`, with the setup line as the assistant's reply, where it got `501` before. An integration that forwards the role and read a non-2xx as "not set up" now sees success.
@@ -808,7 +822,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.10-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.11-beta...HEAD
+[0.3.11-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.10-beta...v0.3.11-beta
 [0.3.10-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.9-beta...v0.3.10-beta
 [0.3.9-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...v0.3.9-beta
 [0.3.8-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.7-beta...v0.3.8-beta

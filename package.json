@@ -1,6 +1,6 @@
 {
   "name": "mindstone-agent",
-  "version": "0.3.10-beta",
+  "version": "0.3.11-beta",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
