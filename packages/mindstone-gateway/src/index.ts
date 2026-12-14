@@ -522,6 +522,7 @@ import {
   recordMindStoneSkillsFullForm,
   ensureMindStoneSkillUsageSince,
   recordSkillDefaultsPolicy,
+  builtinRemovedBefore462,
   skillDraftsDir,
   skillsDirFromConfig,
   seedDefaultMindStoneSkills,
@@ -9841,18 +9842,21 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
     // Which built-ins were on before this release's defaults (#462), once, before anything is seeded: a fresh
     // install records none, an upgraded one the skills an earlier release turned on.
     try {
-      const marker = recordSkillDefaultsPolicy(skillsDir);
+      const marker = recordSkillDefaultsPolicy(skillsDir, { personasDir: personasDirFromConfig(loaded.config, paths) });
       if (marker.created) {
         console.log(`[mindstone] skills default: only qa is on by default${marker.policy.builtinsOnBefore.length ? `; ${marker.policy.builtinsOnBefore.length} built-in skill(s) on here stay on` : ""}`);
       }
     } catch (error) {
       console.warn(`[mindstone] the skills default marker was not written: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // When recording which skills are used starts (#462): a skill counts as unused only after 30 days of record.
+    // When recording which skills are used starts (#462): a skill counts as unused only after 30 days of record. A
+    // folder that can't be written now is noted, so nothing is suggested while it can't.
     noteSkillUsageWrite(ensureMindStoneSkillUsageSince(skillsDir).ok);
+    // On an install from before #462, a default built-in that is gone was removed by an Admin: never installed again.
+    const removedBefore462 = builtinRemovedBefore462(skillsDir, personasDirFromConfig(loaded.config, paths));
     try {
       const result = seedDefaultMindStoneSkills(skillsDir, {
-        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        uninstalledBefore: (id) => removedBefore462(id) || skillUninstalledBefore(paths.dataDir, id),
         // Measured in the form this install's turns use (#342 item 5): with skills on demand, one catalog line.
         loadOnDemand: skillsLoadOnDemand(loaded.config),
       });
@@ -9884,10 +9888,14 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
       return;
     }
     try {
-      const result = seedDefaultMindStonePersonas(personasDirFromConfig(loaded.config, paths), {
-        skillsDir: skillsDirFromConfig(loaded.config, paths),
+      const personasDir = personasDirFromConfig(loaded.config, paths);
+      const skillsDir = skillsDirFromConfig(loaded.config, paths);
+      // The same rule as the skills (#462): a default built-in removed from an install that predates it stays removed.
+      const removedBefore462 = builtinRemovedBefore462(skillsDir, personasDir);
+      const result = seedDefaultMindStonePersonas(personasDir, {
+        skillsDir,
         referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
-        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        uninstalledBefore: (id) => removedBefore462(id) || skillUninstalledBefore(paths.dataDir, id),
         // Measured in the form this install's gateway turns use. Before setup (the placeholder route) that is the form
         // the setting asks for, since guided setup sets pi-session: measured in the placeholder's full form, a fresh
         // install would leave a persona out until some later restart.

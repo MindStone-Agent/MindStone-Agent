@@ -87,6 +87,41 @@ try {
   core.setMindStoneSkillsOffByDefault(torn, ["deck-review"]);
   fs.writeFileSync(path.join(torn, "defaults-seeded.json"), JSON.stringify({ seeded: ids.filter((id) => id !== "deck-review") }));
   core.seedDefaultMindStoneSkills(torn, { loadOnDemand: true });
+  // The marker is never written from a list it can't read (the next start tries again), and never counts an off skill
+  // as on, even when it is written after the seeding (a first write that failed).
+  const unreadable = fresh();
+  for (const id of ["qa", "deck-review"]) { const b = core.builtinMindStoneSkills().find((x) => x.artifact.id === id); core.writeInstalledMindStoneSkill(unreadable, b.artifact, b.skillMarkdown ?? ""); }
+  fs.writeFileSync(path.join(unreadable, "disabled.json"), "{ not json");
+  let threw = false;
+  try { core.recordSkillDefaultsPolicy(unreadable); } catch { threw = true; }
+  check("A1 no marker from a list that can't be read", threw && !fs.existsSync(path.join(unreadable, core.SKILL_DEFAULTS_POLICY_FILE)));
+  fs.writeFileSync(path.join(unreadable, "disabled.json"), JSON.stringify({ disabled: [] }));
+  const retried = core.recordSkillDefaultsPolicy(unreadable);
+  check("A1 the next start records what was on", retried.created && JSON.stringify(retried.policy.builtinsOnBefore) === '["deck-review"]' && retried.policy.upgradedInstall === true, JSON.stringify(retried));
+  const late = fresh();
+  core.seedDefaultMindStoneSkills(late, { loadOnDemand: true });
+  const lateMarker = core.recordSkillDefaultsPolicy(late);
+  check("A1 a marker written after seeding counts no off skill as on", JSON.stringify(lateMarker.policy.builtinsOnBefore) === "[]", JSON.stringify(lateMarker.policy));
+  check("A1 a fresh install's marker isn't an upgrade", JSON.stringify(core.recordSkillDefaultsPolicy(fresh()).policy.upgradedInstall) === "false");
+  // An install from before #462 (the 0.3.11 layout): the upgrade adds only integration-builder, off; a default built-in
+  // removed with no audit line stays removed; an Admin's own skill under a built-in's id is never written over.
+  const old = (custom) => {
+    const d = fresh();
+    for (const id of core.PRE_462_DEFAULT_SKILL_IDS) { const b = builtins.find((x) => x.artifact.id === id); core.writeInstalledMindStoneSkill(d, b.artifact, b.skillMarkdown ?? ""); }
+    if (custom) core.writeInstalledMindStoneSkill(d, art("integration-builder", { label: "My integrations" }), "MY-OWN-INTEGRATIONS");
+    fs.writeFileSync(path.join(d, "defaults-seeded.json"), JSON.stringify({ seeded: ["qa"] }));
+    core.uninstallMindStoneSkill(d, "email-triage");
+    core.recordSkillDefaultsPolicy(d);
+    return d;
+  };
+  const up = old(false);
+  const upSeed = core.seedDefaultMindStoneSkills(up, { loadOnDemand: true, uninstalledBefore: core.builtinRemovedBefore462(up) });
+  check("A1 an upgrade adds only integration-builder, off", JSON.stringify(upSeed.installedOff) === '["integration-builder"]' && upSeed.installed.length === 0, JSON.stringify(upSeed));
+  check("A1 and never a removed default built-in", !fs.existsSync(path.join(up, "email-triage")));
+  const own = old(true);
+  const ownBefore = fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8");
+  const ownSeed = core.seedDefaultMindStoneSkills(own, { loadOnDemand: true, uninstalledBefore: core.builtinRemovedBefore462(own) });
+  check("A1 an Admin's own skill under a built-in's id is never written over", ownSeed.installedOff.length === 0 && fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8") === ownBefore && on(own).includes("integration-builder"), JSON.stringify(ownSeed));
   // A persona seeded before the skills (the gateway seeds the skills first; this is the fallback) brings its skills in off.
   const early = fresh();
   const personaOnly = fresh();
@@ -152,15 +187,25 @@ try {
   }
   const big = core.buildMindStoneSkillsPrompt(crowded, { loadOnDemand: true });
   const firstShort = big.available.findIndex((a) => big.availableShort.includes(a.id));
-  check("A3 past the budget, short lines", big.availableShort.length > 0 && big.availableIdsOnly.length > 0, JSON.stringify({ short: big.availableShort.length, ids: big.availableIdsOnly.length }));
+  check("A3 past the budget, short lines, then the rest named or counted", big.availableShort.length > 0 && big.availableIdsOnly.length + big.availableOmitted > 0, JSON.stringify({ short: big.availableShort.length, ids: big.availableIdsOnly.length, omitted: big.availableOmitted }));
   // The full lines stop at the block's budget (8,000), well before its cap.
   const fullLine = (a) => core.renderMindStoneSkillCatalogEntry(a.group === "not_installed" ? core.builtinMindStoneSkills().find((b) => b.artifact.id === a.id).artifact : core.loadMindStoneSkillArtifact(crowded, a.id, "installed").skill.artifact);
-  const fullChars = big.available.filter((a) => !big.availableShort.includes(a.id) && !big.availableIdsOnly.includes(a.id)).reduce((sum, a) => sum + fullLine(a).length, 0);
+  const bigBlock = big.promptText.split("<available-to-turn-on>")[1] ?? "";
+  const fullChars = big.available.filter((a) => bigBlock.includes(`${fullLine(a)}\n`)).reduce((sum, a) => sum + fullLine(a).length, 0);
   check("A3 the full lines stop at the budget", fullChars <= core.AVAILABLE_SKILLS_BUDGET && fullChars > core.AVAILABLE_SKILLS_BUDGET - 1500, String(fullChars));
   check("A3 the first lines keep their full form", firstShort > 0 && big.available.slice(0, firstShort).every((a) => !big.availableShort.includes(a.id) && !big.availableIdsOnly.includes(a.id)));
-  check("A3 the not-installed built-ins lose theirs first", big.available.filter((a) => a.group === "not_installed").every((a) => big.availableShort.includes(a.id) || big.availableIdsOnly.includes(a.id)));
-  check("A3 the cap holds", big.availableUsed <= core.AVAILABLE_SKILLS_MAX_CHARS && big.promptText.includes("Also here, past the space for their lines (ids only):"), String(big.availableUsed));
+  check("A3 the not-installed built-ins lose theirs first", big.available.filter((a) => a.group === "not_installed").every((a) => !bigBlock.includes(`${fullLine(a)}\n`)));
+  check("A3 the cap holds", `<available-to-turn-on>${bigBlock.split("</available-to-turn-on>")[0]}</available-to-turn-on>`.length <= core.AVAILABLE_SKILLS_MAX_CHARS && bigBlock.includes(" more skills; an Admin can see them all on the Skills page"), String(big.availableUsed));
   check("A3 the active catalog's budget is untouched", big.budget === core.SKILLS_PROMPT_BUDGET && big.used === 0);
+  // A hard cap on the whole block, however many skills: 400 with long ids, off by default or outside a persona's list.
+  const many = fresh();
+  const longId = (i) => `skill-with-a-rather-long-identifier-number-${String(i).padStart(4, "0")}`;
+  for (let i = 0; i < 400; i += 1) core.writeInstalledMindStoneSkill(many, art(longId(i), { description: "d".repeat(300), whenToUse: ["w".repeat(160)] }), "x");
+  core.setMindStoneSkillsOffByDefault(many, Array.from({ length: 200 }, (_, i) => longId(i)));
+  const capped = core.buildMindStoneSkillsPrompt(many, { loadOnDemand: true, only: [longId(399)] });
+  const cappedBlock = `<available-to-turn-on>${capped.promptText.split("<available-to-turn-on>")[1].split("</available-to-turn-on>")[0]}</available-to-turn-on>`;
+  check("A3 the whole block stays within its cap with 400 skills", cappedBlock.length <= core.AVAILABLE_SKILLS_MAX_CHARS, String(cappedBlock.length));
+  check("A3 and counts the rest", capped.availableOmitted > 0 && cappedBlock.includes(` ${capped.availableOmitted} more skills; an Admin can see them all on the Skills page`), JSON.stringify({ omitted: capped.availableOmitted, ids: capped.availableIdsOnly.length }));
 }
 
 // A4. skill_describe. A5. skill_load's refusal.
@@ -244,6 +289,23 @@ try {
   fs.symlinkSync(path.join(linked, "elsewhere"), path.join(linked, core.SKILL_USAGE_DIRNAME));
   check("A7 a link for the folder is refused", core.recordMindStoneSkillLoad(linked, "qa") === false && core.ensureMindStoneSkillUsageSince(linked).ok === false && fs.readdirSync(path.join(linked, "elsewhere")).length === 0);
   check("A7 and reads as unreadable", core.readMindStoneSkillUsage(linked).unreadable.includes(core.SKILL_USAGE_DIRNAME));
+  // A folder that can't be written: the probe says so, and recording "started" is not ok, though since.json is there.
+  const readonly = fresh();
+  core.ensureMindStoneSkillUsageSince(readonly, t0);
+  check("A7 control: a writable folder probes true", core.probeMindStoneSkillUsageWritable(readonly) === true);
+  fs.chmodSync(path.join(readonly, core.SKILL_USAGE_DIRNAME), 0o500);
+  try {
+    check("A7 a folder that can't be written probes false", core.probeMindStoneSkillUsageWritable(readonly) === false);
+    check("A7 and a start isn't ok with it", core.ensureMindStoneSkillUsageSince(readonly).ok === false);
+  } finally {
+    fs.chmodSync(path.join(readonly, core.SKILL_USAGE_DIRNAME), 0o700);
+  }
+  // A record that can't be written is remembered on disk, so a restart sees it.
+  const failing = fresh();
+  core.ensureMindStoneSkillUsageSince(failing, t0);
+  fs.mkdirSync(path.join(failing, core.SKILL_USAGE_DIRNAME, "loaded-qa.json"));
+  check("A7 a failed record write is reported", core.recordMindStoneSkillLoad(failing, "qa", t0 + 5) === false);
+  check("A7 and remembered on disk", core.readMindStoneSkillUsage(failing).writeFailedAt === new Date(t0 + 5).toISOString(), JSON.stringify(core.readMindStoneSkillUsage(failing)));
 }
 
 // A8. The built-ins' descriptions.
@@ -460,6 +522,8 @@ for (const id of ["qa", ...personaSkills]) {
 }
 const custom = (id) => ({ id, label: id, description: `${id} custom skill`, whenToUse: [`asked for ${id}`], outputs: [], safetyNotes: [], origin: "custom" });
 core.writeInstalledMindStoneSkill(skills, custom("att-scenario"), "ATT-SCENARIO-BODY");
+// An Admin removed a persona skill with the CLI of that release, which wrote no audit line.
+core.uninstallMindStoneSkill(skills, "email-triage");
 core.writeInstalledMindStoneSkill(skills, custom("old-custom"), "OLD-CUSTOM-BODY");
 fs.writeFileSync(path.join(skills, "disabled.json"), JSON.stringify({ disabled: ["old-custom"] }, null, 2) + "\n");
 fs.writeFileSync(path.join(skills, "defaults-seeded.json"), JSON.stringify({ seeded: ["qa"] }, null, 2) + "\n");
@@ -469,7 +533,7 @@ fs.writeFileSync(path.join(personas, "defaults-seeded.json"), JSON.stringify({ s
 const before = { on: core.resolveTurnMindStoneSkills(skills).skills.map((s) => s.id), files: {} };
 for (const id of fs.readdirSync(skills)) if (fs.existsSync(path.join(skills, id, "skill.json"))) before.files[id] = fs.readFileSync(path.join(skills, id, "skill.json"), "utf8") + fs.readFileSync(path.join(skills, id, "SKILL.md"), "utf8");
 fs.writeFileSync(path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "before.json"), JSON.stringify({ ...before, personaSkills }));
-if (before.on.length !== 15) { console.error("control: the v0.3.11 layout should have 15 skills on: " + before.on.join(", ")); process.exit(1); }
+if (before.on.length !== 14 || before.on.includes("email-triage")) { console.error("control: the v0.3.11 layout should have 14 skills on, email-triage removed: " + before.on.join(", ")); process.exit(1); }
 JS
 start_gateway
 node --input-type=module <<'JS' || fail "U the upgrade (see above)"
@@ -484,7 +548,10 @@ const before = JSON.parse(fs.readFileSync(path.join(process.env.MINDSTONE_AGENT_
 const on = core.resolveTurnMindStoneSkills(skills).skills.map((s) => s.id);
 check("U the skills on are exactly the same", JSON.stringify(on) === JSON.stringify(before.on), `${JSON.stringify(before.on)} -> ${JSON.stringify(on)}`);
 const marker = core.readSkillDefaultsPolicy(skills);
-check("U the marker lists the 13 built-ins that were on", JSON.stringify(marker?.builtinsOnBefore) === JSON.stringify(before.personaSkills), JSON.stringify(marker));
+check("U the marker lists the built-ins that were on (12: email-triage was removed)", JSON.stringify(marker?.builtinsOnBefore) === JSON.stringify(before.personaSkills.filter((id) => id !== "email-triage")) && marker?.upgradedInstall === true, JSON.stringify(marker));
+check("U a built-in an Admin removed with no audit line stays removed", !fs.existsSync(path.join(skills, "email-triage")));
+const assistant = core.loadMindStonePersona(core.builtinPersonasDir(), "personal-assistant").persona.skills;
+check("U and its persona doesn't bring it", !core.resolveTurnMindStoneSkills(skills, assistant).skills.some((s) => s.id === "email-triage"));
 const list = core.readDisabledMindStoneSkills(skills);
 check("U only integration-builder is added, off", list.ok && JSON.stringify([...list.offByDefault]) === '["integration-builder"]' && fs.existsSync(path.join(skills, "integration-builder", "skill.json")), JSON.stringify(list.ok ? [...list.offByDefault] : list));
 check("U the disabled skill stays disabled", list.ok && JSON.stringify([...list.ids]) === '["old-custom"]');
@@ -499,7 +566,7 @@ check("U the one install is audited", audit.includes('"skill":"integration-build
 if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process.exit(1); }
 console.log("upgrade ok");
 JS
-grep -q "13 built-in skill(s) on here stay on" "${TEMP}/gateway.log" || fail "U the upgrade wasn't logged"
+grep -q "12 built-in skill(s) on here stay on" "${TEMP}/gateway.log" || fail "U the upgrade wasn't logged"
 stop_gateway
 # A second start changes nothing more.
 start_gateway
@@ -508,7 +575,7 @@ import fs from "node:fs"; import path from "node:path"; import * as core from ".
 const p = core.runtimePathsFromEnv(); const skills = core.skillsDirFromConfig(core.loadMindStoneConfig(core.resolveConfigPath(process.env, p)).config, p);
 const before = JSON.parse(fs.readFileSync(path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "before.json"), "utf8"));
 const on = core.resolveTurnMindStoneSkills(skills).skills.map((s) => s.id);
-if (JSON.stringify(on) !== JSON.stringify(before.on) || core.readSkillDefaultsPolicy(skills).builtinsOnBefore.length !== 13) { console.error("FAIL U a second start changed what is on: " + JSON.stringify(on)); process.exit(1); }' || fail "U a second start"
+if (JSON.stringify(on) !== JSON.stringify(before.on) || core.readSkillDefaultsPolicy(skills).builtinsOnBefore.length !== 12 || fs.existsSync(path.join(skills, "email-triage"))) { console.error("FAIL U a second start changed what is on: " + JSON.stringify(on)); process.exit(1); }' || fail "U a second start"
 stop_gateway
 # --- T. Terminal turns carry skills in full and record it (the same full-form marker as the gateway's), so the Skills
 # page counts the next 30 days as unknown: `mindstone chat` (core chat, as the TUI and App Engine use it) and the Pi
@@ -544,8 +611,16 @@ const adapter = await import(process.env.PROJECT_ROOT + "/packages/mindstone-pi-
 const { details } = adapter.buildPiAdapterSkillsContext();
 if (details.mode !== "full" || details.inPrompt < 1) { console.error("control: the adapter should carry qa in full: " + JSON.stringify(details)); process.exit(1); }' || fail "T the Pi adapter"
 [[ -f "${SKILLS_T}/.usage/full-form.json" ]] || fail "T a Pi adapter turn with skills in full didn't record it"
+# The CLI's install and uninstall write the admin audit log, as the admin API does.
+AUDIT_T="${MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/admin/audit.jsonl"
+./scripts/mindstone skill build --from-builtin deck-review >/dev/null 2>&1 < /dev/null || fail "T control: building a draft from the CLI"
+./scripts/mindstone skill install deck-review >/dev/null 2>&1 < /dev/null || fail "T control: installing from the CLI"
+grep -q '"action":"skill_installed","skill":"deck-review"' "${AUDIT_T}" 2>/dev/null && grep '"skill":"deck-review"' "${AUDIT_T}" | grep -q '"userId":"cli","via":"cli"' || fail "T a CLI install wasn't audited"
+./scripts/mindstone skill uninstall deck-review >/dev/null 2>&1 < /dev/null || fail "T control: uninstalling from the CLI"
+grep '"action":"skill_uninstalled"' "${AUDIT_T}" | grep -q '"skill":"deck-review"' || fail "T a CLI uninstall wasn't audited"
 # No skill in the prompt, nothing to record.
-rm -rf "${SKILLS_T}/qa" "${SKILLS_T}/.usage/full-form.json"
+./scripts/mindstone skill uninstall qa >/dev/null 2>&1 < /dev/null || fail "T control: uninstalling qa"
+rm -f "${SKILLS_T}/.usage/full-form.json"
 ./scripts/mindstone chat --once "no skills now" --json >/dev/null 2>&1 < /dev/null || fail "T the turn with no skills failed"
 [[ ! -e "${SKILLS_T}/.usage/full-form.json" ]] || fail "T a turn with no skills in its prompt recorded a marker"
 echo "terminal ok"
