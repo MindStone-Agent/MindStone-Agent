@@ -94,10 +94,10 @@ CONFIG_JSON_COMPACT="${TMP_DIR}/config-json-compact"; CONFIG_IMAGES_GATEWAY_FIRS
 TAG_FAIL="${TMP_DIR}/tag-fail"; TAG_NOOP="${TMP_DIR}/tag-noop"; RM_FAIL="${TMP_DIR}/rm-fail"
 # INSPECT_DAEMON_ERR: docker image inspect -f, tag and image rm fail as with a daemon that doesn't answer (exit 1, as
 # "No such image" does); INSPECT_ERR_AFTER_BUILD sets it at the end of a build. TERM_AT_TAG: the first docker tag sends
-# the installer a TERM first. CONFIG_JSON_FAIL: `config --format json` exits 1 (a Compose without the flags).
+# the installer a TERM first, INT_AT_TAG an INT (Ctrl-C). CONFIG_JSON_FAIL: `config --format json` exits 1 (a Compose without the flags).
 # CONFIG_IMAGES_SUBSTRING: `config --images gateway` lists <project>-gateway-x, not <project>-gateway.
 INSPECT_DAEMON_ERR="${TMP_DIR}/inspect-daemon-err"; INSPECT_ERR_AFTER_BUILD="${TMP_DIR}/inspect-err-after-build"
-TERM_AT_TAG="${TMP_DIR}/term-at-tag"; CONFIG_JSON_FAIL="${TMP_DIR}/config-json-fail"; CONFIG_IMAGES_SUBSTRING="${TMP_DIR}/config-images-substring"
+TERM_AT_TAG="${TMP_DIR}/term-at-tag"; INT_AT_TAG="${TMP_DIR}/int-at-tag"; CONFIG_JSON_FAIL="${TMP_DIR}/config-json-fail"; CONFIG_IMAGES_SUBSTRING="${TMP_DIR}/config-images-substring"
 CRASH_AFTER_BUILD="${TMP_DIR}/crash-after-build"; MKTEMP_FAIL_GATEWAY_ENV="${TMP_DIR}/mktemp-fail-gateway-env"
 GATEWAY_CHECK_FAIL="${TMP_DIR}/gateway-check-fail"; INT_AT_CHECK="${TMP_DIR}/int-at-check"
 INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"; CP_FAIL_LIBRECHAT="${TMP_DIR}/cp-fail-librechat"
@@ -105,7 +105,7 @@ OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
 export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
 export CONFIG_JSON_COMPACT CONFIG_IMAGES_GATEWAY_FIRST TAG_FAIL TAG_NOOP RM_FAIL
-export INSPECT_DAEMON_ERR INSPECT_ERR_AFTER_BUILD TERM_AT_TAG CONFIG_JSON_FAIL CONFIG_IMAGES_SUBSTRING
+export INSPECT_DAEMON_ERR INSPECT_ERR_AFTER_BUILD TERM_AT_TAG INT_AT_TAG CONFIG_JSON_FAIL CONFIG_IMAGES_SUBSTRING
 export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD CP_FAIL_LIBRECHAT
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -170,6 +170,7 @@ case "$*" in
   "image inspect -f {{.Id}} "*) awk -v n="$5" '$1 == n { print $2; f = 1 } END { exit !f }' "${IMAGE_IDS}" && exit 0; echo "Error response from daemon: No such image: $5" >&2; exit 1 ;;
   "tag "*)
     if [[ -e "${TERM_AT_TAG}" && -s "${INSTALLER_PID_FILE}" ]]; then rm -f "${TERM_AT_TAG}"; kill -TERM "$(cat "${INSTALLER_PID_FILE}")"; sleep 1; fi
+    if [[ -e "${INT_AT_TAG}" && -s "${INSTALLER_PID_FILE}" ]]; then rm -f "${INT_AT_TAG}"; kill -INT "$(cat "${INSTALLER_PID_FILE}")"; sleep 1; fi
     if [[ -f "${TAG_FAIL}" ]] && grep -qxF "$3" "${TAG_FAIL}"; then echo "Error response from daemon: No such image: $2" >&2; exit 1; fi
     if [[ -f "${TAG_NOOP}" ]] && grep -qxF "$3" "${TAG_NOOP}"; then exit 0; fi
     { grep -v "^$3 " "${IMAGE_IDS}"; echo "$3 $2"; } >"${IMAGE_IDS}.new"; mv "${IMAGE_IDS}.new" "${IMAGE_IDS}"; exit 0 ;;
@@ -830,6 +831,11 @@ touch "${DERIVE_ODD}" "${TERM_AT_TAG}"
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
 rm -f "${DERIVE_ODD}" "${TERM_AT_TAG}"
 check "(interrupt) a TERM during a refusal's rollback: it runs to its end, the images and files put back, as they were said" '[[ "${rc}" != 0 && ! -e "${TERM_AT_TAG}" && "${out}" == *"as they were before this run"* && "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]] && grep -q "^docker tag " "${CALLS}"'
+# The same with an INT (Ctrl-C) sent to the installer.
+touch "${DERIVE_ODD}" "${INT_AT_TAG}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${DERIVE_ODD}" "${INT_AT_TAG}"
+check "(interrupt) an INT (Ctrl-C) during a refusal's rollback: it runs to its end, the images and files put back, as they were said" '[[ "${rc}" != 0 && ! -e "${INT_AT_TAG}" && "${out}" == *"as they were before this run"* && "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]] && grep -q "^docker tag " "${CALLS}"'
 # A copy-back that fails part-way (a full disk on librechat.yaml).
 file_sum() { if [[ -f "$1" ]]; then shasum -a 256 <"$1"; else echo none; fi; }
 cp "${GW}/librechat.yaml" "${TMP_DIR}/librechat-before.yaml"

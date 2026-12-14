@@ -120,7 +120,8 @@ ROLLBACK_FILES_DIR=""
 ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
 rollback_refused_build() {
   local name id now images_failed=""
-  # A rollback can't be cut short by Ctrl-C or a TERM: it always runs to its end (the docker calls in it too).
+  # A rollback can't be cut short by Ctrl-C or a TERM: it always runs to its end. A Ctrl-C still reaches the docker call
+  # running then, which docker may cancel; the read-back below then names that tag.
   trap '' INT TERM
   ROLLBACK_ARMED=""
   # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it should

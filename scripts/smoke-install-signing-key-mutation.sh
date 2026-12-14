@@ -44,7 +44,8 @@
 #   RB11 an "image" key read at any depth in the service's block (a label keyed image)
 #   RB12 a failing `config --format json` stops the run (set -e)  RB13 the cross-check matches a name inside a longer one
 #   RB14 an image docker can't read before the build recorded as absent
-#   RB15 the rollback can be cut short by INT or TERM       NE1 the config read resolves env_file (console.env's secrets)
+#   RB15 the rollback can be cut short by INT or TERM       RB16 by INT (Ctrl-C): only TERM ignored
+#   NE1 the config read resolves env_file (console.env's secrets)
 #   R6  NO_SIGNER matched anywhere in a line                     X7  a gateway check that can't run taken as a verifier
 #   X13 .env not put back when it was empty before the run
 #   C1  the copy-back written in place (a failure leaves part of a file)
@@ -288,6 +289,9 @@ installer_mutant RB13 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${
 installer_mutant RB14 daemon '    image_id_before="$(image_id "${image_name}")" || fail "' '    image_id_before="$(image_id "${image_name}")" || : "'
 installer_mutant RB15 interrupt "  trap '' INT TERM
 " ''
+installer_mutant RB16 interrupt "  trap '' INT TERM
+" "  trap '' TERM
+"
 installer_mutant NE1 secrets ' config --format json --no-env-resolution 2>/dev/null)' ' config --format json 2>/dev/null)'
 installer_mutant XC1 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then' '    if false; then'
 installer_mutant F1 stop '  if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then' '  if false; then'
@@ -311,7 +315,7 @@ doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.joi
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=67
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=68
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
