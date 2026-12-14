@@ -254,7 +254,7 @@ The role comes from the forwarded `x-mindstone-user-role` header, which is not s
 
 Every answer in the table is also one line in the gateway's log (#593), so the log shows that a chat arrived and was answered this way:
 `[mindstone] setup_incomplete: a <surface> turn was answered with the setup line, not a model reply: no model or routing is set up. Fix: Open MindStone settings in the Console and choose Set up MindStone.`
-The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>` (`connector telegram`, say). The line never names the user, the sender or the message. A connector sender the access policy rejects gets no answer, so no line.
+The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>` (`connector telegram`, say), and each answer is exactly one line. The line never names the user, the sender, the session or the message: only a listed surface and a registered connector's id reach it. A connector sender the access policy rejects gets no answer, so no line.
 
 `mindstone doctor` reports `routing.mode` as a failure, `No model configured`, with the same fix. The admin status (`GET /admin/status`) counts the provider step as not done by the same rule, including for a hand-edited `routing.mode` that is not a routing mode. A `pi` or `pi-session` install with no model or credentials is not "not set up" by this rule: it still gets a provider error, and the doctor warns `routing.model`.
 

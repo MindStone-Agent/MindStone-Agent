@@ -3229,15 +3229,21 @@ const SETUP_INCOMPLETE_HEADERS = { "x-should-retry": "false" };
 /**
  * The log line for a chat answered with the setup line (#593): without it, a turn the gateway answered this way
  * left nothing in the log, so "no error in the log" couldn't tell an answered turn from one that never arrived.
- * It names the surface (and the connector), never the user or the message.
+ * It names the surface (and the connector), never the user or the message. Only a listed surface and a registered
+ * connector's id reach the line, so nothing a caller sends can, whatever else rides in the event's metadata.
  */
+const SETUP_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector"]);
 function setupIncompleteLogLine(metadata: Record<string, unknown>): string {
-  const surface = typeof metadata.source === "string" ? metadata.source : "chat";
-  const connector = typeof metadata.connector === "string" ? ` ${metadata.connector}` : "";
+  const surface = typeof metadata.source === "string" && SETUP_LOG_SURFACES.has(metadata.source) ? metadata.source : "unlisted";
+  const connector = surface === "connector" && typeof metadata.connector === "string" && getConnector(metadata.connector as Parameters<typeof getConnector>[0]) ? ` ${metadata.connector}` : "";
   return `[mindstone] setup_incomplete: a ${surface}${connector} turn was answered with the setup line, not a model reply: no model or routing is set up. Fix: ${SETUP_INCOMPLETE_FIX}`;
 }
 
-/** Records the setup-incomplete line as a transcript event, logs it (#593), and returns it (its text is what a chat shows). */
+/**
+ * Records the setup-incomplete line as a transcript event, logs it (#593), and returns it (its text is what a chat shows).
+ * The line is logged only after the event is written: a write that throws fails the answer, and leaves no line saying
+ * the chat was answered.
+ */
 function recordSetupIncomplete(params: { sessionKey: string; agentId: string; audience: RouteAudience; source: TranscriptEntry["source"]; parentId?: string; paths?: AgentPaths; metadata: Record<string, unknown> }): TranscriptEntry {
   const entry = appendTranscriptEntry({
     sessionKey: params.sessionKey,
@@ -11561,7 +11567,7 @@ async function handleConnectorInbound(params: {
       // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
       const setupAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
       replyText = setupIncompleteText(setupAudience);
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the message ${message.messageId ?? "(no id)"} was answered with the setup-incomplete line (no model or routing is set up)\n`);
+      // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
       recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a

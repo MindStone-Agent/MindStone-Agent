@@ -128,6 +128,18 @@ expect_log_lines() {
       failed=1
     fi
   done
+  # One line per answer (L_LOG_COUNT): each surface's lines equal its setup_incomplete events in the transcripts.
+  local counts surf events lines
+  counts="$(node scripts/smoke-setup-incomplete-log-counts.mjs "${TEMP_RUNTIME}" "${TEMP_RUNTIME}/gateway.log")"
+  while IFS=$'\t' read -r surf events lines; do
+    [[ -n "${surf}" ]] || continue
+    if [[ "${SHOW_ONLY}" == 1 ]]; then
+      echo "OBSERVED log count ${label}: ${surf}: ${events} event(s), ${lines} line(s)" | tee -a "${LOG}"
+    elif [[ "${events}" != "${lines}" ]]; then
+      echo "FAIL[L_LOG_COUNT]: ${label}: ${surf} has ${events} setup_incomplete event(s) but ${lines} log line(s); each answer is one line" >&2
+      failed=1
+    fi
+  done <<<"${counts}"
   odd="$(grep -F "${SETUP_LOG_PREFIX}" "${TEMP_RUNTIME}/gateway.log" | grep -vE "${SETUP_LOG_EXACT}" | head -n 1 || true)"
   if [[ "${SHOW_ONLY}" != 1 && -n "${odd}" ]]; then
     echo "FAIL[L_LOG_EXACT]: ${label}: a setup_incomplete log line is not exactly the template (it may name a user, a session or the message): ${odd:0:200}" >&2

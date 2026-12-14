@@ -163,6 +163,19 @@ for connector in telegram slack discord teams synapse email; do
     failed=1
   fi
 done
+# The connector path's own line before #593 named the platform message id; the setup_incomplete line replaced it (C_LOG_OLD).
+if grep -qF "was answered with the setup-incomplete line" "${TEMP_RUNTIME}/gateway.log"; then
+  echo "FAIL[C_LOG_OLD]: a connector setup answer was also logged the old way, with its message id: $(grep -F 'was answered with the setup-incomplete line' "${TEMP_RUNTIME}/gateway.log" | head -n 1 | cut -c1-200)" >&2
+  failed=1
+fi
+# One line per answer (C_LOG_COUNT): each connector's lines equal its setup_incomplete events in the transcripts.
+while IFS=$'\t' read -r surface events lines; do
+  [[ -n "${surface}" ]] || continue
+  if [[ "${events}" != "${lines}" ]]; then
+    echo "FAIL[C_LOG_COUNT]: ${surface} has ${events} setup_incomplete event(s) but ${lines} log line(s); each answer is one line" >&2
+    failed=1
+  fi
+done <<<"$(node scripts/smoke-setup-incomplete-log-counts.mjs "${TEMP_RUNTIME}" "${TEMP_RUNTIME}/gateway.log")"
 odd="$(grep -F '[mindstone] setup_incomplete: a ' "${TEMP_RUNTIME}/gateway.log" | grep -vE '^\[mindstone\] setup_incomplete: a connector (telegram|slack|discord|teams|synapse|email) turn was answered with the setup line, not a model reply: no model or routing is set up\. Fix: Open MindStone settings in the Console and choose Set up MindStone\.$' | head -n 1 || true)"
 if [[ -n "${odd}" ]]; then
   echo "FAIL[C_LOG_EXACT]: a setup_incomplete log line is not exactly the template (it may name a sender, a session or the message): ${odd:0:200}" >&2
