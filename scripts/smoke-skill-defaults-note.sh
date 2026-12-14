@@ -112,6 +112,22 @@ const byId = (note) => Object.fromEntries(note.skills.map((s) => [s.id, s]));
   }
   const none = upgraded();
   check("N3 no record at all is unknown", core.skillDefaultsNote(base(none)).usage.unknownReason === "not_recorded");
+  // A usage folder that can't be written, on a fresh process (no failure in memory): probed, so unknown.
+  const ro = upgraded();
+  usage(ro, NOW - 40 * DAY);
+  fs.chmodSync(path.join(ro, ".usage"), 0o500);
+  try {
+    const n = core.skillDefaultsNote(base(ro));
+    check("N3 a usage folder that can't be written is unknown, after a restart too", n.usage.known === false && n.usage.unknownReason === "write_failed" && n.skills.every((x) => !x.unused), JSON.stringify(n.usage));
+  } finally {
+    fs.chmodSync(path.join(ro, ".usage"), 0o700);
+  }
+  const failed = upgraded();
+  usage(failed, NOW - 40 * DAY);
+  fs.writeFileSync(path.join(failed, ".usage", "write-failed.json"), JSON.stringify({ at: iso(NOW - 10 * DAY) }));
+  check("N3 a write that failed in the last 30 days, kept on disk, is unknown", core.skillDefaultsNote(base(failed)).usage.unknownReason === "write_failed");
+  fs.writeFileSync(path.join(failed, ".usage", "write-failed.json"), JSON.stringify({ at: iso(NOW - 31 * DAY) }));
+  check("N3 one before the window doesn't count", core.skillDefaultsNote(base(failed)).usage.known === true);
   const old = upgraded();
   usage(old, NOW - 40 * DAY);
   fs.writeFileSync(path.join(old, ".usage", "full-form.json"), JSON.stringify({ at: iso(NOW - 31 * DAY) }));
@@ -144,6 +160,20 @@ const byId = (note) => Object.fromEntries(note.skills.map((s) => [s.id, s]));
   check("N5 a valid list is tagged", ok.ok && JSON.stringify(ok.skills) === JSON.stringify([{ id: "deck-review", unused: true }, { id: "control-mapping", unused: false }]), JSON.stringify(ok));
   load(dir, "deck-review", NOW - DAY);
   check("N5 the etag changes when a skill is loaded since", core.skillDefaultsNote(base(dir)).etag !== note.etag);
+  // Kept (or trimmed) elsewhere: a trim from a list read before is refused, whatever its etag.
+  const open = core.skillDefaultsNote(base(dir));
+  core.closeSkillDefaultsNote(dir, "kept");
+  const kept = core.skillDefaultsNote(base(dir));
+  check("N5 the etag changes when the note is closed", kept.etag !== open.etag && kept.state === "kept");
+  const late = core.checkSkillDefaultsTrim(kept, { skills: ["proposal-writer"], etag: kept.etag });
+  check("N5 a closed note refuses a trim", late.ok === false && late.code === "note_closed" && late.status === 409, JSON.stringify(late));
+  // An Admin's own skill under a built-in's id is not a built-in that is on: never listed, never trimmed.
+  const shadow = upgraded();
+  usage(shadow, NOW - 40 * DAY);
+  core.writeInstalledMindStoneSkill(shadow, { id: "deck-review", label: "My deck review", description: "Mine", whenToUse: ["mine"], outputs: [], safetyNotes: [], origin: "custom" }, "MINE");
+  const sn = core.skillDefaultsNote(base(shadow));
+  check("N5 an Admin's own skill under a built-in's id isn't listed", !sn.skills.some((x) => x.id === "deck-review"));
+  check("N5 and a trim of it is refused", core.checkSkillDefaultsTrim(sn, { skills: ["deck-review"], etag: sn.etag }).code === "not_on");
 }
 // N6.
 {
@@ -223,6 +253,8 @@ const DAY = 86_400_000;
 fs.writeFileSync(path.join(skills, ".usage", "since.json"), JSON.stringify({ at: new Date(Date.now() - 40 * DAY).toISOString() }));
 fs.writeFileSync(path.join(skills, ".usage", "loaded-market-research.json"), JSON.stringify({ at: new Date(Date.now() - 2 * DAY).toISOString() }));
 
+// An install from the CLI (#462: it writes the audit log too) counts as turned on lately.
+fs.appendFileSync(auditPath, `${JSON.stringify({ at: new Date().toISOString(), userId: "cli", via: "cli", action: "skill_installed", skill: "exec-summary" })}\n`);
 // G1. The note.
 let got = await api("GET", "/admin/skill-defaults");
 let note = got.body.note;
@@ -231,6 +263,7 @@ check("G1 the note shows, with the 13", got.status === 200 && note.show === true
 check("G1 the loaded skill is used, with its last load", s("market-research")?.unused === false && s("market-research")?.reason === "loaded" && Boolean(s("market-research")?.lastLoad), JSON.stringify(s("market-research")));
 check("G1 the active persona's skills are used and say which persona", s("control-mapping")?.unused === false && s("control-mapping")?.reason === "listed" && s("control-mapping")?.listedBy.some((l) => l.name === "GRC / Compliance Analyst"), JSON.stringify(s("control-mapping")));
 check("G1 a never-loaded skill is unused", s("deck-review")?.unused === true && s("deck-review")?.lastLoad === null, JSON.stringify(s("deck-review")));
+check("G1 a skill installed from the CLI lately is used", s("exec-summary")?.unused === false && s("exec-summary")?.reason === "recently_on", JSON.stringify(s("exec-summary")));
 check("G1 a Console User can't read it", (await api("GET", "/admin/skill-defaults", undefined, headers("user", "smoke-user"))).status === 403);
 const rows = (await api("GET", "/admin/skills")).body.skills;
 check("G2 GET /admin/skills carries listedBy", rows.find((r) => r.source === "installed" && r.id === "control-mapping")?.listedBy?.some((l) => l.kind === "persona" && l.name === "GRC / Compliance Analyst"), JSON.stringify(rows.find((r) => r.id === "control-mapping")));
@@ -260,7 +293,17 @@ const audit = fs.readFileSync(auditPath, "utf8");
 check("G5 each is audited with who and why", three.every((id) => audit.includes(`"userId":"smoke-admin","action":"skill_turned_off","skill":"${id}","reason":"unused_30_days","offByDefault":true`)), audit.slice(-800));
 check("G5 the note is closed", got.body.note?.state === "trimmed" && got.body.note?.show === false);
 
-// G6. A persona-listed skill, chosen by the Admin.
+// G5b. A second tab's trim, read before the first one's: the note is closed, so it is refused and nothing changes.
+const listBefore = fs.readFileSync(path.join(skills, "disabled.json"), "utf8");
+got = await api("POST", "/admin/skill-defaults/trim", { skills: ["email-triage"], etag: note.etag });
+check("G5 a trim after the note closed is refused, with the note", got.status === 409 && got.body.code === "note_closed" && got.body.note?.state === "trimmed", JSON.stringify(got).slice(0, 300));
+check("G5 and nothing changes", fs.readFileSync(path.join(skills, "disabled.json"), "utf8") === listBefore);
+
+// G6. A persona-listed skill, chosen by the Admin (the note opened again for this test).
+const markerPath = path.join(skills, "defaults-policy.json");
+const reopened = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+delete reopened.note;
+fs.writeFileSync(markerPath, JSON.stringify(reopened, null, 2));
 note = (await api("GET", "/admin/skill-defaults")).body.note;
 got = await api("POST", "/admin/skill-defaults/trim", { skills: ["control-mapping"], etag: note.etag });
 check("G6 a persona-listed skill is tagged admin_chose", got.status === 200 && got.body.turnedOff?.[0]?.reason === "admin_chose" && fs.readFileSync(auditPath, "utf8").includes('"skill":"control-mapping","reason":"admin_chose"'), JSON.stringify(got.body).slice(0, 300));
@@ -270,10 +313,19 @@ check("G6 and its persona still turns it on", core.resolveTurnMindStoneSkills(sk
 check("G7 control: advanced settings", (await api("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" })).status === 200);
 check("G7 Enable turns a trimmed skill back on", (await api("POST", "/admin/skills/deck-review/enable")).status === 200 && core.resolveTurnMindStoneSkills(skills).skills.some((x) => x.id === "deck-review"));
 
-// G8. Keep closes the note for good; with no marker there is nothing to close.
+// G8. Keep closes the note for good; a trim from a list read before it is then refused; with no marker there is nothing
+// to close. (G6's trim closed the note: it is opened again for this test.)
+const again = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+delete again.note;
+fs.writeFileSync(markerPath, JSON.stringify(again, null, 2));
+const beforeKeep = (await api("GET", "/admin/skill-defaults")).body.note;
 got = await api("POST", "/admin/skill-defaults/keep", {});
 check("G8 keep closes the note", got.status === 200 && got.body.note?.state === "kept" && got.body.note?.show === false && fs.readFileSync(auditPath, "utf8").includes('"action":"skill_defaults_note_kept"'), JSON.stringify(got.body).slice(0, 300));
-const marker = path.join(skills, "defaults-policy.json");
+const keptList = fs.readFileSync(path.join(skills, "disabled.json"), "utf8");
+const stale = await api("POST", "/admin/skill-defaults/trim", { skills: ["email-triage"], etag: beforeKeep.etag });
+check("G8 after Keep, a trim from the list read before is refused", stale.status === 409 && stale.body.code === "note_closed" && stale.body.note?.state === "kept", JSON.stringify(stale).slice(0, 300));
+check("G8 and turns nothing off", fs.readFileSync(path.join(skills, "disabled.json"), "utf8") === keptList && core.resolveTurnMindStoneSkills(skills).skills.some((x) => x.id === "email-triage"));
+const marker = markerPath;
 fs.renameSync(marker, `${marker}.aside`);
 got = await api("POST", "/admin/skill-defaults/keep", {});
 check("G8 no marker: nothing to close", got.status === 409 && got.body.code === "no_note", JSON.stringify(got));

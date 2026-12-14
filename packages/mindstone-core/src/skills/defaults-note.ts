@@ -6,8 +6,9 @@
  *
  * "Unused" is the automatic suggestion only, and unknown never counts as unused. A skill is unused when all of these
  * hold, and otherwise it isn't:
- * - recording has run 30 days here (`.usage/since.json`), no record is unreadable, and this gateway hasn't failed to
- *   write one since it started;
+ * - recording has run 30 days here (`.usage/since.json`), no record is unreadable, the `.usage` folder can be written
+ *   now (probed each time), and no record failed to be written in the last 30 days (this gateway's memory, or
+ *   `.usage/write-failed.json`, which survives a restart);
  * - no gateway turn carried skills in full in the last 30 days (nothing could be loaded then);
  * - skill_load didn't load it in the last 30 days;
  * - it wasn't installed or turned on in the last 30 days (the admin audit log; a log that can't be read is unknown);
@@ -22,7 +23,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { builtinMindStoneSkills, loadMindStoneSkillArtifact } from "./artifacts.js";
 import { builtinSkillsOnNow, readSkillDefaultsPolicy, SKILL_DEFAULTS_POLICY_FILE, type SkillDefaultsPolicy } from "./defaults.js";
-import { readMindStoneSkillUsage } from "./usage.js";
+import { probeMindStoneSkillUsageWritable, readMindStoneSkillUsage } from "./usage.js";
 import type { SkillLister, SkillListers } from "../persona/listed-by.js";
 
 /** How long a skill must go unloaded, with recording running all that time, to count as unused. */
@@ -61,7 +62,7 @@ export type SkillDefaultsNote = {
   };
   /** Every built-in other than qa that is on now, in id order. */
   skills: SkillDefaultsNoteSkill[];
-  /** A fingerprint of everything above but `state` and `show`: a trim is refused when it changed since the Admin looked. */
+  /** A fingerprint of everything above but `show`, the note's state included: a trim is refused when it changed since the Admin looked. */
   etag: string;
 };
 
@@ -76,6 +77,8 @@ export type SkillDefaultsNoteInput = {
   /** This gateway failed to write a usage record at that time (ms). */
   writeFailedAt?: number;
   now?: number;
+  /** Check that the usage folder can be written (on unless false: a test of the rest may turn it off). */
+  probe?: boolean;
 };
 
 /** The note's state, from the marker file as written; "open" when it has none or can't be read. */
@@ -91,6 +94,8 @@ function noteState(skillsDir: string): SkillDefaultsNoteState {
 /** Everything the Skills page's note shows, worked out now. Never throws. */
 export function skillDefaultsNote(input: SkillDefaultsNoteInput): SkillDefaultsNote {
   const now = input.now ?? Date.now();
+  // Can usage be recorded now? A folder that can't be written means records may be missing: unknown, never unused.
+  const writable = input.probe === false || probeMindStoneSkillUsageWritable(input.skillsDir, now);
   const policy: SkillDefaultsPolicy | undefined = readSkillDefaultsPolicy(input.skillsDir);
   const usage = readMindStoneSkillUsage(input.skillsDir);
   const windowStart = now - SKILL_UNUSED_WINDOW_MS;
@@ -98,7 +103,7 @@ export function skillDefaultsNote(input: SkillDefaultsNoteInput): SkillDefaultsN
   let unknownReason: SkillDefaultsNote["usage"]["unknownReason"];
   if (usage.unreadable.length) unknownReason = "unreadable";
   else if (since === undefined) unknownReason = "not_recorded";
-  else if (input.writeFailedAt !== undefined) unknownReason = "write_failed";
+  else if (!writable || input.writeFailedAt !== undefined || (usage.writeFailedAt !== undefined && Date.parse(usage.writeFailedAt) > windowStart)) unknownReason = "write_failed";
   else if (since > windowStart || since > now) unknownReason = "too_soon";
   else if (usage.fullFormAt && Date.parse(usage.fullFormAt) > windowStart) unknownReason = "full_form";
   else if (input.listers.unreadable.length) unknownReason = "listers_unreadable";
@@ -125,13 +130,13 @@ export function skillDefaultsNote(input: SkillDefaultsNoteInput): SkillDefaultsN
   const state = noteState(input.skillsDir);
   const judgeableFrom = since !== undefined ? new Date(since + SKILL_UNUSED_WINDOW_MS).toISOString() : undefined;
   const body = {
+    state,
     builtinsOnBefore,
     usage: { ...(usage.since ? { since: usage.since } : {}), ...(judgeableFrom ? { judgeableFrom } : {}), known, ...(unknownReason ? { unknownReason } : {}) },
     skills,
   };
   return {
     show: builtinsOnBefore.length > 0 && state === "open" && skills.length > 0,
-    state,
     ...(policy?.at ? { policyAt: policy.at } : {}),
     ...body,
     etag: `"${createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 32)}"`,
@@ -151,7 +156,7 @@ export function closeSkillDefaultsNote(skillsDir: string, state: "kept" | "trimm
 
 export type TrimCheck =
   | { ok: true; skills: { id: string; unused: boolean }[] }
-  | { ok: false; status: 400 | 409; code: "invalid" | "default_skill" | "not_on" | "state_changed"; error: string };
+  | { ok: false; status: 400 | 409; code: "invalid" | "default_skill" | "not_on" | "state_changed" | "note_closed"; error: string };
 
 /**
  * Checks a trim against the note as it is now: a non-empty list of distinct ids, each a built-in other than qa that is
@@ -163,6 +168,8 @@ export function checkSkillDefaultsTrim(note: SkillDefaultsNote, request: { skill
     return { ok: false, status: 400, code: "invalid", error: "skills must be a list of distinct skill ids, at least one" };
   }
   if (typeof request.etag !== "string" || !request.etag) return { ok: false, status: 400, code: "invalid", error: "etag must be the etag the list was read with" };
+  // Kept or trimmed elsewhere (another tab, another Admin): the note is closed for good, and nothing more is turned off.
+  if (note.state !== "open") return { ok: false, status: 409, code: "note_closed", error: `the note was closed (${note.state}) since the list was read; nothing was turned off` };
   if ((ids as string[]).includes("qa")) return { ok: false, status: 400, code: "default_skill", error: "qa is on by default and isn't turned off here; use Disable on the Skills page" };
   const on = new Map(note.skills.map((skill) => [skill.id, skill]));
   const notOn = (ids as string[]).filter((id) => !on.has(id));

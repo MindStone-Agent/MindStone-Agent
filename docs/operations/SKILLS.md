@@ -344,8 +344,9 @@ Console's Skills page offers a way back to the new default, once (#462, `GET /ad
   any of the listed skills, chosen by the Admin. Each is put back **off by default**, never disabled and never
   uninstalled: Enable turns it on again, and a persona or workflow that lists it still brings it on while it
   answers. `qa` is refused (`400`, `default_skill`), as is a skill that isn't on or an unknown id (`409`,
-  `not_on`), and anything changed since the note was read (`409`, `state_changed`, its etag); each `409` carries the
-  note as it is now. Each skill is audited on its own line, `skill_turned_off` with the user and a reason:
+  `not_on`), anything changed since the note was read (`409`, `state_changed`, its etag, which covers the note's
+  state too), a note already kept or trimmed elsewhere (`409`, `note_closed`: nothing more is turned off), and a list
+  of disabled skills that can't be read (`409`, `list_unreadable`); each `409` carries the note as it is now. Each skill is audited on its own line, `skill_turned_off` with the user and a reason:
   `unused_30_days` when it was in the unused set when checked, otherwise `admin_chose`.
 - **Keeping them** (`POST /admin/skill-defaults/keep`, `{}`): nothing changes; audited
   (`skill_defaults_note_kept`). Keeping or turning any off closes the note for good (`note.state` in

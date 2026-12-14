@@ -6265,7 +6265,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       if (!listed.ok) {
-        refuse(409, { error: listed.error, code: listed.code }, { reason: listed.code, target: "skill_defaults" });
+        // Like every 409 here, with the note as it is now (the list can't be read, so it shows no skill on).
+        refuse(409, { error: listed.error, code: listed.code, note: skillDefaultsNoteNow(config, paths) }, { reason: listed.code, target: "skill_defaults" });
         return;
       }
       // Each skill on its own line, with why: the Admin chose it, or it was in the unused set when checked.

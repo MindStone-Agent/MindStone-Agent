@@ -57,6 +57,11 @@ keep leaves the note open|G8 keep closes the note|packages/mindstone-gateway/src
 a refusal comes without the note|G4 an unknown id is refused, with the note|packages/mindstone-gateway/src/index.ts|{ error: checked.error, code: checked.code, ...(checked.status === 409 ? { note } : {}) }|{ error: checked.error, code: checked.code }
 GET /admin/skills loses listedBy|G2 GET /admin/skills carries listedBy|packages/mindstone-gateway/src/index.ts|      ...(skill.source === "installed" && listers.bySkill[skill.id]?.length ? { listedBy:|      ...(false && listers.bySkill[skill.id]?.length ? { listedBy:
 a terminal turn records nothing, so the note suggests|T after a terminal turn, usage is unknown and nothing is suggested|packages/mindstone-core/src/chat/run.ts|, onFullForm: () => recordTerminalSkillsFullForm(skillsDirFromConfig(input.config)) },| },
+the usage folder isn't probed|N3 a usage folder that can't be written is unknown, after a restart too|packages/mindstone-core/src/skills/defaults-note.ts|  const writable = input.probe === false {PIPE}{PIPE} probeMindStoneSkillUsageWritable(input.skillsDir, now);|  const writable = input.probe === false {PIPE}{PIPE} now > 0 {PIPE}{PIPE} probeMindStoneSkillUsageWritable(input.skillsDir, now);
+a failure kept on disk is ignored|N3 a write that failed in the last 30 days, kept on disk, is unknown|packages/mindstone-core/src/skills/defaults-note.ts| {PIPE}{PIPE} (usage.writeFailedAt !== undefined && Date.parse(usage.writeFailedAt) > windowStart)) unknownReason = "write_failed";|) unknownReason = "write_failed";
+the etag leaves out the note's state|N5 the etag changes when the note is closed|packages/mindstone-core/src/skills/defaults-note.ts|update(JSON.stringify(body))|update(JSON.stringify({ ...body, state: "open" }))
+a closed note still takes a trim|N5 a closed note refuses a trim|packages/mindstone-core/src/skills/defaults-note.ts|  if (note.state !== "open") return|  if (false) return
+an Admin's own skill under a built-in's id counts as a built-in on (the reviewer's R7)|N5 an Admin's own skill under a built-in's id isn't listed|packages/mindstone-core/src/skills/defaults.ts|      return loaded.ok && loaded.skill.artifact.origin === "builtin";|      return loaded.ok;
 EOT
 
 killed=0
