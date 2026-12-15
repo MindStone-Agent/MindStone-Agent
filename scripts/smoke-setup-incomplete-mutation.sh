@@ -53,7 +53,7 @@ if anchors_only; then
   for name in ${all_names}; do
     if apply_out="$(MUTATION_ANCHORS_ONLY=1 python3 "${MUTANTS_PY}" apply "${name}" "${ORIG}" 2>&1)"; then anchors_ok; else anchors_stale "${name}" "${apply_out}"; fi
   done
-  anchors_finish setup-incomplete "first occurrence of OLD after ANCHOR"
+  anchors_finish setup-incomplete "first OLD within 3000 chars after ANCHOR; ANCHOR exactly once, OLD exactly once there or its recorded count"
 fi
 selected=""
 selected_count=0

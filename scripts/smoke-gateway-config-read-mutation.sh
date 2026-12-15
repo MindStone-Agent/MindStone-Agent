@@ -141,8 +141,10 @@ run_mutant() {
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
 if anchors_only; then
-  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does.
-  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4"; fi; }
+  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does. The 5th,
+  # T, is how many times OLD is in the file (the real mutate ignores it): anchors-only mode wants exactly T, so a new
+  # copy of OLD that would move the Nth is stale.
+  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4${5:+:$5}"; fi; }
   run_mutant() { anchors_mutant "$1"; }
 fi
 
@@ -165,14 +167,14 @@ mutate "${GATEWAY}" '  if (!loadedConfig.config) {
     return false;
   }
 ' ''
-mutate "${GATEWAY}" '    config: loadedConfig.config.gateway?.auth,' '    config: loadedConfig.config?.gateway?.auth,' 1
+mutate "${GATEWAY}" '    config: loadedConfig.config.gateway?.auth,' '    config: loadedConfig.config?.gateway?.auth,' 1 2
 run_mutant R2 "F missing: sessions without the token: 503"
 mutate "${GATEWAY}" '  if (!loadedConfig.config) {
     rejectWebSocket(socket, 503, "the gateway'"'"'s config file doesn'"'"'t load");
     return false;
   }
 ' ''
-mutate "${GATEWAY}" '    config: loadedConfig.config.gateway?.auth,' '    config: loadedConfig.config?.gateway?.auth,' 2
+mutate "${GATEWAY}" '    config: loadedConfig.config.gateway?.auth,' '    config: loadedConfig.config?.gateway?.auth,' 2 2
 run_mutant R2w "F missing: WebSocket upgrade without the token: refused"
 mutate "${WIZARD}" '  const { target, mode, owner } = configWriteTarget(configPath);
   writeFileAtomicSync(target, stableJson(config), mode, owner);' '  writeFileSync(configPath, stableJson(config), "utf-8");'
@@ -224,7 +226,7 @@ mutate "${STATUS}" '  const configError = loadedConfig.error ?? (loadedConfig.ex
 run_mutant N4 "L missing: /status reports the file as it is"
 mutate "${DOCTOR}" 'loadedConfig.error === CONFIG_NOT_AN_OBJECT ? "Config is a JSON object" : "Config parses as JSON"' 'CONFIG_NOT_AN_OBJECT && "Config parses as JSON"'
 run_mutant N5 "L array: the doctor says the config is not a JSON object"
-if anchors_only; then anchors_finish gateway-config-read "exactly once, or the Nth occurrence where named"; fi
+if anchors_only; then anchors_finish gateway-config-read "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
 
 if [[ "${killed_count}" -eq 0 ]] || { [[ -z "${ONLY:-}" ]] && [[ "${killed_count}" -ne "${EXPECTED_MUTANTS}" ]]; }; then
   echo "ERROR: ${killed_count} mutants ran (expected ${EXPECTED_MUTANTS}, or at least 1 with ONLY)" >&2

@@ -94,6 +94,10 @@ def locate_rpc():
 
 MUTANTS["rpc-not-implemented-code"] = locate_rpc()
 
+# MUTATION_ANCHORS_ONLY=1 (#610): how many times a mutant's OLD is within 3000 characters after its ANCHOR, where that
+# isn't 1 (the apply changes the first). Anchors-only mode wants exactly this count.
+ANCHORS_WINDOW_COUNTS = {"doctor-invalid-mode-no-fix": 2}
+
 
 def restore(originals):
     for rel in FILES:
@@ -116,6 +120,17 @@ def main():
         if not anchors_only: restore(originals)
         path = os.path.join(ROOT, rel)
         text = open(path).read()
+        if anchors_only:
+            # Exact counts, so a new copy of either text that would move what the real apply changes is stale: ANCHOR
+            # exactly once in the file, and OLD exactly once (or its recorded count) where the apply below looks for it,
+            # from ANCHOR to 3000 characters after it.
+            anchors = text.count(anchor)
+            if anchors != 1:
+                sys.exit(f"mutant {name}: its anchor is in the build {anchors} times, wanted exactly 1: {anchor!r}")
+            start = text.find(anchor)
+            olds, wanted = text[start:start + 3000 + len(old)].count(old), ANCHORS_WINDOW_COUNTS.get(name, 1)
+            if olds != wanted:
+                sys.exit(f"mutant {name}: its text is in the build {olds} times within 3000 characters after the anchor, wanted exactly {wanted}: {old!r}")
         at = text.find(anchor)
         if at < 0:
             sys.exit(f"mutant {name}: its anchor is not in the build: {anchor!r}")

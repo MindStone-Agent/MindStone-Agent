@@ -155,8 +155,10 @@ run_mutant() {
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
 if anchors_only; then
-  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does.
-  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4"; fi; }
+  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does. The 5th,
+  # T, is how many times OLD is in the file (the real mutate ignores it): anchors-only mode wants exactly T, so a new
+  # copy of OLD that would move the Nth is stale.
+  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4${5:+:$5}"; fi; }
   run_mutant() { anchors_mutant "$1"; }
 fi
 
@@ -256,7 +258,7 @@ RPC_SITE='    if (refusesUserSession(loadedConfig.config, params.sessionKey, ses
 # The four RPC sites in file order: chat.history, chat.inject, chat.send, chat.abort.
 for spec in "M42|1|12 RPC over HTTP chat.history \(key\): 403" "M43|2|12 RPC over HTTP chat.inject \(key\): 403" "M44|3|12 RPC over HTTP chat.send \(key\): 403" "M45|4|12 RPC over HTTP chat.abort \(key\): 403"; do
   IFS='|' read -r mid nth expected <<<"${spec}"
-  mutate "${GATEWAY}" "${RPC_SITE}" '' "${nth}"
+  mutate "${GATEWAY}" "${RPC_SITE}" '' "${nth}" 4
   run_mutant "${mid}" "${expected}"
 done
 mutate "${GATEWAY}" '    if (refusesUserSession(loadedConfig.config, url.searchParams.get("sessionKey"), sessionKey)) {' '    if (false) {'
@@ -265,7 +267,7 @@ HTTP_SITE='    if (refusesUserSession(loadedConfig.config, input.sessionKey, ses
 # The three HTTP sites in file order: /chat/send, /chat/abort, /chat/inject.
 for spec in "M47|1|12 HTTP send \(key\): 403" "M48|2|12 HTTP abort \(key\): 403" "M49|3|12 HTTP inject \(key\): 403"; do
   IFS='|' read -r mid nth expected <<<"${spec}"
-  mutate "${GATEWAY}" "${HTTP_SITE}" '    if (false) {' "${nth}"
+  mutate "${GATEWAY}" "${HTTP_SITE}" '    if (false) {' "${nth}" 3
   run_mutant "${mid}" "${expected}"
 done
 
@@ -391,7 +393,7 @@ run_mutant UM15 "U1 decideAdminAccess reads the recorded role" module
 mutate "${MODULE}" '  const user = forwardedUserOf(req);
   return { userId: user.userId, conversationId: user.conversationId };' '  return { userId: req.headers["x-mindstone-user-id"] as string | undefined, conversationId: req.headers["x-mindstone-conversation-id"] as string | undefined };'
 run_mutant UM16 "U1 usageAttributionOf reads the record" module
-if anchors_only; then anchors_finish signed-identity "exactly once, or the Nth occurrence where named"; fi
+if anchors_only; then anchors_finish signed-identity "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).

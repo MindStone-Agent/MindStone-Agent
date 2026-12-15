@@ -114,5 +114,5 @@ mutant f f-terminal-stops-at-full-range 'if have_tty; then
       while :; do' 'if have_tty && [[ -n "${suggestion}" ]]; then
       while :; do'
 
-if anchors_only; then anchors_finish install-ports "first occurrence of each OLD"; fi
+if anchors_only; then anchors_finish install-ports "first occurrence of each OLD, which occurs exactly once"; fi
 echo "Install ports mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
