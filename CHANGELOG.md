@@ -6,6 +6,25 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.12-beta] - 2026-12-15
+
+Tested with **MindStone Console 0.2.9-beta**.
+
+### What's new for you
+- **A new install turns on only the QA skill, and the agent tells you when another skill would help.** The other fourteen built-in skills are installed and off. On an Admin's turns, and those of connector senders allowed tools, when a request needs a skill that's off, the agent is told to name it, say what it would do and how it's turned on, and offer to go ahead once it's on, never to claim it used it. Activating a persona brings its skills on while it answers, unless an Admin disabled them. Users' own agents don't use skills.
+- **An upgrade keeps your skills as they were.** Nothing that is on is turned off, and a built-in an Admin removed isn't reinstalled. On the Console's Skills page (Console 0.2.9-beta), a note lists the built-in skills other than QA that are on, with when each was last used and the personas or workflows that bring it on. Use is recorded from this release. After 30 days, the note pre-checks the ones not loaded in that time, unless a persona or workflow in use lists them or they were turned on recently. If MindStone can't be sure (for example, when the terminal chat or the TUI used skills in the last 30 days), it pre-checks none. You choose which to turn back off, or keep them all. A skill turned off this way stays installed: Turn on brings it back (it needs advanced settings), and a persona that lists it still turns it on while that persona answers.
+- **A connector that couldn't start because of a brief outage now starts by itself.** If a connector's start at gateway boot fails because the network, DNS or the provider was briefly unreachable (a timeout, a refused connection, or an HTTP 5xx, 429 or 408), the gateway tries again after 5 seconds, 15 seconds and 1 minute, then every 5 minutes until it starts. This covers every connector the gateway starts: Teams, Telegram, Slack, Discord, email and Google Calendar. Its status reads retrying, with the next try time, where before it stayed down until someone restarted the gateway. A failure another try can't fix (a bad token or other 4xx, a missing secret, a bad setting, a certificate the gateway won't accept) still stops with its reason.
+- **The gateway's log records each chat answered with the setup line,** so on an install that isn't set up yet you can tell a chat that was answered from one that never arrived.
+
+### Before you upgrade
+- **Update the Console to 0.2.9-beta with this release** to get the Skills page's note and its On and Off labels. An older Console still works: it shows a skill that is off by default as Disabled, with Enable, which turns it on (advanced settings).
+- **Every turn that gets skills is now a little longer.** It carries an "Available to turn on" block: the fourteen built-ins' lines take about 6,200 characters, plus about 1,200 of instructions, and the whole block never passes 12,000. On a model with a small context window, set `skills.listAvailable` to `false` (in the config, or `PATCH /admin/config/skills`) to leave it out.
+- **A fresh install no longer turns on the personas' skills.** If your setup or tests expect them on in a new install, activate the persona (it brings its skills) or turn the skills on from the Skills page. Scripts reading `GET /admin/skills` see the off-by-default skills as `disabled: true` (fourteen on a fresh install).
+- **Going back to 0.3.11-beta or earlier turns every installed built-in skill on,** including the ones off by default and any you turned off from the note. A Disable or Enable made there clears the off-by-default list, so coming back keeps those skills on.
+- **Building a draft from a built-in under its own id now needs force,** because every built-in is installed, on or off. Give the draft a new id to keep the built-in.
+- **Connector start failures log new lines.** `connector <id>: failed to start: ...` is replaced by `start failed (attempt N): ...; retrying in ...`, `started after N failed attempt(s)` and `start failed (not retried: <class>): ...`. A connector waiting to retry has status `retrying`, not `error`. Update any alert or log search that matched the old line.
+- **A log search for a connector's old setup-incomplete line** (`... was answered with the setup-incomplete line`) needs the new text, `setup_incomplete: a connector`.
+
 ### Added
 - **Only QA is on by default, and the agent knows every skill it could turn on (#462).** A new install installs all fifteen built-in skills and turns on only `qa`; the other fourteen are **off by default**, a list of their own (`offByDefault` in `<skills dir>/disabled.json`). A skill that is off by default is out of a turn unless that turn's persona or workflow step lists it: activating a persona brings its skills with it, and adding one that stays inactive turns nothing on. An Admin's Disable wins over every list, and Turn on on the Skills page (the Enable action, advanced settings) turns a skill on everywhere, taking it off both lists. Seeding writes the off entry before the skill's folder, so a stop part-way leaves a skill off, never on.
   - **"Available to turn on":** every turn that gets skills also gets one line per skill that is here but not on for it (off, not in the turn's list, disabled by an Admin, or a built-in an Admin uninstalled), in the catalog's form, grouped by how it is turned on, with the personas and workflows that bring it on. It tells the agent to name the skill, say what it would do and where it is turned on, offer to go ahead once it is on, never claim it used it, name only skills in its prompt, and point to the Skill Builder when nothing fits. Its text comes only from installed skills and the shipped built-ins, never a draft or a pending proposal, through the catalog's one-line, capped rendering. It has its own budget, so it never takes from the turn's own skills: full lines up to 8,000 characters, then short lines, then ids, then a count ("and N more"), and the whole block, instructions included, never passes 12,000 characters. The fourteen built-ins' lines take about 6,200. Users' own agents get no skills and no block.
@@ -865,7 +884,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.11-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.12-beta...HEAD
+[0.3.12-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.11-beta...v0.3.12-beta
 [0.3.11-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.10-beta...v0.3.11-beta
 [0.3.10-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.9-beta...v0.3.10-beta
 [0.3.9-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.8-beta...v0.3.9-beta
