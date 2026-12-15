@@ -14,4 +14,5 @@ export * from "./describe-tool.js";
 export * from "./code.js";
 export * from "./files-mirror.js";
 export * from "./usage.js";
+export * from "./defaults-note.js";
 export * from "./audit.js";

@@ -407,6 +407,7 @@ Ollama Cloud plans limit how many requests run at once (one on the free plan whe
 #### A5. Update, restart, stop and uninstall
 
 - **Update:** run the step A1 command again, with the same `--dir` if you used one (`--admin-email` isn't needed again). It keeps the refs and ports saved in `.env`, rebuilds both images, and never regenerates a secret or touches your data. To move to other versions, pass `--ref` and `--console-ref`. The installer pins each ref to the commit it installs: an install made from a release stays at that release, and one made from a branch (`main`) moves to its newest commit when you run it again (until an update from the Console pins it to a release).
+- **Skills after updating from 0.3.11-beta or earlier** (#462): skills that were on stay on, and the built-ins an update adds come in Off (usually only `integration-builder`, the one built-in earlier releases never installed; SKILLS.md has the exceptions). When built-ins other than QA were on before, the Console's Skills page then shows a note listing them, to keep them or to turn off the ones the Admin checks. The note pre-checks the skills it found unused: not loaded, installed or turned on in the last 30 days, and not listed by a workflow or by a persona that can answer. None are pre-checked while usage is unknown, which includes the first 30 days of records. Nothing is turned off until the Admin confirms, and after the Admin keeps them or turns some off, the note doesn't show again. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
 - **Update from the Console:** with the host updater (on by default), an Admin can install a newer release from MindStone settings > Updates ([docs/operations/UPDATES.md](docs/operations/UPDATES.md)). On an install made with an installer from 0.3.5-beta or earlier, the **Update to** button is refused ("`.env` pins no commit"), and the host updater can't fix itself. Run the install command for the newest release once, with `--with-updater` and your `--dir` if you used one; the Updates card shows the release and its Console version:
 
   ```bash
@@ -608,6 +609,8 @@ If they differ, the gateway runs, but the CLI's health checks report it as down.
 #### B4. Update later
 
 Re-run the install command from step B1, with the same options if you used any (`--dir`, `--no-link`). It pulls the latest `main`, rebuilds, and keeps your `.runtime/` data; an existing `config.json` is left exactly as it is. Then restart the gateway (`mindstone gateway restart`, or reinstall the service).
+
+An update from 0.3.11-beta or earlier keeps every skill that was on; step A5 says what it adds and what the Skills page's note offers.
 
 With `multiUser.enabled` on: Users' agents need a Console that signs requests; update the Console first. With Users' agents on and no Console key configured, the gateway refuses every Console request that names a user (step B5.7 sets the key up).
 

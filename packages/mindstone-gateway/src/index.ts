@@ -523,6 +523,12 @@ import {
   recordMindStoneSkillsFullForm,
   ensureMindStoneSkillUsageSince,
   recordSkillDefaultsPolicy,
+  readSkillDefaultsPolicy,
+  skillDefaultsNote,
+  closeSkillDefaultsNote,
+  checkSkillDefaultsTrim,
+  setMindStoneSkillsOffByDefault,
+  type SkillDefaultsNote,
   builtinRemovedBefore462,
   skillDraftsDir,
   skillsDirFromConfig,
@@ -5650,6 +5656,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // now. Off now, it also reads `disabled: true`, so a Console from before #462 shows it off, with Enable.
     const offByDefault = (id: string) => disabledList.ok && disabledList.offByDefault.has(id) && !disabledList.ids.has(id);
     const onWithPersona = (id: string) => offByDefault(id) && personaSkills?.includes(id) === true;
+    // The personas and workflows whose lists name each skill (#462): the Skills page says "on with" them.
+    const listers = skillListers({ personasDir: personasDirFromConfig(gateConfig.config, paths), workflowsDir: workflowsDirFromConfig(gateConfig.config, paths) });
     const skills = discoverMindStoneSkills(skillsDir).map((skill) => ({
       id: skill.id,
       label: skill.label,
@@ -5661,11 +5669,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id) || (offByDefault(skill.id) && !onWithPersona(skill.id))) ? { disabled: true } : {}),
       ...(skill.source === "installed" && offByDefault(skill.id) ? { offByDefault: true } : {}),
       ...(skill.source === "installed" && onWithPersona(skill.id) && activePersona?.ok ? { onWithPersona: activePersona.persona.name || activePersona.persona.id } : {}),
+      ...(skill.source === "installed" && listers.bySkill[skill.id]?.length ? { listedBy: listers.bySkill[skill.id]!.map(({ kind, id, name }) => ({ kind, id, name })) } : {}),
       // A skill with files (#403): how many and their bytes; GET /admin/skills/<id> has the manifest.
       ...(skill.fileCount ? { fileCount: skill.fileCount, fileBytes: skill.fileBytes } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
     sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/skill-defaults") {
+    // The Skills page's note for an upgraded install (#462): the built-ins on here, when each was last loaded, what
+    // lists it, and the automatic "unused for 30 days" suggestion. Admins only (the gate above), read only.
+    sendJson(res, 200, { ok: true, note: skillDefaultsNoteNow(gateConfig.config, paths) });
     return;
   }
   const skillReadMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
@@ -6226,6 +6241,73 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       syncSkillFilesNow();
       // What was approved: each file's path, size and sha256, so the caller can show it (#403).
       sendJson(res, 200, { ok: true, skill: { id, source: "installed", ...(result.files.length ? { files: result.files } : {}) } });
+    });
+    return;
+  }
+  if (req.method === "POST" && (url.pathname === "/admin/skill-defaults/trim" || url.pathname === "/admin/skill-defaults/keep")) {
+    // The upgraded install's note (#462). Trim turns the chosen built-ins (never qa) back to the default, off by
+    // default: nothing is uninstalled, and Enable turns each on again. Keep leaves them as they are. Either closes the
+    // note for good. Admins only (the gate above), with the signed user id every write carries; no advanced-settings
+    // permission (turning skills off, as Disable). Checked again under the write lock against the note the Admin read
+    // (its etag): anything changed since is a 409 with the note as it is now.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
+    const keep = url.pathname.endsWith("/keep");
+    await withAdminWriteLock(() => {
+      const config = readGatewayConfigFile(configPath).config;
+      const note = skillDefaultsNoteNow(config, paths);
+      // Every 409 here carries the note as it is now, so the Skills page shows what changed.
+      const conflict = (code: string, error: string, now = note) => refuse(409, { error, code, note: now }, { reason: code, target: "skill_defaults" });
+      if (keep) {
+        if (!readSkillDefaultsPolicy(skillsDir)) {
+          conflict("no_note", "there is no note to close on this install");
+          return;
+        }
+        if (note.state !== "open") {
+          // Closed elsewhere (trimmed or kept): Keep never reopens or rewrites it.
+          conflict("note_closed", `the note was closed (${note.state}) since it was read; nothing changed`);
+          return;
+        }
+        try {
+          closeSkillDefaultsNote(skillsDir, "kept");
+        } catch {
+          refuse(500, { error: "the note's state could not be written; check the skills directory on the gateway host", code: "write_failed" }, { reason: "write_failed", target: "skill_defaults" });
+          return;
+        }
+        appendAdminAudit(paths.dataDir, { userId, action: "skill_defaults_note_kept", skills: note.skills.map((skill) => skill.id) });
+        sendJson(res, 200, { ok: true, note: skillDefaultsNoteNow(config, paths) });
+        return;
+      }
+      const checked = checkSkillDefaultsTrim(note, body);
+      if (!checked.ok) {
+        if (checked.status === 409) conflict(checked.code, checked.error);
+        else refuse(checked.status, { error: checked.error, code: checked.code }, { reason: checked.code, target: "skill_defaults" });
+        return;
+      }
+      let listed: ReturnType<typeof setMindStoneSkillsOffByDefault>;
+      try {
+        listed = setMindStoneSkillsOffByDefault(skillsDir, checked.skills.map((skill) => skill.id));
+      } catch {
+        refuse(500, { error: "the list of skills off by default could not be written; nothing was turned off", code: "write_failed" }, { reason: "write_failed", target: "skill_defaults" });
+        return;
+      }
+      if (!listed.ok) {
+        // The note as it is now (the list can't be read, so it shows no skill on).
+        conflict(listed.code, listed.error, skillDefaultsNoteNow(config, paths));
+        return;
+      }
+      // Each skill on its own line, with why: the Admin chose it, or it was in the unused set when checked.
+      for (const skill of checked.skills) {
+        appendAdminAudit(paths.dataDir, { userId, action: "skill_turned_off", skill: skill.id, reason: skill.unused ? "unused_30_days" : "admin_chose", offByDefault: true });
+      }
+      try {
+        if (readSkillDefaultsPolicy(skillsDir)) closeSkillDefaultsNote(skillsDir, "trimmed");
+      } catch {
+        // The skills are off already; the note may show again, with the rest.
+      }
+      syncSkillFilesNow();
+      sendJson(res, 200, { ok: true, turnedOff: checked.skills.map((skill) => ({ id: skill.id, reason: skill.unused ? "unused_30_days" : "admin_chose" })), note: skillDefaultsNoteNow(config, paths) });
     });
     return;
   }
@@ -9831,6 +9913,46 @@ function noteSkillUsageWrite(ok: boolean): void {
 /** When this process last failed to record skill usage (#462), if it did. */
 export function skillUsageWriteFailure(): number | undefined {
   return skillUsageWriteFailedAt;
+}
+
+/**
+ * When each skill was last installed or turned on, from the admin audit log (#462): a skill turned on in the last 30
+ * days isn't counted as unused. A log that can't be read is unknown (undefined); no log yet is none.
+ */
+function skillsTurnedOnAt(dataDir: string): Map<string, string> | undefined {
+  let text: string;
+  try {
+    text = readFileSync(`${dataDir}/admin/audit.jsonl`, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? new Map() : undefined;
+  }
+  const at = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    if (!line.includes("skill_installed") && !line.includes("skill_enabled")) continue;
+    try {
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown; at?: unknown; unchanged?: unknown };
+      if ((event.action !== "skill_installed" && event.action !== "skill_enabled") || event.unchanged === true) continue;
+      if (typeof event.skill !== "string" || typeof event.at !== "string") continue;
+      // Installed off by default isn't turned on.
+      if ((event as { offByDefault?: unknown }).offByDefault === true) continue;
+      const previous = at.get(event.skill);
+      if (!previous || previous < event.at) at.set(event.skill, event.at);
+    } catch {
+      // A line cut short: the rest still count.
+    }
+  }
+  return at;
+}
+
+/** The Skills page's note (#462), as it is now: core's skillDefaultsNote over this install's folders and audit log. */
+function skillDefaultsNoteNow(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): SkillDefaultsNote {
+  return skillDefaultsNote({
+    skillsDir: skillsDirFromConfig(config, paths),
+    listers: skillListers({ personasDir: personasDirFromConfig(config, paths), workflowsDir: workflowsDirFromConfig(config, paths) }),
+    referencedPersonaIds: referencedPersonaIds(config, paths),
+    turnedOnAt: skillsTurnedOnAt(paths.dataDir),
+    ...(skillUsageWriteFailedAt !== undefined ? { writeFailedAt: skillUsageWriteFailedAt } : {}),
+  });
 }
 
 /** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */

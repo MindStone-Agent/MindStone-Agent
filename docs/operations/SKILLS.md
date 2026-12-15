@@ -339,6 +339,40 @@ No record goes back before this release: the usage ledger keeps only the tool's 
 loaded, and session transcripts are people's conversations, so neither is read for it. A failed gateway write is
 remembered by the gateway, so a skill is never counted as unused for want of a record.
 
+## Turning built-ins back to the default (upgraded installs)
+
+An install upgraded from a release that turned the personas' skills on keeps them on (see "Default skills"). The
+Console's Skills page offers a way back to the new default, once (#462, `GET /admin/skill-defaults`):
+
+- **When it shows:** the policy marker lists built-ins that were on before this release (`builtinsOnBefore`), the
+  note hasn't been closed, and a built-in other than `qa` is on now. A fresh install never shows it, even after an
+  Admin turns skills on.
+- **What it lists:** every built-in other than `qa` that is on now, with the last time `skill_load` loaded it (or no
+  record yet), and the personas and workflows whose lists name it (`listedBy`).
+- **The suggestion, `unused`:** loaded in the last 30 days, listed by a persona the config can make answer (the
+  active one, a route's, an agent's own, a workflow step's) or by a workflow, or installed or turned on in the last
+  30 days (the admin audit log) is not unused; the rest is. Unknown is never unused: until recording has run 30 days
+  (`usage.judgeableFrom`), and while a gateway turn carried skills in full in the last 30 days, a usage record can't
+  be read or written, a persona or workflow can't be read, or the audit log can't be read, nothing is suggested
+  (`usage.known: false` with `unknownReason`).
+- **Turning skills off** (`POST /admin/skill-defaults/trim`, `{ "skills": [ids], "etag": "<the note's etag>" }`):
+  any of the listed skills, chosen by the Admin. Each is put back **off by default**, never disabled and never
+  uninstalled: Enable turns it on again, and a persona or workflow that lists it still brings it on while it
+  answers. `qa` is refused (`400`, `default_skill`), as is a skill that isn't on or an unknown id (`409`,
+  `not_on`), anything changed since the note was read (`409`, `state_changed`, its etag, which covers the note's
+  state too), a note already kept or trimmed elsewhere (`409`, `note_closed`: nothing more is turned off), and a list
+  of disabled skills that can't be read (`409`, `list_unreadable`); each `409` carries the note as it is now. Each skill is audited on its own line, `skill_turned_off` with the user and a reason:
+  `unused_30_days` when it was in the unused set when checked, otherwise `admin_chose`.
+- **Keeping them** (`POST /admin/skill-defaults/keep`, `{}`): nothing changes; audited
+  (`skill_defaults_note_kept`). A note already kept or trimmed elsewhere is refused (`409`, `note_closed`, with the
+  note as it is now) and stays as it was; with no marker, `409` (`no_note`). Keeping or turning any off closes the note for good (`note.state` in
+  `defaults-policy.json`).
+- Both need the Admin role and, like every admin write, the user id (signed, where the gateway enforces signed
+  identity). Neither needs advanced settings: they only turn skills off.
+
+`scripts/smoke-skill-defaults-note.sh` checks the note, the suggestion's rules and the routes on a gateway upgraded
+from the 0.3.11 layout; `scripts/smoke-skill-defaults-note-mutation.sh` breaks each rule and checks the smoke fails.
+
 ## Artifact layout
 
 ```text
