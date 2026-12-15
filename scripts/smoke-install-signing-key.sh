@@ -896,7 +896,7 @@ awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' "${GW}/.e
 printf '\nMINDSTONE_UPDATER_CHOSEN=maybe' >>"${TMP_DIR}/env-reversed"; cp "${TMP_DIR}/env-reversed" "${GW}/.env"; chmod 600 "${GW}/.env"
 for f in .env compose.yml librechat.yaml console.env.example console.env; do cp -p "${GW}/${f}" "${PB_SNAP}/${f}"; done
 prebuild_start() { local f; for f in .env compose.yml librechat.yaml console.env.example console.env; do cp -p "${PB_SNAP}/${f}" "${GW}/${f}"; done; }
-mode_of() { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"; }
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 prebuild_same() { local f; for f in .env compose.yml librechat.yaml console.env.example; do cmp -s "${PB_SNAP}/${f}" "${GW}/${f}" && [[ "$(mode_of "${PB_SNAP}/${f}")" == "$(mode_of "${GW}/${f}")" ]] || return 1; done; }
 no_docker_writes() { ! grep -qE "^docker (tag|image rm) |compose.* (build|stop|restart|down|up|rm)( |$)" "${CALLS}"; }
 no_rollback_files() { [[ -z "$(find "${GW}" -maxdepth 1 -name '*.rollback' -print)" ]]; }
@@ -957,6 +957,17 @@ INJECT
 RUN_INSTALLER="${PB_CRASH_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
 check "(prebuild) a crash in the window (an unbound variable while the secrets are written): exits non-zero and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"SMOKE_UNBOUND_IN_WINDOW: unbound variable"* && "${out}" == *"${PB_MSG}"* ]]'
 check "(prebuild) after the crash: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start, modes too (not the umask's 600)" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+# The same window left with an explicit exit 0: the EXIT trap sees status 0 on every bash (not only 3.2), so the run must still make it non-zero.
+PB_EXIT0_INSTALLER="${TMP_DIR}/install-stack-exit0.sh"
+python3 - "${RUN_INSTALLER:-${INSTALLER}}" "${PB_EXIT0_INSTALLER}" <<'INJECT'
+import sys
+s = open(sys.argv[1]).read()
+anchor = '  fill_signing_key_if_empty "${console_env}"\n'
+open(sys.argv[2], "w").write(s.replace(anchor, '  exit 0\n' + anchor) if s.count(anchor) == 1 else "exit 0\n")
+INJECT
+RUN_INSTALLER="${PB_EXIT0_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
+check "(prebuild) an exit 0 in the window (any bash): exits non-zero and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"${PB_MSG}"* ]] && prebuild_same'
 prebuild_start
 # A stop after the stack has started (the admin account can't be created) keeps the run's files: the stack runs them.
 PU="${TMP_DIR}/prebuild-after-up"

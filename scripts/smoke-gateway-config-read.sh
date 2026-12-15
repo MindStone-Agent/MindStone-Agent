@@ -362,7 +362,7 @@ JS
 touch "${TEMP_RUNTIME}/stop"; wait "${reader_pid}"
 CLI_READS="$(cat "${TEMP_RUNTIME}/reads-cli.json")"
 node -e 'const r = JSON.parse(process.argv[1]); process.exit(r.reads >= 50 && r.torn === 0 && r.missing === 0 ? 0 : 1)' "${CLI_READS}" && say ok "W concurrent reads never see a partial file (CLI writer: ${CLI_READS})" || say fail "W concurrent reads never see a partial file (CLI writer: ${CLI_READS})"
-mode="$(stat -f %Lp "${CONFIG}" 2>/dev/null || stat -c %a "${CONFIG}")"
+mode="$(stat -c %a "${CONFIG}" 2>/dev/null || stat -f %Lp "${CONFIG}")"
 [[ "${mode}" == 600 ]] && say ok "W a 0600 config stays 0600 after the CLI writer" || say fail "W a 0600 config stays 0600 after the CLI writer (now ${mode})"
 # The admin API's writer: config writes while the reader runs.
 reader admin
@@ -406,7 +406,7 @@ JS
 touch "${TEMP_RUNTIME}/stop"; wait "${reader_pid}"
 EGRESS_READS="$(cat "${TEMP_RUNTIME}/reads-egress.json")"
 node -e 'const r = JSON.parse(process.argv[1]); process.exit(r.reads >= 50 && r.torn === 0 && r.missing === 0 ? 0 : 1)' "${EGRESS_READS}" && say ok "W concurrent reads never see a partial file (approval egress writer: ${EGRESS_READS})" || say fail "W concurrent reads never see a partial file (approval egress writer: ${EGRESS_READS})"
-mode="$(stat -f %Lp "${CONFIG}" 2>/dev/null || stat -c %a "${CONFIG}")"
+mode="$(stat -c %a "${CONFIG}" 2>/dev/null || stat -f %Lp "${CONFIG}")"
 [[ "${mode}" == 600 ]] && say ok "W a 0600 config stays 0600 after the egress writer" || say fail "W a 0600 config stays 0600 after the egress writer (now ${mode})"
 cp "${GOOD}" "${CONFIG}"
 # A config reached through a link keeps the link; the target gets the write.
