@@ -509,7 +509,7 @@ const waitIndexed = async (agent, needle, group) => { const until = Date.now() +
 const transcriptKeys = (agent) => walk(join(D, "agents", agent, "transcripts")).filter((f) => f.endsWith(".jsonl")).map((f) => Buffer.from(f.split("/").at(-1).replace(/\.jsonl$/, ""), "base64url").toString());
 const transcriptLines = (agent) => walk(join(D, "agents", agent, "transcripts")).filter((f) => f.endsWith(".jsonl")).reduce((n, f) => n + readFileSync(f, "utf8").split("\n").filter(Boolean).length, 0);
 const grepData = (needle) => walk(D).filter((f) => { try { return readFileSync(f).includes(needle); } catch { return false; } }).map((f) => relative(D, f));
-const NOT_USER_TOOLS = ["web_fetch", "web_search", "delegate", "skill_load", "bash", "read", "write", "edit"];
+const NOT_USER_TOOLS = ["web_fetch", "web_search", "delegate", "skill_load", "skill_describe", "bash", "read", "write", "edit"];
 
 // GU1: two Users; Ranked Recall stays in the agent that was told.
 await group("GU1", async () => {

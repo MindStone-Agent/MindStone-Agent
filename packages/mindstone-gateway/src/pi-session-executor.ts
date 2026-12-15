@@ -1,4 +1,4 @@
-import { createMindStoneToolsStatementExtension } from "./pi-tools-statement-extension.js";
+import { createMindStoneToolsStatementExtension, type OffTool } from "./pi-tools-statement-extension.js";
 import { comparableText } from "./console-conversation-path.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
@@ -113,6 +113,8 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
    * terminal UI are the owner's own.
    */
   ownerTurn?: boolean;
+  /** Tools and connectors off on this install (#462), named in the owner's tools statement with where they are turned on. */
+  offTools?: readonly OffTool[];
 };
 
 type PiModel = {
@@ -1359,7 +1361,7 @@ export function piSessionResourceOptions(options: PiSessionExecutorOptions): PiS
     extensionFactories: [
       ...(options.extensionFactories ?? []),
       // Every turn is told which tools it has, whatever else is switched off: this adds no tool and reads nothing.
-      createMindStoneToolsStatementExtension({ owner: options.ownerTurn !== false }) as unknown as MindStonePiExtensionFactory,
+      createMindStoneToolsStatementExtension({ owner: options.ownerTurn !== false, ...(options.ownerTurn !== false && options.offTools?.length ? { off: options.offTools } : {}) }) as unknown as MindStonePiExtensionFactory,
       ...buildMindStonePiExtensionFactories({
         contextManagement: options.contextManagement,
         compaction: options.compaction,

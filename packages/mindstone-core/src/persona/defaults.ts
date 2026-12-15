@@ -11,9 +11,12 @@
  *   a workflow step's): a persona appearing under it would be active without anyone switching to it.
  * - **Inactive.** Seeding only writes the folder; nothing in the config changes. The Personas page shows it as
  *   available.
- * - **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so a persona whose
- *   list points at skills that aren't installed would leave the agent with none of them. Seeding installs each listed
- *   skill (built-ins only: a seeded persona can't bring a skill of its own) that isn't installed already, unless the
+ * - **With its skills, off.** A persona's skills.json limits the turn to those skills while it's active, so a persona
+ *   whose list points at skills that aren't installed would leave the agent with none of them. Seeding installs each
+ *   listed skill off by default (#462: built-ins only, a seeded persona can't bring a skill of its own), so it is on
+ *   only while that persona answers (or after an Admin turns it on), never because the persona was added. The gateway
+ *   seeds every built-in skill this way before the personas, so this is only a fallback. A listed skill that isn't
+ *   installed already is installed, unless the
  *   admin uninstalled it before (the audit log says so, or it is a default skill seeded once and gone since); the
  *   persona is then added without that skill on its list (unless every skill it lists was removed: an empty list
  *   would mean every skill, so it keeps its list, naming skills that aren't installed). A folder already in the skills
@@ -28,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { builtinMindStoneSkills, writeInstalledMindStoneSkill } from "../skills/artifacts.js";
 import { readSeededDefaultSkills } from "../skills/defaults.js";
+import { setMindStoneSkillsOffByDefault } from "../skills/disabled.js";
 import { buildMindStoneSkillsPrompt, renderMindStoneSkillCatalogEntry, renderMindStoneSkillForPrompt } from "../skills/prompt.js";
 import { PERSONA_PROPOSAL_ID } from "./create.js";
 import { loadMindStonePersona } from "./load.js";
@@ -143,8 +147,16 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
       }
     }
     // Skills first: if the copy below fails, the next start finds them installed and adds the persona then.
+    // Off by default (#462): the entries first, then the folders, so a stop part-way leaves a skill off, never on.
+    if (toInstall.length > 0) {
+      const listed = setMindStoneSkillsOffByDefault(options.skillsDir, toInstall.map((entry) => entry.skillId));
+      if (!listed.ok) {
+        skipped.push({ id, reason: "invalid", detail: listed.error });
+        continue;
+      }
+    }
     for (const entry of toInstall) {
-      writeInstalledMindStoneSkill(options.skillsDir, entry.builtin!.artifact, entry.builtin!.skillMarkdown ?? "");
+      writeInstalledMindStoneSkill(options.skillsDir, entry.builtin!.artifact, entry.builtin!.skillMarkdown ?? "", { offByDefault: true });
       skillsInstalled.push(entry.skillId);
     }
     // An empty list would mean every skill: with all of them removed, the persona keeps its list (the runtime reports

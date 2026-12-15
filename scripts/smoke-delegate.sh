@@ -60,6 +60,9 @@ const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; 
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "none" }, http: { chatCompletions: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
+// The "Available to turn on" block (#462) quotes the skills left out of a turn, with their descriptions; this smoke
+// checks which skills a turn has (by those descriptions), so the block is off here. smoke-skill-availability.sh checks it.
+c.skills = { ...(c.skills ?? {}), listAvailable: false };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "default", defaultModel: "stub/m1" }, helper: { id: "helper", defaultModel: "stub/m1", description: "Answers delegated questions" } };
 c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", embeddingProvider: "ollama:stub-embed", autoRecall: true };
 c.workspace = { root: root + "/work" };

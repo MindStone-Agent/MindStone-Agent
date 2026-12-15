@@ -69,6 +69,10 @@ c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "AG3_TOKEN"}
 c["gateway"]["admin"] = {"tokenEnv": "AG3_ADMIN_TOKEN"}
 c["gateway"]["http"] = {"chatCompletions": {"enabled": True}}
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "pi-agent"), "gatewayBuiltinTools": ["read"], "noContextFiles": True}}
+# The "Available to turn on" block (#462) quotes the skills a turn's list leaves out, with their descriptions; this
+# smoke checks which skills a turn has (by those descriptions), so the block is off here. smoke-skill-availability.sh
+# checks the block.
+c["skills"] = {**c.get("skills", {}), "listAvailable": False}
 c["agents"] = {
     "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/m1"},
     "helper": {"id": "helper", "defaultModel": "stub/m1", "description": "Answers delegated questions"},
