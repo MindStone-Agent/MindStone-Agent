@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
-import { literalConfigValueText } from "./local-models.js";
+import { isLocalProviderId, literalConfigValueText, localProviderKeyEnvName, localProviderKeyFix, localProviderKeyRule } from "./local-models.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
 export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
@@ -276,4 +276,61 @@ export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "prov
 /** The error for a refused value: names the field, never the value. */
 export function refusedKeySourceMessage(description: string, _source?: unknown): string {
   return `${printableKeySourceText(description)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
+}
+
+/**
+ * Why a local provider's key or header value isn't used, or undefined when it
+ * is: it runs a command, or it reads a variable other than the provider's own
+ * localProviderKeyEnvName(id). A literal (a stored secret) is always used.
+ * Applies to local providers only (isLocalProviderId), whatever
+ * MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES says.
+ */
+export function localKeySourceRefusal(providerId: string, value: string): { kind: "bang" } | { kind: "env"; name: string } | undefined {
+  if (!isLocalProviderId(providerId)) return undefined;
+  if (isBangKeySource(value)) return { kind: "bang" };
+  const own = localProviderKeyEnvName(providerId);
+  const name = configValueEnvNames(value).find((entry) => entry !== own);
+  return name === undefined ? undefined : { kind: "env", name };
+}
+
+/** Whether the resolver's source (a command, or a variable by name) is refused for this provider by the local provider rule. */
+export function isLocalKeySourceRefused(providerId: string, source: { kind: "bang" } | { kind: "env"; name: string }): boolean {
+  if (!isLocalProviderId(providerId)) return false;
+  return source.kind === "bang" || source.name !== localProviderKeyEnvName(providerId);
+}
+
+/** The error for a local provider's refused value: the field, where it reads from, the rule and the fix. Never the value. */
+export function localKeySourceMessage(description: string, providerId: string, source: { kind: "bang" } | { kind: "env"; name: string }): string {
+  const from = source.kind === "bang" ? "runs a command" : `reads ${printableKeySourceText(source.name)}`;
+  return `${printableKeySourceText(description)} ${from}, so it isn't used: ${printableKeySourceText(localProviderKeyRule(providerId))}; ${printableKeySourceText(localProviderKeyFix(providerId))}`;
+}
+
+/** A local provider's key or header value that isn't used (localKeySourceRefusal). Never carries the value. */
+export type LocalKeySourceRefusal = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field" | "modelId"> & {
+  source: { kind: "bang" } | { kind: "env"; name: string };
+};
+
+/**
+ * The local providers' key and header values in these Pi agent directories
+ * (models.json and auth.json) that aren't used: each runs a command or reads a
+ * variable other than the provider's own. With `providerId`, only that provider's.
+ */
+export function findLocalKeySourceRefusals(agentDirs: string[], options: { providerId?: string } = {}): LocalKeySourceRefusal[] {
+  const found: LocalKeySourceRefusal[] = [];
+  for (const dir of [...new Set(agentDirs.map((entry) => resolve(entry)))]) {
+    const auth = readJsonObject(join(dir, "auth.json"), "auth.json");
+    const models = readJsonObject(join(dir, "models.json"), "models.json");
+    const sources: Array<[RefusedKeySource["file"], FieldValue[]]> = [];
+    if (models) sources.push(["models.json", modelsJsonFields(models, () => undefined)]);
+    if (auth) sources.push(["auth.json", authJsonFields(auth)]);
+    for (const [file, fields] of sources) {
+      for (const { providerId, field, value, modelId } of fields) {
+        if (options.providerId !== undefined && providerId !== options.providerId) continue;
+        if (typeof value !== "string") continue;
+        const source = localKeySourceRefusal(providerId, value);
+        if (source) found.push({ dir, file, providerId, field, ...(modelId === undefined ? {} : { modelId }), source });
+      }
+    }
+  }
+  return found;
 }

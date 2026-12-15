@@ -501,6 +501,11 @@ import {
   type McpTool,
   ollamaChatModelIds,
   probeOpenAiCompatibleModels,
+  probeProviderModels,
+  isLocalProviderId,
+  localProviderKeyEnvName,
+  localProviderKeyFix,
+  localProviderKeyRule,
   readIsolatedModelsConfig,
   upsertIsolatedProvider,
   buildMindStoneSkillDraft,
@@ -7435,7 +7440,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const body = await readAdminBody(req, res);
     if (!body) return;
-    const parsed = parseProviderRegistration(body, preset.baseUrl, !preset.placeholderApiKey);
+    const parsed = parseProviderRegistration(body, preset.baseUrl, !preset.placeholderApiKey, preset.providerId);
     if ("error" in parsed) {
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: presetId });
       return;
@@ -7455,7 +7460,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // from this body. The gateway's own credentials are host-only: they must
     // never be sent to a provider URL (#38, P2).
     let apiKey: string | undefined;
-    let probeKey: string | undefined;
+    let probeKey: { secret: string } | { env: string } | undefined;
     let keySource: string;
     const refuseHostCredential = () =>
       refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: presetId });
@@ -7471,7 +7476,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Pi reads apiKey as a template ("!cmd" runs a command, "$VAR" reads the
       // environment), so the stored value is escaped to stay a literal key.
       apiKey = literalConfigValue(value);
-      probeKey = value;
+      probeKey = { secret: value };
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
@@ -7481,7 +7486,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       apiKey = `$${parsed.env}`;
-      probeKey = process.env[parsed.env];
+      // The probe reads the variable itself, once the variable has passed the local provider rule.
+      probeKey = { env: parsed.env };
       keySource = `env:${parsed.env}`;
     } else if (preset.placeholderApiKey) {
       apiKey = preset.placeholderApiKey;
@@ -7505,7 +7511,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let visionModels = new Set<string>();
     let textOnlyModels = new Set<string>();
     if (!models) {
-      const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
+      // A local provider's key is read and sent only from a source the local provider rule allows (probeProviderModels).
+      const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), timeoutMs: 5_000 });
       if (!probe.ok) {
         // The key was sent to the URL, so the attempt is audited too.
         refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
@@ -7517,7 +7524,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
       // that answers 401 or 403 is asked once more, with the key that just listed the models.
       if (presetId === "ollama" || presetId === "ollama-cloud") {
-        const cloudKey = presetId === "ollama-cloud" ? probeKey : undefined;
+        const cloudKey = presetId === "ollama-cloud" && probeKey ? ("secret" in probeKey ? probeKey.secret : process.env[probeKey.env]) : undefined;
         const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
         models = chat.ids;
         notChatModels = chat.dropped;
@@ -8687,6 +8694,7 @@ function parseProviderRegistration(
   body: Record<string, unknown>,
   defaultBaseUrl: string,
   remote: boolean,
+  providerId: string,
 ): { error: string } | { secret?: string; env?: string; baseUrl: string; models?: string[] } {
   const allowed = new Set(["secret", "env", "baseUrl", "models"]);
   const unknown = Object.keys(body).filter((key) => !allowed.has(key));
@@ -8694,6 +8702,10 @@ function parseProviderRegistration(
   if (body.secret !== undefined && body.env !== undefined) return { error: "send either secret or env, not both" };
   if (body.secret !== undefined && (typeof body.secret !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.secret) || body.secret.includes(".."))) {
     return { error: "secret must be the name of a stored secret" };
+  }
+  // A local provider's key comes only from a stored secret or its own variable, MINDSTONE_LOCAL_<ID>_API_KEY.
+  if (body.env !== undefined && isLocalProviderId(providerId) && body.env !== localProviderKeyEnvName(providerId)) {
+    return { error: `env must be ${localProviderKeyEnvName(providerId)}: ${localProviderKeyRule(providerId)}; ${localProviderKeyFix(providerId)}` };
   }
   // Only variables named for an API key: a provider key must not be any
   // variable of the gateway process (HOME, a connector's token, …).

@@ -30,6 +30,7 @@ import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/inde
 import { subscriptionSignInOffered } from "../provider/subscription-sign-in.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  literalConfigValue,
   readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
@@ -786,7 +787,8 @@ async function setupLocalModelProvider(params: CustomProviderSetupParams): Promi
     ...params,
     preset,
     baseUrl,
-    apiKey,
+    // The key entered here is stored as it is typed: "$NAME" or "!cmd" in it is text, not a variable or a command.
+    apiKey: apiKey === undefined ? undefined : literalConfigValue(apiKey),
     probeApiKey: apiKey,
     manualModelHint: "model id as served, e.g. llama3.1:8b",
   });

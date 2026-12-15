@@ -111,6 +111,39 @@ export const LOCAL_PROVIDER_PRESETS: Record<LocalProviderPresetId, LocalProvider
 };
 
 /**
+ * Whether a provider is a local one: the provider the Ollama, LM Studio or
+ * OpenAI-compatible preset registers (ollama, lmstudio, local-openai), at an
+ * address chosen when it is registered. A local provider's key comes only from
+ * a key entered in setup or the Console (stored as a secret), or from the
+ * variable localProviderKeyEnvName(id) names. Ollama Cloud is not local: its
+ * address is fixed.
+ */
+export function isLocalProviderId(providerId: string): boolean {
+  return Object.values(LOCAL_PROVIDER_PRESETS).some((preset) => preset.placeholderApiKey !== undefined && preset.providerId === providerId);
+}
+
+/**
+ * The one environment variable a local provider's key may be read from:
+ * MINDSTONE_LOCAL_<ID>_API_KEY, where <ID> is the provider's id with every
+ * character other than a letter or a digit as "_", upper-cased. ollama:
+ * MINDSTONE_LOCAL_OLLAMA_API_KEY; lmstudio: MINDSTONE_LOCAL_LMSTUDIO_API_KEY;
+ * local-openai: MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY.
+ */
+export function localProviderKeyEnvName(providerId: string): string {
+  return `MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`;
+}
+
+/** Where a local provider's key may come from, for a message. */
+export function localProviderKeyRule(providerId: string): string {
+  return `a local provider's key comes only from a key entered in setup or the Console (stored as a secret) or the variable ${localProviderKeyEnvName(providerId)}`;
+}
+
+/** The one-line fix for a local provider's key that comes from anywhere else. */
+export function localProviderKeyFix(providerId: string): string {
+  return `enter the key again, or rename the variable to ${localProviderKeyEnvName(providerId)}`;
+}
+
+/**
  * A literal value for a Pi config field such as `apiKey`. Pi treats these
  * fields as templates: a leading "!" runs a shell command and "$VAR" or
  * "${VAR}" reads an environment variable. A key that should be used as it
@@ -534,6 +567,42 @@ export async function probeOpenAiCompatibleModels(params: {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/** Where the key for a provider's registration listing comes from: a stored secret's value, or a variable's name. */
+export type ProviderProbeKey = { secret: string } | { env: string };
+
+/**
+ * A provider's model listing at registration (probeOpenAiCompatibleModels).
+ * For a local provider (isLocalProviderId), a key from a variable is read and
+ * sent only when the variable is the provider's own (localProviderKeyEnvName):
+ * from any other variable nothing is read or sent, and the address isn't asked
+ * at all (`refused`). A stored secret's value is sent as it is. Any other
+ * provider (Ollama Cloud) is asked with the key as given.
+ */
+export async function probeProviderModels(params: {
+  providerId: string;
+  baseUrl: string;
+  key?: ProviderProbeKey;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}): Promise<ProbeModelsResult & { refused?: true }> {
+  const env = params.env ?? process.env;
+  let apiKey: string | undefined;
+  if (params.key && "env" in params.key) {
+    if (isLocalProviderId(params.providerId) && params.key.env !== localProviderKeyEnvName(params.providerId)) {
+      return {
+        ok: false,
+        baseUrl: normalizeBaseUrl(params.baseUrl),
+        error: `the key can't come from ${params.key.env}: ${localProviderKeyRule(params.providerId)}`,
+        refused: true,
+      };
+    }
+    apiKey = env[params.key.env];
+  } else if (params.key) {
+    apiKey = params.key.secret;
+  }
+  return probeOpenAiCompatibleModels({ baseUrl: params.baseUrl, apiKey, ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}) });
 }
 
 export type IsolatedProviderStatus = {
