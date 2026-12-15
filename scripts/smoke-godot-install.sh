@@ -284,10 +284,12 @@ DOCKERFILE="${GODOT_DOCKERFILE:-${PROJECT_ROOT}/sandbox/Dockerfile}"
 s=0
 grep -qxF 'ARG GODOT_VERSION=' "${DOCKERFILE}" || { echo "  no 'ARG GODOT_VERSION=' with an empty default"; s=1; }
 grep -qxF 'COPY sandbox/install-godot.sh sandbox/godot-sha512.txt /opt/mindstone-sandbox/godot/' "${DOCKERFILE}" || { echo "  the two files are not copied to /opt/mindstone-sandbox/godot/"; s=1; }
-grep -qxF 'RUN bash /opt/mindstone-sandbox/godot/install-godot.sh' "${DOCKERFILE}" || { echo "  the install is not that one script run alone"; s=1; }
+[[ "$({ grep -cxF 'RUN bash /opt/mindstone-sandbox/godot/install-godot.sh' "${DOCKERFILE}" || true; })" == "1" ]] || { echo "  the install is not that one script, run once, alone"; s=1; }
+[[ "$({ grep -cxF 'ARG GODOT_VERSION=' "${DOCKERFILE}" || true; })" == "1" ]] || { echo "  'ARG GODOT_VERSION=' is not there exactly once"; s=1; }
+run_line="$({ grep -nxF 'RUN bash /opt/mindstone-sandbox/godot/install-godot.sh' "${DOCKERFILE}" || true; } | head -1 | cut -d: -f1)"
 arg_line="$({ grep -nxF 'ARG GODOT_VERSION=' "${DOCKERFILE}" || true; } | head -1 | cut -d: -f1)"; user_line="$({ grep -nxF 'USER 1000:1000' "${DOCKERFILE}" || true; } | head -1 | cut -d: -f1)"
 apt_line="$({ grep -n 'apt-get install' "${DOCKERFILE}" || true; } | head -1 | cut -d: -f1)"
-{ [[ -n "${arg_line}" && -n "${user_line}" && -n "${apt_line}" ]] && [[ "${apt_line}" -lt "${arg_line}" && "${arg_line}" -lt "${user_line}" ]]; } || { echo "  the block is not between the apt install and USER 1000:1000"; s=1; }
+{ [[ -n "${arg_line}" && -n "${run_line}" && -n "${user_line}" && -n "${apt_line}" ]] && [[ "${apt_line}" -lt "${arg_line}" && "${arg_line}" -lt "${run_line}" && "${run_line}" -lt "${user_line}" ]]; } || { echo "  the block is not between the apt install and USER 1000:1000"; s=1; }
 [[ "$({ grep -c '^USER ' "${DOCKERFILE}" || true; })" == "1" && "$({ grep -n '^USER ' "${DOCKERFILE}" || true; } | tail -1 | cut -d: -f1)" == "${user_line}" ]] || { echo "  USER 1000:1000 is not the only and last USER"; s=1; }
 grep -qE '^FROM \S+@sha256:[0-9a-f]{64}\s*$' "${DOCKERFILE}" || { echo "  the base image is not pinned by digest"; s=1; }
 if grep -vE '^\s*#' "${DOCKERFILE}" | grep -qE '\b(curl|wget)\b.*godot|godotengine'; then echo "  the Dockerfile fetches Godot itself, outside the script"; s=1; fi

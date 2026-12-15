@@ -58,7 +58,8 @@ the arm64 pin is removed|I12|pin|c137be7214ece88592209cb92d9b6e23c841941a2ddd919
 the build arg gets a default version|I15|docker|ARG GODOT_VERSION=\nCOPY|ARG GODOT_VERSION=4.8\nCOPY
 the install script is not run|I15|docker|RUN bash /opt/mindstone-sandbox/godot/install-godot.sh|RUN true
 Godot is fetched in the Dockerfile itself|I15|docker|RUN bash /opt/mindstone-sandbox/godot/install-godot.sh|RUN curl -fsSL https://github.com/godotengine/godot-builds/releases/download/4.8-stable/x.zip -o /g.zip && bash /opt/mindstone-sandbox/godot/install-godot.sh
-the block is after USER|I15|docker|USER 1000:1000\nWORKDIR /workspace|USER 1000:1000\nARG GODOT_VERSION=\nRUN bash /opt/mindstone-sandbox/godot/install-godot.sh\nWORKDIR /workspace
+the install runs twice|I15|docker|RUN bash /opt/mindstone-sandbox/godot/install-godot.sh|RUN bash /opt/mindstone-sandbox/godot/install-godot.sh\nRUN bash /opt/mindstone-sandbox/godot/install-godot.sh
+USER is set before the block|I15|docker|ARG GODOT_VERSION=\nCOPY|USER 1000:1000\nARG GODOT_VERSION=\nCOPY
 a third line is pinned|I12|pin|# To add a version:|0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a  Godot_v4.9-stable_linux.x86_64.zip\n# To add a version:
 EOT
 
@@ -92,6 +93,6 @@ PY
   else echo "FAIL: mutant ${name} failed the smoke, but not on ${id}:" >&2; grep '^FAIL' "${WORK}/smoke.log" >&2; exit 1; fi
 done <<<"${MUTANTS}"
 
-EXPECTED=31
+EXPECTED=32
 [[ "${tried}" == "${EXPECTED}" && "${killed}" == "${EXPECTED}" ]] || { echo "FAIL: ${tried} mutants tried and ${killed} killed, expected ${EXPECTED}" >&2; exit 1; }
 echo "PASS: all ${killed} mutants of the Godot installer fail their named check"
