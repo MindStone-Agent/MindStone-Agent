@@ -5015,9 +5015,10 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
  * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`.
  * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
  * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
- * advanced-settings permission (so does each of those settings through PATCH /admin/config), and is
- * audited as `shell_tools_changed` with the mode before and after. "sandbox" is refused (409) when this
- * gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
+ * advanced-settings permission (so does each of those settings through PATCH /admin/config) and, like
+ * every admin write, names the deciding user (x-mindstone-user-id; 400 with the same body otherwise, #588).
+ * It is audited as `shell_tools_changed` with the user and the mode before and after. "sandbox" is refused
+ * (409) when this gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
  */
 async function handleShellToolsRequest(
   req: IncomingMessage,
@@ -5042,6 +5043,12 @@ async function handleShellToolsRequest(
     appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "refused", status, target: "shell_tools", ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+  // Every write names the deciding user, for the audit: this route is dispatched before the admin API's write rule.
+  if (!where.userId) {
+    refuse(400, { error: ADMIN_WRITE_NEEDS_USER }, { reason: "no_user" });
+    return;
+  }
+  const userId = where.userId;
   const body = await readAdminBody(req, res);
   if (!body) return;
   const keys = Object.keys(body);
@@ -5083,7 +5090,7 @@ async function handleShellToolsRequest(
     const nextText = `${JSON.stringify(next, null, 2)}\n`;
     const configTarget = realConfigPath(where.configPath);
     writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
-    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "shell_tools_changed", from: before, to: mode });
+    appendAdminAudit(where.dataDir, { userId, action: "shell_tools_changed", from: before, to: mode });
     sendJson(res, 200, view(next));
   });
 }
@@ -5841,7 +5848,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   // Every write names the deciding user, for the audit.
   if (!userId) {
-    sendJson(res, 400, { ok: false, error: "admin writes need x-mindstone-user-id" });
+    sendJson(res, 400, { ok: false, error: ADMIN_WRITE_NEEDS_USER });
     return;
   }
   const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
@@ -8188,6 +8195,8 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** The admin API's write rule (every write names the deciding user, for the audit): one body for every route that applies it. */
+const ADMIN_WRITE_NEEDS_USER = "admin writes need x-mindstone-user-id";
 /** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
 const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a file path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
 
