@@ -60,6 +60,20 @@ setup's pending title reads as a name|R11|packages/mindstone-gateway/src/agents-
 an id the Console can't put in a path reads as addressable|R11|packages/mindstone-gateway/src/agents-api.ts|      addressable: ADDRESSABLE_ID.test(id) && !isReservedAgentId(id),|      addressable: !isReservedAgentId(id),
 the list answers while the config doesn't load|R12|packages/mindstone-gateway/src/agents-api.ts|    if (req.method !== "GET") return methodNotAllowed();\n    if (context.configError) return configUnreadable();|    if (req.method !== "GET") return methodNotAllowed();
 a model whose provider has no key reads as available|R13|packages/mindstone-gateway/src/agents-api.ts|    available: !piRoute {PIPE}{PIPE} Boolean(detail && configuredProviders.has(detail.provider)),|    available: !piRoute {PIPE}{PIPE} Boolean(detail),
+setup's fresh-install title reads as a name|R11|packages/mindstone-gateway/src/agents-api.ts|const PLACEHOLDER_TITLE = /^mindstone agent(?: identity pending)?$/i;|const PLACEHOLDER_TITLE = /^mindstone agent identity pending$/i;
+the default agent's stand-in is not flagged a placeholder|R11|packages/mindstone-gateway/src/agents-api.ts|`MindStone (${id})`, nameIsPlaceholder: true };|`MindStone (${id})`, nameIsPlaceholder: id !== "default" };
+hidden characters are kept in a name|R11|packages/mindstone-gateway/src/agents-api.ts|markdownTitle(markdown)?.replace(HIDDEN, "").trim()|markdownTitle(markdown)?.trim()
+a name is not cut at 80 characters|R11|packages/mindstone-gateway/src/agents-api.ts|[...title].slice(0, NAME_MAX).join("")|title
+an empty identity file reads as formed|R11|packages/mindstone-gateway/src/agents-api.ts|  return !markdown.trim() {PIPE}{PIPE} isPendingMindStoneIdentity(markdown) ? "pending" : "formed";|  return isPendingMindStoneIdentity(markdown) ? "pending" : "formed";
+an identity path is built from an id that isn't one folder name|R11|packages/mindstone-gateway/src/agents-api.ts|: isConfigId(id) ? `agents/${id}/IDENTITY.md` : undefined;|: `agents/${id}/IDENTITY.md`;
+the ua- filter matches ua- and UA- only (not a mixed case)|R6|packages/mindstone-gateway/src/agents-api.ts|!Array.isArray(entry) && !hasUserAgentIdPrefix(id);|!Array.isArray(entry) && !/^(ua{PIPE}UA)-/.test(id);
+the default agent id options is refused in lower case only|R5|packages/mindstone-core/src/paths/agent.ts|isReservedRouteId(defaultId) && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)|defaultId === "options" && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)
+an existing default agent id options blocks every save|R5|packages/mindstone-core/src/paths/agent.ts|isReservedRouteId(defaultId) && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)|isReservedRouteId(defaultId) && (true)
+an agent with no model at all reads as allowed under a list|R2|packages/mindstone-gateway/src/agents-api.ts|allowed: allowlist.kind !== "list", available|allowed: true, available
+a delegation that isn't an object reads as on|R4|packages/mindstone-gateway/src/agents-api.ts|  if (own.malformed) return { state: "off"|  if (own.malformed && Date.now() < 0) return { state: "off"
+options says nothing about routing.pi.noExtensions|R4|packages/mindstone-gateway/src/agents-api.ts|  if (routing?.pi?.noExtensions) return|  if (routing?.pi?.noExtensions && Date.now() < 0) return
+zero tokens is zero pages|R14|packages/mindstone-core/src/config/model-pages.ts|tokens <= 0) return undefined;|tokens < 0) return undefined;
+a size that isn't a positive number reads as 0 pages|R14|packages/mindstone-core/src/config/model-pages.ts|tokens <= 0) return undefined;|tokens <= 0) return 0;
 EOT
 
 # One helper for the table (scripts written to the work folder, never run from stdin):

@@ -20,6 +20,7 @@
 #   R11 the identity's state and the placeholder name; an id the Console can't put in a path is read-only
 #   R12 a config file that doesn't load is a 503 with code config_unreadable
 #   R13 a model whose provider isn't configured shows available:false
+#   R14 pagesForTokens: whole pages rounded down; nothing for a size that isn't a positive number
 # Binds gateway port base+136; stubs pick free ports. Failures print "FAIL R<n>: ...". Synthetic keys only.
 # AG1_CONTINUE=1 records every failing check and goes on (the mutation check reads which ones failed).
 set -euo pipefail
@@ -240,6 +241,14 @@ edit 'c.routing.availableModels = ["zeta/not-installed"]'
 options R2
 js 'b.models.length === 0 && b.defaultModelForNew === null && b.canCreate === false && b.code === "no_models" && typeof b.reason === "string" && b.reason.length > 20' || fail R2 "with no model to offer, canCreate is not false with a reason"
 edit 'delete c.routing.availableModels'
+# An agent with no model of its own and no install default runs on Pi's own choice, which a list can't check.
+edit 'delete c.routing.defaultModel'
+agents R2
+js 'v("handmade").model.id === null && v("handmade").model.provider === null && v("handmade").model.follows === "install-default" && v("handmade").model.allowed === true' || fail R2 "an agent with no model at all is not shown as Pi's own choice, allowed with no list"
+edit 'c.routing.availableModels = ["alpha/stub-model"]'
+agents R2
+js 'v("handmade").model.id === null && v("handmade").model.allowed === false' || fail R2 "an agent with no model at all is shown allowed under a list, which can't check it"
+edit "${BASE_EDIT}"
 pass
 
 # --- R13: a model whose provider has no key is shown as not available ---
@@ -319,6 +328,12 @@ js 'b.agents.every((a) => a.pairView.every((p) => p.state === "on"))' || fail R4
 edit 'c.routing.delegation = {}; c.routing.mode = "pi"'
 options R4
 js 'b.delegationAvailable.ok === false && /pi-session/.test(b.delegationAvailable.reason)' || fail R4 "options does not say delegation needs the pi-session route"
+edit "${BASE_EDIT}"; edit 'c.routing.pi.noExtensions = true'
+options R4
+js 'b.delegationAvailable.ok === false && /noExtensions/.test(b.delegationAvailable.reason)' || fail R4 "options does not say routing.pi.noExtensions stops delegation"
+edit "${BASE_EDIT}"; edit 'c.agents.handmade.delegation = "yes"'
+agents R4
+js 'v("handmade").talks.state === "off" && /isn.t an object/.test(v("handmade").talks.reason) && v("handmade").pairView.every((p) => p.state === "off")' || fail R4 "a delegation that isn't an object does not read as off"
 edit "${BASE_EDIT}"
 pass
 
@@ -342,6 +357,8 @@ cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-r5.json"
 [[ "$(call PATCH /admin/config/agents '{"options":{"id":"options"}}')" == 422 ]] || fail R5 "a new agent called options was not refused"
 [[ "$(call PATCH /admin/config/agents '{"Options":{"id":"Options"}}')" == 422 ]] || fail R5 "a new agent called Options was not refused"
 [[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"options"}')" == 422 ]] || fail R5 "routing.defaultAgentId options was not refused"
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"OPTIONS"}')" == 422 ]] || fail R5 "routing.defaultAgentId OPTIONS was not refused"
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"Options"}')" == 422 ]] || fail R5 "routing.defaultAgentId Options was not refused"
 [[ "$(call POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" == 200 ]] || fail R5 "granting advanced settings for the test failed"
 [[ "$(call PATCH /admin/config/agents '{"options":{"id":"options"}}')" == 422 ]] || fail R5 "a new agent called options was not refused with advanced settings"
 printf '{"advancedSettings":false}\n' >"${PERMS}"
@@ -349,6 +366,9 @@ cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-r5.json" || fail R5 "a refused
 # The positive control: the same route takes another new agent.
 [[ "$(call PATCH /admin/config/agents '{"optionsbot":{"id":"optionsbot"}}')" == 200 ]] || fail R5 "the control (a new agent optionsbot) was refused"
 # One already in the config (hand-made) never blocks another save, is listed read-only, and the route stays the options.
+# A default agent id of options already in the config (hand-made) never blocks an unrelated save either.
+edit "${BASE_EDIT}"; edit 'c.routing.defaultAgentId = "options"'
+[[ "$(call PATCH /admin/config/routing '{"defaultModel":"alpha/stub-model"}')" == 200 ]] || fail R5 "an existing default agent id of options blocks an unrelated save"
 edit "${BASE_EDIT}"; edit 'c.agents.options = { id: "options" }'
 [[ "$(call PATCH /admin/config/agents '{"handmade":{"description":"Still made by hand."}}')" == 200 ]] || fail R5 "an existing agent called options blocks an unrelated save"
 agents R5
@@ -417,13 +437,39 @@ agents R11
 js 'v("research_bot").name === "MindStone (research_bot)" && v("research_bot").nameIsPlaceholder === true && v("research_bot").identity === "pending"' || fail R11 "setup's pending identity is not a placeholder name and a pending identity"
 printf '# MindStone Agent\n\nSet up by smoke on 2026-12-15T10:00:00Z.\n' >"${DATA}/agents/research_bot/IDENTITY.md"
 agents R11
-js 'v("research_bot").name === "MindStone Agent" && v("research_bot").nameIsPlaceholder === false && v("research_bot").identity === "pending"' || fail R11 "setup's scaffold is not a named, pending identity"
+js 'v("research_bot").name === "MindStone (research_bot)" && v("research_bot").nameIsPlaceholder === true && v("research_bot").identity === "pending"' || fail R11 "setup's fresh-install title (MindStone Agent) is not a placeholder name with a pending identity"
+printf '# mindstone agent\n\nPlain text.\n' >"${DATA}/agents/research_bot/IDENTITY.md"
+agents R11
+js 'v("research_bot").nameIsPlaceholder === true && v("research_bot").identity === "formed"' || fail R11 "setup's title in another case is not a placeholder"
+# An empty identity file is still pending.
+: >"${DATA}/agents/research_bot/IDENTITY.md"
+agents R11
+js 'v("research_bot").identity === "pending" && v("research_bot").nameIsPlaceholder === true' || fail R11 "an empty identity file does not read as pending"
+# Hidden characters (a right-to-left override, a zero-width space) are taken out of a name, and a name stops at 80 characters.
+node -e 'require("fs").writeFileSync(process.argv[1], "# Re\u202Esear\u200Bcher\n\nText.\n")' "${DATA}/agents/research_bot/IDENTITY.md"
+agents R11
+js 'v("research_bot").name === "Researcher" && v("research_bot").nameIsPlaceholder === false' || fail R11 "hidden characters are not taken out of the name"
+node -e 'require("fs").writeFileSync(process.argv[1], "# " + "N".repeat(100) + "\n\nText.\n")' "${DATA}/agents/research_bot/IDENTITY.md"
+agents R11
+js 'v("research_bot").name === "N".repeat(80)' || fail R11 "a 100-character title is not cut to 80 characters"
+# The default agent with no identity file: the stand-in "MindStone", flagged a placeholder, its identity missing.
+mv "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-identity.md"
+agents R11
+js 'v("default").name === "MindStone" && v("default").nameIsPlaceholder === true && v("default").identity === "missing"' || fail R11 "the default agent with no identity file is not the placeholder MindStone"
+mv "${TEMP_RUNTIME}/default-identity.md" "${DATA}/agents/default/IDENTITY.md"
 printf '# Researcher\n\nResearcher finds sources.\n' >"${DATA}/agents/research_bot/IDENTITY.md"
 # A hand-made agent's file where formation reads it (no identityPath): formed, but its name still comes only from identityPath.
 mkdir -p "${DATA}/agents/handmade"; printf '# Crafted\n\nCrafted by hand.\n' >"${DATA}/agents/handmade/IDENTITY.md"
 agents R11
 js 'v("handmade").identity === "formed" && v("handmade").nameIsPlaceholder === true' || fail R11 "a hand-made agent's file where formation reads it is not formed (or its name is read from it)"
 rm -f "${DATA}/agents/handmade/IDENTITY.md"
+# An id that isn't one folder name (here, starting with ".") never has a path built from it: its identity reads as missing
+# even with a formed file where that path would point.
+mkdir -p "${DATA}/agents/.dotted"; printf '# Dotted\n\nA formed identity.\n' >"${DATA}/agents/.dotted/IDENTITY.md"
+edit 'c.agents[".dotted"] = { id: ".dotted" }'
+agents R11
+js 'v(".dotted") && v(".dotted").identity === "missing"' || fail R11 "an identity path was built from an id that isn't one folder name"
+edit "${BASE_EDIT}"
 # An id the Console can't put in a path is listed read-only.
 edit 'c.agents["two words"] = { id: "two words" }'
 agents R11
@@ -471,7 +517,7 @@ agents R12
 pass
 
 # --- R6: Users' agents never appear on the admin routes (Users' agents on, signed identity enforced) ---
-edit 'c.multiUser = { enabled: true }; c.agents["ua-legacy1"] = { id: "ua-legacy1", description: "LEGACY-MARK" }; c.agents["UA-Upper2"] = { id: "UA-Upper2", description: "UPPER-MARK" }'
+edit 'c.multiUser = { enabled: true }; c.agents["ua-legacy1"] = { id: "ua-legacy1", description: "LEGACY-MARK" }; c.agents["UA-Upper2"] = { id: "UA-Upper2", description: "UPPER-MARK" }; c.agents["Ua-Mixed3"] = { id: "Ua-Mixed3", description: "MIXED-MARK" }'
 mkdir -p "${DATA}/agents/ua-adm1abc" "${DATA}/agents/ua-usr2abc"
 printf '# AdminOwnMark\n' >"${DATA}/agents/ua-adm1abc/IDENTITY.md"
 printf '# UserTwoMark\n' >"${DATA}/agents/ua-usr2abc/IDENTITY.md"
@@ -484,12 +530,12 @@ js 'JSON.stringify(b).includes("mindstone/ua-adm1abc")' || fail R6 "the control:
 agents R6
 cp "${BODY}" "${TEMP_RUNTIME}/r6-agents.json"
 js 'b.agents.length === 3 && b.agents.every((a) => !/^ua-/i.test(a.id) && a.pairView.every((p) => !/^ua-/i.test(p.id)))' || fail R6 "a ua- id is listed on /admin/agents"
-for mark in ua-adm1abc ua-usr2abc AdminOwnMark UserTwoMark ua-legacy1 LEGACY-MARK UA-Upper2 UPPER-MARK; do
+for mark in ua-adm1abc ua-usr2abc AdminOwnMark UserTwoMark ua-legacy1 LEGACY-MARK UA-Upper2 UPPER-MARK Ua-Mixed3 MIXED-MARK; do
   grep -qi -- "${mark}" "${TEMP_RUNTIME}/r6-agents.json" && fail R6 "/admin/agents mentions ${mark}"
 done
 options R6
 cp "${BODY}" "${TEMP_RUNTIME}/r6-options.json"
-for mark in ua-adm1abc ua-usr2abc AdminOwnMark UserTwoMark ua-legacy1 UA-Upper2; do
+for mark in ua-adm1abc ua-usr2abc AdminOwnMark UserTwoMark ua-legacy1 UA-Upper2 Ua-Mixed3; do
   grep -qi -- "${mark}" "${TEMP_RUNTIME}/r6-options.json" && fail R6 "/admin/agents/options mentions ${mark}"
 done
 for id in ua-adm1abc ua-usr2abc ua-legacy1; do
@@ -500,6 +546,14 @@ for id in ua-adm1abc ua-usr2abc ua-legacy1; do
   done
 done
 edit "${BASE_EDIT}"
+pass
+
+# --- R14: the pages helper's edges (core) ---
+node --input-type=module -e '
+import { pagesForTokens } from "./packages/mindstone-core/dist/index.js";
+const cases = [[0, undefined], [-1, undefined], [undefined, undefined], [NaN, undefined], [Infinity, undefined], ["650", undefined], [649, 0], [650, 1], [1299, 1], [1300, 2], [65600, 100]];
+const wrong = cases.filter(([tokens, want]) => pagesForTokens(tokens) !== want).map(([tokens, want]) => `${String(tokens)} gave ${pagesForTokens(tokens)}, not ${want}`);
+if (wrong.length) { console.error(wrong.join("; ")); process.exit(1); }' 2>"${TEMP_RUNTIME}/r14.txt" || fail R14 "$(cat "${TEMP_RUNTIME}/r14.txt")"
 pass
 
 if [[ -n "${failed}" ]]; then echo "Failed checks:${failed}" >&2; exit 1; fi

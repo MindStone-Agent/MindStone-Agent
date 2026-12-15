@@ -76,10 +76,13 @@ const NO_MODELS_TEXT = "There is no model to choose for a new agent: no model wi
 
 /** What the Console's proxy can put in `/admin/agents/<id>` (the "addressable" rule): an id outside it is shown read-only. */
 const ADDRESSABLE_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
-/** The Console's placeholder title (the names route's rule): such an agent has no name of its own yet. */
-const PLACEHOLDER_TITLE = /^mindstone agent identity pending$/i;
+/**
+ * The titles setup gives an agent before it has a name of its own: "MindStone Agent" (a fresh install's scaffold) and
+ * "MindStone Agent Identity Pending". The Console's names route uses this same rule, so the page and the chat header agree.
+ */
+const PLACEHOLDER_TITLE = /^mindstone agent(?: identity pending)?$/i;
 /** Characters that would make a name look different from what it is (the names route strips the same). */
-const HIDDEN = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁩﻿]/g;
+const HIDDEN = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 const NAME_MAX = 80;
 
 type TalkState = { state: "on" | "off" | "config"; reason?: string };
@@ -152,9 +155,10 @@ function readText(path: string): string | undefined {
 }
 
 /**
- * The agent's name as the Console shows it: its IDENTITY.md title, read only through its own `identityPath` (as the
- * identity loader and `/admin/status` read it). With no such file, no title, or setup's pending title, the agent has no
- * name of its own yet (`nameIsPlaceholder`), and its name is the Console's stand-in: "MindStone", or "MindStone (<id>)".
+ * The agent's name as the Console's names route shows it: its IDENTITY.md title, read only through its own
+ * `identityPath` (as the identity loader reads it), without hidden characters and at most 80 characters. With no such
+ * file, no title, or one of setup's titles (PLACEHOLDER_TITLE), the agent has no name of its own yet
+ * (`nameIsPlaceholder`), and its name is the Console's stand-in: "MindStone", or "MindStone (<id>)".
  */
 function nameOf(config: MindStoneConfig | undefined, configPath: string, id: string): { name: string; nameIsPlaceholder: boolean } {
   const identityPath = config?.agents?.[id]?.identityPath;
