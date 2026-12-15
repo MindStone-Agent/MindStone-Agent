@@ -20,6 +20,8 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 # A provider key in the gateway's environment: registered as a reference, never as its value.
 export SOME_PROVIDER_API_KEY="ENV-KEY-VALUE-3308"
+# A local provider's own variable (local-openai): the only variable its key may come from.
+export MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY="ENV-KEY-VALUE-3309"
 # A copy of the admin credential under an allowed-looking name: refused by its value.
 export COPIED_ADMIN_API_KEY="${ADMIN_SMOKE_ADMIN_TOKEN:-admin-smoke-admin-token}"
 # Pi's agent dir (models.json) stays inside this run, whatever the caller's environment says.
@@ -705,15 +707,19 @@ expect "$(post /admin/providers/ollama-cloud '{"secret":"missing.key"}')" 400 "a
 expect "$(post /admin/providers/ollama-cloud '{"secret":"a","env":"B_API_KEY"}')" 400 "both secret and env"
 # Where a key can go: a hosted provider's address is fixed; a local server stays local, over plain http(s).
 expect "$(post /admin/providers/ollama-cloud '{"secret":"cloud.key","baseUrl":"'"${LOCAL}"'"}')" 400 "moving a hosted provider's address"
-expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"],"baseUrl":"http://example.com/v1"}')" 400 "a local server on a public host"
-expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"],"baseUrl":"http://user:pw@127.0.0.1:1/v1"}')" 400 "a base URL with credentials"
-expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"],"baseUrl":"file:///etc/passwd"}')" 400 "a non-http base URL"
-# What can be a key: only *_API_KEY variables, never the gateway's own credentials (by name or by value), never a connector's token.
-expect "$(post /admin/providers/openai-compatible '{"env":"HOME","models":["m0"]}')" 400 "an arbitrary variable as a provider key"
-expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_AGENT_GATEWAY_TOKEN","baseUrl":"'"${LOCAL}"'"}')" 400 "the default gateway token variable as a provider key"
-expect "$(post /admin/providers/openai-compatible '{"env":"COPIED_ADMIN_API_KEY","baseUrl":"'"${LOCAL}"'"}')" 422 "a variable holding the admin credential"
+expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m0"],"baseUrl":"http://example.com/v1"}')" 400 "a local server on a public host"
+expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m0"],"baseUrl":"http://user:pw@127.0.0.1:1/v1"}')" 400 "a base URL with credentials"
+expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m0"],"baseUrl":"file:///etc/passwd"}')" 400 "a non-http base URL"
+# A local provider's key comes only from a stored secret or its own variable (MINDSTONE_LOCAL_<ID>_API_KEY).
+expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"]}')" 400 "another variable as a local provider's key"
+grep -q 'MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY' "${BODY}" || { echo "the refusal should name the local provider's own variable: $(cat "${BODY}")" >&2; exit 1; }
+# What can be a key (Ollama Cloud, whose address is fixed; models given, so nothing is listed): only *_API_KEY
+# variables, never the gateway's own credentials (by name or by value), never a connector's token.
+expect "$(post /admin/providers/ollama-cloud '{"env":"HOME","models":["m0"]}')" 400 "an arbitrary variable as a provider key"
+expect "$(post /admin/providers/ollama-cloud '{"env":"MINDSTONE_AGENT_GATEWAY_TOKEN","models":["m0"]}')" 400 "the default gateway token variable as a provider key"
+expect "$(post /admin/providers/ollama-cloud '{"env":"COPIED_ADMIN_API_KEY","models":["m0"]}')" 422 "a variable holding the admin credential"
 # A gateway credential variable named like an API key, and unset (so only the name can catch it).
-expect "$(post /admin/providers/openai-compatible '{"env":"SMOKE_UNSET_PASSWORD_API_KEY","baseUrl":"'"${LOCAL}"'"}')" 422 "a gateway credential variable named like an API key"
+expect "$(post /admin/providers/ollama-cloud '{"env":"SMOKE_UNSET_PASSWORD_API_KEY","models":["m0"]}')" 422 "a gateway credential variable named like an API key"
 expect "$(post /admin/secrets/copied.key '{"value":"'"${ADMIN_SMOKE_TOKEN}"'"}')" 200 "storing a copy of the service token"
 expect "$(post /admin/providers/openai-compatible '{"secret":"copied.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding the service token"
 # So is a copy of what the gateway's token file holds, though the token in use comes from the environment.
@@ -723,7 +729,7 @@ expect "$(post /admin/secrets/copiedfile80.key '{"value":"HOST-FILE-TOKEN-80"}')
 expect "$(post /admin/providers/openai-compatible '{"secret":"copiedfile80.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding what the gateway's token file holds"
 # The same for a variable whose value is what that file holds.
 printf '%s\n' "${SOME_PROVIDER_API_KEY}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
-expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"],"baseUrl":"'"${LOCAL}"'"}')" 422 "a variable holding what the gateway's token file holds"
+expect "$(post /admin/providers/ollama-cloud '{"env":"SOME_PROVIDER_API_KEY","models":["m0"]}')" 422 "a variable holding what the gateway's token file holds"
 if [[ -n "${HOST_FILE_WAS}" ]]; then printf '%s\n' "${HOST_FILE_WAS}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; else rm -f "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; fi
 # A body that is not JSON is refused without quoting any of it back.
 expect "$(post /admin/providers/openai-compatible 'BODY-ECHO-SENTINEL-80 not json')" 400 "a body that is not JSON"
@@ -757,10 +763,10 @@ const cmd = resolveConfigValue(m.ollama.apiKey);
 if (tmpl !== "${ADMIN_SMOKE_TOKEN}x$HOME") { console.error("a template-looking secret was expanded"); process.exit(1); }
 if (cmd !== `!touch ${process.env.PWNED}; echo k`) { console.error("a command-looking secret was not kept literal"); process.exit(1); }
 if ((await import("node:fs")).existsSync(process.env.PWNED)) { console.error("a stored secret ran as a command"); process.exit(1); }' "${PI_RESOLVE}" || exit 1
-# An environment variable: stored as a reference; explicit models skip the listing.
-expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m1"]}')" 200 "registering with an env reference and explicit models"
-node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).providers["local-openai"]; process.exit(m.apiKey==="$SOME_PROVIDER_API_KEY"?0:1)' "${MODELS_JSON}" || { echo "an env key should be stored as a reference" >&2; exit 1; }
-grep -q 'ENV-KEY-VALUE-3308' "${MODELS_JSON}" && { echo "an env key's value was written to models.json" >&2; exit 1; }
+# The provider's own variable: stored as a reference; explicit models skip the listing.
+expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m1"]}')" 200 "registering with an env reference and explicit models"
+node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).providers["local-openai"]; process.exit(m.apiKey==="$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"?0:1)' "${MODELS_JSON}" || { echo "an env key should be stored as a reference" >&2; exit 1; }
+grep -q 'ENV-KEY-VALUE-3309' "${MODELS_JSON}" && { echo "an env key's value was written to models.json" >&2; exit 1; }
 # Failed listings: generic errors (nothing from the server's body, never the key), audited, and a size cap.
 expect "$(post /admin/providers/openai-compatible '{"secret":"cloud.key","baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/text"}')" 422 "a listing that isn't JSON"
 grep -q 'INTERNAL-SECRET\|CLOUD-KEY-5521' "${BODY}" && { echo "a failed listing echoed the server's body or the key" >&2; exit 1; }
@@ -821,7 +827,7 @@ expect "$(post /admin/providers/lmstudio '{"models":["m3"],"baseUrl":"'"${LOCAL}
 # GET /admin/models never shows a key or URL credentials.
 curl -s -o "${BODY}" "${ADMIN[@]}" "${BASE}/admin/models"
 grep -q 'CLOUD-KEY-5521\|HOSTPW-SENTINEL\|CDEF' "${BODY}" && { echo "GET /admin/models showed key or credential material" >&2; exit 1; }
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const lm=b.registered.find(p=>p.providerId==="lmstudio"); const env=b.registered.find(p=>p.providerId==="local-openai"); process.exit(lm&&lm.auth==="stored key"&&env&&env.auth==="env: SOME_PROVIDER_API_KEY"?0:1)' "${BODY}" || { echo "registered providers should be listed with a safe auth summary: $(cat "${BODY}")" >&2; exit 1; }
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const lm=b.registered.find(p=>p.providerId==="lmstudio"); const env=b.registered.find(p=>p.providerId==="local-openai"); process.exit(lm&&lm.auth==="stored key"&&env&&env.auth==="env: MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"?0:1)' "${BODY}" || { echo "registered providers should be listed with a safe auth summary: $(cat "${BODY}")" >&2; exit 1; }
 kill "${fake_pid}" 2>/dev/null || true
 printf '{"advancedSettings":false}\n' > "${PERMS}"
 echo "provider assertions passed"
