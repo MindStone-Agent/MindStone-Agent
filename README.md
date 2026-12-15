@@ -407,7 +407,7 @@ Ollama Cloud plans limit how many requests run at once (one on the free plan whe
 #### A5. Update, restart, stop and uninstall
 
 - **Update:** run the step A1 command again, with the same `--dir` if you used one (`--admin-email` isn't needed again). It keeps the refs and ports saved in `.env`, rebuilds both images, and never regenerates a secret or touches your data. To move to other versions, pass `--ref` and `--console-ref`. The installer pins each ref to the commit it installs: an install made from a release stays at that release, and one made from a branch (`main`) moves to its newest commit when you run it again (until an update from the Console pins it to a release).
-- **Skills after updating from 0.3.11-beta or earlier** (#462): skills that were on stay on, and the built-ins an update adds come in Off (usually only `integration-builder`, the one built-in earlier releases never installed; SKILLS.md has the exceptions). When built-ins other than QA were on before, the Console's Skills page then shows a note listing them, to keep them or to turn off the ones the Admin checks. The note pre-checks the skills it found unused: not loaded, installed or turned on in the last 30 days, and not listed by a workflow or by a persona that can answer. None are pre-checked while usage is unknown, which includes the first 30 days of records. Nothing is turned off until the Admin confirms, and after the Admin keeps them or turns some off, the note doesn't show again. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
+- **Skills after updating from 0.3.11-beta or earlier** (#462): skills that were on stay on, and the built-ins an update adds come in Off (usually only `integration-builder` and `godot`, the built-ins earlier releases never installed; SKILLS.md has the exceptions). When built-ins other than QA were on before, the Console's Skills page then shows a note listing them, to keep them or to turn off the ones the Admin checks. The note pre-checks the skills it found unused: not loaded, installed or turned on in the last 30 days, and not listed by a workflow or by a persona that can answer. None are pre-checked while usage is unknown, which includes the first 30 days of records. Nothing is turned off until the Admin confirms, and after the Admin keeps them or turns some off, the note doesn't show again. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
 - **Update from the Console:** with the host updater (on by default), an Admin can install a newer release from MindStone settings > Updates ([docs/operations/UPDATES.md](docs/operations/UPDATES.md)). On an install made with an installer from 0.3.5-beta or earlier, the **Update to** button is refused ("`.env` pins no commit"), and the host updater can't fix itself. Run the install command for the newest release once, with `--with-updater` and your `--dir` if you used one; the Updates card shows the release and its Console version:
 
   ```bash
@@ -1118,7 +1118,7 @@ the core agent identity — an overlay never overrides `IDENTITY.md`/`USER.md`,
 user boundaries, or safety rules.
 
 - **Personas** — role/domain overlays that reference their own skills, workflows, and knowledgebases.
-- **Skills**: a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it, plus the built-in personas' skills below. A skill can also carry files (references, scripts), which the agent reads read-only in its sandbox at `/skills/<id>/` (`mindstone skill build --from-dir <folder>`, which also takes a Claude-style skill folder; see `SKILLS.md`, "Skills with files").
+- **Skills**: a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder**, **QA** and **Godot** skills ship with it (Godot is off until an Admin turns it on and needs Godot in the sandbox image, see [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md#godot-optional)), plus the built-in personas' skills below. A skill can also carry files (references, scripts), which the agent reads read-only in its sandbox at `/skills/<id>/` (`mindstone skill build --from-dir <folder>`, which also takes a Claude-style skill folder; see `SKILLS.md`, "Skills with files").
 - **Knowledgebases** — curated markdown sources with a deterministic, citation-preserving, extractive index and a dedicated search path.
 - **Workflows** — a deterministic router that forces persona/skill/KB selection from conditions rather than model judgment, before inference.
 
@@ -1380,7 +1380,7 @@ In plain terms: you may use, modify, and self-host MindStone-Agent for free, inc
 
 For commercial or resale licensing, contact the Licensor, Clint Bodungen.
 
-Vendored third-party components keep their own licenses — the bundled Pi base under `vendor/pi/` is MIT (© 2025 Mario Zechner).
+Vendored third-party components keep their own licenses — the bundled Pi base under `vendor/pi/` is MIT (© 2025 Mario Zechner), and GUT 9.7.1, vendored in the test fixture `scripts/fixtures/godot-fixture/addons/gut/`, is MIT (© 2018 Tom "Butch" Wesley; its licence file is kept there).
 
 ---
 
