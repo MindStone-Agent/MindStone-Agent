@@ -98,7 +98,15 @@ parse_entrypoint
 build >/dev/null
 CLEAN_BUILT="$(built_sum)"
 echo "-- unmutated: the smoke passes"
-SKIP_BUILD=1 ./scripts/smoke-gateway-config-read.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+# Say why the smoke failed here, not only that it did: a step-0 abort that hid the smoke's own output made a Linux
+# runner's failure (the mode checks, #608) look like a broken harness.
+unmutated_status=0
+unmutated_out="$(SKIP_BUILD=1 ./scripts/smoke-gateway-config-read.sh 2>&1)" || unmutated_status=$?
+if [[ "${unmutated_status}" -ne 0 ]]; then
+  echo "the smoke fails without a mutant (exit ${unmutated_status}):" >&2
+  { grep -E "^FAIL|^Gateway config read smoke test:" <<<"${unmutated_out}" || tail -n 5 <<<"${unmutated_out}"; } | head -20 >&2
+  exit 1
+fi
 
 killed_ids=()
 killed_count=0
