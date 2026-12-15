@@ -118,6 +118,9 @@ refuse() {
 }
 refuse C2 "${PROJECT}/../x" "outside ${PROJECT}, ${SCRATCH} and ${TMPD}"
 refuse C3 "${WS}/x" "resolves to ${WS}/x"
+mkdir -p "${PROJECT}2" "${SCRATCH}2"
+refuse C3b "${PROJECT}2/x" "resolves to ${PROJECT}2/x"
+refuse C3c "${SCRATCH}2/x" "resolves to ${SCRATCH}2/x"
 refuse C4 "/etc/x" "outside ${PROJECT}"
 refuse C4b "/home/dev/project/x" "outside ${PROJECT}"
 refuse C5 "${PROJECT}/out/x" "resolves to ${OUTSIDE}/x"

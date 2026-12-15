@@ -108,6 +108,9 @@ engine no-endpoint "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATI
 # A native-looking engine whose kernel or name isn't this host's: a VM that copies one of the two.
 engine kernel-differs "linux|6.8.0-50-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
 engine name-differs "linux|6.8.0-49-generic|lima-default|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
+# Docker Desktop's own marks with the host's kernel and name: the marks alone make it a VM.
+engine desktop-marks "linux|6.8.0-49-generic|gatebox|Docker Desktop|${SEC_NATIVE}|[\"com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock\"]" unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic gatebox
+engine desktop-label "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[\"com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock\"]" unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic gatebox
 
 cat >"${STUB}/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -364,6 +367,8 @@ classify colima-linux vm
 classify orbstack vm
 classify kernel-differs vm
 classify name-differs vm
+classify desktop-marks vm
+classify desktop-label vm
 STUB_ENGINE=desktop-mac run "${S}/vm-floor" --project "${P}/svc"
 check "(P9) on a VM-backed engine a low uid is allowed (no UID_MIN floor there)" '[[ "${rc}" == 0 && "$(value "${S}/vm-floor" MINDSTONE_SANDBOX_UID)" == 999 ]]'
 mkrepo "${P}/first"; owner "${P}/first" 1000 1000
