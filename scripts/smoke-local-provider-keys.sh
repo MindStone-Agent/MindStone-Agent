@@ -317,8 +317,9 @@ for phase in "${PHASE_A}" "${PHASE_B}" "${PHASE_C}"; do
   check_refused_phase "${phase}"
 done
 
-# 6. Hand-edited entries with allowed sources: the provider's own variable, and a stored key (a literal).
-PHASE_D='{"local-openai":{"path":"d-local-openai","apiKey":"$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"},"ollama":{"path":"d-ollama","apiKey":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"},"lmstudio":{"path":"d-lmstudio","auth":"lpk-good-stored-secret-7731"}}'
+# 6. Hand-edited entries with allowed sources: the provider's own variable in models.json and in a stored key
+#    (auth.json), and a stored key (a literal) in models.json.
+PHASE_D='{"local-openai":{"path":"d-local-openai","apiKey":"$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"},"ollama":{"path":"d-ollama","auth":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"},"lmstudio":{"path":"d-lmstudio","apiKey":"lpk-good-stored-secret-7731"}}'
 write_phase "${PHASE_D}"
 start_gateway
 check_allowed '{"local-openai":{"path":"d-local-openai","value":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","listing":false},"ollama":{"path":"d-ollama","value":"MINDSTONE_LOCAL_OLLAMA_API_KEY","listing":false},"lmstudio":{"path":"d-lmstudio","value":"SMOKE_SECRET_VALUE","listing":false}}'
@@ -347,6 +348,8 @@ for (const [providerId, value] of cases) {
   if (!thrown.includes(`MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`)) fail(`${providerId} ${value}: the resolver's refusal doesn't give the rule: ${thrown || "(no error)"}`);
   if (thrown.includes("lpk-sentinel")) fail(`${providerId} ${value}: the refusal quotes the value`);
 }
+// A value no provider is named for is refused (a caller that doesn't name the provider can't get past the rule).
+if (resolver.isConfigValueAllowed("$ANTHROPIC_API_KEY") !== false) fail("a value no provider is named for is allowed");
 for (const [providerId, value, expected] of [["local-openai", "$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY", process.env.MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY], ["ollama", "lit$$eral", "lit$eral"]] as const) {
   if (resolver.resolveConfigValue(value, undefined, { providerId }) !== expected) fail(`${providerId} ${value}: an allowed value didn't resolve`);
 }
