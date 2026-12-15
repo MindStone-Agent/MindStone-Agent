@@ -1747,7 +1747,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // Turns were taken back for this one. It stands only if it was answered: a reply with no text
         // (the model call failed) leaves the client holding the old reply, so the session goes back to it.
         if (text.trim()) rewind.settle();
-        const lastCallError = piSessionFinalModelError(capture);
         return {
           role: "assistant",
           text,
@@ -1769,10 +1768,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
               // it is not a finished answer. Said on the result once, so a JSON answer and a streamed one
               // can't disagree about the same turn.
               lastCallBrokeOff: piSessionLastCallBrokeOff(capture),
-              // What the provider said when it broke off, for a turn that wrote text before it: the gateway
-              // reads a refusal out of it (#582) and answers that, instead of handing the text back as a
-              // finished reply. The same text the failure is stored with, never shown as it is.
-              ...(lastCallError !== undefined ? { lastCallError } : {}),
             },
           },
         };

@@ -117,13 +117,16 @@ async function request(path, body, headers = {}) {
 
 if (PHASE === "unit") {
   const core = await import("../packages/mindstone-core/dist/index.js");
-  const { providerQuotaKind, providerQuotaText, PROVIDER_QUOTA_USER_TEXT, PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_STATUS } = core;
+  const { providerQuotaKind, providerQuotaText, PROVIDER_QUOTA_USER_TEXT, PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_HEADERS } = core;
 
   // The captured Ollama Cloud answer, and the OpenAI error code: recognized, in each shape Pi composes its
   // failure text in. Pi hands a JSON body on as it is, or as the `error` object the OpenAI SDK keeps out of it,
   // and folds a message it cannot parse into the text itself.
   const weeklyBody = '{"error":{"message":"you (a@b.invalid) have reached your weekly usage limit, add usage credits: https://example.invalid/keys"}}';
   const weeklyInner = '{"message":"you (a@b.invalid) have reached your weekly usage limit, add usage credits: https://example.invalid/keys"}';
+  // Ollama Cloud's answer as Pi printed it on 2026-12-13 (the SDK's own error object: type api_error, null code, a ref),
+  // with the account replaced.
+  const weeklyCaptured = '{"message":"you (acct) have reached your weekly usage limit, add usage credits: https://example.invalid/settings (ref: ffbd67d9-0000-4000-8000-000000000000)","type":"api_error","param":null,"code":null}';
   const sessionBody = '{"error":{"message":"you (a@b.invalid) have reached your session usage limit, add usage credits: https://example.invalid/keys"}}';
   const openAiBody = '{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}';
   const openAiInner = '{"message":"You exceeded your current quota","type":"insufficient_quota","param":null,"code":"insufficient_quota"}';
@@ -133,7 +136,9 @@ if (PHASE === "unit") {
     ["weekly, as the gateway's own failure text", `the model call failed: 429: ${weeklyBody}`, "weekly"],
     ["weekly, as the SDK keeps the body's error", `the model call failed: 429: ${weeklyInner}`, "weekly"],
     ["weekly, with the provider's suffix after the body", `the model call failed: 429: ${weeklyBody}\n{"status":429}`, "weekly"],
-    ["weekly, folded into the text with no body", "the model call failed: 429 you (a@b.invalid) have reached your weekly usage limit, add usage credits: https://example.invalid/keys", "weekly"],
+    ["weekly, as captured", `the model call failed: 429: ${weeklyCaptured}`, "weekly"],
+    ["weekly, folded by the SDK with no body", "the model call failed: 429 you (a@b.invalid) have reached your weekly usage limit, add usage credits: https://example.invalid/keys", "weekly"],
+    ["weekly, as an error string", 'the model call failed: 429: {"error":"you have reached your weekly usage limit"}', "weekly"],
     ["session", `the model call failed: 429: ${sessionBody}`, "session"],
     ["openai insufficient_quota", `the model call failed: 429: ${openAiBody}`, "unknown"],
     ["openai insufficient_quota, as the SDK keeps it", `the model call failed: 429: ${openAiInner}`, "unknown"],
@@ -150,11 +155,20 @@ if (PHASE === "unit") {
     ["a 400 with insufficient_quota", `the model call failed: 400: ${openAiInner}`],
     ["a message naming the limit on a 500", "the model call failed: 500: you have reached your weekly usage limit"],
     ["another limit's words", "the model call failed: 429: you have reached your monthly usage limit"],
+    // The phrase counts only in a message field (#609 review): in prose, or in another field, it is not the refusal.
+    // The #609 reviewer's probe G: a rate limit (it has a code) whose message quotes the phrase.
+    ["a coded rate limit quoting the phrase", 'the model call failed: 429: {"message":"rate limited; your request said: reached your weekly usage limit","code":"rate_limit_exceeded"}'],
+    ["a coded rate limit quoting the phrase, nested", 'the model call failed: 429: {"error":{"message":"rate limited; your request said: reached your weekly usage limit","code":"rate_limit_exceeded"}}'],
+    // The #609 reviewer's probe T: a top-level body the SDK drops, so nothing is left to read.
+    ["a body the SDK dropped", "the model call failed: 429 status code (no body)"],
+    ["the phrase in another field", 'the model call failed: 429: {"message":"too many requests","hint":"you have not reached your weekly usage limit"}'],
+    ["the phrase after the body", 'the model call failed: 429: {"error":{"message":"too many requests"}} (reached your weekly usage limit)'],
   ];
   for (const [label, text] of notRecognized) eq(`unit not recognized ${label}`, providerQuotaKind(text), undefined);
 
   eq("unit status", PROVIDER_QUOTA_STATUS, 429);
   eq("unit code", PROVIDER_QUOTA_CODE, "provider_quota");
+  eq("unit headers", JSON.stringify(PROVIDER_QUOTA_HEADERS), JSON.stringify({ "x-should-retry": "false" }));
   eq("unit user text", PROVIDER_QUOTA_USER_TEXT, USER_TEXT);
   const refusal = { provider: "ollama", model: "glm-5.3:cloud", kind: "weekly" };
   eq(
@@ -199,6 +213,7 @@ if (PHASE === "surfaces") {
     eq(`type ${name}`, answer.type, "provider_quota");
     eq(`text ${name}`, answer.message, text);
     check(`no retry-after ${name}`, !response.headers.get("retry-after"), "a provider_quota answer sent a Retry-After header the provider didn't send");
+    eq(`x-should-retry ${name}`, response.headers.get("x-should-retry"), "false");
     return response;
   }
 
@@ -231,6 +246,7 @@ if (PHASE === "surfaces") {
     eq(`ok ${name}`, rpc.json?.ok, false);
     eq(`code ${name}`, rpc.json?.error?.code, "provider_quota");
     eq(`text ${name}`, rpc.json?.error?.message, adminText("weekly"));
+    eq(`x-should-retry ${name}`, rpc.headers.get("x-should-retry"), "false");
     check(`entries ${name}`, Array.isArray(rpc.json?.entries) && rpc.json.entries.length === 2, `an RPC refusal should answer with the message and the turn's own event, got ${JSON.stringify(rpc.json?.entries?.length)} entry(ies)`);
   }
 
@@ -262,34 +278,95 @@ if (PHASE === "surfaces") {
   eq("stream calls", stubCalls() - streamBefore, 1);
   eq("stream code", streamed.json?.error?.code, "provider_quota");
   eq("stream text", streamed.json?.error?.message, adminText("weekly"));
+  eq("stream x-should-retry", streamed.headers.get("x-should-retry"), "false");
 
-  // A streamed turn whose first model call answered and whose second was refused: what was shown stays, and the
-  // refusal ends the stream as an SSE error event with the same code and the same text.
-  const shownBefore = stubCalls();
-  const shown = await request("/v1/chat/completions", { model: "mindstone/default", stream: true, messages: [{ role: "user", content: "TWOPHASE please read the note" }] }, { "x-mindstone-conversation-id": "smoke-stream-shown" });
-  bodies.push(shown.text);
-  refuse("openai-chat-completions");
-  observe("turn streamed, text shown", { status: shown.status, calls: stubCalls() - shownBefore, type: shown.headers.get("content-type"), text: shown.text.slice(0, 600) });
-  eq("shown status", shown.status, 200);
-  eq("shown calls", stubCalls() - shownBefore, 2);
-  check("shown text kept", shown.text.includes("Let me read the note first."), "the text streamed before the refused call should stay in the stream");
-  const events = shown.text
-    .split("\n")
-    .filter((line) => line.startsWith("data: "))
-    .map((line) => line.slice(6).trim())
-    .filter((data) => data.startsWith("{"))
-    .map((data) => {
-      try {
-        return JSON.parse(data);
-      } catch {
-        return undefined;
-      }
-    });
-  const errorEvent = events.find((event) => event?.error);
-  eq("shown error code", errorEvent?.error?.code, "provider_quota");
-  eq("shown error text", errorEvent?.error?.message, adminText("weekly"));
-  check("shown never finished", !shown.text.includes('"finish_reason":"stop"'), "a refused turn must not end the stream as a finished reply");
-  check("shown no provider words", !/SMOKE-ACCOUNT-MARKER|SK-SMOKEKEYMARKER|example\.invalid/.test(shown.text), "the provider's own answer reached the stream");
+  // A turn whose first model call wrote text and whose second was refused (#609 review): a cut-off reply, as for any
+  // model call that fails after text (#551), never provider_quota. The refused call is still never retried: the
+  // provider hears twice, once per call. No provider_quota event and no log line: it is not that answer.
+  const sseEvents = (text) =>
+    text
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => line.slice(6).trim())
+      .filter((data) => data.startsWith("{"))
+      .map((data) => {
+        try {
+          return JSON.parse(data);
+        } catch {
+          return undefined;
+        }
+      });
+  const quotaEventsBeforeCutOff = quotaEvents().length;
+  for (const [name, headers, stream] of [
+    ["cut-off, streamed", {}, true],
+    ["cut-off, not streamed", {}, false],
+    ["cut-off, console streamed", ADMIN, true],
+  ]) {
+    const before = stubCalls();
+    const answer = await request("/v1/chat/completions", { model: "mindstone/default", stream, messages: [{ role: "user", content: "TWOPHASE please read the note" }] }, { ...headers, "x-mindstone-conversation-id": `smoke-${name.replace(/[^a-z]+/g, "-")}` });
+    bodies.push(answer.text);
+    observe(`turn ${name}`, { status: answer.status, calls: stubCalls() - before, text: answer.text.slice(0, 600) });
+    eq(`${name} status`, answer.status, 200);
+    eq(`${name} calls`, stubCalls() - before, 2);
+    const answeredQuota = answer.json?.error?.code === "provider_quota" || answer.json?.code === "provider_quota" || sseEvents(answer.text).some((event) => event?.error?.code === "provider_quota");
+    check(`${name} not answered provider_quota`, !answeredQuota, "a refusal after the turn wrote text was answered provider_quota, not as a cut-off");
+    check(`${name} no provider words`, !/SMOKE-ACCOUNT-MARKER|SK-SMOKEKEYMARKER|example\.invalid/.test(answer.text), "the provider's own answer reached the client");
+    if (stream) {
+      check(`${name} text kept`, answer.text.includes("Let me read the note first."), "the text streamed before the refused call should stay in the stream");
+      check(`${name} cut-off line`, answer.text.includes("[The reply stopped here: the turn failed before it was finished.]"), "a refusal after text should end the stream with #551's cut-off line");
+      check(`${name} no error event`, !sseEvents(answer.text).some((event) => event?.error), "a refusal after text should not end the stream with an error event");
+    } else {
+      check(`${name} text kept`, String(answer.json?.choices?.[0]?.message?.content ?? "").includes("Let me read the note first."), "the text written before the refused call should be the answer");
+      eq(`${name} finish_reason`, answer.json?.choices?.[0]?.finish_reason, "error");
+      eq(`${name} cutOff`, answer.json?.mindstone?.cutOff?.reason, "model_call_failed");
+    }
+  }
+  eq("cut-off no quota event", quotaEvents().length, quotaEventsBeforeCutOff);
+
+  // The Console, streamed, on a turn the provider refused before any text: the refusal is the reply, written as content
+  // and finished, so the Console shows it (it reads no error event).
+  {
+    const before = stubCalls();
+    const answer = await request("/v1/chat/completions", { model: "mindstone/default", stream: true, messages: [{ role: "user", content: "hello" }] }, { ...USER, "x-mindstone-conversation-id": "smoke-console-stream" });
+    bodies.push(answer.text);
+    refuse("openai-chat-completions");
+    observe("turn console streamed", { status: answer.status, calls: stubCalls() - before, text: answer.text.slice(0, 600) });
+    eq("console stream status", answer.status, 200);
+    eq("console stream calls", stubCalls() - before, 1);
+    const content = sseEvents(answer.text).map((event) => event?.choices?.[0]?.delta?.content ?? "").join("");
+    eq("console stream reply", content, USER_TEXT);
+    check("console stream finished", sseEvents(answer.text).some((event) => event?.choices?.[0]?.finish_reason === "stop"), "the Console's streamed refusal should finish as a reply");
+    check("console stream no error event", !sseEvents(answer.text).some((event) => event?.error), "the Console's streamed refusal should be its reply, not an error event");
+  }
+
+  // A turn whose first call wrote no text, only a tool call, and whose second was refused: no text, so provider_quota,
+  // though the tool note has already started the stream (the headers are gone). The Console gets the refusal as its
+  // reply; another client gets the code and text in an SSE error event, the one place left for them.
+  {
+    const before = stubCalls();
+    const answer = await request("/v1/chat/completions", { model: "mindstone/default", stream: true, messages: [{ role: "user", content: "TOOLFIRST please read the note" }] }, { ...USER, "x-mindstone-conversation-id": "smoke-console-toolfirst" });
+    bodies.push(answer.text);
+    refuse("openai-chat-completions");
+    observe("turn console streamed, tool note first", { status: answer.status, calls: stubCalls() - before, text: answer.text.slice(0, 600) });
+    eq("console toolfirst status", answer.status, 200);
+    eq("console toolfirst calls", stubCalls() - before, 2);
+    const content = sseEvents(answer.text).map((event) => event?.choices?.[0]?.delta?.content ?? "").join("");
+    eq("console toolfirst reply", content, USER_TEXT);
+    check("console toolfirst no error event", !sseEvents(answer.text).some((event) => event?.error), "the Console's refusal after a tool note should be its reply, not an error event");
+  }
+  {
+    const before = stubCalls();
+    const answer = await request("/v1/chat/completions", { model: "mindstone/default", stream: true, messages: [{ role: "user", content: "TOOLFIRST please read the note" }] }, { "x-mindstone-conversation-id": "smoke-stream-toolfirst" });
+    bodies.push(answer.text);
+    refuse("openai-chat-completions");
+    observe("turn streamed, tool note first", { status: answer.status, calls: stubCalls() - before, text: answer.text.slice(0, 600) });
+    eq("toolfirst status", answer.status, 200);
+    eq("toolfirst calls", stubCalls() - before, 2);
+    const errorEvent = sseEvents(answer.text).find((event) => event?.error);
+    eq("toolfirst error code", errorEvent?.error?.code, "provider_quota");
+    eq("toolfirst error text", errorEvent?.error?.message, adminText("weekly"));
+    check("toolfirst never finished", !answer.text.includes('"finish_reason":"stop"'), "a refused turn must not end the stream as a finished reply");
+  }
 
   // The OpenAI shape (the account's own error code) is recognized too: the kind is unknown, so the Admin's text
   // names no limit.
@@ -308,6 +385,14 @@ if (PHASE === "surfaces") {
     eq("rest code", rest.json?.code, "provider_quota");
     eq("rest text", rest.json?.error, adminText("weekly"));
     eq("rest persisted", rest.json?.persisted, true);
+    eq("rest x-should-retry", rest.headers.get("x-should-retry"), "false");
+    // The refused turn's run is over, marked failed: a stop asked for it finds nothing running.
+    const runId = rest.json?.runId;
+    check("rest runId", typeof runId === "string" && runId.length > 0, "a rest refusal should name its run");
+    const stopped = await request("/chat/abort", { sessionKey: "smoke-rest-fields", runId });
+    observe("stop asked for the refused run", { status: stopped.status, text: stopped.text.slice(0, 300) });
+    eq("refused run not running", stopped.json?.aborted, false);
+    eq("refused run failed", stopped.json?.runs?.[0]?.status, "failed");
     check(
       "rest entry",
       rest.json?.entry?.metadata?.event === "provider_quota" && rest.json?.entry?.text === adminText("weekly") && rest.json?.userEntry?.text === "hello",
@@ -338,6 +423,30 @@ if (PHASE === "surfaces") {
   eq("plain control code", plain.json?.error?.code, "routing_error");
   check("plain control retried", plainCalls > 1, `an ordinary failed model call without Retry-After is retried, but the provider was called ${plainCalls} time(s)`);
   eq("plain control no quota event", quotaEvents().length, refusedTurns);
+
+  // The third control (#609 review): a rate limit that quotes the quota phrase outside its message field. The phrase
+  // counts only inside a message, so this is the failed call it always was, retried.
+  const quotedBefore = stubCalls();
+  const quoted = await request("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "RATEQUOTE hello" }] }, { ...ADMIN, "x-mindstone-conversation-id": "smoke-rate-quote" });
+  bodies.push(quoted.text);
+  const quotedCalls = stubCalls() - quotedBefore;
+  observe("control, a rate limit quoting the phrase", { status: quoted.status, calls: quotedCalls, text: quoted.text.slice(0, 400) });
+  eq("quoted control status", quoted.status, 500);
+  eq("quoted control code", quoted.json?.error?.code, "routing_error");
+  check("quoted control retried", quotedCalls > 1, `a rate limit quoting the phrase is retried, but the provider was called ${quotedCalls} time(s)`);
+  check("quoted control no x-should-retry", quoted.headers.get("x-should-retry") === null, "an ordinary failed model call carried x-should-retry");
+  eq("quoted control no quota event", quotaEvents().length, refusedTurns);
+
+  // The fourth control (#609 review, probe G): a rate limit with a code whose message quotes the phrase.
+  const codedBefore = stubCalls();
+  const coded = await request("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "RATECODE hello" }] }, { ...ADMIN, "x-mindstone-conversation-id": "smoke-rate-code" });
+  bodies.push(coded.text);
+  const codedCalls = stubCalls() - codedBefore;
+  observe("control, a coded rate limit quoting the phrase", { status: coded.status, calls: codedCalls, text: coded.text.slice(0, 400) });
+  eq("coded control status", coded.status, 500);
+  eq("coded control code", coded.json?.error?.code, "routing_error");
+  check("coded control retried", codedCalls > 1, `a coded rate limit quoting the phrase is retried, but the provider was called ${codedCalls} time(s)`);
+  eq("coded control no quota event", quotaEvents().length, refusedTurns);
 
   // Nothing of the provider's answer anywhere: not in an answer, not in the transcript, not in a file the turn
   // wrote, and never as a reply.
@@ -403,15 +512,49 @@ if (PHASE === "connector") {
   const all = await waitFor(2);
 
   observe("connector replies", all.map((message) => message.text));
-  eq("connector answered both turns", all.length, 2);
+  // The owner in a group chat, mentioning the bot (a group message is read only then): not the owner's direct
+  // message, so the User's line, which the whole group can read.
+  const mention = "@mindstone_stub_bot";
+  await fetch(`${STUB}/_test/push`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: { message_id: 102, from: { id: 777, username: "777" }, chat: { id: -4242, type: "group" }, text: `${mention} hello agent`, entities: [{ type: "mention", offset: 0, length: mention.length }] } }) });
+  const withGroup = await waitFor(3);
+  // The owner in one of the connector's ownerChannels: an owner turn, but not the owner's direct message, so still the
+  // User's line (others in the channel read it). Only the owner's direct message gets the Admin's line.
+  await fetch(`${STUB}/_test/push`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: { message_id: 103, from: { id: 777, username: "777" }, chat: { id: -4343, type: "channel" }, text: `${mention} hello agent`, entities: [{ type: "mention", offset: 0, length: mention.length }] } }) });
+  const withChannel = await waitFor(4);
+
+  observe("connector replies", withChannel.map((message) => `${message.chat_id ?? message.chatId ?? "?"}: ${message.text}`));
+  eq("connector answered all four turns", withChannel.length, 4);
   eq("connector owner reply", first[0]?.text, adminText("weekly"));
   eq("connector user reply", all[1]?.text, USER_TEXT);
-  eq("connector one model request per turn", stubCalls() - callsBefore, 2);
+  eq("connector owner in a group reply", withGroup[2]?.text, USER_TEXT);
+  eq("connector owner in an owner channel reply", withChannel[3]?.text, USER_TEXT);
+  eq("connector one model request per turn", stubCalls() - callsBefore, 4);
   check("connector never the provider's words", !all.some((message) => /SMOKE-ACCOUNT-MARKER|SK-SMOKEKEYMARKER|example\.invalid/.test(message.text ?? "")), "a connector's reply carried the provider's own answer, its account or its key");
-  eq("connector one event per turn", quotaEvents().length - eventsBefore, 2);
+  eq("connector one event per turn", quotaEvents().length - eventsBefore, 4);
   const lines = logText().split("\n").filter((line) => line.includes("[mindstone] provider_quota:"));
-  eq("connector one log line per turn", lines.length - linesBefore, 2);
-  eq("connector log lines name the connector", lines.filter((line) => line.includes("a connector telegram turn was refused by provider stub for model m1 (weekly limit)")).length, 2);
+  eq("connector one log line per turn", lines.length - linesBefore, 4);
+  eq("connector log lines name the connector", lines.filter((line) => line.includes("a connector telegram turn was refused by provider stub for model m1 (weekly limit)")).length, 4);
+}
+
+if (PHASE === "connector-approval") {
+  // The connector on the approval send policy: the refusal is a draft in Approvals, never a send, by the same rule as
+  // any reply. The owner's direct message drafts the Admin's line, another sender's the User's.
+  const { existsSync } = await import("node:fs");
+  const sentNow = async () => (await (await fetch(`${STUB}/_test/sent`)).json()).sent;
+  const sentBefore = (await sentNow()).length;
+  const file = `${process.env.DATA_DIR}/approvals/actions.json`;
+  const drafts = () => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).actions ?? [] : []).filter((action) => action.kind === "connector_send");
+  const draftsBefore = drafts().length;
+  for (const [id, sender] of [[200, "777"], [201, "888"]]) {
+    await fetch(`${STUB}/_test/push`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: { message_id: id, from: { id: Number(sender), username: sender }, chat: { id: Number(sender), type: "private" }, text: "hello again" } }) });
+  }
+  for (let attempt = 0; attempt < 120 && drafts().length - draftsBefore < 2; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 250));
+  const made = drafts().slice(draftsBefore);
+  observe("approval drafts", made.map((action) => action.send?.text));
+  eq("approval two drafts", made.length, 2);
+  eq("approval owner draft", made.filter((action) => action.send?.text === adminText("weekly")).length, 1);
+  eq("approval user draft", made.filter((action) => action.send?.text === USER_TEXT).length, 1);
+  eq("approval nothing sent", (await sentNow()).length, sentBefore);
 }
 
 console.log(`CHECKS_DONE phase=${PHASE} count=${checks}`);

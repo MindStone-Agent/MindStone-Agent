@@ -84,7 +84,7 @@ import { resolveClassificationPolicy, classificationFailsOpen, classificationDoc
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
-import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
+import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
@@ -864,6 +864,11 @@ function routingFailureMessage(body: unknown, audience: RouteAudience): string {
 /** True for a route result whose model call the provider refused because the account is out of quota (#582). */
 function providerQuotaAnswered(body: unknown): boolean {
   return (body as { code?: unknown } | undefined)?.code === PROVIDER_QUOTA_CODE;
+}
+
+/** The headers a failed route's answer carries: `x-should-retry: false` on a quota refusal (#582), none otherwise. */
+function failureHeaders(body: unknown): Record<string, string> {
+  return providerQuotaAnswered(body) ? { ...PROVIDER_QUOTA_HEADERS } : {};
 }
 
 /** The refusal a route put on its result (provider, model and which limit it was), when it is a quota refusal. */
@@ -2763,11 +2768,20 @@ function entryForScopedRun(entry: TranscriptEntry | undefined): TranscriptEntry 
 /**
  * Provider diagnostics as they are stored and sent: every error text in them
  * (what a provider said when a model call failed) with credentials masked, as
- * a failed turn's own error is (#258).
+ * a failed turn's own error is (#258). A provider's quota refusal is not kept at
+ * all (#582): its answer names the account, which is no credential and so is not
+ * masked, and it can carry a URL. It is stored as a line that names only the
+ * limit. That is how a turn cut off by a refusal after text (#551) keeps its
+ * diagnostics without the provider's words.
  */
 function maskDiagnosticErrors<T>(value: T): T {
   const walk = (node: unknown, key?: string): unknown => {
-    if (typeof node === "string") return key !== undefined && /error/i.test(key) ? maskInlineSecrets(node) : node;
+    if (typeof node === "string") {
+      if (key === undefined || !/error/i.test(key)) return node;
+      const quota = providerQuotaKind(node);
+      if (quota !== undefined) return `429 ${PROVIDER_QUOTA_CODE}: the provider refused the call, the account is out of quota${quota === "unknown" ? "" : ` (${quota} limit)`}; its own answer is not kept`;
+      return maskInlineSecrets(node);
+    }
     if (Array.isArray(node)) return node.map((item) => walk(item, key));
     if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([name, item]) => [name, walk(item, name)]));
     return node;
@@ -4359,18 +4373,6 @@ async function runConfiguredRouteUncounted(input: {
       writeRepairEvent(repairReport, repairReport.outcome === "still_invalid" && stillInvalid.length === 0 ? "repaired" : repairReport.outcome, stillInvalid);
     }
 
-    // The provider refused the turn's last model call because the account is out of quota (#582), after an earlier
-    // round had written text: the refusal is what the turn answers, as it is on the first call, so a streamed client
-    // reads it as a refusal and not as the reply it saw begin. The turn's own words and the failed call's
-    // diagnostics are stored nowhere: what was written went to the client that saw it, and the refusal is the
-    // turn's one event.
-    const lastCallError = (route.result.raw as { piSession?: { lastCallError?: unknown } } | undefined)?.piSession?.lastCallError;
-    const lastCallQuota = typeof lastCallError === "string" ? providerQuotaKind(lastCallError) : undefined;
-    if (lastCallQuota) {
-      runManager.fail(run.id);
-      return refuseQuotaTurn({ input, agentPaths, source, runId: run.id, providerId: provider.id, modelId: model.id, kind: lastCallQuota });
-    }
-
     // Which of the answering persona's components were in play (#125). A
     // step's KB ids that match nothing are named; on a turn without recall
     // (a non-owner's) there is nothing to match, so none are.
@@ -4761,6 +4763,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       const quotaEntry = (routed.body as { entry?: TranscriptEntry }).entry;
       return {
         status: failure.status,
+        headers: failureHeaders(routed.body),
         body: {
           ...(rpcError(id, failure.code, failure.message) as Record<string, unknown>),
           persisted: true,
@@ -10285,7 +10288,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const routedBody = routed.status !== 200
         ? failureBodyForAudience(routed.body, runAudience)
         : runAudience === "owner" ? answered : { ...answered, entry: entryForScopedRun(answered.entry) };
-      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
+      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody }, failureHeaders(routed.body));
       return;
     }
     const runEventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-app-engine", memoryScope } });
@@ -10356,7 +10359,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }, { paths: store.paths });
     const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
     if (routed.routed) {
-      sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) });
+      sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) }, failureHeaders(routed.body));
       return;
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
@@ -10633,7 +10636,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (routed.routed) {
       // A failed model call (#147): a quota refusal answers 429 `provider_quota` with its own text (#582).
       const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
-      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code));
+      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
 
@@ -11200,11 +11203,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         body: { ok: true, setupIncomplete: true, provider: "placeholder", model, entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } }) },
       };
     }
-    if (routed.routed && roleHeaderSent && !live?.started && providerQuotaAnswered(routed.body)) {
+    if (routed.routed && roleHeaderSent && providerQuotaAnswered(routed.body)) {
       // The provider refused the turn because the account is out of quota (#582), asked by the Console: the same rule
       // as the setup line above. The Console shows any non-2xx answer as a model provider failure, so the refusal is
       // the assistant's reply in the chat, and what the turn stored stays an event, never a reply, and is not added
-      // to the session (the model never answered). A turn that already showed text keeps #551's cut-off line instead.
+      // to the session (the model never answered). A route answers provider_quota only when the turn wrote no text: a
+      // refusal after text is #551's cut-off, so this holds also when a tool note already started the stream.
       const refusal = routed.body as { entry?: TranscriptEntry };
       routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
     }
@@ -11239,13 +11243,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (live && routed.routed && providerQuotaAnswered(routed.body)) {
-      // A provider's quota refusal (#582) on a streamed request. The stream's headers go out with its first byte, so a
-      // turn that showed nothing yet is answered with the same 429 a request without `stream` gets; anything shown
-      // before the refused call stays, and the refusal ends the stream as an SSE error event with the same code and
-      // text, so a client reads it as a refusal, not as a reply.
+      // A provider's quota refusal (#582) on a streamed request from a client other than the Console. A route answers
+      // provider_quota only when the turn wrote no text (after text it is #551's cut-off). The stream's headers go out
+      // with its first byte, so a turn that showed nothing is answered with the same 429 a request without `stream`
+      // gets. If only a tool note was shown, the headers are gone: the stream ends with an SSE error event carrying the
+      // same code and text, the one place left for them.
       const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
       if (live.started) live.fail({ message: failure.message, type: failure.type, code: failure.code });
-      else sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code));
+      else sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
     if (live && routed.routed) {
@@ -11292,7 +11297,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (routed.routed) {
       // A failed model call (#147): a quota refusal answers 429 `provider_quota` with its own text (#582).
       const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
-      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code));
+      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
 

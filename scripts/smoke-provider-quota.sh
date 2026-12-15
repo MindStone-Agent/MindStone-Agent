@@ -79,12 +79,20 @@ import { createServer } from "node:http";
 const PORT = Number(process.env.STUB_PORT);
 const LOG = process.env.STUB_LOG;
 const WORK = process.env.WORK;
-// The account, its key and its URL the provider's refusal names: none of them may reach an answer or a file.
+// The account, its key and its URL the provider's refusal names: none of them may reach an answer or a file. The
+// shape is Ollama Cloud's captured answer (2026-12-13): an OpenAI-style error with type api_error and a null code,
+// the account in the message, a settings URL and a per-request ref. Markers stand in for the account and the key.
 const QUOTA_BODY = JSON.stringify({
-  error: { message: `you (SMOKE-ACCOUNT-MARKER@example.invalid) have reached your weekly usage limit, add usage credits: https://example.invalid/keys?key=SK-SMOKEKEYMARKER` },
+  error: { message: `you (SMOKE-ACCOUNT-MARKER) have reached your weekly usage limit, add usage credits: https://example.invalid/keys?key=SK-SMOKEKEYMARKER (ref: 00000000-0000-4000-8000-000000000000)`, type: "api_error", param: null, code: null },
 });
 const OPENAI_BODY = JSON.stringify({ error: { message: "You exceeded your current quota, please check your plan and billing details. SMOKE-ACCOUNT-MARKER", type: "insufficient_quota", param: null, code: "insufficient_quota" } });
 const PLAIN_BODY = JSON.stringify({ error: { message: "too many requests, slow down" } });
+// A rate limit that quotes the quota phrase outside its message: not a quota refusal (the phrase counts only in a
+// message field), so it stays the failed call it was.
+const QUOTED_BODY = JSON.stringify({ error: { message: "too many requests, slow down", type: "rate_limit", hint: "this is not the quota: you have not reached your weekly usage limit" } });
+// A rate limit with a code, whose message quotes the phrase (the #609 reviewer's probe G): a coded answer is another
+// provider's shape, so this too stays the failed call it was.
+const CODED_BODY = JSON.stringify({ error: { message: "rate limited; your request said: reached your weekly usage limit", code: "rate_limit_exceeded" } });
 const FIRST = "Let me read the note first.";
 
 const chunk = (delta, finish) =>
@@ -121,8 +129,26 @@ createServer((req, res) => {
       refuse(res, PLAIN_BODY);
       return;
     }
+    if (/RATECODE/.test(text)) {
+      refuse(res, CODED_BODY);
+      return;
+    }
+    if (/RATEQUOTE/.test(text)) {
+      refuse(res, QUOTED_BODY);
+      return;
+    }
     if (/OPENAIQUOTA/.test(text)) {
       refuse(res, OPENAI_BODY);
+      return;
+    }
+    if (/TOOLFIRST/.test(text) && !afterTool) {
+      // A first call that writes no text, only a tool call: the refused second call leaves a turn with no text, so it
+      // is answered provider_quota, though a tool note has already started a streamed answer.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk({ role: "assistant", content: "" }, null));
+      res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: `${WORK}/note.txt` }) } }] }, null));
+      res.write(chunk({}, "tool_calls"));
+      res.end("data: [DONE]\n\n");
       return;
     }
     if (/TWOPHASE/.test(text) && !afterTool) {
@@ -143,7 +169,8 @@ STUB
 STUB_PORT="${STUB_PORT}" STUB_LOG="${TEMP_RUNTIME}/stub-provider.log" WORK="${WORK}" node "${SCRATCH}/stub-provider.mjs" >"${SCRATCH}/stub-provider-stderr.log" 2>&1 &
 STUB_PIDS+=("$!")
 node "${PROJECT_ROOT}/scripts/stub-telegram-server.mjs" >"${SCRATCH}/stub-telegram.log" 2>&1 &
-STUB_PIDS+=("$!")
+telegram_pid=$!
+STUB_PIDS+=("${telegram_pid}")
 for pair in "${STUB_PORT}:_test/sent" "${TELEGRAM_PORT}:_test/sent"; do
   up=""
   for _ in $(seq 1 60); do
@@ -183,6 +210,8 @@ config.channels = {
     queueDrainMs: 250,
     allowedSenders: ["777", "888"],
     ownerSenders: ["777"],
+    // An owner channel: a turn of the owner there is an owner turn, but not a direct message from the owner.
+    ownerChannels: ["-4343"],
   },
 };
 writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
@@ -207,7 +236,7 @@ failed=0
 # run_checks <phase>: runs the checks, echoes them, and fails on a failed check or a missing last line.
 run_checks() {
   local phase="$1" out rc=0
-  out="$(env PHASE="${phase}" URL="${URL}" STUB_URL="${TELEGRAM_URL}" node scripts/smoke-provider-quota-checks.mjs 2>&1)" || rc=$?
+  out="$(env PHASE="${phase}" URL="${URL}" STUB_URL="${TELEGRAM_URL}" DATA_DIR="${RUNTIME_DATA}" node scripts/smoke-provider-quota-checks.mjs 2>&1)" || rc=$?
   printf '%s\n' "${out}"
   if [[ "${SHOW_ONLY}" == 1 ]]; then return 0; fi
   if ! grep -q "^CHECKS_DONE phase=${phase} count=[0-9][0-9]*$" <<<"${out}"; then
@@ -222,6 +251,47 @@ run_checks() {
 run_checks unit
 run_checks surfaces
 run_checks connector
+
+# The same connector on the approval send policy: the refusal is a draft waiting in Approvals, never a send. The
+# gateway reads the send policy when the connector starts, so it is restarted on the changed config. The Telegram stub
+# is restarted too: the connector keeps its update offset in memory only, so a restarted gateway would be handed every
+# earlier message again by a stub that still held them.
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+kill "${telegram_pid}" >/dev/null 2>&1 || true
+wait "${telegram_pid}" >/dev/null 2>&1 || true
+node "${PROJECT_ROOT}/scripts/stub-telegram-server.mjs" >>"${SCRATCH}/stub-telegram.log" 2>&1 &
+telegram_pid=$!
+STUB_PIDS+=("${telegram_pid}")
+up=""
+for _ in $(seq 1 60); do
+  if curl -s "${TELEGRAM_URL}/_test/sent" >/dev/null 2>&1; then up=1; break; fi
+  sleep 0.25
+done
+[[ -n "${up}" ]] || { echo "SMOKE FAILED: the telegram stub never came back up" >&2; exit 1; }
+node --input-type=module -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+config.channels.telegram.sendPolicy = "approval_required";
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+'
+rm -f "${RUNTIME_DATA}/connectors/telegram/status.json"
+./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+up=""
+for _ in $(seq 1 60); do
+  if curl -s "${URL}/health" >/dev/null 2>&1; then up=1; break; fi
+  sleep 0.5
+done
+[[ -n "${up}" ]] || { echo "SMOKE FAILED: the gateway never came back up on ${GATEWAY_PORT}" >&2; exit 1; }
+ready=""
+for _ in $(seq 1 120); do
+  if grep -q '"state": "running"' "${RUNTIME_DATA}/connectors/telegram/status.json" 2>/dev/null; then ready=1; break; fi
+  sleep 0.25
+done
+[[ -n "${ready}" ]] || { echo "SMOKE FAILED: the telegram connector never reached running after the restart" >&2; exit 1; }
+run_checks connector-approval
 
 if [[ "${SHOW_ONLY}" == 1 ]]; then
   echo "Provider-quota smoke: observed only."

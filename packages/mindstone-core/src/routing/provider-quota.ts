@@ -8,7 +8,7 @@
  *
  * It is recognized from the provider's own answer, and that answer is never repeated: it names the account,
  * and it can carry a URL and a key. Only the fields below are read, never the prose around them, and only
- * the shapes captured here match. An answer of any other shape is an ordinary failed model call.
+ * the shapes listed here match. An answer of any other shape is an ordinary failed model call.
  */
 
 /** Which usage limit the provider said the account reached. "unknown" when its answer didn't say. */
@@ -17,6 +17,13 @@ export type ProviderQuotaKind = "weekly" | "session" | "unknown";
 /** The HTTP status, error code and error type a quota refusal answers with, on every surface that has one. */
 export const PROVIDER_QUOTA_STATUS = 429;
 export const PROVIDER_QUOTA_CODE = "provider_quota";
+
+/**
+ * The headers every `provider_quota` answer carries: `x-should-retry: false` tells an OpenAI client not to ask again
+ * (its SDK retries a 429 by itself otherwise), as #561's setup answer does. A refusal answers the same way until the
+ * account changes, so asking again only repeats the turn. No `Retry-After`: the provider's own is not passed on.
+ */
+export const PROVIDER_QUOTA_HEADERS: Readonly<Record<string, string>> = { "x-should-retry": "false" };
 
 /**
  * What a regular User (who can't add credits or change the account) is told: exactly this, on every surface,
@@ -48,11 +55,14 @@ export function providerQuotaText(audience: "owner" | "non_owner" | string, refu
 }
 
 /**
- * The bodies that mean "the account is out of quota", one row per provider shape, each read off a captured
- * answer. A row reads a field where the provider gives one; Ollama's is the one shape with no field to read, so
- * it matches the exact phrase captured below and nothing looser. `text` is the failure text Pi composed for the
- * call, so a row reads what the provider said, in the shape Pi handed it on (the body, or the part of it the
- * OpenAI SDK keeps as the error's own `error`, which is the same object one level in).
+ * The bodies that mean "the account is out of quota", one row per provider shape. A row reads a field where the
+ * provider gives one. Ollama's answer has no code to read (its `code` is null), so its rows match an exact phrase,
+ * and only inside the message of an answer that carries no code, never anywhere else in the text: a rate-limit
+ * answer that quotes the phrase in another field, in prose around the body, or in a message that comes with a code,
+ * is not a quota refusal. `text` is the
+ * failure text Pi composed for the call. For an OpenAI-compatible provider that is `"<status>: <body>"`, where the
+ * body is the OpenAI SDK's own `error` object, the HTTP body's `error` one level in. So Ollama's HTTP body
+ * `{"error":{"message":"..."}}` reaches this as `429: {"message":"..."}`, the form #582 quotes.
  */
 const QUOTA_BODY_SHAPES: readonly {
   readonly kind: ProviderQuotaKind;
@@ -60,15 +70,16 @@ const QUOTA_BODY_SHAPES: readonly {
 }[] = [
   {
     kind: "weekly",
-    // Ollama Cloud, captured 2026-12-13: 429 with {"error":{"message":"you (<account>) have reached your weekly
-    // usage limit, add usage credits: <the account's keys page>"}}. No code and no type to read: the phrase is
-    // all it has, which is why it is the one shape matched by its words.
-    matches: (text) => text.includes("reached your weekly usage limit"),
+    // Ollama Cloud, captured 2026-12-13 (#582): 429 with {"error":{"message":"you (<account>) have reached your
+    // weekly usage limit, add usage credits: <the account's keys page>"}}. No code and no type to read: the phrase
+    // in its message is all it has.
+    matches: (text) => messageSays(text, "reached your weekly usage limit"),
   },
   {
     kind: "session",
-    // Ollama Cloud, captured 2026-12-13: the same answer for the shorter limit ("reached your session usage limit").
-    matches: (text) => text.includes("reached your session usage limit"),
+    // Ollama Cloud, INFERRED, not captured: no answer for the session limit has been seen. This assumes it is the
+    // weekly answer with "session" in place of "weekly". Replace it with a captured body when one is seen.
+    matches: (text) => messageSays(text, "reached your session usage limit"),
   },
   {
     kind: "unknown",
@@ -83,6 +94,31 @@ const QUOTA_BODY_SHAPES: readonly {
 function nestedError(body: Record<string, unknown>): Record<string, unknown> | undefined {
   const error = body.error;
   return typeof error === "object" && error !== null && !Array.isArray(error) ? (error as Record<string, unknown>) : undefined;
+}
+
+/**
+ * The messages a failure text carries from a provider that gave no code (Ollama's shape), where a message is:
+ * - a JSON body's own `message`, its `error`'s `message`, or its `error` when that is a string;
+ * - or, when the text carries no JSON body, what the OpenAI SDK folded in after the status (`429 <message>`), which is
+ *   how it hands on an `error` it could not keep as an object.
+ * A body or error that carries a code is another provider's shape (a rate limit's `rate_limit_exceeded`, say), and its
+ * message is not read here: a rate limit that quotes the quota phrase is still a rate limit.
+ */
+function uncodedMessages(text: string): string[] {
+  const messages: string[] = [];
+  for (const body of quotaBodiesIn(text)) {
+    const nested = nestedError(body);
+    if (errorCodeOf(body) || errorCodeOf(nested)) continue;
+    for (const message of [body.message, nested?.message, body.error]) if (typeof message === "string") messages.push(message);
+  }
+  const folded = /(?:^|[^\d])429 ([^{]*)$/.exec(text)?.[1];
+  if (folded !== undefined) messages.push(folded);
+  return messages;
+}
+
+/** Whether a failure text's own provider message (see `uncodedMessages`) says `phrase`. */
+function messageSays(text: string, phrase: string): boolean {
+  return uncodedMessages(text).some((message) => message.includes(phrase));
 }
 
 /** The `code` a provider puts on an error object; empty for anything else. */
