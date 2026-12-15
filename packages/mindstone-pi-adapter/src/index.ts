@@ -26,6 +26,8 @@ import {
   pathsForAgent,
   DEFAULT_AGENT_ID,
   skillsDirFromConfig,
+  skillsListAvailable,
+  recordMindStoneSkillsFullForm,
   buildMindStoneSkillsPrompt,
   sqliteMemoryDatabasePath,
   SqliteMemoryRecallProvider,
@@ -413,7 +415,10 @@ export function buildPiAdapterSkillsContext(): { text: string; details: Record<s
   // The same section core chat puts in the owner's prompt (#104), in full: the adapter has no skill_load, so it
   // never gets the catalog form the gateway's pi-session turns load from (#342 item 5).
   const { config } = defaultAgentAndSession();
-  const skills = buildMindStoneSkillsPrompt(skillsDirFromConfig(config, runtimePathsFromEnv()), { loadOnDemand: false });
+  const skillsDir = skillsDirFromConfig(config, runtimePathsFromEnv());
+  const skills = buildMindStoneSkillsPrompt(skillsDir, { loadOnDemand: false, listAvailable: skillsListAvailable(config) });
+  // Skills in full, never loaded (#462): recorded, so the Skills page counts the next 30 days as unknown.
+  if (skills.inPrompt.length + skills.listedOnly.length > 0) recordMindStoneSkillsFullForm(skillsDir);
   return { text: skills.promptText, details: { installed: skills.installed, mode: skills.mode, inPrompt: skills.inPrompt.length, listedOnly: skills.listedOnly.length } };
 }
 

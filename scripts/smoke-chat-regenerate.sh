@@ -207,6 +207,9 @@ c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": [], "noExtensions": True, "additionalExtensionPaths": [str(root / "slow-load.ts")], "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
+# The "Available to turn on" block (#462) lists the built-ins that are off on every turn; the trimmed-window cases send
+# a paste sized against the context window, so the block is off here. smoke-skill-availability.sh checks it.
+c["skills"] = {**c.get("skills", {}), "listAvailable": False}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 

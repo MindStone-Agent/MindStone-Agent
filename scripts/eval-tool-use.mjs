@@ -143,6 +143,23 @@ export const EVAL_BUILTIN_SKILL_IDS = Object.freeze([
   "deliverable-tracker",
 ]);
 
+/**
+ * Every built-in skill's id (#462: each is seeded, qa on and the rest off by default), for the eval's
+ * defaults-seeded.json, so the gateway adds no skill to the eval's skills folders. Read from the built core by
+ * loadEvalBuiltinSkillIds before any case runs; writing a config before that is an error, never an empty list.
+ */
+let evalAllBuiltinSkillIds;
+export async function loadEvalBuiltinSkillIds(root = ROOT) {
+  const core = await import(join(root, "packages/mindstone-core/dist/index.js"));
+  evalAllBuiltinSkillIds = Object.freeze(core.builtinMindStoneSkills().map((skill) => skill.artifact.id));
+  if (!evalAllBuiltinSkillIds.includes("qa")) throw Object.assign(new Error("the built-in qa skill is missing"), { exitCode: 2 });
+  return evalAllBuiltinSkillIds;
+}
+function builtinSkillIdsForEval() {
+  if (!evalAllBuiltinSkillIds) throw new Error("the built-in skill ids are not loaded (loadEvalBuiltinSkillIds)");
+  return evalAllBuiltinSkillIds;
+}
+
 /** The built-in personas' ids, as the core finds them: each folder in its assets/personas holding a PERSONA.md. */
 export function builtinPersonaIdsForEval() {
   const dir = join(ROOT, "packages/mindstone-core/assets/personas");
@@ -182,7 +199,8 @@ export async function loadEvalSkillTool(skillsDir) {
   // The built-in skills a base persona suggests (a suggestedSkills entry that is a built-in skill's id), as an install
   // that set up those personas has them: a case can expect one loaded, and every case must tell them apart.
   for (const skill of evalPersonaSkills(core)) core.writeInstalledMindStoneSkill(skillsDir, skill.artifact, skill.skillMarkdown ?? "");
-  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
+  // Every built-in counts as seeded (#462 installs the others off by default): the eval's skills are exactly these.
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: core.builtinMindStoneSkills().map((skill) => skill.artifact.id) })}\n`);
   skillLoadTool = core.createSkillLoadTool({ skillsDir });
   return skillLoadTool;
 }
@@ -636,13 +654,15 @@ function writeConfig(runtime, model, tools) {
     pi: { agentDir: join(runtime, "eval-pi-agent"), gatewayBuiltinTools: turn.builtins, noExtensions: turn.noExtensions, noSkills: true, noContextFiles: true },
   };
   config.sandbox = { enabled: turn.sandbox };
-  // No installed skills: the gateway seeds the default qa skill (#342 item 4) into a skills directory without a
-  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already. A case that
-  // lists skill_load (#342 item 5) gets the folder holding EVAL_SKILLS instead (written by loadEvalSkillTool).
+  // No installed skills: the gateway seeds the built-in skills (#342 item 4: qa on; #462: the others off by default)
+  // into a skills directory without a defaults-seeded.json, so the eval's own directory starts with one that says
+  // every built-in is seeded already. A case that lists skill_load (#342 item 5) gets the folder holding EVAL_SKILLS
+  // instead (written by loadEvalSkillTool). The "Available to turn on" block and skill_describe (#462) are off
+  // (skills.listAvailable false), so every case's prompt and tools are what they were before #462.
   const skillsDir = join(runtime, turn.skills ? "eval-skills-installed" : "eval-skills");
   mkdirSync(skillsDir, { recursive: true });
-  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
-  config.skills = { ...config.skills, dir: skillsDir };
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: builtinSkillIdsForEval() })}\n`);
+  config.skills = { ...config.skills, dir: skillsDir, listAvailable: false };
   // No built-in personas either: the gateway seeds them (persona/defaults.ts) into a personas folder without a
   // defaults-seeded.json, and seeding one installs its skills, which would change every case's prompt. The eval's own
   // personas folder starts with one that says every built-in persona is seeded already.
@@ -768,6 +788,8 @@ async function main() {
   for (const built of ["packages/mindstone-gateway/dist/main.js", "packages/mindstone-core/dist/index.js"]) {
     if (!existsSync(join(ROOT, built))) usage(`${built} is missing: run npm run build:mindstone first`);
   }
+  // Every built-in skill counts as seeded in the eval's skills folders (#462).
+  await loadEvalBuiltinSkillIds();
   const apiKey = args.apiKeyEnv ? process.env[args.apiKeyEnv] : undefined;
 
   const runtime = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "mindstone-agent-tool-use-eval."));

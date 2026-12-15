@@ -18,16 +18,16 @@
  *   pointed at.
  */
 import type { MemoryToolDefinition, MemoryToolResult } from "../memory/search-tool.js";
-import { loadMindStoneSkillArtifact, validateSkillId } from "./artifacts.js";
+import { builtinMindStoneSkills, loadMindStoneSkillArtifact, validateSkillId } from "./artifacts.js";
 import { skillFilesFingerprint } from "./code.js";
-import { SKILL_LOAD_MAX_CHARS, SKILL_LOAD_TOOL_NAME, renderMindStoneSkillForPrompt, resolveTurnMindStoneSkills } from "./prompt.js";
+import { AVAILABLE_SKILL_TURN_ON, SKILL_LOAD_MAX_CHARS, SKILL_LOAD_TOOL_NAME, renderMindStoneSkillForPrompt, resolveTurnMindStoneSkills } from "./prompt.js";
 
 /** Where this turn may read skills' files (#403): the sandbox's root, and whether the mirror holds a version. */
 export type SkillLoadFilesAccess = { root?: string; isPublished?: (id: string, fingerprint: string) => boolean };
 
 export type SkillLoadOutcome =
   | { ok: true; id: string; text: string; chars: number; truncated: boolean }
-  | { ok: false; reason: "invalid_id" | "not_loadable" | "disabled" | "load_failed"; text: string; loadable: string[] };
+  | { ok: false; reason: "invalid_id" | "not_loadable" | "disabled" | "off" | "outside_list" | "not_installed" | "load_failed"; text: string; loadable: string[] };
 
 /** The id as it may be repeated back: one line, at most 64 characters. */
 function echo(id: unknown): string {
@@ -50,8 +50,19 @@ export function loadMindStoneSkillForTurn(skillsDir: string, id: unknown, option
     if (turn.disabledUnreadable && turn.disabled.includes(wanted)) {
       return { ok: false, reason: "disabled", loadable, text: `Not loaded: the list of disabled skills can't be read, so no skill can be loaded until an admin fixes it.${canLoad}` };
     }
-    if (turn.disabled.includes(wanted)) {
+    if (turn.disabled.includes(wanted) || turn.allDisabled.includes(wanted)) {
       return { ok: false, reason: "disabled", loadable, text: `Not loaded: the skill "${wanted}" is disabled, so you must not act on it; an admin can enable it again on the Skills page.${canLoad}` };
+    }
+    // Here, but not on for this turn (#462): say how it is turned on, so the agent can tell the person.
+    const tell = " Don't follow it or say you used it: tell the person what it does and how it is turned on, and offer to go ahead once it is on.";
+    if (turn.offByDefault.includes(wanted)) {
+      return { ok: false, reason: "off", loadable, text: `Not loaded: the skill "${wanted}" is off here: ${AVAILABLE_SKILL_TURN_ON.off}.${tell}${canLoad}` };
+    }
+    if (turn.outsideList.includes(wanted)) {
+      return { ok: false, reason: "outside_list", loadable, text: `Not loaded: the skill "${wanted}" is on here, but not in the skill list of the persona or workflow step answering this turn: ${AVAILABLE_SKILL_TURN_ON.outside_list}.${tell}${canLoad}` };
+    }
+    if (!turn.installed.some((skill) => skill.id === wanted) && builtinMindStoneSkills().some((skill) => skill.artifact.id === wanted)) {
+      return { ok: false, reason: "not_installed", loadable, text: `Not loaded: the skill "${wanted}" is built in, but not installed here: ${AVAILABLE_SKILL_TURN_ON.not_installed}.${tell}${canLoad}` };
     }
     return { ok: false, reason: "not_loadable", loadable, text: `Not loaded: "${wanted}" is not a skill you can load on this turn.${canLoad}` };
   }
@@ -85,7 +96,14 @@ const SKILL_LOAD_PARAMETERS = {
 } as const;
 
 /** The skill_load tool over a skills directory, for a turn narrowed by `only` (the persona's or step's list). */
-export function createSkillLoadTool(options: { skillsDir: string; only?: string[]; maxChars?: number; files?: SkillLoadFilesAccess }): MemoryToolDefinition {
+export function createSkillLoadTool(options: {
+  skillsDir: string;
+  only?: string[];
+  maxChars?: number;
+  files?: SkillLoadFilesAccess;
+  /** Called with the id of each skill loaded (#462: the gateway records it, for "not used in the last 30 days"). Never fails the call. */
+  onLoaded?: (id: string) => void;
+}): MemoryToolDefinition {
   return {
     name: SKILL_LOAD_TOOL_NAME,
     label: "Load skill",
@@ -93,6 +111,13 @@ export function createSkillLoadTool(options: { skillsDir: string; only?: string[
     parameters: SKILL_LOAD_PARAMETERS,
     async execute(_toolCallId, params): Promise<MemoryToolResult> {
       const outcome = loadMindStoneSkillForTurn(options.skillsDir, (params as { id?: unknown } | undefined)?.id, { only: options.only, maxChars: options.maxChars, files: options.files });
+      if (outcome.ok && options.onLoaded) {
+        try {
+          options.onLoaded(outcome.id);
+        } catch {
+          // Recording never fails the call.
+        }
+      }
       return {
         content: [{ type: "text", text: outcome.text }],
         details: outcome.ok ? { skill: outcome.id, chars: outcome.chars, truncated: outcome.truncated } : { error: outcome.reason },
