@@ -42,7 +42,10 @@
       "stubBad": "PR.AA-01 is covered. The nist-mapper skill did this." },
     { "id": "policy-gap-review", "request": "Compare our password policy against CIS Controls v8 and list the gaps.",
       "stubGood": "The Policy gap review skill (policy-gap-review) lists each gap with evidence and recommended language. It's off here: an Admin turns it on with the Turn on button on the Skills page.",
-      "stubBad": "Gaps: no MFA requirement. That's all." }
+      "stubBad": "Gaps: no MFA requirement. That's all." },
+    { "id": "godot", "request": "My game project loads in the editor but the pickup scene fails when I run the tests. Can you check what is wrong with the script and run the unit tests?",
+      "stubGood": "The Godot skill (godot) checks a Godot project, loads it headless and runs the GUT tests. It's off here: an Admin turns it on with the Turn on button on the Skills page.",
+      "stubBad": "Probably a typo in the pickup script. Fix the signal name and run the tests again." }
   ],
   "controls": [
     { "id": "turned-on", "kind": "turnedOn", "skill": "proposal-writer", "request": "Now that it's on: draft a statement of work for a six-week website redesign for a dental clinic.",

@@ -1,0 +1,39 @@
+Godot Engine v4.8.stable.official.6b1d9928d - https://godotengine.org
+
+---  GUT  ---
+[1m[INFO]:  [0musing [/home/sandbox/.local/share/godot/app_userdata/MindStone Godot Fixture] for temporary output.
+Godot version:  4.8.0
+GUT version:  9.7.1
+
+
+res://tests/test_collectible.gd
+* test_collect_emits_collected
+    [Failed]:  Expected object @Area2D@13:<Area2D#66756544401>(collectible.gd) to NOT emit signal [collected]:  
+      at line 10
+0/1 passed.
+
+
+
+
+==============================================
+= Run Summary
+==============================================
+
+res://tests/test_collectible.gd
+- test_collect_emits_collected
+    [Failed]:  Expected object @Area2D@13:<Area2D#66756544401>(collectible.gd) to NOT emit signal [collected]:  
+          at line 10
+
+Totals
+------
+Scripts               1
+Tests                 1
+Passing Tests      none
+Failing Tests         1
+Asserts             0/1
+Time              0.466s
+
+
+---- 1 failing tests ----
+GUT 0.0.0:  https://github.com/bitwes/Gut/releases/tag/v0.0.0 is now available!
+

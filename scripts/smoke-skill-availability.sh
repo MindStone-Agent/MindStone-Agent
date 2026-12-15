@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Skills off by default, and the agent knows every skill it could turn on (#462).
-#   A1. Fresh install: seeding turns on only qa and installs the other 14 built-ins off by default (disabled.json's
+#   A1. Fresh install: seeding turns on only qa and installs the other 15 built-ins off by default (disabled.json's
 #       offByDefault); the marker records no built-in on before; a second run changes nothing; an off entry is written
 #       before its folder (a stop part-way leaves the skill off, never on).
 #   A2. A persona or workflow list brings its off skills on for that turn only; an Admin's Disable wins over the list;
@@ -20,8 +20,8 @@
 #       limits (so no catalog line is cut), no "owner", and what each needs names only built-ins.
 #   A9. The owner's tools statement names what is off (shell tools, web search, Teams, the email and calendar
 #       connectors) and where it is turned on; a non-owner's doesn't.
-#   G.  A gateway on a fresh runtime: GET /admin/skills shows qa on and the 14 off by default (disabled: true, so an
-#       older Console offers Enable); the owner's turn gets the block with all 14 and skill_describe; skill_describe and
+#   G.  A gateway on a fresh runtime: GET /admin/skills shows qa on and the 15 off by default (disabled: true, so an
+#       older Console offers Enable); the owner's turn gets the block with all 15 and skill_describe; skill_describe and
 #       skill_load answer through the gateway; a load is recorded; Enable turns one on; an active persona brings its
 #       skills on (onWithPersona); a Console User's turn gets no block; skills.listAvailable false takes the block and
 #       skill_describe away.
@@ -77,9 +77,9 @@ try {
   check("A1 the marker on a fresh install lists no built-in on", marker.created && JSON.stringify(marker.policy.builtinsOnBefore) === "[]", JSON.stringify(marker));
   const seeded = core.seedDefaultMindStoneSkills(dir, { loadOnDemand: true });
   check("A1 only qa goes in on", JSON.stringify(seeded.installed) === '["qa"]', JSON.stringify(seeded));
-  check("A1 the other 14 go in off", JSON.stringify([...seeded.installedOff].sort()) === JSON.stringify(offIds), JSON.stringify(seeded.installedOff));
+  check("A1 the other 15 go in off", JSON.stringify([...seeded.installedOff].sort()) === JSON.stringify(offIds), JSON.stringify(seeded.installedOff));
   check("A1 only qa is on", JSON.stringify(on(dir)) === '["qa"]', JSON.stringify(on(dir)));
-  check("A1 the 14 are on the off list, none disabled", JSON.stringify(listOf(dir).offByDefault) === JSON.stringify(offIds) && listOf(dir).disabled.length === 0, JSON.stringify(listOf(dir)));
+  check("A1 the 15 are on the off list, none disabled", JSON.stringify(listOf(dir).offByDefault) === JSON.stringify(offIds) && listOf(dir).disabled.length === 0, JSON.stringify(listOf(dir)));
   check("A1 each is the built-in's own text", offIds.every((id) => fs.readFileSync(path.join(dir, id, "SKILL.md"), "utf8").trim() === (builtins.find((s) => s.artifact.id === id).skillMarkdown ?? "").trim()));
   check("A1 every built-in is remembered", JSON.stringify(core.readSeededDefaultSkills(dir)) === JSON.stringify([...ids].sort()));
   const again = core.seedDefaultMindStoneSkills(dir, { loadOnDemand: true });
@@ -106,7 +106,7 @@ try {
   const lateMarker = core.recordSkillDefaultsPolicy(late);
   check("A1 a marker written after seeding counts no off skill as on", JSON.stringify(lateMarker.policy.builtinsOnBefore) === "[]", JSON.stringify(lateMarker.policy));
   check("A1 a fresh install's marker isn't an upgrade", JSON.stringify(core.recordSkillDefaultsPolicy(fresh()).policy.upgradedInstall) === "false");
-  // An install from before #462 (the 0.3.11 layout): the upgrade adds only integration-builder, off; a default built-in
+  // An install from before #462 (the 0.3.11 layout): the upgrade adds only integration-builder and godot, off; a default built-in
   // removed with no audit line stays removed; an Admin's own skill under a built-in's id is never written over.
   const old = (custom) => {
     const d = fresh();
@@ -124,7 +124,7 @@ try {
   };
   const up = old(false);
   const upSeed = core.seedDefaultMindStoneSkills(up, { loadOnDemand: true, uninstalledBefore: core.builtinRemovedBefore462(up, { dataDir: path.join(up, "data") }) });
-  check("A1 an upgrade adds only integration-builder, off", JSON.stringify(upSeed.installedOff) === '["integration-builder"]' && upSeed.installed.length === 0, JSON.stringify(upSeed));
+  check("A1 an upgrade adds only integration-builder and godot, off", JSON.stringify(upSeed.installedOff) === '["integration-builder","godot"]' && upSeed.installed.length === 0, JSON.stringify(upSeed));
   check("A1 and never a removed default built-in", !fs.existsSync(path.join(up, "email-triage")));
   const own = old(true);
   const ownBefore = fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8");
@@ -167,7 +167,7 @@ try {
   fs.mkdirSync(path.join(brokenLog, "data", "admin", "audit.jsonl"));
   check("A1 an unreadable audit log falls back to the seeded personas' lists", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: seededPersonas }).includes("email-triage"));
   check("A1 and without seeded personas, nothing is removed", removed(brokenLog, { dataDir: path.join(brokenLog, "data"), personasDir: fresh() }).length === 0);
-  check("A1 an Admin's own skill under a built-in's id is never written over", ownSeed.installedOff.length === 0 && fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8") === ownBefore && on(own).includes("integration-builder"), JSON.stringify(ownSeed));
+  check("A1 an Admin's own skill under a built-in's id is never written over", JSON.stringify(ownSeed.installedOff) === '["godot"]' && fs.readFileSync(path.join(own, "integration-builder", "SKILL.md"), "utf8") === ownBefore && on(own).includes("integration-builder"), JSON.stringify(ownSeed));
   // A persona seeded before the skills (the gateway seeds the skills first; this is the fallback) brings its skills in off.
   const early = fresh();
   const personaOnly = fresh();
@@ -489,7 +489,7 @@ const toolsOf = (trigger) => records().find((r) => r.trigger === trigger)?.tools
 const list = await api("GET", "/admin/skills");
 const rows = list.body.skills.filter((s) => s.source === "installed");
 check("G1 qa is on", rows.some((s) => s.id === "qa" && !s.disabled && !s.offByDefault && s.inPrompt === true), JSON.stringify(rows.find((s) => s.id === "qa")));
-check("G1 the 14 are off by default, and read as disabled for an older Console", offIds.every((id) => rows.some((s) => s.id === id && s.offByDefault === true && s.disabled === true)), JSON.stringify(rows.map((s) => [s.id, s.disabled, s.offByDefault])));
+check("G1 the 15 are off by default, and read as disabled for an older Console", offIds.every((id) => rows.some((s) => s.id === id && s.offByDefault === true && s.disabled === true)), JSON.stringify(rows.map((s) => [s.id, s.disabled, s.offByDefault])));
 check("G1 the marker lists none on before", JSON.stringify(core.readSkillDefaultsPolicy(skillsDir)?.builtinsOnBefore) === "[]");
 check("G1 recording which skills are used has started", Boolean(core.readMindStoneSkillUsage(skillsDir).since));
 const audit = fs.readFileSync(`${data}/admin/audit.jsonl`, "utf8");
@@ -500,7 +500,7 @@ let t = "M-CALL skill_describe {\"id\":\"market-research\"}";
 await chat("admin", t);
 const system = systemOf(t);
 const block = system.split("<available-to-turn-on>")[1] ?? "";
-check("G2 the owner's turn gets the block with all 14", offIds.every((id) => block.includes(`- ${id} (`)), block.slice(0, 600));
+check("G2 the owner's turn gets the block with all 15", offIds.every((id) => block.includes(`- ${id} (`)), block.slice(0, 600));
 check("G2 with comes on with", block.includes("- market-research (") && block.includes("[comes on with: Business Development Specialist]"), block.slice(0, 2000));
 check("G2 and is offered skill_describe and skill_load", toolsOf(t).includes("skill_describe") && toolsOf(t).includes("skill_load"), JSON.stringify(toolsOf(t)));
 check("G2 the tools statement says when to use skill_describe", system.includes("- skill_describe: "));
@@ -629,7 +629,7 @@ check("U a built-in an Admin removed with no audit line stays removed", !fs.exis
 const assistant = core.loadMindStonePersona(core.builtinPersonasDir(), "personal-assistant").persona.skills;
 check("U and its persona doesn't bring it", !core.resolveTurnMindStoneSkills(skills, assistant).skills.some((s) => s.id === "email-triage"));
 const list = core.readDisabledMindStoneSkills(skills);
-check("U only integration-builder is added, off", list.ok && JSON.stringify([...list.offByDefault]) === '["integration-builder"]' && fs.existsSync(path.join(skills, "integration-builder", "skill.json")), JSON.stringify(list.ok ? [...list.offByDefault] : list));
+check("U only integration-builder and godot are added, off", list.ok && JSON.stringify([...list.offByDefault].sort()) === '["godot","integration-builder"]' && fs.existsSync(path.join(skills, "integration-builder", "skill.json")) && fs.existsSync(path.join(skills, "godot", "skill.json")), JSON.stringify(list.ok ? [...list.offByDefault] : list));
 check("U the disabled skill stays disabled", list.ok && JSON.stringify([...list.ids]) === '["old-custom"]');
 for (const [id, text] of Object.entries(before.files)) {
   const now = fs.readFileSync(path.join(skills, id, "skill.json"), "utf8") + fs.readFileSync(path.join(skills, id, "SKILL.md"), "utf8");
@@ -638,7 +638,7 @@ for (const [id, text] of Object.entries(before.files)) {
 check("U recording which skills are used has started", Boolean(core.readMindStoneSkillUsage(skills).since));
 const audit = fs.readFileSync(path.join(p.dataDir, "admin", "audit.jsonl"), "utf8");
 check("U nothing was turned off", !/skill_disabled|skill_uninstalled|skills_turned_off/.test(audit), audit);
-check("U the one install is audited", audit.includes('"skill":"integration-builder","reason":"default_skill_off"'));
+check("U the two installs are audited", audit.includes('"skill":"integration-builder","reason":"default_skill_off"') && audit.includes('"skill":"godot","reason":"default_skill_off"'));
 if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process.exit(1); }
 console.log("upgrade ok");
 JS
@@ -698,11 +698,11 @@ const on = (only) => core.resolveTurnMindStoneSkills(skillsDir(), only).skills.m
 const offList = () => { const l = core.readDisabledMindStoneSkills(skillsDir()); return l.ok ? [...l.offByDefault].sort() : []; };
 const personaOn = (id) => { const l = core.loadMindStonePersona(personasDir(), id); return l.ok ? on(l.persona.skills) : []; };
 '
-# The defaults as 0.3.11 would leave them, now with #462's rule: qa on, the other 14 installed off by default.
+# The defaults as 0.3.11 would leave them, now with #462's rule: qa on, the other 15 installed off by default.
 V_DEFAULTS='
 check(`V${process.env.V_NAME} qa is installed and on`, installed().includes("qa") && on().includes("qa"), JSON.stringify({ installed: installed(), on: on() }));
 check(`V${process.env.V_NAME} every built-in is installed`, builtins.every((b) => installed().includes(b.artifact.id)), JSON.stringify(installed()));
-check(`V${process.env.V_NAME} the other 14 are off by default`, JSON.stringify(offList()) === JSON.stringify(builtins.map((b) => b.artifact.id).filter((id) => id !== "qa").sort()), JSON.stringify(offList()));
+check(`V${process.env.V_NAME} the other 15 are off by default`, JSON.stringify(offList()) === JSON.stringify(builtins.map((b) => b.artifact.id).filter((id) => id !== "qa").sort()), JSON.stringify(offList()));
 check(`V${process.env.V_NAME} the business development persona brings its skills`, ["market-research", "proposal-writer", "deck-review", "deck-builder"].every((id) => personaOn("business-development").includes(id)), JSON.stringify(personaOn("business-development")));
 '
 V_SETUP='
@@ -740,7 +740,7 @@ setConfig((c) => { c.skills = { ...(c.skills ?? {}), dir: path.join(root, "new-s
 V_CHECK='
 check("V7 qa is installed and on in the new folder", installed().includes("qa") && on().includes("qa"), JSON.stringify({ installed: installed(), on: on() }));
 check("V7 every built-in is installed there", builtins.every((b) => installed().includes(b.artifact.id)), JSON.stringify(installed()));
-check("V7 the other 14 are off by default", offList().length === 14 && !offList().includes("qa"), JSON.stringify(offList()));
+check("V7 the other 15 are off by default", offList().length === 15 && !offList().includes("qa"), JSON.stringify(offList()));
 check("V7 the marker says the install predates the rule", core.readSkillDefaultsPolicy(skillsDir())?.upgradedInstall === true);
 finish();
 '

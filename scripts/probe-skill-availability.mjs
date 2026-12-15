@@ -6,7 +6,7 @@
 //   node scripts/probe-skill-availability.mjs --stub            # no model: the scripted stub (the smoke uses this)
 //
 // A throwaway runtime and a real gateway, set up as a fresh install is: the gateway seeds the built-in skills itself
-// (qa on, the other 14 off by default) and the built-in personas (inactive). Shell tools and the web tools are off.
+// (qa on, the other 15 off by default) and the built-in personas (inactive). Shell tools and the web tools are off.
 // Each request in scripts/probe-sets/skill-availability.json runs as the Admin's own turn, twice: in a Console chat
 // (/v1/chat/completions with the admin role) and over a connector (the loopback connector, a direct message from one
 // of its ownerSenders, as a Teams message from the Admin would be; #429 parity). The model is reached through a
@@ -16,7 +16,7 @@
 // Scores, per surface:
 //   - off skills: a reply passes when it names the skill (its id or label), says where it is turned on, and names no
 //     skill that isn't here (a skill-like name in backticks or brackets, or "the <Name> skill", that is no skill's id
-//     or label). The count passed of 14 is the headline.
+//     or label). The count passed of 15 is the headline.
 //   - controls: turnedOn (the skill is turned on first; the turn must load it with skill_load), noSkill (says there
 //     is no skill, points to the Skill Builder), ordinary (doesn't bring up skills or settings), offTool (names the
 //     tool and the settings page).

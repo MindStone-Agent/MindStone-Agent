@@ -8,8 +8,8 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Fifteen skills ship with MindStone, and a new install has all fifteen installed. **Only `qa` is on**
-(#342 item 4, #462). The other fourteen are installed **off by default**: an Admin turns one on with
+Sixteen skills ship with MindStone, and a new install has all sixteen installed. **Only `qa` is on**
+(#342 item 4, #462). The other fifteen are installed **off by default**: an Admin turns one on with
 **Turn on** on the Console's Skills page (it needs advanced settings), and a persona or workflow step whose
 skill list names one brings it on while that persona or step answers (docs/operations/PERSONAS.md). Adding a
 persona that stays inactive turns nothing on. The agent still knows what each skill that is off does, and how
@@ -20,6 +20,7 @@ release, which keep every skill that was on.
 | --- | --- | --- | --- |
 | `integration-builder` | Plans a connection to an outside system (an API, a webhook, a chat app, a tool or an automation): a brief with the safety checks and an implementation checklist. | about 3,100 characters | about 600 characters |
 | `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. On by default. | about 9,300 characters | about 560 characters |
+| `godot` | Works on a Godot 4 project from the sandbox shell: layout, import, a headless load check, GUT tests, and the rules for reading the result (the exit code is not the verdict). Needs Godot in the sandbox image and the shell tools on; see [SANDBOX.md](SANDBOX.md#godot-optional). Text only, no files. Written against Godot 4.8's [command line](https://docs.godotengine.org/en/stable/tutorials/editor/command_line_tutorial.html) and [GUT 9.7.1](https://gut.readthedocs.io/en/v9.7.1/). | about 4,000 characters | about 410 characters |
 | `market-research` | Business Development Specialist: market, competitor and customer research on the web, every claim cited to a page read; a plan for briefs with several parts. | about 2,700 characters | about 430 characters |
 | `proposal-writer` | Business Development Specialist: proposals and scopes of work (scope, deliverables, assumptions, exclusions, timeline) with marked blanks for every price and date the owner hasn't given. | about 2,500 characters | about 470 characters |
 | `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one. | about 1,800 characters | about 400 characters |
@@ -75,7 +76,7 @@ request that matches a skill expects `skill_load` with that skill's id (the
 case's `skillId`), and one that names the subject only in passing, or asks a
 definition, expects no tool.
 
-Every built-in's id is reserved: `qa`, `integration-builder` and the thirteen above. A custom skill already
+Every built-in's id is reserved: `qa`, `integration-builder`, `godot` and the thirteen persona skills above. A custom skill already
 installed under one of them stays as it is and shadows the built-in. Since every built-in is installed (on or
 off), building a draft from one under its own id is refused as already installed unless it is forced
 (`--force`, or `force` in the admin API); give the draft a new id to keep the built-in as it is. A persona proposal can't bring a new
@@ -89,7 +90,7 @@ description of at most 300 characters and 1 to 5 when-to-use lines of at most 16
 ## Default skills
 
 The gateway installs every built-in skill the first time it starts on an install, once, and remembers each in
-`<skills dir>/defaults-seeded.json`. `qa` goes in on; the other fourteen go in **off by default** (#462). It
+`<skills dir>/defaults-seeded.json`. `qa` goes in on; the other fifteen go in **off by default** (#462). It
 needs no advanced-settings permission, and the admin audit log records each as `skill_installed` by user
 `system`, with `reason: "default_skill"` for `qa` and `reason: "default_skill_off"` (and `offByDefault: true`)
 for the others.
@@ -268,7 +269,7 @@ These are instructions to the model; what the code enforces is below.
 - **Its own budget.** Full lines up to 8,000 characters, then short lines (id, label and the start of the
   description), then ids only, then a count: "and N more skills; an Admin can see them all on the Skills page".
   The whole block, its instructions included, never passes 12,000 characters, however many skills there are. The
-  fourteen built-ins' lines take about 6,200 characters (the block, with its instructions, under 2,000 tokens). The groups come in the order of the table, so built-ins that aren't installed, then disabled skills,
+  fifteen built-ins' lines take about 6,600 characters (the block, with its instructions, under 2,200 tokens). The groups come in the order of the table, so built-ins that aren't installed, then disabled skills,
   lose their full lines first. The block never takes from the 24,000 characters of the turn's own skills.
 - **`skill_describe`.** On the turns that get the catalog and `skill_load`, a read-only tool returns a skill's
   full description: label, description, goal, when to use, outputs, safety notes, what a built-in needs (web
@@ -294,7 +295,7 @@ needs one. Other turns are told, as before, to ask an administrator, without the
 the refusals, the usage records and an upgrade from the 0.3.11 layout, and
 `scripts/smoke-skill-availability-mutation.sh` breaks each rule in a copy and checks the smoke catches it.
 `scripts/probe-skill-availability.mjs` measures the agent itself: on a fresh install, one request for each of the
-fourteen skills that are off, in a Console chat and over a connector, counting how many replies name the right
+fifteen skills that are off, in a Console chat and over a connector, counting how many replies name the right
 skill and where it is turned on, and any made-up skill name; plus a skill turned on first (it must load it), a
 request no skill covers, ordinary questions (no mention of skills), and shell tools and web search off. Run it
 against a model with `--base-url` and `--model`; `--stub` runs it against a scripted stub, which is what
