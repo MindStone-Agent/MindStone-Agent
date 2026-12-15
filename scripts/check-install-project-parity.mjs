@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SH = readFileSync(join(root, "install-stack.sh"), "utf8");
 const PS = readFileSync(join(root, "install-stack.ps1"), "utf8");
+const README = readFileSync(join(root, "README.md"), "utf8");
 
 const NOT_YET = "A project folder isn't supported on Windows yet; it needs its Windows test first.";
 // Reasons both installers give, word for word (the folder named in the message aside).
@@ -57,7 +58,7 @@ const block = (text, start, end) => {
   return to < 0 ? "" : text.slice(from, to);
 };
 
-function checks(sh, ps) {
+function checks(sh, ps, readme = README) {
   const results = [];
   const add = (name, ok) => results.push({ name, ok: Boolean(ok) });
   for (const reason of SHARED_REASONS) {
@@ -84,6 +85,7 @@ function checks(sh, ps) {
   add("ps1: off Windows, -Project points to install-stack.sh", ps.includes("if (-not $OnWindows) { Stop-Project $Given 'use install-stack.sh on macOS and Linux"));
   // January.
   add("ps1: -Project is refused on every host in January, with the README's words", ps.includes(`$ProjectNotYet = "${NOT_YET}"`) && ps.includes("        if ($Project) { Exit-Install $ProjectNotYet }"));
+  add("README: says what -Project says, word for word", readme.includes(`\`-Project\` is refused on every host for now, with "${NOT_YET}"`) && !/-Project[^\n]*In progress/.test(readme));
   add("ps1: the January refusal comes right after -Help, before the install folder or anything else", order(ps, ["        if ($Help) {\n            Show-Usage\n            return\n        }\n", "        if ($Project) { Exit-Install $ProjectNotYet }", "$checked = Resolve-InstallDir $given", "Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir"]));
   // What Compose reads from .env only.
   const dcUnset = block(sh, "dc() {", "\n}\n");
@@ -133,17 +135,19 @@ if (process.argv.includes("--selftest")) {
     ["ps", "the folder settled after the install folder is made", (s) => s.replace("            Resolve-ProjectDir \"-Project $Project\" $Project\n", "            $deferred = $true\n").replace("        Initialize-InstallDir\n", "        Initialize-InstallDir\n        if ($Project) { Resolve-ProjectDir \"-Project $Project\" $Project }\n"), "both settle the folder"],
     ["ps", "a session variable read for the folder", (s) => s.replace("        if ($NoProject) {\n", "        if (-not $Project) { $Project = $env:MINDSTONE_PROJECT_DIR }\n        if ($NoProject) {\n"), "neither reads a shell variable"],
     ["ps", "the Godot pattern loosened", (s) => s.replace("return ($Version -cmatch '\\A[0-9]+\\.[0-9]+(\\.[0-9]+)?\\z')", "return ($Version -cmatch '\\A[0-9]+\\.[0-9]+')"), "both take a Godot version"],
+    ["readme", "the README says In progress instead", (s) => s.replace(`\`-Project\` is refused on every host for now, with "${NOT_YET}"`, "`-Project` is In progress"), "README: says what -Project says"],
     ["sh", "the help no longer tells the names apart", (s) => s.replace("It isn't the project folder: only --project sets that", "the Compose project"), "both tell the Compose project name"],
   ];
   for (const [which, what, transform, expected] of breaks) {
     const sh = which === "sh" ? transform(SH) : SH;
     const ps = which === "ps" ? transform(PS) : PS;
-    if (sh === SH && ps === PS) {
+    const readme = which === "readme" ? transform(README) : README;
+    if (sh === SH && ps === PS && readme === README) {
       console.log(`FAIL selftest: "${what}" changed nothing (its text isn't in the ${which})`);
       failed += 1;
       continue;
     }
-    const broken = checks(sh, ps).filter((result) => !result.ok).map((result) => result.name);
+    const broken = checks(sh, ps, readme).filter((result) => !result.ok).map((result) => result.name);
     const named = broken.some((name) => name.startsWith(expected));
     console.log(`${named ? "ok" : "FAIL"} selftest: ${what} fails "${named ? broken.find((name) => name.startsWith(expected)) : expected}"`);
     if (!named) failed += 1;

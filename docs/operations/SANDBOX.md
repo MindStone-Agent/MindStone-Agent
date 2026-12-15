@@ -43,9 +43,9 @@ In the sandbox, shell tools are for the Admin's chats only. On the server, a cha
 |---|---|
 | Network | **Only the approved domains, through the egress proxy, and no other container but the gateway and the proxy.** It sits only on the stack's `sandbox` network, which is `internal: true`: no route to the internet, the host or the Console and databases. Its commands are given `HTTP_PROXY` and `HTTPS_PROXY` for the egress proxy, which lets through only the domains in `sandbox.egress.allow` (see [Letting it reach a domain](#letting-it-reach-a-domain)). Anything else, and every outside DNS lookup, fails. The gateway is on that network too, so a command can reach the gateway's port. There it gets `/health` (which shows the gateway's runtime paths) and WebChat's page without a token; everything else needs the gateway token, which the sandbox doesn't have. Use Docker Engine 26.0, 25.0.5 or 23.0.11 or newer: older engines forward outside DNS queries from internal networks (CVE-2024-29018). |
 | The gateway's files | **None, except installed skills' files, read-only at `/skills`** (#403, see [Skill files](#skill-files)). Provider logins, stored secrets, config, memory and transcripts are in the gateway's volumes, which the sandbox doesn't mount. |
-| The gateway's environment | **None.** A command gets a fixed environment, not the gateway's or the exec server's: `PATH` (with the install folders first, see [Installing packages](#installing-packages)), `HOME=/workspace`, `LANG`, `TERM`, `TMPDIR`, `PIP_BREAK_SYSTEM_PACKAGES=1` and `NPM_CONFIG_PREFIX=/workspace/.npm-global`, and with the egress proxy `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (each also in lower case). |
-| Writable paths | `/workspace` (1 GB, `MINDSTONE_SANDBOX_WORKSPACE_SIZE`) and `/tmp` (512 MB). Both are in memory, counted against the sandbox's memory limit, so a command can't fill the disk the rest of the stack writes to. The root is read-only, and so is `/skills`. Both are `nosuid` and `nodev`. Programs can run from `/workspace`, which is where installs go; `/tmp` is `noexec` (#309). |
-| Privileges | uid 1000, `cap_drop: ALL`, `no-new-privileges`, never privileged. No container in the stack mounts the Docker socket. |
+| The gateway's environment | **None.** A command gets a fixed environment, not the gateway's or the exec server's: `PATH` (with the install folders first, see [Installing packages](#installing-packages)), `HOME=/workspace`, `LANG`, `TERM`, `TMPDIR`, `PIP_BREAK_SYSTEM_PACKAGES=1` and `NPM_CONFIG_PREFIX=/workspace/.npm-global`, and with the egress proxy `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (each also in lower case). With a [project folder](#project-folder), `HOME` and the install folders are under `/scratch` instead, and `GIT_OPTIONAL_LOCKS=0` is set. |
+| Writable paths | `/workspace` (1 GB, `MINDSTONE_SANDBOX_WORKSPACE_SIZE`) and `/tmp` (512 MB). Both are in memory, counted against the sandbox's memory limit, so a command can't fill the disk the rest of the stack writes to. The root is read-only, and so is `/skills`. Both are `nosuid` and `nodev`. Programs can run from `/workspace`, which is where installs go; `/tmp` is `noexec` (#309). With a [project folder](#project-folder), that folder at `/workspace/project` (its `.git` read-only) is the one host path the sandbox can write, and `/scratch` (1 GB, `MINDSTONE_SANDBOX_SCRATCH_SIZE`, in memory, `nosuid`, `nodev`) holds the home folder and installs. |
+| Privileges | uid 1000, or the project folder's owner with a [project folder](#project-folder) (never 0: the exec server refuses to start as root), `cap_drop: ALL`, `no-new-privileges`, never privileged. No container in the stack mounts the Docker socket. |
 | Limits | 512 processes, 2 GB of memory, 2 CPUs (`MINDSTONE_SANDBOX_PIDS`, `MINDSTONE_SANDBOX_MEMORY`, `MINDSTONE_SANDBOX_CPUS` in the stack's `.env`). A command times out after `sandbox.commandTimeoutSeconds` (default 300) unless the model asks for another value; the sandbox caps it at 1800. |
 | Image | `sandbox/Dockerfile`, based on `node:24.21.0-bookworm-slim` pinned by digest, with bash, coreutils, curl, git, jq, python3 with pip and venv, ripgrep and zip tools, and Node.js with npm. |
 
@@ -99,7 +99,7 @@ The list reaches the proxy as a file: the gateway writes `{ "allow": [...] }` to
 
 Installed skills' files (#403) are in the sandbox at `/skills/<id>/`: a copy of the skill's `SKILL.md` and its files, read-only. What a skill with files is, its limits and how to install one: [SKILLS.md, Skills with files](SKILLS.md#skills-with-files).
 
-- **The mount.** The gateway writes the `skill-files` volume (at `/home/node/.mindstone-skill-files`, `MINDSTONE_SKILL_FILES_DIR`) and the sandbox mounts it read-only at `/skills`. No other service mounts it. Every write, `chmod`, `rm`, `mv` or `ln` under `/skills` fails with "Read-only file system", as uid 1000 (which owns the files) and as root. The gateway and the sandbox both run as uid 1000, so the files' owner is the sandbox's own user: the `:ro` on the mount is the only thing that keeps the sandbox from changing them, and it must stay. Both images give the volume's mount point to uid 1000, because Docker fills a volume from a container's image each time one mounts it while it is still empty, so until the gateway has written to it either image can decide its owner; `npm run smoke:skill-files-volume` checks a new volume both ways. The files are mode 0644 with no exec bit and folders 0755, so a script runs through its interpreter (`python3 /skills/<id>/scripts/x.py`), not directly.
+- **The mount.** The gateway writes the `skill-files` volume (at `/home/node/.mindstone-skill-files`, `MINDSTONE_SKILL_FILES_DIR`) and the sandbox mounts it read-only at `/skills`. No other service mounts it. Every write, `chmod`, `rm`, `mv` or `ln` under `/skills` fails with "Read-only file system", as uid 1000 (which owns the files) and as root. The gateway and the sandbox both run as uid 1000 (without a project folder), so the files' owner is the sandbox's own user: the `:ro` on the mount is the only thing that keeps the sandbox from changing them, and it must stay. With a project folder the sandbox runs as the folder's owner and reads the files through their 0644 and 0755 modes. Both images give the volume's mount point to uid 1000, because Docker fills a volume from a container's image each time one mounts it while it is still empty, so until the gateway has written to it either image can decide its owner; `npm run smoke:skill-files-volume` checks a new volume both ways. The files are mode 0644 with no exec bit and folders 0755, so a script runs through its interpreter (`python3 /skills/<id>/scripts/x.py`), not directly.
 - **What is there.** Installed skills that load, have files and are not disabled. A disabled skill's files are taken out, and put back when it is enabled. If the list of disabled skills can't be read, none are there (fail closed, as for the prompt).
 - **How fast changes arrive.** At once from the admin API: install, uninstall, disable and enable update `/skills` before they answer. Within about 3 seconds from the CLI on the gateway host, and after a hand edit. At gateway start every skill's files are read and copied again.
 - **Checked on the way.** Before a skill is copied, its installed files are read again and must match its manifest. One that doesn't (a file changed on the host after install) is taken out of `/skills` and the reason logged; it is never left as an old copy beside a new `SKILL.md`.
@@ -108,7 +108,7 @@ Installed skills' files (#403) are in the sandbox at `/skills/<id>/`: a copy of 
 
 ## Files
 
-- Each conversation works in its own folder, `/workspace/<conversation>-<hash>`, created on first use. Relative paths and `bash`'s working directory are that folder.
+- Each conversation works in its own folder, `/workspace/<conversation>-<hash>`, created on first use. Relative paths and `bash`'s working directory are that folder. With a [project folder](#project-folder), every conversation works in `/workspace/project` instead, and the rest of this list applies to `/scratch`.
 - Files stay there between turns, until the sandbox container restarts. A restart (an update, `docker compose restart sandbox`, a reboot) wipes them all.
 - The folders are separate working directories, not separate sandboxes. A command can read another conversation's folder, since all of them are the owner's.
 - When a command prints more than about 40 KB or 1,600 lines, the model gets the first and last 20 KB (800 lines each). The full output is written to `/workspace/.mindstone/output/`, and a note between the two parts names that file; the newest 50 logs are kept.
@@ -122,6 +122,88 @@ docker compose cp sandbox:/workspace/<folder>/report.md ./report.md
 ```
 
 To wipe every conversation's files: `docker compose restart sandbox`.
+
+## Project folder
+
+The agent can work in a folder on the host: a developer's own clone, where its edits land and where the developer's edits are what it sees on its next turn (#613). Godot, an editor or the developer's own tools open the same files.
+
+**Approving, changing and removing it.** On the host, as the person who installs the stack:
+
+```bash
+install-stack.sh --dir <install folder> --project ~/games/space
+```
+
+- The installer checks the folder first (below) and refuses, naming the reason and writing nothing, one the sandbox shouldn't have. It resolves links and `..` first: the resolved path is what is checked, kept and mounted.
+- `.env` keeps it as `MINDSTONE_PROJECT_DIR`, with the owner's ids (`MINDSTONE_SANDBOX_UID`, `MINDSTONE_SANDBOX_GID`). A re-run without `--project`, the host updater's included, keeps it and checks it again.
+- Run with another path to change it: the sandbox is recreated with the new folder. `--no-project` removes the approval, and so does `--uninstall`; a reinstall then needs `--project` again.
+- The installer never creates, changes or runs anything in the folder, and a removal leaves it as it was.
+- Only this flag on the host approves a folder. No config key, admin route or Console control sets it, and the gateway reads it from its environment only, as it does the sandbox's address and token. `GET /admin/tools/shell` shows it read-only (`project: { folder, mounted }`). `MINDSTONE_PROJECT` is the Docker Compose project name, not the folder.
+- On Windows, `install-stack.ps1 -Project` is refused: "A project folder isn't supported on Windows yet; it needs its Windows test first."
+
+**What is mounted.** The installer writes `compose.project.yml` beside `compose.yml`, and starts the stack with `compose.yml`, then `compose.override.yml` if you have one, then `compose.project.yml`. It adds to the sandbox, and nothing else:
+
+- the folder, read-write, at `/workspace/project`;
+- the folder's `.git`, read-only, over it at `/workspace/project/.git`;
+- `/scratch`, in memory (1 GB, `MINDSTONE_SANDBOX_SCRATCH_SIZE`), for everything of ours: the home folder, pip and npm installs, caches and long outputs' logs. Nothing of ours lands in the repository.
+
+On a case-insensitive folder (the macOS default), `/workspace/project/.GIT` would reach the real `.git` through the read-write mount, so the installer also writes `compose.project-caseless.yml`, which mounts `.git` read-only under its seven other ASCII spellings. Both use Compose's long bind syntax with `create_host_path: false`: a folder that was moved or deleted makes `up` fail, naming it, instead of Docker creating an empty one.
+
+To start or recreate the stack by hand, use the installer's files, in this order, in the install folder:
+
+```bash
+docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml [-f compose.project-caseless.yml] up -d
+```
+
+A plain `docker compose up -d` starts a sandbox without the folder. The gateway still expects it, so the agent's writes there are refused ("no project folder is mounted in the sandbox"), and `mindstone doctor` fails `sandbox.project`. Re-running the installer puts it right.
+
+**What the agent can write.** From the sandbox, the folder is the only host path that can be written. The root stays read-only; `/scratch`, `/tmp` and `/workspace` are in memory and gone on a restart.
+- The file tools (`write`, `edit`) and the exec server check every write, folder creation, check for writing and command's working folder. The path's real location, its links followed from the deepest part that exists, must be in `/workspace/project`, `/scratch` or `/tmp`.
+- They also refuse anything inside a `.git`, at any depth in the project and in any spelling: case-insensitively, with the characters HFS+ ignores taken out, NTFS's trailing dots and short name included.
+- A refusal starts "sandbox confinement:" and names where the path resolves. If the folder or its read-only `.git` isn't mounted as the installer mounts it, writes and commands answer that instead.
+- `.git` is read-only, so the agent can't commit, or plant hooks or config there: it leaves its changes uncommitted, and the developer reviews and commits them. `git status` and `git diff` work in the sandbox (git takes no optional locks there, and trusts the folder whatever its owner).
+- Nested repositories and submodules aren't supported: the tools refuse a `.git` in a subfolder.
+
+**Ownership.** The sandbox runs as the folder's owner (its uid and gid) on every engine, so the developer edits and deletes the agent's files without `sudo`. When the folder's group is shared (`users`, say), the agent's files belong to that group too. The sandbox also joins the gateway's group (1000) to read its token, which the gateway keeps at mode 640 in a 750 folder, put right on every start. It never runs as root: the installer refuses a root-owned folder, and the exec server refuses to start as uid or gid 0.
+
+The installer classifies the engine from `docker info`, against this host:
+- **Native Linux:** the host's own kernel and host name. The owner's uid must also be between `UID_MIN` and `UID_MAX` in `/etc/login.defs` (1000 and 60000 when unset): a person's account.
+- **VM-backed:** Docker Desktop, colima, OrbStack.
+- **Refused:** rootless Docker ("rootless Docker isn't supported with a project folder yet"), user-namespace remapping, an engine on another machine, Windows containers, and an engine that can't be described.
+
+**What is refused.** The installer refuses, in this order:
+1. a path that doesn't exist, isn't a folder, or can't be read by the installing user;
+2. characters `.env` can't hold (anything but letters, digits, spaces and `. _ / @ + -`);
+3. `/`;
+4. a system folder or anything inside one (`/etc`, `/usr`, `/var`, `/opt`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/System`, `/Library`, `/Applications`, and macOS's `/private/etc`, `/private/var`, `/private/tmp`);
+5. the home folder of the installing user and of the folder's owner, and a folder that contains one;
+6. anything inside a folder directly under one of those homes whose name starts with `.` (`~/.ssh`, `~/.config`);
+7. on macOS, `~/Library`;
+8. the install folder, anything inside it, or a folder that contains it. Strictly inside the install folder's own `data/workspaces/` is allowed, in its hidden folder too, as the default install folder is `~/.mindstone-stack`;
+9. a folder owned by root, or whose group is root's;
+10. a folder whose owner has no account on this host, and on native Linux one whose owner is below `UID_MIN` or above `UID_MAX`;
+11. last, a folder whose `.git` is missing ("run git init there first"), a file (a worktree checkout or a submodule: use a full clone) or a link.
+
+The list is a denylist. The Admin's approval is the control: approve a folder made for the agent's work.
+
+**One tree, shared.** Every conversation, and the reviewer a turn delegates to, works in the one folder at the same time, with no lock. Two turns that change the same file at once can overwrite each other's change.
+
+**Resetting and re-cloning.** Reset the folder in place, as its owner: `git checkout -- . && git clean -fdx`. Never delete and re-create the folder or its `.git` while the stack runs: the mounts hold the old ones, and the agent would go on working in a folder that is gone. To re-clone, stop the stack (`docker compose stop`, or `--uninstall`), re-clone, then run the installer again.
+
+**Godot.** `--with-godot <version>` (as `4.8`) builds the sandbox image with that Godot version; `.env` keeps it (`MINDSTONE_GODOT_VERSION`) and `--without-godot` removes it. `mindstone doctor` shows it (`sandbox.godot`).
+
+**Checking it.** `docker compose exec gateway ./scripts/mindstone doctor`:
+- `sandbox.project` passes when the folder is mounted with a read-only `.git`, and names the ids the sandbox runs as;
+- it fails when a folder is set but not mounted, or mounted otherwise than the installer mounts it;
+- it warns when a mounted folder can't be used because shell tools don't run in the sandbox.
+
+**What it doesn't stop.** Each of these is a known limit:
+- **What the agent writes in the folder is code and configuration the host may run later.** Godot runs the game's scripts when it opens the project. Git reads configuration and hooks from a `.git` it finds in a subfolder you work in, editors run task and settings files, and tools like direnv load an `.envrc`. Review the agent's changes before you run or open them on the host, as you would a colleague's.
+- **The tools' check doesn't bind `bash`.** A command writes wherever the mounts let it: the folder, `/scratch`, `/tmp`. It can also race a tool's check, but gains nothing it couldn't already do with `bash`. The boundary for commands is the mount layout: the read-only root, the folder as the one host-visible writable path, and `.git` read-only.
+- **A case-insensitive folder has other names for `.git`** than its ASCII spellings: other case foldings, and on Windows a short name. The tools refuse them, but only the ASCII spellings are mounted read-only. The Windows host isn't supported yet.
+- **Rolling back to a release from before project folders** runs that release's installer, which doesn't know `compose.project.yml`. The folder is no longer mounted, and that release's gateway doesn't know it should be, so the agent works in memory again. Nothing is exposed; run a current installer to mount it again.
+- **A stored folder that was moved or deleted refuses every installer run**, the host updater's included. An update then stops before it changes anything, but its rollback stops the same way, so the updater records `rollback_failed` while the stack keeps running. Put the folder back, or run the installer with `--no-project`.
+
+Smokes: `npm run smoke:project-folder` (the installer, stubbed), `npm run smoke:sandbox-confinement` (the exec server and the gateway's tools, without Docker) and `scripts/smoke-project-folder-mutation.sh` (each refusal and the confinement shown able to fail); on a Linux host with a native engine, `scripts/smoke-project-folder-stack.sh` and its mutation check.
 
 ## When something is wrong, nothing runs on the gateway
 
