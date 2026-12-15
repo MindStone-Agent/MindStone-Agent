@@ -24,6 +24,7 @@ export const BUILTIN_SKILL_NEEDS: Readonly<Record<string, readonly string[]>> = 
   "exec-summary": ["The deck service only for a slide deck; the summary itself needs nothing"],
   "control-mapping": ["A knowledge base holding the organization's policies and procedures, to search and cite"],
   "deliverable-tracker": ["Memory saving (memory_save), offered in the Admin's own Console chats, to keep the list"],
+  godot: ["Godot in the sandbox image (the installer's --with-godot option) and the shell tools turned on"],
 };
 
 export const SKILL_DESCRIBE_FIELD_MAX_CHARS = 1_000;

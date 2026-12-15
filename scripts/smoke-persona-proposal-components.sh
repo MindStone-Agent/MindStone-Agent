@@ -453,7 +453,7 @@ PERSONA_CARD="$(card p2 persona_create)"; SKILL_CARD="$(card p2 skill_install)";
 node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/owner.prompt"
 # qa is installed by default (#360), and the other built-ins too, off by default (#462): a persona can list them (it
 # brings them on), so they are listed with the sentinel skill.
-grep -qF "installed skills: alpha-skill, assessment-plan, calendar-help, control-mapping, deck-builder, deck-review, deliverable-tracker, email-triage, exec-summary, findings-writeup, integration-builder, market-research, meeting-notes, policy-gap-review, proposal-writer, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
+grep -qF "installed skills: alpha-skill, assessment-plan, calendar-help, control-mapping, deck-builder, deck-review, deliverable-tracker, email-triage, exec-summary, findings-writeup, godot, integration-builder, market-research, meeting-notes, policy-gap-review, proposal-writer, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
 echo "cards ok"
 # The CLI shows everything each card holds before it is approved (#125 review).
 shows() { # shows <card> <text>...

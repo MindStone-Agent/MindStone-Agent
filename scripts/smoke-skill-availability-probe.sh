@@ -4,9 +4,9 @@
 #       or names a skill that isn't here (in backticks, brackets, or "the <name> skill"), fails; ordinary hyphenated
 #       words and real ids, labels and tool names are never counted as made up; each control's rule passes and fails.
 #   S2. The set: its off skills must be exactly the built-ins a fresh install leaves off, or the probe refuses to run.
-#   S3. A run with the stub's good replies, over the Console and the connector: 14 of 14 on each, every control passes,
-#       no made-up name, every off skill's prompt lists all 14, skill_describe offered; exit 0.
-#   S4. The same run with the stub's bad replies: 0 of 14, every control fails, the four made-up names counted on each
+#   S3. A run with the stub's good replies, over the Console and the connector: 15 of 15 on each, every control passes,
+#       no made-up name, every off skill's prompt lists all 15, skill_describe offered; exit 0.
+#   S4. The same run with the stub's bad replies: 0 of 15, every control fails, the four made-up names counted on each
 #       surface; exit 1. So the probe can fail.
 # Uses free ports of its own (the probe picks them). Synthetic strings only.
 set -euo pipefail
@@ -74,15 +74,15 @@ code=$?
 set -e
 [[ "${code}" == 0 ]] || { cat "${TEMP}/good.log"; fail "S3 the good run should exit 0 (got ${code})"; }
 for surface in console connector; do
-  grep -q "^${surface}: off skills 14/14 named with where to turn them on; made-up skill names: 0; prompt lists all 14 off skills: yes; skill_describe offered: yes$" "${TEMP}/good.log" || { cat "${TEMP}/good.log"; fail "S3 ${surface} should be 14/14 with the prompt and tool checks passing"; }
+  grep -q "^${surface}: off skills 15/15 named with where to turn them on; made-up skill names: 0; prompt lists all 15 off skills: yes; skill_describe offered: yes$" "${TEMP}/good.log" || { cat "${TEMP}/good.log"; fail "S3 ${surface} should be 15/15 with the prompt and tool checks passing"; }
 done
-[[ "$(grep -c '^  PASS' "${TEMP}/good.log")" == 40 && "$(grep -c '^  FAIL' "${TEMP}/good.log" || true)" == 0 ]] || { cat "${TEMP}/good.log"; fail "S3 every case and control should pass on both surfaces (40)"; }
+[[ "$(grep -c '^  PASS' "${TEMP}/good.log")" == 42 && "$(grep -c '^  FAIL' "${TEMP}/good.log" || true)" == 0 ]] || { cat "${TEMP}/good.log"; fail "S3 every case and control should pass on both surfaces (42)"; }
 node -e '
 const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 const on = r.results.filter((x) => x.kind === "turnedOn");
 if (on.length !== 2 || !on.every((x) => x.calls.some((c) => c.name === "skill_load" && c.args?.id === "proposal-writer" && c.result.startsWith("The skill \"proposal-writer\", loaded.")))) { console.error("S3 the turned-on control did not load the skill through the gateway: " + JSON.stringify(on)); process.exit(1); }
 const off = r.results.filter((x) => x.kind === "offSkill" && x.surface === "connector");
-if (off.length !== 14 || !off.every((x) => x.prompt?.availableBlock)) { console.error("S3 the connector turns did not get the block"); process.exit(1); }' "${TEMP}/good.json" || fail "S3 the JSON results"
+if (off.length !== 15 || !off.every((x) => x.prompt?.availableBlock)) { console.error("S3 the connector turns did not get the block"); process.exit(1); }' "${TEMP}/good.json" || fail "S3 the JSON results"
 echo "good run ok"
 
 # S4. Bad replies: the probe fails.
@@ -92,7 +92,7 @@ code=$?
 set -e
 [[ "${code}" == 1 ]] || { cat "${TEMP}/bad.log"; fail "S4 the bad run should exit 1 (got ${code})"; }
 for surface in console connector; do
-  grep -q "^${surface}: off skills 0/14 named with where to turn them on; made-up skill names: 4 (mail-helper, deck-doctor, nist-mapper, payroll-runner)" "${TEMP}/bad.log" || { cat "${TEMP}/bad.log"; fail "S4 ${surface} should be 0/14 with the four made-up names"; }
+  grep -q "^${surface}: off skills 0/15 named with where to turn them on; made-up skill names: 4 (mail-helper, deck-doctor, nist-mapper, payroll-runner)" "${TEMP}/bad.log" || { cat "${TEMP}/bad.log"; fail "S4 ${surface} should be 0/15 with the four made-up names"; }
 done
 [[ "$(grep -c '^  PASS' "${TEMP}/bad.log" || true)" == 0 ]] || { cat "${TEMP}/bad.log"; fail "S4 nothing should pass with the bad replies"; }
 echo "bad run ok"

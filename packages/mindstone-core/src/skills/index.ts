@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./integration-builder.js";
 export * from "./qa.js";
+export * from "./godot.js";
 export * from "./business-development.js";
 export * from "./personal-assistant.js";
 export * from "./security-assessment.js";
