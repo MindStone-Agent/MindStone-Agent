@@ -1380,7 +1380,7 @@ In plain terms: you may use, modify, and self-host MindStone-Agent for free, inc
 
 For commercial or resale licensing, contact the Licensor, Clint Bodungen.
 
-Vendored third-party components keep their own licenses — the bundled Pi base under `vendor/pi/` is MIT (© 2025 Mario Zechner), and GUT 9.7.1, vendored in the test fixture `scripts/fixtures/godot-fixture/addons/gut/`, is MIT (© 2018 Tom "Butch" Wesley; its licence file is kept there).
+Vendored third-party components keep their own licenses: the bundled Pi base under `vendor/pi/` is MIT (© 2025 Mario Zechner), and GUT 9.7.1, vendored in the test fixture `scripts/fixtures/godot-fixture/addons/gut/`, is MIT (© 2018 Tom "Butch" Wesley; its licence file is kept there).
 
 ---
 
