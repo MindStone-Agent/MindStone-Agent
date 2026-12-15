@@ -47,7 +47,7 @@ function Install-MindStoneStack {
         # Accepted so the bash options carry over; the host updater is not on Windows yet.
         [switch]$WithUpdater,
         [switch]$WithoutUpdater,
-        # The agent's project folder (#613): refused on every host in January, see $ProjectNotYet.
+        # The agent's project folder (#613): refused on every host for now, see $ProjectNotYet.
         [string]$Project,
         [switch]$NoProject,
         [string]$WithGodot,
@@ -104,7 +104,7 @@ function Install-MindStoneStack {
     $CreatedFiles = @('compose.yml', 'compose.project.yml', 'compose.project-caseless.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
     # only: the installer's own docker compose commands run without them.
-    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID|MINDSTONE_PROJECT_DIR|MINDSTONE_SANDBOX_UID|MINDSTONE_SANDBOX_GID|MINDSTONE_GODOT_VERSION|MINDSTONE_PROJECT_CASELESS|MINDSTONE_SANDBOX_SCRATCH_SIZE)$'
+    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID|MINDSTONE_PROJECT_DIR|MINDSTONE_SANDBOX_UID|MINDSTONE_SANDBOX_GID|MINDSTONE_GODOT_VERSION|MINDSTONE_PROJECT_CASELESS|MINDSTONE_SANDBOX_SCRATCH_SIZE|MINDSTONE_PROJECT_ID)$'
     $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $PathComparison = [StringComparison]::Ordinal
@@ -116,7 +116,7 @@ function Install-MindStoneStack {
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
     $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null; RollbackFilesDir = ''; ProjectDir = ''; ProjectCaseless = $false }
-    # -Project in January (#613): refused on every host until its Windows test and an NTFS security pass.
+    # -Project (#613): refused on every host until its Windows test and an NTFS security pass.
     $ProjectNotYet = "A project folder isn't supported on Windows yet; it needs its Windows test first."
 
     # -------------------------------------------------------------------------
@@ -689,7 +689,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     }
 
     # -------------------------------------------------------------------------
-    # The approved project folder (#613, docs/operations/SANDBOX.md, Project folder). In January -Project is refused
+    # The approved project folder (#613, docs/operations/SANDBOX.md, Project folder). For now -Project is refused
     # on every host ($ProjectNotYet, the first check after the parameters): it needs its Windows run and an NTFS
     # security pass first. Turning it on is removing that one check. What it then checks is below: the path rules and
     # the owner rule are functions of their inputs only, so scripts/test-install-project-rules.ps1 runs them now with
@@ -720,6 +720,9 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         if ($p.StartsWith('\\')) { return 'it is a network folder (a UNC path), which Docker Desktop shares unreliably' }
         if ($p -notmatch '\A[A-Za-z]:\\') { return 'it is not a path on a drive of this computer' }
         if ($p.Replace('\', '/') -cnotmatch '\A[A-Za-z]:/[A-Za-z0-9._/@+ -]*\z') { return 'the path may hold only letters, digits, spaces and . _ / @ + -' }
+        # A part that starts or ends with a space: Compose drops a value's trailing spaces when it reads .env, so it would
+        # mount another folder than the one checked here (Windows drops them from a name, too).
+        foreach ($part in $p.Split('\')) { if ($part -ne $part.Trim(' ')) { return "a part of the path starts or ends with a space, which .env can't keep; rename that folder without the space" } }
         if ($p -match '\A[A-Za-z]:\\\z') { return "it is a drive's root" }
         $system = @()
         foreach ($key in @('SystemRoot', 'ProgramFiles', 'ProgramData')) { if ($Context.ContainsKey($key)) { $system += @($Context[$key]) } }
@@ -735,15 +738,15 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         $inWorkspaces = $workspaces -and $p.StartsWith($workspaces, [StringComparison]::OrdinalIgnoreCase)
         if ($Context.ContainsKey('Home') -and $Context.Home) {
             $homeDir = ConvertTo-ProjectRulePath ([string]$Context.Home)
-            if (Test-ProjectRuleInside $homeDir $p) { return "it is a home folder ($homeDir), or contains one" }
+            if (Test-ProjectRuleInside $homeDir $p) { return "it is a home folder ($homeDir), or contains one; use a folder of its own, such as $homeDir\projects\my-game" }
             if ($p.StartsWith($homeDir + '\.', [StringComparison]::OrdinalIgnoreCase) -and -not $inWorkspaces) {
-                return "it is inside a hidden folder of $homeDir (one whose name starts with .)"
+                return "it is inside a hidden folder of $homeDir (one whose name starts with .); use a folder that isn't hidden, such as $homeDir\projects\my-game"
             }
-            if (Test-ProjectRuleInside $p ($homeDir + '\AppData')) { return "it is $homeDir\AppData, or inside it" }
+            if (Test-ProjectRuleInside $p ($homeDir + '\AppData')) { return "it is $homeDir\AppData, or inside it; use a folder outside it, such as $homeDir\projects\my-game" }
         }
         if ($install) {
-            if (Test-ProjectRuleInside $install $p) { return "it is the install folder ($install), or contains it" }
-            if ((Test-ProjectRuleInside $p $install) -and -not $inWorkspaces) { return "it is inside the install folder ($install)" }
+            if (Test-ProjectRuleInside $install $p) { return "it is the install folder ($install), or contains it; use a folder outside the install folder" }
+            if ((Test-ProjectRuleInside $p $install) -and -not $inWorkspaces) { return "it is inside the install folder ($install); use a folder outside it, or one inside its data\workspaces\" }
         }
         return ''
     }
@@ -756,6 +759,35 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         if ($OwnerSid -eq 'S-1-5-18') { return 'it is owned by SYSTEM' }
         if ($OwnerSid -eq 'S-1-5-80-956008885-3425545058-1171148430-3159345312-2210911818') { return 'it is owned by TrustedInstaller' }
         return ''
+    }
+
+    # Why Docker's engine can't take a project folder, or '', from `docker info --format '{{json .SecurityOptions}}'` and
+    # the endpoint (DOCKER_HOST, else the context's), as install-stack.sh refuses them.
+    function Get-ProjectEngineRefusal([string]$SecurityOptions, [string]$Endpoint) {
+        if (-not $SecurityOptions.Trim()) { return "Docker's engine couldn't be described (docker info --format failed), so the folder's ownership can't be set safely" }
+        if ($SecurityOptions.Contains('name=rootless')) { return "rootless Docker isn't supported with a project folder yet" }
+        if ($SecurityOptions.Contains('name=userns')) { return "Docker remaps user ids (userns-remap), so the agent's files would belong to ids the folder's owner can't delete; that isn't supported with a project folder" }
+        if (-not $Endpoint.Trim()) { return "Docker's endpoint couldn't be read (docker context inspect failed)" }
+        if ($Endpoint.Trim() -notmatch '\A(npipe|unix)://') { return "Docker runs on another machine ($($Endpoint.Trim())), where this path isn't this folder" }
+        return ''
+    }
+
+    # Whether .GIT reaches the folder's own .git (a case-insensitive folder): it exists, and the folder has one entry
+    # named .git in any case, not a .git and a separate .GIT (a case-sensitive folder), as install-stack.sh's -ef test.
+    function Test-ProjectCaseless([string]$Dir) {
+        if (-not [IO.Directory]::Exists([IO.Path]::Combine($Dir, '.GIT'))) { return $false }
+        $entries = @([IO.Directory]::GetFileSystemEntries($Dir) | Where-Object { [IO.Path]::GetFileName($_) -ieq '.git' })
+        return ($entries.Count -eq 1)
+    }
+
+    # Whether the repository in DIR has a submodule, from its files: a .gitmodules with an entry, a [submodule] section in
+    # .git/config, or a .git/modules folder (the exec server also reads the index). Submodules aren't supported with a
+    # project folder yet: the agent could change what a submodule points to, and git run in the folder would run its code.
+    function Test-ProjectSubmodules([string]$Dir) {
+        foreach ($file in @([IO.Path]::Combine($Dir, '.gitmodules'), [IO.Path]::Combine([IO.Path]::Combine($Dir, '.git'), 'config'))) {
+            if ([IO.File]::Exists($file) -and ([IO.File]::ReadAllText($file) -match '(?im)^[ \t]*\[submodule')) { return $true }
+        }
+        return [IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::Combine($Dir, '.git'), 'modules'))
     }
 
     # Whether a Godot version is one the sandbox image takes, given as 4.8 or 4.8.1 (the image's build adds -stable).
@@ -795,6 +827,16 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         }
         $why = Get-ProjectPathRefusal $dir $context
         if ($why) { Stop-Project $dir $why }
+        $security = Invoke-Native -FilePath $S.Docker -ArgumentList @('info', '--format', '{{json .SecurityOptions}}') -Capture
+        $securityText = ''
+        if ($security.ExitCode -eq 0) { $securityText = [string]$security.Output }
+        $endpoint = [string]$env:DOCKER_HOST
+        if (-not $endpoint) {
+            $inspected = Invoke-Native -FilePath $S.Docker -ArgumentList @('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}') -Capture
+            if ($inspected.ExitCode -eq 0) { $endpoint = [string]$inspected.Output }
+        }
+        $why = Get-ProjectEngineRefusal $securityText $endpoint
+        if ($why) { Stop-Project $dir $why }
         $owner = ''
         try { $owner = (Get-Acl -LiteralPath $dir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { $owner = '' }
         $why = Get-ProjectOwnerRefusal $owner
@@ -803,8 +845,9 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         if ($gitKind -eq 'link') { Stop-Project $dir 'its .git is a symbolic link or junction (the read-only mount would follow it out of the folder): use a full clone' }
         if ($gitKind -eq 'missing') { Stop-Project $dir 'it has no .git: run git init there first' }
         if ($gitKind -ne 'dir') { Stop-Project $dir 'its .git is a file (a worktree checkout or a submodule): use a full clone' }
+        if (Test-ProjectSubmodules $dir) { Stop-Project $dir "this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules" }
         $S.ProjectDir = ConvertTo-ComposePath $dir
-        $S.ProjectCaseless = [IO.Directory]::Exists([IO.Path]::Combine($dir, '.GIT'))
+        $S.ProjectCaseless = Test-ProjectCaseless $dir
     }
 
     # A local checkout to build from: its physical path, in its .env form, after
@@ -1460,6 +1503,11 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
         $checked = Resolve-InstallDir $given
         $S.InstallDir = $checked.Dir
         $S.EnvFile = [IO.Path]::Combine($S.InstallDir, '.env')
+        # A project folder already in .env (#613), from a hand edit or a copied install folder, is refused as -Project is,
+        # on every host for now; -NoProject and -Uninstall remove it.
+        if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {
+            Exit-Install "$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it."
+        }
         $defaultDir = [IO.Path]::Combine($checked.Home, $DefaultDirName)
         # How to name this install again in the commands printed at the end.
         $dirArg = ''
@@ -1488,7 +1536,7 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
                 $projectPath = [IO.Path]::Combine($S.InstallDir, $projectFile)
                 if ([IO.File]::Exists($projectPath)) { [IO.File]::Delete($projectPath) }
             }
-            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS')) { Clear-EnvValue $S.EnvFile $key }
+            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }
             if ($hadProject) { Write-InstallLog "The project folder's approval is removed ($hadProject itself is untouched): a reinstall needs -Project again." }
             $dataFolder = "$($S.InstallDir)$([IO.Path]::DirectorySeparatorChar)data"
             $kept = "the Docker volumes $($S.Project)_*, $dataFolder`n(the Console's database, uploads and logs)"
@@ -1561,7 +1609,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # ---------------------------------------------------------------------
         # The project folder (#613) and Godot, settled before anything is written: a refusal leaves a new install
         # folder without .env, compose.yml or compose.project.yml, and an existing one as it was. The folder comes
-        # from -Project (refused above in January), else from .env (an earlier run), and is checked again either way.
+        # from -Project, else from .env (an earlier run; both refused above for now), and is checked again either way.
         if ($NoProject) {
             $S.ProjectDir = ''
         } elseif ($Project) {
@@ -1996,7 +2044,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $S.EnvFile 'MINDSTONE_SANDBOX_GID' '1000'
             if ($S.ProjectCaseless) { Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASELESS' '1' } else { Clear-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASELESS' }
         } else {
-            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS')) { Clear-EnvValue $S.EnvFile $key }
+            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }
         }
         if ($godotVersion) { Write-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' $godotVersion } else { Clear-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' }
         # Where the Console's database lives is chosen once, and recorded in .env. A

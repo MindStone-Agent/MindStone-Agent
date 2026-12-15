@@ -1,6 +1,6 @@
 // Static check that install-stack.ps1 handles the project folder (#613) as install-stack.sh does, for machines without
 // PowerShell (scripts/test-install-project-rules.ps1 runs the ps1's rules where pwsh is): the refusal reasons word for
-// word, the Windows-only rules, the January refusal of -Project before anything else, the keys Compose must read from
+// word, the Windows-only rules, the refusal of -Project for now before anything else, the keys Compose must read from
 // .env only, the rollback and created-file lists, the compose file order, the .env keys, uninstall, and Godot.
 //   node scripts/check-install-project-parity.mjs            checks the two installers
 //   node scripts/check-install-project-parity.mjs --selftest also shows each check failing on a broken copy
@@ -34,12 +34,24 @@ const SHARED_REASONS = [
   "(the read-only mount would follow it out of the folder): use a full clone",
   ". Nothing was changed.",
   ": not a Godot version; give it as 4.8 or 4.8.1. Nothing was changed.",
+  "a part of the path starts or ends with a space, which .env can't keep; rename that folder without the space",
+  "), or contains one; use a folder of its own, such as ",
+  " (one whose name starts with .); use a folder that isn't hidden, such as ",
+  ", or inside it; use a folder outside it, such as ",
+  "), or contains it; use a folder outside the install folder",
+  "; use a folder outside it, or one inside its data",
+  "this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules",
+  "rootless Docker isn't supported with a project folder yet",
+  "Docker remaps user ids (userns-remap), so the agent's files would belong to ids the folder's owner can't delete; that isn't supported with a project folder",
+  "Docker's endpoint couldn't be read (docker context inspect failed)",
+  "Docker's engine couldn't be described (docker info --format failed), so the folder's ownership can't be set safely",
+  "), where this path isn't this folder",
   ": not a Godot version, as 4.8 or 4.8.1. Nothing was changed.",
   "the project folder's approval",
   "needs --project again".replace("--project", "%FLAG%"),
 ];
-const KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_GODOT_VERSION", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_SANDBOX_SCRATCH_SIZE"];
-const APPROVAL_KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS"];
+const KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_GODOT_VERSION", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_SANDBOX_SCRATCH_SIZE", "MINDSTONE_PROJECT_ID"];
+const APPROVAL_KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_PROJECT_ID"];
 const FILES = ["compose.project.yml", "compose.project-caseless.yml"];
 
 const order = (text, needles) => {
@@ -83,10 +95,14 @@ function checks(sh, ps, readme = README) {
   const owner = block(ps, "function Get-ProjectOwnerRefusal(", "\n    }\n");
   add("ps1: SYSTEM and TrustedInstaller owners are refused, Administrators isn't", owner.includes("'S-1-5-18'") && owner.includes("'S-1-5-80-956008885-3425545058-1171148430-3159345312-2210911818'") && !owner.includes("S-1-5-32-544"));
   add("ps1: off Windows, -Project points to install-stack.sh", ps.includes("if (-not $OnWindows) { Stop-Project $Given 'use install-stack.sh on macOS and Linux"));
-  // January.
-  add("ps1: -Project is refused on every host in January, with the README's words", ps.includes(`$ProjectNotYet = "${NOT_YET}"`) && ps.includes("        if ($Project) { Exit-Install $ProjectNotYet }"));
+  // For now, -Project is refused.
+  add("ps1: -Project is refused on every host for now, with the README's words", ps.includes(`$ProjectNotYet = "${NOT_YET}"`) && ps.includes("        if ($Project) { Exit-Install $ProjectNotYet }"));
+  add("ps1: a MINDSTONE_PROJECT_DIR already in .env is refused the same way, before anything else, naming -NoProject", ps.includes("        if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {\n            Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it.\"") && order(ps, ["$S.EnvFile = [IO.Path]::Combine($S.InstallDir, '.env')", "Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in", "if ($uninstallMode) {", "Initialize-InstallDir"]));
+  add("both refuse a part of the path that starts or ends with a space, right after the characters", order(sh, ["the path may hold only letters, digits, spaces", '[[ "${dir}/" != *"/ "* && "${dir}/" != *" /"* ]] || project_refuse']) && block(ps, "function Get-ProjectPathRefusal(", "\n    }\n").includes("foreach ($part in $p.Split('\\')) { if ($part -ne $part.Trim(' ')) {"));
+  add("both refuse rootless, userns, a remote engine and an engine they can't read, before the owner", ps.includes("$why = Get-ProjectEngineRefusal $securityText $endpoint") && order(block(ps, "function Resolve-ProjectDir(", "\n    }\n"), ["Get-ProjectPathRefusal $dir $context", "Get-ProjectEngineRefusal $securityText $endpoint", "Get-ProjectOwnerRefusal $owner"]) && block(ps, "function Get-ProjectEngineRefusal(", "\n    }\n").includes("-notmatch '\\A(npipe|unix)://'"));
+  add("both take a folder as case-insensitive only when .GIT is its own .git", sh.includes('if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi') && ps.includes("$S.ProjectCaseless = Test-ProjectCaseless $dir") && block(ps, "function Test-ProjectCaseless(", "\n    }\n").includes("return ($entries.Count -eq 1)"));
   add("README: says what -Project says, word for word", readme.includes(`\`-Project\` is refused on every host for now, with "${NOT_YET}"`) && !/-Project[^\n]*In progress/.test(readme));
-  add("ps1: the January refusal comes right after -Help, before the install folder or anything else", order(ps, ["        if ($Help) {\n            Show-Usage\n            return\n        }\n", "        if ($Project) { Exit-Install $ProjectNotYet }", "$checked = Resolve-InstallDir $given", "Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir"]));
+  add("ps1: the refusal for now comes right after -Help, before the install folder or anything else", order(ps, ["        if ($Help) {\n            Show-Usage\n            return\n        }\n", "        if ($Project) { Exit-Install $ProjectNotYet }", "$checked = Resolve-InstallDir $given", "Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir"]));
   // What Compose reads from .env only.
   const dcUnset = block(sh, "dc() {", "\n}\n");
   add("both keep every new key from the calling shell out of Compose", KEYS.every((key) => dcUnset.includes(key)) && KEYS.every((key) => new RegExp(`[|(]${key}[|)]`).test(ps.split("$ComposeEnvPattern = ")[1]?.split("\n")[0] ?? "")));
@@ -113,10 +129,10 @@ if (process.argv.includes("--selftest")) {
   // Each broken copy must fail the check named for it (by its start), or the check can't fail.
   const breaks = [
     ["ps", "a reason reworded", (s) => s.replace("'it has no .git: run git init there first'", "'it has no git folder'"), "both say: it has no .git"],
-    ["sh", "a reason reworded in the sh", (s) => s.replace("it is inside a hidden folder of ${home}", "it is in a hidden folder of ${home}"), "both say: it is inside a hidden folder"],
-    ["ps", "the January refusal removed", (s) => s.replace("        if ($Project) { Exit-Install $ProjectNotYet }\n", ""), "ps1: -Project is refused on every host in January"],
-    ["ps", "the January refusal moved after the install folder", (s) => s.replace("        if ($Project) { Exit-Install $ProjectNotYet }\n", "").replace("        $checked = Resolve-InstallDir $given\n", "        $checked = Resolve-InstallDir $given\n        if ($Project) { Exit-Install $ProjectNotYet }\n"), "ps1: the January refusal comes right after -Help"],
-    ["ps", "the January message reworded", (s) => s.replace(NOT_YET, "A project folder is In progress on Windows."), "ps1: -Project is refused on every host in January"],
+    ["sh", "a reason reworded in the sh", (s) => s.replace("it is inside a hidden folder of ${shown}", "it is in a hidden folder of ${shown}"), "both say: it is inside a hidden folder"],
+    ["ps", "the refusal for now removed", (s) => s.replace("        if ($Project) { Exit-Install $ProjectNotYet }\n", ""), "ps1: -Project is refused on every host for now"],
+    ["ps", "the refusal for now moved after the install folder", (s) => s.replace("        if ($Project) { Exit-Install $ProjectNotYet }\n", "").replace("        $checked = Resolve-InstallDir $given\n", "        $checked = Resolve-InstallDir $given\n        if ($Project) { Exit-Install $ProjectNotYet }\n"), "ps1: the refusal for now comes right after -Help"],
+    ["ps", "the refusal message reworded", (s) => s.replace(NOT_YET, "A project folder is In progress on Windows."), "ps1: -Project is refused on every host for now"],
     ["ps", "UNC accepted", (s) => s.replace("if ($p.StartsWith('\\\\')) { return 'it is a network folder (a UNC path)", "if ($false) { return 'it is a network folder (a UNC path)"), "ps1: UNC paths are refused"],
     ["ps", "drive root accepted", (s) => s.replace("return \"it is a drive's root\"", "return ''"), "ps1: a drive's root is refused"],
     ["ps", "ProgramData not compared", (s) => s.replace("@('SystemRoot', 'ProgramFiles', 'ProgramData')", "@('SystemRoot', 'ProgramFiles')"), "ps1: the system folders come from"],
@@ -131,10 +147,17 @@ if (process.argv.includes("--selftest")) {
     ["ps", "the project file before the override", (s) => s.replace("        if ([IO.File]::Exists($override)) { $all += @('-f', $override) }\n        # The project folder (#613) last", "        # The project folder (#613) last").replace("            if ([IO.File]::Exists($projectPath)) { $all += @('-f', $projectPath) }\n        }\n", "            if ([IO.File]::Exists($projectPath)) { $all += @('-f', $projectPath) }\n        }\n        if ([IO.File]::Exists($override)) { $all += @('-f', $override) }\n"), "both put the project files last"],
     ["ps", "the project files not rolled back", (s) => s.replace("$RollbackFiles += @('compose.project.yml', 'compose.project-caseless.yml')", "$RollbackFiles += @()"), "both roll back and list"],
     ["ps", "the caseless key never cleared", (s) => s.replace("if ($S.ProjectCaseless) { Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASELESS' '1' } else { Clear-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASELESS' }", "if ($S.ProjectCaseless) { Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASEL' '1' }").replace("@('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS')) { Clear-EnvValue $S.EnvFile $key }\n        }", "@('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID')) { Clear-EnvValue $S.EnvFile $key }\n        }").replaceAll("'MINDSTONE_PROJECT_CASELESS'", "'X'"), "both write and clear"],
-    ["sh", "uninstall leaves the keys", (s) => s.replace('    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID\n    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS\n    cat <<MSG', '    cat <<MSG'), "both uninstalls remove"],
+    ["sh", "uninstall leaves the keys", (s) => s.replace('    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS\n    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID\n    cat <<MSG', '    cat <<MSG'), "both uninstalls remove"],
     ["ps", "the folder settled after the install folder is made", (s) => s.replace("            Resolve-ProjectDir \"-Project $Project\" $Project\n", "            $deferred = $true\n").replace("        Initialize-InstallDir\n", "        Initialize-InstallDir\n        if ($Project) { Resolve-ProjectDir \"-Project $Project\" $Project }\n"), "both settle the folder"],
     ["ps", "a session variable read for the folder", (s) => s.replace("        if ($NoProject) {\n", "        if (-not $Project) { $Project = $env:MINDSTONE_PROJECT_DIR }\n        if ($NoProject) {\n"), "neither reads a shell variable"],
     ["ps", "the Godot pattern loosened", (s) => s.replace("return ($Version -cmatch '\\A[0-9]+\\.[0-9]+(\\.[0-9]+)?\\z')", "return ($Version -cmatch '\\A[0-9]+\\.[0-9]+')"), "both take a Godot version"],
+    ["ps", "a stored folder not refused", (s) => s.replace("        if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {", "        if ($false) {"), "ps1: a MINDSTONE_PROJECT_DIR already in .env"],
+    ["ps", "a stored folder refused only after the requirements", (s) => s.replace("        if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {\n            Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it.\"\n        }\n", "").replace("        # Settings: a parameter, else", "        if (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR') { Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it.\" }\n        # Settings: a parameter, else"), "ps1: a MINDSTONE_PROJECT_DIR already in .env"],
+    ["ps", "spaces at a part's ends accepted", (s) => s.replace("foreach ($part in $p.Split('\\')) { if ($part -ne $part.Trim(' ')) {", "foreach ($part in @()) { if ($part -ne $part.Trim(' ')) {"), "both refuse a part of the path that starts or ends"],
+    ["sh", "spaces at a part's ends accepted in the sh", (s) => s.replace('  [[ "${dir}/" != *"/ "* && "${dir}/" != *" /"* ]] || project_refuse', '  true || project_refuse'), "both refuse a part of the path that starts or ends"],
+    ["ps", "the engine not checked", (s) => s.replace("        $why = Get-ProjectEngineRefusal $securityText $endpoint\n", ""), "both refuse rootless, userns"],
+    ["ps", "any endpoint taken as local", (s) => s.replace("-notmatch '\\A(npipe|unix)://'", "-notmatch '://'"), "both refuse rootless, userns"],
+    ["ps", "a .GIT of its own taken for caseless", (s) => s.replace("return ($entries.Count -eq 1)", "return $true"), "both take a folder as case-insensitive"],
     ["readme", "the README says In progress instead", (s) => s.replace(`\`-Project\` is refused on every host for now, with "${NOT_YET}"`, "`-Project` is In progress"), "README: says what -Project says"],
     ["sh", "the help no longer tells the names apart", (s) => s.replace("It isn't the project folder: only --project sets that", "the Compose project"), "both tell the Compose project name"],
   ];

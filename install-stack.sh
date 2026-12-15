@@ -425,7 +425,7 @@ dc() {
     case "${name}" in
       COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
         MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID | \
-        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_GODOT_VERSION | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE) unset+=(-u "${name}") ;;
+        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_GODOT_VERSION | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID) unset+=(-u "${name}") ;;
     esac
   done
   env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
@@ -847,6 +847,7 @@ PROJECT_RESOLVED=""
 PROJECT_UID=""
 PROJECT_GID=""
 PROJECT_CASELESS=""
+PROJECT_ID=""
 ENGINE_CLASS=""
 # The Godot version a sandbox image is built with (--with-godot, P4 builds it): kept in .env as given, 4.8 or 4.8.1.
 GODOT_VERSION_RE='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
@@ -886,6 +887,94 @@ login_defs() {
 }
 inside_or_at() { [[ "$1" == "$2" || "$1" == "$2/"* ]]; }
 
+# is_or_under A B: A is the folder B or is inside it, by identity (-ef, so a link, another case or another path to the
+# same folder counts): some ancestor of A, A included, is B. B may not exist (then never).
+is_or_under() {
+  local a="$1"
+  while :; do
+    [[ ! "${a}" -ef "$2" ]] || return 0
+    [[ "${a}" != "/" && -n "${a}" ]] || return 1
+    a="$(dirname "${a}")"
+  done
+}
+
+# fs_type DIR: the type of the file system DIR is on (its own mount), in lower case, or nothing when it can't be read.
+# findmnt (Linux), else df -P for the mount and mount(8)'s table, in its Linux ("on MP type T") or macOS ("on MP (T,")
+# form.
+fs_type() {
+  local t mp
+  if t="$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" && [[ -n "${t}" ]]; then
+    printf '%s' "${t}" | head -n 1 | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  mp="$(df -P "$1" 2>/dev/null | awk 'NR == 2 { for (i = 6; i <= NF; i++) printf "%s%s", (i > 6 ? " " : ""), $i }')" || mp=""
+  [[ -n "${mp}" ]] || return 0
+  mount 2>/dev/null | MP="${mp}" awk '
+    { linux = " on " ENVIRON["MP"] " type "; mac = " on " ENVIRON["MP"] " (" }
+    index($0, linux) { s = substr($0, index($0, linux) + length(linux)); sub(/ .*/, "", s); t = s; next }
+    index($0, mac) { s = substr($0, index($0, mac) + length(mac)); sub(/[,)].*/, "", s); t = s }
+    END { print tolower(t) }'
+}
+
+# fs_refusal DIR: why DIR's file system can't hold a project folder, with what to use instead, or nothing. Only file
+# systems measured for other names that reach .git are accepted: APFS (macOS: only the ASCII spellings of .git, which
+# the installer binds read-only), and ext4, xfs and btrfs (Linux: case-sensitive). HFS+ and exFAT have more names for
+# .git than those; the others weren't measured.
+fs_refusal() {
+  local t use
+  t="$(fs_type "$1")"
+  if [[ "$(uname -s)" == "Darwin" ]]; then use="use a folder on an APFS volume"; else use="use a folder on an ext4, xfs or btrfs file system"; fi
+  case "${t}" in
+    apfs | ext4 | xfs | btrfs) return 0 ;;
+    "") printf "this folder's file system can't be read; %s" "${use}" ;;
+    hfs | hfsplus) printf "this folder is on HFS+ (Mac OS Extended), where other names reach .git; %s" "${use}" ;;
+    exfat) printf "this folder is on exFAT, where other names reach .git; %s" "${use}" ;;
+    msdos | vfat | fat | fat32 | msdosfs) printf "this folder is on FAT, which a project folder hasn't been checked on; %s" "${use}" ;;
+    ntfs | ntfs3 | fuseblk) printf "this folder is on NTFS, which a project folder hasn't been checked on; %s" "${use}" ;;
+    9p | v9fs | drvfs) printf "this folder is a Windows drive shared into Linux, which a project folder hasn't been checked on; %s" "${use}" ;;
+    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs)
+      printf "this folder is on a network file system (%s), which a project folder doesn't support; %s on this computer's own disk" "${t}" "${use}" ;;
+    *) printf "this folder is on %s, which a project folder hasn't been checked on; %s" "${t}" "${use}" ;;
+  esac
+}
+
+# submodules DIR: 0 when the repository in DIR has a submodule (a .gitmodules with an entry, a [submodule] section in
+# .git/config, a .git/modules folder, or a submodule, a gitlink, in the index), 1 when it has none, 2 when its index
+# can't be read. git reads the index with the folder's hooks and fsmonitor off and no user or system config.
+submodules() {
+  local dir="$1" staged
+  if [[ -f "${dir}/.gitmodules" ]] && grep -qiE '^[[:space:]]*\[submodule' "${dir}/.gitmodules"; then return 0; fi
+  if [[ -f "${dir}/.git/config" ]] && grep -qiE '^[[:space:]]*\[submodule' "${dir}/.git/config"; then return 0; fi
+  [[ ! -e "${dir}/.git/modules" ]] || return 0
+  [[ -f "${dir}/.git/index" ]] || return 1
+  staged="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "${dir}" -c safe.directory="${dir}" -c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage 2>/dev/null)" || return 2
+  if grep -q '^160000 ' <<<"${staged}"; then return 0; fi
+  return 1
+}
+
+# Whether this runs in WSL (Windows): a project folder there waits for its Windows test, as install-stack.ps1's does.
+in_wsl() { [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/version 2>/dev/null; }
+
+# system_folder PATH: the system folder PATH is or is inside (/etc, /Library, /private/var, ...), or nothing. Compared
+# without case, as on a case-insensitive disk (macOS) /LIBRARY is /Library; shown as written.
+system_folder() {
+  local lower first shown h
+  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  first="${lower#/}"; first="${first%%/*}"
+  shown="${1#/}"; shown="${shown%%/*}"
+  case "${first}" in
+    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run | system | library | applications)
+      printf '/%s' "${shown}" ;;
+    private)
+      # macOS: /etc, /var and /tmp are links into /private.
+      for h in /private/etc /private/var /private/tmp; do
+        if inside_or_at "${lower}" "${h}"; then printf '%s' "${h}"; return 0; fi
+      done ;;
+  esac
+  return 0
+}
+
 # engine_class: what kind of Docker engine runs the sandbox, from one docker info call against this host. Sets
 # ENGINE_CLASS to native-linux (this host's own kernel: the sandbox's files are this host's files, and the owner's
 # uid must be a person's) or vm (Docker Desktop, colima, OrbStack: a VM's kernel). Refuses what a project folder
@@ -922,57 +1011,71 @@ engine_class() {
 # Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
 # in the folder.
 check_project_dir() {
-  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc
   user="$(id -un 2>/dev/null || id -u)"
   PROJECT_RESOLVED=""
   # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
   [[ -e "${given}" ]] || project_refuse "it doesn't exist"
   [[ -d "${given}" ]] || project_refuse "it isn't a folder"
   dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || project_refuse "it can't be read by ${user}"
+  # The path as the file system names it: on a case-insensitive disk (macOS) cd -P keeps the case it was given, so
+  # /users/me/.ssh would pass the checks below as a folder other than ~/.ssh. realpath gives the real names.
+  if command -v realpath >/dev/null 2>&1; then
+    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse "its real name can't be read (realpath failed)"
+  elif [[ "$(uname -s)" == "Darwin" ]]; then
+    project_refuse "its real name can't be read: realpath is missing (macOS 13 and later have it)"
+  fi
   PROJECT_RESOLVED="${dir}"
   [[ -r "${dir}" && -x "${dir}" ]] || project_refuse "it can't be read by ${user}"
   # 2. Characters: the path goes into .env, which Compose reads unquoted.
   [[ "${dir}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || project_refuse "the path may hold only letters, digits, spaces and . _ / @ + -"
+  # A part that starts or ends with a space: Compose drops a value's trailing spaces when it reads .env, so it would
+  # mount another folder than the one checked here.
+  [[ "${dir}/" != *"/ "* && "${dir}/" != *" /"* ]] || project_refuse "a part of the path starts or ends with a space, which .env can't keep; rename that folder without the space"
   # 3. The root.
   [[ "${dir}" != "/" ]] || project_refuse "it is the root folder"
   # 4. A system folder, or anything inside one.
-  first="${dir#/}"; first="${first%%/*}"
-  case "${first}" in
-    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run | System | Library | Applications)
-      project_refuse "it is a system folder (/${first}), or inside one" ;;
-    private)
-      # macOS: /etc, /var and /tmp are links into /private.
-      for h in /private/etc /private/var /private/tmp; do
-        ! inside_or_at "${dir}" "${h}" || project_refuse "it is a system folder (${h}), or inside one"
-      done ;;
-  esac
+  first="$(system_folder "${dir}")"
+  [[ -z "${first}" ]] || project_refuse "it is a system folder (${first}), or inside one"
   # 5-7. A home folder (yours, and the folder owner's), a folder that contains one, anything inside a folder directly
   # under one whose name starts with "." (~/.ssh, ~/.config), and on macOS ~/Library. Strictly inside the install
-  # folder's data/workspaces/ is allowed (the default install folder is ~/.mindstone-stack).
+  # folder's data/workspaces/ is allowed (the default install folder is ~/.mindstone-stack). Compared by identity, not
+  # as text: another case, a link or another path to the same folder (/Volumes/<boot disk>/...) is the same folder.
   owner="$(owner_ids "${dir}")" || project_refuse "its owner can't be read"
   PROJECT_UID="${owner% *}"; PROJECT_GID="${owner#* }"
   for h in "${HOME}" "$(account_home "$(id -u)" || true)" "$(account_home "${PROJECT_UID}" || true)"; do
-    [[ -n "${h}" ]] || continue
-    home="$(cd -P "${h}" 2>/dev/null && pwd -P)" || home="${h}"
-    homes+=("${home}")
+    [[ -n "${h}" && -d "${h}" ]] || continue
+    homes+=("${h}")
   done
   workspaces="${INSTALL_DIR}/data/workspaces"
+  in_workspaces=""
+  if is_or_under "${dir}" "${workspaces}" && [[ ! "${dir}" -ef "${workspaces}" ]]; then in_workspaces=1; fi
   for home in ${homes[@]+"${homes[@]}"}; do
-    [[ "${dir}" != "${home}" && "${home}/" != "${dir}/"* ]] || project_refuse "it is a home folder (${home}), or contains one"
-    if [[ "${dir}" == "${home}/."* && "${dir}" != "${workspaces}/"* ]]; then
-      project_refuse "it is inside a hidden folder of ${home} (one whose name starts with .)"
+    shown="$(realpath "${home}" 2>/dev/null)" || shown="$(cd -P "${home}" 2>/dev/null && pwd -P)" || shown="${home}"
+    if is_or_under "${home}" "${dir}"; then
+      project_refuse "it is a home folder (${shown}), or contains one; use a folder of its own, such as ${shown}/projects/my-game"
     fi
-    if [[ "$(uname -s)" == "Darwin" ]] && inside_or_at "${dir}" "${home}/Library"; then
-      project_refuse "it is ${home}/Library, or inside it"
+    a="${dir}"
+    while [[ "${a}" != "/" && -n "${a}" && -z "${in_workspaces}" ]]; do
+      if [[ "$(basename "${a}")" == .* && "$(dirname "${a}")" -ef "${home}" ]]; then
+        project_refuse "it is inside a hidden folder of ${shown} (one whose name starts with .); use a folder that isn't hidden, such as ${shown}/projects/my-game"
+      fi
+      a="$(dirname "${a}")"
+    done
+    if [[ "$(uname -s)" == "Darwin" ]] && is_or_under "${dir}" "${home}/Library"; then
+      project_refuse "it is ${shown}/Library, or inside it; use a folder outside it, such as ${shown}/projects/my-game"
     fi
   done
   # 8. The install folder, anything inside it (but data/workspaces/), or a folder that contains it.
-  if [[ "${dir}" == "${INSTALL_DIR}" || "${INSTALL_DIR}/" == "${dir}/"* ]]; then
-    project_refuse "it is the install folder (${INSTALL_DIR}), or contains it"
+  if is_or_under "${INSTALL_DIR}" "${dir}"; then
+    project_refuse "it is the install folder (${INSTALL_DIR}), or contains it; use a folder outside the install folder"
   fi
-  if [[ "${dir}" == "${INSTALL_DIR}/"* && "${dir}" != "${workspaces}/"* ]]; then
-    project_refuse "it is inside the install folder (${INSTALL_DIR})"
+  if is_or_under "${dir}" "${INSTALL_DIR}" && [[ -z "${in_workspaces}" ]]; then
+    project_refuse "it is inside the install folder (${INSTALL_DIR}); use a folder outside it, or one inside its data/workspaces/"
   fi
+  # 8b. A file system measured for other names that reach .git (fs_refusal).
+  why="$(fs_refusal "${dir}")"
+  [[ -z "${why}" ]] || project_refuse "${why}"
   # The engine decides the uid floor below, and refuses an engine a folder can't be used with.
   engine_class
   # 9. Owned by root, or in root's group: the sandbox runs as the folder's owner and group, never as root.
@@ -990,9 +1093,18 @@ check_project_dir() {
   [[ -e "${dir}/.git" ]] || project_refuse "it has no .git: run git init there first"
   [[ -d "${dir}/.git" ]] || project_refuse "its .git is a file (a worktree checkout or a submodule): use a full clone"
   [[ -r "${dir}/.git" && -x "${dir}/.git" ]] || project_refuse "its .git can't be read by ${user}"
+  # 12. Submodules: the agent could change what a submodule points to, and git run in the folder would then run its
+  # code (in the sandbox, the exec server refuses work while a submodule is there too).
+  rc=0; submodules "${dir}" || rc=$?
+  case "${rc}" in
+    0) project_refuse "this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules" ;;
+    2) project_refuse "its git index can't be read to check for submodules (is git installed?); install git, or use a clone git can read" ;;
+  esac
   # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.
   PROJECT_CASELESS=""
   if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi
+  # What the folder is (its engine class, device and inode), so doctor can tell when the mounted folder is another one.
+  PROJECT_ID="${ENGINE_CLASS}:$(stat -c '%d:%i' "${dir}" 2>/dev/null || stat -f '%d:%i' "${dir}" 2>/dev/null)"
   PROJECT_DIR="${dir}"
 }
 
@@ -1071,6 +1183,7 @@ main() {
     env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_UID
     env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
     cat <<MSG
 
 The MindStone stack is stopped and its containers are removed.
@@ -1113,8 +1226,11 @@ MSG
   # The project folder (#613) and Godot, settled before anything is downloaded, cloned, built or written: a refusal
   # leaves a new install folder without .env, compose.yml or compose.project.yml, and an existing one as it was. The
   # folder comes from --project, else from .env (an earlier run), and is checked again either way.
+  local wsl_hold="A project folder isn't supported on Windows yet; it needs its Windows test first. This is Windows (WSL): run the installer without --project for now, or with --no-project to remove one. Nothing was changed."
   if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""
+  elif in_wsl && [[ -n "${arg_project}" || -n "$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)" ]]; then
+    fail "${wsl_hold}"
   elif [[ -n "${arg_project}" ]]; then
     [[ "${arg_project}" == /* ]] || arg_project="${PWD}/${arg_project}"
     PROJECT_LABEL="--project ${arg_project}"
@@ -1534,12 +1650,14 @@ MSG
     env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"
     env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"
     env_set "${ENV_FILE}" MINDSTONE_SANDBOX_GID <<<"${PROJECT_GID}"
+    env_set "${ENV_FILE}" MINDSTONE_PROJECT_ID <<<"${PROJECT_ID}"
     if [[ -n "${PROJECT_CASELESS}" ]]; then env_set "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS <<<"1"; else env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS; fi
   else
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR
     env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_UID
     env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
   fi
   if [[ -n "${godot_version}" ]]; then env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION <<<"${godot_version}"; else env_unset "${ENV_FILE}" MINDSTONE_GODOT_VERSION; fi
 
