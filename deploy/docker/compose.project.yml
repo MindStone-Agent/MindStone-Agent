@@ -4,8 +4,9 @@
 # then this file, so its binds win over a same-target entry in an override (an override can't make .git writable).
 #
 # It adds exactly this to the sandbox: the folder read-write at /workspace/project, its .git read-only over it,
-# a /scratch in memory for everything of ours (HOME, installs, output logs), and two variables that tell the exec
-# server where they are. The sandbox's uid and gid (the folder's owner) come from .env through compose.yml.
+# a /scratch in memory for everything of ours (HOME, installs, output logs), and three variables that tell the exec
+# server where they are (and the folder's path on the host, so it knows a git setting that names the folder by that
+# path). The sandbox's uid and gid (the folder's owner) come from .env through compose.yml.
 # Long bind syntax with create_host_path: false, so a folder that was moved or deleted makes `up` fail, naming it,
 # instead of Docker creating an empty one.
 services:
@@ -13,6 +14,7 @@ services:
     environment:
       SANDBOX_PROJECT_DIR: /workspace/project
       SANDBOX_SCRATCH_DIR: /scratch
+      SANDBOX_PROJECT_HOST_DIR: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}
     tmpfs:
       - /scratch:size=${MINDSTONE_SANDBOX_SCRATCH_SIZE:-1g},uid=${MINDSTONE_SANDBOX_UID:-1000},gid=${MINDSTONE_SANDBOX_GID:-1000},mode=0700,exec,nosuid,nodev
     volumes:

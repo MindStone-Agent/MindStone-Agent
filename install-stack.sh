@@ -899,8 +899,10 @@ is_or_under() {
 }
 
 # fs_type DIR: the type of the file system DIR is on (its own mount), in lower case, or nothing when it can't be read.
-# findmnt (Linux), else df -P for the mount and mount(8)'s table, in its Linux ("on MP type T") or macOS ("on MP (T,")
-# form.
+# findmnt (Linux), else df -P for the mount point and mount(8)'s table read exactly: the line whose mount point is that
+# one, character for character, in its macOS ("DEV on MP (T, ...)": the type is the last " (" group) or Linux
+# ("DEV on MP type T (...)") form. No line, or more than one, is nothing: another mount whose path starts with this
+# one's (a folder named "V (apfs, local)" beside V) can't stand in for it.
 fs_type() {
   local t mp
   if t="$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" && [[ -n "${t}" ]]; then
@@ -910,22 +912,64 @@ fs_type() {
   mp="$(df -P "$1" 2>/dev/null | awk 'NR == 2 { for (i = 6; i <= NF; i++) printf "%s%s", (i > 6 ? " " : ""), $i }')" || mp=""
   [[ -n "${mp}" ]] || return 0
   mount 2>/dev/null | MP="${mp}" awk '
-    { linux = " on " ENVIRON["MP"] " type "; mac = " on " ENVIRON["MP"] " (" }
-    index($0, linux) { s = substr($0, index($0, linux) + length(linux)); sub(/ .*/, "", s); t = s; next }
-    index($0, mac) { s = substr($0, index($0, mac) + length(mac)); sub(/[,)].*/, "", s); t = s }
-    END { print tolower(t) }'
+    {
+      line = $0; mac = ""; linux = ""
+      # macOS: everything before the last " (" must end in exactly " on MP".
+      last = 0; rest = line
+      while ((i = index(rest, " (")) > 0) { last += i + 1; rest = substr(rest, i + 2) }
+      if (last > 0 && substr(line, length(line)) == ")") {
+        head = substr(line, 1, last - 2); want = " on " ENVIRON["MP"]
+        if (length(head) > length(want) && substr(head, length(head) - length(want) + 1) == want) {
+          mac = substr(line, last + 1); sub(/[,)].*/, "", mac)
+        }
+      }
+      # Linux: " on MP type T (OPTIONS)" with nothing else after the mount point.
+      want = " on " ENVIRON["MP"] " type "
+      if ((j = index(line, want)) > 0) {
+        rest = substr(line, j + length(want))
+        if (rest ~ /^[^ ]+ \(.*\)$/) { linux = rest; sub(/ .*/, "", linux) }
+      }
+      if (mac != "" || linux != "") { n++; t = (mac != "" ? mac : linux) }
+    }
+    END { if (n == 1) print tolower(t) }'
+}
+
+# casefold DIR: 0 when DIR, or a folder above it on the same file system, has ext4's casefold attribute (lsattr shows
+# F: names compared without case, so other spellings reach .git), 1 when none has, 2 when it can't be read.
+casefold() {
+  local a="$1" dev here flags
+  dev="$(stat -c '%d' "$1" 2>/dev/null || stat -f '%d' "$1" 2>/dev/null)" || return 2
+  [[ -n "${dev}" ]] || return 2
+  while :; do
+    flags="$(lsattr -d "${a}" 2>/dev/null)" || return 2
+    flags="${flags%% *}"
+    [[ -n "${flags}" ]] || return 2
+    [[ "${flags}" != *F* ]] || return 0
+    [[ "${a}" != "/" ]] || return 1
+    a="$(dirname "${a}")"
+    here="$(stat -c '%d' "${a}" 2>/dev/null || stat -f '%d' "${a}" 2>/dev/null)" || return 2
+    [[ "${here}" == "${dev}" ]] || return 1
+  done
 }
 
 # fs_refusal DIR: why DIR's file system can't hold a project folder, with what to use instead, or nothing. Only file
 # systems measured for other names that reach .git are accepted: APFS (macOS: only the ASCII spellings of .git, which
-# the installer binds read-only), and ext4, xfs and btrfs (Linux: case-sensitive). HFS+ and exFAT have more names for
-# .git than those; the others weren't measured.
+# the installer binds read-only), and ext4, xfs and btrfs (Linux: case-sensitive; ext4 only without casefold). HFS+ and
+# exFAT have more names for .git than those; the others weren't measured.
 fs_refusal() {
-  local t use
+  local t use rc
   t="$(fs_type "$1")"
   if [[ "$(uname -s)" == "Darwin" ]]; then use="use a folder on an APFS volume"; else use="use a folder on an ext4, xfs or btrfs file system"; fi
   case "${t}" in
-    apfs | ext4 | xfs | btrfs) return 0 ;;
+    ext4)
+      # ext4's casefold (chattr +F) makes a folder's names caseless, inherited by every folder made in it.
+      rc=0; casefold "$1" || rc=$?
+      case "${rc}" in
+        0) printf "this folder is on ext4 with casefold (lsattr shows F) on it or a folder above it, so other names reach .git; use a folder without casefold" ;;
+        2) printf "this folder is on ext4, and whether it has casefold can't be read (lsattr -d, from e2fsprogs, failed or is missing); install e2fsprogs, or use a folder on xfs or btrfs" ;;
+      esac
+      return 0 ;;
+    apfs | xfs | btrfs) return 0 ;;
     "") printf "this folder's file system can't be read; %s" "${use}" ;;
     hfs | hfsplus) printf "this folder is on HFS+ (Mac OS Extended), where other names reach .git; %s" "${use}" ;;
     exfat) printf "this folder is on exFAT, where other names reach .git; %s" "${use}" ;;
@@ -951,6 +995,109 @@ submodules() {
     git -C "${dir}" -c safe.directory="${dir}" -c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage 2>/dev/null)" || return 2
   if grep -q '^160000 ' <<<"${staged}"; then return 0; fi
   return 1
+}
+
+# nested_git DIR: prints the first .git below DIR other than DIR's own (a folder, file or link, any case, any depth; links
+# aren't followed), relative to DIR, and returns 0; 1 when there is none; 2 when part of DIR can't be read.
+nested_git() {
+  local dir="$1" found rc=0
+  found="$(find "${dir}" -path "${dir}/.git" -prune -o -iname .git -print -quit 2>/dev/null)" || rc=$?
+  if [[ -n "${found}" ]]; then printf '%s' "${found#"${dir}"/}"; return 0; fi
+  [[ "${rc}" == 0 ]] || return 2
+  return 1
+}
+
+# lexical PATH: PATH (absolute) with ".", ".." and repeated slashes folded, as text.
+lexical() {
+  local IFS=/ part parts=() out=() n
+  read -r -a parts <<<"$1"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    case "${part}" in
+      "" | .) ;;
+      ..) n=${#out[@]}; if (( n > 0 )); then unset "out[$((n - 1))]"; out=(${out[@]+"${out[@]}"}); fi ;;
+      *) out+=("${part}") ;;
+    esac
+  done
+  printf '/%s' "${out[*]-}"
+}
+
+# in_folder DIR PATH BASE: PATH, as git reads it ("~/" the home folder, a relative path from BASE), names something in DIR
+# the agent could write or replace: inside DIR and not in DIR's own .git, by name, or because a folder it passes through
+# is in DIR. DIR itself and its .git are mounts, never replaced.
+in_folder() {
+  local dir="$1" p="$2" base="$3" a parent real
+  case "${p}" in
+    "~") p="${HOME}" ;;
+    "~/"*) p="${HOME}/${p#"~/"}" ;;
+    /*) ;;
+    *) p="${base}/${p}" ;;
+  esac
+  p="$(lexical "${p}")"
+  if [[ "${p}" == "${dir}/"* && "${p}" != "${dir}/.git" && "${p}" != "${dir}/.git/"* ]]; then return 0; fi
+  a="${p}"
+  while [[ "${a}" != "/" && -n "${a}" ]]; do
+    parent="$(dirname "${a}")"
+    if [[ -d "${parent}" ]] && real="$(cd -P "${parent}" 2>/dev/null && pwd -P)"; then
+      if is_or_under "${real}" "${dir}" && ! is_or_under "${real}" "${dir}/.git" && [[ ! "${real}/$(basename "${a}")" -ef "${dir}/.git" ]]; then
+        [[ "${real}/$(basename "${a}")" -ef "${dir}" ]] || return 0
+      fi
+    fi
+    a="${parent}"
+  done
+  return 1
+}
+
+# git_config_points_in DIR: prints why the git configuration used in DIR (the system's, yours, the repository's, and every
+# file they include) makes git run, or read configuration from, something in DIR the agent could write, and returns 0;
+# 1 when nothing does; 2 when it can't be read. That is: a configuration file in DIR; core.hooksPath in DIR (husky's
+# .husky/_, ignored by git status, is one); an include or includeIf path into DIR (whether or not its condition holds
+# now); or a setting whose command names a file in DIR (core.fsmonitor, core.sshCommand, diff.external, diff, merge and
+# filter drivers, and the like). git only lists the configuration here; nothing it names runs.
+git_config_points_in() {
+  local dir="$1" list line origin kv key value file word words=() why="" checked="" first
+  list="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" -c core.fsmonitor=false config --list --show-origin --includes 2>/dev/null)" || return 2
+  while IFS= read -r line; do
+    case "${line}" in
+      file:*$'\t'*)
+        origin="${line%%$'\t'*}"; file="${origin#file:}"
+        kv="${line#*$'\t'}"; key="${kv%%=*}"; value=""; [[ "${kv}" != *=* ]] || value="${kv#*=}"
+        [[ "${file}" == /* ]] || file="${dir}/${file}" ;;
+      *$'\t'*) continue ;;
+      # A value that runs over lines: its other lines are more of the same setting.
+      *) [[ -n "${key:-}" ]] || continue; value="${line}" ;;
+    esac
+    if [[ "${file}" != "${checked}" ]]; then
+      checked="${file}"
+      if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its configuration from a file in the folder ($(lexical "${file}"))"; break; fi
+    fi
+    case "${key}" in
+      core.hookspath)
+        # A hooks folder is in the folder when a hook in it would be.
+        if [[ -n "${value}" ]] && in_folder "${dir}" "${value%/}/pre-commit" "${dir}"; then why="git runs its hooks from the folder (core.hooksPath = ${value}, set in ${file#"${dir}/"})"; break; fi ;;
+      include.path | includeif.*.path)
+        if [[ -n "${value}" ]] && in_folder "${dir}" "${value}" "$(dirname "${file}")"; then why="git reads configuration from the folder (${key} = ${value}, set in ${file#"${dir}/"})"; break; fi ;;
+      core.fsmonitor | core.sshcommand | core.gitproxy | core.askpass | core.editor | core.pager | core.alternaterefscommand | \
+      sequence.editor | diff.external | gpg.program | credential.helper | uploadpack.packobjectshook | \
+      diff.*.command | diff.*.textconv | merge.*.driver | filter.*.clean | filter.*.smudge | filter.*.process | \
+      gpg.*.program | credential.*.helper | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | \
+      pager.* | remote.*.uploadpack | remote.*.receivepack | alias.*)
+        case "${key}" in core.fsmonitor) [[ ! "${value}" =~ ^([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|1|0)$ ]] || continue ;; alias.*) [[ "${value}" == '!'* ]] || continue ;; esac
+        # Each word that is a path, or a later word (an argument, not the program, which the shell finds on PATH) naming a
+        # file at the top of the folder: git runs these commands there.
+        read -r -a words <<<"$(printf '%s' "${value}" | tr "\"'" '  ')"
+        first=1
+        for word in ${words[@]+"${words[@]}"}; do
+          word="${word#!}"
+          [[ -n "${word}" ]] || continue
+          if [[ "${word}" == */* || "${word}" == "~"* ]] || [[ -z "${first}" && ( -f "${dir}/${word}" || -L "${dir}/${word}" ) ]]; then
+            if in_folder "${dir}" "${word}" "${dir}"; then why="git runs a command from the folder (${key} = ${value}, set in ${file#"${dir}/"})"; break 2; fi
+          fi
+          first=""
+        done ;;
+    esac
+  done <<<"${list}"
+  [[ -n "${why}" ]] || return 1
+  printf '%s' "${why}"
 }
 
 # Whether this runs in WSL (Windows): a project folder there waits for its Windows test, as install-stack.ps1's does.
@@ -1011,7 +1158,7 @@ engine_class() {
 # Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
 # in the folder.
 check_project_dir() {
-  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested
   user="$(id -un 2>/dev/null || id -u)"
   PROJECT_RESOLVED=""
   # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
@@ -1046,6 +1193,9 @@ check_project_dir() {
   for h in "${HOME}" "$(account_home "$(id -u)" || true)" "$(account_home "${PROJECT_UID}" || true)"; do
     [[ -n "${h}" && -d "${h}" ]] || continue
     homes+=("${h}")
+    # A home that is a link: the folder it names too, since "contains one" walks up from the path as written.
+    real="$(realpath "${h}" 2>/dev/null)" || real="$(cd -P "${h}" 2>/dev/null && pwd -P)" || real=""
+    if [[ -n "${real}" && "${real}" != "${h}" ]]; then homes+=("${real}"); fi
   done
   workspaces="${INSTALL_DIR}/data/workspaces"
   in_workspaces=""
@@ -1099,6 +1249,19 @@ check_project_dir() {
   case "${rc}" in
     0) project_refuse "this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules" ;;
     2) project_refuse "its git index can't be read to check for submodules (is git installed?); install git, or use a clone git can read" ;;
+  esac
+  # 13. Another git repository inside it (a .git folder, file or link below its own, any case): git you run in the folder
+  # would treat it as a repository of its own, run what its config says, and git add -A would make it a submodule.
+  rc=0; nested="$(nested_git "${dir}")" || rc=$?
+  case "${rc}" in
+    0) project_refuse "it holds another git repository (${nested}), which a project folder doesn't support yet (git you run in the folder could then run code the agent put in it); remove that .git, or move that repository out of the folder" ;;
+    2) project_refuse "a part of it can't be read to check for other git repositories inside it; make the whole folder readable by ${user}, or use another folder" ;;
+  esac
+  # 14. A git configuration that makes git run, or read configuration from, a file in the folder (git_config_points_in).
+  rc=0; why="$(git_config_points_in "${dir}")" || rc=$?
+  case "${rc}" in
+    0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); point that setting outside the folder, or remove it" ;;
+    2) project_refuse "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" ;;
   esac
   # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.
   PROJECT_CASELESS=""

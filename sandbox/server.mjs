@@ -20,7 +20,9 @@
 // A write, a mkdir, an access check for writing and a command's working folder are confined: the path's
 // realpath (of its deepest existing part) must be in the project, /scratch or /tmp, and not inside a .git
 // (any spelling, at any depth in the project). Refused with 403 and code EOUTSIDE. If the project or its
-// read-only .git isn't mounted as expected, those calls answer 503 with code ENOPROJECT. Without a project,
+// read-only .git isn't mounted as expected, those calls answer 503 with code ENOPROJECT; so do they while the
+// repository has a submodule, another git repository inside it, or a git setting that runs or reads something in the
+// folder, and commands already running are stopped when one of those appears. Without a project,
 // /workspace/project is reserved: those calls answer ENOPROJECT for it, so a gateway that expects a project
 // the sandbox doesn't have fails closed. Reads are not confined. The boundary for commands is the mount
 // layout (read-only root, the project the only host-visible writable path, .git read-only); this check makes
@@ -235,14 +237,9 @@ async function projectState() {
     state.problem = `${path} reaches .git and can be written (a case-insensitive folder without its read-only binds)`;
     return state;
   }
-  let submodule;
-  try {
-    submodule = await submoduleMarker();
-  } catch (error) {
-    submodule = `it can't be checked for submodules: ${error?.code ?? error?.message ?? "error"}`;
-  }
-  if (submodule) {
-    state.problem = `the project has a submodule (${submodule}), which a project folder doesn't support yet: the agent could change what a submodule points to, and git run on the host would then run its code`;
+  const repository = await repositoryProblem();
+  if (repository) {
+    state.problem = repository;
     return state;
   }
   try {
@@ -265,43 +262,51 @@ async function readIfThere(file) {
   }
 }
 
-let indexCache = { key: "", gitlink: false };
+const GIT_TIMEOUT_MS = 10_000;
+const GIT_MAX_BYTES = 256 * 1024 * 1024;
 /**
- * Whether the git index at FILE holds a submodule (a gitlink, mode 160000), read from its bytes (versions 2 to 4) with
- * no git run. Cached by the file's inode, size and time.
+ * Runs git read-only against the project's own .git (named explicitly, so no other repository is found), with the
+ * hooks and fsmonitor off and no user config: {ok, out} or {ok: false, why}. Whatever git runs, it runs here in the
+ * sandbox, as the agent's own commands do; what matters is that a failure is never taken for "nothing there".
  */
-async function indexHasGitlink(file) {
-  let info;
-  try {
-    info = await stat(file);
-  } catch (error) {
-    if (error?.code === "ENOENT") return false;
-    throw error;
-  }
-  const key = `${info.ino}:${info.size}:${info.mtimeMs}`;
-  if (indexCache.key === key) return indexCache.gitlink;
-  const b = await readFile(file);
-  if (b.length < 12 || b.toString("latin1", 0, 4) !== "DIRC") throw new Error("the index isn't a git index");
-  const version = b.readUInt32BE(4);
-  const count = b.readUInt32BE(8);
-  if (version < 2 || version > 4) throw new Error(`the index is version ${version}`);
-  let at = 12;
-  let gitlink = false;
-  for (let i = 0; i < count && !gitlink; i++) {
-    if (at + 62 > b.length) throw new Error("the index is cut short");
-    gitlink = b.readUInt32BE(at + 24) >>> 12 === 0xe;
-    let name = at + 62;
-    if (version >= 3 && (b.readUInt16BE(at + 60) & 0x4000)) name += 2;
-    if (version === 4) {
-      while (name < b.length && b[name] & 0x80) name += 1;
-      name += 1;
+function gitRead(args) {
+  return new Promise((resolveGit) => {
+    let child;
+    try {
+      child = spawn("git", ["--git-dir", join(PROJECT_DIR, ".git"), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
+        cwd: PROJECT_DIR,
+        env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: SCRATCH_DIR, GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LANG: "C" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      resolveGit({ ok: false, why: `git can't be started (${error?.code ?? error?.message ?? "error"})` });
+      return;
     }
-    const nul = b.indexOf(0, name);
-    if (nul < 0) throw new Error("the index is cut short");
-    at = version === 4 ? nul + 1 : at + ((nul - at + 8) & ~7);
-  }
-  indexCache = { key, gitlink };
-  return gitlink;
+    const out = [];
+    let size = 0;
+    let err = "";
+    let settled = false;
+    const settle = (result) => { if (!settled) { settled = true; clearTimeout(timer); resolveGit(result); } };
+    const timer = setTimeout(() => { child.kill("SIGKILL"); settle({ ok: false, why: "git didn't answer in time" }); }, GIT_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > GIT_MAX_BYTES) { child.kill("SIGKILL"); settle({ ok: false, why: "git's answer is too large" }); return; }
+      out.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => { if (err.length < 2000) err += chunk.toString("utf8"); });
+    child.on("error", (error) => settle({ ok: false, why: `git can't be started (${error?.code ?? error?.message ?? "error"})` }));
+    child.on("close", (code) => {
+      if (code === 0) settle({ ok: true, out: Buffer.concat(out) });
+      else settle({ ok: false, why: `git exited ${code}${err.trim() ? `: ${err.trim().split("\n")[0]}` : ""}` });
+    });
+  });
+}
+
+/** Whether the index holds a submodule (a gitlink, mode 160000), as git itself reads it (any version, split or not). */
+async function indexHasGitlink() {
+  const answer = await gitRead(["ls-files", "--stage", "-z"]);
+  if (!answer.ok) throw new Error(`git can't read the index: ${answer.why}`);
+  return answer.out.toString("latin1").split("\0").some((entry) => entry.startsWith("160000 "));
 }
 
 /**
@@ -319,7 +324,169 @@ async function submoduleMarker() {
   } catch (error) {
     if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
   }
-  if (await indexHasGitlink(join(PROJECT_DIR, ".git", "index"))) return "a submodule in the index";
+  if (await indexHasGitlink()) return "a submodule in the index";
+  return undefined;
+}
+
+/**
+ * The first .git below the project other than its own (#613): a folder, a file or a link of that name, in any spelling
+ * isDotGitName accepts, at any depth, as a path relative to the project; or undefined. Links aren't followed. A folder
+ * that can't be read fails closed (thrown).
+ */
+async function nestedRepository() {
+  let level = [PROJECT_DIR];
+  while (level.length > 0) {
+    const next = [];
+    for (let i = 0; i < level.length; i += 32) {
+      const lists = await Promise.all(level.slice(i, i + 32).map(async (dir) => {
+        try {
+          return [dir, await readdir(dir, { withFileTypes: true })];
+        } catch (error) {
+          // Gone between its parent's listing and its own: nothing there now.
+          if (dir !== PROJECT_DIR && (error?.code === "ENOENT" || error?.code === "ENOTDIR")) return [dir, []];
+          throw new Error(`${dir} can't be read (${error?.code ?? "error"})`);
+        }
+      }));
+      for (const [dir, entries] of lists) {
+        for (const entry of entries) {
+          if (dir === PROJECT_DIR && entry.name === ".git") continue;
+          const path = join(dir, entry.name);
+          if (isDotGitName(entry.name)) return path.slice(PROJECT_DIR.length + 1);
+          if (entry.isDirectory()) next.push(path);
+        }
+      }
+    }
+    level = next;
+  }
+  return undefined;
+}
+
+// Settings whose value is a command git runs (#613). core.fsmonitor is one unless it is a boolean; an alias is one when
+// it starts with "!". Matched on the key as git lists it (section and name in lower case).
+const COMMAND_KEY = /^(core\.(fsmonitor|sshcommand|gitproxy|askpass|editor|pager|alternaterefscommand)|sequence\.editor|diff\.external|gpg\.program|credential\.helper|uploadpack\.packobjectshook|diff\..+\.(command|textconv)|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\..+\.program|credential\..+\.helper|(diff|merge)tool\..+\.(cmd|path)|pager\..+|remote\..+\.(uploadpack|receivepack)|alias\..+)$/;
+const GIT_BOOLEAN = /^(true|false|yes|no|on|off|1|0)$/i;
+// The project's path on the host (compose.project.yml sets it): a setting may name a file in the folder by that path.
+const PROJECT_HOST_DIR = process.env.SANDBOX_PROJECT_HOST_DIR ? normalize(process.env.SANDBOX_PROJECT_HOST_DIR).replace(/\/+$/, "") : "";
+
+/**
+ * Whether PATH, as git reads it (a relative path from BASE), names something the agent could write or replace: inside
+ * the project and not in its own .git, by name; by the host's name for the folder (compared without case); for "~/...",
+ * when the folder's own path could be under the home; or physically, when any part of it lies in a folder of the project.
+ */
+async function pointsIntoProject(path, base) {
+  const project = await realpath(PROJECT_DIR).catch(() => PROJECT_DIR);
+  // The folder itself and its own .git can't be replaced (both are mounts); anything else in it can.
+  const outsideGit = (rel) => rel !== "" && rel !== ".git" && !rel.startsWith(".git/");
+  if (path === "~" || path.startsWith("~/")) {
+    if (!PROJECT_HOST_DIR) return false;
+    const rest = path.slice(2).split("/").filter(Boolean);
+    const host = PROJECT_HOST_DIR.split("/").filter(Boolean);
+    // The home is some folder above the project's (the installer refuses a project that is or holds a home): the path is
+    // in the project when a tail of the project's own path starts it.
+    for (let k = 1; k <= host.length && k <= rest.length; k++) {
+      const tail = host.slice(host.length - k);
+      if (tail.every((part, i) => part.toLowerCase() === rest[i].toLowerCase()) && outsideGit(rest.slice(k).join("/"))) return true;
+    }
+    return false;
+  }
+  const written = normalize(isAbsolute(path) ? path : join(base, path));
+  for (const root of [PROJECT_DIR, project]) {
+    if (inside(written, root) && outsideGit(written.slice(root.length + 1))) return true;
+  }
+  if (PROJECT_HOST_DIR) {
+    const lower = written.toLowerCase();
+    const host = PROJECT_HOST_DIR.toLowerCase();
+    if (inside(lower, host) && outsideGit(written.slice(host.length + 1))) return true;
+  }
+  for (let part = written; part !== "/" && part !== "."; part = dirname(part)) {
+    let real;
+    try {
+      real = await realpath(dirname(part));
+    } catch {
+      continue;
+    }
+    const at = join(real, basename(part));
+    if (inside(at, project) && outsideGit(at.slice(project.length + 1))) return true;
+  }
+  return false;
+}
+
+/** The words of a command as the shell would see them, roughly: quotes dropped, an alias's leading "!" too. */
+const commandWords = (value) => String(value).replace(/["']/g, " ").split(/\s+/).map((word) => word.replace(/^!/, "")).filter(Boolean);
+
+/**
+ * Why the repository's own git configuration (.git/config and what it includes) makes git run, or read configuration
+ * from, something in the folder the agent can write (#613), or undefined: core.hooksPath in the folder; an include or
+ * includeIf path into it (or a file it reads from there); a setting whose command names a file there. Read through git.
+ */
+async function configProblem() {
+  const answer = await gitRead(["config", "--local", "--includes", "--list", "--show-origin", "-z"]);
+  if (!answer.ok) return `its git configuration can't be read (${answer.why})`;
+  const fields = answer.out.toString("utf8").split("\0");
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const origin = fields[i];
+    const newline = fields[i + 1].indexOf("\n");
+    const key = newline < 0 ? fields[i + 1] : fields[i + 1].slice(0, newline);
+    const value = newline < 0 ? "" : fields[i + 1].slice(newline + 1);
+    const file = origin.startsWith("file:") ? origin.slice(5) : "";
+    const fromFile = file ? normalize(isAbsolute(file) ? file : join(PROJECT_DIR, file)) : "";
+    const shown = `${key} = ${value}`;
+    if (fromFile && (await pointsIntoProject(fromFile, PROJECT_DIR))) return `git reads its configuration from a file in the folder (${fromFile.slice(PROJECT_DIR.length + 1) || fromFile})`;
+    if (key === "core.hookspath") {
+      // A hooks folder is in the project when a hook in it would be.
+      if (await pointsIntoProject(join(value, "pre-commit"), PROJECT_DIR)) return `git runs its hooks from the folder (${shown})`;
+    } else if (key === "include.path" || /^includeif\..+\.path$/.test(key)) {
+      if (await pointsIntoProject(value, fromFile ? dirname(fromFile) : join(PROJECT_DIR, ".git"))) return `git reads configuration from the folder (${shown})`;
+    } else if (COMMAND_KEY.test(key)) {
+      if (key === "core.fsmonitor" && GIT_BOOLEAN.test(value.trim())) continue;
+      if (key.startsWith("alias.") && !value.trimStart().startsWith("!")) continue;
+      // A word that is a path, or a later word (an argument, not the program, which the shell finds on PATH) naming a
+      // file at the top of the folder: git runs these commands there.
+      const words = commandWords(value);
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        const named = word.includes("/") || word.startsWith("~") ||
+          (w > 0 && (await lstat(join(PROJECT_DIR, word)).then((info) => info.isFile() || info.isSymbolicLink(), () => false)));
+        if (named && (await pointsIntoProject(word, PROJECT_DIR))) return `git runs a command from the folder (${shown})`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Why the repository can't be worked in (#613), or undefined: a submodule, a git configuration that runs or reads
+ * something in the folder, or another git repository inside it. Each lets the agent put code in the folder that git run
+ * on the host would run. Checked before every write and command, and while commands run; any failure to check refuses.
+ */
+async function repositoryProblem() {
+  let submodule;
+  try {
+    submodule = await submoduleMarker();
+  } catch (error) {
+    submodule = `it can't be checked for submodules: ${error?.code ?? error?.message ?? "error"}`;
+  }
+  if (submodule) {
+    return `the project has a submodule (${submodule}), which a project folder doesn't support yet: the agent could change what a submodule points to, and git run on the host would then run its code`;
+  }
+  let config;
+  try {
+    config = await configProblem();
+  } catch (error) {
+    config = `its git configuration can't be checked (${error?.code ?? error?.message ?? "error"})`;
+  }
+  if (config) {
+    return `${config}, which a project folder doesn't support: the agent could put code there that git run on the host would run; point that setting outside the folder, or remove it`;
+  }
+  let nested;
+  try {
+    nested = await nestedRepository();
+  } catch (error) {
+    return `the project can't be checked for other git repositories inside it (${error?.message ?? "error"})`;
+  }
+  if (nested) {
+    return `the project holds another git repository (${nested}), which a project folder doesn't support yet: git run on the host in the folder could run code the agent put in it; remove that .git, or move that repository out of the folder`;
+  }
   return undefined;
 }
 
@@ -442,6 +609,32 @@ function imageMimeType(b) {
 
 const running = new Set();
 
+// While commands run in project mode, the project is checked again every WATCH_MS (#613): when it turns unusable (a
+// submodule, another repository, a git setting that points into it, a mount gone wrong), every running command is
+// stopped, rather than left to run up to its timeout. SANDBOX_WATCH_MS is set only by a test.
+const WATCH_MS = Math.max(100, Number(process.env.SANDBOX_WATCH_MS ?? 2000) || 2000);
+let watchTimer;
+let watchBusy = false;
+function watchRunning() {
+  if (!PROJECT_DIR || watchTimer) return;
+  watchTimer = setInterval(() => {
+    if (running.size === 0) {
+      clearInterval(watchTimer);
+      watchTimer = undefined;
+      return;
+    }
+    if (watchBusy) return;
+    watchBusy = true;
+    projectState()
+      .then((state) => state.problem, (error) => `it can't be checked (${error?.message ?? "error"})`)
+      .then((problem) => {
+        if (problem) for (const child of running) child.stopFor?.(problem);
+      })
+      .finally(() => { watchBusy = false; });
+  }, WATCH_MS);
+  watchTimer.unref?.();
+}
+
 /**
  * Kills every process outside a running command's process group, other than PID 1 (init) and this
  * server: what a command left behind in a session of its own (setsid) after its group was killed.
@@ -534,6 +727,7 @@ async function exec(req, res, body) {
   }
   running.add(child);
   let timedOut = false;
+  let stoppedFor = "";
   let killed = false;
   let done = false;
   const killGroup = (signal) => { if (child.pid) { try { process.kill(-child.pid, signal); } catch { /* already gone */ } } };
@@ -543,6 +737,8 @@ async function exec(req, res, body) {
     killGroup("SIGTERM");
     setTimeout(() => killGroup("SIGKILL"), 2000).unref();
   };
+  child.stopFor = (problem) => { if (!stoppedFor) stoppedFor = problem; stop(); };
+  watchRunning();
   const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutS * 1000);
   // The gateway closed the request: the turn was stopped or the tool was aborted.
   res.on("close", () => { if (!res.writableFinished) stop(); });
@@ -568,7 +764,10 @@ async function exec(req, res, body) {
     line(result);
     res.end();
   };
-  const exitResult = (code, signal) => (timedOut ? { timeout: timeoutS } : { exit: code ?? (signal ? 128 + (osConstants.signals?.[signal] ?? 0) : 1) });
+  const exitResult = (code, signal) => {
+    if (stoppedFor) return { error: `the command was stopped: the project folder isn't usable as it is (${stoppedFor})` };
+    return timedOut ? { timeout: timeoutS } : { exit: code ?? (signal ? 128 + (osConstants.signals?.[signal] ?? 0) : 1) };
+  };
   child.on("error", (error) => finish({ error: `could not start the command: ${error.message}` }));
   child.on("exit", (code, signal) => { setTimeout(() => finish(exitResult(code, signal)), EXIT_GRACE_MS).unref(); });
   child.on("close", (code, signal) => finish(exitResult(code, signal)));
