@@ -113,9 +113,12 @@ fail() {
 # compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or the
 # Console's restart, which reads librechat.yaml) runs what was running, never what was refused. main records them
 # and arms this from just before the build until gateway.env has its key.
+# A run that stops earlier, after the stack's files are fetched and before the build (#590: a failed download, the
+# secrets count, the images that can't be read, a crash, an interrupt), puts back the files only: main arms that part
+# (ROLLBACK_FILES_ARMED) from the fetch, and the EXIT trap runs it. Both are cleared before the stack starts.
 ROLLBACK_ARMED=""
+ROLLBACK_FILES_ARMED=""
 ROLLBACK_IMAGES=""
-ROLLBACK_ENV_TEXT=""
 ROLLBACK_FILES_DIR=""
 ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
 rollback_refused_build() {
@@ -124,6 +127,7 @@ rollback_refused_build() {
   # running then, which docker may cancel; the read-back below then names that tag.
   trap '' INT TERM
   ROLLBACK_ARMED=""
+  ROLLBACK_FILES_ARMED=""
   # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it should
   # name may be gone). One that isn't back, or that docker can't read back, is named, and the stack isn't called as it
   # was.
@@ -143,12 +147,26 @@ rollback_refused_build() {
       printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be taken off (it wasn't there before this run): remove it before the next docker compose up." >&2
     fi
   done <<<"${ROLLBACK_IMAGES}"
-  # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old one or
-  # the run's, never part of one (a full disk). A file that can't be put back doesn't stop the others; then the saved
-  # copies (.env's among them) are kept and named.
+  if put_back_files && [[ -z "${images_failed}" ]]; then
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run." >&2
+  fi
+}
+# A run that stops after the stack's files are fetched and before the build (#590): the files only. Nothing was built.
+rollback_fetched_files() {
+  trap '' INT TERM
+  ROLLBACK_FILES_ARMED=""
+  if put_back_files; then
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run." >&2
+  fi
+}
+# .env and the files the run downloaded, from the copies main saved (byte for byte; .env's before this run first wrote
+# it): each written beside itself, then renamed over it, so a file is the old one or the run's, never part of one (a
+# full disk). A file that can't be put back doesn't stop the others; then the saved copies (.env's among them) are kept
+# and named, and this returns 1.
+put_back_files() {
   local file failed=""
-  if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" ]]; then
-    if (umask 077; if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
+  if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" && -n "${ROLLBACK_FILES_DIR}" && -f "${ROLLBACK_FILES_DIR}/.env" ]]; then
+    if cp -p "${ROLLBACK_FILES_DIR}/.env" "${ENV_FILE}.rollback" && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
     else rm -f "${ENV_FILE}.rollback"; failed+=" .env"; fi
   fi
   if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then
@@ -165,9 +183,9 @@ rollback_refused_build() {
     printf '\033[31m[MindStone install error]\033[0m %s\n' "Nothing was stopped or started, but${failed} couldn't be put back: the copies from before this run are in ${ROLLBACK_FILES_DIR:-(none)}. Copy them into ${INSTALL_DIR:-the install folder} before the next docker compose up or Console restart." >&2
     # Kept: on_exit_rollback removes the folder only while this names it.
     ROLLBACK_FILES_DIR=""
-  elif [[ -z "${images_failed}" ]]; then
-    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
+    return 1
   fi
+  return 0
 }
 # image_id NAME: the id of the image the tag NAME names, or nothing when docker says there is no such image. Returns 1
 # when docker can't say (the daemon not answering, say): a failed inspect counts as "no such image" only when docker
@@ -188,11 +206,15 @@ service_image() {
 }
 # Armed means the build has started and the stack hasn't: however the run ends (a crash under set -e or set -u, an
 # interrupt, a kill), the rollback runs. Decided by ROLLBACK_ARMED, never by $?: bash 3.2 gives an EXIT trap status 0
-# after an unbound-variable error, so an armed exit is made non-zero here.
+# after an unbound-variable error, so an armed exit is made non-zero here. Before the build, from the fetch on
+# (ROLLBACK_FILES_ARMED), the files are put back the same way, a fail() included (#590).
 on_exit_rollback() {
   local status=$?
   if [[ -n "${ROLLBACK_ARMED:-}" ]]; then
     rollback_refused_build
+    [[ "${status}" -ne 0 ]] || status=1
+  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then
+    rollback_fetched_files
     [[ "${status}" -ne 0 ]] || status=1
   fi
   [[ -z "${ROLLBACK_FILES_DIR:-}" ]] || rm -rf "${ROLLBACK_FILES_DIR}"
@@ -1227,8 +1249,9 @@ MSG
   [[ -f "${ENV_FILE}" ]] || { (umask 077; : >"${ENV_FILE}"); }
   chmod 600 "${ENV_FILE}"
 
-  # .env as it was, for a refusal after the build (rollback_refused_build). It holds no secrets.
-  ROLLBACK_ENV_TEXT="$(cat "${ENV_FILE}")"
+  # .env as it was, byte for byte, for a rollback (put_back_files): before this run writes it. It holds no secrets.
+  ROLLBACK_FILES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-files.XXXXXX")"
+  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env"
   # The Console's clone (#174), before .env is written: its files are checked before they replace the stack's (#394).
   local console_commit=""
   if [[ "${console_clone}" == "1" ]]; then
@@ -1297,14 +1320,13 @@ MSG
   [[ -z "${CONSOLE_SOURCE}" ]] || console_files="${CONSOLE_SOURCE}"
   [[ "${console_clone}" != "1" ]] || console_files="${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
   log "Getting the stack's files..."
-  # The files below as they were, for a rollback (rollback_refused_build).
-  ROLLBACK_FILES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-files.XXXXXX")"
-  # .env as it was too, so a copy is kept if it can't be put back.
-  if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ROLLBACK_FILES_DIR}/.env"; else : >"${ROLLBACK_FILES_DIR}/.env"; fi
+  # The files below as they were, for a rollback (put_back_files).
   local kept_file
   for kept_file in "${ROLLBACK_FILES[@]}"; do
     [[ ! -f "${INSTALL_DIR}/${kept_file}" ]] || cp -p "${INSTALL_DIR}/${kept_file}" "${ROLLBACK_FILES_DIR}/${kept_file}"
   done
+  # From here until the stack starts, a stop puts back .env and these files (#590); from the build on, the images too.
+  ROLLBACK_FILES_ARMED=1
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
@@ -1508,6 +1530,7 @@ MSG
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
   # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
   ROLLBACK_ARMED=""
+  ROLLBACK_FILES_ARMED=""
   # Nothing is stopped or started before the checks above.
   if [[ -z "${profiles}" ]]; then
     # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.

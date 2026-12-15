@@ -23,6 +23,9 @@
 #   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
 #   (copyback): a file that can't be put back leaves no part-written file, doesn't stop the rest, and its copies are kept
 #   (stop) (unchecked): a half-failed build, a crash, an interrupt, a gateway check that can't run: all put back
+#   (prebuild) a stop after the stack's files are fetched and before the build (the images unreadable, the secrets
+#             count, a TERM) puts back .env (byte for byte), compose.yml, librechat.yaml and console.env.example, with no
+#             docker writes; a stop after the stack starts keeps the run's files (#590)
 #   (clone) (fork) (verifier) (flag) (rollback): a cloned Console checked before anything is written; a git-URL Console
 #             and the gateway image checked after the build; a refusal after the build puts back the stack's images
 #             and .env; Users' agents read as on, off, or unreadable with the reason
@@ -101,12 +104,16 @@ TERM_AT_TAG="${TMP_DIR}/term-at-tag"; INT_AT_TAG="${TMP_DIR}/int-at-tag"; CONFIG
 CRASH_AFTER_BUILD="${TMP_DIR}/crash-after-build"; MKTEMP_FAIL_GATEWAY_ENV="${TMP_DIR}/mktemp-fail-gateway-env"
 GATEWAY_CHECK_FAIL="${TMP_DIR}/gateway-check-fail"; INT_AT_CHECK="${TMP_DIR}/int-at-check"
 INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"; CP_FAIL_LIBRECHAT="${TMP_DIR}/cp-fail-librechat"
+# TERM_AT_CONFIG: the next `config --format json` (just before the images are recorded, after the fetch) sends the
+# installer a TERM. CREATE_USER_FAIL: the Console's create-user fails (a stop after the stack has started).
+TERM_AT_CONFIG="${TMP_DIR}/term-at-config"; CREATE_USER_FAIL="${TMP_DIR}/create-user-fail"
 OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
 export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
 export CONFIG_JSON_COMPACT CONFIG_IMAGES_GATEWAY_FIRST TAG_FAIL TAG_NOOP RM_FAIL
 export INSPECT_DAEMON_ERR INSPECT_ERR_AFTER_BUILD TERM_AT_TAG INT_AT_TAG CONFIG_JSON_FAIL CONFIG_IMAGES_SUBSTRING
 export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD CP_FAIL_LIBRECHAT
+export TERM_AT_CONFIG CREATE_USER_FAIL
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "curl $*" >>"${CALLS}"
@@ -300,6 +307,7 @@ JSON
 case "$*" in
   # CONFIG_IMAGES_EMPTY: a Compose whose config prints nothing (the installer falls back to <project>-<service>).
   *" config --format json"*)
+    if [[ -e "${TERM_AT_CONFIG}" && -s "${INSTALLER_PID_FILE}" ]]; then rm -f "${TERM_AT_CONFIG}"; kill -TERM "$(cat "${INSTALLER_PID_FILE}")"; sleep 1; fi
     if [[ -e "${CONFIG_JSON_FAIL}" ]]; then echo "unknown flag: --no-env-resolution" >&2; exit 1; fi
     [[ ! -e "${CONFIG_IMAGES_EMPTY}" ]] || exit 0
     if [[ -e "${CONFIG_JSON_COMPACT}" ]]; then config_json | node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0, "utf8"))) + "\n")'; else config_json; fi
@@ -356,6 +364,7 @@ case "$*" in
   *mongosh*"countDocuments({ username:"*) echo "OK:0" ;;
   *" exec -T console npm run --silent create-user -- "*)
     IFS= read -r password
+    if [[ -e "${CREATE_USER_FAIL}" ]]; then echo "stub: create-user failed" >&2; exit 1; fi
     args="$*"; set -- ${args##*create-user -- }
     echo "$1 $3 ADMIN" >>"${USERS_DB}"; echo "User created successfully!" ;;
 esac
@@ -556,7 +565,7 @@ run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
 rm -f "${DERIVE_NO_ENV}"
 check "(fresh) a signing Console that can't read its key: stops after the build, before up, saying so" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* up -d" "${CALLS}"'
 check "(fresh) and gateway.env gets no Console key line from that run" '! has_line "${FN}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
-check "(rollback) a first install refused after the build: the tags the build added taken off, and it says the stack is as it was" '[[ -z "$(grep -E "^freshnokeyproj-" "${IMAGE_IDS}")" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml and librechat.yaml are as they were before this run."* ]]'
+check "(rollback) a first install refused after the build: the tags the build added taken off, and it says the stack is as it was" '[[ -z "$(grep -E "^freshnokeyproj-" "${IMAGE_IDS}")" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
 printf 'freshnokeyproj-egress\n' >"${RM_FAIL}"
 touch "${DERIVE_NO_ENV}"
 run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
@@ -694,7 +703,7 @@ run "${OF}" olderflagproj --console-source "${CON_NEW}" --console-port "${OTHER_
 rm -f "${DERIVE_NO_SIGNER}"
 check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
 check "(rollback) the image path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images olderflagproj && [[ "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
-check "(rollback) the Console's own tag put back though config --images lists meilisearch first, and the run says the stack is as it was" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml and librechat.yaml are as they were before this run."* && "${out}" != *"may not be put back"* ]]'
+check "(rollback) the Console's own tag put back though config --images lists meilisearch first, and the run says the stack is as it was" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* && "${out}" != *"may not be put back"* ]]'
 # A tag that can't be put back: the image it should name is gone (docker tag fails), or docker tag exits 0 and the
 # tag stays where the build put it. Either way the tag is named and the stack is never called as it was.
 printf 'olderflagproj-console\n' >"${TAG_FAIL}"
@@ -758,7 +767,7 @@ CONSOLE_GH_FROM="${CON_NEW}" run "${OF}" olderflagproj --console-port "${OTHER_P
 rm -f "${CONFIG_IMAGES_GATEWAY_FIRST}"
 check "(fork) a fork that can't sign, upstream with the marker: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
 check "(rollback) the fork path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images olderflagproj && [[ "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
-check "(rollback) the fork path: the Console's own tag put back though config --images lists the gateway first" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml and librechat.yaml are as they were before this run."* ]]'
+check "(rollback) the fork path: the Console's own tag put back though config --images lists the gateway first" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
 grep -v '^CONSOLE_BUILD_CONTEXT=' "${OF}/.env" >"${OF}/.env.tmp"; cat "${OF}/.env.tmp" >"${OF}/.env"; rm -f "${OF}/.env.tmp"
 
 echo "== (verifier) the MindStone-Agent image built, Users' agents on =="
@@ -863,6 +872,49 @@ printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/gwimgproj_gateway-runtim
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
 rm -f "${GATEWAY_CHECK_FAIL}"
 check "(unchecked) the gateway image check can't run, Users' agents off: installs with no Console key, never says the gateway verifies" '[[ "${rc}" == 0 && -z "$(value "${GW}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" && "${out}" != *"Signed identity: the gateway verifies"* && "${out}" == *"couldn'"'"'t be checked for it, so no Console key is set up."* ]]'
+
+echo "== (prebuild) a run that stops after the stack's files are fetched and before the build (#590) =="
+# The stack's files as an earlier release left them, so each differs from what the run fetches, and .env as a hand edit
+# left it: its lines in another order and a blank line at its end, which the run's own writes (and a text round trip)
+# would change. Each leg starts from these bytes.
+PB_SNAP="${TMP_DIR}/prebuild-start"; mkdir -p "${PB_SNAP}"
+for f in compose.yml librechat.yaml console.env.example; do printf '# from an earlier release\n' >>"${GW}/${f}"; done
+awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' "${GW}/.env" >"${TMP_DIR}/env-reversed"
+printf '\n' >>"${TMP_DIR}/env-reversed"; cp "${TMP_DIR}/env-reversed" "${GW}/.env"; chmod 600 "${GW}/.env"
+for f in .env compose.yml librechat.yaml console.env.example console.env; do cp -p "${GW}/${f}" "${PB_SNAP}/${f}"; done
+prebuild_start() { local f; for f in .env compose.yml librechat.yaml console.env.example console.env; do cp -p "${PB_SNAP}/${f}" "${GW}/${f}"; done; }
+prebuild_same() { local f; for f in .env compose.yml librechat.yaml console.env.example; do cmp -s "${PB_SNAP}/${f}" "${GW}/${f}" || return 1; done; }
+no_docker_writes() { ! grep -qE "^docker (tag|image rm) |compose.* (build|stop|restart|down|up|rm)( |$)" "${CALLS}"; }
+no_rollback_files() { [[ -z "$(find "${GW}" -maxdepth 1 -name '*.rollback' -print)" ]]; }
+PB_MSG="Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+# The run did replace them before it stopped: the downloads say so.
+fetched() { [[ "${out}" == *"Updated compose.yml; the previous copy is"* && "${out}" == *"Updated librechat.yaml; the previous copy is"* && "${out}" == *"Updated console.env.example; the previous copy is"* ]]; }
+pb_images="$(images_of gwimgproj)"
+prebuild_start
+touch "${INSPECT_DAEMON_ERR}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INSPECT_DAEMON_ERR}"
+check "(prebuild) the images can't be read: stops before the build with its own message, after the files were fetched, and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"The stack'"'"'s images couldn'"'"'t be read (docker image inspect"* && "${out}" == *"${PB_MSG}"* ]] && fetched'
+check "(prebuild) after it: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start; no docker writes, no .rollback file, image ids as before" 'prebuild_same && no_docker_writes && no_rollback_files && [[ "$(images_of gwimgproj)" == "${pb_images}" ]]'
+prebuild_start
+sed 's/^MINDSTONE_IDENTITY_SIGNING_KEY=.*/MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:short/' "${PB_SNAP}/console.env" >"${GW}/console.env"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+check "(prebuild) the secrets count: stops before the build with its own message, after the files were fetched, and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"console.env should have 8 secrets set; it has 7."* && "${out}" == *"${PB_MSG}"* ]] && fetched'
+check "(prebuild) after it: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start; no docker writes, no .rollback file" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+touch "${TERM_AT_CONFIG}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${TERM_AT_CONFIG}"
+check "(prebuild) a TERM just before the images are recorded: exits 143, after the files were fetched, and says they are as they were" '[[ "${rc}" == 143 && "${out}" == *"${PB_MSG}"* ]] && fetched'
+check "(prebuild) after the TERM: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start; no docker writes, no .rollback file" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+# A stop after the stack has started (the admin account can't be created) keeps the run's files: the stack runs them.
+PU="${TMP_DIR}/prebuild-after-up"
+touch "${CREATE_USER_FAIL}"
+run "${PU}" postupproj --source "${ROOT}" --console-source "${CON_NEW}"
+rm -f "${CREATE_USER_FAIL}"
+check "(prebuild) a stop after the stack started: the run's own error, and nothing said to be put back" '[[ "${rc}" != 0 && "${out}" == *"Could not create the admin account owner@example.com. The stack is running"* && "${out}" != *"as they were before this run"* ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+check "(prebuild) after it: the files the stack started with are kept (compose.yml, librechat.yaml, console.env.example as fetched; .env as written)" 'cmp -s "${PU}/compose.yml" "${ROOT}/deploy/docker/compose.yml" && cmp -s "${PU}/librechat.yaml" "${CON_NEW}/mindstone/librechat.yaml" && cmp -s "${PU}/console.env.example" "${CON_NEW}/mindstone/.env.example" && [[ "$(value "${PU}/.env" COMPOSE_PROJECT_NAME)" == postupproj ]]'
 cp "${TMP_DIR}/compose-upstream.yml" "${GH}/${NEW_SHA}/deploy/docker/compose.yml"
 
 echo "== (flag) reading Users' agents =="
@@ -930,8 +982,11 @@ echo "== (count) a signing key that couldn't be made =="
 C="${TMP_DIR}/count"
 EXTRA_PATH="${STUB_COUNT}" run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
 check "(count) the run stops at the secrets count, naming 8, before any build" '[[ "${rc}" != 0 && "${out}" == *"console.env should have 8 secrets set; it has 7."* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}" && [[ -z "$(value "${C}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]'
+# A first install stopped before the build is put back to the start of the run (#590): .env as the run made it before
+# writing (empty), and none of the fetched files. The run is then made again as it was.
+check "(prebuild) a first install stopped at the secrets count: .env empty again, no compose.yml, librechat.yaml or console.env.example left" '[[ -f "${C}/.env" && ! -s "${C}/.env" && ! -e "${C}/compose.yml" && ! -e "${C}/librechat.yaml" && ! -e "${C}/console.env.example" && "${out}" == *"Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
 printf 'MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:short\n' >>"${C}/console.env"
-run "${C}" countproj
+run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
 check "(count) a key that isn't ed25519-priv:<base64 of 32 bytes> doesn't count, and the message says what to do" '[[ "${rc}" != 0 && "${out}" == *"should have 8 secrets set; it has 7. A MINDSTONE_IDENTITY_SIGNING_KEY that isn'"'"'t"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
 
 echo "== (entry) the entrypoint on its own =="
