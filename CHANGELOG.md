@@ -6,6 +6,19 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Before you upgrade
+- **A local provider's key now comes only from a key you entered or from the provider's own `MINDSTONE_LOCAL_<ID>_API_KEY`.** For Ollama, LM Studio and a local OpenAI-compatible server (`ollama`, `lmstudio`, `local-openai`), a key or header value that reads any other environment variable or runs a command is no longer used, and that provider stops answering until it is changed. If you registered one with an environment variable, enter its key again in the Console, or rename the variable to `MINDSTONE_LOCAL_OLLAMA_API_KEY`, `MINDSTONE_LOCAL_LMSTUDIO_API_KEY` or `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY`. After the upgrade, the doctor names each entry that needs it, with its fix.
+
+### Changed
+- **Local providers: keys only from a stored secret or the local-provider namespace.** A local provider (`ollama`, `lmstudio`, `local-openai`) is registered at an address the Admin chooses, so its key comes from a key entered in setup or the Console (stored as a secret, written to `models.json` as a literal) or from `MINDSTONE_LOCAL_<ID>_API_KEY`, `<ID>` being the provider id upper-cased with every other character as `_` (`localProviderKeyEnvName` in core, the one definition). Every layer applies the rule, whatever `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES` says, and each refusal gives the reason and the fix:
+  - **Registration:** `POST /admin/providers/<local preset>` refuses any other `env` with `400`, before anything is sent or written.
+  - **The model listing at registration** (`probeProviderModels` in core) reads and sends a variable only once it has passed the rule; for any other it asks nothing.
+  - **The request path:** Pi's resolver now names the provider for every key and header value it resolves (the vendored patch, `docs/upstream/PI_BASE_STRATEGY.md`), so the gateway's provider key source policy refuses a local provider's value that reads another variable (`$NAME`, `${NAME}`, another provider's `MINDSTONE_LOCAL_` variable) or runs a command, in `models.json` and `auth.json`, for every request. Such a provider is not offered as available, and the key is never sent. A value no provider is named for is refused.
+  - **The provider Test and chat turns** are refused before any call, with the rule and the fix.
+  - **The doctor** fails a line for each such entry (`provider.localKeySource.<provider>`) naming the provider, the field, the variable and the file, with the fix.
+  - **`mindstone config` (local model setup)** stores the key typed there as a literal, so `$` or a leading `!` in it is kept as text.
+  - `npm run smoke:local-provider-keys` (`scripts/smoke-local-provider-keys.sh`): against a recording stub, each refused source (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `EMBEDDER_API_KEY`, `FOO_API_KEY`, `${ANTHROPIC_API_KEY}`, a command, another provider's `MINDSTONE_LOCAL_` variable, a header, a stored key) at registration, the listing, the request path, the Test, a chat turn and the doctor; a stored secret and the provider's own variable are sent exactly. `npm run smoke:local-provider-keys-mutation` removes each layer in turn and checks the smoke fails on the check named for it. The admin API and provider key source smokes use the providers' own variables where they register a local provider with `env`.
+
 ## [0.3.12-beta] - 2026-12-15
 
 Tested with **MindStone Console 0.2.9-beta**.

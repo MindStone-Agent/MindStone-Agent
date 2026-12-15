@@ -26,6 +26,24 @@ sources, unless the host operator starts it with `MINDSTONE_ALLOW_PROVIDER_KEY_S
 refused value is not usable: turns and provider Tests on it fail with an error naming the provider and
 the field, and the doctor lists it.
 
+### Local provider keys
+
+A local provider (`ollama`, `lmstudio`, `local-openai`) runs at an address chosen when it is registered,
+so its key comes from one of two places only:
+
+- a key entered in setup or the Console, stored as a secret and written to `models.json` as a literal; or
+- the provider's own environment variable, `MINDSTONE_LOCAL_<ID>_API_KEY`, where `<ID>` is the provider id
+  upper-cased with every character other than a letter or digit as `_`: `MINDSTONE_LOCAL_OLLAMA_API_KEY`,
+  `MINDSTONE_LOCAL_LMSTUDIO_API_KEY`, `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY`.
+
+A local provider's key or header value that reads any other variable (`$NAME` or `${NAME}`) or runs a
+command (`!...`) is not used, with or without `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`: the provider shows as
+needing a key, its Test and turns fail with the rule and the fix, and the doctor names the entry
+(`provider.localKeySource.<provider>`). Registration through the admin API refuses any other `env`, and the
+model listing at registration sends a key only from one of these two sources. To fix an entry, enter the
+key again, or rename the variable to the provider's own. Ollama Cloud's address is fixed, so its key may
+come from any variable named for an API key, as before.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -159,6 +177,10 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   (`provider.keySource.<provider>`) naming the provider, the field and the file, never the value.
   The Console's doctor flags every one; `mindstone doctor` flags those it can check from the terminal.
   With `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1` the doctor shows a warning that the flag is on instead.
+- A local provider's key or header value from anywhere but a stored key or the provider's own
+  `MINDSTONE_LOCAL_<ID>_API_KEY` (see [Local provider keys](#local-provider-keys)) is a failed doctor check
+  (`provider.localKeySource.<provider>`) naming the provider, the field, the variable it reads and the file,
+  with the fix. The flag doesn't change it.
 
 ## Smoke coverage
 
