@@ -18,7 +18,15 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SCRIPT_UT="${GODOT_INSTALL_SCRIPT:-${PROJECT_ROOT}/sandbox/install-godot.sh}"
 PIN_UT="${GODOT_PIN_FILE_UNDER_TEST:-${PROJECT_ROOT}/sandbox/godot-sha512.txt}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-godot-install.XXXXXX")"
-trap 'rm -rf "${WORK}"' EXIT
+completed=0
+cleanup() {
+  local rc=$?
+  rm -rf "${WORK}"
+  # bash 3.2 exits 0 through an EXIT trap after a crash (an unset variable): only a run that reached its end passes.
+  if [[ "${completed}" != "1" ]]; then echo "FAIL: the smoke stopped before its end" >&2; exit $(( rc == 0 ? 1 : rc )); fi
+  exit "${rc}"
+}
+trap cleanup EXIT
 BASH_BIN="${BASH}"
 FAILED=0
 echo "== Godot install smoke test (bash ${BASH_VERSION}) =="
@@ -33,6 +41,7 @@ ARM_NAME="Godot_v4.8-stable_linux.arm64.zip"
 X86_PIN="3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b"
 ARM_PIN="c137be7214ece88592209cb92d9b6e23c841941a2ddd919469232cff6acd284d9122cdec958bc791277da62b0520d828c370894601cbffc087054bcfa90a289c"
 HEX="[0-9a-f]\{128\}"
+DECOY_D="$(printf 'd%.0s' $(seq 1 128))"; DECOY_E="$(printf 'e%.0s' $(seq 1 128))"
 
 # mkzip <zip> <member> [<content>] [<second member>]: a stand-in archive (python writes any member name).
 mkzip() {
@@ -57,8 +66,22 @@ newcase() {
   FAKE_ARCH="amd64"; VERSION="4.8"; REAL_FETCH=0
 }
 # goodpins [<names...>]: a pin file for the zips in src, with comments and blank lines the script must allow.
+# A decoy line sits before and after each real one (the same version's other architecture before it, the same name
+# with a suffix after it), so a lookup that takes the first or the last well-formed line's hash is refused.
 writepins() {
-  { echo "# test pins"; echo; for z in "${CASE}"/src/*.zip; do [[ -f "${z}" ]] && echo "$(sha512 "${z}")  $(basename "${z}")"; done; echo "# end"; } >"${PIN}"
+  local z n other
+  {
+    echo "# test pins"; echo
+    for z in "${CASE}"/src/*.zip; do
+      [[ -f "${z}" ]] || continue
+      n="$(basename "${z}")"
+      case "${n}" in *x86_64*) other="${n/x86_64/arm64}" ;; *) other="${n/arm64/x86_64}" ;; esac
+      echo "${DECOY_D}  ${other}"
+      echo "$(sha512 "${z}")  ${n}"
+      echo "${DECOY_E}  ${n}.sha"
+    done
+    echo "# end"
+  } >"${PIN}"
 }
 # drive: runs the script as a build would (its own process, set -e live), capturing output and status.
 drive() {
@@ -96,15 +119,15 @@ newcase; mkzip "${CASE}/src/${X86_NAME}" "Godot_v4.8-stable_linux.x86_64"; write
 drive
 s=0; [[ "${RC}" == "0" ]] || s=1
 [[ -x "${CASE}/inst/godot" ]] || s=1
-mode="$(ls -l "${CASE}/inst/godot" | cut -c1-10)"; [[ "${mode}" == "-rwxr-xr-x" ]] || s=1
-[[ -L "${CASE}/linkdir/godot" && "$(readlink "${CASE}/linkdir/godot")" == "${CASE}/inst/godot" ]] || s=1
-[[ "$("${CASE}/linkdir/godot" --headless --version)" == "4.8.stable.official.6b1d9928d" ]] || s=1
-[[ -z "$(find "${CASE}/tmp" -mindepth 1)" ]] || s=1
+mode="$({ ls -l "${CASE}/inst/godot" 2>/dev/null || true; } | cut -c1-10)"; [[ "${mode}" == "-rwxr-xr-x" ]] || s=1
+[[ -L "${CASE}/linkdir/godot" && "$(readlink "${CASE}/linkdir/godot" || true)" == "${CASE}/inst/godot" ]] || s=1
+[[ "$("${CASE}/linkdir/godot" --headless --version 2>/dev/null || true)" == "4.8.stable.official.6b1d9928d" ]] || s=1
+[[ -z "$(find "${CASE}/tmp" -mindepth 1 2>/dev/null || true)" ]] || s=1
 record I6 "a matching archive installs the binary 0755 with the link, and leaves no download behind" "${s}"
 s=0; grep -q "github.com/godotengine/godot-builds/releases/download/4.8-stable/${X86_NAME}\$" "${CASE}/fetch.log" || s=1
 record I2 "version 4.8 downloads from the godot-builds 4.8-stable release" "${s}"
 newcase; mkzip "${CASE}/src/Godot_v4.8.1-stable_linux.x86_64.zip" "Godot_v4.8.1-stable_linux.x86_64" $'#!/bin/sh\necho 4.8.1.stable.official.abcdef012\n'; writepins; VERSION="4.8.1"; drive
-s=0; [[ "${RC}" == "0" && "$("${CASE}/linkdir/godot" --version)" == "4.8.1.stable.official.abcdef012" ]] || s=1
+s=0; [[ "${RC}" == "0" && "$("${CASE}/linkdir/godot" --version 2>/dev/null || true)" == "4.8.1.stable.official.abcdef012" ]] || s=1
 grep -q "4.8.1-stable/Godot_v4.8.1-stable_linux.x86_64.zip\$" "${CASE}/fetch.log" || s=1
 record I2 "version 4.8.1 installs and downloads from the 4.8.1-stable release" "${s}"
 
@@ -162,8 +185,8 @@ mismatch_case() { # <what> <how to damage: tamper|truncate|empty|missing|lastdig
     truncate) head -c 100 "${CASE}/src/${X86_NAME}" >"${CASE}/t" && mv "${CASE}/t" "${CASE}/src/${X86_NAME}" ;;
     empty) : >"${CASE}/src/${X86_NAME}"; echo "$(sha512 "${CASE}/src/${X86_NAME}")  ${X86_NAME}" >"${PIN}" ;;
     missing) rm "${CASE}/src/${X86_NAME}" ;;
-    lastdigit) l="$(sed -n "s/^\\(${HEX}\\)  .*/\\1/p" "${PIN}")"; d="${l: -1}"; n=0; [[ "${d}" == "0" ]] && n=1; echo "${l:0:127}${n}  ${X86_NAME}" >"${PIN}" ;;
-    firstdigit) l="$(sed -n "s/^\\(${HEX}\\)  .*/\\1/p" "${PIN}")"; d="${l:0:1}"; n=0; [[ "${d}" == "0" ]] && n=1; echo "${n}${l:1}  ${X86_NAME}" >"${PIN}" ;;
+    lastdigit) l="$(grep "  ${X86_NAME}\$" "${PIN}" | cut -c1-128)"; d="${l: -1}"; n=0; [[ "${d}" == "0" ]] && n=1; sed "s/^${l}  ${X86_NAME}\$/${l:0:127}${n}  ${X86_NAME}/" "${PIN}" >"${PIN}.new" && mv "${PIN}.new" "${PIN}" ;;
+    firstdigit) l="$(grep "  ${X86_NAME}\$" "${PIN}" | cut -c1-128)"; d="${l:0:1}"; n=0; [[ "${d}" == "0" ]] && n=1; sed "s/^${l}  ${X86_NAME}\$/${n}${l:1}  ${X86_NAME}/" "${PIN}" >"${PIN}.new" && mv "${PIN}.new" "${PIN}" ;;
   esac
   drive
   if [[ "${RC}" == "0" ]] || ! nothing_left; then echo "  not refused cleanly: $1 (rc ${RC})"; s=1; fi
@@ -279,7 +302,7 @@ if [[ -n "${GODOT_SMOKE_ARCHIVES:-}" ]]; then
   record I14 "both real archives verify against the real pin file; one changed byte in each does not" "${s}"
 fi
 
-# --- I15: the Dockerfile's block (static: the image is built on the gate box by scripts/smoke-sandbox-godot.sh) ---
+# --- I15: the Dockerfile's block (static: the image is built by scripts/smoke-sandbox-godot.sh on a Docker host) ---
 DOCKERFILE="${GODOT_DOCKERFILE:-${PROJECT_ROOT}/sandbox/Dockerfile}"
 s=0
 grep -qxF 'ARG GODOT_VERSION=' "${DOCKERFILE}" || { echo "  no 'ARG GODOT_VERSION=' with an empty default"; s=1; }
@@ -298,5 +321,6 @@ grep -qE 'apt-get install .*\b(unzip)\b' "${DOCKERFILE}" && grep -qE 'apt-get in
 [[ -x "${PROJECT_ROOT}/sandbox/install-godot.sh" ]] || { echo "  sandbox/install-godot.sh is not executable"; s=1; }
 record I15 "the Dockerfile has an empty-default ARG, copies the two files, runs only the script, before USER 1000:1000 (still last, digest-pinned base)" "${s}"
 
+completed=1
 if [[ "${FAILED}" != "0" ]]; then echo "FAIL: godot install smoke test" >&2; exit 1; fi
 echo "PASS: godot install smoke test"

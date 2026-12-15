@@ -27,6 +27,8 @@ godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit -gdisable_colors
 
 A fresh clone has no `.godot/` folder (it is gitignored). GUT does not run without one: it prints `Some GUT class_names have not been imported`, runs no tests and still exits 0. Run the import first. Run it again after adding or renaming a script that has a `class_name`.
 
+On a host with Java, Godot's first editor start can run Java's `keytool` when `JAVA_HOME` is set, and a crash there writes an `hs_err_pid*.log` into the project folder. Unset `JAVA_HOME` for the first run.
+
 The exit code is not the verdict. Godot exits 0 on a parse error, and GUT exits 0 when it ran no tests. A good run shows `Tests` equal to `Passing Tests`, the test's name, `All tests passed`, and no line starting `SCRIPT ERROR` or `ERROR:`.
 
 `--quit` only loads what the main scene loads, so a parse error in `scripts/main.gd` or `scripts/collectible.gd` shows there, and one in `tests/` shows only in the GUT run.

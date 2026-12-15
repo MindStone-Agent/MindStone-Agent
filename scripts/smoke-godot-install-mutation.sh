@@ -23,8 +23,30 @@ run_smoke() { # <script path> <pin path> [<Dockerfile path>]
   GODOT_INSTALL_SCRIPT="$1" GODOT_PIN_FILE_UNDER_TEST="$2" GODOT_DOCKERFILE="${3:-${PROJECT_ROOT}/sandbox/Dockerfile}" "${BASH}" scripts/smoke-godot-install.sh </dev/null >"${WORK}/smoke.log" 2>&1
 }
 
-if ! run_smoke "${PROJECT_ROOT}/${SCRIPT}" "${PROJECT_ROOT}/${PIN}"; then echo "the unmutated files fail the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated files: smoke passes"
+# The baseline must reach the smoke's own final line: bash 3.2 can exit 0 after a crash, and an exit status alone is not a pass.
+if ! run_smoke "${PROJECT_ROOT}/${SCRIPT}" "${PROJECT_ROOT}/${PIN}" || ! grep -qx 'PASS: godot install smoke test' "${WORK}/smoke.log"; then echo "the unmutated files fail the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+echo "unmutated files: smoke passes (final PASS line seen)"
+
+# Self-test (runs under the same bash): a copy of each smoke with an unset variable injected must exit non-zero and print
+# no final PASS line. Without the smokes' end marker, bash 3.2 exits 0 here.
+selftest() { # <name> <smoke file> <injection: text to find, exactly once> <replacement>
+  local name="$1" src="$2" find_text="$3" repl="$4" dir="${WORK}/selftest-${1}" rc=0
+  mkdir -p "${dir}/scripts"; ln -s "${PROJECT_ROOT}/scripts/lib" "${dir}/scripts/lib"; ln -s "${PROJECT_ROOT}/scripts/fixtures" "${dir}/scripts/fixtures"
+  ln -s "${PROJECT_ROOT}/sandbox" "${dir}/sandbox"; ln -s "${PROJECT_ROOT}/deploy" "${dir}/deploy"
+  FILE="${dir}/scripts/$(basename "${src}")" SRC="${src}" FIND="${find_text}" REPL="${repl}" python3 -I - <<'PY' || { echo "FAIL: self-test ${name}: its text is not in the smoke exactly once" >&2; exit 1; }
+import os, sys
+s = open(os.environ["SRC"]).read()
+if s.count(os.environ["FIND"]) != 1:
+    sys.exit(1)
+open(os.environ["FILE"], "w").write(s.replace(os.environ["FIND"], os.environ["REPL"]))
+PY
+  "${BASH}" -n "${dir}/scripts/$(basename "${src}")" || { echo "FAIL: self-test ${name}: the crash copy does not parse" >&2; exit 1; }
+  (cd "${dir}" && "${BASH}" "scripts/$(basename "${src}")" </dev/null >"${WORK}/selftest.log" 2>&1) || rc=$?
+  if [[ "${rc}" == "0" ]] || grep -q '^PASS: godot .* smoke test$' "${WORK}/selftest.log"; then echo "FAIL: self-test ${name}: a smoke that crashed on an unset variable exited ${rc} or printed its PASS line" >&2; tail -5 "${WORK}/selftest.log" >&2; exit 1; fi
+  echo "  self-test ok: the ${name} smoke exits ${rc} after a crash on an unset variable"
+}
+selftest install "${PROJECT_ROOT}/scripts/smoke-godot-install.sh" 'echo "== Godot install smoke test (bash ${BASH_VERSION}) =="' 'echo "== Godot install smoke test (bash ${BASH_VERSION}) =="; echo "${SELFTEST_UNSET_VARIABLE}"'
+selftest fixture "${PROJECT_ROOT}/scripts/smoke-godot-fixture.sh" 'echo "== Godot fixture smoke test =="' 'echo "== Godot fixture smoke test =="; echo "${SELFTEST_UNSET_VARIABLE}"'
 
 # name | check that must fail | target (script, pin or docker) | text to find (exactly once; {PIPE} is a "|") | replacement
 MUTANTS=""
@@ -36,6 +58,8 @@ the archive is opened before it is checked|I8|script|  verify_archive "${TMP_DIR
 an empty hash is a valid pin|I5|script|PIN_LINE_RE='^([0-9a-f]{128})  ([A-Za-z0-9._-]+)$'|PIN_LINE_RE='^([0-9a-f]{0,128})  ([A-Za-z0-9._-]+)$'
 a duplicate pin is accepted|I5|script|  [[ "${count}" -eq 1 ]] {PIPE}{PIPE}|  [[ "${count}" -ge 1 ]] {PIPE}{PIPE}
 a malformed pin line is skipped|I5|script| {PIPE}{PIPE} fail "the pin file has a line that is not '<128 lowercase hex>  <name>'"| {PIPE}{PIPE} continue
+the hash is taken from the last well-formed line|I6|script|    if [[ "${BASH_REMATCH[2]}" == "${name}" ]]; then\n      count=$((count + 1))\n      hash="${BASH_REMATCH[1]}"\n    fi|    hash="${BASH_REMATCH[1]}"\n    if [[ "${BASH_REMATCH[2]}" == "${name}" ]]; then\n      count=$((count + 1))\n    fi
+the hash is taken from the first well-formed line|I6|script|    if [[ "${BASH_REMATCH[2]}" == "${name}" ]]; then\n      count=$((count + 1))\n      hash="${BASH_REMATCH[1]}"\n    fi|    hash="${hash:-${BASH_REMATCH[1]}}"\n    if [[ "${BASH_REMATCH[2]}" == "${name}" ]]; then\n      count=$((count + 1))\n    fi
 a name that only ends the same is a match|I5|script|    if [[ "${BASH_REMATCH[2]}" == "${name}" ]]; then|    if [[ "${BASH_REMATCH[2]}" == *"${name}" ]]; then
 the version pattern allows path and shell characters|I3|script|VERSION_RE='^(0{PIPE}[1-9][0-9]*)\.(0{PIPE}[1-9][0-9]*)(\.(0{PIPE}[1-9][0-9]*))?$'|VERSION_RE='^[0-9a-z./;$ -]+$'
 the version pattern allows leading zeros|I3|script|VERSION_RE='^(0{PIPE}[1-9][0-9]*)\.(0{PIPE}[1-9][0-9]*)(\.(0{PIPE}[1-9][0-9]*))?$'|VERSION_RE='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
@@ -93,6 +117,6 @@ PY
   else echo "FAIL: mutant ${name} failed the smoke, but not on ${id}:" >&2; grep '^FAIL' "${WORK}/smoke.log" >&2; exit 1; fi
 done <<<"${MUTANTS}"
 
-EXPECTED=32
+EXPECTED=34
 [[ "${tried}" == "${EXPECTED}" && "${killed}" == "${EXPECTED}" ]] || { echo "FAIL: ${tried} mutants tried and ${killed} killed, expected ${EXPECTED}" >&2; exit 1; }
 echo "PASS: all ${killed} mutants of the Godot installer fail their named check"

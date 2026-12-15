@@ -12,7 +12,15 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 FIXTURE="${PROJECT_ROOT}/scripts/fixtures/godot-fixture"
 MANIFEST="${PROJECT_ROOT}/scripts/fixtures/godot-gut-9.7.1.sha256"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-godot-fixture.XXXXXX")"
-trap 'rm -rf "${WORK}"' EXIT
+completed=0
+cleanup() {
+  local rc=$?
+  rm -rf "${WORK}"
+  # bash 3.2 exits 0 through an EXIT trap after a crash (an unset variable): only a run that reached its end passes.
+  if [[ "${completed}" != "1" ]]; then echo "FAIL: the smoke stopped before its end" >&2; exit $(( rc == 0 ? 1 : rc )); fi
+  exit "${rc}"
+}
+trap cleanup EXIT
 echo "== Godot fixture smoke test =="
 
 if command -v sha256sum >/dev/null 2>&1; then sha256() { sha256sum "$1" | cut -d' ' -f1; }; else sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
@@ -164,14 +172,16 @@ echo "PASS: V3 the shared commands are headless godot commands and GUT's has -ge
 # --- Optional: the verdicts against a live Godot (GODOT_BIN=<path to a Godot 4.8 binary>) ---
 if [[ -n "${GODOT_BIN:-}" ]]; then
   live="${WORK}/live"; mkdir -p "${live}"
-  gout() { (cd "$1" && perl -e 'alarm shift; exec @ARGV' 180 "${GODOT_BIN}" --headless --path . "${@:2}" 2>&1 </dev/null) || true; }
+  # JAVA_HOME unset: on a first start with it set, the editor can run Java's keytool (an Android debug keystore), and a JVM
+  # crash there writes hs_err_pid*.log into the project folder.
+  gout() { (cd "$1" && env -u JAVA_HOME perl -e 'alarm shift; exec @ARGV' 180 "${GODOT_BIN}" --headless --path . "${@:2}" 2>&1 </dev/null) || true; }
   GUTARGS=(-s addons/gut/gut_cmdln.gd -gexit -gdisable_colors)
   cp -R "${FIXTURE}/." "${live}/good"; tree_hash() { (cd "$1" && find . -path ./.godot -prune -o -type f -print | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(sha256 "$f")" "$f"; done); }
   tree_hash "${live}/good" >"${live}/before.txt"
   gout "${live}/good" --import >"${live}/good-import.log"; gout "${live}/good" "${GUTARGS[@]}" >"${live}/good.log"
   godot_error_lines "${live}/good-import.log" >/dev/null || { echo "FAIL: L1 a live import printed error lines" >&2; exit 1; }
   godot_gut_verdict "${live}/good.log" 1 test_collect_emits_collected >/dev/null || { echo "FAIL: L1 a live pass is not a pass" >&2; exit 1; }
-  tree_hash "${live}/good" >"${live}/after.txt"; cmp -s "${live}/before.txt" "${live}/after.txt" || { echo "FAIL: L1 a live import wrote a file outside .godot/" >&2; exit 1; }
+  tree_hash "${live}/good" >"${live}/after.txt"; cmp -s "${live}/before.txt" "${live}/after.txt" || { echo "FAIL: L1 a live import changed the project outside .godot/: $(diff "${live}/before.txt" "${live}/after.txt" | grep -E '^[<>]' | cut -c1-200 | head -5 | tr '\n' ' ')" >&2; exit 1; }
   cp -R "${FIXTURE}/." "${live}/bad"; printf 'var broken := \n' >>"${live}/bad/scripts/main.gd"; gout "${live}/bad" --import >"${live}/bad-import.log"; gout "${live}/bad" --quit >"${live}/bad-quit.log"
   godot_error_lines "${live}/bad-quit.log" >/dev/null && { echo "FAIL: L1 a seeded parse error shows no error line in --quit" >&2; exit 1; }
   cp -R "${FIXTURE}/." "${live}/fresh"; gout "${live}/fresh" "${GUTARGS[@]}" >"${live}/fresh.log"
@@ -207,7 +217,7 @@ mutant "a collectible instance is dropped" C8 'sed -i.bak "/^\[node name=\"Colle
 mutant "a vendored file is edited" C9 'echo "# edit" >> addons/gut/gut.gd'
 mutant "a vendored file is removed" C9 'rm addons/gut/gut.gd'
 mutant "a file is added under addons/gut" C9 'echo x > addons/gut/extra.gd'
-mutant "an .import file is reverted" C9 'echo "x=1" >> addons/gut/icon.png.import'
+mutant "an .import file is edited" C9 'echo "x=1" >> addons/gut/icon.png.import'
 mutant "the licence is removed" C10 'rm addons/gut/LICENSE.md'
 mutant "the version record loses the commit" C11 'sed -i.bak "s/aeb5d4f3f7f0a6c9b5e178876d6c99b791fda605/0000/" THIRD_PARTY.md && rm THIRD_PARTY.md.bak'
 mutant "the version record loses the top supported version" C11 'sed -i.bak "s/4.7.999/x/" THIRD_PARTY.md && rm THIRD_PARTY.md.bak'
@@ -224,4 +234,5 @@ mutant "Main already has a score" C17 'printf "var score := 0\n" >> scripts/main
 EXPECTED_MUTANTS=29
 [[ "${tried}" == "${EXPECTED_MUTANTS}" ]] || { echo "FAIL: ${tried} mutants tried, expected ${EXPECTED_MUTANTS}" >&2; exit 1; }
 echo "PASS: F3 all ${tried} mutants of the fixture fail their named check"
+completed=1
 echo "PASS: godot fixture smoke test"

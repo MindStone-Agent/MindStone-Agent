@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # The sandbox image with Godot (#443, #449). Needs Docker (a build and `docker run`, no Compose project is started).
-# Runs on the gate box, never in the laptop's smoke list. What it shows, by leg (GODOT_SMOKE_LEGS picks, default all):
+# Runs on a Docker host, not in the laptop smoke list. What it shows, by leg (GODOT_SMOKE_LEGS picks, default all):
 #   build      G1  the image builds with GODOT_VERSION, godot --headless --version is the pinned build, the link works,
 #                  nothing is missing at load time, the archive is in no layer, the image still ends as uid 1000
 #   tamper     G2  the same build with one digit of this architecture's pin changed fails, naming both hashes
@@ -14,7 +14,7 @@ set -euo pipefail
 #   negatives  G6  the verdicts FAIL where they must: no import, a failing test, a seeded parse error (in a script a scene
 #                  loads, and in tests/ only)
 #   idioms     G7  the GUT idioms an agent is likely to use pass on this Godot under this GUT
-#   sandbox    G9  scripts/smoke-sandbox.sh still passes with the changed Dockerfile (long; the gate box only)
+#   sandbox    G9  scripts/smoke-sandbox.sh still passes with the changed Dockerfile (long; a Docker host only)
 # The hardening flags are read from deploy/docker/compose.yml (docker compose config), not copied.
 # Parameters: GODOT_SMOKE_PROJECT (a name prefix for every image and container, default msgodot<pid>), GODOT_SMOKE_DIR (the
 # folder to work in: a new folder is made inside it and removed afterwards, nothing else in it is touched; default
@@ -163,7 +163,9 @@ if leg versions; then
   ctx="${RUN_DIR}/ctx-versions"; build_ctx "${ctx}"
   s=0
   for v in "4.9" "4.8.1" "4.8-rc1" "../x" "4.8;touch /x" "04.8" "4.8 "; do
-    if docker build -f "${ctx}/sandbox/Dockerfile" --build-arg "GODOT_VERSION=${v}" -t "${IMG}:bad" "${ctx}" >"${RUN_DIR}/ver.log" 2>&1; then echo "  version '${v}' built"; s=1; continue; fi
+    # --network none: a refusal that comes before any download is shown by the build having no network at all. The steps
+    # before the Godot block come from the cache of the build leg, which runs first.
+    if docker build --network none -f "${ctx}/sandbox/Dockerfile" --build-arg "GODOT_VERSION=${v}" -t "${IMG}:bad" "${ctx}" >"${RUN_DIR}/ver.log" 2>&1; then echo "  version '${v}' built"; s=1; continue; fi
     case "${v}" in
       "4.9" | "4.8.1") grep -q "is not pinned" "${RUN_DIR}/ver.log" || { echo "  '${v}' was not refused as unpinned"; s=1; } ;;
       *) grep -q "GODOT_VERSION must be a stable release number" "${RUN_DIR}/ver.log" || { echo "  '${v}' was not refused as a bad version"; s=1; } ;;
@@ -197,8 +199,10 @@ if leg empty; then
   extra="$(grep -E '^[<>]' "${RUN_DIR}/snap.diff" | grep -vE '^> /opt/mindstone-sandbox/godot( |/)' || true)"
   [[ -z "${extra}" ]] || { echo "  the empty-arg image differs from the base beyond /opt/mindstone-sandbox/godot:"; printf '%s\n' "${extra}" | head -10; s=1; }
   grep -qE '^> /opt/mindstone-sandbox/godot/install-godot.sh ' "${RUN_DIR}/snap.diff" && grep -qE '^> /opt/mindstone-sandbox/godot/godot-sha512.txt ' "${RUN_DIR}/snap.diff" || { echo "  the two inert files are not what differs"; s=1; }
-  ib="$(docker inspect --format '{{json .Config}}' "${IMG}:base")"; ie="$(docker inspect --format '{{json .Config}}' "${IMG}:empty")"
-  [[ "${ib}" == "${ie}" ]] || { echo "  the image config differs (user, workdir, command, health check, ports, env)"; s=1; }
+  # The fields that matter, not the whole config: a builder that is not BuildKit records other fields (such as the parent image).
+  cfg='{{json .Config.Env}} {{json .Config.User}} {{json .Config.Cmd}} {{json .Config.Entrypoint}} {{json .Config.WorkingDir}} {{json .Config.Healthcheck}} {{json .Config.ExposedPorts}}'
+  ib="$(docker inspect --format "${cfg}" "${IMG}:base")"; ie="$(docker inspect --format "${cfg}" "${IMG}:empty")"
+  [[ -n "${ib}" && "${ib}" == "${ie}" ]] || { echo "  the image config differs (env, user, command, entrypoint, workdir, health check, ports): ${ib} <> ${ie}"; s=1; }
   [[ -z "$(docker run --rm --entrypoint bash "${IMG}:empty" -c 'command -v godot || true')" ]] || { echo "  godot is in the empty-arg image"; s=1; }
   sb="$(docker image inspect --format '{{.Size}}' "${IMG}:base")"; se="$(docker image inspect --format '{{.Size}}' "${IMG}:empty")"
   sg="$(docker image inspect --format '{{.Size}}' "${IMG}:godot" 2>/dev/null || echo 0)"
