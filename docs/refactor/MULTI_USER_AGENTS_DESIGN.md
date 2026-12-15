@@ -910,7 +910,11 @@ socket, which is root on the host.
 - It accepts one fixed request type, "start, stop or remove the sandbox for agent X with limits
   L", from the gateway, with its own token.
 - It validates agent ids against `^ua-[a-z0-9]+$` and caps limits at the policy maximum.
-- It refuses every other image, every host mount and every added capability.
+- It refuses every other image, every host mount except the project folders an Admin approved on
+  the host (resolved and checked as in docs/operations/SANDBOX.md, Project folder), and every added
+  capability.
+- The approval is recorded on the host, and the resolved path is what's mounted, never the path as
+  it was given (a link is followed once, at approval).
 - It shares a network only with the gateway.
 - It audits every request.
 
