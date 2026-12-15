@@ -216,7 +216,14 @@ async function projectState() {
   for (const spelling of GIT_SPELLINGS) {
     const path = join(PROJECT_DIR, spelling);
     let info;
-    try { info = await stat(path); } catch { continue; }
+    try {
+      info = await stat(path);
+    } catch (error) {
+      // Only a name that isn't there is skipped; anything else (no permission, a loop, an I/O error) fails closed.
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+      state.problem = `${path} can't be checked (${error?.code ?? "error"})`;
+      return state;
+    }
     // Another folder of that name (a case-sensitive folder) isn't .git; the same folder must be unwritable.
     if (info.dev !== gitInfo.dev || info.ino !== gitInfo.ino) continue;
     try {
@@ -228,12 +235,92 @@ async function projectState() {
     state.problem = `${path} reaches .git and can be written (a case-insensitive folder without its read-only binds)`;
     return state;
   }
+  let submodule;
+  try {
+    submodule = await submoduleMarker();
+  } catch (error) {
+    submodule = `it can't be checked for submodules: ${error?.code ?? error?.message ?? "error"}`;
+  }
+  if (submodule) {
+    state.problem = `the project has a submodule (${submodule}), which a project folder doesn't support yet: the agent could change what a submodule points to, and git run on the host would then run its code`;
+    return state;
+  }
   try {
     state.roots = [await realpath(PROJECT_DIR), await realpath(SCRATCH_DIR), await realpath(TMP_DIR)];
   } catch (error) {
     state.problem = `a writable folder can't be resolved (${error?.code ?? "error"})`;
   }
   return state;
+}
+
+const SUBMODULE_SECTION = /^[ \t]*\[submodule/im;
+
+/** The contents of FILE, or undefined when it isn't there. */
+async function readIfThere(file) {
+  try {
+    return await readFile(file, "latin1");
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+let indexCache = { key: "", gitlink: false };
+/**
+ * Whether the git index at FILE holds a submodule (a gitlink, mode 160000), read from its bytes (versions 2 to 4) with
+ * no git run. Cached by the file's inode, size and time.
+ */
+async function indexHasGitlink(file) {
+  let info;
+  try {
+    info = await stat(file);
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+  const key = `${info.ino}:${info.size}:${info.mtimeMs}`;
+  if (indexCache.key === key) return indexCache.gitlink;
+  const b = await readFile(file);
+  if (b.length < 12 || b.toString("latin1", 0, 4) !== "DIRC") throw new Error("the index isn't a git index");
+  const version = b.readUInt32BE(4);
+  const count = b.readUInt32BE(8);
+  if (version < 2 || version > 4) throw new Error(`the index is version ${version}`);
+  let at = 12;
+  let gitlink = false;
+  for (let i = 0; i < count && !gitlink; i++) {
+    if (at + 62 > b.length) throw new Error("the index is cut short");
+    gitlink = b.readUInt32BE(at + 24) >>> 12 === 0xe;
+    let name = at + 62;
+    if (version >= 3 && (b.readUInt16BE(at + 60) & 0x4000)) name += 2;
+    if (version === 4) {
+      while (name < b.length && b[name] & 0x80) name += 1;
+      name += 1;
+    }
+    const nul = b.indexOf(0, name);
+    if (nul < 0) throw new Error("the index is cut short");
+    at = version === 4 ? nul + 1 : at + ((nul - at + 8) & ~7);
+  }
+  indexCache = { key, gitlink };
+  return gitlink;
+}
+
+/**
+ * Why the project counts as having a submodule, or undefined (#613): a .gitmodules with an entry, a [submodule] section
+ * in .git/config, a .git/modules folder, or a submodule in the index. Read again before every write and command.
+ */
+async function submoduleMarker() {
+  const gitmodules = await readIfThere(join(PROJECT_DIR, ".gitmodules"));
+  if (gitmodules !== undefined && SUBMODULE_SECTION.test(gitmodules)) return ".gitmodules";
+  const config = await readIfThere(join(PROJECT_DIR, ".git", "config"));
+  if (config !== undefined && SUBMODULE_SECTION.test(config)) return "a [submodule] section in .git/config";
+  try {
+    await lstat(join(PROJECT_DIR, ".git", "modules"));
+    return ".git/modules";
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+  }
+  if (await indexHasGitlink(join(PROJECT_DIR, ".git", "index"))) return "a submodule in the index";
+  return undefined;
 }
 
 /** Where a write to PATH lands: the realpath of its deepest existing part, with the missing rest appended. */
@@ -565,9 +652,17 @@ async function handle(req, res) {
       }
     }
     case "/v1/project": {
-      // What doctor reads (#613): container paths only, never the host's.
+      // What doctor reads (#613): container paths only, never the host's, and the folder's device and inode, which
+      // doctor compares with the ones the installer recorded.
       const { roots: _roots, ...state } = await projectState();
-      return json(res, 200, { ...state, uid: process.getuid?.(), gid: process.getgid?.() });
+      let identity = {};
+      if (PROJECT_DIR) {
+        try {
+          const info = await stat(PROJECT_DIR, { bigint: true });
+          identity = { dev: String(info.dev), ino: String(info.ino) };
+        } catch { /* not there: mounted is false, and the problem says why */ }
+      }
+      return json(res, 200, { ...state, ...identity, uid: process.getuid?.(), gid: process.getgid?.() });
     }
     default:
       return json(res, 404, { error: "not found" });
