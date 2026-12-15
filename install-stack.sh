@@ -1054,18 +1054,17 @@ in_folder() {
 # now); or a setting whose command names a file in DIR (core.fsmonitor, core.sshCommand, diff.external, diff, merge and
 # filter drivers, and the like). git only lists the configuration here; nothing it names runs.
 git_config_points_in() {
-  local dir="$1" list line origin kv key value file word words=() why="" checked="" first
-  list="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" -c core.fsmonitor=false config --list --show-origin --includes 2>/dev/null)" || return 2
-  while IFS= read -r line; do
-    case "${line}" in
-      file:*$'\t'*)
-        origin="${line%%$'\t'*}"; file="${origin#file:}"
-        kv="${line#*$'\t'}"; key="${kv%%=*}"; value=""; [[ "${kv}" != *=* ]] || value="${kv#*=}"
-        [[ "${file}" == /* ]] || file="${dir}/${file}" ;;
-      *$'\t'*) continue ;;
-      # A value that runs over lines: its other lines are more of the same setting.
-      *) [[ -n "${key:-}" ]] || continue; value="${line}" ;;
-    esac
+  local dir="$1" list origin kv key value file word words=() why="" checked="" first fields=() i
+  # -z: each setting is its origin and then "key<newline>value", each ended by a NUL, with paths as they are (without
+  # it git quotes a path with an accented letter in it, which would read as a relative one). The NULs become \037, which
+  # the shell can hold.
+  list="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" -c core.fsmonitor=false config --list --show-origin --includes -z 2>/dev/null | tr '\0' '\037')" || return 2
+  IFS=$'\037' read -r -d '' -a fields <<<"${list}" || true
+  for (( i = 0; i + 1 < ${#fields[@]}; i += 2 )); do
+    origin="${fields[i]}"; kv="${fields[i + 1]}"
+    key="${kv%%$'\n'*}"; value=""; [[ "${kv}" != *$'\n'* ]] || value="${kv#*$'\n'}"
+    case "${origin}" in file:*) file="${origin#file:}" ;; *) continue ;; esac
+    [[ "${file}" == /* ]] || file="${dir}/${file}"
     if [[ "${file}" != "${checked}" ]]; then
       checked="${file}"
       if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its configuration from a file in the folder ($(lexical "${file}"))"; break; fi
@@ -1095,7 +1094,7 @@ git_config_points_in() {
           first=""
         done ;;
     esac
-  done <<<"${list}"
+  done
   [[ -n "${why}" ]] || return 1
   printf '%s' "${why}"
 }

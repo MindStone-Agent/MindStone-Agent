@@ -517,6 +517,10 @@ GIT_CONFIG_GLOBAL="${P}/cfg-global-file/team.gitconfig" refused_exact cfg-global
 # A configuration git can't read (here your own; the repository's own fails the index read before this).
 printf '[core\n' >"${TMP_DIR}/broken.gitconfig"; mkrepo "${P}/cfg-unreadable"
 GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-unreadable "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" --project "${P}/cfg-unreadable"
+# Your configuration at a path with an accented letter (git quotes such a path unless asked not to): not in the folder.
+ACCENTED="${TMP_DIR}/caf$(printf '\303\251')"; mkdir -p "${ACCENTED}"; printf '[user]\n\tname = t\n' >"${ACCENTED}/g.gitconfig"; mkrepo "${P}/cfg-accented"
+GIT_CONFIG_GLOBAL="${ACCENTED}/g.gitconfig" run "${S}/cfg-accented" --project "${P}/cfg-accented"
+check "(P6c) your configuration at a path with an accented letter isn't taken for a file in the folder" '[[ "${rc}" == 0 && "$(value "${S}/cfg-accented" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-accented" ]]'
 # Settings that point elsewhere, or name no file in the folder (as git-lfs and a merge tool set them): accepted.
 mkrepo "${P}/cfg-outside"
 for kv in "core.hooksPath=/usr/local/share/git-hooks" "core.fsmonitor=true" "core.sshCommand=ssh -i ~/.ssh/id_ed25519" "filter.lfs.clean=git-lfs clean -- %f" "filter.lfs.process=git-lfs filter-process" "include.path=~/.gitconfig-extra" "mergetool.x.cmd=/opt/tools/merge.sh \"\$LOCAL\" \"\$REMOTE\""; do
