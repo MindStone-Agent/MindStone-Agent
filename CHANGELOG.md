@@ -7,6 +7,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Fixed
+- **The connector startup check's contained-credential rule is pinned by its smoke (#623).** None changes the product.
+  - `npm run smoke:connector-endpoints` (E4) now covers a connector whose env var holds `Bearer <gateway token>` and one whose secret file holds the admin token base64-encoded: both are refused at connector startup with the existing message, and no request reaches the listener. The base64 is wrapped over two lines, so the value contains whitespace.
+  - `npm run smoke:connector-endpoints-mutation` gains three mutants, each killed by those cases' own assertion: the env-var value check and the credential file contents check each downgraded to an exact match against the gateway's own credentials, and one that skips values containing whitespace in either check.
 - **Three mutation checks pass on main again (#574, #575, #576).** None changes the product.
   - `npm run smoke:connector-endpoints-mutation` (#576): two mutants still anchored on `holdsGatewayCredential(held, config, configPath)`, which #503 replaced with `carriesGatewayCredential` in the connector credential check, so they never ran. They now anchor on the current call, and each still removes the same rule: a connector's credential file contents, and its env var's value, are checked against the gateway's own credentials.
   - `npm run smoke:memory-embed-address-mutation` (#575): the mutated copy of core had no `node_modules`, so it couldn't load since core imports `micromark` (#421), and the check failed before any mutant ran. The copy now resolves dependencies as core does in the repo, through links to core's own and the workspace root's `node_modules`.
