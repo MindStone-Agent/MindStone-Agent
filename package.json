@@ -89,6 +89,8 @@
     "smoke:sandbox-confinement": "./scripts/smoke-sandbox-confinement.sh",
     "smoke:project-folder-mutation": "./scripts/smoke-project-folder-mutation.sh",
     "smoke:project-folder-harness-selftest": "./scripts/smoke-project-folder-harness-selftest.sh",
+    "smoke:project-folder-stack": "./scripts/smoke-project-folder-stack.sh",
+    "smoke:project-folder-stack-mutation": "./scripts/smoke-project-folder-stack-mutation.sh",
     "smoke:local-route": "./scripts/smoke-local-route.sh",
     "smoke:persona": "./scripts/smoke-persona.sh",
     "smoke:agent-persona-delegation": "./scripts/smoke-agent-persona-delegation.sh",
