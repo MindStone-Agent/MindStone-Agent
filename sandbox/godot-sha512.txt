@@ -1,0 +1,19 @@
+# Pinned SHA-512 of the official Godot editor builds the sandbox image may install (#443, #449).
+# install-godot.sh refuses any archive whose SHA-512 is not on a line here. Format: <128 lowercase hex>, two spaces,
+# <archive name>. Only lines in this form (and these comments and blank lines) are allowed in this file.
+#
+# Source: the release's SHA512-SUMS.txt, copied verbatim, for the standard (not mono) Linux builds only.
+#   https://github.com/godotengine/godot-builds/releases/download/4.8-stable/SHA512-SUMS.txt
+# Godot publishes no signature for it, so these lines are cross-checked against three origins when they are pinned:
+#   1. SHA512-SUMS.txt from godot-builds (sha256 e569114d7006b63d3c95b1a6bd14afa81c71d01c35612454b45c88d66d8a7d61)
+#   2. the same file from https://github.com/godotengine/godot/releases/tag/4.8-stable (identical)
+#   3. the archives themselves, downloaded from the official download redirect
+#      https://downloads.godotengine.org/?version=4.8&flavor=stable&slug=linux.x86_64.zip&platform=linux.64
+#      (and linux.arm64), which is a different host: same sizes, same SHA-512.
+# Pinned 2026-12-15 (4.8-stable was published 2026-12-10, tag commit 6b1d9928daae3867beddb1110a99468b4b09cf34).
+#
+# To add a version: fetch the new release's SHA512-SUMS.txt from both repos and the archives from the download
+# redirect, check that all three agree, then add BOTH architecture lines in one change, copied by script and never by
+# hand. A new version is a small pull request, and scripts/smoke-godot-install.sh lists the lines it expects.
+3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b  Godot_v4.8-stable_linux.x86_64.zip
+c137be7214ece88592209cb92d9b6e23c841941a2ddd919469232cff6acd284d9122cdec958bc791277da62b0520d828c370894601cbffc087054bcfa90a289c  Godot_v4.8-stable_linux.arm64.zip
