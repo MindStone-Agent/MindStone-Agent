@@ -31,6 +31,8 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export REFS_GATEWAY_TOKEN="refs-gateway-${RAND}"
 export REFS_OTHER_CONNECTOR_TOKEN="refs-other-connector-${RAND}"
+# Text that isn't a GUID and isn't any credential (an app id ref's value).
+export REFS_APP_ID_NOT_GUID="refs-app-id-${RAND}"
 ADMIN_TOKEN="refs-admin-${RAND}"
 TEAMS_SECRET="refs-teams-secret-${RAND}"
 APP_ID="11111111-2222-3333-4444-555555555555"
@@ -176,6 +178,14 @@ case "${code}" in
 esac
 grep -qF "client_id=${REFS_GATEWAY_TOKEN}" "${REQUESTS}" && fail R3 "a gateway credential went out as client_id"
 nothing_sent "R3 a gateway credential as the app id"
+# An app id from a ref that holds no credential, only text that isn't a GUID: no earlier check refuses it, so this
+# reaches the GUID rule itself (#574). Test answers that the app id isn't a GUID, and nothing goes out as client_id.
+set_teams "$(node -e 'const t = JSON.parse(process.argv[1]); delete t.appId; console.log(JSON.stringify({ ...t, appIdEnv: "REFS_APP_ID_NOT_GUID" }))' "$(teams_json true "${appid_extra}")")"
+: >"${REQUESTS}"
+expect "$(call POST /admin/connectors/teams/test '{}')" 200 "R3 an app id ref that isn't a GUID"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.test && b.test.ok === false && /app id must be/.test(b.test.detail) ? 0 : 1)' "${BODY}" || fail R3 "a non-GUID app id from a ref passed Test: $(cat "${BODY}")"
+grep -qF "client_id=${REFS_APP_ID_NOT_GUID}" "${REQUESTS}" && fail R3 "a non-GUID app id from a ref went out as client_id"
+nothing_sent "R3 an app id ref that isn't a GUID"
 # A secret file holding a gateway credential's value is refused at Test.
 (umask 077; printf '%s\n' "${ADMIN_TOKEN}" >"${DATA}/secrets/teams-copy.secret")
 copy_extra="{\"tokenFile\":\"secrets/teams-copy.secret\",\"tokenUrl\":\"${LISTENER}/t\"}"

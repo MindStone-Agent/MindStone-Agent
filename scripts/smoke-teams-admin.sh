@@ -209,6 +209,9 @@ expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedSender
 body_check 'b.errors.some((e) => /allowedSenders/.test(e.error)) && !JSON.stringify(b).includes("0F0F0F0F")' G2 "the refusal names the field without the value"
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"appId":"not-a-guid"}')")" 422 G2
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"appIdEnv":"TEAMS_APP_ID"}')")" 422 G2
+# Refused by the Teams host-only rule first (#415 review), as a host setting: not as "set appId or appIdEnv, not
+# both", which would tell the Admin to drop appId, and not only by the general connector check that runs after it (#574).
+body_check 'b.error.startsWith("where the Teams client secret and ids are read from") && b.errors.some((e) => e.path === "channels.teams.appIdEnv" && e.error === "set on the gateway host")' G2 "an app id ref from the Console isn't refused by the Teams host-only rule"
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedServiceUrls":["https://example.com/teams/"]}')")" 422 G2
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedSenders":["*"]}')")" 422 G2
 # A section with no enabled key is on, as the connector reads it: an invalid one is refused, not stored with warnings.

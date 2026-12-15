@@ -111,8 +111,8 @@ extra endpoints: a URL with credentials allowed|packages/mindstone-gateway/src/c
 extra endpoints: plain http to another machine allowed|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (!(url.protocol === "https:" {PIPE}{PIPE} (url.protocol === "http:" && isLoopback(url)))) return problem(|    if (false) return problem(
 extra endpoints: allowed for every connector|packages/mindstone-gateway/src/connectors/endpoints.ts|filter((entry) => entry.connectorId === connectorId && entry.field === field)|filter((entry) => entry.field === field)
 connectors start on a gateway credential|packages/mindstone-gateway/src/index.ts|    if (problem) throw new ConnectorConfigError(`credential refused|    if (problem && false) throw new ConnectorConfigError(`credential refused
-a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }
-an env var's value not checked|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      void held;
+a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }
+an env var's value not checked|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      void held;
 EOT
 
 killed=0

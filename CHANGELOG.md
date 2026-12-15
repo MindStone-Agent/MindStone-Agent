@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **Three mutation checks pass on main again (#574, #575, #576).** None changes the product.
+  - `npm run smoke:connector-endpoints-mutation` (#576): two mutants still anchored on `holdsGatewayCredential(held, config, configPath)`, which #503 replaced with `carriesGatewayCredential` in the connector credential check, so they never ran. They now anchor on the current call, and each still removes the same rule: a connector's credential file contents, and its env var's value, are checked against the gateway's own credentials.
+  - `npm run smoke:memory-embed-address-mutation` (#575): the mutated copy of core had no `node_modules`, so it couldn't load since core imports `micromark` (#421), and the check failed before any mutant ran. The copy now resolves dependencies as core does in the repo, through links to core's own and the workspace root's `node_modules`.
+  - `npm run smoke:teams-admin-mutation` (#574): two mutants survived because no check reached their rules. `smoke:teams-admin` now checks that an app id ref sent from the Console is refused by the Teams host-only rule, as a host setting. Without that rule it was refused later as "set appId or appIdEnv/appIdFile, not both", which tells the Admin to drop `appId`. `smoke:teams-secret-refs` now sends an app id ref holding text that is neither a GUID nor a credential, so it reaches the GUID rule: Test says the app id must be a GUID, and nothing goes out as `client_id`. The case it had used a gateway credential, which #467 refuses earlier.
+
 ## [0.3.12-beta] - 2026-12-15
 
 Tested with **MindStone Console 0.2.9-beta**.
