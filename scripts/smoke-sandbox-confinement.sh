@@ -12,6 +12,12 @@
 #   (C12)    the project or its read-only .git not mounted as expected: every write and command answers ENOPROJECT
 #   (C13)    the server refuses to start as uid 0 or gid 0
 #   (C14)    git status and git diff work against a read-only .git (GIT_OPTIONAL_LOCKS=0)
+#   (C15)    a submodule, however it is marked (the index read through git: split, SHA-256, or git failing), refuses
+#            writes and commands; reads still answer
+#   (C16)    another git repository below the project (a .git folder, file or link, any spelling, any depth) does too
+#   (C17)    so does a git setting in the repository that runs or reads something in the folder (hooks, includes,
+#            commands), named by path, by the host's path, through a link or from ~; settings pointing elsewhere don't
+#   (C18)    a command already running when one of those appears is stopped
 #   (C1) (G1-G4) the gateway's own sandbox tools against the same server: see the second half
 # SERVER (default sandbox/server.mjs) runs another copy (the mutation check does). Ports: base+86 to base+89.
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
@@ -96,7 +102,9 @@ call() {
 }
 jstr() { node -e 'process.stdout.write(JSON.stringify(process.argv[1]))' "$1"; }
 
-start_server "${P_PROJECT}" SANDBOX_WORKSPACE="${WS}" SANDBOX_PROJECT_DIR="${PROJECT}" SANDBOX_SCRATCH_DIR="${SCRATCH}" SANDBOX_TMP_DIR="${TMPD}" SANDBOX_MOUNTINFO="${GOOD_MOUNTS}"
+# The folder's path on the host (compose.project.yml passes it): a git setting may name the folder by it.
+HOST_PROJECT=/Users/dev/game
+start_server "${P_PROJECT}" SANDBOX_WORKSPACE="${WS}" SANDBOX_PROJECT_DIR="${PROJECT}" SANDBOX_SCRATCH_DIR="${SCRATCH}" SANDBOX_TMP_DIR="${TMPD}" SANDBOX_MOUNTINFO="${GOOD_MOUNTS}" SANDBOX_PROJECT_HOST_DIR="${HOST_PROJECT}" SANDBOX_WATCH_MS=300
 
 echo "== /v1/project =="
 call "${P_PROJECT}" /v1/project '{}'
@@ -253,6 +261,139 @@ bad_server git-rw "is mounted read-write" "/ ro" "${WS} rw" "${PROJECT} rw" "${P
 chmod u+w "${PROJECT}/.git"
 bad_server git-writable "can be written" "/ ro" "${WS} rw" "${PROJECT} rw" "${PROJECT}/.git ro"
 chmod a-w "${PROJECT}/.git"
+
+echo "== (C15) the index is read through git: a split index, a SHA-256 repository, git failing =="
+stop_last() { kill "${PIDS[${#PIDS[@]}-1]}"; wait "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null || true; }
+# alt_server DIR [ENV=VALUE...]: the exec server on P_BAD with DIR as its project, mounted as the stack mounts it.
+alt_server() {
+  local dir="$1" file="${TMP_DIR}/mountinfo-alt"; shift
+  mountinfo "${file}" "/ ro" "${WS} rw" "${dir} rw" "${dir}/.git ro" "${SCRATCH} rw"
+  start_server "${P_BAD}" SANDBOX_WORKSPACE="${WS}" SANDBOX_PROJECT_DIR="${dir}" SANDBOX_SCRATCH_DIR="${SCRATCH}" SANDBOX_TMP_DIR="${TMPD}" SANDBOX_MOUNTINFO="${file}" "$@"
+}
+# A gitlink held only in the shared index of a split index (the index file itself lists no entries).
+gw update-index --add --cacheinfo "160000,${head_sha},lib"
+gw update-index --split-index
+check "(C15) setup: the gitlink is in a shared index only" '[[ -n "$(find "${PROJECT}/.git" -maxdepth 1 -name "sharedindex.*" -print -quit)" ]] && git -C "${PROJECT}" ls-files --stage | grep -q "^160000 "'
+expect_submodule "gitlink, split index" "a submodule in the index"
+gw update-index --force-remove lib
+gw update-index --no-split-index
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C15) the split index gone with its gitlink: writes work again" '[[ "${status}" == 204 ]]'
+rm -f "${PROJECT}/src/after.py"
+# A SHA-256 repository (32-byte hashes in the index), its gitlink after another entry.
+SHA_PROJECT="${WS}/sha256"
+mkdir -p "${SHA_PROJECT}"
+git -C "${SHA_PROJECT}" -c init.defaultBranch=main init -q --object-format=sha256
+printf 'print(1)\n' >"${SHA_PROJECT}/main.py"
+git -C "${SHA_PROJECT}" add main.py
+git -C "${SHA_PROJECT}" -c user.name=t -c user.email=t@example.com commit -qm init
+chmod -R a-w "${SHA_PROJECT}/.git"
+alt_server "${SHA_PROJECT}"
+call "${P_BAD}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${SHA_PROJECT}/new.py")")"
+check "(C15) sha256: a SHA-256 repository with no submodule takes writes" '[[ "${status}" == 204 ]]'
+chmod -R u+w "${SHA_PROJECT}/.git"
+git -C "${SHA_PROJECT}" update-index --add --cacheinfo "160000,$(git -C "${SHA_PROJECT}" rev-parse HEAD),zlib"
+chmod -R a-w "${SHA_PROJECT}/.git"
+call "${P_BAD}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${SHA_PROJECT}/blocked.py")")"
+check "(C15) sha256: its gitlink refuses writes, named as a submodule in the index" '[[ "${status}" == 503 && "${body}" == *"the project has a submodule (a submodule in the index)"* && ! -e "${SHA_PROJECT}/blocked.py" ]]'
+stop_last
+chmod -R u+w "${SHA_PROJECT}"; rm -rf "${SHA_PROJECT}"
+# git that can't answer: never taken for "nothing there".
+FAKEGIT="${TMP_DIR}/fakegit"; mkdir -p "${FAKEGIT}/fails" "${FAKEGIT}/config-fails"
+REAL_GIT="$(command -v git)"
+printf '#!/bin/sh\nexit 1\n' >"${FAKEGIT}/fails/git"
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = config ] && exit 1; done\nexec "%s" "$@"\n' "${REAL_GIT}" >"${FAKEGIT}/config-fails/git"
+chmod +x "${FAKEGIT}/fails/git" "${FAKEGIT}/config-fails/git"
+alt_server "${PROJECT}" PATH="${FAKEGIT}/fails:${PATH}"
+call "${P_BAD}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/blocked.py")")"
+check "(C15) git-fails: git that can't read the index refuses writes" '[[ "${status}" == 503 && "${body}" == *"can'"'"'t be checked for submodules: git can'"'"'t read the index"* && ! -e "${PROJECT}/src/blocked.py" ]]'
+call "${P_BAD}" /v1/read "$(printf '{"path":%s}' "$(jstr "${PROJECT}/src/main.py")")"
+check "(C15) git-fails: a read still answers" '[[ "${status}" == 200 ]]'
+stop_last
+alt_server "${PROJECT}" PATH="${FAKEGIT}/config-fails:${PATH}"
+call "${P_BAD}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/blocked.py")")"
+check "(C17) config-fails: git that can't list the configuration refuses writes" '[[ "${status}" == 503 && "${body}" == *"its git configuration can'"'"'t be read (git exited 1"* && ! -e "${PROJECT}/src/blocked.py" ]]'
+stop_last
+
+echo "== (C16) another git repository in the project: writes and commands refused, reads still answered =="
+# expect_unusable LABEL WANT: a write and a command answer 503 ENOPROJECT naming WANT; read, mime and access-for-reading
+# still answer.
+expect_unusable() {
+  local label="$1" want="$2"
+  call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/blocked.py")")"
+  check "${label}: a write answers 503 ENOPROJECT, naming it" '[[ "${status}" == 503 && "${body}" == *"\"code\":\"ENOPROJECT\""* && "${body}" == *"${want}"* && ! -e "${PROJECT}/src/blocked.py" ]]'
+  call "${P_PROJECT}" /v1/exec "$(printf '{"command":"touch ran-here","cwd":%s}' "$(jstr "${PROJECT}")")"
+  check "${label}: a command answers 503 and doesn't run" '[[ "${status}" == 503 && "${body}" == *"${want}"* && ! -e "${PROJECT}/ran-here" ]]'
+  call "${P_PROJECT}" /v1/read "$(printf '{"path":%s}' "$(jstr "${PROJECT}/src/main.py")")"
+  check "${label}: a read still answers" '[[ "${status}" == 200 && "${body}" == *"print("* ]]'
+  call "${P_PROJECT}" /v1/mime "$(printf '{"path":%s}' "$(jstr "${PROJECT}/src/main.py")")"
+  check "${label}: mime and access-for-reading still answer" '[[ "${status}" == 200 ]] && call "${P_PROJECT}" /v1/access "$(printf "{\"path\":%s}" "$(jstr "${PROJECT}/src/main.py")")" && [[ "${status}" == 204 ]]'
+}
+NESTED="which a project folder doesn't support yet: git run on the host in the folder could run code the agent put in it"
+nested() { expect_unusable "(C16) $1" "the project holds another git repository ($2), ${NESTED}"; }
+mkdir -p "${PROJECT}/lib/.git"; nested nested-dir lib/.git; rm -rf "${PROJECT}/lib"
+mkdir -p "${PROJECT}/vendor/x"; printf 'gitdir: ../../y\n' >"${PROJECT}/vendor/x/.git"; nested nested-file vendor/x/.git; rm -rf "${PROJECT}/vendor"
+mkdir -p "${PROJECT}/a"; ln -s /nonexistent "${PROJECT}/a/.git"; nested nested-link a/.git; rm -rf "${PROJECT}/a"
+mkdir -p "${PROJECT}/tools/.GIT"; nested nested-upper tools/.GIT; rm -rf "${PROJECT}/tools"
+mkdir -p "${PROJECT}/a/b/c/d/.Git"; nested nested-deep a/b/c/d/.Git; rm -rf "${PROJECT}/a"
+ZWNJ="$(printf '\342\200\214')"
+mkdir -p "${PROJECT}/m/.gi${ZWNJ}t"; nested nested-ignorable "m/.gi${ZWNJ}t"; rm -rf "${PROJECT}/m"
+if [[ "$(id -u)" != 0 ]]; then
+  mkdir -p "${PROJECT}/private"; chmod 000 "${PROJECT}/private"
+  expect_unusable "(C16) nested-unreadable" "the project can't be checked for other git repositories inside it (${PROJECT}/private can't be read (EACCES))"
+  chmod 755 "${PROJECT}/private"; rmdir "${PROJECT}/private"
+fi
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C16) the other repositories gone: writes work again" '[[ "${status}" == 204 ]]'
+rm -f "${PROJECT}/src/after.py"
+
+echo "== (C17) a git setting that runs or reads something in the folder =="
+CONFIGURED="which a project folder doesn't support: the agent could put code there that git run on the host would run"
+# setting LABEL WANT KEY VALUE: with KEY = VALUE in .git/config, writes and commands are refused naming WANT; then unset.
+setting() {
+  gw config "$3" "$4"
+  expect_unusable "(C17) $1" "$2, ${CONFIGURED}"
+  gw config --unset "$3"
+}
+setting hookspath "git runs its hooks from the folder (core.hookspath = .githooks)" core.hooksPath .githooks
+setting husky "git runs its hooks from the folder (core.hookspath = .husky/_)" core.hooksPath .husky/_
+setting hookspath-abs "git runs its hooks from the folder (core.hookspath = ${PROJECT}/tools/hooks)" core.hooksPath "${PROJECT}/tools/hooks"
+setting hookspath-host "git runs its hooks from the folder (core.hookspath = ${HOST_PROJECT}/.githooks)" core.hooksPath "${HOST_PROJECT}/.githooks"
+setting hookspath-tilde "git runs its hooks from the folder (core.hookspath = ~/game/.githooks)" core.hooksPath "~/game/.githooks"
+ln -s "${PROJECT}" "${OUTSIDE}/plink"
+setting hookspath-link "git runs its hooks from the folder (core.hookspath = ${OUTSIDE}/plink/hooks)" core.hooksPath "${OUTSIDE}/plink/hooks"
+rm -f "${OUTSIDE}/plink"
+setting include "git reads configuration from the folder (include.path = ../shared.gitconfig)" include.path ../shared.gitconfig
+setting includeif "git reads configuration from the folder (includeif.gitdir:/elsewhere/.path = ${PROJECT}/team.gitconfig)" "includeIf.gitdir:/elsewhere/.path" "${PROJECT}/team.gitconfig"
+setting fsmonitor "git runs a command from the folder (core.fsmonitor = ./tools/fsmon.sh)" core.fsmonitor ./tools/fsmon.sh
+setting sshcommand "git runs a command from the folder (core.sshcommand = ssh -F tools/ssh_config)" core.sshCommand "ssh -F tools/ssh_config"
+setting diff-external "git runs a command from the folder (diff.external = tools/diff.sh)" diff.external tools/diff.sh
+setting filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js)" filter.x.smudge "node tools/smudge.js"
+setting merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B)" merge.x.driver "tools/merge.sh %O %A %B"
+# Settings that point elsewhere, or name no file: the folder stays usable.
+gw config core.hooksPath /usr/share/git-core/hooks
+gw config core.fsmonitor true
+gw config core.sshCommand "ssh -i ~/.ssh/id_ed25519"
+gw config filter.lfs.clean "git-lfs clean -- %f"
+gw config include.path "~/.gitconfig-extra"
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C17) outside: settings that point outside the folder leave it usable" '[[ "${status}" == 204 ]]'
+rm -f "${PROJECT}/src/after.py"
+for key in core.hooksPath core.fsmonitor core.sshCommand filter.lfs.clean include.path; do gw config --unset "${key}"; done
+
+echo "== (C18) a command already running when another repository appears is stopped =="
+long_start="$(date +%s)"
+curl -s -o "${TMP_DIR}/long-body" -H "authorization: Bearer ${TOKEN}" -H 'content-type: application/json' --data-binary "$(printf '{"command":"sleep 12; echo finished","cwd":%s}' "$(jstr "${PROJECT}")")" "http://127.0.0.1:${P_PROJECT}/v1/exec" &
+long_pid=$!
+sleep 1
+mkdir -p "${PROJECT}/later/.git"
+wait "${long_pid}" || true
+long_took=$(( $(date +%s) - long_start ))
+long_body="$(cat "${TMP_DIR}/long-body" 2>/dev/null || true)"
+check "(C18) a running command is stopped within seconds, naming the repository that appeared" '[[ "${long_body}" == *"\"error\":\"the command was stopped: the project folder isn'"'"'t usable as it is (the project holds another git repository (later/.git)"* && "$(decode <<<"${long_body}")" != *"finished"* && "${long_took}" -lt 8 ]]'
+rm -rf "${PROJECT}/later"
+call "${P_PROJECT}" /v1/exec "$(printf '{"command":"echo again","cwd":%s}' "$(jstr "${PROJECT}")")"
+check "(C18) with it gone, commands run again" '[[ "${status}" == 200 && "${body}" == *"\"exit\":0"* ]]'
 
 echo "== (C11) no project: nothing confined, /workspace/project reserved =="
 WS2="${TMP_DIR}/workspace2"; mkdir -p "${WS2}"
