@@ -24,6 +24,11 @@ export SOME_PROVIDER_API_KEY="ENV-KEY-VALUE-3308"
 export MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY="ENV-KEY-VALUE-3309"
 # A copy of the admin credential under an allowed-looking name: refused by its value.
 export COPIED_ADMIN_API_KEY="${ADMIN_SMOKE_ADMIN_TOKEN:-admin-smoke-admin-token}"
+# The same copy in a local provider's own variable (lmstudio), which registration takes: refused by its value.
+export MINDSTONE_LOCAL_LMSTUDIO_API_KEY="${COPIED_ADMIN_API_KEY}"
+# One of Ollama Cloud's two variables; OLLAMA_API_KEY, the other, names the gateway password below (unset).
+export MINDSTONE_OLLAMA_CLOUD_API_KEY="ENV-KEY-VALUE-3310"
+unset OLLAMA_API_KEY
 # Pi's agent dir (models.json) stays inside this run, whatever the caller's environment says.
 export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
 export ADMIN_SMOKE_TOKEN="admin-smoke-service-token"
@@ -45,7 +50,7 @@ c = json.loads(p.read_text())
 mode = os.environ["AUTH_MODE"]
 gw = c.setdefault("gateway", {})
 # tokenEnv wins; tokenFile is listed so the secrets endpoint must treat it as a host credential.
-gw["auth"] = {"mode": "none"} if mode == "none" else {"mode": "token", "tokenEnv": "ADMIN_SMOKE_TOKEN", "tokenFile": "secrets/gateway-token", "passwordEnv": "SMOKE_UNSET_PASSWORD_API_KEY"}
+gw["auth"] = {"mode": "none"} if mode == "none" else {"mode": "token", "tokenEnv": "ADMIN_SMOKE_TOKEN", "tokenFile": "secrets/gateway-token", "passwordEnv": "OLLAMA_API_KEY"}
 if os.environ["ADMIN_TOKEN_MODE"] == "env":
     gw["admin"] = {"tokenEnv": "ADMIN_SMOKE_ADMIN_TOKEN"}
 elif os.environ["ADMIN_TOKEN_MODE"] == "same":
@@ -713,13 +718,16 @@ expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL
 # A local provider's key comes only from a stored secret or its own variable (MINDSTONE_LOCAL_<ID>_API_KEY).
 expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"]}')" 400 "another variable as a local provider's key"
 grep -q 'MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY' "${BODY}" || { echo "the refusal should name the local provider's own variable: $(cat "${BODY}")" >&2; exit 1; }
-# What can be a key (Ollama Cloud, whose address is fixed; models given, so nothing is listed): only *_API_KEY
-# variables, never the gateway's own credentials (by name or by value), never a connector's token.
+# Ollama Cloud's key comes only from a stored secret, OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY.
+expect "$(post /admin/providers/ollama-cloud '{"env":"SOME_PROVIDER_API_KEY","models":["m0"]}')" 400 "another variable as Ollama Cloud's key"
+grep -q 'OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY' "${BODY}" || { echo "the refusal should name Ollama Cloud's variables: $(cat "${BODY}")" >&2; exit 1; }
+# What can be a key (models given, so nothing is listed): only *_API_KEY variables, never the gateway's own
+# credentials (by name or by value), never a connector's token.
 expect "$(post /admin/providers/ollama-cloud '{"env":"HOME","models":["m0"]}')" 400 "an arbitrary variable as a provider key"
 expect "$(post /admin/providers/ollama-cloud '{"env":"MINDSTONE_AGENT_GATEWAY_TOKEN","models":["m0"]}')" 400 "the default gateway token variable as a provider key"
-expect "$(post /admin/providers/ollama-cloud '{"env":"COPIED_ADMIN_API_KEY","models":["m0"]}')" 422 "a variable holding the admin credential"
+expect "$(post /admin/providers/lmstudio '{"env":"MINDSTONE_LOCAL_LMSTUDIO_API_KEY","models":["m0"]}')" 422 "a variable holding the admin credential"
 # A gateway credential variable named like an API key, and unset (so only the name can catch it).
-expect "$(post /admin/providers/ollama-cloud '{"env":"SMOKE_UNSET_PASSWORD_API_KEY","models":["m0"]}')" 422 "a gateway credential variable named like an API key"
+expect "$(post /admin/providers/ollama-cloud '{"env":"OLLAMA_API_KEY","models":["m0"]}')" 422 "a gateway credential variable named like an API key"
 expect "$(post /admin/secrets/copied.key '{"value":"'"${ADMIN_SMOKE_TOKEN}"'"}')" 200 "storing a copy of the service token"
 expect "$(post /admin/providers/openai-compatible '{"secret":"copied.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding the service token"
 # So is a copy of what the gateway's token file holds, though the token in use comes from the environment.
@@ -728,8 +736,8 @@ printf 'HOST-FILE-TOKEN-80\n' > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token
 expect "$(post /admin/secrets/copiedfile80.key '{"value":"HOST-FILE-TOKEN-80"}')" 200 "storing a copy of the gateway token file's content"
 expect "$(post /admin/providers/openai-compatible '{"secret":"copiedfile80.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding what the gateway's token file holds"
 # The same for a variable whose value is what that file holds.
-printf '%s\n' "${SOME_PROVIDER_API_KEY}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
-expect "$(post /admin/providers/ollama-cloud '{"env":"SOME_PROVIDER_API_KEY","models":["m0"]}')" 422 "a variable holding what the gateway's token file holds"
+printf '%s\n' "${MINDSTONE_OLLAMA_CLOUD_API_KEY}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
+expect "$(post /admin/providers/ollama-cloud '{"env":"MINDSTONE_OLLAMA_CLOUD_API_KEY","models":["m0"]}')" 422 "a variable holding what the gateway's token file holds"
 if [[ -n "${HOST_FILE_WAS}" ]]; then printf '%s\n' "${HOST_FILE_WAS}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; else rm -f "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; fi
 # A body that is not JSON is refused without quoting any of it back.
 expect "$(post /admin/providers/openai-compatible 'BODY-ECHO-SENTINEL-80 not json')" 400 "a body that is not JSON"
