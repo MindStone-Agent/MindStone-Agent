@@ -30,7 +30,9 @@ import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/inde
 import { subscriptionSignInOffered } from "../provider/subscription-sign-in.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  OLLAMA_CLOUD_KEY_ENV_NAMES,
   literalConfigValue,
+  providerKeyRule,
   readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
@@ -823,10 +825,19 @@ async function setupOllamaCloudProvider(params: CustomProviderSetupParams): Prom
   let apiKey: string | undefined;
   let probeApiKey: string | undefined;
   if (keyChoice === "env") {
+    // Ollama Cloud's key is read only from OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY: any other name would
+    // be refused when the key is used.
+    const keyEnvProblem = (name: string) => (OLLAMA_CLOUD_KEY_ENV_NAMES.includes(name) ? undefined : `${providerKeyRule(preset.providerId)}`);
     const envVar = trimOrUndefined(await prompter.text({
       message: "API key environment variable",
       initialValue: "OLLAMA_API_KEY",
+      validate: (value) => (value.trim() ? keyEnvProblem(value.trim()) : undefined),
     })) ?? "OLLAMA_API_KEY";
+    const envProblem = keyEnvProblem(envVar);
+    if (envProblem) {
+      await prompter.note(`${envProblem}. Rerun this setup and choose one of those variables, or paste the key.`, "Variable not used");
+      return undefined;
+    }
     apiKey = `$${envVar}`;
     probeApiKey = process.env[envVar];
     if (!probeApiKey) {

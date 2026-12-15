@@ -502,10 +502,10 @@ import {
   ollamaChatModelIds,
   probeOpenAiCompatibleModels,
   probeProviderModels,
-  isLocalProviderId,
-  localProviderKeyEnvName,
-  localProviderKeyFix,
-  localProviderKeyRule,
+  providerKeyEnvNames,
+  providerKeyFix,
+  providerKeyRule,
+  providerProbeKeyValue,
   readIsolatedModelsConfig,
   upsertIsolatedProvider,
   buildMindStoneSkillDraft,
@@ -7486,7 +7486,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       apiKey = `$${parsed.env}`;
-      // The probe reads the variable itself, once the variable has passed the local provider rule.
+      // The probe reads the variable itself, once the variable has passed the provider's rule.
       probeKey = { env: parsed.env };
       keySource = `env:${parsed.env}`;
     } else if (preset.placeholderApiKey) {
@@ -7511,7 +7511,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let visionModels = new Set<string>();
     let textOnlyModels = new Set<string>();
     if (!models) {
-      // A local provider's key is read and sent only from a source the local provider rule allows (probeProviderModels).
+      // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
       const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), timeoutMs: 5_000 });
       if (!probe.ok) {
         // The key was sent to the URL, so the attempt is audited too.
@@ -7524,7 +7524,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
       // that answers 401 or 403 is asked once more, with the key that just listed the models.
       if (presetId === "ollama" || presetId === "ollama-cloud") {
-        const cloudKey = presetId === "ollama-cloud" && probeKey ? ("secret" in probeKey ? probeKey.secret : process.env[probeKey.env]) : undefined;
+        // Read through the same guard as the listing: a variable Ollama Cloud's rule refuses is never read.
+        const cloudRead = presetId === "ollama-cloud" ? providerProbeKeyValue(preset.providerId, probeKey) : undefined;
+        const cloudKey = cloudRead && "apiKey" in cloudRead ? cloudRead.apiKey : undefined;
         const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
         models = chat.ids;
         notChatModels = chat.dropped;
@@ -8703,9 +8705,11 @@ function parseProviderRegistration(
   if (body.secret !== undefined && (typeof body.secret !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.secret) || body.secret.includes(".."))) {
     return { error: "secret must be the name of a stored secret" };
   }
-  // A local provider's key comes only from a stored secret or its own variable, MINDSTONE_LOCAL_<ID>_API_KEY.
-  if (body.env !== undefined && isLocalProviderId(providerId) && body.env !== localProviderKeyEnvName(providerId)) {
-    return { error: `env must be ${localProviderKeyEnvName(providerId)}: ${localProviderKeyRule(providerId)}; ${localProviderKeyFix(providerId)}` };
+  // A local provider's key comes only from a stored secret or its own variable, MINDSTONE_LOCAL_<ID>_API_KEY;
+  // Ollama Cloud's only from a stored secret, OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY.
+  const keyEnvNames = providerKeyEnvNames(providerId);
+  if (body.env !== undefined && keyEnvNames && !keyEnvNames.includes(body.env as string)) {
+    return { error: `env must be ${keyEnvNames.join(" or ")}: ${providerKeyRule(providerId)}; ${providerKeyFix(providerId)}` };
   }
   // Only variables named for an API key: a provider key must not be any
   // variable of the gateway process (HOME, a connector's token, …).

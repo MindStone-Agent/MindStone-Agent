@@ -6,9 +6,11 @@
  * start, the values core's key-sources.ts describes are refused: by their form,
  * or for naming a gateway credential (by the variable's name, or by what it holds).
  *
- * Local providers (ollama, lmstudio, local-openai), with or without the flag: a
- * key or header value that runs a command, or reads any variable other than the
- * provider's own MINDSTONE_LOCAL_<ID>_API_KEY, is refused (localKeySourceRefusal).
+ * Providers whose key sources are pinned, with or without the flag: a local
+ * provider (ollama, lmstudio, local-openai), whose own variable is
+ * MINDSTONE_LOCAL_<ID>_API_KEY, and Ollama Cloud (OLLAMA_API_KEY or
+ * MINDSTONE_OLLAMA_CLOUD_API_KEY). A key or header value of one that runs a
+ * command, or reads any other variable, is refused (pinnedKeySourceRefusal).
  * Pi names the provider for every value it resolves, so this one policy is where
  * every local provider request takes its key from.
  *
@@ -24,10 +26,10 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  findLocalKeySourceRefusals,
+  findPinnedKeySourceRefusals,
   findRefusedKeySources,
-  isLocalKeySourceRefused,
-  localKeySourceMessage,
+  isPinnedKeySourceRefused,
+  pinnedKeySourceMessage,
   loadMindStoneConfig,
   loadMindStoneConfigKeepingLast,
   providerKeySourcesAllowed,
@@ -84,7 +86,7 @@ function namedProvider(context: ConfigValueContext): string | undefined {
 }
 
 /**
- * The gateway's policy. A local provider's value is refused by the local provider rule whatever the flag says;
+ * The gateway's policy. A pinned provider's value (a local provider's, Ollama Cloud's) is refused by its rule whatever the flag says;
  * a value no provider is named for is refused (fail-closed); otherwise everything is allowed when the host
  * operator set the flag at start.
  */
@@ -92,7 +94,7 @@ export const providerKeySourcePolicy: PiConfigValuePolicy = {
   allows(source, context) {
     const providerId = namedProvider(context);
     if (providerId === undefined) return false;
-    if (isLocalKeySourceRefused(providerId, source)) return false;
+    if (isPinnedKeySourceRefused(providerId, source)) return false;
     if (providerKeySourcesAllowed()) return true;
     if (source.kind === "bang") return false;
     const { config, configPath } = currentConfig();
@@ -101,8 +103,8 @@ export const providerKeySourcePolicy: PiConfigValuePolicy = {
   },
   refusal(description, source, context) {
     const providerId = namedProvider(context);
-    const message = providerId !== undefined && isLocalKeySourceRefused(providerId, source)
-      ? localKeySourceMessage(description, providerId, source)
+    const message = providerId !== undefined && isPinnedKeySourceRefused(providerId, source)
+      ? pinnedKeySourceMessage(description, providerId, source)
       : refusedKeySourceMessage(description, source);
     if (!loggedRefusals.has(message)) {
       loggedRefusals.add(message);
@@ -126,22 +128,22 @@ function refusedSources(agentDir: string, providerId?: string) {
  * Why a provider in this Pi agent directory is refused, in the resolver's
  * words, or undefined when it isn't. Any refused key or header value of the
  * provider refuses it, a model's own header included, for every model of it.
- * A local provider's value that the local provider rule refuses comes first,
+ * A pinned provider's value that its rule refuses comes first,
  * with or without the flag. The model is accepted for the callers'
  * convenience; it doesn't narrow this.
  */
 export function providerKeySourceRefusal(agentDir: string, providerId: string, _modelId?: string): string | undefined {
-  const local = findLocalKeySourceRefusals([agentDir], { providerId })[0];
-  if (local) return localKeySourceMessage(refusedKeySourceDescription(local), local.providerId, local.source);
+  const local = findPinnedKeySourceRefusals([agentDir], { providerId })[0];
+  if (local) return pinnedKeySourceMessage(refusedKeySourceDescription(local), local.providerId, local.source);
   const refused = refusedSources(agentDir, providerId)[0];
   if (!refused) return undefined;
   const reason = refused.reason.kind === "bang" ? { kind: "bang" as const } : { kind: "env" as const, name: refused.reason.name };
   return refusedKeySourceMessage(refusedKeySourceDescription(refused), reason);
 }
 
-/** The providers in this Pi agent directory refused for their key sources: by the local provider rule, and (without the flag) the others. */
+/** The providers in this Pi agent directory refused for their key sources: by a pinned provider's rule, and (without the flag) the others. */
 export function refusedKeySourceProviders(agentDir: string): Set<string> {
-  return new Set([...findLocalKeySourceRefusals([agentDir]), ...refusedSources(agentDir)].map((source) => source.providerId));
+  return new Set([...findPinnedKeySourceRefusals([agentDir]), ...refusedSources(agentDir)].map((source) => source.providerId));
 }
 
 /** What a Pi base without the policy hook means: every model call fails until it is rebuilt. */

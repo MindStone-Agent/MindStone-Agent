@@ -133,14 +133,38 @@ export function localProviderKeyEnvName(providerId: string): string {
   return `MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`;
 }
 
-/** Where a local provider's key may come from, for a message. */
-export function localProviderKeyRule(providerId: string): string {
-  return `a local provider's key comes only from a key entered in setup or the Console (stored as a secret) or the variable ${localProviderKeyEnvName(providerId)}`;
+/**
+ * The variables Ollama Cloud's key may be read from: OLLAMA_API_KEY, or MINDSTONE_OLLAMA_CLOUD_API_KEY. A host
+ * key meant for one provider is never sent to another.
+ */
+export const OLLAMA_CLOUD_KEY_ENV_NAMES: readonly string[] = Object.freeze(["OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]);
+
+/**
+ * The only environment variables a provider's key or header value may read, for the providers whose key
+ * sources are pinned, or undefined for any other provider. A local provider (isLocalProviderId): its own
+ * localProviderKeyEnvName. Ollama Cloud: OLLAMA_CLOUD_KEY_ENV_NAMES. A pinned provider's key otherwise comes
+ * only from a key entered in setup or the Console, stored as a secret (a literal).
+ */
+export function providerKeyEnvNames(providerId: string): readonly string[] | undefined {
+  if (isLocalProviderId(providerId)) return [localProviderKeyEnvName(providerId)];
+  if (providerId === LOCAL_PROVIDER_PRESETS["ollama-cloud"].providerId) return OLLAMA_CLOUD_KEY_ENV_NAMES;
+  return undefined;
 }
 
-/** The one-line fix for a local provider's key that comes from anywhere else. */
-export function localProviderKeyFix(providerId: string): string {
-  return `enter the key again, or rename the variable to ${localProviderKeyEnvName(providerId)}`;
+function keyEnvNamesText(providerId: string): string {
+  return (providerKeyEnvNames(providerId) ?? []).join(" or ");
+}
+
+/** Where a pinned provider's key may come from (providerKeyEnvNames), for a message. */
+export function providerKeyRule(providerId: string): string {
+  const who = isLocalProviderId(providerId) ? "a local provider's key" : "Ollama Cloud's key";
+  const names = providerKeyEnvNames(providerId) ?? [];
+  return `${who} comes only from a key entered in setup or the Console (stored as a secret) or the variable${names.length > 1 ? "s" : ""} ${keyEnvNamesText(providerId)}`;
+}
+
+/** The one-line fix for a pinned provider's key that comes from anywhere else. */
+export function providerKeyFix(providerId: string): string {
+  return `enter the key again, or rename the variable to ${keyEnvNamesText(providerId)}`;
 }
 
 /**
@@ -574,11 +598,11 @@ export type ProviderProbeKey = { secret: string } | { env: string };
 
 /**
  * A provider's model listing at registration (probeOpenAiCompatibleModels).
- * For a local provider (isLocalProviderId), a key from a variable is read and
- * sent only when the variable is the provider's own (localProviderKeyEnvName):
- * from any other variable nothing is read or sent, and the address isn't asked
- * at all (`refused`). A stored secret's value is sent as it is. Any other
- * provider (Ollama Cloud) is asked with the key as given.
+ * For a provider whose key sources are pinned (providerKeyEnvNames: a local
+ * provider, Ollama Cloud), a key from a variable is read and sent only when the
+ * variable is one of its own: from any other variable nothing is read or sent,
+ * and the address isn't asked at all (`refused`). A stored secret's value is
+ * sent as it is. Any other provider is asked with the key as given.
  */
 export async function probeProviderModels(params: {
   providerId: string;
@@ -587,22 +611,25 @@ export async function probeProviderModels(params: {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
 }): Promise<ProbeModelsResult & { refused?: true }> {
-  const env = params.env ?? process.env;
-  let apiKey: string | undefined;
-  if (params.key && "env" in params.key) {
-    if (isLocalProviderId(params.providerId) && params.key.env !== localProviderKeyEnvName(params.providerId)) {
-      return {
-        ok: false,
-        baseUrl: normalizeBaseUrl(params.baseUrl),
-        error: `the key can't come from ${params.key.env}: ${localProviderKeyRule(params.providerId)}`,
-        refused: true,
-      };
-    }
-    apiKey = env[params.key.env];
-  } else if (params.key) {
-    apiKey = params.key.secret;
+  const key = providerProbeKeyValue(params.providerId, params.key, params.env);
+  if ("refused" in key) {
+    return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: key.refused, refused: true };
   }
-  return probeOpenAiCompatibleModels({ baseUrl: params.baseUrl, apiKey, ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}) });
+  return probeOpenAiCompatibleModels({ baseUrl: params.baseUrl, apiKey: key.apiKey, ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}) });
+}
+
+/**
+ * The key a registration sends (the listing, and Ollama Cloud's keyed retry), read only from a source the
+ * provider allows: a stored secret's value as it is; a variable only when providerKeyEnvNames allows it for a
+ * provider whose key sources are pinned, else `refused` (with the rule) and nothing is read.
+ */
+export function providerProbeKeyValue(providerId: string, key: ProviderProbeKey | undefined, env: NodeJS.ProcessEnv = process.env): { apiKey?: string } | { refused: string } {
+  if (!key) return {};
+  if ("secret" in key) return { apiKey: key.secret };
+  const allowed = providerKeyEnvNames(providerId);
+  if (allowed && !allowed.includes(key.env)) return { refused: `the key can't come from that variable: ${providerKeyRule(providerId)}` };
+  const value = env[key.env];
+  return value === undefined ? {} : { apiKey: value };
 }
 
 export type IsolatedProviderStatus = {
