@@ -25,7 +25,8 @@ Merged to main in December 2026; each item is on main now. The agent's new tools
 - **A plan for longer requests.** On work of three or more steps, the agent writes a short plan first, keeps it current, and marks each step done before it says the work is done. The Console shows the plan above the message box, where you can collapse it or clear it; **Plans for longer requests** on the MindStone settings page turns it off. See [docs/operations/TODO_TOOL.md](docs/operations/TODO_TOOL.md).
 - **It checks before it claims, and QA comes installed.** When the agent has tools that do work or can check it, it checks before saying something is done, fixed or true, and says what it checked. A new install comes with the built-in `qa` skill installed, once: if you uninstall it, it stays uninstalled.
 - **It searches your knowledge bases on purpose.** With `kb_search`, the agent can look something up in the knowledge bases its persona uses, beyond what automatic recall brought in. See [docs/operations/KNOWLEDGEBASES.md](docs/operations/KNOWLEDGEBASES.md).
-- **Skills load when a request needs them.** The prompt lists each installed skill in one line, and the agent loads a skill's full instructions (`skill_load`) when a request matches it. More skills fit in the prompt: `qa` now takes about 520 characters of it instead of about 9,300. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
+- **Only QA is on by default.** The other built-in skills come installed and Off. The agent is told which skills are Off and how each is turned on (unless an Admin sets `skills.listAvailable` to `false`), so when a request needs one it can name it, say what it would do, and say how to turn it on: an Admin turns it on with **Turn on** on the Console's Skills page (it needs advanced settings), or a persona that lists it brings it on while that persona answers. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
+- **Skills load when a request needs them.** The prompt lists each skill that is on in one line, and the agent loads a skill's full instructions (`skill_load`) when a request matches it. More skills fit in the prompt: `qa` now takes about 520 characters of it instead of about 9,300. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
 - **It checks what a helper agent reports.** When the agent delegates work, it treats the reply's "done", "fixed" or "tested" as the helper's claim: it checks it before telling you, or says it's unchecked. Delegation is off on a fresh install; [docs/operations/DELEGATION.md](docs/operations/DELEGATION.md) says how to turn it on.
 - **It saves what you tell it to keep.** Tell the agent a fact about yourself, a preference, a correction or a standing rule, and it saves it to memory in the same turn and says so; a rule for this conversation only goes in the conversation's working note. Undo a save on the Memory page. It doesn't save the context you give to get a task done, such as who a draft is for or a deadline.
 - **It learns which memories are worth recalling.** Every memory carries the fields recall ranks it by: how often it was used, whether it prevented a mistake, when it was last used, and the owner's settings (important, long-lasting, how fast it fades). Until now nothing wrote the first three, so those boosts were always zero. The agent now writes them itself: opening a memory counts as a use, and its `memory_feedback` tool records that a memory helped or prevented a mistake. That is the agent's judgment. It never asks you whether a memory helped. A use counts at most once per memory per conversation per day, and every change is logged. Automatic recall then ranks with them. An automatic check by a decision model is available and off by default. The Console's Memory page shows each learned memory's use, and the owner can mark their own memories important or long-lasting through the admin API. See the Experiential weighting entry in [CHANGELOG.md](CHANGELOG.md).
@@ -93,7 +94,7 @@ whole-suite number.
 **In the Console, proven by the fresh-install journey on main (December 2026).** The journey (`e2e/mindstone-journey` in the Console repo) installs the whole stack from scratch and drives it through the browser only. As of 2026-12-05 it passes on main:
 - one-command install; guided setup in the browser (provider, model, persona, memory with a live embedding test, optional connector, About you); every setup choice can be changed later in MindStone settings;
 - MindStone settings opens on an **Overview** (where setup stands, your choices, what the agent knows about you); configuration, secrets and restart sit under **Advanced**, behind a one-hour advanced-settings permission;
-- **Skills page:** view, edit, install, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals**;
+- **Skills page:** view, edit, install, turn on, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals**;
 - personas built in the Console or by the agent, approved in the Console;
 - **automatic recall on by default**, across chats; regular users never see the owner's memory or documents.
 
@@ -406,6 +407,7 @@ Ollama Cloud plans limit how many requests run at once (one on the free plan whe
 #### A5. Update, restart, stop and uninstall
 
 - **Update:** run the step A1 command again, with the same `--dir` if you used one (`--admin-email` isn't needed again). It keeps the refs and ports saved in `.env`, rebuilds both images, and never regenerates a secret or touches your data. To move to other versions, pass `--ref` and `--console-ref`. The installer pins each ref to the commit it installs: an install made from a release stays at that release, and one made from a branch (`main`) moves to its newest commit when you run it again (until an update from the Console pins it to a release).
+- **Skills after updating from 0.3.11-beta or earlier** (#462): skills that were on stay on, and the built-ins an update adds come in Off (usually only `integration-builder`, the one built-in earlier releases never installed; SKILLS.md has the exceptions). When built-ins other than QA were on before, the Console's Skills page then shows a note listing them, to keep them or to turn off the ones the Admin checks. The note pre-checks the skills it found unused: not loaded, installed or turned on in the last 30 days, and not listed by a workflow or by a persona that can answer. None are pre-checked while usage is unknown, which includes the first 30 days of records. Nothing is turned off until the Admin confirms, and after the Admin keeps them or turns some off, the note doesn't show again. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
 - **Update from the Console:** with the host updater (on by default), an Admin can install a newer release from MindStone settings > Updates ([docs/operations/UPDATES.md](docs/operations/UPDATES.md)). On an install made with an installer from 0.3.5-beta or earlier, the **Update to** button is refused ("`.env` pins no commit"), and the host updater can't fix itself. Run the install command for the newest release once, with `--with-updater` and your `--dir` if you used one; the Updates card shows the release and its Console version:
 
   ```bash
@@ -607,6 +609,8 @@ If they differ, the gateway runs, but the CLI's health checks report it as down.
 #### B4. Update later
 
 Re-run the install command from step B1, with the same options if you used any (`--dir`, `--no-link`). It pulls the latest `main`, rebuilds, and keeps your `.runtime/` data; an existing `config.json` is left exactly as it is. Then restart the gateway (`mindstone gateway restart`, or reinstall the service).
+
+An update from 0.3.11-beta or earlier keeps every skill that was on; step A5 says what it adds and what the Skills page's note offers.
 
 With `multiUser.enabled` on: Users' agents need a Console that signs requests; update the Console first. With Users' agents on and no Console key configured, the gateway refuses every Console request that names a user (step B5.7 sets the key up).
 
@@ -1145,16 +1149,16 @@ A base persona is picked during onboarding (`mindstone onboard`, or the Console'
 
 Their boundaries: the security persona plans and supports only testing the owner is authorized to do and gives no harmful operational guidance; the GRC persona's work is not legal advice and not a certification or audit opinion.
 
-Both also ship as persona overlays in `packages/mindstone-core/assets/personas/` (`security-assessment-analyst/`, `grc-compliance-analyst/`): `PERSONA.md`, `metadata.json`, `safety.md` with the boundaries above, and `skills.json` listing the persona's skills plus `qa`. Like the other built-in personas, the gateway adds each to the install's personas folder once, inactive, with the built-in skills its `skills.json` lists (`persona/defaults.ts`).
+Both also ship as persona overlays in `packages/mindstone-core/assets/personas/` (`security-assessment-analyst/`, `grc-compliance-analyst/`): `PERSONA.md`, `metadata.json`, `safety.md` with the boundaries above, and `skills.json` listing the persona's skills plus `qa`. Like the other built-in personas, the gateway adds each to the install's personas folder once, inactive (`persona/defaults.ts`). Its skills are installed off by default and come on while the persona answers (#462).
 
-Those skills are installed when the gateway adds the persona, unless an admin removed one before. Otherwise (`DEFAULT_SKILL_IDS` is `["qa"]`) an admin installs a built-in skill from the Console's Skills page (installing needs advanced settings turned on) or:
+On a new install these skills are already installed, Off, like every built-in but `qa`; a built-in an Admin removed is not installed again. An Admin turns one on with **Turn on** on the Console's Skills page (it needs advanced settings), and a persona that lists it brings it on while that persona answers. The CLI has no command that turns a skill on (`mindstone skill list` shows which are off). For a built-in an Admin uninstalled, the CLI installs it again, on:
 
 ```bash
 mindstone skill build --from-builtin control-mapping
 mindstone skill install control-mapping
 ```
 
-Once installed, each is a line in the skills catalog and the agent loads its text with `skill_load` when a request matches. Checked by `smoke:skill-load` (U9) and `smoke:persona-skills-mutation`; the tool-use eval set has positive and negative cases for each skill.
+Once on, each is a line in the skills catalog and the agent loads its text with `skill_load` when a request matches. Checked by `smoke:skill-load` (U9) and `smoke:persona-skills-mutation`; the tool-use eval set has positive and negative cases for each skill.
 
 ## Content packs
 

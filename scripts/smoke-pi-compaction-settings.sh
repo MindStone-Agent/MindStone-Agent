@@ -63,6 +63,9 @@ const c = JSON.parse(fs.readFileSync(p, "utf8"));
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/stub-model", pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 const pic = JSON.parse(process.env.PIC); if (pic !== null) c.routing.pi.compaction = pic;
+// The "Available to turn on" block (#462) lists the built-ins that are off on every turn; this smoke counts the turn
+// compaction comes after, which depends on the prompt size, so the block is off here. smoke-skill-availability.sh checks it.
+c.skills = { ...(c.skills ?? {}), listAvailable: false };
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
 const cm = JSON.parse(process.env.CM); if (cm === null) delete c.contextManagement; else c.contextManagement = cm;
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: "stub/stub-model" } };
