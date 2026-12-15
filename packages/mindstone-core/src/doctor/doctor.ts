@@ -103,7 +103,60 @@ export type MindStoneDoctorOptions = {
   holdsGatewayCredential?: (value: string) => boolean;
   /** MCP servers whose stored token holds a gateway credential (the gateway's doctor checks them with its own guards). */
   mcpStoredSecretRefusals?: string[];
+  /**
+   * What the sandbox says about the project folder (#613), from `sandboxProjectDoctorResult`, asked by the caller
+   * (the gateway's doctor and the CLI's). Without it, a project folder set in the environment is reported as not checked.
+   */
+  sandboxProjectResult?: SandboxProjectDoctorResult;
 };
+
+/** The sandbox's answer about the project folder (#613): POST /v1/project on its exec server. Container paths only. */
+export type SandboxProjectDoctorResult =
+  | { ok: true; project: string | null; mounted: boolean; gitReadOnly: boolean; uid?: number; gid?: number; problem?: string }
+  | { ok: false; error: string };
+
+/**
+ * Asks the sandbox's exec server about the project folder (#613), without throwing, within timeoutMs. Undefined when
+ * this install has no sandbox (MINDSTONE_SANDBOX_TOKEN_FILE isn't set: a native install). The sandbox is reached only
+ * on the gateway's own network, as the sandbox tools reach it.
+ */
+export async function sandboxProjectDoctorResult(env: NodeJS.ProcessEnv = process.env, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<SandboxProjectDoctorResult | undefined> {
+  const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+  if (!tokenFile) return undefined;
+  let token: string;
+  try {
+    token = readFileSync(tokenFile, "utf8").trim();
+  } catch (error) {
+    return { ok: false, error: `the sandbox's token can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  const base = (env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080").replace(/\/$/, "");
+  try {
+    const { createStackFetch } = await import("../security/stack-address.js");
+    const doFetch = options.fetchImpl ?? createStackFetch({ label: "sandbox", log: () => {} });
+    const response = await doFetch(`${base}/v1/project`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "{}",
+      redirect: "error",
+      signal: AbortSignal.timeout(options.timeoutMs ?? 3000),
+    });
+    if (response.status === 404) return { ok: false, error: "the sandbox's exec server is older than project folders (no /v1/project)" };
+    if (!response.ok) return { ok: false, error: `the sandbox answered HTTP ${response.status}` };
+    const body = (await response.json()) as Record<string, unknown>;
+    if (body.project !== null && typeof body.project !== "string") return { ok: false, error: "the sandbox's answer isn't one this doctor reads" };
+    return {
+      ok: true,
+      project: body.project as string | null,
+      mounted: body.mounted === true,
+      gitReadOnly: body.gitReadOnly === true,
+      ...(typeof body.uid === "number" ? { uid: body.uid } : {}),
+      ...(typeof body.gid === "number" ? { gid: body.gid } : {}),
+      ...(typeof body.problem === "string" ? { problem: body.problem.slice(0, 300) } : {}),
+    };
+  } catch (error) {
+    return { ok: false, error: `the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})` };
+  }
+}
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
 
@@ -746,6 +799,34 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     configuredAgentDir: env.PI_CODING_AGENT_DIR,
     inContainer: options.inContainer ?? existsSync(options.containerMarkerPath ?? "/.dockerenv"),
   });
+  // The project folder (#613) and Godot, on a stack (the sandbox's token file is set): what the installer set
+  // (MINDSTONE_PROJECT_DIR, MINDSTONE_GODOT_VERSION) against what the sandbox has mounted.
+  if (env.MINDSTONE_SANDBOX_TOKEN_FILE) {
+    const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
+    const result = options.sandboxProjectResult;
+    const manualStart = "Re-run the installer (install-stack.sh, which keeps the folder), or start the stack in its install folder with docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml up -d";
+    if (projectDir) {
+      if (!result) {
+        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but the sandbox wasn't asked whether it is mounted`, "this doctor run didn't ask the sandbox");
+      } else if (!result.ok) {
+        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can't be checked`, result.error);
+      } else if (result.project === null) {
+        check(checks, "fail", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox doesn't have it mounted: the stack was started without the installer's files, and the agent's writes there are refused`, manualStart);
+      } else if (result.problem || !result.mounted || !result.gitReadOnly) {
+        check(checks, "fail", "sandbox.project", `The project folder (${projectDir}) isn't mounted as the installer mounts it: the agent's writes and commands are refused`, result.problem ?? (!result.mounted ? "not mounted" : ".git is writable"));
+      } else {
+        const ids = result.uid !== undefined && result.gid !== undefined ? `${result.uid}:${result.gid}` : "its owner's ids";
+        check(checks, "pass", "sandbox.project", `Project folder ${projectDir} is mounted read-write at ${result.project}; .git is read-only; the sandbox runs as ${ids}`, result.project);
+        if (config?.sandbox?.enabled !== true) check(checks, "warn", "sandbox.project.tools", "A project folder is mounted, but shell tools don't run in the sandbox (sandbox.enabled is off): the agent can't use it", "An Admin turns on shell tools in the sandbox in the Console (MindStone settings)");
+      }
+    } else if (result?.ok && result.project !== null) {
+      check(checks, "warn", "sandbox.project", "The sandbox has a project folder mounted that the gateway doesn't know about (MINDSTONE_PROJECT_DIR isn't in its environment)", `${result.project}: start the stack with the installer's files and .env (re-run install-stack.sh)`);
+    } else {
+      check(checks, "info", "sandbox.project", "No project folder (install-stack.sh --project <path> sets one)", "the sandbox's working folders are in memory, per conversation");
+    }
+    const godot = (env.MINDSTONE_GODOT_VERSION || "").trim();
+    check(checks, "info", "sandbox.godot", godot ? `Godot in the sandbox: ${godot}` : "Godot isn't in the sandbox image (install-stack.sh --with-godot <version> adds it)", godot || "not installed");
+  }
   if (routingMode === "pi-session") {
     // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the
     // route must not use it. In the container image it is the stack's own directory (the image sets

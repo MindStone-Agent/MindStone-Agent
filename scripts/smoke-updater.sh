@@ -55,6 +55,11 @@ sed -i.bak "s|@DIR@|${DIR}|" "${DIR}/.env" && rm -f "${DIR}/.env.bak"
 echo "secret=gateway" > "${DIR}/gateway.env"
 echo "secret=console" > "${DIR}/console.env"
 echo "services: {}" > "${DIR}/compose.yml"
+# An install with an approved project folder (#613): its files are backed up, and the release's installer, run with
+# --dir, --ref and --console-ref only, reads the folder from .env itself.
+echo "services: {}" > "${DIR}/compose.project.yml"
+echo "services: {}" > "${DIR}/compose.project-caseless.yml"
+echo "MINDSTONE_PROJECT_DIR=/home/dev/game" >> "${DIR}/.env"
 cat > "${DIR}/updater/updater.conf" <<CONF
 COOLDOWN_MINUTES=30
 HEALTH_TIMEOUT_SECONDS=4
@@ -205,6 +210,11 @@ want "${S}/status.json" requestedBy admin1 "who asked"
 [[ "$(cat "${T}/installs.log")" == "${SHA_NEW} --dir ${DIR} --ref ${SHA_NEW} --console-ref ${SHA_CON} updater=1" ]] || { echo "the release's own installer should run with both SHAs: $(cat "${T}/installs.log")" >&2; exit 1; }
 BK="$(field "${S}/status.json" backup)"
 [[ -f "${BK}/files/gateway.env" && -f "${BK}/files/console.env" && -f "${BK}/files/.env" && -f "${BK}/files/updater_updater.conf" ]] || { echo "config and secrets should be backed up: $(ls -a "${BK}/files")" >&2; exit 1; }
+# U2 (#613): the project folder's files are in the backup.
+[[ -f "${BK}/files/compose.project.yml" && -f "${BK}/files/compose.project-caseless.yml" ]] || { echo "U2: the project folder's files should be backed up: $(ls -a "${BK}/files")" >&2; exit 1; }
+# U1 (#613): the installer got no project flag (the exact arguments are checked above), and the folder is still in .env.
+grep -q -- "--project\|--no-project" "${T}/installs.log" && { echo "U1: the updater should never pass a project flag: $(cat "${T}/installs.log")" >&2; exit 1; }
+grep -qx "MINDSTONE_PROJECT_DIR=/home/dev/game" "${DIR}/.env" || { echo "U1: the project folder should still be in .env" >&2; exit 1; }
 [[ "$(stat -f '%Lp' "${BK}" 2>/dev/null || stat -c '%a' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
 grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }

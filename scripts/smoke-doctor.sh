@@ -278,4 +278,51 @@ grep -q "isn't an Ollama provider" <<<"$line"
 grep -q "Fix: set routing.backgroundDecisionModel to a decision model on a local Ollama provider, for example ollama/tev1:latest" <<<"$line"
 set_decision ""
 
+# The project folder (#613): the doctor asks the sandbox (POST /v1/project, a stand-in here) and compares it with what
+# the installer set (MINDSTONE_PROJECT_DIR). D1 mounted as the installer mounts it; D2 set but not mounted (a stack
+# started without compose.project.yml); D3 mounted with a problem (.git writable); D4 mounted but unknown to the
+# gateway; D5 no folder; and Godot's line.
+SANDBOX_STUB_PORT="$(( ${MINDSTONE_SMOKE_PORT_BASE:-19800} + 92 ))"
+PROJECT_STATE="$TMP_DIR/project-state.json"
+printf '%s\n' "$(openssl rand -hex 32)" >"$TMP_DIR/sandbox-token"
+SANDBOX_TOKEN="$(cat "$TMP_DIR/sandbox-token")" PROJECT_STATE="$PROJECT_STATE" PORT="$SANDBOX_STUB_PORT" node -e '
+const fs = require("fs");
+require("http").createServer((req, res) => {
+  if (req.method !== "POST" || req.url !== "/v1/project" || req.headers.authorization !== `Bearer ${process.env.SANDBOX_TOKEN}`) { res.writeHead(401); return res.end("{}"); }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(fs.readFileSync(process.env.PROJECT_STATE, "utf8"));
+}).listen(Number(process.env.PORT), "127.0.0.1");
+' &
+sandbox_stub=$!
+trap 'kill "$sandbox_stub" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$SANDBOX_STUB_PORT") 2>/dev/null && break; sleep 0.1; done
+project_doctor() { MINDSTONE_SANDBOX_TOKEN_FILE="$TMP_DIR/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:$SANDBOX_STUB_PORT" "$@" ./scripts/mindstone doctor 2>&1 | grep -E -A1 "sandbox\.(project|godot)" || true; }
+printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500}' >"$PROJECT_STATE"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_GODOT_VERSION=4.8)"; printf '%s\n' "$line"
+grep -q "Project folder /home/dev/game is mounted read-write at /workspace/project; .git is read-only; the sandbox runs as 1500:1500" <<<"$line"  # D1
+grep -q "shell tools don't run in the sandbox (sandbox.enabled is off)" <<<"$line"  # D1: mounted, but the sandbox is off
+grep -q "Godot in the sandbox: 4.8" <<<"$line"
+printf '{"project":null,"mounted":false,"gitReadOnly":false,"uid":1000,"gid":1000}' >"$PROJECT_STATE"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
+grep -q "A project folder is set (/home/dev/game) but the sandbox doesn't have it mounted: the stack was started without the installer's files" <<<"$line"  # D2
+grep -q "compose.project.yml up -d" <<<"$line"
+grep -q "Godot isn't in the sandbox image (install-stack.sh --with-godot <version> adds it)" <<<"$line"
+printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":false,"uid":1500,"gid":1500,"problem":"/workspace/project/.git is mounted read-write"}' >"$PROJECT_STATE"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
+grep -q "isn't mounted as the installer mounts it" <<<"$line"  # D3
+grep -q ".git is mounted read-write" <<<"$line"
+! grep -q "is mounted read-write at /workspace/project; .git is read-only" <<<"$line"
+printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500}' >"$PROJECT_STATE"
+line="$(project_doctor env -u MINDSTONE_PROJECT_DIR)"; printf '%s\n' "$line"
+grep -q "The sandbox has a project folder mounted that the gateway doesn't know about" <<<"$line"  # D4
+printf '{"project":null,"mounted":false,"gitReadOnly":false,"uid":1000,"gid":1000}' >"$PROJECT_STATE"
+line="$(project_doctor env -u MINDSTONE_PROJECT_DIR)"; printf '%s\n' "$line"
+grep -q "No project folder (install-stack.sh --project <path> sets one)" <<<"$line"  # D5
+kill "$sandbox_stub" 2>/dev/null || true
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
+grep -q "A project folder is set (/home/dev/game), but whether the sandbox has it mounted can't be checked" <<<"$line"  # the sandbox not answering
+# Without a sandbox (a native install) there is no project line at all.
+line="$(MINDSTONE_PROJECT_DIR=/home/dev/game ./scripts/mindstone doctor 2>&1 | grep -E "sandbox\.(project|godot)" || true)"
+[[ -z "$line" ]]
+
 echo "doctor smoke passed"

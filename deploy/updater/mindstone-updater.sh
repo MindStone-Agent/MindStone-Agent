@@ -434,7 +434,8 @@ mkdir -p "${BK}/files"
 # A backup that couldn't be finished is taken out again, leaving only the run's log (#453): it must never
 # count as one of the kept backups and push a complete one out.
 drop_partial_backup() { rm -rf -- "${BK}/files" "${BK}/mongodb.archive.gz"; rm -f -- "${BK}"/*.tgz; }
-for f in .env gateway.env console.env search.env compose.yml compose.override.yml librechat.yaml updater/updater.conf; do
+# The project folder's files (#613) too: a rollback re-runs the installer, which writes them again from .env.
+for f in .env gateway.env console.env search.env compose.yml compose.override.yml compose.project.yml compose.project-caseless.yml librechat.yaml updater/updater.conf; do
   [[ -f "${DIR}/${f}" ]] && cp -p "${DIR}/${f}" "${BK}/files/$(printf '%s' "${f}" | tr '/' '_')"
 done
 chmod -R go-rwx "${BK}/files"

@@ -377,6 +377,7 @@ import {
   getMindStoneDoctorReport,
   stackAddressDoctorHosts,
   stackAddressDoctorResult,
+  sandboxProjectDoctorResult,
   probeMemoryEmbeddingProvider,
   displayEmbeddingUrl,
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
@@ -5049,8 +5050,23 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
 }
 
 /**
+ * The approved project folder (#613), read-only: the host path the installer approved (MINDSTONE_PROJECT_DIR in the
+ * gateway's environment) and whether the sandbox has it mounted as the installer mounts it (null when the sandbox
+ * can't be asked). Nothing here or anywhere in the admin API sets it: a folder is approved on the host only
+ * (install-stack.sh --project).
+ */
+async function projectFolderView(): Promise<{ folder: string | null; mounted: boolean | null; problem?: string }> {
+  const folder = (process.env.MINDSTONE_PROJECT_DIR || "").trim() || null;
+  const result = await sandboxProjectDoctorResult(process.env, { timeoutMs: 2000 });
+  if (!result || !result.ok) return { folder, mounted: null };
+  const mounted = result.project !== null && result.mounted && result.gitReadOnly && !result.problem;
+  return { folder, mounted, ...(result.problem ? { problem: result.problem } : {}) };
+}
+
+/**
  * Shell tools for the agent (admin only, through the Console's admin proxy): GET /admin/tools/shell
- * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`.
+ * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? }, project: { folder, mounted } }`
+ * (project: the approved project folder, #613, read-only).
  * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
  * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
  * advanced-settings permission (so does each of those settings through PATCH /admin/config), and is
@@ -5069,7 +5085,7 @@ async function handleShellToolsRequest(
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
     }
-    sendJson(res, 200, view(loaded.config));
+    sendJson(res, 200, { ...view(loaded.config), project: await projectFolderView() });
     return;
   }
   if (req.method !== "PUT") {
@@ -5571,7 +5587,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
     }
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
+    // The project folder (#613): what the sandbox has mounted, asked with its own short deadline.
+    const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
     sendJson(res, 200, {
       ok: true,
       report: {
