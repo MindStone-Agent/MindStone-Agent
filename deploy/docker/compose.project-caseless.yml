@@ -1,0 +1,49 @@
+# The project folder's .git under its other spellings (#613), read-only. Used by the installers only when the
+# folder is case-insensitive (the macOS and Windows default): there, /workspace/project/.GIT would reach the real
+# .git through the read-write project mount, so each of the seven other ASCII spellings is bound read-only too.
+# On such a folder those names already reach .git, so nothing new is created in the repository. Don't edit it.
+services:
+  sandbox:
+    volumes:
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.giT
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.gIt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.gIT
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.Git
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.GiT
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.GIt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.GIT
+        read_only: true
+        bind:
+          create_host_path: false

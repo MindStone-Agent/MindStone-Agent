@@ -1,0 +1,29 @@
+# The Admin-approved project folder (#613). Written by install-stack.sh --project (install-stack.ps1 -Project)
+# and removed by --no-project; don't edit it. The folder is MINDSTONE_PROJECT_DIR in .env, the resolved path the
+# installer checked. The installers start the stack with compose.yml, then compose.override.yml if present,
+# then this file, so its binds win over a same-target entry in an override (an override can't make .git writable).
+#
+# It adds exactly this to the sandbox: the folder read-write at /workspace/project, its .git read-only over it,
+# a /scratch in memory for everything of ours (HOME, installs, output logs), and two variables that tell the exec
+# server where they are. The sandbox's uid and gid (the folder's owner) come from .env through compose.yml.
+# Long bind syntax with create_host_path: false, so a folder that was moved or deleted makes `up` fail, naming it,
+# instead of Docker creating an empty one.
+services:
+  sandbox:
+    environment:
+      SANDBOX_PROJECT_DIR: /workspace/project
+      SANDBOX_SCRATCH_DIR: /scratch
+    tmpfs:
+      - /scratch:size=${MINDSTONE_SANDBOX_SCRATCH_SIZE:-1g},uid=${MINDSTONE_SANDBOX_UID:-1000},gid=${MINDSTONE_SANDBOX_GID:-1000},mode=0700,exec,nosuid,nodev
+    volumes:
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env; run install-stack.sh --project PATH, or --no-project}
+        target: /workspace/project
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git
+        target: /workspace/project/.git
+        read_only: true
+        bind:
+          create_host_path: false
