@@ -83,6 +83,8 @@
     "smoke:docker-stack": "./scripts/smoke-docker-stack.sh",
     "smoke:install-ports": "./scripts/smoke-install-ports.sh",
     "smoke:install-ports-mutation": "./scripts/smoke-install-ports-mutation.sh",
+    "smoke:project-folder": "./scripts/smoke-project-folder.sh",
+    "smoke:sandbox-confinement": "./scripts/smoke-sandbox-confinement.sh",
     "smoke:local-route": "./scripts/smoke-local-route.sh",
     "smoke:persona": "./scripts/smoke-persona.sh",
     "smoke:agent-persona-delegation": "./scripts/smoke-agent-persona-delegation.sh",

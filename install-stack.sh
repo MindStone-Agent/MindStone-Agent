@@ -35,7 +35,7 @@ HOST_OLLAMA_URL="http://host.docker.internal:11434/v1"
 STACK_OLLAMA_URL="http://ollama:11434/v1"
 # Everything the installer creates in the install folder, and nothing else:
 # the printed delete removes exactly these.
-CREATED_FILES=(compose.yml librechat.yaml console.env.example .env gateway.env console.env search.env admin-password .admin-created "${MARKER}")
+CREATED_FILES=(compose.yml compose.project.yml compose.project-caseless.yml librechat.yaml console.env.example .env gateway.env console.env search.env admin-password .admin-created "${MARKER}")
 
 usage() {
   cat <<'USAGE'
@@ -78,7 +78,19 @@ Options:
                         for an install built from local checkouts; with this flag the run fails
                         if it can't be installed. The choice is remembered
   --without-updater     Turn the host updater off and remove it; the choice is remembered
-  --uninstall           Stop and remove the stack's containers. Data is kept
+  --project PATH        Approve PATH as the agent's project folder (#613): the sandbox mounts it
+                        read-write at /workspace/project, with its .git read-only, and runs
+                        as the folder's owner. It must be a git clone (run git init first). A
+                        home folder, a system folder, a hidden folder in your home, the install
+                        folder and a root-owned folder are refused. Kept in .env, so a re-run
+                        keeps it; run again with another PATH to change it. Not to be confused
+                        with MINDSTONE_PROJECT below, the Docker Compose project name
+  --no-project          Remove the approval: the sandbox no longer mounts the folder (the folder
+                        itself is never touched)
+  --with-godot VERSION  Build the sandbox image with Godot VERSION (as 4.8 or 4.8.1). Kept in .env
+  --without-godot       Build the sandbox image without Godot again
+  --uninstall           Stop and remove the stack's containers. Data is kept; a project folder's
+                        approval is removed (the folder itself is never touched)
   --help                Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -87,7 +99,8 @@ own docker compose commands):
   MINDSTONE_DIR, MINDSTONE_REF, CONSOLE_REF
   CONSOLE_PORT               same as --console-port (the flag wins). Default: 3080
   MINDSTONE_GATEWAY_PORT     same as --gateway-port (the flag wins). Default: 19789
-  MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack
+  MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack.
+                             It isn't the project folder: only --project sets that
   MINDSTONE_OLLAMA_BASE_URL  same as --ollama-url
 Give a port with its flag, as in
   curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | \
@@ -117,7 +130,7 @@ ROLLBACK_ARMED=""
 ROLLBACK_IMAGES=""
 ROLLBACK_ENV_TEXT=""
 ROLLBACK_FILES_DIR=""
-ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
+ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.project.yml compose.project-caseless.yml)
 rollback_refused_build() {
   local name id now images_failed=""
   # A rollback can't be cut short by Ctrl-C or a TERM: it always runs to its end. A Ctrl-C still reaches the docker call
@@ -387,7 +400,7 @@ download() {
     fi
   elif ! curl -fsSL --retry 3 "${url}" -o "${tmp}"; then
     rm -f "${tmp}"
-    fail "Could not download ${url}. Check the ref and your network."
+    fail "Could not download ${url}. ${3:-Check the ref and your network.}"
   fi
   if [[ -f "${dest}" ]] && ! cmp -s "${tmp}" "${dest}"; then
     backup="${dest}.bak.$(date +%Y%m%d%H%M%S)"
@@ -404,11 +417,15 @@ download() {
 dc() {
   local files=(-f "${INSTALL_DIR}/compose.yml") unset=() name
   [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")
+  # The project folder (#613) last, so its binds win over a same-target entry in compose.override.yml.
+  [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")
+  [[ -f "${INSTALL_DIR}/compose.project-caseless.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project-caseless.yml")
   # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env only.
   for name in $(compgen -e); do
     case "${name}" in
       COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
-        MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
+        MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID | \
+        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_GODOT_VERSION | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE) unset+=(-u "${name}") ;;
     esac
   done
   env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
@@ -587,7 +604,7 @@ print_delete_commands() {
 To delete the stack's data as well, which can't be undone:
   docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token ${project}_egress-config ${project}_skill-files
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
-  cd "${INSTALL_DIR}" && rm -rf data updater backups ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
+  cd "${INSTALL_DIR}" && rm -rf data updater backups ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' -o -name 'compose.project.yml.bak.*' -o -name 'compose.project-caseless.yml.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
 MSG
 }
@@ -820,10 +837,170 @@ remove_updater_agent() {
   esac
 }
 
+# -------------------------------------------------------------------------
+# The approved project folder (#613, docs/operations/SANDBOX.md, Project folder). --project PATH approves one
+# folder: checked here, before anything is written, and on every later run (the updater's included), since .env
+# keeps it. Approval is this flag only: no shell variable, config key or admin route sets it.
+PROJECT_DIR=""
+PROJECT_LABEL=""
+PROJECT_RESOLVED=""
+PROJECT_UID=""
+PROJECT_GID=""
+PROJECT_CASELESS=""
+ENGINE_CLASS=""
+# The Godot version a sandbox image is built with (--with-godot, P4 builds it): kept in .env as given, 4.8 or 4.8.1.
+GODOT_VERSION_RE='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+
+# (The resolved path, or "not resolved": a quote inside ${...:-} trips bash 3.2.)
+project_refuse() { fail "Refusing ${PROJECT_LABEL} (${PROJECT_RESOLVED:-not resolved}): $1. Nothing was changed."; }
+
+# owner_ids PATH: "uid gid" of PATH (GNU stat, else BSD stat).
+owner_ids() {
+  local ids
+  ids="$(stat -c '%u %g' "$1" 2>/dev/null)" || ids="$(stat -f '%u %g' "$1" 2>/dev/null)" || return 1
+  [[ "${ids}" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  printf '%s' "${ids}"
+}
+# account_home UID: the home folder of the account with this uid; returns 1 when there is no such account.
+account_home() {
+  local line name
+  if command -v getent >/dev/null 2>&1; then
+    line="$(getent passwd "$1" 2>/dev/null)" || return 1
+    [[ -n "${line}" ]] || return 1
+    printf '%s' "$(cut -d: -f6 <<<"${line}")"
+  elif command -v dscl >/dev/null 2>&1; then
+    name="$(dscl . -search /Users UniqueID "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+    [[ -n "${name}" ]] || return 1
+    dscl . -read "/Users/${name}" NFSHomeDirectory 2>/dev/null | awk '{ sub(/^NFSHomeDirectory: */, ""); print; exit }'
+  else
+    line="$(U="$1" awk -F: '$3 == ENVIRON["U"] { print; exit }' /etc/passwd 2>/dev/null)"
+    [[ -n "${line}" ]] || return 1
+    printf '%s' "$(cut -d: -f6 <<<"${line}")"
+  fi
+}
+# login_defs KEY DEFAULT: a number from /etc/login.defs, or DEFAULT.
+login_defs() {
+  local value
+  value="$(K="$1" awk '$1 == ENVIRON["K"] && $2 ~ /^[0-9]+$/ { v = $2 } END { print v }' /etc/login.defs 2>/dev/null)" || value=""
+  printf '%s' "${value:-$2}"
+}
+inside_or_at() { [[ "$1" == "$2" || "$1" == "$2/"* ]]; }
+
+# engine_class: what kind of Docker engine runs the sandbox, from one docker info call against this host. Sets
+# ENGINE_CLASS to native-linux (this host's own kernel: the sandbox's files are this host's files, and the owner's
+# uid must be a person's) or vm (Docker Desktop, colima, OrbStack: a VM's kernel). Refuses what a project folder
+# can't work with: an engine it can't describe, Windows containers, rootless Docker, user namespaces (files would
+# land as ids the owner can't delete) and an engine on another machine (the folder would be that machine's path).
+# A wrong class never widens what is mounted; it changes only the uid floor, which only native Linux checks.
+engine_class() {
+  local info endpoint ostype kernel name os rest
+  info="$(docker info --format '{{.OSType}}|{{.KernelVersion}}|{{.Name}}|{{.OperatingSystem}}|{{json .SecurityOptions}}|{{json .Labels}}' 2>/dev/null)" || info=""
+  [[ -n "${info}" ]] || project_refuse "Docker's engine couldn't be described (docker info --format failed), so the folder's ownership can't be set safely"
+  IFS='|' read -r ostype kernel name os rest <<<"${info}"
+  [[ "${ostype}" == "linux" ]] || project_refuse "Docker is running ${ostype:-unknown} containers; the sandbox needs Linux containers"
+  [[ "${rest}" != *'name=rootless'* ]] || project_refuse "rootless Docker isn't supported with a project folder yet"
+  [[ "${rest}" != *'name=userns'* ]] || project_refuse "Docker remaps user ids (userns-remap), so the agent's files would belong to ids the folder's owner can't delete; that isn't supported with a project folder"
+  if [[ -n "${DOCKER_HOST:-}" ]]; then endpoint="${DOCKER_HOST}"
+  else endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || endpoint=""
+  fi
+  case "${endpoint}" in
+    unix://* | npipe://*) ;;
+    "") project_refuse "Docker's endpoint couldn't be read (docker context inspect failed)" ;;
+    *) project_refuse "Docker runs on another machine (${endpoint}), where this path isn't this folder" ;;
+  esac
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    ENGINE_CLASS=vm
+  elif [[ "${os}" == "Docker Desktop" || "${rest}" == *'com.docker.desktop.'* || "${kernel}" != "$(uname -r)" || "${name}" != "$(uname -n)" ]]; then
+    ENGINE_CLASS=vm
+  else
+    ENGINE_CLASS=native-linux
+  fi
+}
+
+# check_project_dir GIVEN: resolves GIVEN and refuses a folder the sandbox shouldn't have (docs/operations/SANDBOX.md
+# lists them; a denylist: the Admin's approval is the control), in this order, every check on the resolved path.
+# Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
+# in the folder.
+check_project_dir() {
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces
+  user="$(id -un 2>/dev/null || id -u)"
+  PROJECT_RESOLVED=""
+  # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
+  [[ -e "${given}" ]] || project_refuse "it doesn't exist"
+  [[ -d "${given}" ]] || project_refuse "it isn't a folder"
+  dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || project_refuse "it can't be read by ${user}"
+  PROJECT_RESOLVED="${dir}"
+  [[ -r "${dir}" && -x "${dir}" ]] || project_refuse "it can't be read by ${user}"
+  # 2. Characters: the path goes into .env, which Compose reads unquoted.
+  [[ "${dir}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || project_refuse "the path may hold only letters, digits, spaces and . _ / @ + -"
+  # 3. The root.
+  [[ "${dir}" != "/" ]] || project_refuse "it is the root folder"
+  # 4. A system folder, or anything inside one.
+  first="${dir#/}"; first="${first%%/*}"
+  case "${first}" in
+    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run | System | Library | Applications)
+      project_refuse "it is a system folder (/${first}), or inside one" ;;
+    private)
+      # macOS: /etc, /var and /tmp are links into /private.
+      for h in /private/etc /private/var /private/tmp; do
+        ! inside_or_at "${dir}" "${h}" || project_refuse "it is a system folder (${h}), or inside one"
+      done ;;
+  esac
+  # 5-7. A home folder (yours, and the folder owner's), a folder that contains one, anything inside a folder directly
+  # under one whose name starts with "." (~/.ssh, ~/.config), and on macOS ~/Library. Strictly inside the install
+  # folder's data/workspaces/ is allowed (the default install folder is ~/.mindstone-stack).
+  owner="$(owner_ids "${dir}")" || project_refuse "its owner can't be read"
+  PROJECT_UID="${owner% *}"; PROJECT_GID="${owner#* }"
+  for h in "${HOME}" "$(account_home "$(id -u)" || true)" "$(account_home "${PROJECT_UID}" || true)"; do
+    [[ -n "${h}" ]] || continue
+    home="$(cd -P "${h}" 2>/dev/null && pwd -P)" || home="${h}"
+    homes+=("${home}")
+  done
+  workspaces="${INSTALL_DIR}/data/workspaces"
+  for home in ${homes[@]+"${homes[@]}"}; do
+    [[ "${dir}" != "${home}" && "${home}/" != "${dir}/"* ]] || project_refuse "it is a home folder (${home}), or contains one"
+    if [[ "${dir}" == "${home}/."* && "${dir}" != "${workspaces}/"* ]]; then
+      project_refuse "it is inside a hidden folder of ${home} (one whose name starts with .)"
+    fi
+    if [[ "$(uname -s)" == "Darwin" ]] && inside_or_at "${dir}" "${home}/Library"; then
+      project_refuse "it is ${home}/Library, or inside it"
+    fi
+  done
+  # 8. The install folder, anything inside it (but data/workspaces/), or a folder that contains it.
+  if [[ "${dir}" == "${INSTALL_DIR}" || "${INSTALL_DIR}/" == "${dir}/"* ]]; then
+    project_refuse "it is the install folder (${INSTALL_DIR}), or contains it"
+  fi
+  if [[ "${dir}" == "${INSTALL_DIR}/"* && "${dir}" != "${workspaces}/"* ]]; then
+    project_refuse "it is inside the install folder (${INSTALL_DIR})"
+  fi
+  # The engine decides the uid floor below, and refuses an engine a folder can't be used with.
+  engine_class
+  # 9. Owned by root, or in root's group: the sandbox runs as the folder's owner and group, never as root.
+  [[ "${PROJECT_UID}" != 0 ]] || project_refuse "it is owned by root (uid 0)"
+  [[ "${PROJECT_GID}" != 0 ]] || project_refuse "its group is root's (gid 0)"
+  # 10. An owner with no account here; on native Linux, a system account's uid (below UID_MIN) or one above UID_MAX.
+  account_home "${PROJECT_UID}" >/dev/null || project_refuse "it is owned by uid ${PROJECT_UID}, which has no account here"
+  if [[ "${ENGINE_CLASS}" == "native-linux" ]]; then
+    uid_min="$(login_defs UID_MIN 1000)"; uid_max="$(login_defs UID_MAX 60000)"
+    (( PROJECT_UID >= uid_min )) || project_refuse "it is owned by uid ${PROJECT_UID}, below UID_MIN (${uid_min}, /etc/login.defs): a system account"
+    (( PROJECT_UID <= uid_max )) || project_refuse "it is owned by uid ${PROJECT_UID}, above UID_MAX (${uid_max}, /etc/login.defs)"
+  fi
+  # 11. Last: a .git folder of its own, mounted read-only over the project.
+  [[ ! -L "${dir}/.git" ]] || project_refuse "its .git is a symbolic link (the read-only mount would follow it out of the folder): use a full clone"
+  [[ -e "${dir}/.git" ]] || project_refuse "it has no .git: run git init there first"
+  [[ -d "${dir}/.git" ]] || project_refuse "its .git is a file (a worktree checkout or a submodule): use a full clone"
+  [[ -r "${dir}/.git" && -x "${dir}/.git" ]] || project_refuse "its .git can't be read by ${user}"
+  # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.
+  PROJECT_CASELESS=""
+  if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi
+  PROJECT_DIR="${dir}"
+}
+
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
   local arg_console_port="" arg_gateway_port=""
+  local arg_project="" no_project=0 arg_godot="" without_godot=0
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -843,16 +1020,30 @@ main() {
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
       --with-updater) updater_mode="on"; updater_flag=1; shift ;;
       --without-updater) updater_mode="off"; updater_flag=1; shift ;;
+      --project) [[ $# -ge 2 && -n "$2" ]] || fail "--project needs the path of a folder"; arg_project="$2"; shift 2 ;;
+      --no-project) no_project=1; shift ;;
+      --with-godot) [[ $# -ge 2 && -n "$2" ]] || fail "--with-godot needs a version, as in 4.8"; arg_godot="$2"; shift 2 ;;
+      --without-godot) without_godot=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
     esac
   done
 
-  # A literal ~ (from a quoted --dir) means the home folder.
+  [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail "--project and --no-project can't be combined."
+  [[ -z "${arg_godot}" || "${without_godot}" == 0 ]] || fail "--with-godot and --without-godot can't be combined."
+  if [[ "${uninstall}" == "1" && ( -n "${arg_project}${arg_godot}" || "${no_project}${without_godot}" != "00" ) ]]; then
+    fail "--uninstall can't be combined with --project, --no-project, --with-godot or --without-godot (it removes the project folder's approval itself)."
+  fi
+  [[ -z "${arg_godot}" || "${arg_godot}" =~ ${GODOT_VERSION_RE} ]] || fail "--with-godot ${arg_godot}: not a Godot version; give it as 4.8 or 4.8.1. Nothing was changed."
+  # A literal ~ (from a quoted --dir or --project) means the home folder.
   # shellcheck disable=SC2088
   case "${INSTALL_DIR}" in
     "~" | "~/"*) INSTALL_DIR="${HOME}${INSTALL_DIR:1}" ;;
+  esac
+  # shellcheck disable=SC2088
+  case "${arg_project}" in
+    "~" | "~/"*) arg_project="${HOME}${arg_project:1}" ;;
   esac
   [[ "${INSTALL_DIR}" == /* ]] || INSTALL_DIR="${PWD}/${INSTALL_DIR}"
   while [[ "${INSTALL_DIR}" == */ && "${INSTALL_DIR}" != "/" ]]; do INSTALL_DIR="${INSTALL_DIR%/}"; done
@@ -872,11 +1063,25 @@ main() {
     log "Stopping the MindStone stack (project ${COMPOSE_PROJECT_NAME})..."
     remove_updater_agent
     dc --profile ollama down --remove-orphans
+    # The project folder's approval goes with the stack (#613): its files and .env keys, never the folder itself.
+    local had_project
+    had_project="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"
+    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_UID
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
     cat <<MSG
 
 The MindStone stack is stopped and its containers are removed.
 Your data is kept: the Docker volumes ${COMPOSE_PROJECT_NAME}_*, ${INSTALL_DIR}/data
 (the Console's database, uploads and logs) and the secrets in ${INSTALL_DIR}.
+MSG
+    [[ -z "${had_project}" ]] || cat <<MSG
+The project folder's approval is removed (${had_project} itself is untouched): a reinstall
+needs --project again.
+MSG
+    cat <<MSG
 
 Start it again:  cd "${INSTALL_DIR}" && docker compose up -d
 MSG
@@ -902,6 +1107,34 @@ MSG
   fi
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
     fail "sha256sum or shasum is required."
+  fi
+
+  # -------------------------------------------------------------------------
+  # The project folder (#613) and Godot, settled before anything is downloaded, cloned, built or written: a refusal
+  # leaves a new install folder without .env, compose.yml or compose.project.yml, and an existing one as it was. The
+  # folder comes from --project, else from .env (an earlier run), and is checked again either way.
+  if [[ "${no_project}" == "1" ]]; then
+    PROJECT_DIR=""
+  elif [[ -n "${arg_project}" ]]; then
+    [[ "${arg_project}" == /* ]] || arg_project="${PWD}/${arg_project}"
+    PROJECT_LABEL="--project ${arg_project}"
+    check_project_dir "${arg_project}"
+  else
+    local stored_project
+    stored_project="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"
+    if [[ -n "${stored_project}" ]]; then
+      PROJECT_LABEL="MINDSTONE_PROJECT_DIR in ${ENV_FILE} (from an earlier run; --no-project removes it): ${stored_project}"
+      [[ "${stored_project}" == /* ]] || project_refuse "it isn't an absolute path"
+      check_project_dir "${stored_project}"
+    fi
+  fi
+  local godot_version=""
+  if [[ "${without_godot}" != "1" ]]; then
+    godot_version="${arg_godot}"
+    if [[ -z "${godot_version}" ]]; then
+      godot_version="$(env_get "${ENV_FILE}" MINDSTONE_GODOT_VERSION)"
+      [[ -z "${godot_version}" || "${godot_version}" =~ ${GODOT_VERSION_RE} ]] || fail "MINDSTONE_GODOT_VERSION in ${ENV_FILE} (from an earlier run; --without-godot removes it) is ${godot_version}: not a Godot version, as 4.8 or 4.8.1. Nothing was changed."
+    fi
   fi
 
   # -------------------------------------------------------------------------
@@ -1214,6 +1447,13 @@ MSG
   fi
   log "Console port:       127.0.0.1:${CONSOLE_PORT}   gateway port: 127.0.0.1:${MINDSTONE_GATEWAY_PORT}"
   log "Compose project:    ${COMPOSE_PROJECT_NAME}"
+  local project_line="" godot_line=""
+  if [[ -n "${PROJECT_DIR}" ]]; then
+    project_line="Project folder: ${PROJECT_DIR}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${PROJECT_UID}:${PROJECT_GID} (${ENGINE_CLASS} engine)"
+    [[ -z "${PROJECT_CASELESS}" ]] || project_line+="; the folder is case-insensitive, so every spelling of .git is mounted read-only"
+    log "${project_line}"
+  fi
+  [[ -z "${godot_version}" ]] || { godot_line="Godot in the sandbox: ${godot_version}"; log "${godot_line}"; }
 
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
@@ -1289,6 +1529,19 @@ MSG
   else
     env_unset "${ENV_FILE}" COMPOSE_PROFILES
   fi
+  # The project folder (#613): its resolved path and its owner's ids, which compose.yml gives the sandbox.
+  if [[ -n "${PROJECT_DIR}" ]]; then
+    env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"
+    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"
+    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_GID <<<"${PROJECT_GID}"
+    if [[ -n "${PROJECT_CASELESS}" ]]; then env_set "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS <<<"1"; else env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS; fi
+  else
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_UID
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
+  fi
+  if [[ -n "${godot_version}" ]]; then env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION <<<"${godot_version}"; else env_unset "${ENV_FILE}" MINDSTONE_GODOT_VERSION; fi
 
   # -------------------------------------------------------------------------
   # Files, pinned to the refs, or from the local checkouts
@@ -1306,6 +1559,18 @@ MSG
     [[ ! -f "${INSTALL_DIR}/${kept_file}" ]] || cp -p "${INSTALL_DIR}/${kept_file}" "${ROLLBACK_FILES_DIR}/${kept_file}"
   done
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
+  # The project folder's files (#613), from the same ref as compose.yml; without a project, none.
+  local no_project_files="A MindStone-Agent from before project folders (#613) has none: install a newer release, or run with --no-project."
+  if [[ -n "${PROJECT_DIR}" ]]; then
+    download "${msa_files}/deploy/docker/compose.project.yml" "${INSTALL_DIR}/compose.project.yml" "${no_project_files}"
+    if [[ -n "${PROJECT_CASELESS}" ]]; then
+      download "${msa_files}/deploy/docker/compose.project-caseless.yml" "${INSTALL_DIR}/compose.project-caseless.yml" "${no_project_files}"
+    else
+      rm -f "${INSTALL_DIR}/compose.project-caseless.yml"
+    fi
+  else
+    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
+  fi
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
   mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/images" "${INSTALL_DIR}/data/logs"
@@ -1653,6 +1918,8 @@ MindStone is running.
 MSG
   local note_index
   for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
+  [[ -z "${project_line}" ]] || printf '  %s\n' "${project_line}"
+  [[ -z "${godot_line}" ]] || printf '  %s\n' "${godot_line}"
   [[ -z "${identity_note}" ]] || printf '  %s\n' "${identity_note}"
   case "${admin_status}" in
     generated)
