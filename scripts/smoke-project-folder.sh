@@ -79,8 +79,9 @@ USERS_DB="${TMP_DIR}/users-db"; : >"${USERS_DB}"
 ENGINES="${TMP_DIR}/engines"; mkdir -p "${ENGINES}"
 FAKE_OWNERS="${TMP_DIR}/owners"; : >"${FAKE_OWNERS}"
 FAKE_FS="${TMP_DIR}/file-systems"; : >"${FAKE_FS}"
+FAKE_ATTRS="${TMP_DIR}/attributes"; : >"${FAKE_ATTRS}"
 ACCOUNTS="${TMP_DIR}/accounts"
-export CALLS USERS_DB ENGINES FAKE_OWNERS ACCOUNTS FAKE_FS REAL_GIT
+export CALLS USERS_DB ENGINES FAKE_OWNERS ACCOUNTS FAKE_FS FAKE_ATTRS REAL_GIT
 CON="${TMP_DIR}/console-checkout"
 mkdir -p "${CON}/mindstone"
 printf 'FROM scratch\n' >"${CON}/Dockerfile"
@@ -155,8 +156,9 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
-# The installer reads a project folder's index for submodules: the real git does that.
-case " $* " in *" ls-files --stage "*) exec "${REAL_GIT}" "$@" ;; esac
+# The installer reads a project folder's index for submodules, and lists the git configuration used in it: the real
+# git does that.
+case " $* " in *" ls-files --stage "* | *" config --list "*) exec "${REAL_GIT}" "$@" ;; esac
 case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
@@ -194,6 +196,16 @@ t="$(awk -F'\t' -v p="${*: -1}" '$1 == p { print $2; exit }' "${FAKE_FS}")"
 if [[ "${t}" == UNREADABLE ]]; then exit 1; fi
 for f in /bin/df /usr/bin/df; do [[ -x "${f}" ]] && exec "${f}" "$@"; done
 exit 1
+EOF
+# lsattr -d: the flags in FAKE_ATTRS (path<TAB>flags) for a folder listed there, UNREADABLE: it fails; none: no casefold.
+# LSATTR_REAL=1 (a leg on a real ext4 folder): the real lsattr.
+cat >"${STUB}/lsattr" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${LSATTR_REAL:-}" ]]; then for f in /usr/bin/lsattr /bin/lsattr /sbin/lsattr; do [[ -x "${f}" ]] && exec "${f}" "$@"; done; exit 1; fi
+p="${*: -1}"
+f="$(awk -F'\t' -v p="${p}" '$1 == p { print $2; exit }' "${FAKE_ATTRS}")"
+if [[ "${f}" == UNREADABLE ]]; then exit 1; fi
+printf '%s %s\n' "${f:---------------e-------}" "${p}"
 EOF
 # getent: the account database, ACCOUNTS (uid<TAB>home). In its own folder: a leg runs without it.
 cat >"${ACCT}/getent" <<'EOF'
@@ -248,7 +260,7 @@ if [[ -n "${CASELESS}" ]]; then
 else
   check "(P1) a case-sensitive folder: no caseless key and no compose.project-caseless.yml" '[[ -z "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" && ! -e "${A}/compose.project-caseless.yml" ]]'
 fi
-check "(P2) nothing in the folder was created, changed or run (git only reads its index, hooks and fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -- "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage"'
+check "(P2) nothing in the folder was created, changed or run (git only reads its index and lists its configuration, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -e "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage" -e "-c core.fsmonitor=false config --list --show-origin --includes"'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
@@ -322,6 +334,9 @@ refused var-tmp "a system folder" --project /var/tmp
 refused home "it is a home folder (${HOME})" --project "${HOME}"
 refused account-home "it is a home folder (${REALHOME})" --project "${REALHOME}"
 refused contains-home "or contains one" --project "${PARENT}"
+# A home that is a link: the folder it names is a home too, so a folder holding that folder is refused.
+mkdir -p "${P}/holds-linked-home/fakehome"; ln -s "${P}/holds-linked-home/fakehome" "${PARENT}/homelink"
+HOME="${PARENT}/homelink" refused_exact home-link "it is a home folder (${P}/holds-linked-home/fakehome), or contains one; use a folder of its own, such as ${P}/holds-linked-home/fakehome/projects/my-game" --project "${P}/holds-linked-home"
 refused tilde-home "it is a home folder" --project "~"
 refused ssh "it is inside a hidden folder of ${HOME}" --project "${HOME}/.ssh/keys"
 refused config "it is inside a hidden folder of ${HOME}" --project "${HOME}/.config/game"
@@ -413,6 +428,32 @@ STUB_ENGINE=native refused_exact fs-linux-exfat "this folder is on exFAT, where 
 # real (no stand-in) and refused.
 if [[ -n "${SMOKE_REAL_HFS:-}" ]]; then refused_exact real-hfs "this folder is on HFS+ (Mac OS Extended), where other names reach .git; ${USE_APFS}" --project "${SMOKE_REAL_HFS}"; fi
 if [[ -n "${SMOKE_REAL_EXFAT:-}" ]]; then refused_exact real-exfat "this folder is on exFAT, where other names reach .git; ${USE_APFS}" --project "${SMOKE_REAL_EXFAT}"; fi
+# ext4 with casefold (chattr +F, which lsattr shows as F) on the folder or a folder above it: names compared without case.
+CASEFOLD="this folder is on ext4 with casefold (lsattr shows F) on it or a folder above it, so other names reach .git; use a folder without casefold"
+mkrepo "${P}/fs-casefold"; printf '%s\t%s\n' "${P}/fs-casefold" ext4 >>"${FAKE_FS}"; printf '%s\t%s\n' "${P}/fs-casefold" "----------F---e-------" >>"${FAKE_ATTRS}"
+refused_exact fs-casefold "${CASEFOLD}" --project "${P}/fs-casefold"
+mkdir -p "${P}/casefolded"; mkrepo "${P}/casefolded/game"; printf '%s\t%s\n' "${P}/casefolded/game" ext4 >>"${FAKE_FS}"; printf '%s\t%s\n' "${P}/casefolded" "----------F---e-------" >>"${FAKE_ATTRS}"
+refused_exact fs-casefold-parent "${CASEFOLD}" --project "${P}/casefolded/game"
+mkrepo "${P}/fs-casefold-unknown"; printf '%s\t%s\n' "${P}/fs-casefold-unknown" ext4 >>"${FAKE_FS}"; printf '%s\t%s\n' "${P}/fs-casefold-unknown" UNREADABLE >>"${FAKE_ATTRS}"
+refused_exact fs-casefold-unreadable "this folder is on ext4, and whether it has casefold can't be read (lsattr -d, from e2fsprogs, failed or is missing); install e2fsprogs, or use a folder on xfs or btrfs" --project "${P}/fs-casefold-unknown"
+# SMOKE_REAL_CASEFOLD (native Linux only): a git repo in a folder with casefold on a real ext4, detected for real.
+if [[ -n "${SMOKE_REAL_CASEFOLD:-}" ]]; then LSATTR_REAL=1 STUB_ENGINE=native refused_exact real-casefold "${CASEFOLD}" --project "${SMOKE_REAL_CASEFOLD}"; fi
+# fs_type reads mount(8)'s table exactly (where there is no findmnt): only the line whose mount point is this one, and
+# nothing when two lines claim it.
+eval "$(awk '/^fs_type\(\) \{/, /^\}$/ { print }' "${INSTALLER}")"
+fs_of() { # fs_of MOUNTPOINT LINE...: fs_type of a folder df places on MOUNTPOINT, mount(8) printing the LINEs
+  (
+    MP_FAKE="$1"; shift; TABLE=("$@")
+    findmnt() { return 1; }
+    df() { printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk9s1 1 1 1 1%% %s\n' "${MP_FAKE}"; }
+    mount() { printf '%s\n' "${TABLE[@]}"; }
+    fs_type /anywhere
+  )
+}
+check "(P6m) a mount whose path starts with this one's (\"V (apfs, local)\" beside V) doesn't stand in for it" '[[ "$(fs_of /x/V "/dev/disk5s1 on /x/V (hfs, local, nodev, nosuid, journaled, noowners, mounted by dev)" "/dev/disk6s1 on /x/V (apfs, local) (apfs, local, nodev, nosuid, journaled, noowners, mounted by dev)")" == hfs ]] && declare -F fs_type >/dev/null'
+check "(P6m) two lines for the same mount point: no type (refused as unreadable)" '[[ -z "$(fs_of /x/V "map auto_v on /x/V (autofs, automounted, nobrowse)" "/dev/disk5s1 on /x/V (hfs, local, journaled)")" ]] && declare -F fs_type >/dev/null'
+check "(P6m) a mount point with \" (\" in its name, macOS form" '[[ "$(fs_of "/x/My (old) Disk" "/dev/disk7s1 on /x/My (old) Disk (exfat, local, nodev, nosuid, noowners)")" == exfat ]]'
+check "(P6m) the Linux form, a longer mount point beside it ignored" '[[ "$(fs_of /data "/dev/sda1 on /data type ext4 (rw,relatime)" "tmpfs on /data/x type tmpfs (rw)")" == ext4 ]]'
 for ok_fs in apfs ext4 xfs btrfs; do
   mkrepo "${P}/fs-ok-${ok_fs}"; printf '%s\t%s\n' "${P}/fs-ok-${ok_fs}" "${ok_fs}" >>"${FAKE_FS}"
   run "${S}/fs-ok-${ok_fs}" --project "${P}/fs-ok-${ok_fs}"
@@ -434,6 +475,55 @@ mkrepo "${P}/sub-lib"; mkrepo "${P}/sub-real"
 refused_exact sub-real "${SUBMSG}" --project "${P}/sub-real"
 mkrepo "${P}/sub-badindex"; printf 'not an index' >"${P}/sub-badindex/.git/index"
 refused_exact sub-index-unreadable "its git index can't be read to check for submodules (is git installed?); install git, or use a clone git can read" --project "${P}/sub-badindex"
+# Another git repository inside the folder: a .git below its own, a folder, a file or a link, any case, any depth.
+nested() { # nested LABEL REL: the repo P/LABEL holds REL and is refused, naming it
+  refused_exact "$1" "it holds another git repository ($2), which a project folder doesn't support yet (git you run in the folder could then run code the agent put in it); remove that .git, or move that repository out of the folder" --project "${P}/$1"
+}
+mkrepo "${P}/nested-dir"; mkrepo "${P}/nested-dir/lib"; nested nested-dir lib/.git
+mkrepo "${P}/nested-file"; mkdir -p "${P}/nested-file/vendor/x"; printf 'gitdir: ../../elsewhere\n' >"${P}/nested-file/vendor/x/.git"; nested nested-file vendor/x/.git
+mkrepo "${P}/nested-link"; mkdir -p "${P}/nested-link/a"; ln -s /nonexistent "${P}/nested-link/a/.git"; nested nested-link a/.git
+mkrepo "${P}/nested-upper"; mkdir -p "${P}/nested-upper/tools/.GIT"; nested nested-upper tools/.GIT
+mkrepo "${P}/nested-deep"; mkdir -p "${P}/nested-deep/a/b/c/d/.Git"; nested nested-deep a/b/c/d/.Git
+if [[ "$(id -u)" != 0 ]]; then
+  mkrepo "${P}/nested-locked"; mkdir -p "${P}/nested-locked/private"; chmod 000 "${P}/nested-locked/private"
+  refused_exact nested-unreadable "a part of it can't be read to check for other git repositories inside it; make the whole folder readable by $(id -un), or use another folder" --project "${P}/nested-locked"
+  chmod 755 "${P}/nested-locked/private"
+fi
+# A git setting (the repository's, yours or the system's, and what they include) that runs or reads something in the
+# folder: hooks, includes, and commands that name a file there.
+SETTING_FIX="which a project folder doesn't support yet (the agent could put code there that your git would run); point that setting outside the folder, or remove it"
+setting() { # setting LABEL WANT KEY VALUE: the repo P/LABEL with KEY = VALUE in its .git/config is refused, naming WANT
+  mkrepo "${P}/$1"; "${REAL_GIT}" -C "${P}/$1" config "$3" "$4"
+  refused_exact "$1" "$2, ${SETTING_FIX}" --project "${P}/$1"
+}
+setting cfg-hookspath "git runs its hooks from the folder (core.hooksPath = .githooks, set in .git/config)" core.hooksPath .githooks
+setting cfg-husky "git runs its hooks from the folder (core.hooksPath = .husky/_, set in .git/config)" core.hooksPath .husky/_
+setting cfg-hookspath-abs "git runs its hooks from the folder (core.hooksPath = ${P}/cfg-hookspath-abs/tools/hooks, set in .git/config)" core.hooksPath "${P}/cfg-hookspath-abs/tools/hooks"
+ln -s "${P}/cfg-hookspath-link" "${PARENT}/plink"
+setting cfg-hookspath-link "git runs its hooks from the folder (core.hooksPath = ${PARENT}/plink/hooks, set in .git/config)" core.hooksPath "${PARENT}/plink/hooks"
+setting cfg-include "git reads configuration from the folder (include.path = ../shared.gitconfig, set in .git/config)" include.path ../shared.gitconfig
+setting cfg-includeif "git reads configuration from the folder (includeif.gitdir:/elsewhere/.path = ${P}/cfg-includeif/team.gitconfig, set in .git/config)" "includeIf.gitdir:/elsewhere/.path" "${P}/cfg-includeif/team.gitconfig"
+setting cfg-fsmonitor "git runs a command from the folder (core.fsmonitor = ./tools/fsmon.sh, set in .git/config)" core.fsmonitor ./tools/fsmon.sh
+setting cfg-sshcommand "git runs a command from the folder (core.sshcommand = ssh -F tools/ssh_config, set in .git/config)" core.sshCommand "ssh -F tools/ssh_config"
+setting cfg-diff-external "git runs a command from the folder (diff.external = tools/diff.sh, set in .git/config)" diff.external tools/diff.sh
+setting cfg-filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, set in .git/config)" filter.x.smudge "node tools/smudge.js"
+setting cfg-merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
+# Your own configuration: a relative core.hooksPath is taken in each repository's folder; a configuration file in it.
+printf '[core]\n\thooksPath = .githooks\n' >"${TMP_DIR}/relative-hooks.gitconfig"
+mkrepo "${P}/cfg-global-hooks"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/relative-hooks.gitconfig" refused_exact cfg-global-hooks "git runs its hooks from the folder (core.hooksPath = .githooks, set in ${TMP_DIR}/relative-hooks.gitconfig), ${SETTING_FIX}" --project "${P}/cfg-global-hooks"
+mkrepo "${P}/cfg-global-file"; printf '[user]\n\tname = t\n' >"${P}/cfg-global-file/team.gitconfig"
+GIT_CONFIG_GLOBAL="${P}/cfg-global-file/team.gitconfig" refused_exact cfg-global-file "git reads its configuration from a file in the folder (${P}/cfg-global-file/team.gitconfig), ${SETTING_FIX}" --project "${P}/cfg-global-file"
+# A configuration git can't read (here your own; the repository's own fails the index read before this).
+printf '[core\n' >"${TMP_DIR}/broken.gitconfig"; mkrepo "${P}/cfg-unreadable"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-unreadable "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" --project "${P}/cfg-unreadable"
+# Settings that point elsewhere, or name no file in the folder (as git-lfs and a merge tool set them): accepted.
+mkrepo "${P}/cfg-outside"
+for kv in "core.hooksPath=/usr/local/share/git-hooks" "core.fsmonitor=true" "core.sshCommand=ssh -i ~/.ssh/id_ed25519" "filter.lfs.clean=git-lfs clean -- %f" "filter.lfs.process=git-lfs filter-process" "include.path=~/.gitconfig-extra" "mergetool.x.cmd=/opt/tools/merge.sh \"\$LOCAL\" \"\$REMOTE\""; do
+  "${REAL_GIT}" -C "${P}/cfg-outside" config "${kv%%=*}" "${kv#*=}"
+done
+run "${S}/cfg-outside" --project "${P}/cfg-outside"
+check "(P6c) settings that point outside the folder, or name no file in it, are accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-outside" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-outside" ]]'
 # Windows through WSL waits for the Windows test, as install-stack.ps1's -Project does.
 WSL_DISTRO_NAME=Ubuntu run "${S}/fresh-wsl" --project "${GAME}"
 check "(P6) wsl: refused with the Windows message, nothing made" '[[ "${rc}" != 0 && "${out}" == *"A project folder isn'"'"'t supported on Windows yet; it needs its Windows test first. This is Windows (WSL): run the installer without --project for now, or with --no-project to remove one. Nothing was changed."* && ! -e "${S}/fresh-wsl" ]]'
@@ -564,7 +654,7 @@ check "(P10) the build takes GODOT_VERSION from MINDSTONE_GODOT_VERSION, empty b
 check "(P10) the gateway is told the folder and the Godot version" 'grep -qxF "      MINDSTONE_PROJECT_DIR: \${MINDSTONE_PROJECT_DIR:-}" <<<"${gateway_block}" && grep -qxF "      MINDSTONE_GODOT_VERSION: \${MINDSTONE_GODOT_VERSION:-}" <<<"${gateway_block}"'
 check "(P10) the overlay binds the folder in long syntax at /workspace/project, never creating it" '[[ "$(grep -cE "^ +- type: bind$" "${PY_}")" == 2 && "$(grep -cE "^ +create_host_path: false$" "${PY_}")" == 2 ]] && grep -qxF "        target: /workspace/project" "${PY_}" && grep -qF "source: \${MINDSTONE_PROJECT_DIR:?" "${PY_}"'
 check "(P10) and its .git read-only over it" 'awk "/target: \\/workspace\\/project\\/.git\$/{t=1} t && /read_only: true/{print; exit}" "${PY_}" | grep -q read_only && grep -qF "source: \${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git" "${PY_}"'
-check "(P10) the overlay adds /scratch and the exec server's two variables, nothing else" '[[ "$(grep -cE "^      - /scratch:" "${PY_}")" == 1 && "$(grep -cE "^    [a-z_]+:" "${PY_}")" == 3 ]] && grep -qxF "      SANDBOX_PROJECT_DIR: /workspace/project" "${PY_}" && grep -qxF "      SANDBOX_SCRATCH_DIR: /scratch" "${PY_}" && ! grep -qE "^  [a-z]" <(sed -n "/^services:/,\$p" "${PY_}" | tail -n +2 | grep -v "^  sandbox:")'
+check "(P10) the overlay adds /scratch and the exec server's three variables (the folder, scratch, the folder's host path), nothing else" '[[ "$(grep -cE "^      - /scratch:" "${PY_}")" == 1 && "$(grep -cE "^    [a-z_]+:" "${PY_}")" == 3 && "$(grep -cE "^      SANDBOX_[A-Z_]+:" "${PY_}")" == 3 ]] && grep -qxF "      SANDBOX_PROJECT_DIR: /workspace/project" "${PY_}" && grep -qxF "      SANDBOX_SCRATCH_DIR: /scratch" "${PY_}" && grep -qxF "      SANDBOX_PROJECT_HOST_DIR: \${MINDSTONE_PROJECT_DIR:?no project folder in .env}" "${PY_}" && ! grep -qE "^  [a-z]" <(sed -n "/^services:/,\$p" "${PY_}" | tail -n +2 | grep -v "^  sandbox:")'
 check "(P10) the caseless file binds the seven other spellings of .git, each read-only, never creating them" '[[ "$(grep -cE "^ +read_only: true$" "${CL}")" == 7 && "$(grep -cE "^ +create_host_path: false$" "${CL}")" == 7 && "$(grep -oE "target: /workspace/project/\.[gG][iI][tT]$" "${CL}" | sort -u | wc -l | tr -d " ")" == 7 ]] && ! grep -q "target: /workspace/project/.git$" "${CL}"'
 check "(P10) no compose file mounts the Docker socket" '! grep -q "docker.sock" "${CY}" "${PY_}" "${CL}"'
 check "(P10) sandbox/Dockerfile trusts /workspace/project for git and has a /scratch mount point" 'grep -qxF "RUN git config --system --add safe.directory /workspace/project" "${ROOT}/sandbox/Dockerfile" && grep -qE "mkdir -p .* /scratch( |$)" "${ROOT}/sandbox/Dockerfile"'
