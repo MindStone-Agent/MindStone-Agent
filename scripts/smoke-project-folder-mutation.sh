@@ -261,8 +261,8 @@ installer_mutant I60 "(P6) realpath-fails: refused" '    dir="$(realpath "${dir}
 installer_mutant I61 "(P6) owner-unreadable: refused" $'  owner="$(owner_ids "${dir}")" || project_refuse "its owner can\'t be read"' '  owner="$(owner_ids "${dir}")" || owner="0 0"'
 # File systems measured for names that reach .git, submodules, WSL, and what .env records (security review of #618).
 installer_mutant I65 "(P6) fs-exfat: refused" '  [[ -z "${why}" ]] || project_refuse "${why}"' '  :'
-installer_mutant I66 "(P6) fs-exfat: refused" '    apfs | ext4 | xfs | btrfs) return 0 ;;' '    apfs | ext4 | xfs | btrfs | exfat) return 0 ;;'
-installer_mutant I67 "(P6) fs-hfs: refused" '    apfs | ext4 | xfs | btrfs) return 0 ;;' '    apfs | ext4 | xfs | btrfs | hfs) return 0 ;;'
+installer_mutant I66 "(P6) fs-exfat: refused" '    apfs | xfs | btrfs) return 0 ;;' '    apfs | xfs | btrfs | exfat) return 0 ;;'
+installer_mutant I67 "(P6) fs-hfs: refused" '    apfs | xfs | btrfs) return 0 ;;' '    apfs | xfs | btrfs | hfs) return 0 ;;'
 installer_mutant I68 "(P6) fs-zfs: refused" $'    *) printf "this folder is on %s, which a project folder hasn\'t been checked on; %s" "${t}" "${use}" ;;' '    *) return 0 ;;'
 installer_mutant I69 "(P6) fs-UNREADABLE: refused" $'    "") printf "this folder\'s file system' $'    "") return 0; printf "this folder\'s file system'
 installer_mutant I70 "(P6) fs-nfs: refused" '    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs)' '    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs) return 0 ;;
@@ -281,6 +281,37 @@ installer_mutant I81 "(P6) wsl: a stored folder" '[[ -n "${arg_project}" || -n "
     fail "${wsl_hold}"' '[[ -n "${arg_project}" ]]; then
     fail "${wsl_hold}"'
 installer_mutant I82 "(P1) .env records" '    env_set "${ENV_FILE}" MINDSTONE_PROJECT_ID <<<"${PROJECT_ID}"' '    :'
+# Another repository inside the folder, git settings that point into it, the mount table read exactly, a linked home and
+# ext4 casefold (security review of #618, round 2).
+installer_mutant I83 "(P6) nested-dir: refused" '    0) project_refuse "it holds another git repository' '    0) : "it holds another git repository'
+installer_mutant I84 "(P6) nested-upper: refused" ' -iname .git -print -quit' ' -name .git -print -quit'
+installer_mutant I85 "(P6) nested-file: refused" ' -iname .git -print -quit' ' -type d -iname .git -print -quit'
+installer_mutant I86 "(P6) nested-deep: refused" '  found="$(find "${dir}" -path' '  found="$(find "${dir}" -maxdepth 2 -path'
+installer_mutant I87 "(P6) nested-unreadable: refused" '  if [[ -n "${found}" ]]; then printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0; fi
+  [[ "${rc}" == 0 ]] || return 2' '  if [[ -n "${found}" ]]; then printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0; fi'
+installer_mutant I88 "(P6) cfg-hookspath: refused" $'    0) project_refuse "${why}, which a project folder doesn\'t support yet' $'    0) : "${why}, which a project folder doesn\'t support yet'
+installer_mutant I89 "(P6) cfg-husky: refused" '      core.hookspath)' '      core.hookspath-never)'
+installer_mutant I90 "(P6) cfg-include: refused" '      include.path | includeif.*.path)' '      includeif.*.path)'
+installer_mutant I91 "(P6) cfg-includeif: refused" '      include.path | includeif.*.path)' '      include.path)'
+installer_mutant I92 "(P6) cfg-fsmonitor: refused" '      core.fsmonitor | core.sshcommand |' '      core.sshcommand |'
+installer_mutant I93 "(P6) cfg-sshcommand: refused" '      core.fsmonitor | core.sshcommand |' '      core.fsmonitor |'
+installer_mutant I94 "(P6) cfg-diff-external: refused" 'sequence.editor | diff.external | gpg.program' 'sequence.editor | gpg.program'
+installer_mutant I95 "(P6) cfg-filter: refused" 'filter.*.clean | filter.*.smudge | filter.*.process | ' ''
+installer_mutant I96 "(P6) cfg-merge: refused" 'diff.*.textconv | merge.*.driver | ' 'diff.*.textconv | '
+installer_mutant I97 "(P6) cfg-hookspath-link: refused" '        [[ "${real}/$(basename "${a}")" -ef "${dir}" ]] || return 0' '        :'
+installer_mutant I98 "(P6) cfg-global-file: refused" '      if in_folder "${dir}" "${file}" "${dir}"; then why=' '      if false; then why='
+installer_mutant I99 "(P6) cfg-unreadable: refused" $'    2) project_refuse "its git configuration can\'t be read' $'    2) : "its git configuration can\'t be read'
+installer_mutant I100 "(P6) cfg-global-hooks: refused" 'in_folder "${dir}" "${value%/}/pre-commit" "${dir}"' 'in_folder "${dir}" "${value%/}/pre-commit" "$(dirname "${file}")"'
+installer_mutant I101 "(P6c) settings that point outside" '    "~/"*) p="${HOME}/${p#"~/"}" ;;' '    "~/"*) p="${base}/${p#"~/"}" ;;'
+installer_mutant I102 "(P6) home-link: refused" '    if [[ -n "${real}" && "${real}" != "${h}" ]]; then homes+=("${real}"); fi' '    :'
+installer_mutant I103 "(P6m) a mount whose path starts" '        if (length(head) > length(want) && substr(head, length(head) - length(want) + 1) == want) {' '        if (index(head, want) > 0) {'
+installer_mutant I104 "(P6m) two lines for the same mount point" '    END { if (n == 1) print tolower(t) }' '    END { print tolower(t) }'
+installer_mutant I105 "(P6) fs-casefold: refused" '        0) printf "this folder is on ext4 with casefold' '        0) : "this folder is on ext4 with casefold'
+installer_mutant I106 "(P6) fs-casefold-parent: refused" '    a="$(dirname "${a}")"
+    here=' '    return 1
+    here='
+installer_mutant I107 "(P6) fs-casefold-unreadable: refused" '        2) printf "this folder is on ext4, and whether' '        2) : "this folder is on ext4, and whether'
+installer_mutant I108 "(P2) nothing in the folder" '-c core.fsmonitor=false config --list' 'config --list'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -343,10 +374,36 @@ server_mutant S24 "(C15) gitmodules: a write" '  if (submodule) {' '  if (false)
 server_mutant S25 "(C15) gitmodules: a write" '  if (gitmodules !== undefined && SUBMODULE_SECTION.test(gitmodules)) return ".gitmodules";' ''
 server_mutant S26 "(C15) config: a write" '  if (config !== undefined && SUBMODULE_SECTION.test(config)) return "a [submodule] section in .git/config";' ''
 server_mutant S27 "(C15) modules: a write" '    return ".git/modules";' '    void 0;'
-server_mutant S28 "(C15) gitlink: a write" '  if (await indexHasGitlink(join(PROJECT_DIR, ".git", "index"))) return "a submodule in the index";' ''
-server_mutant S29 "(C15) gitlink, index version 3: a write" '    if (version >= 3 && (b.readUInt16BE(at + 60) & 0x4000)) name += 2;' ''
-server_mutant S30 "(C15) gitlink, index version 4: a write" '    if (version === 4) {' '    if (false) {'
+server_mutant S28 "(C15) gitlink: a write" '  if (await indexHasGitlink()) return "a submodule in the index";' ''
+# (S29 and S30 broke the hand-written index parser, which git itself now replaces: split and SHA-256 indexes are legs.)
 server_mutant S32 "(C15) /v1/project gives" '          identity = { dev: String(info.dev), ino: String(info.ino) };' ''
+# The index read through git, another repository inside the project, git settings that point into it, and commands
+# already running when one of those appears (security review of #618, round 2).
+server_mutant S33 "(C15) git-fails: git that can't read the index" "  if (!answer.ok) throw new Error(\`git can't read the index: \${answer.why}\`);" '  if (!answer.ok) return false;'
+server_mutant S34 "(C16) nested-dir: a write" '  if (nested) {' '  if (false) {'
+server_mutant S35 "(C16) nested-upper: a write" '          if (isDotGitName(entry.name)) return path.slice(PROJECT_DIR.length + 1);' '          if (entry.name === ".git") return path.slice(PROJECT_DIR.length + 1);'
+server_mutant S36 "(C16) nested-file: a write" '          if (isDotGitName(entry.name)) return path.slice(PROJECT_DIR.length + 1);' '          if (isDotGitName(entry.name) && entry.isDirectory()) return path.slice(PROJECT_DIR.length + 1);'
+server_mutant S37 "(C16) nested-deep: a write" '          if (entry.isDirectory()) next.push(path);' '          if (entry.isDirectory() && dir === PROJECT_DIR) next.push(path);'
+server_mutant S38 "(C16) nested-unreadable: a write" "          throw new Error(\`\${dir} can't be read (\${error?.code ?? \"error\"})\`);" '          return [dir, []];'
+server_mutant S39 "(C17) hookspath: a write" '  if (config) {' '  if (false) {'
+server_mutant S40 "(C17) husky: a write" '    if (key === "core.hookspath") {' '    if (key === "core.hookspath-never") {'
+server_mutant S41 "(C17) include: a write" '    } else if (key === "include.path" || /^includeif\..+\.path$/.test(key)) {' '    } else if (/^includeif\..+\.path$/.test(key)) {'
+server_mutant S42 "(C17) includeif: a write" '    } else if (key === "include.path" || /^includeif\..+\.path$/.test(key)) {' '    } else if (key === "include.path") {'
+server_mutant S43 "(C17) fsmonitor: a write" 'core\.(fsmonitor|sshcommand|' 'core\.(sshcommand|'
+server_mutant S44 "(C17) sshcommand: a write" 'core\.(fsmonitor|sshcommand|' 'core\.(fsmonitor|'
+server_mutant S45 "(C17) diff-external: a write" '|diff\.external|' '|'
+server_mutant S46 "(C17) filter: a write" '|filter\..+\.(clean|smudge|process)|' '|'
+server_mutant S47 "(C17) merge: a write" '|merge\..+\.driver|' '|'
+server_mutant S48 "(C17) hookspath-host: a write" '  if (PROJECT_HOST_DIR) {
+    const lower' '  if (false) {
+    const lower'
+server_mutant S49 "(C17) hookspath-tilde: a write" '    if (!PROJECT_HOST_DIR) return false;
+    const rest' '    return false;
+    const rest'
+server_mutant S50 "(C17) hookspath-link: a write" '    if (inside(at, project) && outsideGit(at.slice(project.length + 1))) return true;' '    void at;'
+server_mutant S51 "(C17) config-fails: git that can't list" "  if (!answer.ok) return \`its git configuration can't be read (\${answer.why})\`;" '  if (!answer.ok) return undefined;'
+server_mutant S52 "(C17) outside: settings that point outside" '        const named = word.includes("/") || word.startsWith("~") ||' '        const named = true ||'
+server_mutant S53 "(C18) a running command is stopped" '        if (problem) for (const child of running) child.stopFor?.(problem);' '        void problem;'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -370,9 +427,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 116 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 161 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=116
+all=161
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
