@@ -203,7 +203,7 @@ export {
 export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds, type PiSessionTreeRepairStats } from "./pi-session-tree-repair.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
-export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
+export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, SANDBOX_PROJECT_ROOT, SANDBOX_SCRATCH_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
 export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
@@ -1455,6 +1455,10 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
     // Installed skills' files (#403), read-only at /skills, when the gateway mirrors them.
     ...(env.MINDSTONE_SKILL_FILES_DIR ? { skillFiles: true } : {}),
+    // The Admin-approved project folder (#613): set by the installer on the host (MINDSTONE_PROJECT_DIR in .env),
+    // never by the config, for the reason the URL and token aren't. The gateway only learns that there is one;
+    // the sandbox has it at /workspace/project, and refuses writes there when it isn't mounted.
+    ...(env.MINDSTONE_PROJECT_DIR ? { project: true as const } : {}),
   };
 }
 

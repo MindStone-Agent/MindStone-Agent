@@ -19,6 +19,10 @@ export type SandboxToolName = (typeof SANDBOX_TOOL_NAMES)[number];
 
 /** Where conversations' working folders live inside the sandbox. */
 export const SANDBOX_WORKSPACE_ROOT = "/workspace";
+/** The Admin-approved project folder (#613), when the install has one: every conversation works in it. */
+export const SANDBOX_PROJECT_ROOT = "/workspace/project";
+/** Where everything of ours goes when a project is mounted (#613): HOME, installs, output logs. Discarded on restart. */
+export const SANDBOX_SCRATCH_ROOT = "/scratch";
 
 export type PiSessionSandboxOptions = {
   /** The exec server's base URL, e.g. http://sandbox:8080 (from the environment, never the config). */
@@ -41,6 +45,12 @@ export type PiSessionSandboxOptions = {
   egress?: { allow: string[]; /** False on a turn that can't propose (a scoped run): it isn't told how. */ canPropose?: boolean };
   /** Installed skills' files are mounted read-only at /skills (#403): the tools are told so. */
   skillFiles?: boolean;
+  /**
+   * The install has an Admin-approved project folder (#613), mounted at /workspace/project: every
+   * conversation, and a delegated child, works in it, and `~` is /scratch. From the environment only
+   * (MINDSTONE_PROJECT_DIR, which the installer writes), never the config.
+   */
+  project?: true;
 };
 
 /** The largest sandbox file share_file takes (#219). It streams to disk, never held whole. */
@@ -262,6 +272,20 @@ const SANDBOX_NOTE = "Runs in this conversation's sandbox: an isolated container
 /** Domains named in the network note at most (#220); a longer list is counted, not listed. */
 const EGRESS_NOTE_DOMAINS = 20;
 
+/**
+ * What the tools are told with a project (#613): the folder is the developer's, shared, its .git read-only,
+ * and everything else discarded on a restart. Replaces the per-conversation sentences; the network and
+ * skills' sentences stay.
+ */
+function projectNote(note: string, roots: { project: string; scratch: string }): string {
+  return note
+    .replace("Runs in this conversation's sandbox:", "Runs in the sandbox:")
+    .replace(
+      "Files persist there between turns of this conversation.",
+      `The working folder ${roots.project} is the developer's project folder on their own machine, shared by every conversation: what you write there is theirs and stays. Its .git is read-only, so leave your changes uncommitted for the developer to review and commit. Anything outside it (${roots.scratch}, which is also the home folder, and /tmp) is discarded when the sandbox restarts.`,
+    );
+}
+
 /** What the sandbox's tools are told about installed skills' files (#403). */
 const SKILL_FILES_NOTE = "Installed skills' files are under /skills, read-only.";
 
@@ -289,13 +313,19 @@ export function createSandboxToolDefinitions(input: {
   sandbox: PiSessionSandboxOptions;
   sessionKey: string;
   fetchImpl?: typeof fetch;
+  /** Tests only: the project and scratch folders as the exec server under test has them. */
+  roots?: { project: string; scratch: string };
 }): PiToolDefinition[] {
   const names = sandboxToolNames(input.sandbox.tools);
   if (names.length === 0) return [];
   const token = readSandboxToken(input.sandbox.tokenFile);
   const operations = createSandboxOperations({ url: input.sandbox.url, token, commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl });
-  const cwd = sandboxWorkdirForSession(input.sessionKey);
+  // With a project (#613) every conversation works in the one folder; otherwise each has its own.
+  const roots = input.roots ?? { project: SANDBOX_PROJECT_ROOT, scratch: SANDBOX_SCRATCH_ROOT };
+  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);
+  const home = input.sandbox.project ? roots.scratch : SANDBOX_WORKSPACE_ROOT;
   const note = sandboxNote(input.sandbox.egress, input.sandbox.skillFiles);
+  const toolNote = input.sandbox.project ? projectNote(note, roots) : note;
   const make: Record<SandboxToolName, () => PiToolDefinition> = {
     // No PI_* session variables either: they describe the gateway's session.
     bash: () => input.factories.createBashToolDefinition(cwd, { operations: operations.bash, exposeSessionEnvironment: false }),
@@ -310,15 +340,15 @@ export function createSandboxToolDefinitions(input: {
     if (typeof execute !== "function") throw new Error(`sandbox: Pi's ${name} tool has no execute`);
     return {
       ...definition,
-      description: `${definition.description ?? ""} ${note} Working folder: ${cwd}.${name === "bash" && input.sandbox.egress && input.sandbox.egress.canPropose !== false ? ` ${EGRESS_PROPOSAL_NOTE}` : ""}`.trim(),
+      description: `${definition.description ?? ""} ${toolNote} Working folder: ${cwd}.${name === "bash" && input.sandbox.egress && input.sandbox.egress.canPropose !== false ? ` ${EGRESS_PROPOSAL_NOTE}` : ""}`.trim(),
       // Pi's tools resolve paths and run commands in `ctx.cwd || cwd`, and ctx.cwd is the gateway's
       // working directory. The sandbox's tools see the conversation's sandbox folder instead.
       execute: (toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) =>
-        execute.call(definition, toolCallId, withSandboxHome(params), signal, onUpdate, withSandboxCwd(ctx, cwd)),
+        execute.call(definition, toolCallId, withSandboxHome(params, home), signal, onUpdate, withSandboxCwd(ctx, cwd)),
     };
   });
   const shareFile = input.sandbox.shareFile;
-  if (shareFile) definitions.push(createShareFileTool({ cwd, openRead: operations.openRead, shareFile }));
+  if (shareFile) definitions.push(createShareFileTool({ cwd, home, openRead: operations.openRead, shareFile }));
   return definitions;
 }
 
@@ -328,6 +358,8 @@ export function createSandboxToolDefinitions(input: {
  */
 function createShareFileTool(input: {
   cwd: string;
+  /** What `~` means: /workspace, or /scratch with a project (#613). */
+  home: string;
   openRead: (path: string, signal?: AbortSignal) => Promise<AsyncIterable<Uint8Array>>;
   shareFile: NonNullable<PiSessionSandboxOptions["shareFile"]>;
 }): PiToolDefinition {
@@ -347,8 +379,8 @@ function createShareFileTool(input: {
       if (!raw.trim()) throw new Error("share_file needs the file's path");
       if (shared >= SANDBOX_SHARE_MAX_PER_TURN) throw new Error(`this turn has already shared ${SANDBOX_SHARE_MAX_PER_TURN} files, the most allowed`);
       shared += 1;
-      const home = raw === "~" || raw.startsWith("~/") ? SANDBOX_WORKSPACE_ROOT + raw.slice(1) : raw;
-      const path = posix.resolve(input.cwd, home);
+      const named = raw === "~" || raw.startsWith("~/") ? input.home + raw.slice(1) : raw;
+      const path = posix.resolve(input.cwd, named);
       const stream = await input.openRead(path, signal);
       const stored = await input.shareFile({ path, stream });
       return { content: [{ type: "text", text: stored.line }], details: { expiresAt: stored.expiresAt } };
@@ -357,14 +389,14 @@ function createShareFileTool(input: {
 }
 
 /**
- * `~` in a file tool's path means the sandbox's home (/workspace, as for bash), not the gateway's:
- * Pi expands it with the gateway's own home directory.
+ * `~` in a file tool's path means the sandbox's home (as for bash: /workspace, or /scratch with a project,
+ * #613), not the gateway's: Pi expands it with the gateway's own home directory.
  */
-function withSandboxHome(params: unknown): unknown {
+function withSandboxHome(params: unknown, home: string): unknown {
   if (!params || typeof params !== "object") return params;
   const path = (params as { path?: unknown }).path;
   if (typeof path !== "string" || !(path === "~" || path.startsWith("~/"))) return params;
-  return { ...(params as object), path: SANDBOX_WORKSPACE_ROOT + path.slice(1) };
+  return { ...(params as object), path: home + path.slice(1) };
 }
 
 /** The tool context with cwd replaced, everything else read from the original (getters, private fields). */
