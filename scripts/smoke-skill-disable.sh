@@ -46,9 +46,9 @@ cd "${PROJECT_ROOT}"
 echo "== Skill disable smoke test =="
 npm run build:mindstone >/dev/null
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
-# This smoke installs and uninstalls the built-in qa itself: the gateway's default install of it (#342 item 4) is
-# marked done, so it starts with no installed skill.
-node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv, skillsDirFromConfig } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = skillsDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: ["qa"] }) + "\n");'
+# This smoke installs and uninstalls the built-in qa itself: the gateway's default install of the built-ins (#342 item 4,
+# #462) is marked done, so it starts with no installed skill.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinMindStoneSkills, loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv, skillsDirFromConfig } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = skillsDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinMindStoneSkills().map((x) => x.artifact.id) }) + "\n");'
 # The built-in personas count as seeded too (persona/defaults.ts): seeding one installs its skills, which this smoke doesn't expect.
 node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 DATA="${TEMP_RUNTIME}/mindstone"
@@ -71,6 +71,9 @@ c["gateway"]["http"] = {"chatCompletions": {"enabled": True}}
 c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "disable", "captureFile": os.environ["CAPTURE"]}}
 c["personas"] = {"active": os.environ["PERSONA"]} if os.environ["PERSONA"] else {}
 c["workflows"] = {"active": os.environ["WORKFLOW"]} if os.environ["WORKFLOW"] else {}
+# The ids-only disabled line (#287) is what turns get with the "Available to turn on" block off (#462); the block,
+# which gives a disabled skill its line instead, is checked by smoke-skill-availability.sh.
+c["skills"] = {**c.get("skills", {}), "listAvailable": False}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 }

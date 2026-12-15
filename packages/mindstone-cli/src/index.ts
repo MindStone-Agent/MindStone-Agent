@@ -46,6 +46,7 @@ import {
   discoverMindStonePersonas,
   discoverMindStoneSkills,
   readDisabledMindStoneSkills,
+  appendSkillAuditEvent,
   ingestMindStoneKnowledgebase,
   ingestApprovedPrivateKnowledgebase,
   installMindStoneSkill,
@@ -1189,7 +1190,11 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     // Disabled installed skills (#287) are marked; a list that can't be read counts all of them.
     const disabledList = readDisabledMindStoneSkills(skillsDir);
     const isDisabled = (id: string) => !disabledList.ok || disabledList.ids.has(id);
-    const skills = discoverMindStoneSkills(skillsDir).map((skill) => (skill.source === "installed" && isDisabled(skill.id) ? { ...skill, disabled: true } : skill));
+    // Off by default (#462): installed, on only with a persona or workflow step that lists it, or once enabled.
+    const isOffByDefault = (id: string) => disabledList.ok && disabledList.offByDefault.has(id) && !disabledList.ids.has(id);
+    const skills = discoverMindStoneSkills(skillsDir).map((skill) =>
+      skill.source === "installed" && isDisabled(skill.id) ? { ...skill, disabled: true } : skill.source === "installed" && isOffByDefault(skill.id) ? { ...skill, offByDefault: true } : skill,
+    );
     if (json) {
       output.write(`${JSON.stringify({ skillsDir, skills }, null, 2)}\n`);
       return;
@@ -1197,7 +1202,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     output.write(`${gold("🔶 MindStone skills")} ${dim(`(${skillsDir})`)}\n\n`);
     for (const skill of skills) {
       const marker =
-        skill.source === "draft" ? gold(" ○ draft — install to approve") : skill.source === "builtin" ? dim(" · builtin") : "disabled" in skill ? dim(" ● installed, disabled (not loaded)") : gold(" ● installed");
+        skill.source === "draft" ? gold(" ○ draft: install to approve") : skill.source === "builtin" ? dim(" · builtin") : "disabled" in skill ? dim(" ● installed, disabled (not loaded)") : "offByDefault" in skill ? dim(" ● installed, off by default (on with a persona that lists it, or once enabled)") : gold(" ● installed");
       const detail = skill.error ? `broken: ${skill.error}` : skill.description ?? "";
       // Installed skills can predate the proposal checks: what they carry is shown, never acted on (#146 review).
       output.write(`${bold(printable(skill.id))}${skill.version ? ` v${printable(skill.version)}` : ""}${marker}\n`);
@@ -1276,6 +1281,10 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     if (!skillId || skillId.startsWith("--")) throw new Error("Usage: mindstone skill install <skill-id> [--force]");
     const result = installMindStoneSkill(skillsDir, skillId, { force: hasOption(argv, "--force") });
     if (!result.ok) throw new Error(result.error);
+    // In the admin audit log, as the admin API records it (#462): the Skills page reads installs and uninstalls there.
+    if (!appendSkillAuditEvent(skillPaths.dataDir, { userId: "cli", via: "cli", action: "skill_installed", skill: result.skillId, ...(result.fileCount ? { fileCount: result.fileCount, fileBytes: result.fileBytes } : {}) })) {
+      process.stderr.write("mindstone: the install wasn't written to the admin audit log\n");
+    }
     if (json) {
       output.write(`${JSON.stringify(result, null, 2)}\n`);
       return;
@@ -1291,6 +1300,10 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     if (!skillId || skillId.startsWith("--")) throw new Error("Usage: mindstone skill uninstall <skill-id>");
     const result = uninstallMindStoneSkill(skillsDir, skillId);
     if (!result.ok) throw new Error(result.error);
+    // In the admin audit log (#462): an uninstalled default built-in is then never installed again at a gateway start.
+    if (!appendSkillAuditEvent(skillPaths.dataDir, { userId: "cli", via: "cli", action: "skill_uninstalled", skill: result.skillId })) {
+      process.stderr.write("mindstone: the uninstall wasn't written to the admin audit log\n");
+    }
     if (json) {
       output.write(`${JSON.stringify(result, null, 2)}\n`);
       return;

@@ -1778,7 +1778,7 @@ const of = (marker) => {
 };
 const assert = (ok, message) => { if (!ok) { console.error(message, JSON.stringify(rows)); process.exit(1); } };
 for (const r of of("Q-TOOL-TURN")) {
-  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["read", "skill_load"]), "the tool sender's turn was not offered the read tool and skill_load (#342 item 5: it gets the skills, so it can load them)");
+  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["read", "skill_describe", "skill_load"]), "the tool sender's turn was not offered the read tool, skill_load (#342 item 5: it gets the skills, so it can load them) and skill_describe (#462)");
   assert(r.sentinels.includes("INDIGO-SKILL-DESC") && !r.sentinels.includes("INDIGO-SKILL-BODY"), "the tool sender's turn is missing the skill's catalog line, or has its text in the prompt (#342 item 5: skills load on demand)");
   assert(!r.sentinels.includes("TEAL-OWNER-PROFILE"), "the tool sender's turn got USER.md");
 }
@@ -1788,7 +1788,7 @@ for (const r of of("Q-PI-PLAIN")) {
 }
 for (const r of of("Q-PI-OWNER")) {
   // The owner's turn also has the memory tools (#120); a tool sender's turn above has read only.
-  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["mindstone_memory_read", "mindstone_memory_search", "read", "skill_load", "todo", "web_fetch"]), "the owner's channel turn was not offered the read tool, the memory tools, todo, web_fetch (#342: on for owner turns by default) and skill_load (#342 item 5)");
+  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["mindstone_memory_read", "mindstone_memory_search", "read", "skill_describe", "skill_load", "todo", "web_fetch"]), "the owner's channel turn was not offered the read tool, the memory tools, todo, web_fetch (#342: on for owner turns by default), skill_load (#342 item 5) and skill_describe (#462)");
   assert(r.sentinels.includes("TEAL-OWNER-PROFILE") && r.sentinels.includes("INDIGO-SKILL-DESC"), "the owner's channel turn is missing USER.md or the skill's catalog line");
 }
 console.log("pi-session tool and context assertions passed");
@@ -1933,7 +1933,7 @@ for (const r of of("Q-TC-OUT")) {
   assert(r.sentinels.includes("PLANTED-SENTINEL"), "control: a turn without tools keeps the whole history");
 }
 for (const r of of("Q-TC-IN")) {
-  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["read", "skill_load"]), "a tool sender inside toolChannels lost the read tool or skill_load");
+  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["read", "skill_describe", "skill_load"]), "a tool sender inside toolChannels lost the read tool, skill_load or skill_describe (#462)");
   assert(r.sentinels.includes("INDIGO-SKILL-DESC"), "a tool sender inside toolChannels lost the skills");
   assert(!r.sentinels.includes("PLANTED-SENTINEL"), "an outsider's earlier message reached a turn with tools");
   assert(r.sentinels.includes("outside the trusted list omitted"), "the omitted message left no line saying so");

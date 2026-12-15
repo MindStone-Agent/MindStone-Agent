@@ -10,7 +10,7 @@ import type { MindStoneSkillDefinition } from "./types.js";
  * todo, memory_search, and the deck service's build_deck MCP tool when an admin has added and allowed it. deck-builder is
  * shared: the Personal Assistant lists it too.
  */
-export const BUSINESS_DEVELOPMENT_SKILL_VERSION = "1.0.0";
+export const BUSINESS_DEVELOPMENT_SKILL_VERSION = "1.0.1";
 
 export const MARKET_RESEARCH_SKILL: MindStoneSkillDefinition = {
   id: "market-research",
@@ -60,7 +60,7 @@ You research a market, a competitor or a prospective customer, and write a brief
 export const PROPOSAL_WRITER_SKILL: MindStoneSkillDefinition = {
   id: "proposal-writer",
   label: "Proposal writer",
-  description: "Drafts or reviews a business proposal or scope of work: objectives, scope, deliverables, assumptions, exclusions, timeline and pricing left blank for the owner, with no invented figures.",
+  description: "Drafts or reviews a business proposal or scope of work: objectives, scope, deliverables, assumptions, exclusions, timeline, with pricing left blank to fill in and no invented figures.",
   whenToUse: [
     "Someone asks to write, draft or outline a proposal, a statement of work or a scope of work",
     "Reviewing a proposal or scope of work before it goes to a customer",
@@ -152,7 +152,7 @@ You review sales decks and draft deck outlines.
 export const DECK_BUILDER_SKILL: MindStoneSkillDefinition = {
   id: "deck-builder",
   label: "Deck builder",
-  description: "Builds a PowerPoint (.pptx) deck with the deck service's build_deck tool, on the owner's slide master when there is one; without the deck service, says so and gives the outline.",
+  description: "Builds a PowerPoint (.pptx) deck with the deck service's build_deck tool, on your own slide master when there is one; without the deck service, says so and gives the outline.",
   whenToUse: [
     "Someone asks to make, build or create a PowerPoint, a .pptx or a slide deck",
     "Someone asks to turn notes, a proposal, a brief or an outline into slides they can open",

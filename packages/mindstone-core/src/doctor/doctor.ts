@@ -1098,6 +1098,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   } else if (disabledSkills.ids.size > 0) {
     check(checks, "pass", "skills.disabled", "Disabled skills", `out of the prompt until an admin enables them: ${[...disabledSkills.ids].sort().join(", ")}`);
   }
+  // Off by default (#462): installed, on only with a persona or workflow step that lists them, or once enabled.
+  if (disabledSkills.ok && disabledSkills.offByDefault.size > 0) {
+    check(checks, "info", "skills.offByDefault", "Skills off by default", `${disabledSkills.offByDefault.size} installed skill(s) are off until an Admin enables them, or while a persona or workflow step that lists them answers: ${[...disabledSkills.offByDefault].sort().join(", ")}`);
+  }
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
   // Measured as the gateway's owner turn measures it: an active persona with its own skill list loads only

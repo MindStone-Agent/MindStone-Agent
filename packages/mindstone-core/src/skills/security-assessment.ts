@@ -7,7 +7,7 @@ import type { MindStoneSkillDefinition } from "./types.js";
  *
  * Each SKILL.md stays under SECURITY_ASSESSMENT_SKILL_MARKDOWN_LIMIT characters, plain ASCII.
  */
-export const SECURITY_ASSESSMENT_SKILLS_VERSION = "1.0.0";
+export const SECURITY_ASSESSMENT_SKILLS_VERSION = "1.0.1";
 
 export const SECURITY_ASSESSMENT_SKILL_MARKDOWN_LIMIT = 6_000;
 
@@ -16,8 +16,8 @@ export const ASSESSMENT_PLAN_SKILL: MindStoneSkillDefinition = {
   label: "Security assessment plan",
   description: "Scopes a security assessment, penetration test or security review as a step-by-step plan: assets in scope, methods, rules of engagement, authorization, schedule and deliverables.",
   whenToUse: [
-    "The owner asks to plan, scope or kick off a security assessment, penetration test, vulnerability assessment or security review",
-    "The owner needs rules of engagement, a test plan or a scoping questionnaire for an assessment",
+    "Someone asks to plan, scope or kick off a security assessment, penetration test, vulnerability assessment or security review",
+    "Someone needs rules of engagement, a test plan or a scoping questionnaire for an assessment",
   ],
   outputs: ["A todo plan of assessment phases", "A scope and rules-of-engagement summary with open questions"],
   safetyNotes: [
@@ -31,8 +31,8 @@ export const FINDINGS_WRITEUP_SKILL: MindStoneSkillDefinition = {
   label: "Security findings write-up",
   description: "Writes security assessment findings from the evidence given: each finding with evidence, a severity and its rationale (CVSS-style factors, never a score without inputs), impact and remediation.",
   whenToUse: [
-    "The owner asks to write up, document or rate security findings or vulnerabilities from a scan, test or review",
-    "The owner gives scanner output, test notes or screenshots and wants report-ready findings",
+    "Someone asks to write up, document or rate security findings or vulnerabilities from a scan, test or review",
+    "Someone gives scanner output, test notes or screenshots and wants report-ready findings",
   ],
   outputs: ["One finding block per issue: title, affected asset, evidence, severity with rationale, impact, remediation, references"],
   safetyNotes: [
@@ -45,10 +45,10 @@ export const FINDINGS_WRITEUP_SKILL: MindStoneSkillDefinition = {
 export const EXEC_SUMMARY_SKILL: MindStoneSkillDefinition = {
   id: "exec-summary",
   label: "Security executive summary",
-  description: "Turns security assessment findings into a leadership summary: overall posture, risk themes, business impact and prioritized next steps, optionally as a slide deck outline (built with the decks tool when installed).",
+  description: "Turns security assessment findings into a leadership summary: overall posture, risk themes, business impact and prioritized next steps, optionally as a slide deck outline (built with the deck service when it is set up).",
   whenToUse: [
-    "The owner asks for an executive summary, leadership brief or board update on security assessment results",
-    "The owner wants findings turned into a deck or slides for management",
+    "Someone asks for an executive summary, leadership brief or board update on security assessment results",
+    "Someone wants findings turned into a deck or slides for management",
   ],
   outputs: ["A one-page executive summary", "A slide-by-slide deck outline, or a deck from the decks tool when it is offered"],
   safetyNotes: [
