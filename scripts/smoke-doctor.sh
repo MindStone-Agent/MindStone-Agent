@@ -305,10 +305,18 @@ line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_GODOT_
 dcheck "(D1) mounted as the installer mounts it: a pass naming the folder, .git read-only and the ids" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted read-write at /workspace/project; \.git is read-only; the sandbox runs as 1500:1500'
 dcheck "(D1) mounted, but the sandbox is off: a warning" "\\[warn\\] sandbox\\.project\\.tools: .*shell tools don't run in the sandbox \\(sandbox\\.enabled is off\\)"
 dcheck "(D1) Godot's version" '\[info\] sandbox\.godot: Godot in the sandbox: 4\.8'
+# The folder mounted against the one approved (its device and inode, recorded by the installer), on native Linux.
+printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500,"dev":"2049","ino":"131074"}' >"$PROJECT_STATE"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_PROJECT_ID=native-linux:2049:131074)"; printf '%s\n' "$line"
+dcheck "(D8) the folder approved is the one mounted: a pass" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted'
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_PROJECT_ID=native-linux:2049:999)"; printf '%s\n' "$line"
+dcheck "(D8) another folder at the approved path: a fail saying it changed since it was approved" '\[fail\] sandbox\.project: .*The project folder changed since it was approved'
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_PROJECT_ID=vm:2049:999)"; printf '%s\n' "$line"
+dcheck "(D8) on a VM-backed engine the numbers aren't compared" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted'
 printf '{"project":null,"mounted":false,"gitReadOnly":false,"uid":1000,"gid":1000}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
 dcheck "(D2) set but not mounted: a fail saying the stack was started without the installer's files" "\\[fail\\] sandbox\\.project: .*A project folder is set \\(/home/dev/game\\) but the sandbox doesn't have it mounted: the stack was started without the installer's files"
-dcheck "(D2) and how to start it with the project file" 'compose\.project\.yml up -d'
+dcheck "(D2) and how to start it with the project files, the caseless one included" 'compose\.project\.yml \[-f compose\.project-caseless\.yml\] up -d'
 dcheck "(D2) no Godot: says how to add it" "Godot isn't in the sandbox image \\(install-stack\\.sh --with-godot <version> adds it\\)"
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":false,"uid":1500,"gid":1500,"problem":"/workspace/project/.git is mounted read-write"}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"

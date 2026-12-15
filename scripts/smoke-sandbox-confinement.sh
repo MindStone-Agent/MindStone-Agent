@@ -2,7 +2,7 @@
 # The sandbox's project mode (#613) without Docker: the real exec server (sandbox/server.mjs) run with node
 # against folders of its own and a stand-in mount table (SANDBOX_PROJECT_DIR, SANDBOX_SCRATCH_DIR,
 # SANDBOX_TMP_DIR, SANDBOX_WORKSPACE, SANDBOX_MOUNTINFO; in the stack they are the container's paths).
-#   (C2-C9)  each path J27.6 names is refused by the confinement on write, mkdir, access-for-write and as a
+#   (C2-C9)  each path the confinement must refuse is refused by the confinement on write, mkdir, access-for-write and as a
 #            command's working folder: the parent of the project, the workspace beside it, /etc, a host-looking
 #            path, a link out of the project, a chain of links, a dangling link, .git (every spelling, at any
 #            depth); each with a positive control (a file, a new folder, /scratch, /tmp, a link that stays in)
@@ -29,7 +29,8 @@ cleanup() {
   chmod -R u+w "${TMP_DIR}" 2>/dev/null || true
   rm -rf "${TMP_DIR}"
   # bash 3.2 reports an unbound variable to an EXIT trap as status 0: only reaching the end counts.
-  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the smoke stopped before its end" >&2; status=1; fi
+  # Said whatever the status: bash 3.2 reports it as 0, newer bash as 1.
+  if [[ -z "${completed}" ]]; then echo "ERROR: the smoke stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
   exit "${status}"
 }
 trap cleanup EXIT
@@ -186,6 +187,50 @@ call "${P_PROJECT}" /v1/exec "$(printf '{"command":"git status --porcelain && gi
 gitout="$(decode <<<"${body}")"
 check "(C14) git status and git diff run and see the change" '[[ "${body}" == *"\"exit\":0"* && "${gitout}" == *" M src/main.py"* && "${gitout}" == *"src/main.py | 2"* ]]'
 check "(C14) .git is still unwritable to the server's user (nothing loosened it)" '! [[ -w "${PROJECT}/.git" ]]'
+
+echo "== (C15) a submodule in the project: writes and commands refused, reads still answered =="
+gw() { chmod -R u+w "${PROJECT}/.git"; git -C "${PROJECT}" -c user.name=t -c user.email=t@example.com "$@"; chmod -R a-w "${PROJECT}/.git"; }
+expect_submodule() { # expect_submodule LABEL MARK: writes and commands answer 503 naming MARK; a read still works
+  local label="$1" mark="$2"
+  call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/blocked.py")")"
+  check "(C15) ${label}: a write answers 503 ENOPROJECT, naming ${mark}" '[[ "${status}" == 503 && "${body}" == *"\"code\":\"ENOPROJECT\""* && "${body}" == *"the project has a submodule (${mark}), which a project folder doesn'"'"'t support yet"* && ! -e "${PROJECT}/src/blocked.py" ]]'
+  call "${P_PROJECT}" /v1/exec "$(printf '{"command":"touch ran-here","cwd":%s}' "$(jstr "${PROJECT}")")"
+  check "(C15) ${label}: a command answers 503 and doesn't run" '[[ "${status}" == 503 && ! -e "${PROJECT}/ran-here" ]]'
+  call "${P_PROJECT}" /v1/read "$(printf '{"path":%s}' "$(jstr "${PROJECT}/src/main.py")")"
+  check "(C15) ${label}: a read still answers" '[[ "${status}" == 200 ]]'
+}
+printf '[submodule "lib"]\n\tpath = lib\n' >"${PROJECT}/.gitmodules"
+expect_submodule gitmodules ".gitmodules"
+rm -f "${PROJECT}/.gitmodules"
+gw config submodule.lib.url ../lib
+expect_submodule config "a [submodule] section in .git/config"
+gw config --remove-section submodule.lib
+chmod u+w "${PROJECT}/.git"; mkdir "${PROJECT}/.git/modules"; chmod a-w "${PROJECT}/.git"
+expect_submodule modules ".git/modules"
+chmod u+w "${PROJECT}/.git"; rmdir "${PROJECT}/.git/modules"; chmod a-w "${PROJECT}/.git"
+head_sha="$(git -C "${PROJECT}" rev-parse HEAD)"
+gw update-index --add --cacheinfo "160000,${head_sha},lib"
+expect_submodule gitlink "a submodule in the index"
+# An entry with git's extended flags before it (index version 3: an intent-to-add file) is read past correctly.
+: >"${PROJECT}/a-new.txt"; gw add -N a-new.txt
+expect_submodule "gitlink, index version 3" "a submodule in the index"
+gw update-index --index-version 4
+expect_submodule "gitlink, index version 4" "a submodule in the index"
+gw update-index --force-remove lib
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C15) index version 4 with no submodule: writes work again" '[[ "${status}" == 204 ]]'
+gw rm -q --cached a-new.txt; rm -f "${PROJECT}/a-new.txt" "${PROJECT}/src/after.py"; gw update-index --index-version 2
+call "${P_PROJECT}" /v1/project '{}'
+check "(C15) /v1/project gives the folder's device and inode" '[[ "${status}" == 200 ]] && node -e '"'"'const b=JSON.parse(process.argv[1]); const s=require("fs").statSync(process.argv[2],{bigint:true}); process.exit(b.dev===String(s.dev) && b.ino===String(s.ino) ? 0 : 1)'"'"' "${body}" "${PROJECT}"'
+# A spelling of .git that can't be checked (here a link loop, which only a case-sensitive folder can hold) fails closed.
+if [[ ! -e "${PROJECT}/.giT" ]]; then
+  ln -s .giT "${PROJECT}/.giT"
+  call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/blocked.py")")"
+  check "(C12) spelling-unreadable: a spelling of .git that can't be checked refuses writes" '[[ "${status}" == 503 && "${body}" == *".giT can'"'"'t be checked (ELOOP)"* ]]'
+  rm -f "${PROJECT}/.giT"
+else
+  echo "note: this folder is case-insensitive, so the unreadable-spelling leg runs only on a case-sensitive one"
+fi
 
 echo "== (C12) the project or its .git not mounted as expected =="
 bad_server() { # bad_server LABEL WANT ROW...

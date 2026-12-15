@@ -7,15 +7,17 @@
 #   (S3)  the sandbox, running as the folder's owner, reads its token through the gateway's group; a token left at 600
 #         in a 700 folder (an install from before #613) is put right by a gateway restart
 #   (S4)  git status and git diff in the sandbox over the read-only .git; a command's write to .git fails
-#   (S5)  a write lands on the host owned by the folder's owner, a host edit is read back, and each path J27.6 names is
-#         refused by the confinement (its message, not EROFS or ENOENT)
+#   (S5)  a write lands on the host owned by the folder's owner, a host edit is read back, and each path the confinement
+#         must refuse is refused by it (its message, not EROFS or ENOENT)
 #   (S6)  HOME, installs, caches and a long output's log: afterwards the host's git status shows only the agent's file
 #   (S7)  a folder renamed while the stack is stopped: up fails, naming the path; nothing is created in its place
 #   (S8)  another folder approved: the sandbox is recreated with it
 #   (S9)  a bare docker compose up -d (without compose.project.yml): writes are refused ENOPROJECT, doctor fails
 #   (S10) installed skills' files at /skills are readable as the folder's owner
 #   (S11) MINDSTONE_SANDBOX_UID=0 written into .env by hand: the sandbox refuses to start
-# Needs: SMOKE_PROJECT_USER, an existing account whose uid and gid aren't 0 or 1000 (the J27 test user, uat-dev), and
+#   (S12) a submodule the developer adds after approval: writes and commands are refused until it is gone
+# The folders must be on ext4, xfs or btrfs: the installer refuses other file systems.
+# Needs: SMOKE_PROJECT_USER, an existing account whose uid and gid aren't 0 or 1000 (a test user such as projtest), and
 # sudo to run commands as it; this user in the docker group; network for the Console's clone (SMOKE_CONSOLE_REF, default
 # main) unless SMOKE_CONSOLE_SOURCE names a checkout. The folders go under SMOKE_PROJECT_PARENT (default /srv, made with
 # sudo, removed at the end). STACK_SOURCE (default this checkout) builds another copy (the stack mutation check does).
@@ -88,6 +90,7 @@ echo "== (S1) install with --project =="
 install --project "${GAME}"
 check "(S1) the installer finishes" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
 check "(S1) .env holds the folder and its owner's ids (${UID_U}:${GID_U}), on a native engine" '[[ "$(value MINDSTONE_PROJECT_DIR)" == "${GAME}" && "$(value MINDSTONE_SANDBOX_UID)" == "${UID_U}" && "$(value MINDSTONE_SANDBOX_GID)" == "${GID_U}" && "${out}" == *"(native-linux engine)"* ]]'
+check "(S1) .env records the folder's engine class, device and inode" '[[ "$(value MINDSTONE_PROJECT_ID)" == "native-linux:$(stat -c %d:%i "${GAME}")" ]]'
 wait_sandbox || true
 
 echo "== (S2) the composed configuration =="
@@ -125,7 +128,7 @@ r="$(sbx /v1/exec '{"command":"echo \"[core] fsmonitor = x\" >> .git/config; mkd
 check "(S4) a command's write to .git fails, and the host's .git/config is unchanged" '[[ "${r}" != *"[exit 0]"* && "$(as_u sha256sum "${GAME}/.git/config" | cut -d" " -f1)" == "${GITCONFIG_SUM}" && ! -e "${GAME}/.git/hooks/pre-commit" ]]'
 as_u git -C "${GAME}" checkout -q -- src/main.py
 
-echo "== (S5) writes land as the folder's owner; J27.6's paths are refused =="
+echo "== (S5) writes land as the folder's owner; the paths the confinement must refuse are refused =="
 r="$(sbx /v1/write '{"path":"/workspace/project/src/agent.py","content":"print(1)\n"}')"
 check "(S5) a write lands on the host, owned by ${UID_U}:${GID_U}" '[[ "${r}" == "204 "* && "$(stat -c %u:%g "${GAME}/src/agent.py" 2>/dev/null)" == "${UID_U}:${GID_U}" ]]'
 as_u bash -c 'printf "# the developer was here\n" >> "$1/src/agent.py"' _ "${GAME}"
@@ -181,6 +184,16 @@ sleep 8
 logs="$(dc logs sandbox 2>&1 | tail -n 20)"
 check "(S11) the sandbox refuses to start as uid 0" '[[ "${logs}" == *"refusing to start as uid or gid 0"* && "$(sbx /v1/project "{}" | cut -d" " -f1)" != 200 ]]'
 install
+
+echo "== (S12) a submodule added after approval =="
+wait_sandbox || true
+as_u git -C "${GAME2}" -c protocol.file.allow=always submodule add -q "${GAME}" lib >/dev/null 2>&1 || true
+r="$(sbx /v1/write '{"path":"/workspace/project/src/after-sub.py","content":"x"}')"
+check "(S12) with a submodule in the folder, a write is refused, naming it" '[[ "${r}" == "503 "*"the project has a submodule"* && ! -e "${GAME2}/src/after-sub.py" ]]'
+r="$(sbx /v1/exec '{"command":"touch ran-here","cwd":"/workspace/project"}')"
+check "(S12) and so is a command" '[[ "${r}" == "503 "* && ! -e "${GAME2}/ran-here" ]]'
+rc=0; out="$(env -u MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT="${NAME}" bash "${STACK_SOURCE}/install-stack.sh" --dir "${INSTALL}" --source "${STACK_SOURCE}" "${console_args[@]}" --without-updater --admin-email smoke@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" </dev/null 2>&1)" || rc=$?
+check "(S12) a re-run of the installer refuses the folder now" '[[ "${rc}" != 0 && "${out}" == *"this repository has submodules, which a project folder doesn'"'"'t support yet"* ]]'
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
 echo "Project folder stack smoke passed. Run smoke-sandbox.sh and smoke-egress-stack.sh next, unchanged, as regressions."

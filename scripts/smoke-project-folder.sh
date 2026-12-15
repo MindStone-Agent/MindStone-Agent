@@ -17,6 +17,7 @@
 #   (P11) --with-godot: the version checked, stored as given, kept, removed by --without-godot
 #   (P12) a stored folder that stopped being usable refuses the re-run, naming .env and --no-project
 #   (P13) no shell variable sets the folder
+# SMOKE_REAL_HFS and SMOKE_REAL_EXFAT name git repos on real HFS+ and exFAT volumes, refused by real detection.
 # The folders it makes are under SMOKE_PROJECT_PARENT (default: your home folder), in a new folder whose name starts
 # mindstone-project-smoke., removed at the end: the installer refuses /var, /tmp and hidden folders in a home, so a
 # temporary folder can't stand in for a project. INSTALLER runs another copy of the installer (the mutation check
@@ -36,7 +37,8 @@ cleanup() {
   chmod -R u+rwx "${PARENT}" "${TMP_DIR}" 2>/dev/null || true
   rm -rf "${TMP_DIR}" "${PARENT}"
   # bash 3.2 reports an unbound variable to an EXIT trap as status 0: only reaching the end counts.
-  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the smoke stopped before its end" >&2; status=1; fi
+  # Said whatever the status: bash 3.2 reports it as 0, newer bash as 1.
+  if [[ -z "${completed}" ]]; then echo "ERROR: the smoke stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
   exit "${status}"
 }
 trap cleanup EXIT
@@ -76,8 +78,9 @@ CALLS="${TMP_DIR}/calls"; : >"${CALLS}"
 USERS_DB="${TMP_DIR}/users-db"; : >"${USERS_DB}"
 ENGINES="${TMP_DIR}/engines"; mkdir -p "${ENGINES}"
 FAKE_OWNERS="${TMP_DIR}/owners"; : >"${FAKE_OWNERS}"
+FAKE_FS="${TMP_DIR}/file-systems"; : >"${FAKE_FS}"
 ACCOUNTS="${TMP_DIR}/accounts"
-export CALLS USERS_DB ENGINES FAKE_OWNERS ACCOUNTS
+export CALLS USERS_DB ENGINES FAKE_OWNERS ACCOUNTS FAKE_FS REAL_GIT
 CON="${TMP_DIR}/console-checkout"
 mkdir -p "${CON}/mindstone"
 printf 'FROM scratch\n' >"${CON}/Dockerfile"
@@ -86,31 +89,31 @@ printf 'APP_TITLE=MindStone Console\nCREDS_KEY=\nCREDS_IV=\nJWT_SECRET=\nJWT_REF
 
 # Engines: what `docker info --format` answers (OSType|Kernel|Name|OperatingSystem|SecurityOptions|Labels), the
 # endpoint `docker context inspect` answers, and the host's `uname -s -r -n`. Values as those engines print them;
-# QA confirms them on a native Linux host, on colima, and on Docker Desktop.
+# To be confirmed against real output on a native Linux host, on colima, and on Docker Desktop.
 engine() { # engine NAME INFO ENDPOINT HOST_S HOST_R HOST_N
   printf '%s\n' "$2" >"${ENGINES}/$1.info"; printf '%s\n' "$3" >"${ENGINES}/$1.endpoint"; printf '%s\n%s\n%s\n' "$4" "$5" "$6" >"${ENGINES}/$1.uname"
 }
 SEC_NATIVE='["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]'
-engine native "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
+engine native "linux|6.8.0-49-generic|linuxhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic linuxhost
 engine desktop-mac 'linux|6.10.14-linuxkit|docker-desktop|Docker Desktop|["name=seccomp,profile=unconfined","name=cgroupns"]|["com.docker.desktop.address=unix:///Users/dev/Library/Containers/com.docker.docker/Data/docker-cli.sock"]' unix:///Users/dev/.docker/run/docker.sock Darwin 25.6.0 devmac
 engine desktop-linux 'linux|6.10.14-linuxkit|docker-desktop|Docker Desktop|["name=seccomp,profile=unconfined","name=cgroupns"]|["com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock"]' unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic devlaptop
 engine colima-mac 'linux|6.8.0-50-generic|colima|Ubuntu 24.04.1 LTS|["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]|[]' unix:///Users/dev/.colima/default/docker.sock Darwin 25.6.0 devmac
 # colima (or Lima) on a Linux host: a guest kernel and host name, nothing that says Docker Desktop.
 engine colima-linux 'linux|6.8.0-50-generic|colima|Ubuntu 24.04.1 LTS|["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]|[]' unix:///home/dev/.colima/default/docker.sock Linux 6.8.0-49-generic devlaptop
 engine orbstack 'linux|6.12.10-orbstack-00297-gf8f6e015b993|orbstack|OrbStack|["name=seccomp,profile=builtin","name=cgroupns"]|[]' unix:///Users/dev/.orbstack/run/docker.sock Darwin 25.6.0 devmac
-engine rootless "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|[\"name=seccomp,profile=builtin\",\"name=rootless\",\"name=cgroupns\"]|[]" unix:///run/user/1500/docker.sock Linux 6.8.0-49-generic gatebox
-engine userns "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|[\"name=apparmor\",\"name=seccomp,profile=builtin\",\"name=userns\"]|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
-engine remote-tcp "linux|6.8.0-49-generic|buildhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" tcp://10.0.0.5:2376 Linux 6.8.0-49-generic gatebox
-engine remote-ssh "linux|6.8.0-49-generic|buildhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" ssh://dev@buildhost Linux 6.8.0-49-generic gatebox
+engine rootless "linux|6.8.0-49-generic|linuxhost|Ubuntu 24.04.1 LTS|[\"name=seccomp,profile=builtin\",\"name=rootless\",\"name=cgroupns\"]|[]" unix:///run/user/1500/docker.sock Linux 6.8.0-49-generic linuxhost
+engine userns "linux|6.8.0-49-generic|linuxhost|Ubuntu 24.04.1 LTS|[\"name=apparmor\",\"name=seccomp,profile=builtin\",\"name=userns\"]|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic linuxhost
+engine remote-tcp "linux|6.8.0-49-generic|buildhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" tcp://10.0.0.5:2376 Linux 6.8.0-49-generic linuxhost
+engine remote-ssh "linux|6.8.0-49-generic|buildhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" ssh://dev@buildhost Linux 6.8.0-49-generic linuxhost
 engine windows 'windows|10.0 26100 (26100.1.amd64fre.ge_release.240331-1435)|docker-desktop|Docker Desktop|["name=seccomp,profile=unconfined"]|[]' npipe:////./pipe/docker_engine Darwin 25.6.0 devmac
-engine unreadable UNREADABLE unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
-engine no-endpoint "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" UNREADABLE Linux 6.8.0-49-generic gatebox
+engine unreadable UNREADABLE unix:///var/run/docker.sock Linux 6.8.0-49-generic linuxhost
+engine no-endpoint "linux|6.8.0-49-generic|linuxhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" UNREADABLE Linux 6.8.0-49-generic linuxhost
 # A native-looking engine whose kernel or name isn't this host's: a VM that copies one of the two.
-engine kernel-differs "linux|6.8.0-50-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
-engine name-differs "linux|6.8.0-49-generic|lima-default|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic gatebox
+engine kernel-differs "linux|6.8.0-50-generic|linuxhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic linuxhost
+engine name-differs "linux|6.8.0-49-generic|lima-default|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[]" unix:///var/run/docker.sock Linux 6.8.0-49-generic linuxhost
 # Docker Desktop's own marks with the host's kernel and name: the marks alone make it a VM.
-engine desktop-marks "linux|6.8.0-49-generic|gatebox|Docker Desktop|${SEC_NATIVE}|[\"com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock\"]" unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic gatebox
-engine desktop-label "linux|6.8.0-49-generic|gatebox|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[\"com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock\"]" unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic gatebox
+engine desktop-marks "linux|6.8.0-49-generic|linuxhost|Docker Desktop|${SEC_NATIVE}|[\"com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock\"]" unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic linuxhost
+engine desktop-label "linux|6.8.0-49-generic|linuxhost|Ubuntu 24.04.1 LTS|${SEC_NATIVE}|[\"com.docker.desktop.address=unix:///home/dev/.docker/desktop/docker-cli.sock\"]" unix:///home/dev/.docker/desktop/docker.sock Linux 6.8.0-49-generic linuxhost
 
 cat >"${STUB}/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -152,6 +155,8 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
+# The installer reads a project folder's index for submodules: the real git does that.
+case " $* " in *" ls-files --stage "*) exec "${REAL_GIT}" "$@" ;; esac
 case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
@@ -166,9 +171,28 @@ cat >"${STUB}/stat" <<'EOF'
 last="${*: -1}"
 if [[ "$1 $2" == "-c %u %g" || "$1 $2" == "-f %u %g" ]]; then
   ids="$(awk -F'\t' -v p="${last}" '$1 == p { print $2 " " $3; exit }' "${FAKE_OWNERS}")"
+  # "UNREADABLE": the owner can't be read.
+  if [[ "${ids}" == "UNREADABLE UNREADABLE" ]]; then exit 1; fi
   if [[ -n "${ids}" ]]; then echo "${ids}"; exit 0; fi
 fi
 for s in /usr/bin/stat /bin/stat; do [[ -x "${s}" ]] && exec "${s}" "$@"; done
+exit 1
+EOF
+# findmnt and df: a file-system type from FAKE_FS (path<TAB>type) for a folder listed there; UNREADABLE: neither answers.
+# Otherwise the real tools (macOS has no findmnt: the installer then reads df and mount).
+cat >"${STUB}/findmnt" <<'EOF'
+#!/usr/bin/env bash
+t="$(awk -F'\t' -v p="${*: -1}" '$1 == p { print $2; exit }' "${FAKE_FS}")"
+if [[ "${t}" == UNREADABLE ]]; then exit 1; fi
+if [[ -n "${t}" ]]; then echo "${t}"; exit 0; fi
+for f in /usr/bin/findmnt /bin/findmnt; do [[ -x "${f}" ]] && exec "${f}" "$@"; done
+exit 1
+EOF
+cat >"${STUB}/df" <<'EOF'
+#!/usr/bin/env bash
+t="$(awk -F'\t' -v p="${*: -1}" '$1 == p { print $2; exit }' "${FAKE_FS}")"
+if [[ "${t}" == UNREADABLE ]]; then exit 1; fi
+for f in /bin/df /usr/bin/df; do [[ -x "${f}" ]] && exec "${f}" "$@"; done
 exit 1
 EOF
 # getent: the account database, ACCOUNTS (uid<TAB>home). In its own folder: a leg runs without it.
@@ -186,7 +210,7 @@ chmod +x "${STUB}"/* "${ACCT}/getent"
 export HOME="${PARENT}/home"; mkdir -p "${HOME}/.ssh/keys" "${HOME}/.config/game" "${HOME}/Library/game" "${HOME}/game"
 REALHOME="${PARENT}/realhome"; mkdir -p "${REALHOME}"
 ME="$(id -u)"; MYGID="$(id -g)"
-printf '%s\t%s\n' "${ME}" "${REALHOME}" 1500 /home/uat-dev 999 /var/lib/svc 1000 /home/first 65534 /nonexistent >"${ACCOUNTS}"
+printf '%s\t%s\n' "${ME}" "${REALHOME}" 1500 /home/projtest 999 /var/lib/svc 1000 /home/first 65534 /nonexistent >"${ACCOUNTS}"
 unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTONE_REF CONSOLE_REF MINDSTONE_PROJECT DOCKER_HOST
 unset MINDSTONE_PROJECT_DIR MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_GODOT_VERSION MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_SCRATCH_SIZE
 P="${PARENT}/projects"; mkdir -p "${P}"
@@ -217,13 +241,14 @@ run "${A}" --project "${P}/game-link"
 check "(P1) the install goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
 check "(P1) .env holds the resolved folder, not the link" '[[ "$(value "${A}" MINDSTONE_PROJECT_DIR)" == "${GAME}" ]]'
 check "(P1) .env holds the folder owner's uid and gid" '[[ "$(value "${A}" MINDSTONE_SANDBOX_UID)" == "${ME}" && "$(value "${A}" MINDSTONE_SANDBOX_GID)" == "${MYGID}" ]]'
+check "(P1) .env records what the folder was: the engine's class, the folder's device and inode" '[[ "$(value "${A}" MINDSTONE_PROJECT_ID)" == "vm:$(stat -f "%d:%i" "${GAME}" 2>/dev/null || stat -c "%d:%i" "${GAME}")" ]]'
 check "(P1) compose.project.yml is this checkout's" 'cmp -s "${A}/compose.project.yml" "${ROOT}/deploy/docker/compose.project.yml"'
 if [[ -n "${CASELESS}" ]]; then
   check "(P1) a case-insensitive folder: MINDSTONE_PROJECT_CASELESS=1 and compose.project-caseless.yml" '[[ "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" == 1 ]] && cmp -s "${A}/compose.project-caseless.yml" "${ROOT}/deploy/docker/compose.project-caseless.yml"'
 else
   check "(P1) a case-sensitive folder: no caseless key and no compose.project-caseless.yml" '[[ -z "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" && ! -e "${A}/compose.project-caseless.yml" ]]'
 fi
-check "(P2) nothing in the folder was created, changed or run" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep -q "${GAME}" <(grep "^git " "${CALLS}")'
+check "(P2) nothing in the folder was created, changed or run (git only reads its index, hooks and fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -- "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage"'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
@@ -245,6 +270,11 @@ kept="$(files_hash "${A}")"
 run "${A}"
 check "(P5) a bare re-run keeps .env and the project files byte for byte" '[[ "${rc}" == 0 && "$(files_hash "${A}")" == "${kept}" ]]'
 check "(P5) and says the folder again" '[[ "${out}" == *"Project folder: ${GAME}"* ]]'
+# The host updater runs the installer with --dir, --ref and --console-ref only (deploy/updater/mindstone-updater.sh):
+# the real installer, run that way, keeps the folder.
+: >"${CALLS}"; rc=0
+out="$(PATH="${STUB}:${ACCT}:${PATH}" MINDSTONE_UPDATER_RUNNING=1 bash "${INSTALLER}" --dir "${A}" --ref "${SHA}" --console-ref main </dev/null 2>&1)" || rc=$?
+check "(P5b) run as the host updater runs it (--dir, --ref, --console-ref), the installer keeps the folder and its files" '[[ "${rc}" == 0 && "$(files_hash "${A}")" == "${kept}" ]] && grep "^docker compose --project-directory " "${CALLS}" | grep -q "compose.project.yml"'
 
 echo "== (P13) no shell variable sets the folder =="
 B13="${S}/p13"
@@ -252,6 +282,11 @@ MINDSTONE_PROJECT_DIR="${GAME}" run "${B13}"
 check "(P13) MINDSTONE_PROJECT_DIR in the shell sets no folder" '[[ "${rc}" == 0 && -z "$(value "${B13}" MINDSTONE_PROJECT_DIR)" && ! -e "${B13}/compose.project.yml" ]]'
 
 echo "== (P6) refusals, on a fresh install folder and on a re-run =="
+# refused_exact LABEL REASON ARGS...: as refused, and the reason is exactly REASON (": REASON. Nothing was changed.").
+refused_exact() {
+  local label="$1" reason="$2"; shift 2
+  refused "${label}" "): ${reason}." "$@"
+}
 # refused LABEL WANT ARGS...: fresh (an empty install folder stays empty) and on the install A (byte-equal). @INSTALL@
 # in WANT and ARGS is the install folder of that run. REFUSED_RERUN_ONLY=1: only on A (a folder inside an install
 # exists only in one).
@@ -290,6 +325,49 @@ refused contains-home "or contains one" --project "${PARENT}"
 refused tilde-home "it is a home folder" --project "~"
 refused ssh "it is inside a hidden folder of ${HOME}" --project "${HOME}/.ssh/keys"
 refused config "it is inside a hidden folder of ${HOME}" --project "${HOME}/.config/game"
+refused ssh-itself "it is inside a hidden folder of ${HOME}" --project "${HOME}/.ssh"
+refused config-itself "it is inside a hidden folder of ${HOME}" --project "${HOME}/.config"
+# A part of the path that starts or ends with a space: Compose drops a value's trailing spaces when it reads .env, so
+# "<parent>/home " would be mounted as the home folder beside it.
+mkrepo "${PARENT}/home "; mkrepo "${P}/ lead"; mkrepo "${P}/mid /game"
+refused_exact trailing-space "a part of the path starts or ends with a space, which .env can't keep; rename that folder without the space" --project "${PARENT}/home "
+refused leading-space "a part of the path starts or ends with a space" --project "${P}/ lead"
+refused inner-trailing-space "a part of the path starts or ends with a space" --project "${P}/mid /game"
+# Every system folder the installer names, through its own system_folder (a pure function of the path), and each one
+# this machine has through a whole run.
+eval "$(awk '/^inside_or_at\(\) \{/ { print } /^system_folder\(\) \{/, /^\}$/ { print }' "${INSTALLER}")"
+for root in /etc /usr /var /opt /bin /sbin /lib /lib32 /lib64 /libx32 /boot /proc /sys /dev /run /System /Library /Applications /private/etc /private/var /private/tmp; do
+  check "(P6s) ${root} and what is inside it are system folders" '[[ "$(system_folder "${root}" 2>/dev/null)" == "${root}" && "$(system_folder "${root}/a/b" 2>/dev/null)" == "${root}" ]]'
+done
+check "(P6s) without regard to case: /ETC, /library/Caches, /PRIVATE/VAR/x" '[[ "$(system_folder /ETC 2>/dev/null)" == /ETC && "$(system_folder /library/Caches 2>/dev/null)" == /library && "$(system_folder /PRIVATE/VAR/x 2>/dev/null)" == /private/var ]]'
+for other in /usr2 /optx /home/dev /Users/dev /srv/game /private/x /libfoo /systems /library2 /devices /var2/x; do
+  check "(P6s) ${other} is not a system folder" '[[ -z "$(system_folder "${other}" 2>/dev/null)" ]] && declare -F system_folder >/dev/null'
+done
+for root in /opt /bin /sbin /lib /lib64 /boot /proc /sys /dev /run /System /Library /Applications; do
+  if [[ -d "${root}" ]]; then refused "sys-${root#/}" "it is a system folder (" --project "${root}"; fi
+done
+# On a case-insensitive disk (the macOS default) the same folders under another case are the same folders.
+if [[ -n "${CASELESS}" ]]; then
+  upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+  refused case-home "it is a home folder (${HOME})" --project "$(upper "${HOME}")"
+  refused case-ssh "it is inside a hidden folder of ${HOME}" --project "$(upper "${HOME}")/.ssh"
+  refused case-library "it is a system folder (/Library), or inside one" --project /LIBRARY
+  # A home folder, and an install folder, named in another case than the disk's are compared by their real names too.
+  real_home="${HOME}"; real_ssh="${HOME}/.ssh"
+  HOME="$(upper "${HOME}")" refused_exact case-home-env "it is inside a hidden folder of ${real_home} (one whose name starts with .); use a folder that isn't hidden, such as ${real_home}/projects/my-game" --project "${real_ssh}"
+  HOME="$(upper "${HOME}")" refused_exact case-home-env-itself "it is a home folder (${real_home}), or contains one; use a folder of its own, such as ${real_home}/projects/my-game" --project "${real_home}"
+  HOME="$(upper "${HOME}")" refused_exact case-library-env "it is ${real_home}/Library, or inside it; use a folder outside it, such as ${real_home}/projects/my-game" --project "${real_home}/Library/game"
+  run "$(upper "${S}/fresh-case-contains")" --project "${S}"
+  check "(P6) case-install-contains: an install folder given in another case is still inside the folder" '[[ "${rc}" != 0 && "${out}" == *"): it is the install folder ($(upper "${S}/fresh-case-contains")), or contains it; use a folder outside the install folder. Nothing was changed."* ]]'
+  # The boot disk under /Volumes (a link to /) is the same folder as the path from /.
+  boot=""; for v in /Volumes/*; do if [[ -L "${v}" && "$(readlink "${v}")" == / ]]; then boot="${v}"; break; fi; done
+  if [[ -n "${boot}" ]]; then
+    refused_exact volumes-boot "it is inside a hidden folder of ${real_home} (one whose name starts with .); use a folder that isn't hidden, such as ${real_home}/projects/my-game" --project "${boot}${real_ssh}"
+  fi
+  mkdir -p "${A}/updater"
+  run "$(upper "${A}")" --project "${A}/updater"
+  check "(P6) case-install: an install folder given in another case still holds the folder" '[[ "${rc}" != 0 && "${out}" == *"it is inside the install folder ("* ]]'
+fi
 refused library "it is ${HOME}/Library, or inside it" --project "${HOME}/Library/game"
 mkdir -p "${A}/updater" "${A}/data/workspaces"
 refused install-folder "it is the install folder (@INSTALL@)" --project "@INSTALL@"
@@ -307,6 +385,61 @@ mkrepo "${P}/svc"; owner "${P}/svc" 999 999
 STUB_ENGINE=native refused below-uid-min "owned by uid 999, below UID_MIN (1000" --project "${P}/svc"
 mkrepo "${P}/nobody"; owner "${P}/nobody" 65534 65534
 STUB_ENGINE=native refused above-uid-max "owned by uid 65534, above UID_MAX (60000" --project "${P}/nobody"
+mkrepo "${P}/ownerless"; owner "${P}/ownerless" UNREADABLE UNREADABLE
+refused owner-unreadable "its owner can't be read" --project "${P}/ownerless"
+# realpath failing: the folder's real name can't be read, so nothing is compared.
+RPF="${TMP_DIR}/realpath-fails"; mkdir -p "${RPF}"; printf '#!/bin/sh\nexit 1\n' >"${RPF}/realpath"; chmod +x "${RPF}/realpath"
+PATH="${RPF}:${PATH}" refused realpath-fails "its real name can't be read (realpath failed)" --project "${GAME}"
+# File systems: only those measured for other names that reach .git (APFS; ext4, xfs, btrfs) take a project folder.
+USE_APFS="use a folder on an APFS volume"
+fs_leg() { # fs_leg TYPE REASON: a repo on that file system (as findmnt and df report it) is refused with REASON
+  mkrepo "${P}/fs-$1"; printf '%s\t%s\n' "${P}/fs-$1" "$1" >>"${FAKE_FS}"
+  refused_exact "fs-$1" "$2" --project "${P}/fs-$1"
+}
+fs_leg hfs "this folder is on HFS+ (Mac OS Extended), where other names reach .git; ${USE_APFS}"
+fs_leg exfat "this folder is on exFAT, where other names reach .git; ${USE_APFS}"
+fs_leg msdos "this folder is on FAT, which a project folder hasn't been checked on; ${USE_APFS}"
+fs_leg vfat "this folder is on FAT, which a project folder hasn't been checked on; ${USE_APFS}"
+fs_leg ntfs "this folder is on NTFS, which a project folder hasn't been checked on; ${USE_APFS}"
+fs_leg fuseblk "this folder is on NTFS, which a project folder hasn't been checked on; ${USE_APFS}"
+fs_leg 9p "this folder is a Windows drive shared into Linux, which a project folder hasn't been checked on; ${USE_APFS}"
+fs_leg drvfs "this folder is a Windows drive shared into Linux, which a project folder hasn't been checked on; ${USE_APFS}"
+for net in nfs smbfs cifs afpfs; do fs_leg "${net}" "this folder is on a network file system (${net}), which a project folder doesn't support; ${USE_APFS} on this computer's own disk"; done
+fs_leg zfs "this folder is on zfs, which a project folder hasn't been checked on; ${USE_APFS}"
+fs_leg UNREADABLE "this folder's file system can't be read; ${USE_APFS}"
+mkrepo "${P}/fs-linux-exfat"; printf '%s\t%s\n' "${P}/fs-linux-exfat" exfat >>"${FAKE_FS}"; owner "${P}/fs-linux-exfat" 1500 1500
+STUB_ENGINE=native refused_exact fs-linux-exfat "this folder is on exFAT, where other names reach .git; use a folder on an ext4, xfs or btrfs file system" --project "${P}/fs-linux-exfat"
+# SMOKE_REAL_HFS, SMOKE_REAL_EXFAT: git repos on real HFS+ and exFAT volumes (hdiutil images on a Mac), detected for
+# real (no stand-in) and refused.
+if [[ -n "${SMOKE_REAL_HFS:-}" ]]; then refused_exact real-hfs "this folder is on HFS+ (Mac OS Extended), where other names reach .git; ${USE_APFS}" --project "${SMOKE_REAL_HFS}"; fi
+if [[ -n "${SMOKE_REAL_EXFAT:-}" ]]; then refused_exact real-exfat "this folder is on exFAT, where other names reach .git; ${USE_APFS}" --project "${SMOKE_REAL_EXFAT}"; fi
+for ok_fs in apfs ext4 xfs btrfs; do
+  mkrepo "${P}/fs-ok-${ok_fs}"; printf '%s\t%s\n' "${P}/fs-ok-${ok_fs}" "${ok_fs}" >>"${FAKE_FS}"
+  run "${S}/fs-ok-${ok_fs}" --project "${P}/fs-ok-${ok_fs}"
+  check "(P6f) a folder on ${ok_fs} is accepted" '[[ "${rc}" == 0 && "$(value "${S}/fs-ok-${ok_fs}" MINDSTONE_PROJECT_DIR)" == "${P}/fs-ok-${ok_fs}" ]]'
+done
+# Submodules: each mark of one refuses the folder (the agent could change what a submodule points to).
+SUBMSG="this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules"
+mkrepo "${P}/sub-gitmodules"; printf '[submodule "lib"]\n\tpath = lib\n\turl = ../lib\n' >"${P}/sub-gitmodules/.gitmodules"
+refused_exact sub-gitmodules "${SUBMSG}" --project "${P}/sub-gitmodules"
+mkrepo "${P}/sub-config"; "${REAL_GIT}" -C "${P}/sub-config" config submodule.lib.url ../lib
+refused_exact sub-config "${SUBMSG}" --project "${P}/sub-config"
+mkrepo "${P}/sub-modules"; mkdir -p "${P}/sub-modules/.git/modules"
+refused_exact sub-modules "${SUBMSG}" --project "${P}/sub-modules"
+mkrepo "${P}/sub-gitlink"; "${REAL_GIT}" -C "${P}/sub-gitlink" update-index --add --cacheinfo "160000,$("${REAL_GIT}" -C "${P}/sub-gitlink" rev-parse HEAD),lib"
+refused_exact sub-gitlink "${SUBMSG}" --project "${P}/sub-gitlink"
+mkrepo "${P}/sub-lib"; mkrepo "${P}/sub-real"
+"${REAL_GIT}" -C "${P}/sub-real" -c protocol.file.allow=always submodule add -q "${P}/sub-lib" lib >/dev/null 2>&1
+"${REAL_GIT}" -C "${P}/sub-real" -c user.name=t -c user.email=t@example.com commit -qm sub
+refused_exact sub-real "${SUBMSG}" --project "${P}/sub-real"
+mkrepo "${P}/sub-badindex"; printf 'not an index' >"${P}/sub-badindex/.git/index"
+refused_exact sub-index-unreadable "its git index can't be read to check for submodules (is git installed?); install git, or use a clone git can read" --project "${P}/sub-badindex"
+# Windows through WSL waits for the Windows test, as install-stack.ps1's -Project does.
+WSL_DISTRO_NAME=Ubuntu run "${S}/fresh-wsl" --project "${GAME}"
+check "(P6) wsl: refused with the Windows message, nothing made" '[[ "${rc}" != 0 && "${out}" == *"A project folder isn'"'"'t supported on Windows yet; it needs its Windows test first. This is Windows (WSL): run the installer without --project for now, or with --no-project to remove one. Nothing was changed."* && ! -e "${S}/fresh-wsl" ]]'
+kept="$(files_hash "${A}")"
+WSL_DISTRO_NAME=Ubuntu run "${A}"
+check "(P6) wsl: a stored folder is refused the same way, nothing changed" '[[ "${rc}" != 0 && "${out}" == *"it needs its Windows test first. This is Windows (WSL)"* && "$(files_hash "${A}")" == "${kept}" ]]'
 mkdir -p "${P}/nogit"
 refused no-git "it has no .git: run git init there first" --project "${P}/nogit"
 mkdir -p "${P}/worktree"; printf 'gitdir: /elsewhere/.git/worktrees/w\n' >"${P}/worktree/.git"
@@ -391,12 +524,12 @@ check "(P12) a folder that was moved: refused, it doesn't exist" '[[ "${rc}" != 
 echo "== (P7) --no-project and --uninstall =="
 run "${M}" --no-project
 check "(P7) --no-project goes ahead even though the stored folder is gone" '[[ "${rc}" == 0 ]]'
-check "(P7) --no-project removes compose.project.yml, the caseless file and the four keys" '[[ ! -e "${M}/compose.project.yml" && ! -e "${M}/compose.project-caseless.yml" && -z "$(value "${M}" MINDSTONE_PROJECT_DIR)$(value "${M}" MINDSTONE_SANDBOX_UID)$(value "${M}" MINDSTONE_SANDBOX_GID)$(value "${M}" MINDSTONE_PROJECT_CASELESS)" ]]'
+check "(P7) --no-project removes compose.project.yml, the caseless file and the four keys" '[[ ! -e "${M}/compose.project.yml" && ! -e "${M}/compose.project-caseless.yml" && -z "$(value "${M}" MINDSTONE_PROJECT_DIR)$(value "${M}" MINDSTONE_SANDBOX_UID)$(value "${M}" MINDSTONE_SANDBOX_GID)$(value "${M}" MINDSTONE_PROJECT_CASELESS)$(value "${M}" MINDSTONE_PROJECT_ID)" ]]'
 check "(P7) and the compose calls no longer carry it" '! grep "^docker compose " "${CALLS}" | grep -q "compose.project"'
 before_game="$(tree_hash "${GAME}")"
 run "${A}" --uninstall
 check "(P7) --uninstall stops the stack with the project's files, so the sandbox is found" '[[ "${rc}" == 0 ]] && grep "^docker compose " "${CALLS}" | grep -q "compose.project.yml.* down"'
-check "(P7) --uninstall removes compose.project.yml and the four keys, and says a reinstall needs --project" '[[ ! -e "${A}/compose.project.yml" && ! -e "${A}/compose.project-caseless.yml" && -z "$(value "${A}" MINDSTONE_PROJECT_DIR)$(value "${A}" MINDSTONE_SANDBOX_UID)$(value "${A}" MINDSTONE_SANDBOX_GID)$(value "${A}" MINDSTONE_PROJECT_CASELESS)" && "${out}" == *"a reinstall"*"needs --project again"* ]]'
+check "(P7) --uninstall removes compose.project.yml and the four keys, and says a reinstall needs --project" '[[ ! -e "${A}/compose.project.yml" && ! -e "${A}/compose.project-caseless.yml" && -z "$(value "${A}" MINDSTONE_PROJECT_DIR)$(value "${A}" MINDSTONE_SANDBOX_UID)$(value "${A}" MINDSTONE_SANDBOX_GID)$(value "${A}" MINDSTONE_PROJECT_CASELESS)$(value "${A}" MINDSTONE_PROJECT_ID)" && "${out}" == *"a reinstall"*"needs --project again"* ]]'
 check "(P7) --uninstall never touches the folder" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]]'
 
 echo "== (P11) --with-godot =="

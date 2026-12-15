@@ -48,7 +48,8 @@ cleanup() {
   done
   rm -rf "${T}"
   # bash 3.2 reports an unbound variable to an EXIT trap as status 0: only reaching the end counts.
-  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
+  # Said whatever the status: bash 3.2 reports it as 0, newer bash as 1.
+  if [[ -z "${completed}" ]]; then echo "ERROR: the mutation check stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
   exit "${status}"
 }
 trap cleanup EXIT
@@ -120,6 +121,30 @@ judge() {
 }
 selected() { [[ -z "${ONLY:-}" ]] || [[ "$1" =~ ^(${ONLY})$ ]]; }
 
+# MUTATION_JOBS=N: run up to N copy mutants (installer, server) at once, each smoke on a port base of its own
+# (base + 100 per slot). Mutants written into the source wait for those to finish and run alone.
+JOBS="${MUTATION_JOBS:-1}"
+pending_pids=(); pending_ids=(); pending_kinds=(); pending_tags=()
+judge_or_queue() { # judge_or_queue ID KIND TAG [ENV=VALUE...]: runs the smoke for a copy mutant, now or queued
+  local id="$1" kind="$2" tag="$3" slot; shift 3
+  if [[ "${JOBS}" -le 1 ]]; then run_smoke "${kind}" "$@"; judge "${id}" "${kind}" "${tag}"; return 0; fi
+  slot=${#pending_pids[@]}
+  ( run_smoke "${kind}" MINDSTONE_SMOKE_PORT_BASE=$((MINDSTONE_SMOKE_PORT_BASE + 100 * (slot + 1))) "$@"
+    printf '%s' "${out}" >"${T}/job-${id}.out"; printf '%s' "${mrc}" >"${T}/job-${id}.rc" ) &
+  pending_pids+=("$!"); pending_ids+=("${id}"); pending_kinds+=("${kind}"); pending_tags+=("${tag}")
+  [[ ${#pending_pids[@]} -lt "${JOBS}" ]] || drain
+}
+drain() { # drain: waits for the queued smokes and judges each
+  local i
+  [[ ${#pending_pids[@]} -gt 0 ]] || return 0
+  for i in "${!pending_pids[@]}"; do
+    wait "${pending_pids[i]}" || true
+    out="$(cat "${T}/job-${pending_ids[i]}.out" 2>/dev/null || true)"; mrc="$(cat "${T}/job-${pending_ids[i]}.rc" 2>/dev/null || echo 99)"
+    judge "${pending_ids[i]}" "${pending_kinds[i]}" "${pending_tags[i]}"
+  done
+  pending_pids=(); pending_ids=(); pending_kinds=(); pending_tags=()
+}
+
 installer_mutant() { # installer_mutant ID TAG OLD NEW [OLD NEW...]
   local id="$1" tag="$2" file="${T}/install-stack-$1.sh"; shift 2
   selected "${id}" || return 0
@@ -127,8 +152,7 @@ installer_mutant() { # installer_mutant ID TAG OLD NEW [OLD NEW...]
   total=$((total + 1))
   python3 "${T}/mutate.py" install-stack.sh "${file}" "$@"
   bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  run_smoke installer INSTALLER="${file}"
-  judge "${id}" installer "${tag}"
+  judge_or_queue "${id}" installer "${tag}" INSTALLER="${file}"
 }
 server_mutant() { # server_mutant ID TAG OLD NEW [OLD NEW...]
   local id="$1" tag="$2" file="${T}/server-$1/server.mjs"; shift 2
@@ -138,12 +162,12 @@ server_mutant() { # server_mutant ID TAG OLD NEW [OLD NEW...]
   mkdir -p "$(dirname "${file}")"
   python3 "${T}/mutate.py" sandbox/server.mjs "${file}" "$@"
   node --check "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  run_smoke confinement SERVER="${file}"
-  judge "${id}" confinement "${tag}"
+  judge_or_queue "${id}" confinement "${tag}" SERVER="${file}"
 }
 source_mutant() { # source_mutant ID KIND TAG FILE OLD NEW: written into FILE, built when TypeScript, put back
   local id="$1" kind="$2" tag="$3" file="$4" built_before="" i; shift 4
   selected "${id}" || return 0
+  drain
   base "${kind}"
   total=$((total + 1))
   for i in "${!BUILT[@]}"; do built_before+="$(sum "${BUILT[i]}")"; done
@@ -173,19 +197,17 @@ installer_mutant I3 "(P6) unreadable: refused" \
   '  [[ -r "${dir}" && -x "${dir}" ]] || project_refuse "it can'"'"'t be read by ${user}"' '  :'
 installer_mutant I4 "(P6) characters: refused" '  [[ "${dir}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || project_refuse' '  [[ "${dir}" =~ ^/.*$ ]] || project_refuse'
 installer_mutant I5 "(P6) root: refused" '  [[ "${dir}" != "/" ]] || project_refuse "it is the root folder"' '  :'
-installer_mutant I6 "(P6) usr-bin: refused" '      project_refuse "it is a system folder (/${first}), or inside one" ;;' '      : ;;'
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  installer_mutant I7 "(P6) etc: refused" '        ! inside_or_at "${dir}" "${h}" || project_refuse "it is a system folder (${h}), or inside one"' '        :'
-fi
-installer_mutant I8 "(P6) home: refused" '    [[ "${dir}" != "${home}" && "${home}/" != "${dir}/"* ]] || project_refuse "it is a home folder (${home}), or contains one"' '    :'
-installer_mutant I9 "(P6) contains-home: refused" '    [[ "${dir}" != "${home}" && "${home}/" != "${dir}/"* ]] || project_refuse' '    [[ "${dir}" != "${home}" ]] || project_refuse'
+installer_mutant I6 "(P6) usr-bin: refused" $'      printf \'/%s\' "${shown}" ;;' '      : ;;'
+installer_mutant I7 "(P6s) /private/etc and what" $'        if inside_or_at "${lower}" "${h}"; then printf \'%s\' "${h}"; return 0; fi' '        :' 
+installer_mutant I8 "(P6) home: refused" '    if is_or_under "${home}" "${dir}"; then' '    if false; then'
+installer_mutant I9 "(P6) contains-home: refused" '    if is_or_under "${home}" "${dir}"; then' '    if [[ "${home}" -ef "${dir}" ]]; then'
 installer_mutant I10 "(P6) account-home: refused" '  for h in "${HOME}" "$(account_home "$(id -u)" || true)" "$(account_home "${PROJECT_UID}" || true)"; do' '  for h in "${HOME}"; do'
-installer_mutant I11 "(P6) ssh: refused" '    if [[ "${dir}" == "${home}/."* && "${dir}" != "${workspaces}/"* ]]; then' '    if false; then'
+installer_mutant I11 "(P6) ssh: refused" $'      if [[ "$(basename "${a}")" == .* && "$(dirname "${a}")" -ef "${home}" ]]; then' '      if false; then'
 installer_mutant I12 "(P6) workspaces-itself: on a re-run" '  workspaces="${INSTALL_DIR}/data/workspaces"' '  workspaces="${INSTALL_DIR}/data"'
-installer_mutant I13 "(P6) a folder strictly inside the default install folder's data/workspaces/ is allowed" '    if [[ "${dir}" == "${home}/."* && "${dir}" != "${workspaces}/"* ]]; then' '    if [[ "${dir}" == "${home}/."* ]]; then'
-installer_mutant I14 "(P6) library: refused" '    if [[ "$(uname -s)" == "Darwin" ]] && inside_or_at "${dir}" "${home}/Library"; then' '    if false; then'
-installer_mutant I15 "(P6) install-folder: refused" '  if [[ "${dir}" == "${INSTALL_DIR}" || "${INSTALL_DIR}/" == "${dir}/"* ]]; then' '  if false; then'
-installer_mutant I16 "(P6) inside-install: on a re-run" '  if [[ "${dir}" == "${INSTALL_DIR}/"* && "${dir}" != "${workspaces}/"* ]]; then' '  if false; then'
+installer_mutant I13 "(P6) a folder strictly inside the default install folder's data/workspaces/ is allowed" '  if is_or_under "${dir}" "${workspaces}" && [[ ! "${dir}" -ef "${workspaces}" ]]; then in_workspaces=1; fi' '  :'
+installer_mutant I14 "(P6) library: refused" '    if [[ "$(uname -s)" == "Darwin" ]] && is_or_under "${dir}" "${home}/Library"; then' '    if false; then'
+installer_mutant I15 "(P6) install-folder: refused" '  if is_or_under "${INSTALL_DIR}" "${dir}"; then' '  if false; then'
+installer_mutant I16 "(P6) inside-install: on a re-run" '  if is_or_under "${dir}" "${INSTALL_DIR}" && [[ -z "${in_workspaces}" ]]; then' '  if false; then'
 installer_mutant I17 "(P6) root-owned: refused" '  [[ "${PROJECT_UID}" != 0 ]] || project_refuse "it is owned by root (uid 0)"' '  :'
 installer_mutant I18 "(P6) root-group: refused" $'  [[ "${PROJECT_GID}" != 0 ]] || project_refuse "its group is root\'s (gid 0)"' '  :'
 installer_mutant I19 "(P6) no-account: refused" '  account_home "${PROJECT_UID}" >/dev/null || project_refuse' '  true || project_refuse'
@@ -227,16 +249,63 @@ installer_mutant I43 "(P11) --with-godot '4.8-stable' is refused" "GODOT_VERSION
 installer_mutant I44 "(P11) --with-godot 4.8 is stored" '  if [[ -n "${godot_version}" ]]; then env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION' '  if false; then env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION'
 installer_mutant I45 "(P7) --uninstall removes compose.project.yml" '    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR' '    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR'
+# The hidden folder itself, the system list's entries, the spaces rule and comparing without case (review of #618).
+installer_mutant I50 "(P6) ssh-itself: refused" '    a="${dir}"' $'    a="$(dirname "${dir}")"'
+installer_mutant I51 "(P6s) /opt and what" '    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run | system | library | applications)' '    etc | usr | var | bin | sbin | system | library | applications)'
+installer_mutant I52 "(P6s) /System and what" '    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run | system | library | applications)' '    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run)'
+installer_mutant I53 "(P6) trailing-space: refused" '  [[ "${dir}/" != *"/ "* && "${dir}/" != *" /"* ]] || project_refuse' '  true || project_refuse'
+installer_mutant I54 "(P6) leading-space: refused" '  [[ "${dir}/" != *"/ "* && "${dir}/" != *" /"* ]] || project_refuse' '  [[ "${dir}/" != *" /"* ]] || project_refuse'
+installer_mutant I55 "(P6s) without regard to case" $'  lower="$(printf \'%s\' "$1" | tr \'[:upper:]\' \'[:lower:]\')"' '  lower="$1"'
+installer_mutant I59 "(P6) endpoint-unreadable: refused" $'    "") project_refuse "Docker\'s endpoint couldn\'t be read' $'    "") : "Docker\'s endpoint couldn\'t be read'
+installer_mutant I60 "(P6) realpath-fails: refused" '    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse "its real name' '    dir="$(realpath "${dir}" 2>/dev/null)" || true "its real name'
+installer_mutant I61 "(P6) owner-unreadable: refused" $'  owner="$(owner_ids "${dir}")" || project_refuse "its owner can\'t be read"' '  owner="$(owner_ids "${dir}")" || owner="0 0"'
+# File systems measured for names that reach .git, submodules, WSL, and what .env records (security review of #618).
+installer_mutant I65 "(P6) fs-exfat: refused" '  [[ -z "${why}" ]] || project_refuse "${why}"' '  :'
+installer_mutant I66 "(P6) fs-exfat: refused" '    apfs | ext4 | xfs | btrfs) return 0 ;;' '    apfs | ext4 | xfs | btrfs | exfat) return 0 ;;'
+installer_mutant I67 "(P6) fs-hfs: refused" '    apfs | ext4 | xfs | btrfs) return 0 ;;' '    apfs | ext4 | xfs | btrfs | hfs) return 0 ;;'
+installer_mutant I68 "(P6) fs-zfs: refused" $'    *) printf "this folder is on %s, which a project folder hasn\'t been checked on; %s" "${t}" "${use}" ;;' '    *) return 0 ;;'
+installer_mutant I69 "(P6) fs-UNREADABLE: refused" $'    "") printf "this folder\'s file system' $'    "") return 0; printf "this folder\'s file system'
+installer_mutant I70 "(P6) fs-nfs: refused" '    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs)' '    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs) return 0 ;;
+    __never)'
+installer_mutant I71 "(P1) the install goes ahead" '  [[ -n "${mp}" ]] || return 0' '  return 0'
+installer_mutant I72 "(P6) fs-linux-exfat: refused" '  if [[ "$(uname -s)" == "Darwin" ]]; then use="use a folder on an APFS volume"; else' '  if true; then use="use a folder on an APFS volume"; else'
+installer_mutant I73 "(P6) sub-real: refused" '  rc=0; submodules "${dir}" || rc=$?' '  rc=1'
+installer_mutant I74 "(P6) sub-gitmodules: refused" '  if [[ -f "${dir}/.gitmodules" ]] && grep' '  if false && [[ -f "${dir}/.gitmodules" ]] && grep'
+installer_mutant I75 "(P6) sub-config: refused" '  if [[ -f "${dir}/.git/config" ]] && grep' '  if false && [[ -f "${dir}/.git/config" ]] && grep'
+installer_mutant I76 "(P6) sub-modules: refused" '  [[ ! -e "${dir}/.git/modules" ]] || return 0' '  :'
+installer_mutant I77 "(P6) sub-gitlink: refused" $'  if grep -q \'^160000 \' <<<"${staged}"; then return 0; fi' '  :'
+installer_mutant I78 "(P6) sub-index-unreadable: refused" $'    2) project_refuse "its git index can\'t be read' $'    2) : "its git index can\'t be read'
+installer_mutant I79 "(P2) nothing in the folder" '-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage' 'ls-files --stage'
+installer_mutant I80 "(P6) wsl: refused" '  elif in_wsl && [[' '  elif false && [['
+installer_mutant I81 "(P6) wsl: a stored folder" '[[ -n "${arg_project}" || -n "$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)" ]]; then
+    fail "${wsl_hold}"' '[[ -n "${arg_project}" ]]; then
+    fail "${wsl_hold}"'
+installer_mutant I82 "(P1) .env records" '    env_set "${ENV_FILE}" MINDSTONE_PROJECT_ID <<<"${PROJECT_ID}"' '    :'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
+CASELESS_HERE=""
 if [[ -e "${PROBE}/.GIT" && "${PROBE}/.GIT" -ef "${PROBE}/.git" ]]; then
+  CASELESS_HERE=1
   installer_mutant I46 "(P1) a case-insensitive folder" '  if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi' '  :'
 else
+  # Only a case-sensitive folder can hold a spelling of .git that stat can't follow (a link loop).
+  server_mutant S31 "(C12) spelling-unreadable" '      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;' '      continue;'
   installer_mutant I46 "(P1) a case-sensitive folder" '  if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi' '  PROJECT_CASELESS=1'
 fi
+# Real names, which only a case-insensitive disk can tell from the names given.
+if [[ -n "${CASELESS_HERE}" ]]; then
+  installer_mutant I56 "(P6) case-library: refused" '    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse' '    true || project_refuse'
+  # Identity, not text: another case of a home or the install folder is the same folder.
+  installer_mutant I57 "(P6) case-home-env-itself: refused" '    if is_or_under "${home}" "${dir}"; then' '    if [[ "${dir}" == "${home}" || "${home}/" == "${dir}/"* ]]; then'
+  installer_mutant I58 "(P6) case-install:" '  if is_or_under "${dir}" "${INSTALL_DIR}" && [[ -z "${in_workspaces}" ]]; then' '  if [[ "${dir}" == "${INSTALL_DIR}/"* && -z "${in_workspaces}" ]]; then'
+  installer_mutant I62 "(P6) case-install-contains" '  if is_or_under "${INSTALL_DIR}" "${dir}"; then' '  if [[ "${INSTALL_DIR}" == "${dir}" || "${INSTALL_DIR}/" == "${dir}/"* ]]; then'
+  installer_mutant I63 "(P6) case-home-env: refused" '"$(dirname "${a}")" -ef "${home}"' '"$(dirname "${a}")" == "${home}"'
+  installer_mutant I64 "(P6) case-library-env: refused" 'is_or_under "${dir}" "${home}/Library"; then' 'inside_or_at "${dir}" "${home}/Library"; then'
+fi
 installer_mutant I47 "(P9) a folder another account owns" '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"' '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"1000"'
-installer_mutant I48 "(P1) .env holds the resolved folder" '  dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || project_refuse' '  dir="$(cd "${given}" 2>/dev/null && pwd -L)" || project_refuse'
+# Links not followed at all: neither cd -P nor realpath (each alone would still follow them).
+installer_mutant I48 "(P1) .env holds the resolved folder" '  dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || project_refuse' '  dir="$(cd "${given}" 2>/dev/null && pwd -L)" || project_refuse' '    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse "its real name' '    true || project_refuse "its real name'
 installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail' '  [[ -n "${arg_project}" || "${no_project}" == 1 ]] || arg_project="${MINDSTONE_PROJECT_DIR:-}"
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail'
 
@@ -269,6 +338,15 @@ server_mutant S20 "(C13) as uid 0" 'if (typeof process.getuid === "function" && 
 server_mutant S21 "(C13) as gid 0" 'process.getuid() === 0 || process.getgid() === 0 || process.getgroups().includes(0)' 'process.getuid() === 0 || process.getgroups().includes(0)'
 server_mutant S22 "(C13) as groups 0" ' || process.getgroups().includes(0))) {' ')) {'
 server_mutant S23 "(C12) no-project: a command" '  if (state.problem) throw refusal(503, "ENOPROJECT"' '  if (false) throw refusal(503, "ENOPROJECT"'
+# A submodule in the project stops writes and commands (security review of #618), however it is marked.
+server_mutant S24 "(C15) gitmodules: a write" '  if (submodule) {' '  if (false) {'
+server_mutant S25 "(C15) gitmodules: a write" '  if (gitmodules !== undefined && SUBMODULE_SECTION.test(gitmodules)) return ".gitmodules";' ''
+server_mutant S26 "(C15) config: a write" '  if (config !== undefined && SUBMODULE_SECTION.test(config)) return "a [submodule] section in .git/config";' ''
+server_mutant S27 "(C15) modules: a write" '    return ".git/modules";' '    void 0;'
+server_mutant S28 "(C15) gitlink: a write" '  if (await indexHasGitlink(join(PROJECT_DIR, ".git", "index"))) return "a submodule in the index";' ''
+server_mutant S29 "(C15) gitlink, index version 3: a write" '    if (version >= 3 && (b.readUInt16BE(at + 60) & 0x4000)) name += 2;' ''
+server_mutant S30 "(C15) gitlink, index version 4: a write" '    if (version === 4) {' '    if (false) {'
+server_mutant S32 "(C15) /v1/project gives" '          identity = { dev: String(info.dev), ino: String(info.ino) };' ''
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -286,14 +364,17 @@ fi
 # === The doctor: the project lines' severity ==========================================================================
 source_mutant D1 doctor "(D2) set but not mounted" packages/mindstone-core/src/doctor/doctor.ts '        check(checks, "fail", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox' '        check(checks, "pass", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox'
 source_mutant D2 doctor "(D3) mounted with a problem" packages/mindstone-core/src/doctor/doctor.ts '      } else if (result.problem || !result.mounted || !result.gitReadOnly) {' '      } else if (result.problem !== result.problem) {'
+source_mutant D4 doctor "(D8) another folder at the approved path" packages/mindstone-core/src/doctor/doctor.ts '  return match[1] !== result.dev || match[2] !== result.ino;' '  return false;'
 source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-core/src/doctor/doctor.ts '        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can'"'"'t be checked`, result.error);' '        check(checks, "pass", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can'"'"'t be checked`, result.error);'
 
+drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above, less the ones this machine can't run (I7 off macOS, E2 with one group).
-all=$((49 + 23 + 4 + 2 + 3))
-[[ "$(uname -s)" == "Darwin" ]] || all=$((all - 1))
-[[ "$(id -G | wc -w | tr -d ' ')" -gt 1 ]] || all=$((all - 1))
+# Every mutant written above that this machine runs: 116 everywhere; on a case-insensitive disk the 6 that only it can
+# tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
+all=116
+if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
+[[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -z "${ONLY:-}" && "${total}" -ne "${all}" ]]; then echo "ERROR: ${total} mutants ran, ${all} expected on this machine" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
