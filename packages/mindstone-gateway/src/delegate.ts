@@ -60,7 +60,7 @@ export function delegationLimits(config: MindStoneConfig | undefined): Delegatio
  * agent (a Console turn runs as `default`, a connector turn as routing.defaultAgentId), so both read as
  * routing.defaultAgentId when it is set. Otherwise one agent would be offered an alias of itself.
  */
-function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
+export function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
   const configuredDefault = config?.routing?.defaultAgentId;
   return id === "default" && typeof configuredDefault === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(configuredDefault) ? configuredDefault : id;
 }
