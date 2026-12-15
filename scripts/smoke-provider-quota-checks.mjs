@@ -368,6 +368,68 @@ if (PHASE === "surfaces") {
     check("toolfirst never finished", !answer.text.includes('"finish_reason":"stop"'), "a refused turn must not end the stream as a finished reply");
   }
 
+  // A refused turn AFTER an answered one in the same session (#609 closing pass): Pi omits the refused attempt from the
+  // session's messages before its retry is cancelled, so a reply read from the session would be the previous turn's.
+  // Each surface answers the refusal, never that old reply again, and asks the provider once for it.
+  const ANSWERED = "Answered once.";
+  async function afterAnswer(name, surface, first, second, judge) {
+    const one = await first();
+    bodies.push(one.text);
+    check(`${name} first turn answered`, one.text.includes(ANSWERED), `the first turn should be answered: ${one.text.slice(0, 200)}`);
+    const before = stubCalls();
+    const two = await second();
+    bodies.push(two.text);
+    refuse(surface);
+    observe(`turn ${name}, after an answered turn`, { status: two.status, calls: stubCalls() - before, text: two.text.slice(0, 500) });
+    eq(`${name} calls`, stubCalls() - before, 1);
+    check(`${name} not the old reply`, !two.text.includes(ANSWERED), "a refused turn after an answered one replayed the previous reply");
+    judge(two);
+  }
+  const cc = (headers, id, stream = false) => [
+    () => request("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "ANSWERME hello" }] }, { ...headers, "x-mindstone-conversation-id": id }),
+    () => request("/v1/chat/completions", { model: "mindstone/default", stream, messages: [{ role: "user", content: "ANSWERME hello" }, { role: "assistant", content: ANSWERED }, { role: "user", content: "hello again" }] }, { ...headers, "x-mindstone-conversation-id": id }),
+  ];
+  const quota429 = (name, text) => (answer) => {
+    eq(`${name} status`, answer.status, 429);
+    eq(`${name} code`, answer.json?.error?.code ?? answer.json?.code, "provider_quota");
+    eq(`${name} text`, answer.json?.error?.message ?? answer.json?.error, text);
+    eq(`${name} x-should-retry`, answer.headers.get("x-should-retry"), "false");
+  };
+  await afterAnswer("second turn, chat completions", "openai-chat-completions", ...cc({}, "smoke-two-cc"), quota429("second turn, chat completions", adminText("weekly")));
+  await afterAnswer("second turn, chat completions streamed", "openai-chat-completions", ...cc({}, "smoke-two-cc-stream", true), quota429("second turn, chat completions streamed", adminText("weekly")));
+  await afterAnswer("second turn, console", "openai-chat-completions", ...cc(ADMIN, "smoke-two-console"), (answer) => {
+    eq("second turn, console status", answer.status, 200);
+    eq("second turn, console reply", answer.json?.choices?.[0]?.message?.content, adminText("weekly"));
+  });
+  await afterAnswer(
+    "second turn, responses",
+    "openai-responses",
+    () => request("/v1/responses", { model: "mindstone/default", input: "ANSWERME hello" }, { ...USER, "x-mindstone-conversation-id": "smoke-two-responses" }),
+    () => request("/v1/responses", { model: "mindstone/default", input: "hello again" }, { ...USER, "x-mindstone-conversation-id": "smoke-two-responses" }),
+    quota429("second turn, responses", USER_TEXT),
+  );
+  await afterAnswer(
+    "second turn, rest",
+    "gateway-rest",
+    () => request("/chat/send", { text: "ANSWERME hello", sessionKey: "smoke-two-rest" }),
+    () => request("/chat/send", { text: "hello again", sessionKey: "smoke-two-rest" }),
+    quota429("second turn, rest", adminText("weekly")),
+  );
+  await afterAnswer(
+    "second turn, rpc",
+    "gateway-rpc",
+    () => request("/rpc", { id: "two-1", method: "chat.send", params: { agentId: "default", text: "ANSWERME hello", sessionKey: "smoke-two-rpc" } }),
+    () => request("/rpc", { id: "two-2", method: "chat.send", params: { agentId: "default", text: "hello again", sessionKey: "smoke-two-rpc" } }),
+    quota429("second turn, rpc", adminText("weekly")),
+  );
+  await afterAnswer(
+    "second turn, agent runs",
+    "gateway-app-engine",
+    () => request("/agents/default/runs", { input: "ANSWERME hello" }),
+    () => request("/agents/default/runs", { input: "hello again" }),
+    quota429("second turn, agent runs", adminText("weekly")),
+  );
+
   // The OpenAI shape (the account's own error code) is recognized too: the kind is unknown, so the Admin's text
   // names no limit.
   await refused("openai insufficient_quota", "openai-chat-completions", "/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "OPENAIQUOTA hello" }] }, { "x-mindstone-conversation-id": "smoke-openai" }, adminText("unknown"));
@@ -534,6 +596,18 @@ if (PHASE === "connector") {
   const lines = logText().split("\n").filter((line) => line.includes("[mindstone] provider_quota:"));
   eq("connector one log line per turn", lines.length - linesBefore, 4);
   eq("connector log lines name the connector", lines.filter((line) => line.includes("a connector telegram turn was refused by provider stub for model m1 (weekly limit)")).length, 4);
+
+  // A direct message refused after an answered one (#609 closing pass): the sender gets the refusal, never the
+  // previous reply again.
+  const callsBeforeTwo = stubCalls();
+  await pushed(104, "888", "ANSWERME hi");
+  const answered = await waitFor(5);
+  await pushed(105, "888", "hello again");
+  const afterAnswered = await waitFor(6);
+  observe("connector replies after an answered turn", afterAnswered.slice(4).map((message) => message.text));
+  eq("connector answered turn", answered[4]?.text, "Answered once.");
+  eq("connector refused turn after an answered one", afterAnswered[5]?.text, USER_TEXT);
+  eq("connector two turns, two model requests", stubCalls() - callsBeforeTwo, 2);
 }
 
 if (PHASE === "connector-approval") {

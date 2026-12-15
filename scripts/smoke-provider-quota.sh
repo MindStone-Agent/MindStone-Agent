@@ -118,6 +118,8 @@ createServer((req, res) => {
     // The marker the client wrote in its message, wherever the shape put it (a string, or parts of text).
     const text = JSON.stringify(messages);
     const afterTool = messages.some((message) => message.role === "tool");
+    // The last thing the user wrote, for a marker that must not stay in force for the turns after it.
+    const lastUser = JSON.stringify([...messages].reverse().find((message) => message.role === "user")?.content ?? "");
     appendFileSync(LOG, `${JSON.stringify({ afterTool, stream: body.stream === true })}\n`);
     if (/OVERLOAD/.test(text)) {
       // The control: a 429 with Retry-After, of no captured shape. It must stay the failed call it was.
@@ -139,6 +141,15 @@ createServer((req, res) => {
     }
     if (/OPENAIQUOTA/.test(text)) {
       refuse(res, OPENAI_BODY);
+      return;
+    }
+    if (/ANSWERME/.test(lastUser)) {
+      // An ordinary answer, so the turn after it in the same session is not the session's first.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk({ role: "assistant", content: "" }, null));
+      res.write(chunk({ content: "Answered once." }, null));
+      res.write(chunk({}, "stop"));
+      res.end("data: [DONE]\n\n");
       return;
     }
     if (/TOOLFIRST/.test(text) && !afterTool) {
