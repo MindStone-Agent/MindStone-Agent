@@ -264,13 +264,13 @@ A provider can refuse a model call because the account behind it is out of usage
 
 **What is recognized.** Only a `429`, and only from a field where the provider gives one:
 
-| Provider shape | Read from | Limit |
+| Provider answer | Read from | Limit |
 | --- | --- | --- |
 | OpenAI API | `error.code` exactly `insufficient_quota` | unknown |
 | Ollama Cloud, captured 2026-12-13 | `error.message` containing `reached your weekly usage limit` | weekly |
 | Ollama Cloud, inferred (no answer seen yet) | `error.message` containing `reached your session usage limit` | session |
 
-Ollama Cloud's answer carries no code and no type, so its rows match a phrase, word for word, and only inside the body's `message` field (the HTTP body's `error.message`), never elsewhere in the answer: a rate-limit answer that quotes the phrase in another field is not a quota refusal. The session row is inferred from the weekly capture (the same answer with "session" in place of "weekly") and will be replaced by a captured body when one is seen. The table is one list in `packages/mindstone-core/src/routing/provider-quota.ts`, each row with where it came from. A `429` of any other shape, and a body of one of these shapes on another status (a `400`, a `500`), is the failed model call it always was: it is retried as before and answered as `model_call_failed` (#147, #551). Nothing of the provider's answer is kept: not its account, not its message, not its URL, not its key.
+Ollama Cloud's answer carries no code and no type, so its rows match a phrase, word for word, and only inside the body's `message` field (the HTTP body's `error.message`), never elsewhere in the answer: a rate-limit answer that quotes the phrase in another field is not a quota refusal. The session row is inferred from the weekly capture (the same answer with "session" in place of "weekly") and will be replaced by a captured body when one is seen. The table is one list in `packages/mindstone-core/src/routing/provider-quota.ts`, each row with where it came from. Any other `429`, and one of these answers on another status (a `400`, a `500`), is the failed model call it always was: it is retried as before and answered as `model_call_failed` (#147, #551). Nothing of the provider's answer is kept: not its account, not its message, not its URL, not its key.
 
 The text depends on who is asking, and is the same on every surface:
 
@@ -297,7 +297,7 @@ When the refused model call is a later round of a turn that had already written 
 
 Every answer in the table is also one line in the gateway's log, so the log shows that a turn was refused this way:
 `[mindstone] provider_quota: a <surface> turn was refused by provider <provider> for model <model> (<weekly or session> limit)`
-The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>`, and each refused turn is exactly one line. The line never names the user, the sender, the session, the message or anything the provider wrote: only the surface, the provider, the model and which limit it was (`(quota)` when the shape doesn't say). The refusal is not recorded for `mindstone doctor` or `GET /admin/status` in this change (#601).
+The surface is `openai-chat-completions`, `openai-responses`, `gateway-rpc`, `gateway-rest`, `gateway-app-engine`, or `connector <id>`, and each refused turn is exactly one line. The line never names the user, the sender, the session, the message or anything the provider wrote: only the surface, the provider, the model and which limit it was (`(quota)` when the answer doesn't say). The refusal is not recorded for `mindstone doctor` or `GET /admin/status` in this change (#601).
 
 Every `provider_quota` answer carries `x-should-retry: false`, as the setup answer does, so an OpenAI client doesn't ask again by itself (its SDK retries a `429` otherwise, and each retry would be refused the same way). It carries no `Retry-After`: the provider's own is not passed on, and the text says what a person can do instead.
 
