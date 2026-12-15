@@ -133,6 +133,52 @@ if [[ -n "${GODOT_SMOKE_GUT_TARBALL:-}" ]]; then
   echo "PASS: F2 addons/gut equals the archive but for the 13 re-saved .import files"
 fi
 
+# --- The verdict functions against real Godot 4.8 / GUT 9.7.1 output (scripts/fixtures/godot-gut-logs) ---
+# shellcheck source=lib/godot-checks.sh
+source "${SCRIPT_DIR}/lib/godot-checks.sh"
+LOGS="${PROJECT_ROOT}/scripts/fixtures/godot-gut-logs"
+v=0
+godot_gut_verdict "${LOGS}/good.log" 1 test_collect_emits_collected >/dev/null || { echo "FAIL: V1 a real pass is not a pass: $(godot_gut_verdict "${LOGS}/good.log" 1 test_collect_emits_collected || true)" >&2; v=1; }
+godot_gut_verdict "${LOGS}/good.log" 2 test_collect_emits_collected >/dev/null && { echo "FAIL: V1 one test passed a minimum of two" >&2; v=1; }
+godot_gut_verdict "${LOGS}/good.log" 1 test_not_there >/dev/null && { echo "FAIL: V1 a missing test name passed" >&2; v=1; }
+for bad in no-import failing-test parse-test-gut; do
+  godot_gut_verdict "${LOGS}/${bad}.log" 1 test_collect_emits_collected >/dev/null && { echo "FAIL: V1 the verdict passed ${bad}.log" >&2; v=1; }
+done
+# The parse error that still prints "All tests passed!" is refused for its error line, not for the summary.
+grep -q 'All tests passed' "${LOGS}/parse-test-gut.log" || { echo "FAIL: V1 the parse-error log no longer shows the trap (All tests passed)" >&2; v=1; }
+godot_error_lines "${LOGS}/good.log" >/dev/null || { echo "FAIL: V2 error lines found in a good run" >&2; v=1; }
+for bad in parse-main-import parse-main-quit parse-test-gut no-import; do
+  godot_error_lines "${LOGS}/${bad}.log" >/dev/null && { echo "FAIL: V2 no error line found in ${bad}.log" >&2; v=1; }
+done
+godot_error_lines "${LOGS}/parse-test-quit.log" >/dev/null || { echo "FAIL: V2 --quit is expected to say nothing about a parse error in tests/" >&2; v=1; }
+[[ "${v}" == "0" ]] || exit 1
+echo "PASS: V1 the GUT verdict passes the real pass and refuses a missing import, a failing test, and a parse error that still prints All tests passed"
+echo "PASS: V2 the error-line check finds the parse errors and the import message, and --quit alone misses a parse error in tests/"
+# The commands the skill and the smokes share
+for c in GODOT_CMD_IMPORT GODOT_CMD_QUIT GODOT_CMD_GUT GODOT_CMD_CHECK_ONLY GODOT_CMD_VERSION; do
+  [[ "${!c}" == godot* ]] || { echo "FAIL: V3 ${c} is not a godot command" >&2; exit 1; }
+done
+[[ "${GODOT_CMD_IMPORT}" == *"--headless"* && "${GODOT_CMD_QUIT}" == *"--headless"* && "${GODOT_CMD_GUT}" == *"--headless"* && "${GODOT_CMD_GUT}" == *"-gexit"* ]] || { echo "FAIL: V3 a shared command is not headless, or GUT's has no -gexit" >&2; exit 1; }
+echo "PASS: V3 the shared commands are headless godot commands and GUT's has -gexit"
+
+# --- Optional: the verdicts against a live Godot (GODOT_BIN=<path to a Godot 4.8 binary>) ---
+if [[ -n "${GODOT_BIN:-}" ]]; then
+  live="${WORK}/live"; mkdir -p "${live}"
+  gout() { (cd "$1" && perl -e 'alarm shift; exec @ARGV' 180 "${GODOT_BIN}" --headless --path . "${@:2}" 2>&1 </dev/null) || true; }
+  GUTARGS=(-s addons/gut/gut_cmdln.gd -gexit -gdisable_colors)
+  cp -R "${FIXTURE}/." "${live}/good"; tree_hash() { (cd "$1" && find . -path ./.godot -prune -o -type f -print | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$(sha256 "$f")" "$f"; done); }
+  tree_hash "${live}/good" >"${live}/before.txt"
+  gout "${live}/good" --import >"${live}/good-import.log"; gout "${live}/good" "${GUTARGS[@]}" >"${live}/good.log"
+  godot_error_lines "${live}/good-import.log" >/dev/null || { echo "FAIL: L1 a live import printed error lines" >&2; exit 1; }
+  godot_gut_verdict "${live}/good.log" 1 test_collect_emits_collected >/dev/null || { echo "FAIL: L1 a live pass is not a pass" >&2; exit 1; }
+  tree_hash "${live}/good" >"${live}/after.txt"; cmp -s "${live}/before.txt" "${live}/after.txt" || { echo "FAIL: L1 a live import wrote a file outside .godot/" >&2; exit 1; }
+  cp -R "${FIXTURE}/." "${live}/bad"; printf 'var broken := \n' >>"${live}/bad/scripts/main.gd"; gout "${live}/bad" --import >"${live}/bad-import.log"; gout "${live}/bad" --quit >"${live}/bad-quit.log"
+  godot_error_lines "${live}/bad-quit.log" >/dev/null && { echo "FAIL: L1 a seeded parse error shows no error line in --quit" >&2; exit 1; }
+  cp -R "${FIXTURE}/." "${live}/fresh"; gout "${live}/fresh" "${GUTARGS[@]}" >"${live}/fresh.log"
+  godot_gut_verdict "${live}/fresh.log" 1 test_collect_emits_collected >/dev/null && { echo "FAIL: L1 a live run with no import passed the verdict" >&2; exit 1; }
+  echo "PASS: L1 with ${GODOT_BIN}: the import and the GUT run are clean and change nothing outside .godot/, a seeded parse error and a missing import fail their verdicts"
+fi
+
 # --- Mutants: each must fail the check named for it ---
 tried=0
 mutant() { # name | check id | shell snippet run with $M = the copy
