@@ -372,6 +372,14 @@ if [[ -n "${CASELESS}" ]]; then
   HOME="$(upper "${HOME}")" refused_exact case-home-env "it is inside a hidden folder of ${real_home} (one whose name starts with .); use a folder that isn't hidden, such as ${real_home}/projects/my-game" --project "${real_ssh}"
   HOME="$(upper "${HOME}")" refused_exact case-home-env-itself "it is a home folder (${real_home}), or contains one; use a folder of its own, such as ${real_home}/projects/my-game" --project "${real_home}"
   HOME="$(upper "${HOME}")" refused_exact case-library-env "it is ${real_home}/Library, or inside it; use a folder outside it, such as ${real_home}/projects/my-game" --project "${real_home}/Library/game"
+  # A home named by another path to the same folder, which realpath keeps (macOS's /System/Volumes/Data): only identity
+  # tells it is the same folder.
+  DV=/System/Volumes/Data
+  if [[ -d "${DV}${real_home}" && "${DV}${real_home}" -ef "${real_home}" ]]; then
+    HOME="${DV}${real_home}" refused_exact home-other-path-itself "it is a home folder (${DV}${real_home}), or contains one; use a folder of its own, such as ${DV}${real_home}/projects/my-game" --project "${PARENT}"
+    HOME="${DV}${real_home}" refused_exact home-other-path-hidden "it is inside a hidden folder of ${DV}${real_home} (one whose name starts with .); use a folder that isn't hidden, such as ${DV}${real_home}/projects/my-game" --project "${real_ssh}"
+    HOME="${DV}${real_home}" refused_exact home-other-path-library "it is ${DV}${real_home}/Library, or inside it; use a folder outside it, such as ${DV}${real_home}/projects/my-game" --project "${real_home}/Library/game"
+  fi
   run "$(upper "${S}/fresh-case-contains")" --project "${S}"
   check "(P6) case-install-contains: an install folder given in another case is still inside the folder" '[[ "${rc}" != 0 && "${out}" == *"): it is the install folder ($(upper "${S}/fresh-case-contains")), or contains it; use a folder outside the install folder. Nothing was changed."* ]]'
   # The boot disk under /Volumes (a link to /) is the same folder as the path from /.

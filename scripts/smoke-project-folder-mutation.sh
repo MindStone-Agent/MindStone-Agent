@@ -327,12 +327,13 @@ fi
 # Real names, which only a case-insensitive disk can tell from the names given.
 if [[ -n "${CASELESS_HERE}" ]]; then
   installer_mutant I56 "(P6) case-library: refused" '    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse' '    true || project_refuse'
-  # Identity, not text: another case of a home or the install folder is the same folder.
-  installer_mutant I57 "(P6) case-home-env-itself: refused" '    if is_or_under "${home}" "${dir}"; then' '    if [[ "${dir}" == "${home}" || "${home}/" == "${dir}/"* ]]; then'
+  # Identity, not text: another path to a home (which realpath keeps), or another case of the install folder, is the same
+  # folder. (Another case of a home is now also caught by the home's real name, added for a home that is a link.)
+  installer_mutant I57 "(P6) home-other-path-itself: refused" '    if is_or_under "${home}" "${dir}"; then' '    if [[ "${dir}" == "${home}" || "${home}/" == "${dir}/"* ]]; then'
   installer_mutant I58 "(P6) case-install:" '  if is_or_under "${dir}" "${INSTALL_DIR}" && [[ -z "${in_workspaces}" ]]; then' '  if [[ "${dir}" == "${INSTALL_DIR}/"* && -z "${in_workspaces}" ]]; then'
   installer_mutant I62 "(P6) case-install-contains" '  if is_or_under "${INSTALL_DIR}" "${dir}"; then' '  if [[ "${INSTALL_DIR}" == "${dir}" || "${INSTALL_DIR}/" == "${dir}/"* ]]; then'
-  installer_mutant I63 "(P6) case-home-env: refused" '"$(dirname "${a}")" -ef "${home}"' '"$(dirname "${a}")" == "${home}"'
-  installer_mutant I64 "(P6) case-library-env: refused" 'is_or_under "${dir}" "${home}/Library"; then' 'inside_or_at "${dir}" "${home}/Library"; then'
+  installer_mutant I63 "(P6) home-other-path-hidden: refused" '"$(dirname "${a}")" -ef "${home}"' '"$(dirname "${a}")" == "${home}"'
+  installer_mutant I64 "(P6) home-other-path-library: refused" 'is_or_under "${dir}" "${home}/Library"; then' 'inside_or_at "${dir}" "${home}/Library"; then'
 fi
 installer_mutant I47 "(P9) a folder another account owns" '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"' '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"1000"'
 # Links not followed at all: neither cd -P nor realpath (each alone would still follow them).
