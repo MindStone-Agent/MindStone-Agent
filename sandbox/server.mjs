@@ -10,20 +10,43 @@
 //   POST /v1/access {path, write?}                   -> 204, or 404/403 {error}
 //   POST /v1/write  {path, content}                  -> 204 (parent folders created)
 //   POST /v1/mkdir  {path}                           -> 204
+//   POST /v1/project {}                              -> {project, mounted, gitReadOnly, uid, gid, problem?}
 //
 // A client that goes away (the turn was stopped) kills the command's whole process group.
+//
+// Project mode (#613): with SANDBOX_PROJECT_DIR set (deploy/docker/compose.project.yml sets it), the
+// Admin-approved folder is mounted there read-write, its .git read-only over it, and /scratch is a tmpfs
+// for everything of ours (HOME, installs, output logs), so nothing of ours lands in the developer's repo.
+// A write, a mkdir, an access check for writing and a command's working folder are confined: the path's
+// realpath (of its deepest existing part) must be in the project, /scratch or /tmp, and not inside a .git
+// (any spelling, at any depth in the project). Refused with 403 and code EOUTSIDE. If the project or its
+// read-only .git isn't mounted as expected, those calls answer 503 with code ENOPROJECT. Without a project,
+// /workspace/project is reserved: those calls answer ENOPROJECT for it, so a gateway that expects a project
+// the sandbox doesn't have fails closed. Reads are not confined. The boundary for commands is the mount
+// layout (read-only root, the project the only host-visible writable path, .git read-only); this check makes
+// the file tools refuse clearly. A command can race a tool call, but gains nothing bash couldn't already do.
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { access, mkdir, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
 const WORKSPACE = process.env.SANDBOX_WORKSPACE ?? "/workspace";
+// Project mode (#613). Only compose and the image set the server's environment; a command can't change it.
+// The defaults are the container's paths; a test runs the server against folders of its own.
+const PROJECT_DIR = process.env.SANDBOX_PROJECT_DIR ? normalize(process.env.SANDBOX_PROJECT_DIR) : "";
+const SCRATCH_DIR = normalize(process.env.SANDBOX_SCRATCH_DIR || "/scratch");
+const TMP_DIR = normalize(process.env.SANDBOX_TMP_DIR || "/tmp");
+const MOUNTINFO = process.env.SANDBOX_MOUNTINFO || "/proc/self/mountinfo";
+// Where a project would be when there is none: reserved, so a gateway that expects one fails closed.
+const RESERVED_PROJECT = join(WORKSPACE, "project");
+// Everything of ours that a command or the server writes: /scratch in project mode, /workspace otherwise.
+const HOME_DIR = PROJECT_DIR ? SCRATCH_DIR : WORKSPACE;
 const DEFAULT_TIMEOUT_S = Number(process.env.SANDBOX_DEFAULT_TIMEOUT_SECONDS ?? 300);
 const MAX_TIMEOUT_S = Number(process.env.SANDBOX_MAX_TIMEOUT_SECONDS ?? 1800);
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -47,14 +70,17 @@ const EGRESS_PROXY = /^http:\/\/[a-z0-9.-]+:\d{1,5}$/.test(process.env.MINDSTONE
 // Installs (#309) go under the workspace: pip's user site (~/.local; pip falls back to it, as the
 // system site is read-only, and Debian's "externally managed" refusal is lifted for that reason) and
 // npm's global prefix. Their bin folders come first on PATH so an installed program runs by name.
+// In project mode they go under /scratch instead, never into the developer's repo (#613), and git takes no
+// optional locks, so `git status` works against the read-only .git.
 const COMMAND_ENV = {
-  PATH: `${WORKSPACE}/.local/bin:${WORKSPACE}/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
-  HOME: WORKSPACE,
+  PATH: `${HOME_DIR}/.local/bin:${HOME_DIR}/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  HOME: HOME_DIR,
   PIP_BREAK_SYSTEM_PACKAGES: "1",
-  NPM_CONFIG_PREFIX: `${WORKSPACE}/.npm-global`,
+  NPM_CONFIG_PREFIX: `${HOME_DIR}/.npm-global`,
   LANG: "C.UTF-8",
   TERM: "dumb",
-  TMPDIR: "/tmp",
+  TMPDIR: PROJECT_DIR ? TMP_DIR : "/tmp",
+  ...(PROJECT_DIR ? { GIT_OPTIONAL_LOCKS: "0" } : {}),
   ...(EGRESS_PROXY ? {
     HTTP_PROXY: EGRESS_PROXY, HTTPS_PROXY: EGRESS_PROXY, http_proxy: EGRESS_PROXY, https_proxy: EGRESS_PROXY,
     NO_PROXY: "gateway,localhost,127.0.0.1", no_proxy: "gateway,localhost,127.0.0.1",
@@ -118,6 +144,152 @@ function fsError(error) {
   const code = error?.code;
   const status = code === "ENOENT" || code === "ENOTDIR" ? 404 : code === "EACCES" || code === "EPERM" || code === "EROFS" ? 403 : code === "EISDIR" ? 400 : 500;
   return { status, message: `${code ?? "error"}: ${error?.message ?? String(error)}` };
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Project mode (#613): the mount check and the confinement.
+
+const refusal = (status, code, error) => Object.assign(new Error(error), { status, code });
+
+// Code points HFS+ ignores in a name, which git also strips before its own .git check (core.protectHFS).
+const IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+/**
+ * Whether a path segment names .git on any host the folder may live on: compared case-insensitively
+ * (APFS and NTFS default), with HFS+'s ignorable code points removed, compatibility forms folded (NFKC),
+ * NTFS's trailing dots and spaces and an alternate stream (":...") dropped, and NTFS's short name (GIT~1).
+ */
+function isDotGitName(segment) {
+  let name = String(segment).replace(IGNORABLE, "").normalize("NFKC");
+  const colon = name.indexOf(":");
+  if (colon >= 0) name = name.slice(0, colon);
+  name = name.replace(/[. ]+$/, "").toUpperCase().toLowerCase();
+  return name === ".git" || /^git~[0-9]+$/.test(name);
+}
+
+/** The eight ASCII spellings of .git: on a case-insensitive folder, each reaches the same directory. */
+const GIT_SPELLINGS = [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"];
+
+const unescapeMount = (value) => value.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+
+/** Mount points and their per-mount options, the topmost mount at each point winning. */
+async function readMounts() {
+  const text = await readFile(MOUNTINFO, "utf8");
+  const mounts = new Map();
+  for (const line of text.split("\n")) {
+    const fields = line.split(" ");
+    if (fields.length < 6) continue;
+    mounts.set(unescapeMount(fields[4]), fields[5].split(","));
+  }
+  return mounts;
+}
+
+/**
+ * The project's state, read on every call that writes: whether the folder is mounted, whether its .git is
+ * a read-only mount, and whether every spelling of .git that reaches the same directory is unwritable (a
+ * case-insensitive folder). `roots` are the realpaths writes may land under.
+ */
+async function projectState() {
+  if (!PROJECT_DIR) return { project: null, mounted: false, gitReadOnly: false, problem: undefined, roots: [] };
+  const state = { project: PROJECT_DIR, mounted: false, gitReadOnly: false, problem: undefined, roots: [] };
+  let mounts;
+  try {
+    mounts = await readMounts();
+  } catch (error) {
+    state.problem = `the mount table can't be read (${error?.code ?? "error"})`;
+    return state;
+  }
+  state.mounted = mounts.has(PROJECT_DIR);
+  const gitPath = join(PROJECT_DIR, ".git");
+  const gitOptions = mounts.get(gitPath);
+  state.gitReadOnly = Boolean(gitOptions && gitOptions.includes("ro"));
+  if (!state.mounted) { state.problem = `${PROJECT_DIR} is not a mount point`; return state; }
+  if (!gitOptions) { state.problem = `${gitPath} is not mounted on its own`; return state; }
+  if (!state.gitReadOnly) { state.problem = `${gitPath} is mounted read-write`; return state; }
+  let gitInfo;
+  try {
+    gitInfo = await stat(gitPath);
+  } catch (error) {
+    state.problem = `${gitPath} can't be read (${error?.code ?? "error"})`;
+    return state;
+  }
+  if (!gitInfo.isDirectory()) { state.problem = `${gitPath} is not a folder`; return state; }
+  for (const spelling of GIT_SPELLINGS) {
+    const path = join(PROJECT_DIR, spelling);
+    let info;
+    try { info = await stat(path); } catch { continue; }
+    // Another folder of that name (a case-sensitive folder) isn't .git; the same folder must be unwritable.
+    if (info.dev !== gitInfo.dev || info.ino !== gitInfo.ino) continue;
+    try {
+      await access(path, constants.W_OK);
+    } catch {
+      continue;
+    }
+    state.gitReadOnly = false;
+    state.problem = `${path} reaches .git and can be written (a case-insensitive folder without its read-only binds)`;
+    return state;
+  }
+  try {
+    state.roots = [await realpath(PROJECT_DIR), await realpath(SCRATCH_DIR), await realpath(TMP_DIR)];
+  } catch (error) {
+    state.problem = `a writable folder can't be resolved (${error?.code ?? "error"})`;
+  }
+  return state;
+}
+
+/** Where a write to PATH lands: the realpath of its deepest existing part, with the missing rest appended. */
+async function resolveForWrite(path) {
+  const tail = [];
+  let existing = path;
+  for (;;) {
+    try {
+      await lstat(existing);
+      break;
+    } catch (error) {
+      if ((error?.code !== "ENOENT" && error?.code !== "ENOTDIR") || existing === "/") throw error;
+      tail.unshift(basename(existing));
+      existing = dirname(existing);
+    }
+  }
+  let real;
+  try {
+    real = await realpath(existing);
+  } catch (error) {
+    // A dangling or looping link, or a part that can't be followed: never a place to write.
+    throw refusal(403, "EOUTSIDE", `sandbox confinement: ${path} can't be resolved (${error?.code ?? "error"}: a dangling or looping link?)`);
+  }
+  return tail.length ? join(real, ...tail) : real;
+}
+
+const inside = (path, root) => path === root || path.startsWith(`${root}/`);
+
+/**
+ * The confinement (#613), for a write, a mkdir, an access check for writing, and a command's working folder.
+ * PATH is what absolutePath() returned, the same string the operation then uses. Throws a refusal.
+ */
+async function confineWrite(path) {
+  if (!PROJECT_DIR) {
+    if (inside(path, RESERVED_PROJECT)) throw refusal(503, "ENOPROJECT", "sandbox: no project folder is mounted in the sandbox");
+    return;
+  }
+  const state = await projectState();
+  if (state.problem) throw refusal(503, "ENOPROJECT", `sandbox: the project folder isn't mounted as expected (${state.problem})`);
+  const resolved = await resolveForWrite(path);
+  const [project] = state.roots;
+  if (!state.roots.some((root) => inside(resolved, root))) {
+    throw refusal(403, "EOUTSIDE", `sandbox confinement: ${path} resolves to ${resolved}, outside ${PROJECT_DIR}, ${SCRATCH_DIR} and ${TMP_DIR}`);
+  }
+  if (inside(resolved, project) && resolved.slice(project.length).split("/").some(isDotGitName)) {
+    throw refusal(403, "EOUTSIDE", `sandbox confinement: ${path} is inside .git, which the agent can't write`);
+  }
+}
+
+/** A refusal from confineWrite as its JSON answer; anything else is thrown on. */
+function refused(res, error) {
+  if (error?.code === "EOUTSIDE" || error?.code === "ENOPROJECT") {
+    json(res, error.status, { error: error.message, code: error.code });
+    return true;
+  }
+  return false;
 }
 
 /** Counts bytes and lines; keeps a head (streamed) and a rolling tail. */
@@ -222,8 +394,14 @@ async function exec(req, res, body) {
   let timeoutS = body.timeoutSeconds === undefined || body.timeoutSeconds === null ? DEFAULT_TIMEOUT_S : Number(body.timeoutSeconds);
   if (!Number.isFinite(timeoutS) || timeoutS <= 0) return json(res, 400, { error: "timeoutSeconds must be a positive number" });
   timeoutS = Math.min(timeoutS, MAX_TIMEOUT_S);
-  // The conversation's own folder is made on first use; anything else must already exist.
-  if (cwd === WORKSPACE || cwd.startsWith(`${WORKSPACE}/`)) await mkdir(cwd, { recursive: true });
+  try {
+    await confineWrite(cwd);
+  } catch (error) {
+    if (refused(res, error)) return;
+    throw error;
+  }
+  // The conversation's own folder is made on first use (no project); anything else must already exist.
+  if (!PROJECT_DIR && (cwd === WORKSPACE || cwd.startsWith(`${WORKSPACE}/`))) await mkdir(cwd, { recursive: true });
   try {
     if (!(await stat(cwd)).isDirectory()) return json(res, 400, { error: `Working directory is not a directory: ${cwd}` });
   } catch {
@@ -236,7 +414,7 @@ async function exec(req, res, body) {
   res.flushHeaders();
   const line = (value) => { if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify(value)}\n`); };
   const heartbeat = setInterval(() => line({ k: 1 }), HEARTBEAT_MS);
-  const logDir = join(WORKSPACE, ".mindstone", "output");
+  const logDir = join(HOME_DIR, ".mindstone", "output");
   await mkdir(logDir, { recursive: true }).catch(() => undefined);
   const logPath = join(logDir, `${Date.now()}-${process.hrtime.bigint().toString(36)}.log`);
   const capped = new Capped((data) => line({ o: data.toString("base64") }));
@@ -348,10 +526,12 @@ async function handle(req, res) {
     case "/v1/access": {
       const path = absolutePath(body.path);
       try {
+        if (body.write) await confineWrite(path);
         await access(path, body.write ? constants.R_OK | constants.W_OK : constants.R_OK);
         res.writeHead(204);
         return res.end();
       } catch (error) {
+        if (refused(res, error)) return;
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
       }
@@ -360,11 +540,13 @@ async function handle(req, res) {
       const path = absolutePath(body.path);
       if (typeof body.content !== "string") return json(res, 400, { error: "content must be a string" });
       try {
+        await confineWrite(path);
         await mkdir(dirname(path), { recursive: true });
         await writeFile(path, body.content, "utf8");
         res.writeHead(204);
         return res.end();
       } catch (error) {
+        if (refused(res, error)) return;
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
       }
@@ -372,17 +554,41 @@ async function handle(req, res) {
     case "/v1/mkdir": {
       const path = absolutePath(body.path);
       try {
+        await confineWrite(path);
         await mkdir(path, { recursive: true });
         res.writeHead(204);
         return res.end();
       } catch (error) {
+        if (refused(res, error)) return;
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
       }
     }
+    case "/v1/project": {
+      // What doctor reads (#613): container paths only, never the host's.
+      const { roots: _roots, ...state } = await projectState();
+      return json(res, 200, { ...state, uid: process.getuid?.(), gid: process.getgid?.() });
+    }
     default:
       return json(res, 404, { error: "not found" });
   }
+}
+
+// Never as root (#613): the sandbox runs as the project folder's owner, and a uid or gid of 0 (a hand-edited
+// .env, an override) would make the agent's files root's on the host.
+if (typeof process.getuid === "function" && (process.getuid() === 0 || process.getgid() === 0 || process.getgroups().includes(0))) {
+  console.error("[mindstone-sandbox] refusing to start as uid or gid 0 (root): set MINDSTONE_SANDBOX_UID and MINDSTONE_SANDBOX_GID in .env to the project folder's owner, or re-run the installer");
+  process.exit(1);
+}
+if (process.env.SANDBOX_PROJECT_DIR !== undefined && process.env.SANDBOX_PROJECT_DIR !== "" && !isAbsolute(process.env.SANDBOX_PROJECT_DIR)) {
+  console.error("[mindstone-sandbox] refusing to start: SANDBOX_PROJECT_DIR must be an absolute path");
+  process.exit(1);
+}
+if (PROJECT_DIR) {
+  projectState().then((state) => {
+    if (state.problem) console.error(`[mindstone-sandbox] project folder ${PROJECT_DIR}: ${state.problem}; writes and commands are refused until it is mounted as the installer's files mount it`);
+    else console.log(`[mindstone-sandbox] project folder ${PROJECT_DIR} (read-write, .git read-only); scratch ${SCRATCH_DIR}`);
+  }, () => undefined);
 }
 
 const server = createServer((req, res) => {
