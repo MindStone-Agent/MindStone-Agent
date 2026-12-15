@@ -12,7 +12,8 @@
 #       skipped; only the known files are copied.
 #   P3. The assets: every built-in persona loads, lists at least one skill, and lists only built-in skills.
 #   P4. A gateway on a fresh runtime adds the built-in personas inactive (persona discovery lists them, the config's
-#       active persona stays unset), installs their skills, logs and audits both as the system's; restarted after a
+#       active persona stays unset), their skills are installed off by default (#462: only qa is on), logs and audits both
+#       as the system's; restarted after a
 #       persona was deleted, doesn't bring it back.
 # Binds gateway port base+89.
 set -euo pipefail
@@ -196,7 +197,8 @@ ADDED_LINE="$(grep "added the built-in persona(s), inactive: " "${TEMP_RUNTIME}/
 for id in business-development personal-assistant; do [[ "${ADDED_LINE}" == *"${id}"* ]] || fail "P4 the persona ${id} wasn't logged: ${ADDED_LINE}"; done
 AUDIT_FILE="$(find "${TEMP_RUNTIME}" -name audit.jsonl | head -1)"
 grep -q '"userId":"system","action":"persona_created","persona":"personal-assistant","reason":"default_persona"' "${AUDIT_FILE}" || fail "P4 the persona wasn't audited as the system's"
-grep -q '"userId":"system","action":"skill_installed","skill":"email-triage","reason":"default_persona"' "${AUDIT_FILE}" || fail "P4 a persona's skill wasn't audited as the system's"
+# #462: the gateway installs every built-in skill before the personas, off by default, so a persona's skills arrive that way.
+grep -q '"userId":"system","action":"skill_installed","skill":"email-triage","reason":"default_skill_off","offByDefault":true' "${AUDIT_FILE}" || fail "P4 a persona's skill wasn't audited as the system's, off by default"
 node --input-type=module <<'JS' || fail "P4 what the gateway left"
 import fs from "node:fs";
 import path from "node:path";
@@ -209,6 +211,9 @@ for (const id of ["business-development", "personal-assistant"]) if (!personas.s
 if (config?.personas?.active) bad.push("P4 a persona became active: " + config.personas.active);
 const skills = core.discoverMindStoneSkills(core.skillsDirFromConfig(config, p)).map((s) => s.id);
 for (const id of ["market-research", "proposal-writer", "deck-review", "email-triage", "calendar-help", "meeting-notes", "deliverable-tracker", "qa"]) if (!skills.includes(id)) bad.push("P4 skill not installed: " + id);
+// #462: adding a persona that stays inactive turns nothing on; only qa is on.
+const on = core.resolveTurnMindStoneSkills(core.skillsDirFromConfig(config, p)).skills.map((s) => s.id);
+if (JSON.stringify(on) !== JSON.stringify(["qa"])) bad.push("P4 the skills on with no persona active are not only qa: " + JSON.stringify(on));
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 JS
 stop

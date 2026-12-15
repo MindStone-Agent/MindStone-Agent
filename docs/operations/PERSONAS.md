@@ -19,26 +19,31 @@ system's):
 - **Never over anything.** A persona already there under the same id is kept as it is, and an id the config already
   names (an active persona, a route's, a workflow step's) is never filled in, since a folder appearing there would be
   active at once.
-- **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so adding one also
-  installs the built-in skills it lists. It installs only built-ins, and only those not already installed and not
-  removed by an admin before: the audit log records the uninstall, or it's a default skill like `qa` seeded once and
-  gone since. A removed skill is left off the added persona's list (unless every skill it lists was removed: an empty
-  list would mean every skill, so it keeps its list). A folder already in the skills folder under a listed id is left
-  as it is. A persona naming a skill that isn't installed gets that skill reported missing while it's active, and the
-  gateway refuses an edit that keeps it on the list until it's installed or taken off. If the skills wouldn't fit in the skills prompt budget, the persona waits for a later
-  start. The budget is measured in the form the install's gateway turns use; on a fresh install, before setup, in the
-  form `skills.loadOnDemand` asks for (guided setup's model providers turn on skills on demand; the terminal wizard's
-  mock and skip choices don't).
+- **With its skills, which it turns on only while it answers** (#462). A persona's skills.json limits the turn to
+  those skills while it's active. The gateway installs every built-in skill before it adds the personas, with only
+  `qa` on and the rest **off by default** (docs/operations/SKILLS.md, "Default skills"). A skill that is off by
+  default comes on for a turn whose persona (or workflow step) lists it, and only then: adding a persona that stays
+  inactive turns nothing on, and making it active brings its skills with it, with no install. An Admin's Disable
+  wins over the list; Turn on on the Skills page turns a skill on for every turn. If a listed built-in isn't installed
+  when the persona is added (a fallback: the skills are seeded first), it is installed off by default, unless an
+  admin removed it before (the audit log records the uninstall, or it's a default skill like `qa` seeded once and
+  gone since). A removed skill is left off the added persona's list (unless every skill it lists was removed: an
+  empty list would mean every skill, so it keeps its list). A folder already in the skills folder under a listed id is
+  left as it is. A persona naming a skill that isn't installed gets that skill reported missing while it's active,
+  and the gateway refuses an edit that keeps it on the list until it's installed or taken off. If the skills wouldn't
+  fit in the skills prompt budget, the persona waits for a later start. The budget is measured in the form the
+  install's gateway turns use; on a fresh install, before setup, in the form `skills.loadOnDemand` asks for (guided
+  setup's model providers turn on skills on demand; the terminal wizard's mock and skip choices don't).
 
 Adding a built-in persona is adding a folder there; its skills.json may list only built-in skills.
 
-**What this changes on every install.** The built-in personas' skills are installed, so with no persona active the
-owner's turns carry their catalog lines too (about 400 characters each), as does any persona without a skills.json
-(no list means every skill). With skills on demand, the gateway's default, that's one line per skill; `mindstone chat`
-and routes without skills on demand (mock, and an install still on the placeholder route) put each skill's full text
-in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's
-`findings-writeup`, `market-research`, `meeting-notes`, `policy-gap-review`, `proposal-writer` and `qa`, and
-`mindstone doctor` and the Skills page say so. An admin can uninstall any of them, and it stays uninstalled.
+**What this changes on every install.** On a new install, with no persona active, an Admin's turns carry only
+`qa`'s catalog line; the personas' skills are listed under "Available to turn on" with what each does and that it
+comes on with its persona. With a persona active, its skills are in the turn's catalog (about 400 characters each with
+skills on demand, the gateway's default; `mindstone chat` and routes without skills on demand put each skill's full
+text in the prompt, and past the 24,000-character budget some are listed by name only, which `mindstone doctor` and
+the Skills page say). An install upgraded from an earlier release keeps the personas' skills on, as they were; an
+Admin can turn any of them off, or uninstall it, and it stays so.
 
 | Persona | Id | Skills |
 | --- | --- | --- |
@@ -398,9 +403,10 @@ then one a workflow step routes to, then the agent's own persona
 (`agents.<id>.persona`), then the route rules and `personas.active`.
 With no persona active, nothing changes.
 
-- **Skills.** Only the skills in `skills.json` go into the owner's prompt.
-  With no `skills.json` (or an empty list), every installed skill goes in, as
-  before. A listed skill that isn't installed is skipped, and the turn records
+- **Skills.** Only the skills in `skills.json` go into the owner's prompt,
+  including any that are off by default (#462): the persona brings them on while
+  it answers. A skill an Admin disabled stays out. With no `skills.json` (or an
+  empty list), every installed skill that is on goes in, as before. A listed skill that isn't installed is skipped, and the turn records
   it. A persona pack's existing `skills.json` now restricts the prompt to
   those skills.
 - **Global knowledge bases.** Only the collections in `knowledgebases.json`
