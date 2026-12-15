@@ -133,12 +133,13 @@ The agent can work in a folder on the host: a developer's own clone, where its e
 install-stack.sh --dir <install folder> --project ~/games/space
 ```
 
-- The installer checks the folder first (below) and refuses, naming the reason and writing nothing, one the sandbox shouldn't have. It resolves links and `..` first: the resolved path is what is checked, kept and mounted.
-- `.env` keeps it as `MINDSTONE_PROJECT_DIR`, with the owner's ids (`MINDSTONE_SANDBOX_UID`, `MINDSTONE_SANDBOX_GID`). A re-run without `--project`, the host updater's included, keeps it and checks it again.
+- The installer checks the folder first (below) and refuses, naming the reason and writing nothing, one the sandbox shouldn't have. It resolves links and `..` first, and takes each part's real name from the disk (on macOS a path typed in another case names the same folder): the resolved path is what is checked, kept and mounted.
+- `.env` keeps it as `MINDSTONE_PROJECT_DIR`, with the owner's ids (`MINDSTONE_SANDBOX_UID`, `MINDSTONE_SANDBOX_GID`) and what the folder was at approval (`MINDSTONE_PROJECT_ID`: the engine's class, the folder's device and inode). A re-run without `--project`, the host updater's included, keeps it and checks it again.
+- Docker finds the folder again by its path at every start: a restart, a reboot, or a `docker compose up` by hand. If the folder at that path is replaced (by a link, or another folder), the new one is mounted without a check. On native Linux, `mindstone doctor` then says "The project folder changed since it was approved"; a VM's file sharing shows its own device and inode numbers, so there doctor can't compare them. Re-run the installer to check the folder again.
 - Run with another path to change it: the sandbox is recreated with the new folder. `--no-project` removes the approval, and so does `--uninstall`; a reinstall then needs `--project` again.
 - The installer never creates, changes or runs anything in the folder, and a removal leaves it as it was.
 - Only this flag on the host approves a folder. No config key, admin route or Console control sets it, and the gateway reads it from its environment only, as it does the sandbox's address and token. `GET /admin/tools/shell` shows it read-only (`project: { folder, mounted }`). `MINDSTONE_PROJECT` is the Docker Compose project name, not the folder.
-- On Windows, `install-stack.ps1 -Project` is refused: "A project folder isn't supported on Windows yet; it needs its Windows test first."
+- On Windows, `install-stack.ps1 -Project` is refused: "A project folder isn't supported on Windows yet; it needs its Windows test first." So is a `MINDSTONE_PROJECT_DIR` already in its `.env`, and `install-stack.sh --project` run in WSL, with the same words.
 
 **What is mounted.** The installer writes `compose.project.yml` beside `compose.yml`, and starts the stack with `compose.yml`, then `compose.override.yml` if you have one, then `compose.project.yml`. It adds to the sandbox, and nothing else:
 
@@ -161,9 +162,10 @@ A plain `docker compose up -d` starts a sandbox without the folder. The gateway 
 - They also refuse anything inside a `.git`, at any depth in the project and in any spelling: case-insensitively, with the characters HFS+ ignores taken out, NTFS's trailing dots and short name included.
 - A refusal starts "sandbox confinement:" and names where the path resolves. If the folder or its read-only `.git` isn't mounted as the installer mounts it, writes and commands answer that instead.
 - `.git` is read-only, so the agent can't commit, or plant hooks or config there: it leaves its changes uncommitted, and the developer reviews and commits them. `git status` and `git diff` work in the sandbox (git takes no optional locks there, and trusts the folder whatever its owner).
-- Nested repositories and submodules aren't supported: the tools refuse a `.git` in a subfolder.
+- **Submodules aren't supported.** The agent's `bash` could change what a submodule points to, and the developer's own `git status` in the folder would then run its code. So the installer refuses a repository with a submodule (an entry in `.gitmodules`, a submodule in the index, a `[submodule]` section in `.git/config`, or a `.git/modules` folder). The exec server checks for the same marks before every write and command, and while it finds one, it refuses them all (reads still work): a submodule added after approval stops the agent too.
+- Nested repositories aren't supported either: the tools refuse a `.git` in a subfolder. `bash` isn't bound by that, so it can create a folder or file named `.git` in a subfolder. Git reads it when you run git in that subfolder: review what the agent adds before you do.
 
-**Ownership.** The sandbox runs as the folder's owner (its uid and gid) on every engine, so the developer edits and deletes the agent's files without `sudo`. When the folder's group is shared (`users`, say), the agent's files belong to that group too. The sandbox also joins the gateway's group (1000) to read its token, which the gateway keeps at mode 640 in a 750 folder, put right on every start. It never runs as root: the installer refuses a root-owned folder, and the exec server refuses to start as uid or gid 0.
+**Ownership.** The sandbox runs as the folder's owner (its uid and gid) on every engine, so the developer edits and deletes the agent's files without `sudo`. It also joins the gateway's group (gid 1000) to read its token; on native Linux that also gives it that group's permissions on files in the project, which is usually the first person account's group. When the folder's group is shared (`users`, say), the agent's files belong to that group too. The sandbox also joins the gateway's group (1000) to read its token, which the gateway keeps at mode 640 in a 750 folder, put right on every start. It never runs as root: the installer refuses a root-owned folder, and the exec server refuses to start as uid or gid 0.
 
 The installer classifies the engine from `docker info`, against this host:
 - **Native Linux:** the host's own kernel and host name. The owner's uid must also be between `UID_MIN` and `UID_MAX` in `/etc/login.defs` (1000 and 60000 when unset): a person's account.
@@ -172,16 +174,25 @@ The installer classifies the engine from `docker info`, against this host:
 
 **What is refused.** The installer refuses, in this order:
 1. a path that doesn't exist, isn't a folder, or can't be read by the installing user;
-2. characters `.env` can't hold (anything but letters, digits, spaces and `. _ / @ + -`);
+2. characters `.env` can't hold (anything but letters, digits, spaces and `. _ / @ + -`), and a part of the path that starts or ends with a space (Compose drops a value's trailing spaces when it reads `.env`, so it would mount another folder);
 3. `/`;
-4. a system folder or anything inside one (`/etc`, `/usr`, `/var`, `/opt`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/System`, `/Library`, `/Applications`, and macOS's `/private/etc`, `/private/var`, `/private/tmp`);
+4. a system folder or anything inside one (`/etc`, `/usr`, `/var`, `/opt`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/System`, `/Library`, `/Applications`, and macOS's `/private/etc`, `/private/var`, `/private/tmp`), compared without case;
 5. the home folder of the installing user and of the folder's owner, and a folder that contains one;
 6. anything inside a folder directly under one of those homes whose name starts with `.` (`~/.ssh`, `~/.config`);
 7. on macOS, `~/Library`;
 8. the install folder, anything inside it, or a folder that contains it. Strictly inside the install folder's own `data/workspaces/` is allowed, in its hidden folder too, as the default install folder is `~/.mindstone-stack`;
-9. a folder owned by root, or whose group is root's;
-10. a folder whose owner has no account on this host, and on native Linux one whose owner is below `UID_MIN` or above `UID_MAX`;
-11. last, a folder whose `.git` is missing ("run git init there first"), a file (a worktree checkout or a submodule: use a full clone) or a link.
+9. a file system that hasn't been measured for other names that reach `.git` (below);
+10. a folder owned by root, or whose group is root's;
+11. a folder whose owner has no account on this host, and on native Linux one whose owner is below `UID_MIN` or above `UID_MAX`;
+12. a folder whose `.git` is missing ("run git init there first"), a file (a worktree checkout or a submodule: use a full clone) or a link;
+13. last, a repository with a submodule.
+
+Folders 5 to 8 are compared by identity, not as text: another case, a link, or another path to the same folder (such as `/Volumes/<boot disk>/Users/...` on a Mac) is the same folder. Every refusal names what to do instead.
+
+**File systems.** A project folder is accepted only on a file system measured for the names that reach `.git`, because only those names can be mounted read-only:
+- **APFS** (macOS): on a case-insensitive volume only the seven other ASCII spellings of `.git` reach it, which the installer mounts read-only; on a case-sensitive one, none. Measured over 571,200 names.
+- **ext4, xfs and btrfs** (Linux): case-sensitive, so no other name reaches `.git`.
+- **Refused:** HFS+ (Mac OS Extended) and exFAT, where dozens of other names reach `.git` (characters HFS+ ignores, a byte-order mark, macOS's private-use stand-ins for reserved characters); FAT and NTFS (including a Windows drive in WSL), which haven't been measured; network file systems (NFS, SMB, AFP); and any other or unreadable type. The message says which one, and to use a folder on an APFS volume (macOS) or an ext4, xfs or btrfs file system (Linux).
 
 The list is a denylist. The Admin's approval is the control: approve a folder made for the agent's work.
 
@@ -193,17 +204,17 @@ The list is a denylist. The Admin's approval is the control: approve a folder ma
 
 **Checking it.** `docker compose exec gateway ./scripts/mindstone doctor`:
 - `sandbox.project` passes when the folder is mounted with a read-only `.git`, and names the ids the sandbox runs as;
-- it fails when a folder is set but not mounted, or mounted otherwise than the installer mounts it;
+- it fails when a folder is set but not mounted, or mounted otherwise than the installer mounts it (a submodule in it included), and on native Linux when the folder mounted isn't the one approved ("The project folder changed since it was approved");
 - it warns when a mounted folder can't be used because shell tools don't run in the sandbox.
 
 **What it doesn't stop.** Each of these is a known limit:
 - **What the agent writes in the folder is code and configuration the host may run later.** Godot runs the game's scripts when it opens the project. Git reads configuration and hooks from a `.git` it finds in a subfolder you work in, editors run task and settings files, and tools like direnv load an `.envrc`. Review the agent's changes before you run or open them on the host, as you would a colleague's.
 - **The tools' check doesn't bind `bash`.** A command writes wherever the mounts let it: the folder, `/scratch`, `/tmp`. It can also race a tool's check, but gains nothing it couldn't already do with `bash`. The boundary for commands is the mount layout: the read-only root, the folder as the one host-visible writable path, and `.git` read-only.
-- **A case-insensitive folder has other names for `.git`** than its ASCII spellings: other case foldings, and on Windows a short name. The tools refuse them, but only the ASCII spellings are mounted read-only. The Windows host isn't supported yet.
+- **A case-insensitive folder has other names for `.git`.** On APFS those are its ASCII spellings, which are mounted read-only; the file systems with more (HFS+, exFAT) are refused. The tools also refuse other spellings by name. The Windows host isn't supported yet.
 - **Rolling back to a release from before project folders** runs that release's installer, which doesn't know `compose.project.yml`. The folder is no longer mounted, and that release's gateway doesn't know it should be, so the agent works in memory again. Nothing is exposed; run a current installer to mount it again.
 - **A stored folder that was moved or deleted refuses every installer run**, the host updater's included. An update then stops before it changes anything, but its rollback stops the same way, so the updater records `rollback_failed` while the stack keeps running. Put the folder back, or run the installer with `--no-project`.
 
-Smokes: `npm run smoke:project-folder` (the installer, stubbed), `npm run smoke:sandbox-confinement` (the exec server and the gateway's tools, without Docker) and `scripts/smoke-project-folder-mutation.sh` (each refusal and the confinement shown able to fail); on a Linux host with a native engine, `scripts/smoke-project-folder-stack.sh` and its mutation check.
+Smokes: `npm run smoke:project-folder` (the installer, stubbed), `npm run smoke:sandbox-confinement` (the exec server and the gateway's tools, without Docker) and `scripts/smoke-project-folder-mutation.sh`, which shows each refusal above and the confinement able to fail. The exceptions: the refusal on a macOS without `realpath` (older than macOS 13), which a machine that has it can't stand in for, and the case-only checks, which run only on a case-insensitive disk. On a Linux host with a native engine, `scripts/smoke-project-folder-stack.sh` and its mutation check cover the running stack.
 
 ## When something is wrong, nothing runs on the gateway
 
