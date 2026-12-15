@@ -159,8 +159,8 @@ rollback_fetched_files() {
     printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run." >&2
   fi
 }
-# .env and the files the run downloaded, from the copies main saved (byte for byte; .env's before this run first wrote
-# it): each written beside itself, then renamed over it, so a file is the old one or the run's, never part of one (a
+# .env and the files the run downloaded, from the copies main saved (byte for byte, with their modes, whatever the
+# umask when the run stops; .env's before this run first wrote it): each written beside itself, then renamed over it, so a file is the old one or the run's, never part of one (a
 # full disk). A file that can't be put back doesn't stop the others; then the saved copies (.env's among them) are kept
 # and named, and this returns 1.
 put_back_files() {
@@ -172,7 +172,7 @@ put_back_files() {
   if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then
     for file in "${ROLLBACK_FILES[@]}"; do
       if [[ -f "${ROLLBACK_FILES_DIR}/${file}" ]]; then
-        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :
+        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :
         else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi
       else
         rm -f "${INSTALL_DIR}/${file}" || failed+=" ${file}"
