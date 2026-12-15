@@ -8,11 +8,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(mktemp -d)"
 holder=""
 trap 'if [[ -n "${holder}" ]]; then kill "${holder}" >/dev/null 2>&1 || true; fi; rm -rf "${T}"' EXIT
 
-if [[ "${MUTATION_SELFTEST:-1}" == 1 ]]; then
+if ! anchors_only && [[ "${MUTATION_SELFTEST:-1}" == 1 ]]; then
   python3 -c 'import socket
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 3085)); s.listen(5)
 while True:
@@ -34,13 +35,13 @@ while True:
 fi
 
 rc=0
-base_out="$(bash scripts/smoke-install-ports.sh 2>&1)" || rc=$?
+anchors_only || base_out="$(bash scripts/smoke-install-ports.sh 2>&1)" || rc=$?
 if [[ "${rc}" != 0 ]]; then
   printf '%s\n' "${base_out}" | tail -n 5 >&2
   echo "REFUSED: the smoke does not pass whole on the real installer (exit ${rc}), so a killed mutant would prove nothing." >&2
   exit "${rc}"
 fi
-echo "base: the smoke passes whole on the real installer"
+anchors_only || echo "base: the smoke passes whole on the real installer"
 
 killed=0; total=0
 MUTATE_PY="${T}/mutate.py"
@@ -76,6 +77,7 @@ mutant() { # mutant CASE_TAG NAME OLD NEW [OLD NEW ...]: in each pair, OLD must 
   echo "killed: ${name}  (smoke exit ${mrc})  by  $(grep -m1 '^FAIL' <<<"${out}" | cut -c1-110)"
   killed=$((killed + 1))
 }
+if anchors_only; then mutant() { local name="$2"; shift 2; while (( $# >= 2 )); do anchors_edit "${ROOT}/install-stack.sh" "$1" "$2" first; shift 2; done; anchors_mutant "${name}"; }; fi
 
 CONSOLE_CALL='  choose_port CONSOLE_PORT Console --console-port CONSOLE_PORT "${arg_console_port}" 3080 3081 3099 "$((10#${gateway_first}))" gateway "${gateway_given}"'
 GATEWAY_CALL='  choose_port MINDSTONE_GATEWAY_PORT gateway --gateway-port MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" 19789 19790 19809 "${CONSOLE_PORT}" Console "${console_given}"'
@@ -112,4 +114,5 @@ mutant f f-terminal-stops-at-full-range 'if have_tty; then
       while :; do' 'if have_tty && [[ -n "${suggestion}" ]]; then
       while :; do'
 
+if anchors_only; then anchors_finish install-ports "first occurrence of each OLD"; fi
 echo "Install ports mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

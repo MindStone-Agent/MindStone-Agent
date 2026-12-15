@@ -17,6 +17,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 MUTANTS_PY="scripts/smoke-setup-incomplete-mutants.py"
 T="$(mktemp -d)"
 ORIG="${T}/orig"
@@ -45,6 +46,15 @@ finish() { # finish <killed> <total> <exit code>: prints the marker last
 }
 
 all_names="$(python3 "${MUTANTS_PY}" list)"
+if anchors_only; then
+  # Every mutant, whatever MUTANTS selects, through the mutants script's own apply, which in this mode only finds the text
+  # in the build (restores, writes and parse-checks nothing).
+  anchors_need_built setup-incomplete packages/mindstone-core/dist/routing/setup-incomplete.js packages/mindstone-core/dist/doctor/doctor.js packages/mindstone-core/dist/memory/sqlite-memory.js packages/mindstone-gateway/dist/webchat-ui.js packages/mindstone-gateway/dist/admin-api.js packages/mindstone-gateway/dist/index.js
+  for name in ${all_names}; do
+    if apply_out="$(MUTATION_ANCHORS_ONLY=1 python3 "${MUTANTS_PY}" apply "${name}" "${ORIG}" 2>&1)"; then anchors_ok; else anchors_stale "${name}" "${apply_out}"; fi
+  done
+  anchors_finish setup-incomplete "first occurrence of OLD after ANCHOR"
+fi
 selected=""
 selected_count=0
 for name in ${all_names}; do

@@ -111,7 +111,9 @@ def main():
     elif cmd == "apply":
         name, originals = sys.argv[2], sys.argv[3]
         rel, anchor, old, new, _, _ = MUTANTS[name]
-        restore(originals)
+        # MUTATION_ANCHORS_ONLY=1 (#610): find the text in the build as below, but restore, write and parse-check nothing.
+        anchors_only = os.environ.get("MUTATION_ANCHORS_ONLY", "0") == "1"
+        if not anchors_only: restore(originals)
         path = os.path.join(ROOT, rel)
         text = open(path).read()
         at = text.find(anchor)
@@ -123,6 +125,8 @@ def main():
         mutated = text[:at_old] + new + text[at_old + len(old):]
         if mutated == text:
             sys.exit(f"mutant {name}: the change is a no-op")
+        if anchors_only:
+            return
         open(path, "w").write(mutated)
         # Parse-sweep: a mutant that no longer parses dies by crash, which is not a kill.
         check = subprocess.run(["node", "--check", path], capture_output=True, text=True)

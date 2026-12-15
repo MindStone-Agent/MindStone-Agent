@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **`npm run check:mutation-anchors`: every mutant in every mutation suite still finds its text (#610).** A mutation suite (`scripts/smoke-*-mutation.sh`) lists each mutant as a text to find in a file and its replacement. When code moves, a text can stop matching: the suite then reports that mutant as broken, or nobody notices until a later PR's mutation run fails on it (as in #576).
+  - **The mode:** each suite now supports `MUTATION_ANCHORS_ONLY=1` (`scripts/lib/mutation-anchors.sh`). In this mode it builds nothing and runs no smoke. It applies each mutant's edits to a scratch copy through its own parsing and in its own order, and names every mutant whose text doesn't match by its own rule ("exactly once"; install-ports keeps "first occurrence of each OLD", setup-incomplete "first occurrence of OLD after ANCHOR", and two suites also allow a named Nth occurrence). Each suite ends with one line saying which rule it used. Without the variable, a suite's run doesn't change: every changed line is a guarded copy of what was there.
+  - **The check:** runs all 32 suites that way in about a minute and a half. It fails on a stale text, a file that isn't there, a variable a suite can't resolve, a suite without the mode (refused without being run), a suite that checks no mutant, or one over 5 minutes. Suites that anchor on built output need a build first: without one they say they skipped, and under `CI=1` they fail.
+  - **When it runs:** before every merge (README, "Before merge"). `npm run smoke:mutation-anchors-check` shows each of those failures happen.
+
 ## [0.3.12-beta] - 2026-12-15
 
 Tested with **MindStone Console 0.2.9-beta**.

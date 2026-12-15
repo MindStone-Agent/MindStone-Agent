@@ -47,6 +47,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-signed-identity-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -80,9 +81,9 @@ cleanup() {
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
   exit "${status}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 # MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
-if [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
+if ! anchors_only && [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 # Replace the Nth (default: the only) occurrence of $2 with $3 in $1; an error when it isn't there exactly as asked.
 mutate() {
@@ -109,10 +110,10 @@ echo "== Signed forwarded identity mutation check =="
 bash -n scripts/smoke-signed-identity.sh
 node --check scripts/smoke-signed-identity-checks.mjs
 node --check scripts/lib/sign-identity.mjs
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-SKIP_BUILD=1 ./scripts/smoke-signed-identity.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || SKIP_BUILD=1 ./scripts/smoke-signed-identity.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
 killed_ids=()
@@ -153,6 +154,11 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then
+  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does.
+  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4"; fi; }
+  run_mutant() { anchors_mutant "$1"; }
+fi
 
 # --- The signature and the message
 mutate "${MODULE}" '  if (!verified) return { ok: false, code: "identity_signature_invalid" };
@@ -385,6 +391,7 @@ run_mutant UM15 "U1 decideAdminAccess reads the recorded role" module
 mutate "${MODULE}" '  const user = forwardedUserOf(req);
   return { userId: user.userId, conversationId: user.conversationId };' '  return { userId: req.headers["x-mindstone-user-id"] as string | undefined, conversationId: req.headers["x-mindstone-conversation-id"] as string | undefined };'
 run_mutant UM16 "U1 usageAttributionOf reads the record" module
+if anchors_only; then anchors_finish signed-identity "exactly once, or the Nth occurrence where named"; fi
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).

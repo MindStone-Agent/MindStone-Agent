@@ -1278,6 +1278,24 @@ Build MindStone packages:
 npm run build:mindstone
 ```
 
+### Before merge
+
+Every PR runs this before it lands (the merge gate runs it as its first step):
+
+```bash
+npm ci && npm run build:pi && npm run build:mindstone && CI=1 npm run check:mutation-anchors
+```
+
+`check:mutation-anchors` (#610) runs every `scripts/smoke-*-mutation.sh` with `MUTATION_ANCHORS_ONLY=1`: each suite builds
+nothing and runs no smoke, applies each mutant's edits to a scratch copy through its own parsing, and names every
+mutant whose text it can no longer find by its own rule. It takes about a minute and a half. A change that moves code a
+mutant anchors on fails here, in its own PR, rather than in a later PR's mutation run. Fix the anchor in the same PR,
+so the mutant still removes the same rule. Some suites anchor on built output, so the build comes first: without
+one, those suites say they skipped, and with `CI=1` they fail instead. `npm run smoke:mutation-anchors-check` shows
+the check fails on a stale anchor, on a file variable it can't resolve, on a suite without the mode, and on a missing
+build. A new mutation suite sources `scripts/lib/mutation-anchors.sh` and supports the mode, or the check fails it
+without running it.
+
 Common smoke tests:
 
 ```bash

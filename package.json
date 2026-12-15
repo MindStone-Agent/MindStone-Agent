@@ -66,6 +66,8 @@
     "smoke:install-signing-key-mutation": "./scripts/smoke-install-signing-key-mutation.sh",
     "smoke:install-signing-key-harness-selftest": "./scripts/smoke-install-signing-key-harness-selftest.sh",
     "check:install-signing-key-parity": "node scripts/check-install-signing-key-parity.mjs --selftest",
+    "check:mutation-anchors": "./scripts/check-mutation-anchors.sh",
+    "smoke:mutation-anchors-check": "./scripts/smoke-mutation-anchors-check.sh",
     "smoke:console-identity-old-gateway": "./scripts/smoke-console-identity-old-gateway.sh",
     "smoke:gateway-config-read": "./scripts/smoke-gateway-config-read.sh",
     "smoke:gateway-config-read-mutation": "./scripts/smoke-gateway-config-read-mutation.sh",

@@ -23,6 +23,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-config-read-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 EXPECTED_MUTANTS=22
@@ -59,6 +60,7 @@ cleanup() {
   if [[ -z "${finished}" ]]; then echo "ERROR: the mutation check stopped before its last line" >&2; exit 1; fi
 }
 trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; fi
 
 # Replace the Nth (default: the only) occurrence of $2 with $3 in $1; an error when it isn't there exactly as asked.
 mutate() {
@@ -95,10 +97,10 @@ parse_entrypoint() {
 echo "== Gateway config read mutation check =="
 bash -n scripts/smoke-gateway-config-read.sh
 parse_entrypoint
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-SKIP_BUILD=1 ./scripts/smoke-gateway-config-read.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || SKIP_BUILD=1 ./scripts/smoke-gateway-config-read.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed_ids=()
 killed_count=0
@@ -138,6 +140,11 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then
+  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does.
+  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4"; fi; }
+  run_mutant() { anchors_mutant "$1"; }
+fi
 
 mutate "${LOAD}" '  const last = lastLoadedConfigs.get(loaded.path);' '  const last = undefined as LoadedMindStoneConfig | undefined;'
 run_mutant R1 "L unparseable: history without the token: 401"
@@ -217,6 +224,7 @@ mutate "${STATUS}" '  const configError = loadedConfig.error ?? (loadedConfig.ex
 run_mutant N4 "L missing: /status reports the file as it is"
 mutate "${DOCTOR}" 'loadedConfig.error === CONFIG_NOT_AN_OBJECT ? "Config is a JSON object" : "Config parses as JSON"' 'CONFIG_NOT_AN_OBJECT && "Config parses as JSON"'
 run_mutant N5 "L array: the doctor says the config is not a JSON object"
+if anchors_only; then anchors_finish gateway-config-read "exactly once, or the Nth occurrence where named"; fi
 
 if [[ "${killed_count}" -eq 0 ]] || { [[ -z "${ONLY:-}" ]] && [[ "${killed_count}" -ne "${EXPECTED_MUTANTS}" ]]; }; then
   echo "ERROR: ${killed_count} mutants ran (expected ${EXPECTED_MUTANTS}, or at least 1 with ONLY)" >&2
