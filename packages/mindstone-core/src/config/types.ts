@@ -485,6 +485,12 @@ export type MindStoneSkillsConfigSection = {
    * skill's full text in the prompt, as before. No effect without pi-session or with routing.pi.noExtensions.
    */
   loadOnDemand?: boolean;
+  /**
+   * The "Available to turn on" block and the skill_describe tool (#462): turns that get skills also learn
+   * what each skill that isn't on for the turn does, and how an Admin turns it on. On unless set false;
+   * false leaves both out, so the agent knows only the skills that are on.
+   */
+  listAvailable?: boolean;
 };
 
 export type MindStoneKnowledgebasesConfigSection = {
