@@ -75,6 +75,8 @@ services:
       # on purpose: a stack started without it has a gateway that expects a project and a sandbox without one,
       # which refuses writes there (and doctor says so) instead of the agent quietly working in memory.
       MINDSTONE_PROJECT_DIR: ${MINDSTONE_PROJECT_DIR:-}
+      # What the approved folder was (engine class, device, inode), for doctor to tell when another folder is mounted.
+      MINDSTONE_PROJECT_ID: ${MINDSTONE_PROJECT_ID:-}
       # Godot in the sandbox image (install-stack.sh --with-godot), for doctor to show.
       MINDSTONE_GODOT_VERSION: ${MINDSTONE_GODOT_VERSION:-}
     extra_hosts:

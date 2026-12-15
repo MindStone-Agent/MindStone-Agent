@@ -110,9 +110,20 @@ export type MindStoneDoctorOptions = {
   sandboxProjectResult?: SandboxProjectDoctorResult;
 };
 
+/**
+ * Whether the folder mounted in the sandbox isn't the one the installer approved (#613): RECORDED is
+ * MINDSTONE_PROJECT_ID, "<engine class>:<device>:<inode>". Compared on a native Linux engine only, where a bind mount
+ * shows the host's own numbers; a VM's file sharing shows its own.
+ */
+function projectMoved(recorded: string | undefined, result: { dev?: string; ino?: string }): boolean {
+  const match = /^native-linux:([0-9]+):([0-9]+)$/.exec((recorded ?? "").trim());
+  if (!match || result.dev === undefined || result.ino === undefined) return false;
+  return match[1] !== result.dev || match[2] !== result.ino;
+}
+
 /** The sandbox's answer about the project folder (#613): POST /v1/project on its exec server. Container paths only. */
 export type SandboxProjectDoctorResult =
-  | { ok: true; project: string | null; mounted: boolean; gitReadOnly: boolean; uid?: number; gid?: number; problem?: string }
+  | { ok: true; project: string | null; mounted: boolean; gitReadOnly: boolean; uid?: number; gid?: number; problem?: string; dev?: string; ino?: string }
   | { ok: false; error: string };
 
 /**
@@ -152,6 +163,8 @@ export async function sandboxProjectDoctorResult(env: NodeJS.ProcessEnv = proces
       ...(typeof body.uid === "number" ? { uid: body.uid } : {}),
       ...(typeof body.gid === "number" ? { gid: body.gid } : {}),
       ...(typeof body.problem === "string" ? { problem: body.problem.slice(0, 300) } : {}),
+      ...(typeof body.dev === "string" && /^[0-9]{1,24}$/.test(body.dev) ? { dev: body.dev } : {}),
+      ...(typeof body.ino === "string" && /^[0-9]{1,24}$/.test(body.ino) ? { ino: body.ino } : {}),
     };
   } catch (error) {
     return { ok: false, error: `the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})` };
@@ -804,7 +817,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   if (env.MINDSTONE_SANDBOX_TOKEN_FILE) {
     const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
     const result = options.sandboxProjectResult;
-    const manualStart = "Re-run the installer (install-stack.sh, which keeps the folder), or start the stack in its install folder with docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml up -d";
+    const manualStart = "Re-run the installer (install-stack.sh, which keeps the folder), or start the stack in its install folder with docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml [-f compose.project-caseless.yml] up -d (the files that are there, in that order)";
     if (projectDir) {
       if (!result) {
         check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but the sandbox wasn't asked whether it is mounted`, "this doctor run didn't ask the sandbox");
@@ -814,6 +827,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         check(checks, "fail", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox doesn't have it mounted: the stack was started without the installer's files, and the agent's writes there are refused`, manualStart);
       } else if (result.problem || !result.mounted || !result.gitReadOnly) {
         check(checks, "fail", "sandbox.project", `The project folder (${projectDir}) isn't mounted as the installer mounts it: the agent's writes and commands are refused`, result.problem ?? (!result.mounted ? "not mounted" : ".git is writable"));
+      } else if (projectMoved(env.MINDSTONE_PROJECT_ID, result)) {
+        check(checks, "fail", "sandbox.project", `The project folder changed since it was approved: the folder mounted at ${result.project} isn't the one the installer checked (${projectDir})`, "Docker finds the folder again by its path at every start. Re-run the installer (install-stack.sh), which checks the folder at that path again, or remove the approval with --no-project");
       } else {
         const ids = result.uid !== undefined && result.gid !== undefined ? `${result.uid}:${result.gid}` : "its owner's ids";
         check(checks, "pass", "sandbox.project", `Project folder ${projectDir} is mounted read-write at ${result.project}; .git is read-only; the sandbox runs as ${ids}`, result.project);
