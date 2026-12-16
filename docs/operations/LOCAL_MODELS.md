@@ -92,26 +92,53 @@ value, in memory, and treated as that secret.
 
 **Address.** A secret is bound to the address it was entered for. For a URL that is the scheme, the lower-cased
 host and the effective port (`https://llm.example.com:443`); a change of path or query on the same origin is the
-same address. Azure's address is its endpoint; Vertex's is its region's host; a hosted provider with no `baseUrl`
-is bound to its built-in address (`default:<id>`); the web search key is bound to Brave Search
-(`https://api.search.brave.com:443`) when it is stored.
+same address. A provider's address is where Pi sends its requests, worked out as Pi does for each model:
 
-- A registration or edit binds the secret it names, before anything is written: a local provider, an enterprise
-  endpoint, a hosted provider's key, an MCP server, the web search settings. One that would send a bound secret to
-  another address is refused with `422` (`"reason":"secret_address"` in the audit log) and the fix.
+- the model's own `baseUrl` over the provider's;
+- Azure's API: `AZURE_OPENAI_BASE_URL`, else `https://<AZURE_OPENAI_RESOURCE_NAME>.openai.azure.com`, else the
+  `baseUrl` (on any other API these variables are not read);
+- Vertex's API: the `baseUrl` unless it holds `{location}`, then Google's Vertex host: the global one with an API
+  key or with `GOOGLE_CLOUD_LOCATION` unset or `global`, else the location's (a `{location}` template on another API
+  is sent as written);
+- Bedrock's API: the `baseUrl`, unless it is a standard Bedrock runtime host and a region is set (the model id's
+  ARN, `AWS_REGION` or `AWS_DEFAULT_REGION`), then that region's runtime host;
+- a hosted provider at Pi's built-in address: `default:<id>`;
+- for an enterprise endpoint, where memory embedding sends as well.
+
+A provider whose requests go to more than one address passes only when one secret it owns is bound to all of them.
+The web search key is bound to Brave Search (`https://api.search.brave.com:443`) when it is stored.
+
+- A registration or edit binds the secret it names under the admin write lock, before anything is sent (the model
+  listing included) or written: a local provider, an enterprise endpoint, a hosted provider's key, an MCP server,
+  the web search settings. Of two registrations at once naming a key not yet bound, the second is refused before
+  its listing. One that would send a bound secret to another address is refused with `422` (`"reason":
+  "secret_address"` in the audit log, with the address and whether a listing ran) and the fix. A registration that
+  doesn't complete takes back the binding it made. A hosted provider whose requests go to more than one address,
+  or a re-registration over a model's own address set on the gateway host, is refused with `409`.
 - Storing a secret again clears its address: entering the key again and registering again binds it to the new
   address. Deleting a provider or MCP server and adding it again under the same id at another address is refused
   the same way, since the secret stays bound; a rename (another id naming the secret) is another owner, refused by
   the owner rule.
-- Every use checks it: the model listing and the probe at registration, the provider Test, chat turns (Pi's key
-  resolver), memory embedding, MCP save, discover and tool calls, and web search. Outside a registration, a secret
-  with no address isn't sent; a `models.json` or `auth.json` edited by hand doesn't bind anything.
+- Every use checks it: the provider Test, chat turns (and Pi's key resolver), `/admin/models` (a provider refused
+  under the rule lists as unavailable), memory embedding with an enterprise endpoint, an MCP server's discover and
+  tool calls, web search and the doctor's web search probe, and Synapse. Outside a registration, a secret with no
+  address isn't sent; a `models.json` or `auth.json` edited by hand doesn't bind anything.
+
+**Connectors.** A connector reads a credential file (any `…File` setting) that is a stored secret, a file in
+`<dataDir>/secrets`, matched by file identity so a link or another path to it counts, only when it belongs to that
+connector: its own name (the Console's cards store `telegram-bot.token`, `slack-bot.token`, `slack-app.token`,
+`discord-bot.token`, `teams-app.secret`), or a secret recorded with `"owner": "connector:<id>"`. Gmail and Google
+Calendar may share one. Otherwise the connector doesn't start, with the rule and the fix. A file outside the secrets
+folder isn't a stored secret and is read as before. Synapse, the one connector whose address isn't pinned, binds
+its token to its `baseUrl` at its start and reads it only there; storing the token again clears that. At the first
+start with this rule, a token file with no owner that a connector's settings name is given to that connector, once
+(`secrets.adoptedAtUpgrade.<name>` in the doctor).
 
 **When you upgrade.** At its first start with this rule, the gateway binds each stored secret its owner is using
 then to the address it is sent to then (`boundBy: "upgrade"` in `<dataDir>/admin/secret-owners.json`), once: the
-marker `<dataDir>/admin/secret-bindings-migrated` records that it ran. The doctor names each one
-(`secrets.boundAtUpgrade.<name>`); if that isn't the address the key was entered for, enter it again in its
-owner's own setting.
+marker `<dataDir>/admin/secret-bindings-migrated` records that it ran. A provider whose requests go to more than
+one address is left unbound. The doctor warns about each one (`secrets.boundAtUpgrade.<name>`); if that isn't the
+address the key was entered for, enter it again in its owner's own setting.
 
 **The fix, by kind**, in the words every refusal and the doctor use (local providers and Ollama Cloud use the
 texts above):
@@ -273,9 +300,10 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   failed doctor check (`provider.secretOwner.<provider>`) naming the provider, the field, the secret's name and
   the file, never the value, with the fix; one the provider owns but would send to another address than the one it
   was entered for is the same line, naming both addresses. An MCP server's token and the web search key are
-  checked the same way (`mcp.secretOwner.<server>`, `tools.webSearch.secretOwner`). A secret bound by the upgrade
-  step is named (`secrets.boundAtUpgrade.<name>`), and a stored secret whose name differs from its owner's only in
-  case is a warning (`secrets.caseVariant.<name>`): it isn't used. The `secrets.ownership` line fails when the
+  checked the same way (`mcp.secretOwner.<server>`, `tools.webSearch.secretOwner`), and so is each connector
+  setting it refuses (`connector.secretOwner.<id>.<setting>`). A secret the upgrade step bound, or gave to a
+  connector, is a warning (`secrets.boundAtUpgrade.<name>`, `secrets.adoptedAtUpgrade.<name>`), and so is a stored
+  secret whose name differs from its owner's only in case (`secrets.caseVariant.<name>`): it isn't used. The `secrets.ownership` line fails when the
   doctor couldn't check (a stored secret, `models.json`, `auth.json` or the owner records it can't read, or records
   of the wrong shape) and never reports that as clean.
 
