@@ -474,7 +474,64 @@ if (problems.length) process.exit(1);
 console.log("ok: the resolver refuses each refused source for a local provider and Ollama Cloud, names the rule, and resolves the allowed ones");
 TS
 
-# 8. Nothing anywhere: no request to the stub carried a sentinel, no command ran, nothing left loopback.
+# 8. The CLI setup (the onboarding wizard's model lane, scripted). A key typed for a local server is stored as
+#    typed: "$OPENAI_API_KEY" is text, kept as "$$OPENAI_API_KEY" so Pi reads it literally. Ollama Cloud's
+#    variable prompt takes only OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY.
+mkdir -p "${TEMP_RUNTIME}/wizard-local" "${TEMP_RUNTIME}/wizard-cloud"
+for lane in local cloud; do
+  WIZARD_LANE="${lane}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" MINDSTONE_AGENT_CONFIG="${TEMP_RUNTIME}/wizard-${lane}/config.json" PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/wizard-${lane}/pi-agent" \
+    NODE_OPTIONS="--import=${NET_GUARD}" npx tsx <<'TS' || fail "wizard (see above)"
+import path from "node:path";
+import { runMindStoneOnboardingWizard, readIsolatedModelsConfig, type MindStonePrompter, type MindStoneSelectOption } from "./packages/mindstone-core/src/index.ts";
+const lane = process.env.WIZARD_LANE!;
+const stubUrl = `http://127.0.0.1:${process.env.STUB_PORT}/wizard-${lane}/v1`;
+const agentDir = process.env.PI_CODING_AGENT_DIR!;
+const problems: string[] = [];
+const fail = (message: string) => { problems.push(message); console.error(`FAIL wizard: ${message}`); };
+const texts = lane === "local"
+  ? ["Checking how a typed local key is stored.", stubUrl, "$OPENAI_API_KEY", "check the local lane", "No credentials outside the isolated runtime."]
+  : ["Checking the Ollama Cloud variable prompt.", "MINDSTONE_OLLAMA_CLOUD_API_KEY", stubUrl, "check the cloud lane", "No credentials outside the isolated runtime."];
+const selects = ["software_engineering_partner", "balanced", "direct", "act_directly", "standard", "propose_checkpoint_memories", "none", "defer", "quickstart", ...(lane === "local" ? ["local", "openai-compatible"] : ["ollama_cloud", "env"]), "model:m1"];
+const confirms = [true, true, true];
+const validated: Record<string, string | undefined> = {};
+const prompter: MindStonePrompter = {
+  intro: async () => undefined,
+  outro: async () => undefined,
+  note: async () => undefined,
+  confirm: async () => { const next = confirms.shift(); if (next === undefined) throw new Error("Unexpected confirm prompt"); return next; },
+  select: async <T extends string>({ message, options }: { message: string; options: Array<MindStoneSelectOption<T>>; initialValue?: T }): Promise<T> => {
+    const next = selects.shift();
+    const found = options.find((option) => option.value === next);
+    if (!found) throw new Error(`Selection not available for ${message}: ${next}`);
+    return found.value;
+  },
+  text: async ({ message, validate }) => {
+    const next = texts.shift();
+    if (next === undefined) throw new Error(`Unexpected text prompt: ${message}`);
+    if (message === "API key environment variable") for (const name of ["OPENAI_API_KEY", "MINDSTONE_LOCAL_OLLAMA_API_KEY", "OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]) validated[name] = validate?.(name);
+    return next;
+  },
+};
+const result = await runMindStoneOnboardingWizard(prompter, { configPath: process.env.MINDSTONE_AGENT_CONFIG!, showHeader: false, availableProviders: [], availableModels: [], setupProviderAuth: async () => { throw new Error("no provider sign-in in this lane"); } });
+if (!result.wrote) fail(`${lane}: the wizard wrote no config`);
+const providers = readIsolatedModelsConfig(agentDir).config.providers;
+if (lane === "local") {
+  const stored = providers["local-openai"]?.apiKey;
+  if (stored !== "$$OPENAI_API_KEY") fail(`a typed key is stored as ${JSON.stringify(stored)}, not as typed ("$$OPENAI_API_KEY")`);
+  const resolver = await import(path.join(process.env.MINDSTONE_AGENT_ROOT!, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
+  if (stored !== undefined && resolver.resolveConfigValue(stored, undefined, { providerId: "local-openai" }) !== "$OPENAI_API_KEY") fail("a typed key doesn't resolve to the text typed");
+} else {
+  for (const name of ["OPENAI_API_KEY", "MINDSTONE_LOCAL_OLLAMA_API_KEY"]) if (!validated[name]?.includes("OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY")) fail(`the Ollama Cloud variable prompt takes ${name}`);
+  for (const name of ["OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]) if (validated[name] !== undefined) fail(`the Ollama Cloud variable prompt refuses ${name}`);
+  if (providers["ollama-cloud"]?.apiKey !== "$MINDSTONE_OLLAMA_CLOUD_API_KEY") fail(`Ollama Cloud's key is stored as ${JSON.stringify(providers["ollama-cloud"]?.apiKey)}`);
+}
+if (problems.length) process.exit(1);
+console.log(`ok: wizard ${lane} lane`);
+TS
+done
+if grep '"path":"/wizard-' "${STUB_LOG}" | grep -q "lpk-sentinel"; then fail "wizard: the setup sent a refused value"; fi
+
+# 9. Nothing anywhere: no request to the stub carried a sentinel, no command ran, nothing left loopback.
 # (envcheck, check_gateway_env's plain provider, gets every value by design.)
 if grep -v '"path":"/envcheck/' "${STUB_LOG}" | grep -q "lpk-sentinel"; then fail "a refused value reached the stub: $(grep -o '"path":"[^"]*"' <<<"$(grep -v '"path":"/envcheck/' "${STUB_LOG}" | grep "lpk-sentinel")" | sort -u | head -5 | tr '\n' ' ')"; fi
 [[ ! -e "${CMD_MARKER}" ]] || fail "a !command key ran"
