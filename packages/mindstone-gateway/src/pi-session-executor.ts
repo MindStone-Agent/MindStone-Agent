@@ -7,7 +7,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
-import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
@@ -344,6 +344,8 @@ type PiAgentSession = {
   prompt(text: string, options?: Record<string, unknown>): Promise<void>;
   compact?(customInstructions?: string): Promise<unknown>;
   abort?(): Promise<void>;
+  /** Cancels the wait before Pi's next automatic retry of a failed model call. */
+  abortRetry?(): void;
   subscribe?(listener: (event: PiAgentEvent) => void): () => void;
   dispose(): void;
   messages?: PiAgentMessage[];
@@ -1676,8 +1678,24 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // The tools this session offers: only their names are recorded; a call to any other name (a model's
       // invention, which can carry text) is recorded as unknown_tool (#323 review).
       const usageClock = { roundStartedAt: Date.now(), knownTools: new Set(((session as { getAllTools?(): PiToolInfoLike[] }).getAllTools?.() ?? []).map((tool) => tool.name)) };
+      // Set when this turn cancelled a quota refusal's retry (#582, below): the turn's reply is then read only from
+      // what this turn wrote, never from the session (see where `text` is read).
+      let quotaRetryCancelled = false;
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        // A provider quota refusal is never retried (#582): the account is out of quota, so every retry is refused the
+        // same way, and the sender waits for nothing. Pi retries a failed model call by itself, and 429 is one of the
+        // statuses it retries, so the wait before its next attempt is cancelled here.
+        //
+        // It is cancelled one microtask later, not now: Pi emits `auto_retry_start` BEFORE it creates the controller
+        // that wait is aborted with, so `abortRetry()` in this listener would find no wait to cancel (see
+        // vendor/pi/packages/coding-agent/src/core/agent-session.ts, `_prepareRetry`: `_emit({ type:
+        // "auto_retry_start", ... })`, then `this._retryAbortController = new AbortController()`). One microtask later
+        // that controller exists and the sleep is aborted, so the turn ends on the refusal it already had.
+        if (event.type === "auto_retry_start" && typeof event.errorMessage === "string" && providerQuotaKind(event.errorMessage) !== undefined) {
+          quotaRetryCancelled = true;
+          queueMicrotask(() => { session.abortRetry?.(); });
+        }
         // The usage ledger (#323): each model call the session makes (a reply, a tool round, a compaction).
         recordPiSessionUsageEvent(event, model, usageClock);
         // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call
@@ -1714,7 +1732,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         await session.prompt(turn.text, { source: "rpc", expandPromptTemplates: false, ...(turn.images.length > 0 ? { images: turn.images } : {}) });
         throwIfAborted(request.signal);
         const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
-        const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
+        // After a quota refusal's retry was cancelled, the reply is only what this turn wrote: Pi omits the refused
+        // attempt from the messages the session projects when it prepares the retry (agent-session.ts, `_prepareRetry`,
+        // `_omitRecoveryAttempt`), so the
+        // session's last assistant message is the PREVIOUS turn's reply, and reading it would answer this turn with
+        // that one again. A turn that wrote nothing then fails on the refusal it had, as the first turn does.
+        const text = allText ?? piSessionFinalText(capture, quotaRetryCancelled ? undefined : (session.messages ?? session.state?.messages), {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
         // Data classification stopped the last call (a payload, a fallback, a compaction): the turn ends
