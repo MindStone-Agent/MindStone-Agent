@@ -151,7 +151,9 @@ function readText(path: string): string | undefined {
 }
 
 /**
- * The agent's name as the Console's names route shows it: its IDENTITY.md title, read only through its own
+ * The agent's name as the Console's names route shows it, except that a scaffold read from the file body (core's
+ * isPlaceholderAgentName, e.g. the installer's template) is a placeholder here while the names route, which sees only
+ * the title, shows its title: its IDENTITY.md title, read only through its own
  * `identityPath` (as the identity loader reads it), without hidden characters and at most 80 characters. With no such
  * file, no title, or a placeholder (core's isPlaceholderAgentName: setup's titles, or a scaffold such as the installer's), the agent has no name of its own yet
  * (`nameIsPlaceholder`), and its name is the Console's stand-in: "MindStone", or "MindStone (<id>)".
