@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Local provider keys smoke: a local provider's (ollama, lmstudio, local-openai) key comes only from a key
-# stored as a secret or from the provider's own variable, MINDSTONE_LOCAL_<ID>_API_KEY. Every other source
-# (another variable, "${NAME}", "!command", another provider's MINDSTONE_LOCAL_ variable) is refused at
-# registration, by the model listing, by the request path (Pi's resolver), by the provider Test and in a chat
-# turn, and the doctor names the entry with its fix.
+# stored as a secret or from the provider's own variable, MINDSTONE_LOCAL_<ID>_API_KEY; Ollama Cloud's
+# (ollama-cloud) only from a stored secret, OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY. Every other source
+# (another variable, "${NAME}", "!command", another provider's variable) is refused at registration, by the
+# model listing, by the request path (Pi's resolver), by the provider Test and in a chat turn, and the doctor
+# names the entry with its fix.
 #
 # A real gateway (base+60) and a recording stub listener (base+62) on loopback. The stub writes down every
 # request it gets (method, path, all headers, body). The gateway's environment holds a sentinel value in each
-# refused variable; none may reach the stub, and no request for a refused source may carry Authorization. A
-# network guard in the gateway and in the in-process checks refuses every address but loopback, so nothing
-# leaves the machine. Synthetic sentinel values only; no live model or provider calls.
+# refused variable (written to the runtime's env.local, as an install does, since scripts/env.sh drops the
+# hosted keys from the caller's environment); at every start the gateway is shown to see each one, through a
+# plain provider whose key and headers read them. None may reach the stub otherwise, and no request for a
+# refused source may carry Authorization. A network guard in the gateway and in the in-process checks refuses
+# every address but loopback, so nothing leaves the machine; Ollama Cloud's fixed address is answered by the
+# stub (/cloud/...). Synthetic sentinel values only; no live model or provider calls.
 #
 # SMOKE_KEEP_GOING=1 reports every failing check instead of stopping at the first (to show a base without the
 # rule failing each one); the run still exits non-zero.
@@ -52,6 +56,12 @@ export MINDSTONE_LOCAL_LMSTUDIO_API_KEY="lpk-sentinel-lmstudio-namespace-7731"
 export MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY="lpk-good-local-openai-namespace-7731"
 export MINDSTONE_LOCAL_OLLAMA_API_KEY="lpk-good-ollama-namespace-7731"
 export SMOKE_SECRET_VALUE="lpk-good-stored-secret-7731"
+# Ollama Cloud's two variables (OLLAMA_API_KEY is refused for the local ollama provider).
+export OLLAMA_API_KEY="lpk-good-ollama-api-key-7731"
+export MINDSTONE_OLLAMA_CLOUD_API_KEY="lpk-good-ollama-cloud-7731"
+# Every variable above, which the gateway must see at each start (write_phase's envcheck provider).
+ENV_CHECK_NAMES=(ANTHROPIC_API_KEY OPENAI_API_KEY EMBEDDER_API_KEY FOO_API_KEY MINDSTONE_LOCAL_LMSTUDIO_API_KEY MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY MINDSTONE_LOCAL_OLLAMA_API_KEY OLLAMA_API_KEY MINDSTONE_OLLAMA_CLOUD_API_KEY)
+export ENV_CHECK_NAMES_TEXT="${ENV_CHECK_NAMES[*]}"
 mkdir -p "${PI_CODING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
 : >"${STUB_LOG}"
 : >"${GUARD_LOG}"
@@ -59,6 +69,9 @@ cd "${PROJECT_ROOT}"
 echo "== Local provider keys smoke test =="
 if [[ "${SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+# scripts/env.sh unsets ANTHROPIC_API_KEY, OPENAI_API_KEY and the other hosted keys from the caller's
+# environment and then sources the runtime's env.local: the values go there, as an install puts them.
+for name in "${ENV_CHECK_NAMES[@]}"; do printf 'export %s=%q\n' "${name}" "${!name}"; done >"${TEMP_RUNTIME}/env.local"
 
 failures=0
 fail() {
@@ -76,6 +89,11 @@ const note = (what) => appendFileSync(process.env.GUARD_LOG, `${what}\n`);
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+  // Ollama Cloud's fixed address is answered by the stub, under /cloud.
+  if (url.hostname === "ollama.com" && process.env.STUB_PORT) {
+    const routed = `http://127.0.0.1:${process.env.STUB_PORT}/cloud${url.pathname}${url.search}`;
+    return realFetch(typeof input === "string" || input instanceof URL ? routed : new Request(routed, input), init);
+  }
   if (!loopback(url.hostname)) { note(`fetch ${url.hostname}`); throw new TypeError(`net guard: ${url.hostname} is not loopback`); }
   return realFetch(input, init);
 };
@@ -110,6 +128,11 @@ require("http").createServer((req, res) => {
   req.on("data", (chunk) => { raw += chunk; });
   req.on("end", () => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: req.method, path: req.url, headers: req.headers, body: raw }) + "\n");
+    // The Ollama Cloud model lookup: refused without a key, so a registration asks once more with its key.
+    if (req.method === "POST" && req.url === "/cloud/api/show") {
+      if (!req.headers.authorization) { res.writeHead(401, { "content-type": "application/json" }); res.end("{\"error\":\"unauthorized\"}"); return; }
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ capabilities: ["completion"] })); return;
+    }
     if (req.method === "GET" && req.url.endsWith("/models")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); return; }
     if (req.method === "POST" && req.url.endsWith("/chat/completions")) {
       const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
@@ -128,8 +151,37 @@ start_gateway() {
   stop_gateway
   NODE_OPTIONS="--import=${NET_GUARD}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
   gateway_pid=$!
-  for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && return 0; sleep 0.5; done
-  fail "the gateway did not start"
+  local up=0
+  for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
+  [[ "${up}" == "1" ]] || { fail "the gateway did not start"; return 0; }
+  check_gateway_env
+}
+
+# The gateway sees every variable in ENV_CHECK_NAMES, with its value: the plain provider "envcheck" (write_phase)
+# reads FOO_API_KEY as its key and each variable in a header of its own, and its Test must send each one exactly.
+# Without this, a variable the gateway never had would make every "nothing reached the stub" check pass.
+check_gateway_env() {
+  node --input-type=module <<'JS' || fail "startup (see above)"
+import fs from "node:fs";
+const { GATEWAY_PORT, SMOKE_GW_TOKEN, SMOKE_ADMIN_TOKEN, STUB_LOG } = process.env;
+const admin = { authorization: `Bearer ${SMOKE_GW_TOKEN}`, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "content-type": "application/json" };
+const lines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean);
+// The Test needs advanced settings (granted here, as section 1 does; idempotent).
+await fetch(`http://127.0.0.1:${GATEWAY_PORT}/admin/permissions/advanced`, { method: "POST", headers: admin, body: JSON.stringify({ enabled: true, confirm: "enable advanced settings" }) }).then((reply) => reply.text());
+const before = lines().length;
+const answer = await fetch(`http://127.0.0.1:${GATEWAY_PORT}/admin/providers/envcheck/test`, { method: "POST", headers: admin, body: JSON.stringify({ model: "m1" }), signal: AbortSignal.timeout(60000) }).then((reply) => reply.text()).catch((error) => String(error));
+const sent = lines().slice(before).map((text) => JSON.parse(text)).filter((request) => request.path === "/envcheck/v1/chat/completions");
+const problems = [];
+if (sent.length === 0) problems.push(`the envcheck provider's Test sent nothing: ${answer.replace(/lpk-[a-z0-9-]+/g, "<value>").replace(/\s+/g, " ").slice(0, 400)}`);
+const header = (name) => `x-env-${name.toLowerCase().replace(/_/g, "-")}`;
+for (const name of process.env.ENV_CHECK_NAMES_TEXT.split(" ")) {
+  const got = name === "FOO_API_KEY" ? sent[0]?.headers.authorization : sent[0]?.headers[header(name)];
+  const expected = name === "FOO_API_KEY" ? `Bearer ${process.env[name]}` : process.env[name];
+  if (got !== expected) problems.push(`the gateway doesn't see ${name}`);
+}
+for (const problem of problems) console.error(`FAIL startup: ${problem}`);
+if (problems.length) process.exit(1);
+JS
 }
 
 # The provider files for one phase: p-ok (a plain provider the stub answers, the default model) and the local
@@ -142,6 +194,10 @@ const dir = process.env.PI_CODING_AGENT_DIR;
 const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
 const phase = JSON.parse(process.env.PHASE_JSON);
 const providers = { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
+// The plain provider check_gateway_env tests: every sentinel and allowed variable, by name, reaches only it.
+const header = (name) => `x-env-${name.toLowerCase().replace(/_/g, "-")}`;
+const names = process.env.ENV_CHECK_NAMES_TEXT.split(" ");
+providers.envcheck = { baseUrl: `${stub}/envcheck/v1`, api: "openai-completions", apiKey: "$FOO_API_KEY", headers: Object.fromEntries(names.filter((name) => name !== "FOO_API_KEY").map((name) => [header(name), `$${name}`])), models: [{ id: "m1" }] };
 const auth = {};
 for (const [id, entry] of Object.entries(phase)) {
   providers[id] = { baseUrl: `${stub}/${entry.path}/v1`, api: "openai-completions", models: [{ id: "m1" }], ...(entry.apiKey !== undefined ? { apiKey: entry.apiKey } : {}), ...(entry.headers ? { headers: entry.headers } : {}) };
@@ -165,7 +221,7 @@ const service = { authorization: `Bearer ${SMOKE_GW_TOKEN}` };
 const admin = { ...service, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "content-type": "application/json" };
 const problems = [];
 const fail = (message) => { problems.push(message); console.error(`FAIL ${message}`); };
-const own = (id) => `MINDSTONE_LOCAL_${id.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`;
+const own = (id) => (id === "ollama-cloud" ? "OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY" : `MINDSTONE_LOCAL_${id.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`);
 const fix = (id) => `rename the variable to ${own(id)}`;
 const unescape = (text) => text.replace(/\\"/g, '"');
 
@@ -189,7 +245,7 @@ for (const [id, entry] of Object.entries(phase)) {
   if (turnText.includes("stub reply")) fail(`${label}: chat turn: it was answered`);
   if (!turnText.includes(own(id)) || !turnText.includes(fix(id))) fail(`${label}: chat turn: the error doesn't give the rule and the fix: ${turnText.slice(0, 300)}`);
   // The doctor.
-  const line = doctor.find((check) => check.id.startsWith(`provider.localKeySource.${id}`) && check.severity === "fail");
+  const line = doctor.find((check) => check.id.startsWith(`provider.pinnedKeySource.${id}`) && check.severity === "fail");
   if (!line) fail(`${label}: doctor: no line names the entry: ${JSON.stringify(doctor.filter((check) => check.id.startsWith("provider.")).map((check) => check.id))}`);
   else if (!line.detail.includes(fix(id))) fail(`${label}: doctor: the line doesn't give the fix: ${line.title} / ${line.detail}`);
   // No model request reached the provider's address, and nothing there carried Authorization or a value. (A
@@ -226,10 +282,30 @@ for name in "${REFUSED_ENVS[@]}"; do
   done
   ! grep -q "/reg-${index}/" "${STUB_LOG}" || fail "registration: env ${index} (${name}) reached the address given"
 done
+# Ollama Cloud (its address is fixed; the stub answers it under /cloud): every variable but OLLAMA_API_KEY and
+# MINDSTONE_OLLAMA_CLOUD_API_KEY is refused before anything is sent, with or without models.
+CLOUD_REFUSED_ENVS=(ANTHROPIC_API_KEY OPENAI_API_KEY EMBEDDER_API_KEY FOO_API_KEY '${OLLAMA_API_KEY}' "!printf lpk-sentinel-command-7731; touch ${CMD_MARKER}" MINDSTONE_LOCAL_OLLAMA_API_KEY)
+for name in "${CLOUD_REFUSED_ENVS[@]}"; do
+  for models in "" ',"models":["m1"]'; do
+    body="$(NAME="${name}" MODELS="${models}" node -e 'process.stdout.write(`{"env":${JSON.stringify(process.env.NAME)}${process.env.MODELS}}`)')"
+    answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/ollama-cloud" -d "${body}")"
+    echo "registration ollama-cloud env ${name:0:24}${models:+ (models)}: $(tr -d '\n' <<<"${answer}" | cut -c1-140)"
+    [[ "${answer}" == *"(400)" ]] || fail "registration: ollama-cloud env ${name} was not refused with 400: ${answer}"
+    [[ "${answer}" == *"OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY"* && "${answer}" == *"rename the variable"* ]] || fail "registration: ollama-cloud env ${name}'s refusal doesn't give the rule and the fix: ${answer}"
+    [[ "${answer}" != *"lpk-sentinel"* ]] || fail "registration: ollama-cloud env ${name}'s answer echoes a value"
+  done
+done
+! grep -q '"path":"/cloud/' "${STUB_LOG}" || fail "registration: a refused ollama-cloud registration reached Ollama Cloud's address"
+# Ollama Cloud's variable is not the local Ollama's: OLLAMA_API_KEY is refused for ollama.
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/ollama" -d "{\"env\":\"OLLAMA_API_KEY\",\"baseUrl\":\"${STUB}/reg-ollama-api/v1\"}")"
+[[ "${answer}" == *"(400)" && "${answer}" == *"MINDSTONE_LOCAL_OLLAMA_API_KEY"* ]] || fail "registration: ollama env OLLAMA_API_KEY was not refused with 400: ${answer}"
+! grep -q "/reg-ollama-api/" "${STUB_LOG}" || fail "registration: ollama env OLLAMA_API_KEY reached the address given"
 [[ "$(shasum -a 256 "${PI_CODING_AGENT_DIR}/models.json")" == "${models_before}" ]] || fail "registration: a refused registration changed models.json: $(cat "${PI_CODING_AGENT_DIR}/models.json")"
-# Ollama Cloud's address is fixed: any variable named for an API key is still taken there (models given, so no listing).
-answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/ollama-cloud" -d '{"env":"FOO_API_KEY","models":["m1"]}')"
-[[ "${answer}" == *"(200)" ]] || fail "registration: Ollama Cloud with a variable was refused: ${answer}"
+# Ollama Cloud's two variables are taken (models given, so nothing is listed).
+for name in OLLAMA_API_KEY MINDSTONE_OLLAMA_CLOUD_API_KEY; do
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/ollama-cloud" -d "{\"env\":\"${name}\",\"models\":[\"m1\"]}")"
+  [[ "${answer}" == *"(200)" ]] || fail "registration: ollama-cloud env ${name} was refused: ${answer}"
+done
 
 # 2. Registration with an allowed source: a stored secret, then the provider's own variable. The listing
 #    gets exactly that value.
@@ -241,6 +317,11 @@ echo "registration with a stored secret: $(tr -d '\n' <<<"${answer}" | cut -c1-1
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"env\":\"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY\",\"baseUrl\":\"${STUB}/good-env/v1\"}")"
 echo "registration with the provider's own variable: $(tr -d '\n' <<<"${answer}" | cut -c1-140)"
 [[ "${answer}" == *"(200)" ]] || fail "registration: the provider's own variable was refused: ${answer}"
+# Ollama Cloud from MINDSTONE_OLLAMA_CLOUD_API_KEY, listed: the listing and the keyed model lookup (asked once
+# more with the key after a 401) send exactly its value.
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/ollama-cloud" -d '{"env":"MINDSTONE_OLLAMA_CLOUD_API_KEY"}')"
+echo "registration ollama-cloud with MINDSTONE_OLLAMA_CLOUD_API_KEY, listed: $(tr -d '\n' <<<"${answer}" | cut -c1-140)"
+[[ "${answer}" == *"(200)" ]] || fail "registration: ollama-cloud listed with MINDSTONE_OLLAMA_CLOUD_API_KEY was refused: ${answer}"
 
 # 3. The model listing (core's probe) on its own, each refused source and the two allowed ones. Run in a process
 #    of its own with the network guard.
@@ -269,6 +350,23 @@ if (typeof probe !== "function") {
   await probe({ providerId: "lmstudio", baseUrl: `${stub}/probe-secret/v1`, key: { secret: process.env.SMOKE_SECRET_VALUE! }, timeoutMs: 5000 });
   const secret = requests("probe-secret").map((request) => request.headers.authorization);
   if (secret.length !== 1 || secret[0] !== `Bearer ${process.env.SMOKE_SECRET_VALUE}`) fail(`a stored secret: the listing sent ${JSON.stringify(secret)}`);
+  // Ollama Cloud (asked here at the stub): only OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY is read and sent.
+  const cloudRefused = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "EMBEDDER_API_KEY", "FOO_API_KEY", "${OLLAMA_API_KEY}", "!printf lpk-sentinel-command-7731", "MINDSTONE_LOCAL_OLLAMA_API_KEY"];
+  for (const [index, name] of cloudRefused.entries()) {
+    await probe({ providerId: "ollama-cloud", baseUrl: `${stub}/probe-cloud-${index}/v1`, key: { env: name }, timeoutMs: 5000 });
+    for (const request of requests(`probe-cloud-${index}`)) {
+      if (request.headers.authorization !== undefined) fail(`ollama-cloud ${name}: the listing sent Authorization`);
+      if (JSON.stringify(request).includes("lpk-sentinel")) fail(`ollama-cloud ${name}: the listing sent the value`);
+    }
+  }
+  for (const name of ["OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]) {
+    await probe({ providerId: "ollama-cloud", baseUrl: `${stub}/probe-cloud-${name}/v1`, key: { env: name }, timeoutMs: 5000 });
+    const sent = requests(`probe-cloud-${name}`).map((request) => request.headers.authorization);
+    if (sent.length !== 1 || sent[0] !== `Bearer ${process.env[name]}`) fail(`ollama-cloud ${name}: the listing sent ${JSON.stringify(sent)}`);
+  }
+  // OLLAMA_API_KEY is Ollama Cloud's, not the local Ollama's.
+  await probe({ providerId: "ollama", baseUrl: `${stub}/probe-ollama-api/v1`, key: { env: "OLLAMA_API_KEY" }, timeoutMs: 5000 });
+  if (requests("probe-ollama-api").some((request) => request.headers.authorization !== undefined)) fail("ollama OLLAMA_API_KEY: the listing sent Authorization");
 }
 if (problems.length) process.exit(1);
 console.log("ok: the listing sends a key only from an allowed source, and exactly that key");
@@ -276,7 +374,7 @@ TS
 
 # 4. The allowed registrations work end to end: the listing, the Test and a chat turn each send exactly the
 #    stored secret (lmstudio) or the provider's own variable (local-openai).
-ALLOWED_JSON='{"lmstudio":{"path":"good-secret","value":"SMOKE_SECRET_VALUE"},"local-openai":{"path":"good-env","value":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"}}'
+ALLOWED_JSON='{"lmstudio":{"path":"good-secret","value":"SMOKE_SECRET_VALUE"},"local-openai":{"path":"good-env","value":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"},"ollama-cloud":{"path":"cloud","value":"MINDSTONE_OLLAMA_CLOUD_API_KEY","retry":true}}'
 check_allowed() {
   PHASE_JSON="$1" node --input-type=module <<'JS' || fail "an allowed source (see above)"
 import fs from "node:fs";
@@ -295,12 +393,14 @@ for (const [id, entry] of Object.entries(JSON.parse(process.env.PHASE_JSON))) {
   const sent = fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((text) => JSON.parse(text)).filter((request) => request.path.startsWith(`/${entry.path}/`));
   const kinds = new Set(sent.map((request) => `${request.method} ${request.path.endsWith("/models") ? "models" : request.path.endsWith("/chat/completions") ? "chat" : request.path}`));
   for (const kind of (entry.listing === false ? [] : ["GET models"]).concat(["POST chat"])) if (!kinds.has(kind)) fail(`allowed ${id}: the stub got no ${kind} request`);
+  // Ollama Cloud's keyed model lookup (after a 401) carries exactly the key.
+  if (entry.retry && !sent.some((request) => request.path.endsWith("/api/show") && request.headers.authorization === expected)) fail(`allowed ${id} (${entry.value}): the keyed model lookup didn't carry the key`);
   // Every model request carries exactly the key; anything else (a local Ollama's /api/show) carries none or the same.
   const wrong = sent.filter((request) => request.headers.authorization !== expected && (/\/(models|chat\/completions)$/.test(request.path) || request.headers.authorization !== undefined));
   if (wrong.length) fail(`allowed ${id} (${entry.value}): ${wrong.length} request(s) didn't carry exactly the key: ${JSON.stringify(wrong.map((request) => [request.path, request.headers.authorization]))}`);
 }
 if (problems.length) process.exit(1);
-console.log("ok: a stored secret and the provider's own variable are sent exactly, at the listing, the Test and a chat turn");
+console.log("ok: a stored secret and the provider's own variables are sent exactly, at the listing, the Test and a chat turn");
 JS
 }
 check_allowed "${ALLOWED_JSON}"
@@ -308,9 +408,9 @@ check_allowed "${ALLOWED_JSON}"
 # 5. Hand-edited models.json and auth.json entries, three local providers per phase (one gateway start each).
 #    Every refused source is refused at the Test, a chat turn, the doctor and availability.
 CMD_SOURCE="!printf lpk-sentinel-command-7731; touch ${CMD_MARKER}"
-PHASE_A='{"local-openai":{"case":"ANTHROPIC_API_KEY","path":"a-local-openai","apiKey":"$ANTHROPIC_API_KEY"},"lmstudio":{"case":"OPENAI_API_KEY","path":"a-lmstudio","apiKey":"$OPENAI_API_KEY"},"ollama":{"case":"EMBEDDER_API_KEY","path":"a-ollama","apiKey":"$EMBEDDER_API_KEY"}}'
-PHASE_B="$(CMD_SOURCE="${CMD_SOURCE}" node -e 'process.stdout.write(JSON.stringify({ "local-openai": { case: "FOO_API_KEY", path: "b-local-openai", apiKey: "$FOO_API_KEY" }, lmstudio: { case: "${ANTHROPIC_API_KEY}", path: "b-lmstudio", apiKey: "${ANTHROPIC_API_KEY}" }, ollama: { case: "!command", path: "b-ollama", apiKey: process.env.CMD_SOURCE } }))')"
-PHASE_C='{"local-openai":{"case":"another provider'"'"'s MINDSTONE_LOCAL_ variable","path":"c-local-openai","apiKey":"$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"},"lmstudio":{"case":"a header reading OPENAI_API_KEY","path":"c-lmstudio","apiKey":"lm-studio","headers":{"Authorization":"Bearer $OPENAI_API_KEY"}},"ollama":{"case":"a stored key in auth.json reading ANTHROPIC_API_KEY","path":"c-ollama","auth":"$ANTHROPIC_API_KEY"}}'
+PHASE_A='{"local-openai":{"case":"ANTHROPIC_API_KEY","path":"a-local-openai","apiKey":"$ANTHROPIC_API_KEY"},"lmstudio":{"case":"OPENAI_API_KEY","path":"a-lmstudio","apiKey":"$OPENAI_API_KEY"},"ollama":{"case":"EMBEDDER_API_KEY","path":"a-ollama","apiKey":"$EMBEDDER_API_KEY"},"ollama-cloud":{"case":"OPENAI_API_KEY","path":"a-ollama-cloud","apiKey":"$OPENAI_API_KEY"}}'
+PHASE_B="$(CMD_SOURCE="${CMD_SOURCE}" node -e 'process.stdout.write(JSON.stringify({ "local-openai": { case: "FOO_API_KEY", path: "b-local-openai", apiKey: "$FOO_API_KEY" }, lmstudio: { case: "${ANTHROPIC_API_KEY}", path: "b-lmstudio", apiKey: "${ANTHROPIC_API_KEY}" }, ollama: { case: "!command", path: "b-ollama", apiKey: process.env.CMD_SOURCE }, "ollama-cloud": { case: "ANTHROPIC_API_KEY", path: "b-ollama-cloud", apiKey: "$ANTHROPIC_API_KEY" } }))')"
+PHASE_C='{"local-openai":{"case":"another provider'"'"'s MINDSTONE_LOCAL_ variable","path":"c-local-openai","apiKey":"$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"},"lmstudio":{"case":"a header reading OPENAI_API_KEY","path":"c-lmstudio","apiKey":"lm-studio","headers":{"Authorization":"Bearer $OPENAI_API_KEY"}},"ollama":{"case":"a stored key in auth.json reading ANTHROPIC_API_KEY","path":"c-ollama","auth":"$ANTHROPIC_API_KEY"},"ollama-cloud":{"case":"a stored key in auth.json reading MINDSTONE_LOCAL_OLLAMA_API_KEY","path":"c-ollama-cloud","auth":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"}}'
 for phase in "${PHASE_A}" "${PHASE_B}" "${PHASE_C}"; do
   write_phase "${phase}"
   start_gateway
@@ -319,12 +419,12 @@ done
 
 # 6. Hand-edited entries with allowed sources: the provider's own variable in models.json and in a stored key
 #    (auth.json), and a stored key (a literal) in models.json.
-PHASE_D='{"local-openai":{"path":"d-local-openai","apiKey":"$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"},"ollama":{"path":"d-ollama","auth":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"},"lmstudio":{"path":"d-lmstudio","apiKey":"lpk-good-stored-secret-7731"}}'
+PHASE_D='{"local-openai":{"path":"d-local-openai","apiKey":"$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"},"ollama":{"path":"d-ollama","auth":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"},"lmstudio":{"path":"d-lmstudio","apiKey":"lpk-good-stored-secret-7731"},"ollama-cloud":{"path":"d-ollama-cloud","apiKey":"$OLLAMA_API_KEY"}}'
 write_phase "${PHASE_D}"
 start_gateway
-check_allowed '{"local-openai":{"path":"d-local-openai","value":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","listing":false},"ollama":{"path":"d-ollama","value":"MINDSTONE_LOCAL_OLLAMA_API_KEY","listing":false},"lmstudio":{"path":"d-lmstudio","value":"SMOKE_SECRET_VALUE","listing":false}}'
+check_allowed '{"local-openai":{"path":"d-local-openai","value":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","listing":false},"ollama":{"path":"d-ollama","value":"MINDSTONE_LOCAL_OLLAMA_API_KEY","listing":false},"lmstudio":{"path":"d-lmstudio","value":"SMOKE_SECRET_VALUE","listing":false},"ollama-cloud":{"path":"d-ollama-cloud","value":"OLLAMA_API_KEY","listing":false}}'
 doctor="$(curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
-[[ "${doctor}" != *"provider.localKeySource"* ]] || fail "doctor: an allowed source is reported: $(grep -o 'provider.localKeySource[^"]*' <<<"${doctor}" | head -3)"
+[[ "${doctor}" != *"provider.pinnedKeySource"* ]] || fail "doctor: an allowed source is reported: $(grep -o 'provider.pinnedKeySource[^"]*' <<<"${doctor}" | head -3)"
 stop_gateway
 
 # 7. The request path itself (Pi's resolver with the gateway's policy), in a process of its own: a local
@@ -339,18 +439,19 @@ const fail = (message: string) => { problems.push(message); console.error(`FAIL 
 const { installProviderKeySourcePolicy } = await import("./packages/mindstone-gateway/src/provider-key-sources.ts");
 await installProviderKeySourcePolicy(root);
 const resolver = await import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
-const cases: Array<[string, string]> = [["local-openai", "$ANTHROPIC_API_KEY"], ["local-openai", "${OPENAI_API_KEY}"], ["lmstudio", "$EMBEDDER_API_KEY"], ["ollama", "$FOO_API_KEY"], ["local-openai", "$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"], ["ollama", "!printf lpk-sentinel-command-7731"]];
+const cases: Array<[string, string]> = [["local-openai", "$ANTHROPIC_API_KEY"], ["local-openai", "${OPENAI_API_KEY}"], ["lmstudio", "$EMBEDDER_API_KEY"], ["ollama", "$FOO_API_KEY"], ["local-openai", "$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"], ["ollama", "!printf lpk-sentinel-command-7731"], ["ollama", "$OLLAMA_API_KEY"], ["ollama-cloud", "$OPENAI_API_KEY"], ["ollama-cloud", "${ANTHROPIC_API_KEY}"], ["ollama-cloud", "$EMBEDDER_API_KEY"], ["ollama-cloud", "$MINDSTONE_LOCAL_OLLAMA_API_KEY"], ["ollama-cloud", "!printf lpk-sentinel-command-7731"]];
+const rule = (providerId: string) => (providerId === "ollama-cloud" ? "OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY" : `MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`);
 for (const [providerId, value] of cases) {
   const resolved = resolver.resolveConfigValue(value, undefined, { providerId });
   if (resolved !== undefined) fail(`${providerId} ${value}: the resolver resolved it`);
   let thrown = "";
   try { resolver.resolveConfigValueOrThrow(value, `API key for provider "${providerId}"`, undefined, { providerId }); } catch (error) { thrown = (error as Error).message; }
-  if (!thrown.includes(`MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`)) fail(`${providerId} ${value}: the resolver's refusal doesn't give the rule: ${thrown || "(no error)"}`);
+  if (!thrown.includes(rule(providerId))) fail(`${providerId} ${value}: the resolver's refusal doesn't give the rule: ${thrown || "(no error)"}`);
   if (thrown.includes("lpk-sentinel")) fail(`${providerId} ${value}: the refusal quotes the value`);
 }
 // A value no provider is named for is refused (a caller that doesn't name the provider can't get past the rule).
 if (resolver.isConfigValueAllowed("$ANTHROPIC_API_KEY") !== false) fail("a value no provider is named for is allowed");
-for (const [providerId, value, expected] of [["local-openai", "$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY", process.env.MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY], ["ollama", "lit$$eral", "lit$eral"]] as const) {
+for (const [providerId, value, expected] of [["local-openai", "$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY", process.env.MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY], ["ollama", "lit$$eral", "lit$eral"], ["ollama-cloud", "$OLLAMA_API_KEY", process.env.OLLAMA_API_KEY], ["ollama-cloud", "$MINDSTONE_OLLAMA_CLOUD_API_KEY", process.env.MINDSTONE_OLLAMA_CLOUD_API_KEY]] as const) {
   if (resolver.resolveConfigValue(value, undefined, { providerId }) !== expected) fail(`${providerId} ${value}: an allowed value didn't resolve`);
 }
 // The runtime's own key lookup for a refused provider (Pi's ModelRegistry, as the gateway builds it), with no
@@ -362,7 +463,7 @@ const [{ ModelRuntime }, { ModelRegistry }] = await Promise.all([
 const agentDir = process.env.PI_CODING_AGENT_DIR!;
 const runtime = await ModelRuntime.create({ authPath: path.join(agentDir, "auth.json"), modelsPath: path.join(agentDir, "models.json"), allowModelNetwork: false });
 const registry = new ModelRegistry(runtime);
-for (const providerId of ["local-openai", "lmstudio", "ollama"]) {
+for (const providerId of ["local-openai", "lmstudio", "ollama", "ollama-cloud"]) {
   const model = registry.find(providerId, "m1");
   if (!model) { fail(`${providerId}: the runtime has no model m1`); continue; }
   if (registry.getAvailable().some((entry: { provider: string }) => entry.provider === providerId)) fail(`${providerId}: the runtime offers it as available`);
@@ -370,11 +471,12 @@ for (const providerId of ["local-openai", "lmstudio", "ollama"]) {
   if (auth.ok && (auth.apiKey || JSON.stringify(auth.headers ?? {}).includes("lpk-sentinel"))) fail(`${providerId}: the runtime resolved a key`);
 }
 if (problems.length) process.exit(1);
-console.log("ok: the resolver refuses each refused source for a local provider, names the rule, and resolves the allowed ones");
+console.log("ok: the resolver refuses each refused source for a local provider and Ollama Cloud, names the rule, and resolves the allowed ones");
 TS
 
 # 8. Nothing anywhere: no request to the stub carried a sentinel, no command ran, nothing left loopback.
-if grep -q "lpk-sentinel" "${STUB_LOG}"; then fail "a refused value reached the stub: $(grep -o '"path":"[^"]*"' <<<"$(grep "lpk-sentinel" "${STUB_LOG}")" | sort -u | head -5 | tr '\n' ' ')"; fi
+# (envcheck, check_gateway_env's plain provider, gets every value by design.)
+if grep -v '"path":"/envcheck/' "${STUB_LOG}" | grep -q "lpk-sentinel"; then fail "a refused value reached the stub: $(grep -o '"path":"[^"]*"' <<<"$(grep -v '"path":"/envcheck/' "${STUB_LOG}" | grep "lpk-sentinel")" | sort -u | head -5 | tr '\n' ' ')"; fi
 [[ ! -e "${CMD_MARKER}" ]] || fail "a !command key ran"
 if [[ -s "${GUARD_LOG}" ]]; then echo "network guard refused (not loopback): $(sort -u "${GUARD_LOG}" | tr '\n' ' ')"; fi
 ! grep -q "lpk-sentinel" "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log holds a refused value"
