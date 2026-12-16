@@ -349,7 +349,14 @@ for (const [providerId, route, body, prefix, secret, listed] of cases) {
   if (wrong.length) fail(`own ${providerId} (${secret}): ${wrong.length} request(s) didn't carry exactly the key`);
   if (providerId === "enterprise-openai" && sent.some((request) => request.headers["x-extra"] !== secrets["enterprise-openai.header-x-extra"])) fail("own enterprise-openai: the header secret wasn't sent exactly");
 }
-done("a secret its provider owns is sent exactly at the listing, the Test and a chat turn");
+// Memory embedding through the enterprise endpoint sends its own key too (the doctor's sample request).
+await call("PATCH", "/admin/config/memory", { embeddingProvider: "enterprise-openai:emb" });
+const before = at("own-ent").length;
+await call("GET", "/admin/doctor");
+const embeds = at("own-ent").slice(before).filter((request) => request.path.endsWith("/embeddings"));
+if (!embeds.length || embeds.some((request) => request.headers.authorization !== `Bearer ${secrets["enterprise-openai.secret"]}`)) fail(`own enterprise-openai: embedding: the endpoint wasn't asked with exactly its own key (${embeds.length} request(s))`);
+await call("PATCH", "/admin/config/memory", { embeddingProvider: null });
+done("a secret its provider owns is sent exactly at the listing, the Test, a chat turn and memory embedding");
 JS
 
 # 4. The model listing on its own (core's probe), in a process of its own with the network guard: another owner's
@@ -428,6 +435,20 @@ process.stdout.write(JSON.stringify({
 write_providers "${PHASE_A}"
 start_gateway
 check_refused_phase "${PHASE_A}"
+# Memory embedding through the enterprise endpoint whose header copies another endpoint's secret: not sent, and the
+# doctor's sample request says why (the same rule as a chat call).
+node --input-type=module <<'JS' || fail "embedding (see above)"
+const { call, at, holdsValue, RULE, fail, done } = await import(process.env.LIB);
+const set = await call("PATCH", "/admin/config/memory", { embeddingProvider: "enterprise-openai:emb" });
+if (set.status !== 200) fail(`embedding: setting the embedding provider failed: ${set.status} ${set.text.slice(0, 200)}`);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const sent = at("a-ent").filter((request) => request.path.endsWith("/embeddings") || request.headers.authorization !== undefined || holdsValue(request));
+if (sent.length) fail(`enterprise-openai: embedding: the endpoint was asked (${sent.length} request(s))`);
+const line = doctor.find((check) => check.id === "memory.embedding.live");
+if (!line || !String(line.detail).includes(RULE) || !String(line.detail).includes("enterprise-azure.secret")) fail(`enterprise-openai: embedding: the doctor's sample request doesn't give the rule and the secret: ${line ? `${line.severity} ${line.detail}` : "(none)"}`);
+await call("PATCH", "/admin/config/memory", { embeddingProvider: null });
+done("memory embedding through an endpoint holding another owner's secret is not sent, and the doctor says why");
+JS
 
 # 6. The request path itself (Pi's resolver with the gateway's policy), in a process of its own: a literal copy of
 #    another owner's secret resolves to nothing, and its refusal names the rule and the secret, never the value;

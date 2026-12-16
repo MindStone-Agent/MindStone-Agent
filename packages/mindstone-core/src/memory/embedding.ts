@@ -2,6 +2,8 @@ import type { MindStoneConfig } from "../config/index.js";
 import { firstOllamaProvider } from "../decision/model.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { enterpriseEmbeddingEndpoint, isEnterpriseEmbeddingProvider } from "../provider/enterprise.js";
+import { printableKeySourceText, refusedKeySourceDescription } from "../provider/key-sources.js";
+import { crossOwnerCopyMessage, findCrossOwnerSecretCopies } from "../security/secret-owners.js";
 import { ollamaBaseUrl, readIsolatedModelsConfig } from "../provider/local-models.js";
 import { estimateUsageTokens, recordModelUsage, withUsagePurpose } from "../usage/attribution.js";
 
@@ -125,14 +127,18 @@ export function resolveMemoryEmbeddingProviderConfig(
   }
 
   if (isEnterpriseEmbeddingProvider(provider)) {
-    // A registered enterprise endpoint (#126): its own address and key, never the environment's.
+    // A registered enterprise endpoint (#126): its own address and key, never the environment's. Its key and headers
+    // are sent only when none is a copy of a stored secret the endpoint doesn't own (the stored secret ownership
+    // rule), and only when the stored secrets can be read.
     const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;
     const endpoint = enterpriseEmbeddingEndpoint(agentDir, provider);
+    const ownerRefusal = enterpriseEmbeddingOwnerRefusal(agentDir, runtimePathsFromEnv(env).dataDir, provider);
+    const unavailable = "error" in endpoint ? endpoint.error : ownerRefusal;
     return {
       id: provider,
       model,
-      baseUrl: "error" in endpoint ? "" : endpoint.baseUrl,
-      ...("error" in endpoint ? { unavailable: endpoint.error } : { headers: endpoint.headers }),
+      baseUrl: unavailable !== undefined || "error" in endpoint ? "" : endpoint.baseUrl,
+      ...(unavailable !== undefined || "error" in endpoint ? { unavailable: unavailable ?? "" } : { headers: endpoint.headers }),
       followRedirects: false,
       timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
     };
@@ -554,4 +560,19 @@ export async function probeMemoryEmbeddingProvider(
       ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),
     };
   }
+}
+
+/**
+ * Why an enterprise endpoint's key, headers or stored env values aren't sent for embedding, or undefined: one is a
+ * copy of a stored secret the endpoint doesn't own, or the stored secrets can't be read (the stored secret ownership
+ * rule, the same check the gateway makes before a chat call). Names secrets, never values.
+ */
+export function enterpriseEmbeddingOwnerRefusal(agentDir: string, dataDir: string, providerId: string): string | undefined {
+  const found = findCrossOwnerSecretCopies([agentDir], dataDir, { providerId });
+  const user = { kind: "provider" as const, id: providerId };
+  const copy = found.entries[0];
+  if (copy) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(copy)), user, copy.copy);
+  const unchecked = found.unchecked[0];
+  if (unchecked && found.storeError) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(unchecked)), user, { error: found.storeError });
+  return undefined;
 }

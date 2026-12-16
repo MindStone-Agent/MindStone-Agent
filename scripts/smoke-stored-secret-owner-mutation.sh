@@ -33,9 +33,10 @@ GATEWAY_POLICY="packages/mindstone-gateway/src/provider-key-sources.ts"
 CORE_PROBE="packages/mindstone-core/src/provider/local-models.ts"
 CORE_OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
+EMBEDDING="packages/mindstone-core/src/memory/embedding.ts"
 SMOKE="scripts/smoke-stored-secret-owner.sh"
 PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${SMOKE}" "${PI_RESOLVER}")
+FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${SMOKE}" "${PI_RESOLVER}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -77,7 +78,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -153,6 +154,9 @@ run_mutant P1 "own local-openai \(local-openai.key\): Test failed" pi
 
 mutate "${SMOKE}" '  if (direct.has(name)) continue;' '  if (direct.has(name) || name.length > 0) continue;'
 run_mutant G1 "own local-openai \(local-openai.key\): registration refused" smoke
+
+mutate "${EMBEDDING}" '    const unavailable = "error" in endpoint ? endpoint.error : ownerRefusal;' '    const unavailable = "error" in endpoint ? endpoint.error : (ownerRefusal ?? undefined) && undefined;'
+run_mutant X1 "enterprise-openai: embedding: the endpoint was asked"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="
