@@ -284,11 +284,13 @@ installer_mutant I82 "(P1) .env records" '    env_set "${ENV_FILE}" MINDSTONE_PR
 # Another repository inside the folder, git settings that point into it, the mount table read exactly, a linked home and
 # ext4 casefold (security review of #618, round 2).
 installer_mutant I83 "(P6) nested-dir: refused" '    0) project_refuse "it holds another git repository' '    0) : "it holds another git repository'
-installer_mutant I84 "(P6) nested-upper: refused" ' -iname .git -print -quit' ' -name .git -print -quit'
-installer_mutant I85 "(P6) nested-file: refused" ' -iname .git -print -quit' ' -type d -iname .git -print -quit'
+installer_mutant I84 "(P6) nested-upper: refused" ' \( -iname .git -o -iname head' ' \( -name .git -o -iname head'
+installer_mutant I85 "(P6) nested-file: refused" ' \( -iname .git -o -iname head' ' \( -type d -iname .git -o -iname head'
 installer_mutant I86 "(P6) nested-deep: refused" '  found="$(find "${dir}" -path' '  found="$(find "${dir}" -maxdepth 2 -path'
-installer_mutant I87 "(P6) nested-unreadable: refused" '  if [[ -n "${found}" ]]; then printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0; fi
-  [[ "${rc}" == 0 ]] || return 2' '  if [[ -n "${found}" ]]; then printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0; fi'
+installer_mutant I87 "(P6) nested-unreadable: refused" '    printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0
+  fi
+  [[ "${rc}" == 0 ]] || return 2' '    printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0
+  fi'
 installer_mutant I88 "(P6) cfg-hookspath: refused" $'    0) project_refuse "${why}, which a project folder doesn\'t support yet' $'    0) : "${why}, which a project folder doesn\'t support yet'
 installer_mutant I89 "(P6) cfg-husky: refused" '      core.hookspath)' '      core.hookspath-never)'
 installer_mutant I90 "(P6) cfg-include: refused" '      include.path | includeif.*.path)' '      includeif.*.path)'
