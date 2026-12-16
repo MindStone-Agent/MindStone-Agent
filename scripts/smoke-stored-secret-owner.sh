@@ -122,6 +122,7 @@ export SECRETS_JSON='{
   "provider-anthropic.key": "sso-value-own-anthropic-2206",
   "ollama-cloud.key": "sso-value-own-ollama-cloud-2207",
   "enterprise-bedrock.bearerTokenSecret": "sso-value-own-bedrock-2208",
+  "enterprise-azure.serviceAccountSecret": "{\"type\":\"service_account\",\"project_id\":\"sso-project\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nsso-value-sa-key-2209\\n-----END PRIVATE KEY-----\\n\",\"client_email\":\"sso@sso-project.iam.gserviceaccount.com\"}",
   "unreadable.secret": "sso-value-unreadable-3301"
 }'
 # Stored through the API, with the owner given: none for foo.secret; rec.secret to MCP server docs; own.secret to lmstudio.
@@ -206,9 +207,16 @@ const dir = process.env.PI_CODING_AGENT_DIR;
 const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
 const providers = { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
 const auth = {};
+const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
 for (const [id, entry] of Object.entries(JSON.parse(process.env.PROVIDERS_JSON))) {
   providers[id] = { baseUrl: `${stub}/${entry.path}/v1`, api: entry.api ?? "openai-completions", models: [{ id: "m1" }], ...(entry.apiKey !== undefined ? { apiKey: entry.apiKey } : {}), ...(entry.headers ? { headers: entry.headers } : {}) };
   if (entry.auth) auth[id] = { type: "api_key", ...entry.auth };
+  // A Vertex service account key as the gateway keeps it: its sanitized copy, named by GOOGLE_APPLICATION_CREDENTIALS.
+  if (entry.serviceAccountFrom) {
+    const file = core.vertexServiceAccountPath(dir);
+    fs.writeFileSync(file, core.sanitizeServiceAccountKey(JSON.parse(process.env.SECRETS_JSON)[entry.serviceAccountFrom]), { mode: 0o600 });
+    auth[id] = { type: "api_key", key: "<gcp-service-account>", env: { GOOGLE_APPLICATION_CREDENTIALS: file, GOOGLE_CLOUD_PROJECT: "sso-project", GOOGLE_CLOUD_LOCATION: "us-central1" } };
+  }
 }
 fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers }, null, 2) + "\n", { mode: 0o600 });
 fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(auth, null, 2) + "\n", { mode: 0o600 });
@@ -442,6 +450,7 @@ process.stdout.write(JSON.stringify({
   "enterprise-openai": { case: "enterprise header copy of another endpoint", path: "a-ent", apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-azure.secret"] }, auth: { key: s["enterprise-openai.secret"] }, secret: "enterprise-azure.secret", field: "header \"X-Extra\"" },
   "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"" },
   "ollama-cloud": { case: "a key copy of a recorded owner", path: "a-oc", apiKey: s["rec.secret"], secret: "rec.secret", field: "API key" },
+  "enterprise-vertex": { case: "a Vertex service account key copy", path: "a-vx", apiKey: "<gcp-service-account>", serviceAccountFrom: "enterprise-azure.serviceAccountSecret", secret: "enterprise-azure.serviceAccountSecret", field: "stored service account key" },
 }));')"
 write_providers "${PHASE_A}"
 start_gateway

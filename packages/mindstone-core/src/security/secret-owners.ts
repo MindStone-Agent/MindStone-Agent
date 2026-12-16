@@ -17,7 +17,7 @@
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { ENTERPRISE_KINDS } from "../provider/enterprise.js";
+import { ENTERPRISE_KINDS, sanitizeServiceAccountKey } from "../provider/enterprise.js";
 import { credentialCandidates, literalProviderValues, type LiteralProviderValue } from "../provider/key-sources.js";
 import { LOCAL_PROVIDER_PRESETS, isLocalProviderId, providerKeyEnvNames, providerKeyFix, readIsolatedModelsConfig } from "../provider/local-models.js";
 
@@ -527,6 +527,10 @@ export function storedSecretValueIndex(dataDir: string, skip: readonly string[] 
     }
     if (!value) continue;
     names.set(value, [...(names.get(value) ?? []), file.name]);
+    // A Vertex service account key is kept as the gateway's sanitized copy (sanitizeServiceAccountKey is
+    // deterministic), so that copy is indexed too: an entry saved before the rule is matched by value.
+    const serviceAccount = value.includes("service_account") ? sanitizeServiceAccountKey(value)?.trim() : undefined;
+    if (serviceAccount && serviceAccount !== value) names.set(serviceAccount, [...(names.get(serviceAccount) ?? []), file.name]);
   }
   const index = { names };
   cachedIndex = { key, index };

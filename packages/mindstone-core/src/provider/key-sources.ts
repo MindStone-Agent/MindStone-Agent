@@ -10,10 +10,11 @@
  * or config section sets it.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { literalConfigValueText, providerKeyEnvNames, providerKeyFix, providerKeyRule } from "./local-models.js";
+import { vertexServiceAccountPath } from "./enterprise.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
 export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
@@ -305,6 +306,16 @@ export function literalProviderValues(agentDirs: string[], options: { providerId
       if (credential?.type !== "api_key") continue;
       for (const [name, value] of Object.entries(asRecord(credential.env) ?? {})) {
         if (typeof value === "string" && value.trim()) values.push({ dir, file: "auth.json", providerId, field: `stored env "${name}"`, text: value.trim() });
+        // A Vertex service account key is kept as the gateway's own copy, named by this variable: its content is the
+        // value Google is sent, so it is listed too (at most 256 KiB).
+        if (name === "GOOGLE_APPLICATION_CREDENTIALS" && typeof value === "string" && resolve(value) === resolve(vertexServiceAccountPath(dir)) && existsSync(value)) {
+          try {
+            const content = statSync(value).size <= 256 * 1024 ? readFileSync(value, "utf-8").trim() : "";
+            if (content) values.push({ dir, file: "auth.json", providerId, field: "stored service account key", text: content });
+          } catch {
+            unreadable.push({ dir, file: "auth.json" });
+          }
+        }
       }
     }
   }
