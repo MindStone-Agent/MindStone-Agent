@@ -32,6 +32,28 @@ sources, unless the host operator starts it with `MINDSTONE_ALLOW_PROVIDER_KEY_S
 refused value is not usable: turns and provider Tests on it fail with an error naming the provider and
 the field, and the doctor lists it.
 
+### Local provider keys
+
+A local provider (`ollama`, `lmstudio`, `local-openai`) runs at an address chosen when it is registered,
+so its key comes from one of two places only:
+
+- a key entered in setup or the Console, stored as a secret and written to `models.json` as a literal; or
+- the provider's own environment variable, `MINDSTONE_LOCAL_<ID>_API_KEY`, where `<ID>` is the provider id
+  upper-cased with every character other than a letter or digit as `_`: `MINDSTONE_LOCAL_OLLAMA_API_KEY`,
+  `MINDSTONE_LOCAL_LMSTUDIO_API_KEY`, `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY`.
+
+A local provider's key or header value that reads any other variable (`$NAME` or `${NAME}`) or runs a
+command (`!...`) is not used, with or without `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`: the provider shows as
+needing a key, its Test and turns fail with the rule and the fix, and the doctor names the entry
+(`provider.pinnedKeySource.<provider>`). Registration through the admin API refuses any other `env`, and the
+model listing at registration sends a key only from one of these two sources. To fix an entry, enter the
+key again, or rename the variable to the provider's own.
+
+Ollama Cloud (`ollama-cloud`) has the same kind of rule: its key comes only from a key entered in setup or
+the Console (stored as a secret), `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`. Any other variable or
+a command is not used, with or without the flag, and is reported the same way. `OLLAMA_API_KEY` is Ollama
+Cloud's (and the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -65,8 +87,9 @@ config-wizard provider list. You need an ollama.com account and an API key from
 
 The wizard:
 
-1. stores the key as either an env-var reference (default `$OLLAMA_API_KEY`, recommended)
-   or a literal value in the isolated `models.json` (0600), escaped so Pi uses it as typed;
+1. stores the key as either an env-var reference (`$OLLAMA_API_KEY`, the default, or
+   `$MINDSTONE_OLLAMA_CLOUD_API_KEY`; no other variable is taken, see
+   [Local provider keys](#local-provider-keys)) or a literal value in the isolated `models.json` (0600), escaped so Pi uses it as typed;
 2. probes `https://ollama.com/v1/models` (this endpoint lists models even without a key;
    chat calls require one);
 3. registers the provider and sets the selected cloud model as routing default.
@@ -75,8 +98,8 @@ The wizard:
 
 The Console's setup offers the same provider as
 **Ollama Cloud**. Choose **Paste an API key** (the gateway stores it as a secret and never
-shows it again) or name an environment variable on the gateway host that holds it (the
-name must end in `_API_KEY`). The gateway lists the models from
+shows it again) or name an environment variable on the gateway host that holds it:
+`OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`, no other. The gateway lists the models from
 `https://ollama.com/v1/models` and registers them under the names that list uses, which
 have no `:cloud` suffix: for example `glm-5.3`, not `glm-5.3:cloud` (see the note on model
 ids below). Models registered this way are not recorded as reading images; to have images
@@ -166,6 +189,11 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   (`provider.keySource.<provider>`) naming the provider, the field and the file, never the value.
   The Console's doctor flags every one; `mindstone doctor` flags those it can check from the terminal.
   With `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1` the doctor shows a warning that the flag is on instead.
+- A local provider's key or header value from anywhere but a stored key or the provider's own
+  `MINDSTONE_LOCAL_<ID>_API_KEY`, or Ollama Cloud's from anywhere but a stored key, `OLLAMA_API_KEY` or
+  `MINDSTONE_OLLAMA_CLOUD_API_KEY` (see [Local provider keys](#local-provider-keys)), is a failed doctor check
+  (`provider.pinnedKeySource.<provider>`) naming the provider, the field, the variable it reads and the file,
+  with the fix. The flag doesn't change it.
 
 ## Smoke coverage
 

@@ -80,14 +80,14 @@ run_mutant() {
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
 
-mutate "${WIZARD}" '    apiKey: typedKey === undefined ? undefined : literalConfigValue(typedKey),
-    probeApiKey: typedKey,' '    apiKey: typedKey,
-    probeApiKey: typedKey,'
+mutate "${WIZARD}" '    apiKey: apiKey === undefined ? undefined : literalConfigValue(apiKey),
+    probeApiKey: apiKey,' '    apiKey: apiKey,
+    probeApiKey: apiKey,'
 run_mutant M1 "wizard\.local\.pastedKeyLiteral"
 
-mutate "${WIZARD}" '    probeApiKey = typedKey;
-    apiKey = literalConfigValue(typedKey);' '    probeApiKey = typedKey;
-    apiKey = typedKey;'
+mutate "${WIZARD}" '    if (!probeApiKey) return undefined;
+    apiKey = literalConfigValue(probeApiKey);' '    if (!probeApiKey) return undefined;
+    apiKey = probeApiKey;'
 run_mutant M2 "wizard\.ollamaCloud\.pastedKeyLiteral"
 
 mutate "${PROVIDER_AUTH}" '    : { type: "api_key", key: literalConfigValue(request.apiKey) };' '    : { type: "api_key", key: request.apiKey };'
