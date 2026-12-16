@@ -477,10 +477,10 @@ server_mutant S65 "(C17) shell-ifs: a write" '  commandWords(value).some((word) 
 server_mutant S66 "(C17) shell-ansi-c-plain: a write" $'  /\\$[\'"]/.test(value) ||' '  false ||'
 server_mutant S67 "(C17) shell-subshell: a write" '<>()`' '<>'
 server_mutant S68 "(C17) quote-join-single: a write" $'.replace(/["\']/g, "").split' '.replace(/["]/g, "").split'
+server_mutant S69 "(C17) shell-param-default: a write" 'const PARAM_BRACED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;' 'const PARAM_BRACED = /\$\{[^}]*\}/;'
 # An alias is a shell command only when "!" is its first character, as git and the installer read it (security review of
 # #618, round 4).
 server_mutant S70 "(C19) parity alias-leading-space" '        if (!value.startsWith("!")) continue;' '        if (!value.trimStart().startsWith("!")) continue;'
-server_mutant S69 "(C17) shell-param-default: a write" 'const PARAM_BRACED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;' 'const PARAM_BRACED = /\$\{[^}]*\}/;'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
