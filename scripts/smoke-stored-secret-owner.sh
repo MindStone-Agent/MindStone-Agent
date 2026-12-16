@@ -122,6 +122,7 @@ export SECRETS_JSON='{
   "provider-anthropic.key": "sso-value-own-anthropic-2206",
   "ollama-cloud.key": "sso-value-own-ollama-cloud-2207",
   "enterprise-bedrock.bearerTokenSecret": "sso-value-own-bedrock-2208",
+  "enterprise-vertex.secret": "sso-value-own-vertex-key-2210",
   "enterprise-azure.serviceAccountSecret": "{\"type\":\"service_account\",\"project_id\":\"sso-project\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nsso-value-sa-key-2209\\n-----END PRIVATE KEY-----\\n\",\"client_email\":\"sso@sso-project.iam.gserviceaccount.com\"}",
   "unreadable.secret": "sso-value-unreadable-3301",
   "synapse.token": "sso-value-synapse-host-4401",
@@ -178,7 +179,7 @@ require("http").createServer((req, res) => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: req.method, path: req.url, headers: req.headers, body: raw }) + "\n");
     // A provider that answers with a long error body, echoing the Authorization it got at its end.
     if (req.url.includes("/echo-") && req.url.endsWith("/chat/completions")) { res.writeHead(401, { "content-type": "text/plain" }); res.end("E".repeat(600) + "sso-echo-sentinel-600" + "F".repeat(1300) + " auth=" + (req.headers.authorization ?? "")); return; }
-    if (req.method === "GET" && req.url.endsWith("/models")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); return; }
+    if (req.method === "GET" && req.url.endsWith("/models")) { const answer = () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); }; if (req.url.includes("/race-")) setTimeout(answer, 500); else answer(); return; }
     if (req.method === "POST" && req.url.endsWith("/chat/completions")) {
       const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -631,7 +632,32 @@ for (const [route, body] of [
   const answer = await call("POST", route, body);
   if (answer.status !== 200) fail(`bind: registering again at its own address (${route}) failed: ${answer.status} ${answer.text.slice(0, 200)}`);
 }
-done("registration and edit to another address are refused with the rule and the fix, after a delete and re-add too; a new path on the same address is taken");
+// Vertex with an API key (express mode): bound to Google's global Vertex host, where Pi sends it.
+const vertex = await call("POST", "/admin/providers/enterprise/vertex", { secret: "enterprise-vertex.secret", models: ["m1"] });
+if (vertex.status !== 200) fail(`bind: registering Vertex with an API key failed: ${vertex.status} ${vertex.text.slice(0, 200)}`);
+// Another port on the same host is another address.
+refused("local-openai at another port on the same host", await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `http://127.0.0.1:${Number(process.env.STUB_PORT) + 1}/rb-port/v1`, models: ["m1"] }), { kind: "provider", id: "local-openai" }, "local-openai.key");
+// The key entered again (stored again) is bound afresh by its next registration, wherever that is; then back.
+for (const [where, base] of [["another address", `${alt}/rs-lo/v1`], ["its own address", `${stub}/b-lo/v1`]]) {
+  const stored = await call("POST", "/admin/secrets/local-openai.key", { value: secrets["local-openai.key"] });
+  if (stored.status !== 200) fail(`bind: storing local-openai.key again failed: ${stored.status}`);
+  const again = await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: base, models: ["m1"] });
+  if (again.status !== 200) fail(`bind: local-openai.key stored again was not taken at ${where}: ${again.status} ${again.text.slice(0, 200)}`);
+}
+// Two registrations at once naming a key that isn't bound yet, each listing its models: the first is bound before
+// its listing, and the second is refused before its listing sends anything.
+const restored = await call("POST", "/admin/secrets/own.secret", { value: secrets["own.secret"], owner: "provider:lmstudio" });
+if (restored.status !== 200) fail(`race: storing own.secret again failed: ${restored.status}`);
+const [raceA, raceB] = await Promise.all([
+  call("POST", "/admin/providers/lmstudio", { secret: "own.secret", baseUrl: `${stub}/race-a/v1` }),
+  call("POST", "/admin/providers/lmstudio", { secret: "own.secret", baseUrl: `${alt}/race-b/v1` }),
+]);
+const statuses = [raceA.status, raceB.status].sort().join(",");
+if (statuses !== "200,422") fail(`race: two registrations at once answered ${statuses}, not one 200 and one 422`);
+const loser = raceA.status === 422 ? "race-a" : "race-b";
+const sentByLoser = at(loser).filter((request) => request.headers.authorization !== undefined || JSON.stringify(request).includes(secrets["own.secret"]));
+if (sentByLoser.length) fail(`race: the losing registration's address got ${sentByLoser.length} request(s) carrying the key`);
+done("registration and edit to another address (another port included) are refused with the rule and the fix, after a delete and re-add too; a new path on the same address is taken; a key stored again is bound by its next registration; of two registrations at once, the second sends nothing");
 JS
 
 # Writers that skip the registration check: models.json and auth.json edited on the host to send bound secrets to
@@ -691,6 +717,55 @@ for (const [id, entry] of Object.entries(phase.providers)) {
   if (!line) fail(`bind: [${entry.case}] ${id}: doctor: no line names the entry: ${JSON.stringify(doctor.filter((check) => check.id.startsWith("provider.secretOwner")).map((check) => check.title.slice(0, 80)))}`);
 }
 done("hand-edited entries at another address are refused at the Test, a chat turn, memory embedding and the doctor; nothing reaches the other address");
+JS
+
+# The same, where Pi sends to another address than the provider's own baseUrl says: a model's own baseUrl, an Azure
+# base URL on a provider whose API isn't Azure's, and a "{location}" template on an API that isn't Vertex's.
+ALT2_PHASE="$(node -e '
+const s = JSON.parse(process.env.SECRETS_JSON);
+const alt = process.env.ALT;
+process.stdout.write(JSON.stringify({ alt, providers: {
+  "enterprise-openai": { baseUrl: `${process.env.STUB_BASE}/b-ent/v1`, apiKey: "configured-in-auth-json", auth: { key: s["enterprise-openai.secret"] }, models: [{ id: "m1", baseUrl: `${alt}/h-pm/v1` }], case: "a model-level baseUrl at another address", path: "h-pm" },
+  "local-openai": { baseUrl: `${alt}/h-az/v1`, apiKey: s["local-openai.key"], auth: { key: s["local-openai.key"], env: { AZURE_OPENAI_BASE_URL: `${process.env.STUB_BASE}/b-lo/v1` } }, case: "an Azure base URL on a provider whose API is not Azure", path: "h-az" },
+  "enterprise-vertex": { baseUrl: `${alt}/{location}/v1`, apiKey: s["enterprise-vertex.secret"], case: "a {location} template on another API", path: "%7Blocation%7D" },
+} }));')"
+export ALT2_PHASE
+node --input-type=module <<'JS'
+import fs from "node:fs";
+const dir = process.env.PI_CODING_AGENT_DIR;
+const phase = JSON.parse(process.env.ALT2_PHASE);
+const providers = { "p-ok": { baseUrl: `http://127.0.0.1:${process.env.STUB_PORT}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
+const auth = {};
+for (const [id, entry] of Object.entries(phase.providers)) {
+  providers[id] = { baseUrl: entry.baseUrl, api: "openai-completions", models: entry.models ?? [{ id: "m1" }], apiKey: entry.apiKey };
+  if (entry.auth) auth[id] = { type: "api_key", ...entry.auth };
+}
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers }, null, 2) + "\n", { mode: 0o600 });
+fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(auth, null, 2) + "\n", { mode: 0o600 });
+JS
+start_gateway
+node --input-type=module <<'JS' || fail "binding: where Pi sends (see above)"
+const { call, turn, at, holdsValue, unescape, fixFor, RULE, fail, done } = await import(process.env.LIB);
+const phase = JSON.parse(process.env.ALT2_PHASE);
+const models = (await call("GET", "/admin/models")).json ?? {};
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+for (const [id, entry] of Object.entries(phase.providers)) {
+  const label = `[${entry.case}] ${id}`;
+  const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
+  const listed = (models.providers ?? []).find((provider) => provider.id === id);
+  if (!listed || listed.availableModelCount !== 0 || listed.configured !== false || !String(listed.refused ?? "").includes(RULE)) fail(`bind: ${label}: the provider is offered as available: ${JSON.stringify(listed)}`);
+  const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
+  if (test.json?.ok !== false) fail(`bind: ${label}: Test: it was not refused: ${test.text.slice(0, 300)}`);
+  else if (!String(test.json.error).includes(RULE) || !String(test.json.error).includes(fix)) fail(`bind: ${label}: Test: the refusal doesn't give the rule and the fix: ${String(test.json.error).slice(0, 400)}`);
+  const answered = unescape((await turn(id, `bind2-${id}`)).text);
+  if (answered.includes("stub reply")) fail(`bind: ${label}: chat turn: it was answered`);
+  if (!answered.includes(RULE) || !answered.includes(fix)) fail(`bind: ${label}: chat turn: the error doesn't give the rule and the fix: ${answered.slice(-300)}`);
+  const bad = at(entry.path).filter((request) => /\/(models|chat\/completions|embeddings)$/.test(request.path) || request.headers.authorization !== undefined || holdsValue(request));
+  if (bad.length) fail(`bind: ${label}: the other address got ${bad.length} request(s)`);
+  const line = doctor.find((check) => check.id.startsWith(`provider.secretOwner.${id}`) && check.severity === "fail" && /was entered for|isn't bound to an address yet/.test(check.title));
+  if (!line) fail(`bind: ${label}: doctor: no line names the entry`);
+}
+done("where Pi sends to another address than the provider's baseUrl (a model's own baseUrl, an Azure base URL on another API, a {location} template on another API), the listing, the Test, a chat turn and the doctor refuse it; nothing reaches the other address");
 JS
 
 # The request path, the listing, an MCP call and the web search key, in a process of their own.
@@ -780,10 +855,12 @@ fs.rmSync(`${dataDir}/admin/secret-bindings-migrated`, { force: true });
 const recordsPath = `${dataDir}/admin/secret-owners.json`;
 const records = JSON.parse(fs.readFileSync(recordsPath, "utf8"));
 delete records.owners["ollama.key"];
+// A key its user doesn't own, in use when the rule arrives, isn't bound by the upgrade step.
+if (records.owners["provider-openai.key"]) { delete records.owners["provider-openai.key"].address; delete records.owners["provider-openai.key"].boundBy; delete records.owners["provider-openai.key"].boundAt; }
 fs.writeFileSync(recordsPath, JSON.stringify(records));
 const dir = process.env.PI_CODING_AGENT_DIR;
 const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
-fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers: { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, ollama: { baseUrl: `${stub}/upg-ol/v1`, api: "openai-completions", apiKey: s["ollama.key"], models: [{ id: "m1" }] } } }, null, 2));
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers: { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, ollama: { baseUrl: `${stub}/upg-ol/v1`, api: "openai-completions", apiKey: s["ollama.key"], models: [{ id: "m1" }] }, "local-openai": { baseUrl: `http://localhost:${process.env.STUB_PORT}/upg-x/v1`, api: "openai-completions", apiKey: s["provider-openai.key"], models: [{ id: "m1" }] } } }, null, 2));
 fs.writeFileSync(`${dir}/auth.json`, "{}\n");
 JS
 start_gateway
@@ -798,7 +875,8 @@ const test = await call("POST", "/admin/providers/ollama/test", { model: "m1" })
 if (test.json?.ok !== true) fail(`upgrade: ollama's Test failed after the upgrade step: ${test.text.slice(0, 300)}`);
 if (!at("upg-ol").some((request) => request.headers.authorization === `Bearer ${secrets["ollama.key"]}`)) fail("upgrade: ollama didn't send exactly its key");
 const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
-if (!doctor.some((check) => check.id === "secrets.boundAtUpgrade.ollama.key")) fail("upgrade: the doctor doesn't name ollama.key as bound by the upgrade step");
+if (!doctor.some((check) => check.id === "secrets.boundAtUpgrade.ollama.key" && check.severity === "warn")) fail("upgrade: the doctor doesn't warn that ollama.key was bound by the upgrade step");
+if (records["provider-openai.key"]?.address !== undefined) fail(`upgrade: provider-openai.key, which local-openai doesn't own, was bound by the upgrade step: ${records["provider-openai.key"].address}`);
 done("the upgrade step binds a secret in use to its address once, and the doctor names it");
 JS
 
@@ -825,22 +903,25 @@ const s = JSON.parse(process.env.SECRETS_JSON);
 process.stdout.write(JSON.stringify({
   "local-openai": { case: "a 64-character header name", path: "long-lo", apiKey: "local", headers: { ["X-" + "a".repeat(62)]: s["provider-openai.key"] } },
   "ollama-cloud": { case: "a key copy", path: "long-oc", apiKey: s["provider-openai.key"] },
+  "lmstudio": { case: "a 1400-character header name", path: "long-lm", apiKey: "lm-studio", headers: { ["X-" + "n".repeat(1400)]: "$SOME_OTHER_VARIABLE" } },
 }));')"
 write_providers "${LONG_PHASE}"
 start_gateway
 node --input-type=module <<'JS' || fail "error text: refusals with long names (see above)"
 const { call, turn, secrets, core, unescape, RULE, fail, done } = await import(process.env.LIB);
-for (const id of ["local-openai", "ollama-cloud"]) {
+for (const id of ["local-openai", "ollama-cloud", "lmstudio"]) {
   const fix = core.providerKeyFix(id);
   const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
   const testError = String(test.json?.error ?? "");
-  if (!testError.includes(RULE) || !testError.endsWith(fix)) fail(`error text: ${id}: the Test's refusal doesn't end with the whole fix (${testError.length} characters): ...${testError.slice(-120)}`);
+  if (!testError.endsWith(fix) || (id !== "lmstudio" && !testError.includes(RULE))) fail(`error text: ${id}: the Test's refusal doesn't end with the whole fix (${testError.length} characters): ...${testError.slice(-120)}`);
+  if (testError.length > 1500) fail(`error text: ${id}: the Test's refusal is ${testError.length} characters, past 1500`);
   const answered = await turn(id, `error-text-long-${id}`);
   const message = unescape(String(answered.json?.error?.message ?? answered.text));
-  if (!message.includes(RULE) || !message.endsWith(fix)) fail(`error text: ${id}: the chat turn's refusal doesn't end with the whole fix (${message.length} characters): ...${message.slice(-120)}`);
+  if (!message.endsWith(fix) || (id !== "lmstudio" && !message.includes(RULE))) fail(`error text: ${id}: the chat turn's refusal doesn't end with the whole fix (${message.length} characters): ...${message.slice(-120)}`);
+  if (message.length > 1520) fail(`error text: ${id}: the chat turn's refusal is ${message.length} characters, past 1520`);
   for (const value of Object.values(secrets)) if (testError.includes(value) || message.includes(value)) fail(`error text: ${id}: a stored value is shown`);
 }
-done("a refusal with the longest names ends with its whole fix, at the Test and in a chat turn");
+done("a refusal with the longest names (a 1400-character header name included) ends with its whole fix, at the Test and in a chat turn, within its bound");
 JS
 
 # 12. Connectors. A connector reads a credential file that is a stored secret only when it owns it (its own name, or

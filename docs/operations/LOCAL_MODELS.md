@@ -120,7 +120,7 @@ texts above):
 
 > enter the key again in the Enterprise endpoints form on the Console's Model providers page, which stores it as <name> and registers <id> again, or store it with POST /admin/secrets/<name> and call POST /admin/providers/enterprise/<kind>
 
-> enter the token again for <server> on the Console's MCP servers page, which stores it as mcp-<server>.token and saves the server again, or store it with POST /admin/secrets/mcp-<server>.token and save the server with POST /admin/mcp/servers/<server>
+> remove <server> on the Console's MCP servers page and add it again with its token, which stores it as mcp-<server>.token, or store it with POST /admin/secrets/mcp-<server>.token and save the server with POST /admin/mcp/servers/<server>
 
 > enter the Brave key again in the Console's settings (Web search and pages), which stores it as web-search-brave, or store it with POST /admin/secrets/web-search-brave
 

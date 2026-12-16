@@ -9,7 +9,7 @@
 //     user also owns is allowed, a store that can't be read says so;
 //   - the fix texts pass the gateway's masking unchanged (so every refusal shows them whole).
 // Each check prints FAIL[name]: why on failure; the last line is CHECKS_DONE count=N.
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -114,6 +114,34 @@ for (const id of ["local-openai", "lmstudio", "ollama", "ollama-cloud"]) {
   for (const text of [core.providerKeyFix(id), core.providerKeyRule(id)]) check(`masking ${id}`, maskInlineSecrets(text) === text, `the gateway's masking changes the text for ${id}`);
 }
 check("masking ownership", maskInlineSecrets(core.secretOwnerFix({ kind: "mcp", id: "docs" })) === core.secretOwnerFix({ kind: "mcp", id: "docs" }), "the gateway's masking changes the MCP fix");
+
+// Names in a message are bounded, so the rule and the fix always fit.
+check("names bounded", core.shownInMessage("n".repeat(1400)).length === 123 && core.shownInMessage("n".repeat(1400), 200).length === 203, "a long name isn't bounded");
+// A refusal the gateway built is shown alone when other text follows it; whole with only a short prefix.
+{
+  const keySources = await import(pathToFileURL(join(ROOT, "packages/mindstone-gateway/dist/provider-key-sources.js")).href);
+  const agentDir = mkdtempSync(join(tmpdir(), "sso-checks-"));
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { lmstudio: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "$SOME_OTHER_VARIABLE", models: [{ id: "m1" }] } } }));
+  const refusal = keySources.providerKeySourceRefusal(agentDir, "lmstudio");
+  check("refusal built", typeof refusal === "string" && refusal.endsWith(core.providerKeyFix("lmstudio")), "no refusal for lmstudio's variable");
+  if (typeof refusal === "string") {
+    check("refusal alone", keySources.keyRefusalText(`${refusal} ${"x".repeat(900)}`, 1500) === refusal, "a refusal followed by other text is shown with that text");
+    check("refusal with a prefix", keySources.keyRefusalText(`the model call failed: ${refusal}`, 1500) === `the model call failed: ${refusal}`, "a refusal with a short prefix isn't shown whole");
+  }
+  rmSync(agentDir, { recursive: true, force: true });
+}
+// The built-in providers whose API takes its address from settings are those of Pi's catalog.
+{
+  const dataDir = join(ROOT, "vendor/pi/packages/ai/src/providers/data");
+  const special = new Set(["azure-openai-responses", "google-vertex", "bedrock-converse-stream"]);
+  const fromCatalog = {};
+  for (const file of readdirSync(dataDir).filter((name) => name.endsWith(".json"))) {
+    for (const models of Object.values(JSON.parse(readFileSync(join(dataDir, file), "utf8")))) {
+      for (const model of Object.values(models)) if (special.has(model.api)) fromCatalog[model.provider] = model.api;
+    }
+  }
+  check("built-in provider APIs", JSON.stringify(Object.fromEntries(Object.entries(fromCatalog).sort())) === JSON.stringify(Object.fromEntries(Object.entries(core.BUILT_IN_PROVIDER_APIS).sort())), `BUILT_IN_PROVIDER_APIS differs from Pi's catalog: ${JSON.stringify(fromCatalog)}`);
+}
 
 console.log(`CHECKS_DONE count=${count}`);
 process.exit(failed ? 1 : 0);

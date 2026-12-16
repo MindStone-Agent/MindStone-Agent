@@ -47,6 +47,15 @@
 #   CB Synapse's start no longer binds its token to its address
 #   CU the upgrade step no longer adopts a connector's token with no owner
 #   CD the doctor no longer names a connector's credential file it doesn't read
+#   MB1 a model's own baseUrl is left out of where the provider sends
+#   MB2 AZURE_OPENAI_BASE_URL taken as the address for every API, not Azure's alone
+#   MB3 a "{location}" template read as Vertex's host for every API, not Vertex's alone
+#   RV1 the port is dropped from an address
+#   RV4 storing a key again keeps the address it was bound to
+#   RV5 the upgrade step binds a secret its user doesn't own
+#   RV6 a refusal followed by other text is shown with that text
+#   RV7 names in a message are not bounded
+#   RX a registration binds its key only after its model listing (not before anything is sent)
 # MUTANT_ONLY="S1 S4" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -64,10 +73,11 @@ CORE_OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 EMBEDDING="packages/mindstone-core/src/memory/embedding.ts"
 CREDENTIALS="packages/mindstone-core/src/channels/credentials.ts"
+SHOWN="packages/mindstone-core/src/security/shown.ts"
 SYNAPSE="packages/mindstone-gateway/src/connectors/synapse.ts"
 SMOKE="scripts/smoke-stored-secret-owner.sh"
 PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}")
+FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SHOWN}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -109,7 +119,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -225,7 +235,7 @@ run_mutant BP "bind: probe: local-openai's own key at another address: the listi
 mutate "${GATEWAY_POLICY}" '  if (entry) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(entry)), user, entry.copy);' '  if (entry && !entry.copy.addressMismatch) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(entry)), user, entry.copy);'
 run_mutant BT "bind: \[a stored env value bound to another address\] enterprise-bedrock: Test: it was not refused"
 
-mutate "${GATEWAY_POLICY}" ', hostCredentialFiles(config, configPath), { address: providerSendAddress(agentDir, providerId) });' ', hostCredentialFiles(config, configPath));'
+mutate "${GATEWAY_POLICY}" ', hostCredentialFiles(config, configPath), { address: providerSendAddresses(agentDir, providerId) });' ', hostCredentialFiles(config, configPath));'
 run_mutant BS "bind: sink: local-openai's own literal at another address: the resolver resolved it"
 
 mutate "${EMBEDDING}" '  if (copy) return crossOwnerCopyMessage(' '  if (copy && !copy.copy.addressMismatch) return crossOwnerCopyMessage('
@@ -275,5 +285,23 @@ mutate "${CORE_OWNERS}" '        if (owner === undefined && !bound.some((entry) 
 run_mutant CU "adoption: synapse.token wasn't adopted by connector synapse"
 mutate "${DOCTOR}" '        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.' '        if (refusal && connectorId === "-") check(checks, "fail", lineId(`connector.secretOwner.'
 run_mutant CD "doctor: no connector.secretOwner.telegram.tokenFile line"
+mutate "${CORE_OWNERS}" '  for (const model of Array.isArray(provider?.models) ? provider!.models : []) {' '  for (const model of [] as NonNullable<ProviderEntryForAddress["models"]>) {'
+run_mutant MB1 "bind: \\[a model-level baseUrl at another address\\] enterprise-openai: Test: it was not refused"
+mutate "${CORE_OWNERS}" '  if (api === "azure-openai-responses") {' '  if (api === "azure-openai-responses" || typeof env?.AZURE_OPENAI_BASE_URL === "string") {'
+run_mutant MB2 "bind: \\[an Azure base URL on a provider whose API is not Azure\\] local-openai: Test: it was not refused"
+mutate "${CORE_OWNERS}" '  } else if (api === "google-vertex") {' '  } else if (api === "google-vertex" || (typeof baseUrl === "string" && baseUrl.includes("{location}"))) {'
+run_mutant MB3 "bind: \\[a \\{location\\} template on another API\\] enterprise-vertex: Test: it was not refused"
+mutate "${CORE_OWNERS}" '      return `${url.protocol}//${host}:${port}`.slice(0, 300);' '      return `${url.protocol}//${host}`.slice(0, 300);'
+run_mutant RV1 "bind: local-openai at another port on the same host was not refused with 422"
+mutate "${CORE_OWNERS}" '    owners[name] = { ...(kept ? { owner: kept } : {}), storedAt: new Date().toISOString() };' '    owners[name] = { ...owners[name], ...(kept ? { owner: kept } : {}), storedAt: new Date().toISOString() };'
+run_mutant RV4 "bind: local-openai.key stored again was not taken at another address"
+mutate "${CORE_OWNERS}" '    const owned = [...holders].filter((name) => sameSecretOwner(storedSecretOwner(options.dataDir, name, ownersOf(read.records)), user)).sort();' '    const owned = [...holders].sort();'
+run_mutant RV5 "upgrade: provider-openai.key, which local-openai doesn't own, was bound by the upgrade step"
+mutate "${GATEWAY_POLICY}" '  return (text.length <= refusal.length + 64 ? text : refusal).slice(0, max);' '  return text.slice(0, max);'
+run_mutant RV6 "FAIL\\[refusal alone\\]"
+mutate "${SHOWN}" '  return printable.length > max ? `${printable.slice(0, max)}...` : printable;' '  return printable;'
+run_mutant RV7 "error text: lmstudio: the Test's refusal doesn't end with the whole fix"
+mutate "${GATEWAY_INDEX}" '    const preBound = parsed.secret ? await bindBeforeSending(' '    const preBound = parsed.secret && parsed.secret === "-" ? await bindBeforeSending('
+run_mutant RX "race: the losing registration's address got"
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="
