@@ -45,8 +45,9 @@ echo "unmutated copy: smoke passes"
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
 # #623: the startup check refuses a gateway credential carried in a longer value (Bearer <token>, or glued to other
-# text with no whitespace) or base64-encoded, not only the value itself; the E4 wrapped cases in the smoke pin each
-# branch of that rule: the word split, the credential contained anywhere in the value, and the base64 forms.
+# text with no whitespace) or base64-encoded, not only the value itself. The E4 wrapped and glued cases pin the check
+# for a credential contained anywhere in the value and the base64 forms. The word split isn't pinned on its own: every
+# credential in the smoke has 16 or more characters, so the contained check refuses Bearer <token> as well.
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 any endpoint URL accepted|packages/mindstone-gateway/src/connectors/endpoints.ts|  return `channels.${connectorId}.${field} may only be ${want}`;|  return undefined;
 a loopback stand-in without the stub flag|packages/mindstone-gateway/src/connectors/endpoints.ts|  return process.env[CONNECTOR_STUB_ENV] === "1";|  return true;
@@ -120,6 +121,7 @@ startup: an env var's value compared exactly, not for a gateway credential it ca
 startup: a credential file's contents compared exactly, not for a gateway credential they carry (#623)|packages/mindstone-gateway/src/index.ts|      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      if (held && hostFiles.some((hostFile) => { try { return readFileSync(hostFile, "utf-8").trim() === held; } catch { return false; } })) return "a gateway credential";\n    }\n  }
 startup: an env var's value or a credential file's contents containing whitespace skipped (#623)|packages/mindstone-gateway/src/index.ts|      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    } else if (/File$/.test(key)) {\n      const file = resolveConnectorSecretPath(value, paths);\n      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";\n      let held = "";\n      try {\n        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();\n      } catch {\n        // Missing: the connector reports it as unresolved.\n      }\n      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";|      if (held && !/\s/.test(held) && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    } else if (/File$/.test(key)) {\n      const file = resolveConnectorSecretPath(value, paths);\n      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";\n      let held = "";\n      try {\n        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();\n      } catch {\n        // Missing: the connector reports it as unresolved.\n      }\n      if (held && !/\s/.test(held) && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
 startup: a credential contained anywhere in a value not looked for (#623)|packages/mindstone-gateway/src/gateway-credentials.ts|    .some((credential) => value.includes(credential) {PIPE}{PIPE} base64Forms(credential).some((form) => compact.includes(form)));|    .some((credential) => base64Forms(credential).some((form) => compact.includes(form)));
+startup: a credential found only at the end of a value (#623)|packages/mindstone-gateway/src/gateway-credentials.ts|    .some((credential) => value.includes(credential) {PIPE}{PIPE} base64Forms|    .some((credential) => value.endsWith(credential) {PIPE}{PIPE} base64Forms
 EOT
 
 killed=0

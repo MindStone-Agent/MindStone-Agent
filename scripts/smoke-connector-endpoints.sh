@@ -338,9 +338,10 @@ grep -q 'names a gateway credential' "${DATA}/connectors/telegram/status.json" 2
 grep -q 'names a gateway credential' "${DATA}/connectors/discord/status.json" 2>/dev/null || fail E4 "discord started on a secret file holding a base64-encoded gateway credential: $(cat "${DATA}/connectors/discord/status.json" 2>/dev/null)"
 nothing_sent "E4 a wrapped gateway credential" any
 stop_gateway
-# The same credential glued to other text, with no whitespace anywhere: neither the word split ("Bearer <token>") nor
-# the base64 forms can find it, so only the check for a credential contained anywhere in the value refuses it.
-export ENDPOINTS_GLUED="token=${ENDPOINTS_GATEWAY_TOKEN}"
+# The same credential glued to other text on both sides, with no whitespace or separator: neither the word split nor
+# the base64 forms can find it, nor a check that only looks at the end of the value or splits it on punctuation, so
+# only the check for a credential contained anywhere in the value refuses it.
+export ENDPOINTS_GLUED="glued${ENDPOINTS_GATEWAY_TOKEN}text"
 glued="$(node -e 'const L=process.env.LISTENER; console.log(JSON.stringify({ slack: { enabled: true, tokenEnv: "ENDPOINTS_GLUED", appTokenEnv: "ENDPOINTS_APP", apiBaseUrl: `${L}/slack`, allowedSenders: [] } }))')"
 host_channels "${glued}"
 rm -f "${DATA}/connectors/slack/status.json"
