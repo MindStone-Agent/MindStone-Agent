@@ -409,6 +409,8 @@ server_mutant S52 "(C17) outside: settings that point outside" '        const na
 server_mutant S53 "(C18) a running command is stopped" '        if (problem) for (const child of running) child.stopFor?.(problem);' '        void problem;'
 # A folder git would use as a repository without a .git (security review of #618, round 3).
 server_mutant S54 "(C16) nested-bare-refs: a write" '        if (head && parts && dir !== PROJECT_DIR) return' '        if (false) return'
+# The scan's width: a level of more than 32 folders is read whole (security review of #618, round 3).
+server_mutant S55 "(C16) nested-wide: a write" '    for (let i = 0; i < level.length; i += 32) {' '    for (let i = 0; i < Math.min(level.length, 32); i += 32) {'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -432,9 +434,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 163 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 164 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=163
+all=164
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

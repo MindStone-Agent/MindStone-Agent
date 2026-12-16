@@ -15,7 +15,7 @@
 #   (C15)    a submodule, however it is marked (the index read through git: split, SHA-256, or git failing), refuses
 #            writes and commands; reads still answer
 #   (C16)    another git repository below the project (a .git folder, file or link, any spelling, any depth, or a folder
-#            git would use as one without a .git, any case) does too
+#            git would use as one without a .git, any case) does too, however wide the tree
 #   (C17)    so does a git setting in the repository that runs or reads something in the folder (hooks, includes,
 #            commands), named by path, by the host's path, through a link or from ~; settings pointing elsewhere don't
 #   (C18)    a command already running when one of those appears is stopped
@@ -352,6 +352,11 @@ mkdir -p "${PROJECT}/tools/objects/x"; printf 'ref: refs/heads/main\n' >"${PROJE
 printf '/HEAD\n/objects/\n/.gitignore\n' >"${PROJECT}/tools/.gitignore"
 check "(C16) nested-bare-hidden: setup: the top-level git status shows none of it" '[[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "${PROJECT}" status --porcelain -- tools)" && -n "$(GIT_OPTIONAL_LOCKS=0 git -C "${PROJECT}" status --porcelain --ignored -- tools)" ]]'
 bare nested-bare-hidden tools; rm -rf "${PROJECT}/tools"
+# The scan's width: more than 32 folders at one level, the repository under one read after the 32nd (in the order the
+# server lists them).
+mkdir -p "${PROJECT}/wide"; for i in $(seq 1 40); do mkdir "${PROJECT}/wide/d${i}"; done
+wide_last="$(node -e 'const e=require("fs").readdirSync(process.argv[1],{withFileTypes:true}).filter((d)=>d.isDirectory());process.stdout.write(e[e.length-1].name)' "${PROJECT}/wide")"
+mkdir "${PROJECT}/wide/${wide_last}/.git"; nested nested-wide "wide/${wide_last}/.git"; rm -rf "${PROJECT}/wide"
 # Not one: HEAD alone, refs and objects without HEAD, or those names at the top of the project (its own .git is there).
 mkdir -p "${PROJECT}/n1" "${PROJECT}/n2/refs" "${PROJECT}/n2/objects" "${PROJECT}/objects"; : >"${PROJECT}/n1/HEAD"; : >"${PROJECT}/HEAD"
 call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
