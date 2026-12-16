@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Mutation check for smoke:provider-missing-key: each mutant below breaks one part of how a turn on a provider
+# with no usable key is answered, and the smoke must fail on it with the named check. A mutant that doesn't
+# build is an error here, never a kill. Run it alone: it rewrites source files for a moment and puts every one
+# back (checked by checksum) when it ends, however it ends.
+#   K1 a whitespace-only value counts as a key
+#   K2 a value in the stored credential's own env is not read
+#   K3 a stored key with an unset variable is answered although Pi falls back to its own sources
+#   K4 the stored auth.json key is not read (only models.json)
+#   K5 the variables of a template are joined with "or"
+#   K6 the session route's answer is a plain error again (the owner sees "MindStone routing failed")
+#   K7 the session route trusts Pi's "configured" (a stored key resolving to spaces is sent)
+#   K8 the session route passes "configured" for every provider
+#   K9 the pi route has no missing-key check
+#   K10 the pi route passes "configured" for every provider
+#   K11 the pi route's other auth errors are plain errors again
+#   K12 the session route's "first available" fallback may pick a provider whose stored key is blank
+#   K13 registration takes a whitespace-only variable as set
+# MUTANT_ONLY="K1 K6" runs just those (exact ids; an id that matches no mutant is an error), and
+# SKIP_UNMUTATED=1 skips the unmutated run, so the set can be split across several runs.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-missing-key-mutation.XXXXXX")"
+export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+
+GATEWAY_POLICY="packages/mindstone-gateway/src/provider-key-sources.ts"
+PROVIDER="packages/mindstone-gateway/src/pi-provider.ts"
+SESSION="packages/mindstone-gateway/src/pi-session-executor.ts"
+GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
+FILES=("${GATEWAY_POLICY}" "${PROVIDER}" "${SESSION}" "${GATEWAY_INDEX}")
+
+for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
+checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
+BEFORE="$(checksums)"
+# Every build is forced, so the built files are always the sources'.
+build() { npx tsc -b --force packages/mindstone-core packages/mindstone-gateway packages/mindstone-pi-adapter packages/mindstone-cli; }
+built_sum() { find packages/*/dist -name '*.js' -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256; }
+restore() {
+  for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
+  if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
+}
+cleanup() {
+  restore
+  build >/dev/null
+  if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+
+# Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
+mutate() {
+  FILE="$1" OLD="$2" NEW="$3" python3 - <<'PY'
+import os, sys
+path, old, new = os.environ["FILE"], os.environ["OLD"], os.environ["NEW"]
+text = open(path).read()
+count = text.count(old)
+if count != 1:
+    sys.exit(f"mutation anchor found {count} times in {path}: {old!r}")
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
+echo "== Provider missing key mutation check =="
+build >/dev/null
+CLEAN_BUILT="$(built_sum)"
+if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+  echo "-- unmutated: the smoke passes"
+  SKIP_BUILD=1 ./scripts/smoke-provider-missing-key.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+fi
+
+ONLY=" ${MUTANT_ONLY:-} "
+selected() { [[ -z "${MUTANT_ONLY:-}" || "${ONLY}" == *" $1 "* ]]; }
+total=0
+killed=0
+ran=""
+# $1 id, $2 the FAIL line expected (an extended regular expression); then pairs of file, old, new.
+mutant() {
+  local id="$1" expected="$2"
+  shift 2
+  total=$((total + 1))
+  selected "${id}" || return 0
+  ran="${ran} ${id}"
+  while [[ $# -gt 0 ]]; do mutate "$1" "$2" "$3"; shift 3; done
+  build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
+  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  local out status=0
+  out="$(SKIP_BUILD=1 SMOKE_KEEP_GOING=1 ./scripts/smoke-provider-missing-key.sh 2>&1)" || status=$?
+  if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
+  if ! grep -Eq "${expected}" <<<"${out}"; then
+    echo "SURVIVED ${id}: the smoke failed, but not with the expected check /${expected}/" >&2
+    grep -E "^FAIL" <<<"${out}" | head -20 >&2
+    exit 1
+  fi
+  echo "killed ${id}: $(grep -Em1 "${expected}" <<<"${out}" | cut -c1-200)"
+  killed=$((killed + 1))
+  restore
+  build >/dev/null
+  [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
+}
+
+mutant K1 "FAIL pi-session stored whitespace: the provider endpoint got" \
+  "${GATEWAY_POLICY}" 'names.filter((_name, index) => (values[index] ?? "").trim() === "")' 'names.filter((_name, index) => (values[index] ?? "") === "")'
+
+mutant K2 "FAIL message rules: a variable the stored credential supplies is not named" \
+  "${GATEWAY_POLICY}" '  if (typeof own === "string" && own !== "") return own;
+' ''
+
+mutant K3 "FAIL message rules: a stored key with an unset variable leaves Pi's fallback alone" \
+  "${GATEWAY_POLICY}" 'if (configured && (unusable.length === 0 || values.includes(undefined))) return undefined;' 'if (configured && unusable.length === 0) return undefined;'
+
+mutant K4 "FAIL message rules: a stored key Pi takes as configured but resolves to whitespace is named" \
+  "${GATEWAY_POLICY}" '  if (stored !== undefined) {' '  if (stored !== undefined && stored === null) {'
+
+mutant K5 "FAIL message rules: every variable of a template is named" \
+  "${GATEWAY_POLICY}" '.join(", ")} and ${names[names.length - 1]}' '.join(", ")} or ${names[names.length - 1]}'
+
+mutant K6 "FAIL pi-session unset: the answer is the generic routing failure" \
+  "${SESSION}" '      if (missingKey) throw new PiSessionModelCallFailedError(missingKey);' '      if (missingKey) throw new Error(missingKey);'
+
+mutant K7 "FAIL pi-session stored whitespace: the provider endpoint got" \
+  "${SESSION}" '      const missingKey = providerMissingKeyMessage(this.#agentDir, explicit.provider, explicit.id, configured);' '      const missingKey = configured ? undefined : providerMissingKeyMessage(this.#agentDir, explicit.provider, explicit.id, configured);'
+
+mutant K8 "FAIL pi-session unset: the answer doesn't say the provider has no API key" \
+  "${SESSION}" '      const missingKey = providerMissingKeyMessage(this.#agentDir, explicit.provider, explicit.id, configured);' '      const missingKey = providerMissingKeyMessage(this.#agentDir, explicit.provider, explicit.id, true);'
+
+mutant K9 "FAIL pi whitespace: the provider endpoint got" \
+  "${PROVIDER}" '    if (missingKey) throw new PiSessionModelCallFailedError(missingKey);
+' ''
+
+mutant K10 "FAIL pi unset: the answer doesn't say the provider has no API key" \
+  "${PROVIDER}" '    const missingKey = providerMissingKeyMessage(this.#agentDir, piModel.provider, piModel.id, configured);' '    const missingKey = providerMissingKeyMessage(this.#agentDir, piModel.provider, piModel.id, configured || true);'
+
+mutant K11 "FAIL pi header variable: the answer is the generic routing failure" \
+  "${PROVIDER}" '    if (!auth.ok) throw new PiSessionModelCallFailedError(auth.error);' '    if (!auth.ok) throw new Error(auth.error);'
+
+mutant K12 "FAIL pi-session fallback stored whitespace: the provider endpoint got" \
+  "${SESSION}" ' && !providerMissingKeyMessage(this.#agentDir, model.provider, model.id, true));' ');'
+
+mutant K13 "FAIL registration whitespace: registration logged no warning" \
+  "${GATEWAY_INDEX}" 'if (parsed.env && !(process.env[parsed.env] ?? "").trim()) {' 'if (parsed.env && !(process.env[parsed.env] ?? "")) {'
+
+if [[ -n "${MUTANT_ONLY:-}" ]]; then
+  for id in ${MUTANT_ONLY}; do [[ " ${ran} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
+fi
+count="$(wc -w <<<"${ran}" | tr -d ' ')"
+echo "== Provider missing key mutation check passed: ${killed} of ${count} mutants killed (${total} defined) =="

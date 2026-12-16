@@ -54,6 +54,16 @@ the Console (stored as a secret), `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_AP
 a command is not used, with or without the flag, and is reported the same way. `OLLAMA_API_KEY` is Ollama
 Cloud's (and the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
 
+A provider can be registered with its variable before the variable is set: registration answers `200`, and
+the gateway log warns, naming the provider and the variable (never a value), that its turns fail until the
+variable is set and the gateway restarts. Until then, a turn on it sends nothing to the provider, in `pi` and
+`pi-session` routing alike, and the owner is told which provider and variable it is:
+`provider "local-openai" has no API key because MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY is unset or empty in the
+gateway's environment. Set it and restart the gateway`. A value of only whitespace counts as unset, as Pi reads
+it, and so does a stored key's `$NAME` whose variable holds only whitespace. Set the variable where the
+gateway's own process sees it (`.runtime/env.local`, or the container's environment for the gateway process)
+and restart the gateway.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -204,6 +214,8 @@ npm run smoke:onboard-model-setup  # onboarding lanes incl. local lane against a
 npm run smoke:local-route          # fresh runtime -> wizard-equivalent registration -> real chat turn
                                    # through pi-session against a local OpenAI-compatible endpoint
 npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
+npm run smoke:provider-missing-key # a key variable with no value: registered, the turn names the provider
+                                   # and variable and sends nothing; set and restarted, it carries the key
 ```
 
 ## Decision models (tev1, nimble)

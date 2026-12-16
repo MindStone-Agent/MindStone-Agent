@@ -82,6 +82,12 @@ export ANTHROPIC_API_KEY="..."
 
 `.runtime/` is gitignored.
 
+A provider whose key reads a variable the gateway's process doesn't have (one `scripts/env.sh` removed, or one
+set in a container's environment but not passed to the gateway process) is answered as such: a turn on it
+sends nothing to the provider, the owner is told the provider and the variable to set, and the gateway log has
+a line for it. Set the variable in `.runtime/env.local` (or, for a hosted provider key, with
+`MSA_ALLOW_HOST_PROVIDER_ENV=1`) and restart the gateway.
+
 ## Provider key sources (`MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`)
 
 By default the gateway refuses certain provider `apiKey` and header values in `models.json` (provider, model and `modelOverrides` headers) and certain stored keys in `auth.json` as key sources. Keys the gateway stores itself, and references such as `$OPENAI_API_KEY`, work as before.

@@ -7717,6 +7717,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
+      // Only whether the variable has a value is read here, never the value. Its turns say the same until it is set.
+      if (parsed.env && !(process.env[parsed.env] ?? "").trim()) {
+        console.warn(`[mindstone] provider ${preset.providerId} registered, but ${parsed.env} is unset or empty in the gateway's environment: its turns fail until the variable is set and the gateway restarts`);
+      }
       // The key is never echoed.
       sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount, models: registeredModels.map((id) => `${preset.providerId}/${id}`) });
     });
