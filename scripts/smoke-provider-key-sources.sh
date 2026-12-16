@@ -50,9 +50,11 @@ export SMOKE_VAL_14="adm:${SMOKE_ADMIN_TOKEN}"
 SMOKE_VAL_15="$(node -e 'process.stdout.write(Buffer.from("ab" + process.env.SMOKE_GW_TOKEN).toString("base64url"))')"; export SMOKE_VAL_15
 # A connector's token variable (step 7) holding a value with the service token in it.
 export SMOKE_CONN_TOKEN="conn-${SMOKE_GW_TOKEN}"
-export SMOKE_VAL_2_API_KEY="${SMOKE_VAL_2}"
-export SMOKE_VAL_8_API_KEY="${SMOKE_VAL_8}"
-export SMOKE_VAL_10_API_KEY="${SMOKE_VAL_10}"
+# Each local provider's own variable holding a gateway credential (a local provider's key comes only from a
+# stored secret or MINDSTONE_LOCAL_<ID>_API_KEY).
+export MINDSTONE_LOCAL_OLLAMA_API_KEY="${SMOKE_VAL_2}"
+export MINDSTONE_LOCAL_LMSTUDIO_API_KEY="${SMOKE_VAL_8}"
+export MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY="${SMOKE_VAL_10}"
 mkdir -p "${PI_CODING_AGENT_DIR}" "${ROUTING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
 : >"${STUB_LOG}"
 cd "${PROJECT_ROOT}"
@@ -359,8 +361,9 @@ echo "secret env.local: $(attempt -X POST "${BASE}/admin/secrets/env.local" -d '
 echo "provider env: $(attempt -X POST "${BASE}/admin/providers/ollama-cloud" -d '{"env":"MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES"}')"
 # The admin API's env registration: a variable the policy refuses is refused there too, before anything is
 # sent to the address given.
-for name in SMOKE_VAL_2_API_KEY SMOKE_VAL_8_API_KEY SMOKE_VAL_10_API_KEY; do
-  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"env\":\"${name}\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-${name}/v1\"}")"
+for pair in ollama:MINDSTONE_LOCAL_OLLAMA_API_KEY lmstudio:MINDSTONE_LOCAL_LMSTUDIO_API_KEY openai-compatible:MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY; do
+  preset="${pair%%:*}" name="${pair#*:}"
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/${preset}" -d "{\"env\":\"${name}\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-${name}/v1\"}")"
   echo "registration ${name}: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
   [[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "the ${name} registration was not refused: ${answer}"
   ! grep -q "/reg-${name}/" "${STUB_LOG}" || fail "the ${name} registration reached the address given"

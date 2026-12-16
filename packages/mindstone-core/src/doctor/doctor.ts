@@ -32,8 +32,8 @@ import {
   evaluateConnectorAccess,
   getConnectorVisibilityStatuses,
 } from "../channels/index.js";
-import { getIsolatedModelsStatus } from "../provider/local-models.js";
-import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, findStoredCredentialCopies, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { getIsolatedModelsStatus, providerKeyFix, providerKeyRule } from "../provider/local-models.js";
+import { PROVIDER_KEY_SOURCES_ENV, findPinnedKeySourceRefusals, findRefusedKeySources, findStoredCredentialCopies, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
 import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenInEnvIsUsed, anthropicSignInTokenStoredAsKey, anthropicStoredKeyUnresolved, anthropicStoredKeyUnresolvedWarning } from "../provider/subscription-sign-in.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
@@ -1087,6 +1087,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // A relative routing.pi.agentDir is the gateway's: it runs from the project root.
   const keySourceDirs = [paths.piAgentDir, ...(typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? [resolvePath(paths.root, config.routing.pi.agentDir)] : [])];
   const refusedKeySources = findRefusedKeySources(keySourceDirs, config, { env, ...(options.holdsGatewayCredential ? { holdsGatewayCredential: options.holdsGatewayCredential } : {}) });
+  const pinnedKeySources = findPinnedKeySourceRefusals(keySourceDirs);
   if (providerKeySourcesAllowed()) {
     check(
       checks,
@@ -1095,7 +1096,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       `Provider key sources the gateway would otherwise refuse are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
       `set on the gateway host; they are not refused${refusedKeySources.length ? ` (${refusedKeySources.length} in use)` : ""}`,
     );
-  } else if (refusedKeySources.length === 0) {
+  } else if (refusedKeySources.length === 0 && pinnedKeySources.length === 0) {
     check(checks, "pass", "provider.keySources", "No provider key or header value is refused as a key source");
   } else {
     const usedIds = new Set<string>();
@@ -1113,6 +1114,25 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         id,
         `Provider ${printableKeySourceText(source.providerId)}: its ${printableKeySourceText(source.field)} ${why}; refused`,
         `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
+      );
+    }
+  }
+
+  // A pinned provider's (a local provider's, Ollama Cloud's) key or header value from anywhere but a stored key or its own variable: not used, with or without the flag.
+  {
+    const usedIds = new Set<string>();
+    for (const source of pinnedKeySources) {
+      const shownId = printableKeySourceText(source.providerId);
+      let id = `provider.pinnedKeySource.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.pinnedKeySource.${shownId} (${count})`;
+      usedIds.add(id);
+      const from = source.source.kind === "bang" ? "runs a command" : `reads ${printableKeySourceText(source.source.name)}`;
+      check(
+        checks,
+        "fail",
+        id,
+        `Provider ${shownId}: its ${printableKeySourceText(source.field)} ${from}; not used`,
+        `${source.file} in ${printableKeySourceText(source.dir)}; ${providerKeyRule(source.providerId)}. Fix: ${providerKeyFix(source.providerId)}`,
       );
     }
   }

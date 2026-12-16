@@ -25,9 +25,30 @@ TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-delegate-smoke.XXXXXX
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 65))"
 EMBED_PORT="$((SMOKE_PORT_BASE + 66))"
+# Stop a background process and wait until it has exited: a gateway sent SIGTERM but not waited for could still be
+# writing into the runtime while it is removed (#608).
+stop_process() {
+  local pid="${1:-}" waited=0
+  [[ -n "${pid}" ]] || return 0
+  kill "${pid}" >/dev/null 2>&1 || true
+  while kill -0 "${pid}" >/dev/null 2>&1 && (( waited < 120 )); do sleep 0.1; waited=$((waited + 1)); done
+  kill -9 "${pid}" >/dev/null 2>&1 || true
+  wait "${pid}" >/dev/null 2>&1 || true
+  return 0
+}
 cleanup() {
-  for pid in ${gateway_pid:-} ${stub_pid:-} ${embed_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
-  rm -rf "${TEMP_RUNTIME}"
+  stop_process "${gateway_pid:-}"
+  stop_process "${stub_pid:-}"
+  stop_process "${embed_pid:-}"
+  # Something still writing as the runtime is removed is its own named problem: it never turns a run that passed
+  # its checks into a failure, and the last error is reported rather than hidden (#608).
+  local attempt out=""
+  for attempt in 1 2 3 4 5; do
+    if out="$(rm -rf "${TEMP_RUNTIME}" 2>&1)"; then return 0; fi
+    sleep 0.2
+  done
+  echo "CLEANUP: could not remove the temporary runtime ${TEMP_RUNTIME} after the run: ${out} (remove it by hand; this is not a check failure)" >&2
+  return 0
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
