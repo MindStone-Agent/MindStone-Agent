@@ -30,13 +30,14 @@ export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
 GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 GATEWAY_POLICY="packages/mindstone-gateway/src/provider-key-sources.ts"
+PI_PROVIDER="packages/mindstone-gateway/src/pi-provider.ts"
 CORE_PROBE="packages/mindstone-core/src/provider/local-models.ts"
 CORE_OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 EMBEDDING="packages/mindstone-core/src/memory/embedding.ts"
 SMOKE="scripts/smoke-stored-secret-owner.sh"
 PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${SMOKE}" "${PI_RESOLVER}")
+FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${SMOKE}" "${PI_RESOLVER}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -78,7 +79,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC BR BP BT BS BE BD BU BMS BMD BMC BW K1"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -221,6 +222,9 @@ mutate "${GATEWAY_INDEX}" 'error: keyRefusalText(result.error, 1500) ?? maskInli
 mutate "${GATEWAY_INDEX}" 'keyRefusalText(detail, 1500) ?? detail.slice(0, 400)' 'keyRefusalText(detail, 1500) ?? detail.slice(0, 1500)'
 mutate "${GATEWAY_INDEX}" 'keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520)' 'keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 1520)'
 run_mutant K1 "error text: the Test shows [0-9]+ characters of the provider's answer, past the old bound"
+
+mutate "${PI_PROVIDER}" '        availableModelCount: refusal ? 0 : available.filter((model) => model.provider === provider).length,' '        availableModelCount: available.filter((model) => model.provider === provider).length,'
+run_mutant A1 "\[auth.json env copy of a connector token\] enterprise-bedrock: sink: the provider is offered as available"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

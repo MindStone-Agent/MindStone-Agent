@@ -5643,7 +5643,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image">; allowed: boolean }> = [];
     // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
     const allowlist = modelAllowlist(gateConfig.config);
-    let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
+    let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number; refused?: string }> = [];
     let listError: string | undefined;
     try {
       const pi = new PiMindStoneProvider({ agentDir });
@@ -5670,6 +5670,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         configured: provider.authStatus?.configured === true,
         modelCount: provider.modelCount,
         availableModelCount: provider.availableModelCount,
+        ...(provider.refused ? { refused: provider.refused } : {}),
       }));
     } catch {
       listError = "could not list Pi's models";

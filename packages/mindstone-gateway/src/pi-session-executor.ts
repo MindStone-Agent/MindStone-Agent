@@ -1453,13 +1453,20 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     const all = registry.getAll();
     const available = registry.getAvailable();
     const providers = [...new Set(all.map((model) => model.provider))].sort((a, b) => registry.getProviderDisplayName(a).localeCompare(registry.getProviderDisplayName(b)));
-    return providers.map((provider) => ({
-      id: provider,
-      name: registry.getProviderDisplayName(provider),
-      authStatus: registry.getProviderAuthStatus(provider) as MindStoneProviderInfo["authStatus"],
-      modelCount: all.filter((model) => model.provider === provider).length,
-      availableModelCount: available.filter((model) => model.provider === provider).length,
-    }));
+    // A provider refused for its key sources is listed as not configured and with nothing available, with the reason
+    // and the fix: also one whose refused value Pi's resolver never sees (a stored credential's env).
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    return providers.map((provider) => {
+      const refusal = refused.has(provider) ? providerKeySourceRefusal(this.#agentDir, provider) : undefined;
+      return {
+        id: provider,
+        name: registry.getProviderDisplayName(provider),
+        authStatus: refusal ? { configured: false } : registry.getProviderAuthStatus(provider) as MindStoneProviderInfo["authStatus"],
+        modelCount: all.filter((model) => model.provider === provider).length,
+        availableModelCount: refusal ? 0 : available.filter((model) => model.provider === provider).length,
+        ...(refusal ? { refused: refusal } : {}),
+      };
+    });
   }
 
   async #resolvePiModel(requestModelId?: string): Promise<PiModel> {

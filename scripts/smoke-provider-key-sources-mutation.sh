@@ -113,7 +113,9 @@ run_mutant() {
 }
 
 mutate "${GATEWAY_POLICY}" "if (providerKeySourcesAllowed()) return true;" "if (providerKeySourcesAllowed() || source.kind.length > 0) return true;"
-run_mutant M1 "p-key is offered as available"
+# The provider list counts a provider refused for its key sources as unavailable whatever the resolver says
+# (refusedKeySourceProviders), so this mutant is caught where the policy is the only guard: the resolver itself.
+run_mutant M1 "sink: a command for p-key resolved"
 
 mutate "${CORE_FLAG}" 'process.env[PROVIDER_KEY_SOURCES_ENV] === "1"' 'process.env[PROVIDER_KEY_SOURCES_ENV] !== "1"'
 run_mutant M2 "the doctor says the flag is on"
@@ -131,7 +133,9 @@ run_mutant M5 "session loader: it doesn't install the provider key source policy
 
 mutate "${GATEWAY_POLICY}" "    if (gatewayCredentialEnvNames(config).includes(source.name)) return false;
 " ""
-run_mutant M6 "p-cred-3 is offered as available"
+# The provider list also counts a provider refused for its key sources as unavailable (refusedKeySourceProviders), so
+# this mutant is caught where the policy is the only guard: the resolver, given the variable's name alone.
+run_mutant M6 "sink: p-cred-3's gateway credential variable resolved"
 
 mutate "${GATEWAY_POLICY}" 'return !(source.value !== undefined && source.value.trim() !== "" && carriesGatewayCredential(source.value, config, configPath));' "return true;"
 run_mutant M7 "p-cred-2 is offered as available"

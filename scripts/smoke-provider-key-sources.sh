@@ -484,6 +484,10 @@ assert.throws(() => resolverModule.resolveConfigValueOrThrow(sentinel, 'API key 
   return true;
 });
 assert.equal(resolverModule.resolveConfigValue(sentinel), undefined, "the resolver resolved a refused value");
+// A command for a provider no rule pins, without the flag: the policy itself refuses it (nothing is run).
+assert.equal(resolverModule.resolveConfigValue("!printf ks-sentinel-command", undefined, { providerId: "p-key" }), undefined, "sink: a command for p-key resolved");
+// A gateway credential's variable, by its name alone (its value here is unrelated): the policy itself refuses it.
+assert.equal(resolverModule.resolveConfigValue("${SMOKE_GW_PASSWORD}", { SMOKE_GW_PASSWORD: "unrelated-value-5521" }, { providerId: "p-cred-3" }), undefined, "sink: p-cred-3's gateway credential variable resolved");
 
 // A Pi base without the policy hook: reported for the gateway's start, and the loaders won't use it.
 assert.equal(await providerKeySourceHookProblem(process.env.MINDSTONE_AGENT_ROOT!), undefined, "this Pi base is reported as lacking the hook");

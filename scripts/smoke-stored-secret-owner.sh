@@ -407,11 +407,10 @@ const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 for (const [id, entry] of Object.entries(phase)) {
   const label = `[${entry.case}] ${id}`;
   const listed = (models.providers ?? []).find((provider) => provider.id === id);
-  if (!listed) fail(`${label}: /admin/models doesn't list the provider`);
-  // Availability is Pi's resolver's view, which a stored credential's env value doesn't pass through ("available":
-  // false in the phase): that entry is refused by the check before each call, below.
-  else if (entry.available !== false && listed.availableModelCount !== 0) fail(`${label}: sink: the provider is offered as available: ${JSON.stringify(listed)}`);
   const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
+  // Listed as not configured, nothing available, with the reason and the fix (a stored env value included).
+  if (!listed) fail(`${label}: /admin/models doesn't list the provider`);
+  else if (listed.availableModelCount !== 0 || listed.configured !== false || !String(listed.refused ?? "").includes(RULE) || !String(listed.refused).includes(fix)) fail(`${label}: sink: the provider is offered as available: ${JSON.stringify(listed)}`);
   if (entry.turn !== false) {
     const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
     if (test.json?.ok !== false) fail(`${label}: Test: it was not refused: ${test.text.slice(0, 300)}`);
@@ -441,7 +440,7 @@ process.stdout.write(JSON.stringify({
   lmstudio: { case: "header copy of an MCP token", path: "a-lm", apiKey: "lm-studio", headers: { Authorization: `Bearer ${s["mcp-docs.token"]}` }, secret: "mcp-docs.token", field: "header \"Authorization\"" },
   ollama: { case: "auth.json key copy of a secret with no owner", path: "a-ol", auth: { key: s["old.secret"] }, secret: "old.secret", field: "stored API key" },
   "enterprise-openai": { case: "enterprise header copy of another endpoint", path: "a-ent", apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-azure.secret"] }, auth: { key: s["enterprise-openai.secret"] }, secret: "enterprise-azure.secret", field: "header \"X-Extra\"" },
-  "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"", available: false },
+  "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"" },
   "ollama-cloud": { case: "a key copy of a recorded owner", path: "a-oc", apiKey: s["rec.secret"], secret: "rec.secret", field: "API key" },
 }));')"
 write_providers "${PHASE_A}"
@@ -632,7 +631,7 @@ const alt = process.env.ALT;
 process.stdout.write(JSON.stringify({ alt, providers: {
   "local-openai": { baseUrl: `${alt}/h-lo/v1`, apiKey: s["local-openai.key"], case: "a key bound to another address", path: "h-lo", secret: "local-openai.key", field: "API key" },
   "enterprise-openai": { baseUrl: `${alt}/h-ent/v1`, apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-openai.header-x-extra"] }, auth: { key: s["enterprise-openai.secret"] }, case: "an endpoint and header bound to another address", path: "h-ent", secret: "enterprise-openai", field: "" },
-  "enterprise-bedrock": { baseUrl: `${alt}/h-bed/v1`, apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["enterprise-bedrock.bearerTokenSecret"] } }, case: "a stored env value bound to another address", path: "h-bed", secret: "enterprise-bedrock.bearerTokenSecret", field: "stored env", available: false },
+  "enterprise-bedrock": { baseUrl: `${alt}/h-bed/v1`, apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["enterprise-bedrock.bearerTokenSecret"] } }, case: "a stored env value bound to another address", path: "h-bed", secret: "enterprise-bedrock.bearerTokenSecret", field: "stored env" },
   "ollama-cloud": { baseUrl: `${process.env.STUB_BASE}/h-oc/v1`, apiKey: s["ollama-cloud.key"], case: "a key stored after the upgrade and never registered", path: "h-oc", secret: "ollama-cloud.key", field: "API key" },
 } }));')"
 export ALT_PHASE
@@ -660,7 +659,7 @@ for (const [id, entry] of Object.entries(phase.providers)) {
   const label = `[${entry.case}] ${id}`;
   const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
   const listed = (models.providers ?? []).find((provider) => provider.id === id);
-  if (entry.available !== false && listed && listed.availableModelCount !== 0) fail(`bind: ${label}: sink: the provider is offered as available`);
+  if (!listed || listed.availableModelCount !== 0 || listed.configured !== false || !String(listed.refused ?? "").includes(RULE)) fail(`bind: ${label}: sink: the provider is offered as available: ${JSON.stringify(listed)}`);
   const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
   if (test.json?.ok !== false) fail(`bind: ${label}: Test: it was not refused: ${test.text.slice(0, 300)}`);
   else if (!String(test.json.error).includes(RULE) || !String(test.json.error).includes(fix) || !/was entered for|isn't bound to an address yet/.test(String(test.json.error))) fail(`bind: ${label}: Test: the refusal doesn't give the binding, the rule and the fix: ${String(test.json.error).slice(0, 400)}`);
