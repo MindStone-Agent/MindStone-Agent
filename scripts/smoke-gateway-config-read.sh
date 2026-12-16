@@ -256,7 +256,15 @@ block client <<'JS'
 import { rmSync, writeFileSync, readFileSync } from "node:fs";
 import { check, finish } from "./client.mjs";
 const { providerKeySourcePolicy } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/provider-key-sources.js`);
-const ask = () => providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_TOKEN" });
+// Each call names a provider: the policy refuses any value no provider is named for before it reads the config (#631),
+// so an unnamed call would be refused whatever the config held, and these checks could never fail. openai isn't a
+// pinned provider, so its answer comes from the config. The unrelated variable is the control: it is allowed, so a
+// refusal of the token variable comes from the config's credential names, not from the fail-closed rule.
+const PROVIDER = { providerId: "openai" };
+const ask = () => providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_TOKEN" }, PROVIDER);
+const askOther = () => providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_UNRELATED_KEY" }, PROVIDER);
+check("L control: the provider key source policy allows a variable the config doesn't name as a credential", askOther() === true);
+check("L control: with no provider named, the policy refuses (#631), so each check below names one", providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_UNRELATED_KEY" }) === false);
 check("L the provider key source policy refuses the gateway's token variable", ask() === false);
 const good = readFileSync(process.env.CONFIG, "utf8");
 for (const [v, write] of [["unparseable", () => writeFileSync(process.env.CONFIG, '{ "gateway": ')], ["number", () => writeFileSync(process.env.CONFIG, "5\n")], ["missing", () => rmSync(process.env.CONFIG)]]) {
