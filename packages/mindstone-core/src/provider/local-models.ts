@@ -111,6 +111,63 @@ export const LOCAL_PROVIDER_PRESETS: Record<LocalProviderPresetId, LocalProvider
 };
 
 /**
+ * Whether a provider is a local one: the provider the Ollama, LM Studio or
+ * OpenAI-compatible preset registers (ollama, lmstudio, local-openai), at an
+ * address chosen when it is registered. A local provider's key comes only from
+ * a key entered in setup or the Console (stored as a secret), or from the
+ * variable localProviderKeyEnvName(id) names. Ollama Cloud is not local: its
+ * address is fixed.
+ */
+export function isLocalProviderId(providerId: string): boolean {
+  return Object.values(LOCAL_PROVIDER_PRESETS).some((preset) => preset.placeholderApiKey !== undefined && preset.providerId === providerId);
+}
+
+/**
+ * The one environment variable a local provider's key may be read from:
+ * MINDSTONE_LOCAL_<ID>_API_KEY, where <ID> is the provider's id with every
+ * character other than a letter or a digit as "_", upper-cased. ollama:
+ * MINDSTONE_LOCAL_OLLAMA_API_KEY; lmstudio: MINDSTONE_LOCAL_LMSTUDIO_API_KEY;
+ * local-openai: MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY.
+ */
+export function localProviderKeyEnvName(providerId: string): string {
+  return `MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`;
+}
+
+/**
+ * The variables Ollama Cloud's key may be read from: OLLAMA_API_KEY, or MINDSTONE_OLLAMA_CLOUD_API_KEY. A host
+ * key meant for one provider is never sent to another.
+ */
+export const OLLAMA_CLOUD_KEY_ENV_NAMES: readonly string[] = Object.freeze(["OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]);
+
+/**
+ * The only environment variables a provider's key or header value may read, for the providers whose key
+ * sources are pinned, or undefined for any other provider. A local provider (isLocalProviderId): its own
+ * localProviderKeyEnvName. Ollama Cloud: OLLAMA_CLOUD_KEY_ENV_NAMES. A pinned provider's key otherwise comes
+ * only from a key entered in setup or the Console, stored as a secret (a literal).
+ */
+export function providerKeyEnvNames(providerId: string): readonly string[] | undefined {
+  if (isLocalProviderId(providerId)) return [localProviderKeyEnvName(providerId)];
+  if (providerId === LOCAL_PROVIDER_PRESETS["ollama-cloud"].providerId) return OLLAMA_CLOUD_KEY_ENV_NAMES;
+  return undefined;
+}
+
+function keyEnvNamesText(providerId: string): string {
+  return (providerKeyEnvNames(providerId) ?? []).join(" or ");
+}
+
+/** Where a pinned provider's key may come from (providerKeyEnvNames), for a message. */
+export function providerKeyRule(providerId: string): string {
+  const who = isLocalProviderId(providerId) ? "a local provider's key" : "Ollama Cloud's key";
+  const names = providerKeyEnvNames(providerId) ?? [];
+  return `${who} comes only from a key entered in setup or the Console (stored as a secret) or the variable${names.length > 1 ? "s" : ""} ${keyEnvNamesText(providerId)}`;
+}
+
+/** The one-line fix for a pinned provider's key that comes from anywhere else. */
+export function providerKeyFix(providerId: string): string {
+  return `enter the key again, or rename the variable to ${keyEnvNamesText(providerId)}`;
+}
+
+/**
  * A literal value for a Pi config field such as `apiKey`. Pi treats these
  * fields as templates: a leading "!" runs a shell command and "$VAR" or
  * "${VAR}" reads an environment variable. A key that should be used as it
@@ -126,6 +183,48 @@ export function literalConfigValue(value: string): string {
 export function literalConfigValueText(stored: string): string {
   const unbanged = stored.startsWith("$!") ? `!${stored.slice(2)}` : stored;
   return unbanged.replace(/\$\$/g, "$");
+}
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_NAME_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+/**
+ * The environment variable names a Pi config value reads, parsed as Pi's
+ * resolve-config-value.ts does: "$$" and "$!" are escapes, "${NAME}" and
+ * "$NAME" are references. A value refused for its form names none.
+ */
+export function configValueEnvNames(value: string): string[] {
+  if (value.startsWith("!")) return [];
+  const names: string[] = [];
+  let index = 0;
+  while (index < value.length) {
+    const dollar = value.indexOf("$", index);
+    if (dollar < 0) break;
+    const next = value[dollar + 1];
+    if (next === "$" || next === "!") {
+      index = dollar + 2;
+      continue;
+    }
+    if (next === "{") {
+      const end = value.indexOf("}", dollar + 2);
+      if (end < 0) {
+        index = dollar + 1;
+        continue;
+      }
+      const name = value.slice(dollar + 2, end);
+      if (ENV_NAME.test(name) && !names.includes(name)) names.push(name);
+      index = end + 1;
+      continue;
+    }
+    const match = value.slice(dollar + 1).match(ENV_NAME_PREFIX);
+    if (match) {
+      if (!names.includes(match[0])) names.push(match[0]);
+      index = dollar + 1 + match[0].length;
+      continue;
+    }
+    index = dollar + 1;
+  }
+  return names;
 }
 
 /** A model id a provider listing may register: short, printable, no spaces or control/bidi characters. */
@@ -536,6 +635,45 @@ export async function probeOpenAiCompatibleModels(params: {
   }
 }
 
+/** Where the key for a provider's registration listing comes from: a stored secret's value, or a variable's name. */
+export type ProviderProbeKey = { secret: string } | { env: string };
+
+/**
+ * A provider's model listing at registration (probeOpenAiCompatibleModels).
+ * For a provider whose key sources are pinned (providerKeyEnvNames: a local
+ * provider, Ollama Cloud), a key from a variable is read and sent only when the
+ * variable is one of its own: from any other variable nothing is read or sent,
+ * and the address isn't asked at all (`refused`). A stored secret's value is
+ * sent as it is. Any other provider is asked with the key as given.
+ */
+export async function probeProviderModels(params: {
+  providerId: string;
+  baseUrl: string;
+  key?: ProviderProbeKey;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}): Promise<ProbeModelsResult & { refused?: true }> {
+  const key = providerProbeKeyValue(params.providerId, params.key, params.env);
+  if ("refused" in key) {
+    return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: key.refused, refused: true };
+  }
+  return probeOpenAiCompatibleModels({ baseUrl: params.baseUrl, apiKey: key.apiKey, ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}) });
+}
+
+/**
+ * The key a registration sends (the listing, and Ollama Cloud's keyed retry), read only from a source the
+ * provider allows: a stored secret's value as it is; a variable only when providerKeyEnvNames allows it for a
+ * provider whose key sources are pinned, else `refused` (with the rule) and nothing is read.
+ */
+export function providerProbeKeyValue(providerId: string, key: ProviderProbeKey | undefined, env: NodeJS.ProcessEnv = process.env): { apiKey?: string } | { refused: string } {
+  if (!key) return {};
+  if ("secret" in key) return { apiKey: key.secret };
+  const allowed = providerKeyEnvNames(providerId);
+  if (allowed && !allowed.includes(key.env)) return { refused: `the key can't come from that variable: ${providerKeyRule(providerId)}` };
+  const value = env[key.env];
+  return value === undefined ? {} : { apiKey: value };
+}
+
 export type IsolatedProviderStatus = {
   providerId: string;
   name?: string;
@@ -555,12 +693,13 @@ export type IsolatedModelsStatus = {
 
 function sanitizedAuthSummary(apiKey: string | undefined): string {
   if (!apiKey) return "none (uses isolated auth.json if present)";
-  const envVars = apiKey.match(/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/g);
-  if (envVars?.length) return `env: ${envVars.map((entry) => entry.replace(/[${}]/g, "")).join(", ")}`;
+  if (apiKey.startsWith("!")) return "command (refused as a key source unless the host allows it)";
+  const envVars = configValueEnvNames(apiKey);
+  if (envVars.length) return `env: ${envVars.join(", ")}`;
   return "models.json key (stored)";
 }
 
-/** Sanitized view of custom providers in the isolated models.json for status/doctor. */
+/** Sanitized view of custom providers in the isolated models.json for the doctor. */
 export function getIsolatedModelsStatus(agentDir: string): IsolatedModelsStatus {
   const read = readIsolatedModelsConfig(agentDir);
   return {

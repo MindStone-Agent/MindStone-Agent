@@ -142,19 +142,19 @@ run_mutant M7 "p-cred-2 is offered as available"
 mutate "${PI_RESOLVER}" "const policy = configValuePolicy;" "const policy = undefined;"
 run_mutant M8 "p-key is offered as available"
 
-mutate "${PI_COMPOSER}" "if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv)))" "if (false)"
+mutate "${PI_COMPOSER}" "if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv, { providerId })))" "if (false)"
 run_mutant M9 "p-key is offered as available"
 
 mutate "${CORE_FLAG}" "  return ALLOWED_AT_START;" '  return process.env[PROVIDER_KEY_SOURCES_ENV] === "1";'
 run_mutant M10 "a later process environment change turned the flag on"
 
-mutate "${PI_COMPOSER}" "    if (!isConfigValueAllowed(value))
+mutate "${PI_COMPOSER}" "    if (!isConfigValueAllowed(value, undefined, providerId === undefined ? undefined : { providerId }))
         return { configured: false };
 " ""
 run_mutant M11 "p-key is reported as configured"
 
 mutate "${PI_RESOLVER}" "    if (refused && configValuePolicy)
-        throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused));
+        throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused, context));
 " ""
 run_mutant M12 "the resolver's refusal is not its own error"
 
@@ -195,7 +195,7 @@ run_mutant M22 "the doctor has no refusal for p-cred-9"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
 mutate "${GATEWAY_INDEX}" "carriesGatewayCredential(envValue, loaded.config, configPath)" "holdsGatewayCredential(envValue.trim(), loaded.config, configPath)"
-run_mutant M23 "the SMOKE_VAL_8_API_KEY registration was not refused"
+run_mutant M23 "the MINDSTONE_LOCAL_LMSTUDIO_API_KEY registration was not refused"
 
 mutate "${GATEWAY_CREDENTIALS}" "value.includes(credential) || base64Forms(credential)" "base64Forms(credential)"
 run_mutant M24 "p-cred-10 is offered as available"
@@ -207,7 +207,7 @@ mutate "${CLI_LOGIN}" "  await installProviderKeySourcePolicy(projectRoot);
 " ""
 run_mutant M26 "CLI sign-in: it doesn't install the provider key source policy"
 
-mutate "${GATEWAY_POLICY}" '    return typeof resolver.setConfigValuePolicy === "function" ? undefined : MISSING_HOOK;' "    return undefined;"
+mutate "${GATEWAY_POLICY}" '    return hookProblem(resolver);' "    return undefined;"
 run_mutant M27 "a Pi base without the hook isn't reported"
 
 mutate "${DOCTOR}" '      for (let count = 2; usedIds.has(id); count += 1) id = `provider.keySource.${shownId} (${count})`;

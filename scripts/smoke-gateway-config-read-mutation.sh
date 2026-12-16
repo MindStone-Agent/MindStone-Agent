@@ -26,7 +26,7 @@ cd "${PROJECT_ROOT}"
 source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-config-read-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
-EXPECTED_MUTANTS=22
+EXPECTED_MUTANTS=23
 
 LOAD="packages/mindstone-core/src/config/load.ts"
 WRITE="packages/mindstone-core/src/config/write.ts"
@@ -99,8 +99,18 @@ bash -n scripts/smoke-gateway-config-read.sh
 parse_entrypoint
 anchors_only || build >/dev/null
 anchors_only || CLEAN_BUILT="$(built_sum)"
-anchors_only || echo "-- unmutated: the smoke passes"
-anchors_only || SKIP_BUILD=1 ./scripts/smoke-gateway-config-read.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+if ! anchors_only; then
+  echo "-- unmutated: the smoke passes"
+  # Say why the smoke failed here, not only that it did: a step-0 abort that hid the smoke's own output made a Linux
+  # runner's failure (the mode checks, #608) look like a broken harness.
+  unmutated_status=0
+  unmutated_out="$(SKIP_BUILD=1 ./scripts/smoke-gateway-config-read.sh 2>&1)" || unmutated_status=$?
+  if [[ "${unmutated_status}" -ne 0 ]]; then
+    echo "the smoke fails without a mutant (exit ${unmutated_status}):" >&2
+    { grep -E "^FAIL|^Gateway config read smoke test:" <<<"${unmutated_out}" || tail -n 5 <<<"${unmutated_out}"; } | head -20 >&2
+    exit 1
+  fi
+fi
 
 killed_ids=()
 killed_count=0
@@ -216,6 +226,8 @@ mutate "${GATEWAY}" '    const loadedConfig = loadGatewayConfig();
     if (loadedConfig.error) { sendJson(res, 503, { ok: false, error: "config_error" }); return; }
     const config = memoryScope === "none"'
 run_mutant T3 "L unparseable: with the token, /agents/default/runs runs on the last config that loaded"
+mutate "${EGRESS}" '  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, mode);' '  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, undefined);'
+run_mutant N3 "W a 0600 config stays 0600 after the egress writer"
 mutate "${EGRESS}" 'import { readFileSync, realpathSync, statSync } from "node:fs";' 'import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";'
 mutate "${EGRESS}" '  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, mode);' '  void writeFileAtomicSync;
   writeFileSync(target, `${JSON.stringify(updated, null, 2)}\n`, { mode });'

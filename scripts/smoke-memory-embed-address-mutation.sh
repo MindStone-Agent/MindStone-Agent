@@ -2,8 +2,10 @@
 # Mutation check for the memory embedding address and failure text (#411): each rule is broken in a copy of
 # the core sources, and scripts/smoke-memory-embed-address.sh must fail on the check named for it. A mutant
 # that leaves the smoke green, or fails it only some other way (a crash, another check), fails this check.
-# The working tree is never changed: the copy is core's package.json and src in a temporary folder (core
-# imports only Node's own modules, so the copy needs no node_modules). No gateway, no model.
+# The working tree is never changed: the copy is core's package.json and src in a temporary folder. Core has
+# dependencies (micromark since #421), so the copy resolves them as core does in the repo: core's own
+# node_modules if it has one, then the workspace root's, both linked, never copied (#575). A copy that can't load
+# fails the unmutated run, and this check fails with it. No gateway, no model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -18,6 +20,9 @@ copy() {
   mkdir -p "${WORK}/core"
   cp packages/mindstone-core/package.json "${WORK}/core/"
   cp -R packages/mindstone-core/src "${WORK}/core/src"
+  # Node looks up from the importing file: ${WORK}/core/node_modules, then ${WORK}/node_modules, as in the repo.
+  if [[ -d packages/mindstone-core/node_modules ]]; then ln -s "${PROJECT_ROOT}/packages/mindstone-core/node_modules" "${WORK}/core/node_modules"; fi
+  [[ -e "${WORK}/node_modules" ]] || ln -s "${PROJECT_ROOT}/node_modules" "${WORK}/node_modules"
 }
 run_smoke() { MEMORY_EMBED_CORE="${WORK}/core/src/index.ts" ./scripts/smoke-memory-embed-address.sh >"${WORK}/smoke.log" 2>&1; }
 
