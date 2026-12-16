@@ -328,10 +328,16 @@ async function submoduleMarker() {
   return undefined;
 }
 
+// The names that make a folder one git would use as a repository of its own, compared without case (APFS and NTFS
+// compare them that way): HEAD together with refs, objects or commondir. Git's own test is narrower; this one fails closed.
+const REPOSITORY_HEAD = "head";
+const REPOSITORY_PARTS = new Set(["refs", "objects", "commondir"]);
+
 /**
- * The first .git below the project other than its own (#613): a folder, a file or a link of that name, in any spelling
- * isDotGitName accepts, at any depth, as a path relative to the project; or undefined. Links aren't followed. A folder
- * that can't be read fails closed (thrown).
+ * The first other git repository below the project (#613), as {path, bare}, or undefined: a .git other than the
+ * project's own (a folder, a file or a link of that name, in any spelling isDotGitName accepts; path is the .git), or a
+ * folder git would use as a repository without one (bare; path is the folder), at any depth, relative to the project.
+ * Links aren't followed. A folder that can't be read fails closed (thrown).
  */
 async function nestedRepository() {
   let level = [PROJECT_DIR];
@@ -348,12 +354,18 @@ async function nestedRepository() {
         }
       }));
       for (const [dir, entries] of lists) {
+        let head = false;
+        let parts = false;
         for (const entry of entries) {
           if (dir === PROJECT_DIR && entry.name === ".git") continue;
           const path = join(dir, entry.name);
-          if (isDotGitName(entry.name)) return path.slice(PROJECT_DIR.length + 1);
+          if (isDotGitName(entry.name)) return { path: path.slice(PROJECT_DIR.length + 1), bare: false };
+          const folded = entry.name.toLowerCase();
+          if (folded === REPOSITORY_HEAD) head = true;
+          else if (REPOSITORY_PARTS.has(folded)) parts = true;
           if (entry.isDirectory()) next.push(path);
         }
+        if (head && parts && dir !== PROJECT_DIR) return { path: dir.slice(PROJECT_DIR.length + 1), bare: true };
       }
     }
     level = next;
@@ -484,8 +496,11 @@ async function repositoryProblem() {
   } catch (error) {
     return `the project can't be checked for other git repositories inside it (${error?.message ?? "error"})`;
   }
+  if (nested?.bare) {
+    return `the project holds another git repository (${nested.path}, a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet: git run on the host in that folder could run code the agent put in it; remove that folder, or move it out of the project`;
+  }
   if (nested) {
-    return `the project holds another git repository (${nested}), which a project folder doesn't support yet: git run on the host in the folder could run code the agent put in it; remove that .git, or move that repository out of the folder`;
+    return `the project holds another git repository (${nested.path}), which a project folder doesn't support yet: git run on the host in the folder could run code the agent put in it; remove that .git, or move that repository out of the folder`;
   }
   return undefined;
 }

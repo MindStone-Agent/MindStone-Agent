@@ -312,6 +312,8 @@ installer_mutant I106 "(P6) fs-casefold-parent: refused" '    a="$(dirname "${a}
     here='
 installer_mutant I107 "(P6) fs-casefold-unreadable: refused" '        2) printf "this folder is on ext4, and whether' '        2) : "this folder is on ext4, and whether'
 installer_mutant I108 "(P2) nothing in the folder" '-c core.fsmonitor=false config --list' 'config --list'
+# A folder git would use as a repository without a .git (security review of #618, round 3).
+installer_mutant I109 "(P6) nested-bare-refs: refused" '    d="${1%/*}"; [ "${d}" != "$2" ] || exit 1' '    exit 1'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -382,8 +384,8 @@ server_mutant S32 "(C15) /v1/project gives" '          identity = { dev: String(
 # already running when one of those appears (security review of #618, round 2).
 server_mutant S33 "(C15) git-fails: git that can't read the index" "  if (!answer.ok) throw new Error(\`git can't read the index: \${answer.why}\`);" '  if (!answer.ok) return false;'
 server_mutant S34 "(C16) nested-dir: a write" '  if (nested) {' '  if (false) {'
-server_mutant S35 "(C16) nested-upper: a write" '          if (isDotGitName(entry.name)) return path.slice(PROJECT_DIR.length + 1);' '          if (entry.name === ".git") return path.slice(PROJECT_DIR.length + 1);'
-server_mutant S36 "(C16) nested-file: a write" '          if (isDotGitName(entry.name)) return path.slice(PROJECT_DIR.length + 1);' '          if (isDotGitName(entry.name) && entry.isDirectory()) return path.slice(PROJECT_DIR.length + 1);'
+server_mutant S35 "(C16) nested-upper: a write" '          if (isDotGitName(entry.name)) return {' '          if (entry.name === ".git") return {'
+server_mutant S36 "(C16) nested-file: a write" '          if (isDotGitName(entry.name)) return {' '          if (isDotGitName(entry.name) && entry.isDirectory()) return {'
 server_mutant S37 "(C16) nested-deep: a write" '          if (entry.isDirectory()) next.push(path);' '          if (entry.isDirectory() && dir === PROJECT_DIR) next.push(path);'
 server_mutant S38 "(C16) nested-unreadable: a write" "          throw new Error(\`\${dir} can't be read (\${error?.code ?? \"error\"})\`);" '          return [dir, []];'
 server_mutant S39 "(C17) hookspath: a write" '  if (config) {' '  if (false) {'
@@ -405,6 +407,8 @@ server_mutant S50 "(C17) hookspath-link: a write" '    if (inside(at, project) &
 server_mutant S51 "(C17) config-fails: git that can't list" "  if (!answer.ok) return \`its git configuration can't be read (\${answer.why})\`;" '  if (!answer.ok) return undefined;'
 server_mutant S52 "(C17) outside: settings that point outside" '        const named = word.includes("/") || word.startsWith("~") ||' '        const named = true ||'
 server_mutant S53 "(C18) a running command is stopped" '        if (problem) for (const child of running) child.stopFor?.(problem);' '        void problem;'
+# A folder git would use as a repository without a .git (security review of #618, round 3).
+server_mutant S54 "(C16) nested-bare-refs: a write" '        if (head && parts && dir !== PROJECT_DIR) return' '        if (false) return'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -428,9 +432,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 161 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 163 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=161
+all=163
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

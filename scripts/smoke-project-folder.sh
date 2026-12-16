@@ -492,6 +492,25 @@ mkrepo "${P}/nested-file"; mkdir -p "${P}/nested-file/vendor/x"; printf 'gitdir:
 mkrepo "${P}/nested-link"; mkdir -p "${P}/nested-link/a"; ln -s /nonexistent "${P}/nested-link/a/.git"; nested nested-link a/.git
 mkrepo "${P}/nested-upper"; mkdir -p "${P}/nested-upper/tools/.GIT"; nested nested-upper tools/.GIT
 mkrepo "${P}/nested-deep"; mkdir -p "${P}/nested-deep/a/b/c/d/.Git"; nested nested-deep a/b/c/d/.Git
+# A folder git would use as a repository without a .git: HEAD with refs, objects or commondir, compared without case.
+bare() { # bare LABEL REL: the repo P/LABEL holds the folder REL git would use as a repository, and is refused, naming it
+  refused_exact "$1" "it holds another git repository ($2, a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet (git you run in that folder could then run code the agent put in it); remove that folder, or move it out of the project" --project "${P}/$1"
+}
+mkrepo "${P}/nested-bare-refs"; mkdir -p "${P}/nested-bare-refs/engine/refs"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-refs/engine/HEAD"; bare nested-bare-refs engine
+mkrepo "${P}/nested-bare-objects"; mkdir -p "${P}/nested-bare-objects/engine/objects"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-objects/engine/HEAD"; bare nested-bare-objects engine
+mkrepo "${P}/nested-bare-mixed-case"; mkdir -p "${P}/nested-bare-mixed-case/a/b/OBJECTS"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-mixed-case/a/b/head"; printf '[core]\n' >"${P}/nested-bare-mixed-case/a/b/Config"; bare nested-bare-mixed-case a/b
+mkrepo "${P}/nested-bare-commondir"; mkdir -p "${P}/nested-bare-commondir/engine"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-commondir/engine/Head"; printf '../x\n' >"${P}/nested-bare-commondir/engine/commondir"; bare nested-bare-commondir engine
+mkrepo "${P}/nested-bare-real"; "${REAL_GIT}" init -q --bare "${P}/nested-bare-real/store.git"; bare nested-bare-real store.git
+# One that its own .gitignore hides from the top-level git status is found all the same.
+mkrepo "${P}/nested-bare-hidden"; mkdir -p "${P}/nested-bare-hidden/tools/objects/x"; : >"${P}/nested-bare-hidden/tools/objects/x/y"
+printf 'ref: refs/heads/main\n' >"${P}/nested-bare-hidden/tools/HEAD"; printf '/HEAD\n/objects/\n/.gitignore\n' >"${P}/nested-bare-hidden/tools/.gitignore"
+check "(P6) nested-bare-hidden: setup: the top-level git status shows none of it" '[[ -z "$("${REAL_GIT}" -C "${P}/nested-bare-hidden" status --porcelain)" && -n "$("${REAL_GIT}" -C "${P}/nested-bare-hidden" status --porcelain --ignored)" ]]'
+bare nested-bare-hidden tools
+# Not one: HEAD alone, refs and objects without HEAD, or those names at the top of the folder (its own .git is there).
+mkrepo "${P}/nested-bare-not"; mkdir -p "${P}/nested-bare-not/n1" "${P}/nested-bare-not/n2/refs" "${P}/nested-bare-not/n2/objects" "${P}/nested-bare-not/objects"
+: >"${P}/nested-bare-not/n1/HEAD"; : >"${P}/nested-bare-not/HEAD"
+run "${S}/nested-bare-not" --project "${P}/nested-bare-not"
+check "(P6) nested-bare-not: HEAD alone, refs and objects alone, or at the top: accepted" '[[ "${rc}" == 0 && "$(value "${S}/nested-bare-not" MINDSTONE_PROJECT_DIR)" == "${P}/nested-bare-not" ]]'
 if [[ "$(id -u)" != 0 ]]; then
   mkrepo "${P}/nested-locked"; mkdir -p "${P}/nested-locked/private"; chmod 000 "${P}/nested-locked/private"
   refused_exact nested-unreadable "a part of it can't be read to check for other git repositories inside it; make the whole folder readable by $(id -un), or use another folder" --project "${P}/nested-locked"

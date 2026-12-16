@@ -14,7 +14,8 @@
 #   (C14)    git status and git diff work against a read-only .git (GIT_OPTIONAL_LOCKS=0)
 #   (C15)    a submodule, however it is marked (the index read through git: split, SHA-256, or git failing), refuses
 #            writes and commands; reads still answer
-#   (C16)    another git repository below the project (a .git folder, file or link, any spelling, any depth) does too
+#   (C16)    another git repository below the project (a .git folder, file or link, any spelling, any depth, or a folder
+#            git would use as one without a .git, any case) does too
 #   (C17)    so does a git setting in the repository that runs or reads something in the folder (hooks, includes,
 #            commands), named by path, by the host's path, through a link or from ~; settings pointing elsewhere don't
 #   (C18)    a command already running when one of those appears is stopped
@@ -338,6 +339,24 @@ mkdir -p "${PROJECT}/tools/.GIT"; nested nested-upper tools/.GIT; rm -rf "${PROJ
 mkdir -p "${PROJECT}/a/b/c/d/.Git"; nested nested-deep a/b/c/d/.Git; rm -rf "${PROJECT}/a"
 ZWNJ="$(printf '\342\200\214')"
 mkdir -p "${PROJECT}/m/.gi${ZWNJ}t"; nested nested-ignorable "m/.gi${ZWNJ}t"; rm -rf "${PROJECT}/m"
+# A folder git would use as a repository without a .git: HEAD with refs, objects or commondir, compared without case.
+BARE="a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet: git run on the host in that folder could run code the agent put in it"
+bare() { expect_unusable "(C16) $1" "the project holds another git repository ($2, ${BARE}"; }
+mkdir -p "${PROJECT}/engine/refs"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/HEAD"; bare nested-bare-refs engine; rm -rf "${PROJECT}/engine"
+mkdir -p "${PROJECT}/engine/objects"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/HEAD"; bare nested-bare-objects engine; rm -rf "${PROJECT}/engine"
+mkdir -p "${PROJECT}/a/b/OBJECTS"; printf 'ref: refs/heads/main\n' >"${PROJECT}/a/b/head"; printf '[core]\n' >"${PROJECT}/a/b/Config"; bare nested-bare-mixed-case a/b; rm -rf "${PROJECT}/a"
+mkdir -p "${PROJECT}/engine"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/Head"; printf '../x\n' >"${PROJECT}/engine/commondir"; bare nested-bare-commondir engine; rm -rf "${PROJECT}/engine"
+git init -q --bare "${PROJECT}/store.git"; bare nested-bare-real store.git; rm -rf "${PROJECT}/store.git"
+# One that its own .gitignore hides from the top-level git status is found all the same.
+mkdir -p "${PROJECT}/tools/objects/x"; printf 'ref: refs/heads/main\n' >"${PROJECT}/tools/HEAD"; : >"${PROJECT}/tools/objects/x/y"
+printf '/HEAD\n/objects/\n/.gitignore\n' >"${PROJECT}/tools/.gitignore"
+check "(C16) nested-bare-hidden: setup: the top-level git status shows none of it" '[[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "${PROJECT}" status --porcelain -- tools)" && -n "$(GIT_OPTIONAL_LOCKS=0 git -C "${PROJECT}" status --porcelain --ignored -- tools)" ]]'
+bare nested-bare-hidden tools; rm -rf "${PROJECT}/tools"
+# Not one: HEAD alone, refs and objects without HEAD, or those names at the top of the project (its own .git is there).
+mkdir -p "${PROJECT}/n1" "${PROJECT}/n2/refs" "${PROJECT}/n2/objects" "${PROJECT}/objects"; : >"${PROJECT}/n1/HEAD"; : >"${PROJECT}/HEAD"
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C16) nested-bare-not: HEAD alone, refs and objects alone, or at the top: writes work" '[[ "${status}" == 204 ]]'
+rm -rf "${PROJECT}/n1" "${PROJECT}/n2" "${PROJECT}/objects" "${PROJECT}/HEAD" "${PROJECT}/src/after.py"
 if [[ "$(id -u)" != 0 ]]; then
   mkdir -p "${PROJECT}/private"; chmod 000 "${PROJECT}/private"
   expect_unusable "(C16) nested-unreadable" "the project can't be checked for other git repositories inside it (${PROJECT}/private can't be read (EACCES))"

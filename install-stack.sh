@@ -997,12 +997,20 @@ submodules() {
   return 1
 }
 
-# nested_git DIR: prints the first .git below DIR other than DIR's own (a folder, file or link, any case, any depth; links
-# aren't followed), relative to DIR, and returns 0; 1 when there is none; 2 when part of DIR can't be read.
+# nested_git DIR: the first other git repository below DIR (any depth; links aren't followed), relative to DIR: a .git
+# other than DIR's own (a folder, file or link, any case), printed and 0; or a folder git would use as a repository
+# without one (an entry named HEAD, any case, beside one named refs, objects or commondir, any case; not DIR itself),
+# printed and 3. 1 when there is none; 2 when part of DIR can't be read.
 nested_git() {
   local dir="$1" found rc=0
-  found="$(find "${dir}" -path "${dir}/.git" -prune -o -iname .git -print -quit 2>/dev/null)" || rc=$?
-  if [[ -n "${found}" ]]; then printf '%s' "${found#"${dir}"/}"; return 0; fi
+  # shellcheck disable=SC2016
+  found="$(find "${dir}" -path "${dir}/.git" -prune -o \( -iname .git -o -iname head -exec sh -c '
+    d="${1%/*}"; [ "${d}" != "$2" ] || exit 1
+    [ -n "$(find "${d}" -mindepth 1 -maxdepth 1 \( -iname refs -o -iname objects -o -iname commondir \) -print 2>/dev/null)" ]' sh {} "${dir}" \; \) -print -quit 2>/dev/null)" || rc=$?
+  if [[ -n "${found}" ]]; then
+    case "${found##*/}" in [Hh][Ee][Aa][Dd]) printf '%s' "$(dirname "${found#"${dir}"/}")"; return 3 ;; esac
+    printf '%s' "${found#"${dir}"/}"; return 0
+  fi
   [[ "${rc}" == 0 ]] || return 2
   return 1
 }
@@ -1249,11 +1257,13 @@ check_project_dir() {
     0) project_refuse "this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules" ;;
     2) project_refuse "its git index can't be read to check for submodules (is git installed?); install git, or use a clone git can read" ;;
   esac
-  # 13. Another git repository inside it (a .git folder, file or link below its own, any case): git you run in the folder
-  # would treat it as a repository of its own, run what its config says, and git add -A would make it a submodule.
+  # 13. Another git repository inside it (a .git folder, file or link below its own, any case, or a folder git would use
+  # as one without a .git): git you run there would treat it as a repository of its own and run what its config says,
+  # and git add -A would make a .git one a submodule.
   rc=0; nested="$(nested_git "${dir}")" || rc=$?
   case "${rc}" in
     0) project_refuse "it holds another git repository (${nested}), which a project folder doesn't support yet (git you run in the folder could then run code the agent put in it); remove that .git, or move that repository out of the folder" ;;
+    3) project_refuse "it holds another git repository (${nested}, a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet (git you run in that folder could then run code the agent put in it); remove that folder, or move it out of the project" ;;
     2) project_refuse "a part of it can't be read to check for other git repositories inside it; make the whole folder readable by ${user}, or use another folder" ;;
   esac
   # 14. A git configuration that makes git run, or read configuration from, a file in the folder (git_config_points_in).
