@@ -269,13 +269,13 @@ const GIT_MAX_BYTES = 256 * 1024 * 1024;
  * hooks and fsmonitor off and no user config: {ok, out} or {ok: false, why}. Whatever git runs, it runs here in the
  * sandbox, as the agent's own commands do; what matters is that a failure is never taken for "nothing there".
  */
-function gitRead(args) {
+function gitRead(args, extraEnv = {}) {
   return new Promise((resolveGit) => {
     let child;
     try {
       child = spawn("git", ["--git-dir", join(PROJECT_DIR, ".git"), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
         cwd: PROJECT_DIR,
-        env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: SCRATCH_DIR, GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LANG: "C" },
+        env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: SCRATCH_DIR, GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LANG: "C", ...extraEnv },
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error) {
@@ -427,16 +427,20 @@ async function pointsIntoProject(path, base) {
 const commandWords = (value) => String(value).replace(/["']/g, " ").split(/\s+/).map((word) => word.replace(/^!/, "")).filter(Boolean);
 
 /**
- * Why the repository's own git configuration (.git/config and what it includes) makes git run, or read configuration
- * from, something in the folder the agent can write (#613), or undefined: core.hooksPath in the folder; an include or
- * includeIf path into it (or a file it reads from there); a setting whose command names a file there. Read through git.
+ * Why the repository's own git configuration (.git/config, .git/config.worktree when extensions.worktreeConfig is on,
+ * and what they include) makes git run, or read configuration from, something in the folder the agent can write (#613),
+ * or undefined: core.hooksPath in the folder; an include or includeIf path into it (or a file it reads from there); a
+ * setting whose command names a file there. Read through git, every scope but the system's and the user's (the sandbox's
+ * own aren't the host's), so git adds the worktree's file exactly when it would read it.
  */
 async function configProblem() {
-  const answer = await gitRead(["config", "--local", "--includes", "--list", "--show-origin", "-z"]);
+  const answer = await gitRead(["config", "--includes", "--list", "--show-origin", "-z"], { GIT_CONFIG_NOSYSTEM: "1" });
   if (!answer.ok) return `its git configuration can't be read (${answer.why})`;
   const fields = answer.out.toString("utf8").split("\0");
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const origin = fields[i];
+    // Only files: the settings gitRead itself passes with -c come from the command line.
+    if (!origin.startsWith("file:")) continue;
     const newline = fields[i + 1].indexOf("\n");
     const key = newline < 0 ? fields[i + 1] : fields[i + 1].slice(0, newline);
     const value = newline < 0 ? "" : fields[i + 1].slice(newline + 1);

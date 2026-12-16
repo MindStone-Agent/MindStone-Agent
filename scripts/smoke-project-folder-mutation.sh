@@ -411,6 +411,8 @@ server_mutant S53 "(C18) a running command is stopped" '        if (problem) for
 server_mutant S54 "(C16) nested-bare-refs: a write" '        if (head && parts && dir !== PROJECT_DIR) return' '        if (false) return'
 # The scan's width: a level of more than 32 folders is read whole (security review of #618, round 3).
 server_mutant S55 "(C16) nested-wide: a write" '    for (let i = 0; i < level.length; i += 32) {' '    for (let i = 0; i < Math.min(level.length, 32); i += 32) {'
+# The worktree's configuration file read as host git reads it (security review of #618, round 3).
+server_mutant S56 "(C17) worktree-config: a write" '  const answer = await gitRead(["config", "--includes",' '  const answer = await gitRead(["config", "--local", "--includes",'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -434,9 +436,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 164 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 165 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=164
+all=165
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

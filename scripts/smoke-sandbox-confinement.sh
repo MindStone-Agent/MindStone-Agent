@@ -16,8 +16,9 @@
 #            writes and commands; reads still answer
 #   (C16)    another git repository below the project (a .git folder, file or link, any spelling, any depth, or a folder
 #            git would use as one without a .git, any case) does too, however wide the tree
-#   (C17)    so does a git setting in the repository that runs or reads something in the folder (hooks, includes,
-#            commands), named by path, by the host's path, through a link or from ~; settings pointing elsewhere don't
+#   (C17)    so does a git setting in the repository (its config, and config.worktree when git reads it) that runs or
+#            reads something in the folder (hooks, includes, commands), named by path, by the host's path, through a
+#            link or from ~; settings pointing elsewhere don't
 #   (C18)    a command already running when one of those appears is stopped
 #   (C1) (G1-G4) the gateway's own sandbox tools against the same server: see the second half
 # SERVER (default sandbox/server.mjs) runs another copy (the mutation check does). Ports: base+86 to base+89.
@@ -394,6 +395,15 @@ setting sshcommand "git runs a command from the folder (core.sshcommand = ssh -F
 setting diff-external "git runs a command from the folder (diff.external = tools/diff.sh)" diff.external tools/diff.sh
 setting filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js)" filter.x.smudge "node tools/smudge.js"
 setting merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B)" merge.x.driver "tools/merge.sh %O %A %B"
+# The worktree's own configuration (.git/config.worktree), which git reads when extensions.worktreeConfig is on.
+gw config extensions.worktreeConfig true
+gw config --worktree core.hooksPath .husky/_
+expect_unusable "(C17) worktree-config" "git runs its hooks from the folder (core.hookspath = .husky/_), ${CONFIGURED}"
+# With the extension off git doesn't read that file, so neither does the check.
+gw config --unset extensions.worktreeConfig
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C17) worktree-config-off: the file git doesn't read leaves the folder usable" '[[ "${status}" == 204 && -f "${PROJECT}/.git/config.worktree" ]]'
+rm -f "${PROJECT}/src/after.py"; chmod u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/config.worktree"; chmod a-w "${PROJECT}/.git"
 # Settings that point elsewhere, or name no file: the folder stays usable.
 gw config core.hooksPath /usr/share/git-core/hooks
 gw config core.fsmonitor true
