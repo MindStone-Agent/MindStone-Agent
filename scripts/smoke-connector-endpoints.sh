@@ -324,8 +324,9 @@ for id in telegram discord; do
   grep -q 'credential refused' "${DATA}/connectors/${id}/status.json" 2>/dev/null || fail E4 "${id} started on a copied gateway credential: $(cat "${DATA}/connectors/${id}/status.json" 2>/dev/null)"
 done
 stop_gateway
-# A gateway credential inside a longer value (a Bearer header) or base64-encoded (wrapped over lines) is refused too
-# (#623): the check looks for a credential carried in the value, not only for the value itself.
+# A gateway credential inside a longer value (a Bearer header, or glued to other text with no whitespace) or
+# base64-encoded (wrapped over lines) is refused too (#623): the check looks for a credential carried in the value,
+# not only for the value itself.
 export ENDPOINTS_BEARER="Bearer ${ENDPOINTS_GATEWAY_TOKEN}"
 (umask 077; node -e 'const fs=require("node:fs"); const held=fs.readFileSync(process.argv[1],"utf8").trim(); const encoded=Buffer.from(held,"utf8").toString("base64"); fs.writeFileSync(process.argv[2], `${encoded.replace(/(.{40})/g,"$1\n")}\n`)' "${ADMIN_TOKEN_FILE}" "${DATA}/secrets/encoded.token")
 wrapped="$(node -e 'const L=process.env.LISTENER; console.log(JSON.stringify({ telegram: { enabled: true, tokenEnv: "ENDPOINTS_BEARER", apiBaseUrl: `${L}/telegram`, allowedSenders: [] }, discord: { enabled: true, tokenFile: "secrets/encoded.token", apiBaseUrl: `${L}/discord`, allowedSenders: [], allowedGuilds: [] } }))')"
@@ -333,9 +334,20 @@ host_channels "${wrapped}"
 rm -f "${DATA}/connectors/telegram/status.json" "${DATA}/connectors/discord/status.json"
 : >"${REQUESTS}"
 start_gateway
-grep -q 'credential refused' "${DATA}/connectors/telegram/status.json" 2>/dev/null || fail E4 "telegram started on an env var holding a gateway credential inside a longer value: $(cat "${DATA}/connectors/telegram/status.json" 2>/dev/null)"
-grep -q 'credential refused' "${DATA}/connectors/discord/status.json" 2>/dev/null || fail E4 "discord started on a secret file holding a base64-encoded gateway credential: $(cat "${DATA}/connectors/discord/status.json" 2>/dev/null)"
+grep -q 'names a gateway credential' "${DATA}/connectors/telegram/status.json" 2>/dev/null || fail E4 "telegram started on an env var holding a gateway credential inside a longer value: $(cat "${DATA}/connectors/telegram/status.json" 2>/dev/null)"
+grep -q 'names a gateway credential' "${DATA}/connectors/discord/status.json" 2>/dev/null || fail E4 "discord started on a secret file holding a base64-encoded gateway credential: $(cat "${DATA}/connectors/discord/status.json" 2>/dev/null)"
 nothing_sent "E4 a wrapped gateway credential" any
+stop_gateway
+# The same credential glued to other text, with no whitespace anywhere: neither the word split ("Bearer <token>") nor
+# the base64 forms can find it, so only the check for a credential contained anywhere in the value refuses it.
+export ENDPOINTS_GLUED="token=${ENDPOINTS_GATEWAY_TOKEN}"
+glued="$(node -e 'const L=process.env.LISTENER; console.log(JSON.stringify({ slack: { enabled: true, tokenEnv: "ENDPOINTS_GLUED", appTokenEnv: "ENDPOINTS_APP", apiBaseUrl: `${L}/slack`, allowedSenders: [] } }))')"
+host_channels "${glued}"
+rm -f "${DATA}/connectors/slack/status.json"
+: >"${REQUESTS}"
+start_gateway
+grep -q 'names a gateway credential' "${DATA}/connectors/slack/status.json" 2>/dev/null || fail E4 "slack started on an env var holding a gateway credential glued to other text: $(cat "${DATA}/connectors/slack/status.json" 2>/dev/null)"
+nothing_sent "E4 a glued gateway credential" any
 stop_gateway
 # One startup guard per connector, so no other guard can stand in for it: another connector's token file (Telegram
 # and Synapse share one), another connector's token variable (Slack and Discord share one), a gateway credential's
