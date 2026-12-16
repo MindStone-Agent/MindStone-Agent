@@ -3,7 +3,7 @@ import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
-import { STORED_SECRET_OWNER_RULE, caseVariantSecretNames, describeSecretOwner, findCrossOwnerSecretCopies, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
+import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
 import { readMcpRegistry } from "../mcp/registry.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
@@ -1083,15 +1083,18 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       const shownId = printableKeySourceText(entry.providerId);
       const user = { kind: "provider" as const, id: entry.providerId };
       const whose = entry.copy.owner ? `belongs to ${describeSecretOwner(entry.copy.owner)}` : "has no owner";
+      const mismatch = entry.copy.addressMismatch;
       check(
         checks,
         "fail",
         lineId(`provider.secretOwner.${shownId}`),
-        `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds a copy of the stored secret ${printableKeySourceText(entry.copy.name)}, which ${whose}; not used`,
+        mismatch
+          ? `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${mismatch.boundTo ? `was entered for ${shownInMessage(mismatch.boundTo)}` : "isn't bound to an address yet"}; not sent to ${shownInMessage(mismatch.sentTo)}`
+          : `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds a copy of the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${whose}; not used`,
         `${entry.file} in ${printableKeySourceText(entry.dir)}; ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`,
       );
     }
-    let mcpServers: Array<{ id: string; secret?: string }> = [];
+    let mcpServers: Array<{ id: string; url: string; secret?: string }> = [];
     try {
       mcpServers = readMcpRegistry(paths).servers;
     } catch {
@@ -1099,13 +1102,19 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     }
     for (const server of mcpServers) {
       if (typeof server.secret !== "string" || !server.secret) continue;
-      const refusal = storedSecretUseRefusal(paths.dataDir, server.secret, { kind: "mcp", id: server.id });
-      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.${printableKeySourceText(server.id)}`), `MCP server ${printableKeySourceText(server.id)}: its token is the stored secret ${printableKeySourceText(server.secret)}, which it doesn't own; not used`, printableKeySourceText(refusal));
+      const user = { kind: "mcp" as const, id: server.id };
+      const refusal = storedSecretUseRefusal(paths.dataDir, server.secret, user) ?? storedSecretAddressRefusal(paths.dataDir, server.secret, user, server.url, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.${printableKeySourceText(server.id)}`), `MCP server ${shownInMessage(server.id, 64)}: its token, the stored secret ${shownInMessage(server.secret, 64)}, isn't sent`, printableKeySourceText(refusal));
     }
     const webSecret = webSearchSecretName((config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
     if (webSecret) {
-      const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" });
-      if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key is the stored secret ${printableKeySourceText(webSecret)}, which the web search tool doesn't own; not used`, printableKeySourceText(refusal));
+      const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? storedSecretAddressRefusal(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key, the stored secret ${shownInMessage(webSecret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    // Secrets the upgrade step bound to the address they were sent to when the rule arrived: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (record.boundBy !== "upgrade" || !record.address) continue;
+      check(checks, "info", `secrets.boundAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)} was bound to ${shownInMessage(record.address)} when the stored secret ownership rule arrived`, "it is sent only there; if that isn't the address it was entered for, enter the key again in its owner's own setting");
     }
     for (const variant of caseVariantSecretNames(paths.dataDir)) {
       check(checks, "warn", lineId(`secrets.caseVariant.${printableKeySourceText(variant.name)}`), `The stored secret ${printableKeySourceText(variant.name)} differs only in case from ${printableKeySourceText(variant.like)} (${describeSecretOwner(variant.owner)}'s name); it isn't used`, "stored secret names are matched exactly, case included. Fix: remove it, or enter the key again in its owner's own setting");

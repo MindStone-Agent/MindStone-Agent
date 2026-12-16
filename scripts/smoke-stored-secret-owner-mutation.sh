@@ -78,7 +78,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC BR BP BT BS BE BD BU BMS BMD BMC BW"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -137,13 +137,13 @@ run_mutant S7 "own lmstudio \(own.secret\): registration refused"
 mutate "${DOCTOR}" '    if (couldNot.length) {' '    if (couldNot.length < 0) {'
 run_mutant D1 "unreadable: doctor: the ownership line doesn't say it couldn't check"
 
-mutate "${GATEWAY_INDEX}" 'readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: info.providerId });' 'readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: name.replace(/\..*$/, "") });'
+mutate "${GATEWAY_INDEX}" 'readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: info.providerId }, { address: enterpriseAddress, requireBound: false });' 'readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: name.replace(/\..*$/, "") }, { address: enterpriseAddress, requireBound: false });'
 run_mutant E1 "registration: enterprise-openai with its key from enterprise-azure.secret \(models\) was not refused with 422"
 
-mutate "${GATEWAY_INDEX}" 'readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId });' 'readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: secret.replace(/^provider-|\.key$/g, "") });'
+mutate "${GATEWAY_INDEX}" 'readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });' 'readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: secret.replace(/^provider-|\.key$/g, "") }, { address: providerSendAddress(agentDir, providerId), requireBound: false });'
 run_mutant H1 "hosted: anthropic with provider-openai.key was not refused with 422 and the rule"
 
-mutate "${GATEWAY_INDEX}" 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId });' 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "provider", id: "openai" });'
+mutate "${GATEWAY_INDEX}" 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });' 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "provider", id: "openai" }, { address: address.toString(), requireBound: false });'
 run_mutant M1 "MCP: server other with provider-openai.key was not refused with 422, the rule and the fix"
 
 mutate "${GATEWAY_INDEX}" '        if (webSecret && ownerRefusal) {' '        if (webSecret && ownerRefusal && webSecret === "-") {'
@@ -173,6 +173,49 @@ mutate "${GATEWAY_INDEX}" '        assertSecretRecordsWritable(paths.dataDir);
       }
       mkdirSync(secretsDir'
 run_mutant B1 "unreadable records \\(unparseable\\): a store was not refused with 409"
+
+mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: url, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, storedSecretOwner(paths.dataDir, name) ?? { kind: "mcp", id: serverId }, { address: url, requireBound: true });'
+run_mutant RA "MCP call: hand's reader returned another owner's secret"
+
+mutate "${DOCTOR}" '      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.' '      if (refusal && server.id === "-") check(checks, "fail", lineId(`mcp.secretOwner.'
+run_mutant RB "doctor: no mcp.secretOwner.hand line"
+
+mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, storedSecretOwner(paths.dataDir, name) ?? { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });'
+run_mutant RC "web search: the reader returned another owner's secret"
+
+mutate "${CORE_OWNERS}" '  if (!bound && !options.requireBound) return undefined;' '  if (!options.requireBound) return undefined;'
+run_mutant BR "bind: local-openai re-pointed to another address was not refused with the rule and the fix"
+
+mutate "${CORE_PROBE}" '    const copy = crossOwnerSecretCopy(dataDir, user, value, [], { address: params.baseUrl, allowUnbound: true });' '    const copy = crossOwnerSecretCopy(dataDir, user, value, []);'
+run_mutant BP "bind: probe: local-openai's own key at another address: the listing sent Authorization"
+
+mutate "${GATEWAY_POLICY}" '  if (entry) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(entry)), user, entry.copy);' '  if (entry && !entry.copy.addressMismatch) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(entry)), user, entry.copy);'
+run_mutant BT "bind: \[a stored env value bound to another address\] enterprise-bedrock: Test: it was not refused"
+
+mutate "${GATEWAY_POLICY}" ', hostCredentialFiles(config, configPath), { address: providerSendAddress(agentDir, providerId) });' ', hostCredentialFiles(config, configPath));'
+run_mutant BS "bind: sink: local-openai's own literal at another address: the resolver resolved it"
+
+mutate "${EMBEDDING}" '  if (copy) return crossOwnerCopyMessage(' '  if (copy && !copy.copy.addressMismatch) return crossOwnerCopyMessage('
+run_mutant BE "bind: enterprise-openai: embedding: the endpoint was asked at another address"
+
+mutate "${DOCTOR}" '    for (const entry of found.entries) {' '    for (const entry of found.entries.filter((item) => !item.copy.addressMismatch)) {'
+run_mutant BD "bind: \[a key bound to another address\] local-openai: doctor: no line names the entry"
+
+mutate "${CORE_OWNERS}" '    if (binding.allowUnbound && owned.some((name) => !read.records.get(name)?.address)) return undefined;' '    if (owned.some((name) => !read.records.get(name)?.address)) return undefined;'
+run_mutant BU "bind: \[a key stored after the upgrade and never registered\] ollama-cloud: Test: it was not refused"
+
+mutate "${GATEWAY_INDEX}" 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });' 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId });'
+mutate "${GATEWAY_INDEX}" '          const bindRefusal = typeof body.secret === "string" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;' '          const bindRefusal = typeof body.secret === "string" && serverId === "-" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;'
+run_mutant BMS "bind: MCP server docs re-pointed to another address was not refused with 422"
+
+mutate "${GATEWAY_INDEX}" 'readProviderSecret(server.secret, loaded.config, configPath, paths, { kind: "mcp", id: server.id }, { address: server.url, requireBound: true });' 'readProviderSecret(server.secret, loaded.config, configPath, paths, { kind: "mcp", id: server.id });'
+run_mutant BMD "bind: discover: MCP server docs at another address was asked"
+
+mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: url, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId });'
+run_mutant BMC "bind: MCP call: docs's token read for another address"
+
+mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" });'
+run_mutant BW "bind: web search: the key was read although it was entered for another address"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

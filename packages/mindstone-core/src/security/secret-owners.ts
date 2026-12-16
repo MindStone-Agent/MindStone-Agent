@@ -19,7 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ENTERPRISE_KINDS } from "../provider/enterprise.js";
 import { credentialCandidates, literalProviderValues, type LiteralProviderValue } from "../provider/key-sources.js";
-import { LOCAL_PROVIDER_PRESETS, isLocalProviderId, providerKeyEnvNames, providerKeyFix } from "../provider/local-models.js";
+import { LOCAL_PROVIDER_PRESETS, isLocalProviderId, providerKeyEnvNames, providerKeyFix, readIsolatedModelsConfig } from "../provider/local-models.js";
 
 /** Who owns, or uses, a stored secret. Enterprise endpoints are providers (`enterprise-azure`, ...). */
 export type SecretOwner =
@@ -29,7 +29,16 @@ export type SecretOwner =
   | { kind: "connector"; id: string };
 
 /** The rule, in the words every refusal and doctor line uses. */
-export const STORED_SECRET_OWNER_RULE = "a stored secret is used only by what stored it (the stored secret ownership rule)";
+export const STORED_SECRET_OWNER_RULE = "a stored secret is used only by what stored it, and sent only to the address it was entered for (the stored secret ownership rule)";
+
+/** The longest part of a message that comes from a setting or a file (a name, a field, an address): longer is cut, so the fix always fits. */
+const MAX_SHOWN = 120;
+
+/** A name, field or address in a message: printable, and at most MAX_SHOWN characters (cut at the end, marked). */
+export function shownInMessage(text: string, max = MAX_SHOWN): string {
+  const printable = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ");
+  return printable.length > max ? `${printable.slice(0, max)}...` : printable;
+}
 
 const OWNER_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -110,7 +119,71 @@ export function ownSecretName(user: SecretOwner): string {
 /** What to do instead: a pinned provider registers again (providerKeyFix); anything else enters its key in its own setting. */
 export function secretOwnerFix(user: SecretOwner): string {
   if (user.kind === "provider" && (isLocalProviderId(user.id) || providerKeyEnvNames(user.id) !== undefined)) return providerKeyFix(user.id);
-  return `enter the key in ${describeSecretOwner(user)}'s own setting, which stores it as ${ownSecretName(user)}`;
+  const own = ownSecretName(user);
+  if (user.kind === "web-search") return `enter the Brave key again in the Console's settings (Web search and pages), which stores it as ${own}, or store it with POST /admin/secrets/${own}`;
+  if (user.kind === "mcp") return `enter the token again for ${user.id} on the Console's MCP servers page, which stores it as ${own} and saves the server again, or store it with POST /admin/secrets/${own} and save the server with POST /admin/mcp/servers/${user.id}`;
+  if (user.kind === "connector") return `enter the token again in ${user.id}'s card in the Console, which stores it as ${own}`;
+  const kind = Object.values(ENTERPRISE_KINDS).find((info) => info.providerId === user.id)?.kind;
+  if (kind) return `enter the key again in the Enterprise endpoints form on the Console's Model providers page, which stores it as ${own} and registers ${user.id} again, or store it with POST /admin/secrets/${own} and call POST /admin/providers/enterprise/${kind}`;
+  return `enter the key again under Hosted providers (API key) on the Console's Model providers page, which stores it as ${own} and sets it for ${user.id}, or store it with POST /admin/secrets/${own} and call POST /admin/auth/${user.id}`;
+}
+
+// ---------------------------------------------------------------- addresses
+
+/** Brave Search's address: the web search key is sent only there (web-tools.ts). */
+export const WEB_SEARCH_KEY_ADDRESS = "https://api.search.brave.com:443";
+
+/**
+ * The address a stored secret is bound to, from a URL: scheme, lower-case host (no trailing dot) and effective port.
+ * A change of path or query on the same origin is the same address. Anything that isn't an http(s) URL is kept as
+ * its lower-cased text (`default:<provider>`: a hosted provider at its built-in address). At most 300 characters.
+ */
+export function normalizeSecretAddress(raw: string): string {
+  const text = raw.trim();
+  try {
+    const url = new URL(text);
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      const host = url.hostname.toLowerCase().replace(/\.$/, "");
+      const port = url.port || (url.protocol === "https:" ? "443" : "80");
+      return `${url.protocol}//${host}:${port}`.slice(0, 300);
+    }
+  } catch {
+    // Not a URL: kept as text.
+  }
+  return text.toLowerCase().slice(0, 300);
+}
+
+/**
+ * Where a provider's requests go, as the provider is written (models.json's baseUrl; for Azure, the stored
+ * AZURE_OPENAI_BASE_URL; Vertex's "{location}" from the stored GOOGLE_CLOUD_LOCATION), normalized. A provider with no
+ * baseUrl is at its built-in address: `default:<provider>`.
+ */
+export function providerAddressFrom(providerId: string, baseUrl: unknown, env: Record<string, unknown> | undefined): string {
+  const azure = env?.AZURE_OPENAI_BASE_URL;
+  if (typeof azure === "string" && azure.trim()) return normalizeSecretAddress(azure);
+  if (typeof baseUrl === "string" && baseUrl.trim()) {
+    if (baseUrl.includes("{location}")) {
+      const location = typeof env?.GOOGLE_CLOUD_LOCATION === "string" ? env.GOOGLE_CLOUD_LOCATION.trim() : "";
+      const host = location && location !== "global" ? `${location}-aiplatform.googleapis.com` : "aiplatform.googleapis.com";
+      return normalizeSecretAddress(`https://${host}`);
+    }
+    return normalizeSecretAddress(baseUrl);
+  }
+  return normalizeSecretAddress(`default:${providerId}`);
+}
+
+/** Where a provider in this Pi agent directory sends its requests now (providerAddressFrom over models.json and auth.json). */
+export function providerSendAddress(agentDir: string, providerId: string): string {
+  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as { baseUrl?: unknown } | undefined;
+  let env: Record<string, unknown> | undefined;
+  try {
+    const path = join(agentDir, "auth.json");
+    const data = existsSync(path) ? (JSON.parse(readFileSync(path, "utf-8")) as Record<string, { env?: Record<string, unknown> }>) : {};
+    env = Object.hasOwn(data, providerId) ? data[providerId]?.env : undefined;
+  } catch {
+    env = undefined;
+  }
+  return providerAddressFrom(providerId, provider?.baseUrl, env);
 }
 
 // ---------------------------------------------------------------- records
@@ -240,6 +313,90 @@ export function recordSecretOwner(dataDir: string, name: string, owner: SecretOw
   });
 }
 
+/**
+ * Bind a stored secret to the address it is sent to (`by`: a registration, or the upgrade step). An unbound secret
+ * is bound; one bound to the same address is left as it is; one bound elsewhere throws (callers check first, with
+ * storedSecretAddressRefusal). The owner its name gives is recorded with it when none is. Throws
+ * SecretRecordsUnreadableError when the records can't be read.
+ */
+export function bindSecretAddress(dataDir: string, name: string, address: string, by: "registration" | "upgrade"): void {
+  const normalized = normalizeSecretAddress(address);
+  writeSecretRecords(dataDir, (owners) => {
+    const current = owners[name] ?? {};
+    if (current.address && current.address !== normalized) throw new Error(`the stored secret ${name} is bound to another address`);
+    if (current.address === normalized) return;
+    const derived = secretOwnerFromName(name);
+    owners[name] = { ...current, ...(current.owner || !derived ? {} : { owner: secretOwnerText(derived) }), address: normalized, boundAt: new Date().toISOString(), boundBy: by };
+  });
+}
+
+/**
+ * Why `user` may not send the stored secret `name` to `address`, or undefined: it is bound to another address, or
+ * (with `requireBound`, at a use rather than a registration) to none yet. Names and addresses, never a value.
+ */
+export function storedSecretAddressRefusal(dataDir: string, name: string, user: SecretOwner, address: string, options: { requireBound: boolean; records?: Map<string, SecretRecord> }): string | undefined {
+  const bound = (options.records ?? readSecretRecords(dataDir).records).get(name)?.address;
+  const target = normalizeSecretAddress(address);
+  if (bound === target) return undefined;
+  if (!bound && !options.requireBound) return undefined;
+  const where = bound ? `was entered for ${shownInMessage(bound)}` : "isn't bound to an address yet";
+  return `the stored secret ${shownInMessage(name, 64)} ${where}, so ${describeSecretOwner(user)} can't send it to ${shownInMessage(target)}: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
+}
+
+/** The marker the one-time upgrade step writes when it has bound the secrets in use (bindStoredSecretsAtUpgrade). */
+export function secretBindingsMigratedPath(dataDir: string): string {
+  return join(dataDir, "admin", "secret-bindings-migrated");
+}
+
+/**
+ * The one-time upgrade step: each stored secret in use when the stored secret ownership rule arrives, and not yet
+ * bound, is bound to the address it is sent to then (a provider's key, header or stored env value, by value; an MCP
+ * server's token and the web search key, by name), with `boundBy: "upgrade"`, which the doctor names. Only its
+ * owner's use binds it. Runs once: a marker file records that it ran, and later secrets are bound only by their
+ * registration. The caller holds the admin write lock. Returns what it bound (names and addresses).
+ */
+export function bindStoredSecretsAtUpgrade(options: {
+  dataDir: string;
+  agentDirs: string[];
+  mcpServers: Array<{ id: string; url: string; secret?: string }>;
+  webSearchSecret?: string;
+  skip?: readonly string[];
+}): Array<{ name: string; address: string }> {
+  const marker = secretBindingsMigratedPath(options.dataDir);
+  if (existsSync(marker)) return [];
+  const bound: Array<{ name: string; address: string }> = [];
+  const read = readSecretRecords(options.dataDir);
+  if (read.error) return bound;
+  const bind = (name: string, address: string) => {
+    if (read.records.get(name)?.address || bound.some((entry) => entry.name === name)) return;
+    bindSecretAddress(options.dataDir, name, address, "upgrade");
+    bound.push({ name, address: normalizeSecretAddress(address) });
+  };
+  const index = storedSecretValueIndex(options.dataDir, options.skip ?? []);
+  if (index.error) return bound;
+  for (const { text, dir, providerId } of literalProviderValues(options.agentDirs).values) {
+    const user: SecretOwner = { kind: "provider", id: providerId };
+    const holders = new Set<string>();
+    for (const part of credentialCandidates(text)) for (const name of index.names.get(part) ?? []) holders.add(name);
+    const owned = [...holders].filter((name) => sameSecretOwner(storedSecretOwner(options.dataDir, name, ownersOf(read.records)), user)).sort();
+    if (owned.some((name) => read.records.get(name)?.address)) continue;
+    for (const name of owned) bind(name, providerSendAddress(dir, providerId));
+  }
+  for (const server of options.mcpServers) {
+    if (server.secret && sameSecretOwner(storedSecretOwner(options.dataDir, server.secret, ownersOf(read.records)), { kind: "mcp", id: server.id })) bind(server.secret, server.url);
+  }
+  if (options.webSearchSecret && sameSecretOwner(storedSecretOwner(options.dataDir, options.webSearchSecret, ownersOf(read.records)), { kind: "web-search" })) bind(options.webSearchSecret, WEB_SEARCH_KEY_ADDRESS);
+  mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+  writeFileSync(marker, `${new Date().toISOString()}\n`, { mode: 0o600 });
+  return bound;
+}
+
+function ownersOf(records: Map<string, SecretRecord>): Map<string, SecretOwner> {
+  const owners = new Map<string, SecretOwner>();
+  for (const [name, record] of records) if (record.owner) owners.set(name, record.owner);
+  return owners;
+}
+
 /** A secret's owner: the recorded one, else the one its name gives, else undefined. */
 export function storedSecretOwner(dataDir: string, name: string, records?: Map<string, SecretOwner>): SecretOwner | undefined {
   const recorded = (records ?? readSecretOwnerRecords(dataDir).records).get(name);
@@ -254,7 +411,7 @@ export function storedSecretUseRefusal(dataDir: string, name: string, user: Secr
   const owner = storedSecretOwner(dataDir, name);
   if (sameSecretOwner(owner, user)) return undefined;
   const whose = owner ? `belongs to ${describeSecretOwner(owner)}` : "has no owner";
-  return `the stored secret ${name} ${whose}, so ${describeSecretOwner(user)} can't use it: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
+  return `the stored secret ${shownInMessage(name, 64)} ${whose}, so ${describeSecretOwner(user)} can't use it: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
 }
 
 /**
@@ -376,33 +533,59 @@ export function storedSecretValueIndex(dataDir: string, skip: readonly string[] 
   return index;
 }
 
-/** A stored secret a value is a copy of, which its user doesn't own: the secret's name and owner, never the value. */
-export type CrossOwnerCopy = { name: string; owner?: SecretOwner };
+/**
+ * A stored secret a value is a copy of, which its user doesn't own (or owns, but bound to another address, or to none
+ * yet: `boundTo`): the secret's name and owner, never the value.
+ */
+export type CrossOwnerCopy = { name: string; owner?: SecretOwner; addressMismatch?: { boundTo?: string; sentTo: string } };
 
 /**
  * The stored secret `value` is a copy of (the whole value, or a word of it of 8 or more characters), which `user`
  * doesn't own, or undefined: no stored secret holds it, or one `user` owns does. `{ error }` when the stored
  * secrets can't be read, so the value can't be checked.
  */
-export function crossOwnerSecretCopy(dataDir: string, user: SecretOwner, value: string, skip: readonly string[] = []): CrossOwnerCopy | { error: string } | undefined {
+export function crossOwnerSecretCopy(
+  dataDir: string,
+  user: SecretOwner,
+  value: string,
+  skip: readonly string[] = [],
+  binding?: { address: string; allowUnbound?: boolean },
+): CrossOwnerCopy | { error: string } | undefined {
   if (NOT_A_COPY.has(value.trim())) return undefined;
   const index = storedSecretValueIndex(dataDir, skip);
   if (index.error) return { error: index.error };
   const holders = new Set<string>();
   for (const part of credentialCandidates(value)) for (const name of index.names.get(part) ?? []) holders.add(name);
   if (holders.size === 0) return undefined;
-  const { records } = readSecretOwnerRecords(dataDir);
+  const read = readSecretRecords(dataDir);
+  if (read.error) return { error: read.error };
+  const owners = ownersOf(read.records);
   const sorted = [...holders].sort();
-  if (sorted.some((name) => sameSecretOwner(storedSecretOwner(dataDir, name, records), user))) return undefined;
-  const owner = storedSecretOwner(dataDir, sorted[0]!, records);
+  const owned = sorted.filter((name) => sameSecretOwner(storedSecretOwner(dataDir, name, owners), user));
+  if (owned.length) {
+    // The provider owns a copy: it is sent only to the address that copy was entered for.
+    if (!binding) return undefined;
+    const target = normalizeSecretAddress(binding.address);
+    if (owned.some((name) => read.records.get(name)?.address === target)) return undefined;
+    if (binding.allowUnbound && owned.some((name) => !read.records.get(name)?.address)) return undefined;
+    const boundTo = owned.map((name) => read.records.get(name)?.address).find((address) => address);
+    return { name: owned[0]!, owner: user, addressMismatch: { ...(boundTo ? { boundTo } : {}), sentTo: target } };
+  }
+  const owner = storedSecretOwner(dataDir, sorted[0]!, owners);
   return { name: sorted[0]!, ...(owner ? { owner } : {}) };
 }
 
 /** The refusal for a value that is another owner's stored secret: the field, the secret's name and owner, the rule and the fix. Never the value. */
 export function crossOwnerCopyMessage(description: string, user: SecretOwner, copy: CrossOwnerCopy | { error: string }): string {
-  if ("error" in copy) return `${description} isn't used: ${copy.error}, so the stored secret ownership rule can't be checked. Fix: make the stored secrets readable by the gateway, or remove the one that can't be read`;
+  const field = shownInMessage(description, 200);
+  if ("error" in copy) return `${field} isn't used: ${copy.error}, so the stored secret ownership rule can't be checked. Fix: make the stored secrets and their records readable by the gateway, or remove what can't be read`;
+  const name = shownInMessage(copy.name, 64);
+  if (copy.addressMismatch) {
+    const where = copy.addressMismatch.boundTo ? `was entered for ${shownInMessage(copy.addressMismatch.boundTo)}` : "isn't bound to an address yet";
+    return `${field} holds the stored secret ${name}, which ${where}, so it isn't sent to ${shownInMessage(copy.addressMismatch.sentTo)}: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
+  }
   const whose = copy.owner ? `belongs to ${describeSecretOwner(copy.owner)}` : "has no owner";
-  return `${description} holds a copy of the stored secret ${copy.name}, which ${whose}, so it isn't used: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
+  return `${field} holds a copy of the stored secret ${name}, which ${whose}, so it isn't used: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
 }
 
 /** A provider value that is another owner's stored secret: where it is and which secret (by name). */
@@ -430,7 +613,7 @@ export function findCrossOwnerSecretCopies(
       if (!NOT_A_COPY.has(text)) unchecked.push(where);
       continue;
     }
-    const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? []);
+    const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? [], { address: providerSendAddress(where.dir, where.providerId) });
     if (!copy) continue;
     if ("error" in copy) {
       unchecked.push(where);

@@ -656,7 +656,8 @@ export async function probeProviderModels(params: {
     ...Object.entries(params.headers ?? {}).map(([name, value]) => [`provider "${params.providerId}" header "${name}"`, value] as [string, string]),
   ];
   for (const [description, value] of sent) {
-    const copy = crossOwnerSecretCopy(dataDir, user, value);
+    // At registration: a copy the provider owns goes only to the address it was entered for, or binds to this one.
+    const copy = crossOwnerSecretCopy(dataDir, user, value, [], { address: params.baseUrl, allowUnbound: true });
     if (copy) return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: crossOwnerCopyMessage(description, user, copy), refused: true };
   }
   return probeOpenAiCompatibleModels({

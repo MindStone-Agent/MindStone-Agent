@@ -261,7 +261,7 @@ mutate "${GATEWAY_CREDENTIALS}" '  return gatewayCredentialFiles(config, configP
 run_mutant M37 "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId });
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
@@ -284,7 +284,7 @@ mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.
 run_mutant M38 "the API key route accepted a stored secret holding a gateway credential"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId });
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId }, { address: parsed.baseUrl, requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;

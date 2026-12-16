@@ -171,7 +171,10 @@ expect "$(del /admin/providers/enterprise-vertex)" 200 "removing Vertex"
 secret sub.secret 'SUB-KEY-6610' provider:enterprise-openai
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"https://llm.example.com/v1","secret":"az-openai.secret","models":["corp-large"],"headers":{"X-Team":"$USER","Ocp-Apim-Subscription-Key":{"secret":"sub.secret"}}}')" 200 "registering an enterprise gateway with headers"
 [[ "$(jsonv "${MODELS_JSON}" 'j.providers["enterprise-openai"].headers["X-Team"]+" "+j.providers["enterprise-openai"].headers["Ocp-Apim-Subscription-Key"]')" == '$$USER SUB-KEY-6610' ]] || { echo "headers must be stored literal: $(cat "${MODELS_JSON}")" >&2; exit 1; }
-# Re-registering replaces: nothing from before follows the provider to a new address.
+# Re-registering replaces: nothing from before follows the provider to a new address. Its key is sent only to the
+# address it was entered for (the stored secret ownership rule): elsewhere it is refused until the key is entered again.
+expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"https://other.example.com/v1","secret":"az-openai.secret","models":["other"]}')" 422 "re-registering the gateway elsewhere with a key entered for the old address"
+secret az-openai.secret 'AZ-KEY-6610' provider:enterprise-openai
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"https://other.example.com/v1","secret":"az-openai.secret","models":["other"]}')" 200 "re-registering the gateway elsewhere"
 [[ "$(jsonv "${MODELS_JSON}" 'JSON.stringify([j.providers["enterprise-openai"].headers ?? null, j.providers["enterprise-openai"].models.map(m=>m.id)])')" == '[null,["other"]]' ]] || { echo "old headers or models followed the provider: $(cat "${MODELS_JSON}")" >&2; exit 1; }
 # Listing: the kinds, and the registered providers without key material.
@@ -273,17 +276,25 @@ export AWS_ENDPOINT_URL_BEDROCK_RUNTIME="http://127.0.0.1:${OTHER_PORT}"
 export EMBEDDER_BASE_URL="http://127.0.0.1:9/not-used" EMBEDDER_API_KEY="ENV-EMBED-KEY"
 start_gateway
 grant
+# Another region is another address: the key is entered again for it (the stored secret ownership rule).
+secret bedrock.secret 'BEDROCK-KEY-6610' provider:enterprise-bedrock
 expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"bearerTokenSecret":"bedrock.secret"}')" 200 "a Bedrock API key while the host sets one"
 # A region with no address (zz-smoke-1): Bedrock's own address doesn't resolve, so nothing is sent to AWS.
+# Another region is another address: the key is entered again for it (the stored secret ownership rule).
+secret bedrock.secret 'BEDROCK-KEY-6610' provider:enterprise-bedrock
 expect "$(post /admin/providers/enterprise/bedrock '{"region":"zz-smoke-1","models":["m"],"bearerTokenSecret":"bedrock.secret"}')" 200 "registering Bedrock in a region with no address"
 expect "$(post /admin/providers/enterprise-bedrock/test '{}')" 200 "testing Bedrock at its regional address"
 grep -q 'BEDROCK-KEY-6610' "${OTHER_LOG}" && { echo "a host AWS endpoint setting received the Bedrock key: $(cat "${OTHER_LOG}")" >&2; exit 1; }
 # A Bedrock request carries the admin's key, not the host's AWS_BEARER_TOKEN_BEDROCK (sent to the stub in place of AWS).
 node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); c.providers["enterprise-bedrock"].baseUrl=process.argv[2]; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${MODELS_JSON}" "${STUB}"
+# The stub is another address than AWS's, and its key is sent only where it was entered for: the host's own edit moves
+# that record too (a host-only file), so the test still sends the registered key.
+node -e 'const f=process.argv[1]; const fs=require("fs"); const r=JSON.parse(fs.readFileSync(f,"utf8")); r.owners["bedrock.secret"].address=`http://127.0.0.1:${process.argv[2]}`; fs.writeFileSync(f, JSON.stringify(r))' "${TEMP_RUNTIME}/mindstone/admin/secret-owners.json" "${STUB_PORT}"
 expect "$(post /admin/providers/enterprise-bedrock/test '{}')" 200 "testing Bedrock against the stub"
 grep -q '"url":"/model/m/converse-stream","auth":"Bearer BEDROCK-KEY-6610"' "${STUB_LOG}" || { echo "Bedrock should send the registered API key: $(grep converse "${STUB_LOG}")" >&2; exit 1; }
 grep -q 'HOST-BEDROCK-6610' "${STUB_LOG}" && { echo "the host's Bedrock API key was sent" >&2; exit 1; }
 expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"http://10.1.2.3/openai/v1","models":["gpt-4o"],"secret":"az.secret"}')" 400 "plain http to a private host, even with the switch"
+secret az.secret 'AZ-KEY-6610' provider:enterprise-azure
 expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"https://10.1.2.3/openai/v1","models":["gpt-4o"],"secret":"az.secret"}')" 200 "https to a private host with the switch"
 secret az.secret 'AZ-KEY-6610' provider:enterprise-azure; secret az-openai.secret 'AZ-KEY-6610' provider:enterprise-openai
 expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"'"${STUB}"'/openai/v1","models":["gpt-4o"],"secret":"az.secret"}')" 200 "registering Azure at the stub"
@@ -296,6 +307,7 @@ node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.
 before="$(grep -c '/openai/v1/responses' "${STUB_LOG}")"
 expect "$(post /admin/providers/enterprise-azure/test '{}')" 200 "testing Azure with models.json pointing elsewhere"
 [[ "$(jsonv "${BODY}" 'j.ok')" == "true" && "$(grep -c '/openai/v1/responses' "${STUB_LOG}")" -gt "${before}" ]] || { echo "Azure should use the endpoint in its auth.json settings: $(cat "${BODY}")" >&2; exit 1; }
+secret sub.secret 'SUB-KEY-6610' provider:enterprise-openai
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/v1","secret":"az-openai.secret","headers":{"Ocp-Apim-Subscription-Key":{"secret":"sub.secret"}}}')" 200 "registering a gateway by listing its models"
 [[ "$(jsonv "${BODY}" 'j.models.join(",")')" == "enterprise-openai/corp-large" ]] || { echo "listed models: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"url":"/v1/models","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB-KEY-6610"' "${STUB_LOG}" || { echo "the listing should send the key and headers: $(cat "${STUB_LOG}")" >&2; exit 1; }
@@ -386,6 +398,8 @@ require("http").createServer((req, res) => { res.writeHead(307, { location: `htt
 redir_pid=$!
 sleep 0.5
 REDIR="http://127.0.0.1:${REDIR_PORT}"
+# Another address (the redirecting listener): the keys are entered again for it (the stored secret ownership rule).
+secret az-openai.secret 'AZ-KEY-6610' provider:enterprise-openai; secret sub.secret 'SUB-KEY-6610' provider:enterprise-openai
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${REDIR}"'/v1","secret":"az-openai.secret","headers":{"Ocp-Apim-Subscription-Key":{"secret":"sub.secret"}}}')" 422 "a first registration whose listing redirects"
 [[ ! -s "${OTHER_LOG}" ]] || { echo "a model listing followed a redirect with the key: $(cat "${OTHER_LOG}")" >&2; exit 1; }
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${REDIR}"'/v1","secret":"az-openai.secret","models":["corp-large"],"headers":{"Ocp-Apim-Subscription-Key":{"secret":"sub.secret"}}}')" 200 "registering a gateway that redirects, with its models"

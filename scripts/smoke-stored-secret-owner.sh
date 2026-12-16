@@ -121,6 +121,7 @@ export SECRETS_JSON='{
   "enterprise-openai.header-x-extra": "sso-value-own-ent-header-2205",
   "provider-anthropic.key": "sso-value-own-anthropic-2206",
   "ollama-cloud.key": "sso-value-own-ollama-cloud-2207",
+  "enterprise-bedrock.bearerTokenSecret": "sso-value-own-bedrock-2208",
   "unreadable.secret": "sso-value-unreadable-3301"
 }'
 # Stored through the API, with the owner given: none for foo.secret; rec.secret to MCP server docs; own.secret to lmstudio.
@@ -547,9 +548,12 @@ cp "${TEMP_RUNTIME}/owners.keep" "${TEMP_RUNTIME}/mindstone/admin/secret-owners.
 write_providers "${PHASE_A}"
 start_gateway
 node --input-type=module <<'JS' || fail "re-entry (see above)"
-const { call, turn, at, secrets, fail, done, stubLines } = await import(process.env.LIB);
+const { call, turn, at, stub, secrets, fail, done, stubLines } = await import(process.env.LIB);
 const stored = await call("POST", "/admin/secrets/local-openai.key", { value: secrets["provider-openai.key"] });
 if (stored.status !== 200) fail(`re-entry: storing local-openai.key: ${stored.status}`);
+// A key entered again is bound afresh by its registration: register the provider again with it.
+const registered = await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${stub}/a-lo/v1`, models: ["m1"] });
+if (registered.status !== 200) fail(`re-entry: registering local-openai again: ${registered.status} ${registered.text.slice(0, 200)}`);
 const from = stubLines().length;
 const test = await call("POST", "/admin/providers/local-openai/test", { model: "m1" });
 if (test.json?.ok !== true) fail(`re-entry: local-openai's Test failed after its own copy was stored: ${test.text.slice(0, 300)}`);
@@ -559,6 +563,230 @@ const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 if (doctor.some((check) => check.id.startsWith("provider.secretOwner.local-openai"))) fail("re-entry: the doctor still names local-openai");
 await call("POST", "/admin/secrets/local-openai.key", { value: secrets["local-openai.key"] });
 done("a key entered again under the provider's own name is used, and the doctor is clear of it");
+JS
+
+# 10. Address binding: a stored secret is sent only to the address it was entered for (scheme, host and port; a
+#     change of path is the same address). The stub answers at a second address too, localhost, so a re-pointed
+#     setting can be told from its own. Each use point: registration and edit (local, enterprise, MCP, with
+#     delete-and-re-add and a rename), the listing, the Test and a chat turn (and the check before each call), the
+#     request path, memory embedding, an MCP server's discover and call, the web search key, the doctor; writers that
+#     skip the registration check (a hand-edited models.json, MCP list or record); and the upgrade step.
+export ALT="http://localhost:${STUB_PORT}"
+write_providers '{}'
+start_gateway
+node --input-type=module <<'JS' || fail "binding: registration (see above)"
+const { call, stub, at, secrets, fixFor, RULE, fail, done } = await import(process.env.LIB);
+const alt = process.env.ALT;
+const refused = (label, answer, user, name) => {
+  if (answer.status !== 422) { fail(`bind: ${label} was not refused with 422: ${answer.status} ${answer.text.slice(0, 200)}`); return; }
+  if (!answer.text.includes(RULE) || !answer.json?.error?.includes(`Fix: ${fixFor(user)}`) || !answer.text.includes(name)) fail(`bind: ${label} was not refused with the rule and the fix: ${answer.text.slice(0, 300)}`);
+};
+// Bound first, by their registrations at the smoke's own address.
+for (const [route, body] of [
+  ["/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${stub}/b-lo/v1`, models: ["m1"] }],
+  ["/admin/providers/enterprise/enterprise-openai", { secret: "enterprise-openai.secret", baseUrl: `${stub}/b-ent/v1`, models: ["m1"] }],
+  ["/admin/providers/enterprise/bedrock", { region: "us-east-1", models: ["m1"], bearerTokenSecret: "enterprise-bedrock.bearerTokenSecret" }],
+  ["/admin/mcp/servers/docs", { url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token" }],
+]) {
+  const answer = await call("POST", route, body);
+  if (answer.status !== 200) fail(`bind: registering at its own address (${route}) failed: ${answer.status} ${answer.text.slice(0, 200)}`);
+}
+// A new path on the same address is the same address.
+const samePath = await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${stub}/b-lo-2/v1`, models: ["m1"] });
+if (samePath.status !== 200) fail(`bind: local-openai at a new path on the same address was refused: ${samePath.status} ${samePath.text.slice(0, 200)}`);
+// Edits to another address.
+refused("local-openai re-pointed to another address", await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${alt}/rb-lo/v1`, models: ["m1"] }), { kind: "provider", id: "local-openai" }, "local-openai.key");
+refused("local-openai re-pointed to another address, listed", await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${alt}/rb-lo/v1` }), { kind: "provider", id: "local-openai" }, "local-openai.key");
+refused("enterprise-openai re-pointed to another address", await call("POST", "/admin/providers/enterprise/enterprise-openai", { secret: "enterprise-openai.secret", baseUrl: `${alt}/rb-ent/v1` }), { kind: "provider", id: "enterprise-openai" }, "enterprise-openai.secret");
+refused("MCP server docs re-pointed to another address", await call("POST", "/admin/mcp/servers/docs", { url: `${alt}/rb-mcp/mcp`, secret: "mcp-docs.token" }), { kind: "mcp", id: "docs" }, "mcp-docs.token");
+// Delete and re-add under the same id.
+const removedEnt = await call("DELETE", "/admin/providers/enterprise-openai");
+if (removedEnt.status !== 200) fail(`bind: removing enterprise-openai failed: ${removedEnt.status}`);
+refused("enterprise-openai removed and added again at another address", await call("POST", "/admin/providers/enterprise/enterprise-openai", { secret: "enterprise-openai.secret", baseUrl: `${alt}/rb-ent-2/v1`, models: ["m1"] }), { kind: "provider", id: "enterprise-openai" }, "enterprise-openai.secret");
+const removedMcp = await call("DELETE", "/admin/mcp/servers/docs");
+if (removedMcp.status !== 200) fail(`bind: removing MCP server docs failed: ${removedMcp.status}`);
+refused("MCP server docs removed and added again at another address", await call("POST", "/admin/mcp/servers/docs", { url: `${alt}/rb-mcp-2/mcp`, secret: "mcp-docs.token" }), { kind: "mcp", id: "docs" }, "mcp-docs.token");
+// A rename: another id naming the token is another owner.
+const renamed = await call("POST", "/admin/mcp/servers/docs2", { url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token" });
+if (renamed.status !== 422 || !renamed.text.includes(RULE)) fail(`bind: MCP server docs2 (a rename) naming mcp-docs.token was not refused: ${renamed.status}`);
+for (const prefix of ["rb-lo", "rb-ent", "rb-ent-2", "rb-mcp", "rb-mcp-2"]) if (at(prefix).length) fail(`bind: ${prefix}: the other address was asked`);
+// Back at their own addresses, for the checks below.
+for (const [route, body] of [
+  ["/admin/providers/enterprise/enterprise-openai", { secret: "enterprise-openai.secret", baseUrl: `${stub}/b-ent/v1`, models: ["m1"] }],
+  ["/admin/mcp/servers/docs", { url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token" }],
+]) {
+  const answer = await call("POST", route, body);
+  if (answer.status !== 200) fail(`bind: registering again at its own address (${route}) failed: ${answer.status} ${answer.text.slice(0, 200)}`);
+}
+done("registration and edit to another address are refused with the rule and the fix, after a delete and re-add too; a new path on the same address is taken");
+JS
+
+# Writers that skip the registration check: models.json and auth.json edited on the host to send bound secrets to
+# another address (and a secret stored but never registered), the MCP list edited the same way.
+export STUB_BASE="http://127.0.0.1:${STUB_PORT}"
+ALT_PHASE="$(node -e '
+const s = JSON.parse(process.env.SECRETS_JSON);
+const alt = process.env.ALT;
+process.stdout.write(JSON.stringify({ alt, providers: {
+  "local-openai": { baseUrl: `${alt}/h-lo/v1`, apiKey: s["local-openai.key"], case: "a key bound to another address", path: "h-lo", secret: "local-openai.key", field: "API key" },
+  "enterprise-openai": { baseUrl: `${alt}/h-ent/v1`, apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-openai.header-x-extra"] }, auth: { key: s["enterprise-openai.secret"] }, case: "an endpoint and header bound to another address", path: "h-ent", secret: "enterprise-openai", field: "" },
+  "enterprise-bedrock": { baseUrl: `${alt}/h-bed/v1`, apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["enterprise-bedrock.bearerTokenSecret"] } }, case: "a stored env value bound to another address", path: "h-bed", secret: "enterprise-bedrock.bearerTokenSecret", field: "stored env", available: false },
+  "ollama-cloud": { baseUrl: `${process.env.STUB_BASE}/h-oc/v1`, apiKey: s["ollama-cloud.key"], case: "a key stored after the upgrade and never registered", path: "h-oc", secret: "ollama-cloud.key", field: "API key" },
+} }));')"
+export ALT_PHASE
+node --input-type=module <<'JS'
+import fs from "node:fs";
+const dir = process.env.PI_CODING_AGENT_DIR;
+const phase = JSON.parse(process.env.ALT_PHASE);
+const providers = { "p-ok": { baseUrl: `http://127.0.0.1:${process.env.STUB_PORT}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
+const auth = {};
+for (const [id, entry] of Object.entries(phase.providers)) {
+  providers[id] = { baseUrl: entry.baseUrl, api: "openai-completions", models: [{ id: "m1" }], apiKey: entry.apiKey, ...(entry.headers ? { headers: entry.headers } : {}) };
+  if (entry.auth) auth[id] = { type: "api_key", ...entry.auth };
+}
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers }, null, 2) + "\n", { mode: 0o600 });
+fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(auth, null, 2) + "\n", { mode: 0o600 });
+JS
+start_gateway
+node --input-type=module <<'JS' || fail "binding: writers that skip registration (see above)"
+import fs from "node:fs";
+import path from "node:path";
+const { call, turn, at, holdsValue, unescape, fixFor, RULE, core, fail, done } = await import(process.env.LIB);
+const phase = JSON.parse(process.env.ALT_PHASE);
+const models = (await call("GET", "/admin/models")).json ?? {};
+for (const [id, entry] of Object.entries(phase.providers)) {
+  const label = `[${entry.case}] ${id}`;
+  const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
+  const listed = (models.providers ?? []).find((provider) => provider.id === id);
+  if (entry.available !== false && listed && listed.availableModelCount !== 0) fail(`bind: ${label}: sink: the provider is offered as available`);
+  const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
+  if (test.json?.ok !== false) fail(`bind: ${label}: Test: it was not refused: ${test.text.slice(0, 300)}`);
+  else if (!String(test.json.error).includes(RULE) || !String(test.json.error).includes(fix) || !/was entered for|isn't bound to an address yet/.test(String(test.json.error))) fail(`bind: ${label}: Test: the refusal doesn't give the binding, the rule and the fix: ${String(test.json.error).slice(0, 400)}`);
+  const answered = unescape((await turn(id, `bind-${entry.path}`)).text);
+  if (answered.includes("stub reply")) fail(`bind: ${label}: chat turn: it was answered`);
+  if (!answered.includes(RULE) || !answered.includes(fix)) fail(`bind: ${label}: chat turn: the error doesn't give the rule and the fix: ${answered.slice(-300)}`);
+  const bad = at(entry.path).filter((request) => /\/(models|chat\/completions)$/.test(request.path) || request.headers.authorization !== undefined || holdsValue(request));
+  if (bad.length) fail(`bind: ${label}: the other address got ${bad.length} request(s)`);
+}
+// Memory embedding through the endpoint now at another address.
+await call("PATCH", "/admin/config/memory", { embeddingProvider: "enterprise-openai:emb" });
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+if (at("h-ent").length) fail("bind: enterprise-openai: embedding: the endpoint was asked at another address");
+await call("PATCH", "/admin/config/memory", { embeddingProvider: null });
+for (const [id, entry] of Object.entries(phase.providers)) {
+  const line = doctor.find((check) => check.id.startsWith(`provider.secretOwner.${id}`) && check.severity === "fail" && /was entered for|isn't bound to an address yet/.test(check.title));
+  if (!line) fail(`bind: [${entry.case}] ${id}: doctor: no line names the entry: ${JSON.stringify(doctor.filter((check) => check.id.startsWith("provider.secretOwner")).map((check) => check.title.slice(0, 80)))}`);
+}
+done("hand-edited entries at another address are refused at the Test, a chat turn, memory embedding and the doctor; nothing reaches the other address");
+JS
+
+# The request path, the listing, an MCP call and the web search key, in a process of their own.
+NODE_OPTIONS="--import=${NET_GUARD}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS' || fail "binding: in process (see above)"
+import fs from "node:fs";
+import path from "node:path";
+const { secrets, at, stub, RULE, fail, done } = await import(process.env.LIB);
+const root = process.env.MINDSTONE_AGENT_ROOT!;
+const alt = process.env.ALT!;
+const { installProviderKeySourcePolicy } = await import("./packages/mindstone-gateway/src/provider-key-sources.ts");
+await installProviderKeySourcePolicy(root);
+const resolver = await import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
+if (resolver.resolveConfigValue(secrets["local-openai.key"], undefined, { providerId: "local-openai" }) !== undefined) fail("bind: sink: local-openai's own literal at another address: the resolver resolved it");
+const core = await import("./packages/mindstone-core/src/provider/local-models.ts") as Record<string, any>;
+await core.probeProviderModels({ providerId: "local-openai", baseUrl: `${alt}/probe-bind/v1`, key: { secret: secrets["local-openai.key"] }, dataDir: process.env.MINDSTONE_AGENT_DATA_DIR, timeoutMs: 5000 });
+if (at("probe-bind").some((request) => request.headers.authorization !== undefined)) fail("bind: probe: local-openai's own key at another address: the listing sent Authorization");
+const gateway = await import("./packages/mindstone-gateway/src/index.ts") as Record<string, any>;
+const paths = (await import("./packages/mindstone-core/src/index.ts") as Record<string, any>).runtimePathsFromEnv();
+const mcpRead = gateway.mcpTokenReader(paths);
+const ownMcp = mcpRead("mcp-docs.token", "docs", `${stub}/mcp-docs/mcp`);
+if (ownMcp.value !== secrets["mcp-docs.token"]) fail(`MCP call: docs's own token at its own address wasn't read: ${ownMcp.error ?? ""}`);
+const otherOwner = mcpRead("provider-openai.key", "hand", `${stub}/mcp-hand/mcp`);
+if (!("error" in otherOwner) || !otherOwner.error.includes("belongs to provider openai")) fail("MCP call: hand's reader returned another owner's secret");
+const movedMcp = mcpRead("mcp-docs.token", "docs", `${alt}/mcp-docs/mcp`);
+if (!("error" in movedMcp) || !movedMcp.error.includes(RULE)) fail("bind: MCP call: docs's token read for another address");
+const webRead = gateway.webSearchKeyReader(paths);
+const ownWeb = webRead("web-search-brave");
+if (ownWeb.value !== secrets["web-search-brave"]) fail(`web search: its own key wasn't read: ${ownWeb.error ?? ""}`);
+const otherWeb = webRead("provider-openai.key");
+if (!("error" in otherWeb) || !otherWeb.error.includes("belongs to provider openai")) fail("web search: the reader returned another owner's secret");
+// A record edited on the host to bind the web search key elsewhere: the key isn't read.
+const recordsPath = `${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`;
+const original = fs.readFileSync(recordsPath, "utf8");
+const records = JSON.parse(original);
+records.owners["web-search-brave"] = { ...records.owners["web-search-brave"], address: "https://search.other.example:443" };
+fs.writeFileSync(recordsPath, JSON.stringify(records));
+const movedWeb = webRead("web-search-brave");
+fs.writeFileSync(recordsPath, original);
+if (!("error" in movedWeb) || !movedWeb.error.includes("was entered for")) fail("bind: web search: the key was read although it was entered for another address");
+done("the request path, the listing, an MCP call and the web search key each refuse another owner's secret and a secret bound elsewhere");
+TS
+
+# The doctor on hand-edited settings: an MCP server and the web search key naming another owner's secret, and an
+# MCP server moved to another address.
+node --input-type=module <<'JS' || fail "binding: doctor on hand-edited settings (see above)"
+import fs from "node:fs";
+const { call, at, stub, fixFor, RULE, core, fail, done } = await import(process.env.LIB);
+const alt = process.env.ALT;
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+const registryPath = core.mcpRegistryPath({ dataDir });
+const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+const now = new Date().toISOString();
+registry.servers = registry.servers.filter((server) => server.id !== "docs" && server.id !== "hand");
+registry.servers.push({ id: "hand", url: `${stub}/mcp-hand/mcp`, secret: "provider-openai.key", addedAt: now, addedBy: "host", tools: [] });
+registry.servers.push({ id: "docs", url: `${alt}/h-mcp/mcp`, secret: "mcp-docs.token", addedAt: now, addedBy: "host", tools: [] });
+fs.writeFileSync(registryPath, JSON.stringify(registry, null, 2));
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+const keptConfig = JSON.stringify(config, null, 2);
+config.tools = { ...(config.tools ?? {}), web: { search: { provider: "brave", tokenFile: "secrets/provider-openai.key" } } };
+fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const discover = await call("POST", "/admin/mcp/servers/docs/discover", {});
+fs.writeFileSync(configPath, keptConfig);
+const hand = doctor.find((check) => check.id === "mcp.secretOwner.hand" && check.severity === "fail");
+if (!hand || !hand.detail.includes(RULE) || !hand.detail.includes(`Fix: ${fixFor({ kind: "mcp", id: "hand" })}`)) fail(`doctor: no mcp.secretOwner.hand line with the rule and the fix: ${hand ? hand.detail.slice(0, 200) : "(none)"}`);
+const moved = doctor.find((check) => check.id === "mcp.secretOwner.docs" && check.severity === "fail");
+if (!moved || !moved.detail.includes("was entered for")) fail(`bind: doctor: no mcp.secretOwner.docs line for the server at another address: ${moved ? moved.detail.slice(0, 200) : "(none)"}`);
+const web = doctor.find((check) => check.id === "tools.webSearch.secretOwner" && check.severity === "fail");
+if (!web || !web.detail.includes(RULE)) fail(`doctor: no tools.webSearch.secretOwner line with the rule: ${web ? web.detail.slice(0, 200) : "(none)"}`);
+const probe = doctor.find((check) => check.id === "tools.web.search.live");
+if (!probe || !String(probe.detail).includes(RULE)) fail(`doctor: the web search probe wasn't refused with the rule: ${probe ? `${probe.severity} ${probe.detail}` : "(none)"}`);
+if (discover.status === 200 || at("h-mcp").length) fail(`bind: discover: MCP server docs at another address was asked (${discover.status})`);
+registry.servers = registry.servers.filter((server) => server.id !== "hand" && server.id !== "docs");
+registry.servers.push({ id: "docs", url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token", addedAt: now, addedBy: "host", tools: [] });
+fs.writeFileSync(registryPath, JSON.stringify(registry, null, 2));
+done("the doctor names an MCP server and the web search key naming another owner's secret, and an MCP server at another address; discover there is refused");
+JS
+
+# The upgrade step: a secret in use and not yet bound, when the rule arrives, is bound to the address it is sent to
+# then (once), and the doctor names it.
+node --input-type=module <<'JS'
+import fs from "node:fs";
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+const s = JSON.parse(process.env.SECRETS_JSON);
+fs.rmSync(`${dataDir}/admin/secret-bindings-migrated`, { force: true });
+const recordsPath = `${dataDir}/admin/secret-owners.json`;
+const records = JSON.parse(fs.readFileSync(recordsPath, "utf8"));
+delete records.owners["ollama.key"];
+fs.writeFileSync(recordsPath, JSON.stringify(records));
+const dir = process.env.PI_CODING_AGENT_DIR;
+const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers: { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, ollama: { baseUrl: `${stub}/upg-ol/v1`, api: "openai-completions", apiKey: s["ollama.key"], models: [{ id: "m1" }] } } }, null, 2));
+fs.writeFileSync(`${dir}/auth.json`, "{}\n");
+JS
+start_gateway
+node --input-type=module <<'JS' || fail "binding: upgrade step (see above)"
+import fs from "node:fs";
+const { call, at, secrets, fail, done } = await import(process.env.LIB);
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+if (!fs.existsSync(`${dataDir}/admin/secret-bindings-migrated`)) fail("upgrade: the upgrade step didn't record that it ran");
+const records = JSON.parse(fs.readFileSync(`${dataDir}/admin/secret-owners.json`, "utf8")).owners;
+if (records["ollama.key"]?.boundBy !== "upgrade" || records["ollama.key"]?.address !== `http://127.0.0.1:${process.env.STUB_PORT}`) fail(`upgrade: ollama.key wasn't bound to its address by the upgrade step: ${JSON.stringify(records["ollama.key"])}`);
+const test = await call("POST", "/admin/providers/ollama/test", { model: "m1" });
+if (test.json?.ok !== true) fail(`upgrade: ollama's Test failed after the upgrade step: ${test.text.slice(0, 300)}`);
+if (!at("upg-ol").some((request) => request.headers.authorization === `Bearer ${secrets["ollama.key"]}`)) fail("upgrade: ollama didn't send exactly its key");
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+if (!doctor.some((check) => check.id === "secrets.boundAtUpgrade.ollama.key")) fail("upgrade: the doctor doesn't name ollama.key as bound by the upgrade step");
+done("the upgrade step binds a secret in use to its address once, and the doctor names it");
 JS
 
 # 9. No stored value in any output the smoke can see: every answer the checks got, the gateway log, the audit log
