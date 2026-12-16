@@ -29,24 +29,45 @@ the field, and the doctor lists it.
 ### Local provider keys
 
 A local provider (`ollama`, `lmstudio`, `local-openai`) runs at an address chosen when it is registered,
-so its key comes from one of two places only:
+so its key comes from a few places only. The gateway states the rule in these words in every refusal and
+in the doctor, with `<id>`, `<preset>` and `<VARIABLE>` filled in from the table below:
 
-- a key entered in setup or the Console, stored as a secret and written to `models.json` as a literal; or
-- the provider's own environment variable, `MINDSTONE_LOCAL_<ID>_API_KEY`, where `<ID>` is the provider id
-  upper-cased with every character other than a letter or digit as `_`: `MINDSTONE_LOCAL_OLLAMA_API_KEY`,
-  `MINDSTONE_LOCAL_LMSTUDIO_API_KEY`, `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY`.
+> a local provider's key comes only from a key entered with mindstone config, a stored secret it owns (<id>.key), or the variable <VARIABLE>
+
+| Provider (`<id>`) | Preset (`<preset>`) | Its variable (`<VARIABLE>`) |
+|---|---|---|
+| `ollama` | `ollama` | `MINDSTONE_LOCAL_OLLAMA_API_KEY` |
+| `lmstudio` | `lmstudio` | `MINDSTONE_LOCAL_LMSTUDIO_API_KEY` |
+| `local-openai` | `openai-compatible` | `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY` |
+| `ollama-cloud` | `ollama-cloud` | `OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY` |
+
+A local provider's variable is `MINDSTONE_LOCAL_<ID>_API_KEY`, where `<ID>` is the provider id upper-cased with
+every character other than a letter or digit as `_`. A key entered with `mindstone config` is written to
+`models.json` as a literal; a stored secret is used only by what stored it (the stored secret ownership rule:
+`POST /admin/secrets` in [API_REFERENCE.md](../gateway/API_REFERENCE.md)).
 
 A local provider's key or header value that reads any other variable (`$NAME` or `${NAME}`) or runs a
 command (`!...`) is not used, with or without `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`: the provider shows as
 needing a key, its Test and turns fail with the rule and the fix, and the doctor names the entry
 (`provider.pinnedKeySource.<provider>`). Registration through the admin API refuses any other `env`, and the
-model listing at registration sends a key only from one of these two sources. To fix an entry, enter the
-key again, or rename the variable to the provider's own.
+model listing at registration sends a key only from one of these sources. The fix, in the words the doctor and
+every refusal use:
 
-Ollama Cloud (`ollama-cloud`) has the same kind of rule: its key comes only from a key entered in setup or
-the Console (stored as a secret), `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`. Any other variable or
-a command is not used, with or without the flag, and is reported the same way. `OLLAMA_API_KEY` is Ollama
-Cloud's (and the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
+> register it again: run mindstone config --section routing on the gateway host and enter the key, or call POST /admin/providers/<preset> with "secret" naming <id>.key (stored first with POST /admin/secrets/<id>.key) or with "env" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again. The Console has no key field for a local provider
+
+The gateway's environment is `.runtime/env.local` for a gateway started with `mindstone gateway start` (restart
+it with `mindstone gateway restart`), and `~/.mindstone-stack/gateway.env` in the Docker stack (then run
+`cd ~/.mindstone-stack && docker compose up -d gateway`). A hand-edited `models.json` can name any variable for
+a custom provider, and only the host operator can do that.
+
+Ollama Cloud (`ollama-cloud`) has the same kind of rule, and is reported the same way:
+
+> Ollama Cloud's key comes only from a key entered in the Console or with mindstone config, a stored secret it owns (<id>.key), or the variables <VARIABLE>
+
+> register it again: in the Console's model setup choose Ollama Cloud and paste the key, or run mindstone config --section routing on the gateway host, or call POST /admin/providers/<preset> with "env" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again
+
+Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is Ollama Cloud's (and
+the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
 
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
@@ -187,6 +208,26 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   `MINDSTONE_OLLAMA_CLOUD_API_KEY` (see [Local provider keys](#local-provider-keys)), is a failed doctor check
   (`provider.pinnedKeySource.<provider>`) naming the provider, the field, the variable it reads and the file,
   with the fix. The flag doesn't change it.
+- A provider key, header or stored env value that is a copy of a stored secret the provider doesn't own is a
+  failed doctor check (`provider.secretOwner.<provider>`) naming the provider, the field, the secret's name and
+  the file, never the value, with the fix. The `secrets.ownership` line fails when the doctor couldn't check (a
+  stored secret, `models.json` or `auth.json` it can't read) and never reports that as clean.
+
+### Provider registrations in the audit log
+
+Each registration, refusal and failed listing is written to `<dataDir>/admin/audit.jsonl` with the key's source,
+never its value. Lines worth reviewing:
+
+- `"action":"provider_registered"` whose `keySource` is `env:<NAME>` (the key comes from that variable in the
+  gateway's environment) or `secret:<name>` naming a secret another setting owns (`provider-<id>.key` of another
+  provider, `mcp-<server>.token`, `web-search-brave`, a connector's token). An enterprise endpoint lists its
+  secrets as `keySources`. A registration made after the stored secret ownership rule names only the provider's own
+  secrets; an older line naming another owner's secret is the entry the doctor reports as
+  `provider.secretOwner.<provider>`.
+- `"action":"refused"` with `"reason":"secret_owner"` (a registration, an MCP server or the web search key naming a
+  secret it doesn't own) or any other `reason`, with the provider and the secret's name.
+- `"action":"refused"` with `"reason":"probe_failed"`: the model listing at registration failed. The listing asks
+  the address given, with the key, so check that address.
 
 ## Smoke coverage
 
@@ -196,6 +237,8 @@ npm run smoke:onboard-model-setup  # onboarding lanes incl. local lane against a
 npm run smoke:local-route          # fresh runtime -> wizard-equivalent registration -> real chat turn
                                    # through pi-session against a local OpenAI-compatible endpoint
 npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
+npm run smoke:local-provider-keys  # a local provider's and Ollama Cloud's key sources, at every layer
+npm run smoke:stored-secret-owner  # a stored secret used only by its owner, at every reader and in the doctor
 ```
 
 ## Decision models (tev1, nimble)
