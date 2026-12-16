@@ -97,7 +97,8 @@ run_smoke() { # run_smoke KIND [ENV=VALUE...]: sets out and mrc (142: stopped at
     stack) smoke=(env PATH="${T}/nodocker:${PATH}" "$@" bash scripts/smoke-docker-stack.sh) ;;
     doctor) smoke=(env "$@" bash scripts/smoke-doctor.sh) ;;
   esac
-  ( while :; do sleep 5; stop_fsmonitors; done ) >/dev/null 2>&1 &
+  # The watchdog ends with this run, however it ends.
+  ( while kill -0 "$$" 2>/dev/null; do sleep 5; stop_fsmonitors; done ) >/dev/null 2>&1 &
   watch=$!
   out="$(perl -e 'alarm shift; exec @ARGV' "${LIMIT}" "${smoke[@]}" </dev/null 2>&1)" || mrc=$?
   kill "${watch}" 2>/dev/null || true
