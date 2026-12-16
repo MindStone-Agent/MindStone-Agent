@@ -69,6 +69,59 @@ Ollama Cloud (`ollama-cloud`) has the same kind of rule, and is reported the sam
 Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is Ollama Cloud's (and
 the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
 
+### Stored secrets: owner and address
+
+Every reader of a stored secret applies one rule, in these words:
+
+> a stored secret is used only by what stored it, and sent only to the address it was entered for (the stored secret ownership rule)
+
+**Owner.** The owner recorded when the secret was stored (`POST /admin/secrets/<name>`, optionally with
+`"owner"`) wins; without a record, the name gives it: `provider-<id>.key` and `<id>.key` are that provider's,
+`enterprise-<kind>.secret`, `.bearerTokenSecret`, `.serviceAccountSecret` and `.header-<name>` are that enterprise
+endpoint's, `mcp-<server>.token` is that MCP server's, `web-search-brave` is the web search tool's, and a
+connector's token names are that connector's. Any other name (`<name>.secret`) has no owner and is used by
+nothing. Names are matched exactly, case included. A literal value in `models.json` or `auth.json` (a key, a
+header, a stored env value, the Vertex service account file) that is a copy of a stored secret is matched by
+value, in memory, and treated as that secret.
+
+**Address.** A secret is bound to the address it was entered for. For a URL that is the scheme, the lower-cased
+host and the effective port (`https://llm.example.com:443`); a change of path or query on the same origin is the
+same address. Azure's address is its endpoint; Vertex's is its region's host; a hosted provider with no `baseUrl`
+is bound to its built-in address (`default:<id>`); the web search key is bound to Brave Search
+(`https://api.search.brave.com:443`) when it is stored.
+
+- A registration or edit binds the secret it names, before anything is written: a local provider, an enterprise
+  endpoint, a hosted provider's key, an MCP server, the web search settings. One that would send a bound secret to
+  another address is refused with `422` (`"reason":"secret_address"` in the audit log) and the fix.
+- Storing a secret again clears its address: entering the key again and registering again binds it to the new
+  address. Deleting a provider or MCP server and adding it again under the same id at another address is refused
+  the same way, since the secret stays bound; a rename (another id naming the secret) is another owner, refused by
+  the owner rule.
+- Every use checks it: the model listing and the probe at registration, the provider Test, chat turns (Pi's key
+  resolver), memory embedding, MCP save, discover and tool calls, and web search. Outside a registration, a secret
+  with no address isn't sent; a `models.json` or `auth.json` edited by hand doesn't bind anything.
+
+**When you upgrade.** At its first start with this rule, the gateway binds each stored secret its owner is using
+then to the address it is sent to then (`boundBy: "upgrade"` in `<dataDir>/admin/secret-owners.json`), once: the
+marker `<dataDir>/admin/secret-bindings-migrated` records that it ran. The doctor names each one
+(`secrets.boundAtUpgrade.<name>`); if that isn't the address the key was entered for, enter it again in its
+owner's own setting.
+
+**The fix, by kind**, in the words every refusal and the doctor use (local providers and Ollama Cloud use the
+texts above):
+
+> enter the key again under Hosted providers (API key) on the Console's Model providers page, which stores it as provider-<id>.key and sets it for <id>, or store it with POST /admin/secrets/provider-<id>.key and call POST /admin/auth/<id>
+
+> enter the key again in the Enterprise endpoints form on the Console's Model providers page, which stores it as <name> and registers <id> again, or store it with POST /admin/secrets/<name> and call POST /admin/providers/enterprise/<kind>
+
+> enter the token again for <server> on the Console's MCP servers page, which stores it as mcp-<server>.token and saves the server again, or store it with POST /admin/secrets/mcp-<server>.token and save the server with POST /admin/mcp/servers/<server>
+
+> enter the Brave key again in the Console's settings (Web search and pages), which stores it as web-search-brave, or store it with POST /admin/secrets/web-search-brave
+
+The owner records file (`<dataDir>/admin/secret-owners.json`) is never overwritten when it can't be read or has
+the wrong shape: storing or deleting a secret is refused with `409`, the file is kept as it is (with a `.bak`
+copy), and the doctor fails `secrets.ownership` until it is fixed.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -210,8 +263,13 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   with the fix. The flag doesn't change it.
 - A provider key, header or stored env value that is a copy of a stored secret the provider doesn't own is a
   failed doctor check (`provider.secretOwner.<provider>`) naming the provider, the field, the secret's name and
-  the file, never the value, with the fix. The `secrets.ownership` line fails when the doctor couldn't check (a
-  stored secret, `models.json` or `auth.json` it can't read) and never reports that as clean.
+  the file, never the value, with the fix; one the provider owns but would send to another address than the one it
+  was entered for is the same line, naming both addresses. An MCP server's token and the web search key are
+  checked the same way (`mcp.secretOwner.<server>`, `tools.webSearch.secretOwner`). A secret bound by the upgrade
+  step is named (`secrets.boundAtUpgrade.<name>`), and a stored secret whose name differs from its owner's only in
+  case is a warning (`secrets.caseVariant.<name>`): it isn't used. The `secrets.ownership` line fails when the
+  doctor couldn't check (a stored secret, `models.json`, `auth.json` or the owner records it can't read, or records
+  of the wrong shape) and never reports that as clean.
 
 ### Provider registrations in the audit log
 
@@ -224,8 +282,13 @@ never its value. Lines worth reviewing:
   secrets as `keySources`. A registration made after the stored secret ownership rule names only the provider's own
   secrets; an older line naming another owner's secret is the entry the doctor reports as
   `provider.secretOwner.<provider>`.
+- A `provider_registered` or `mcp_server_added` line for an existing id with a different `baseUrl` or host (an
+  enterprise endpoint logs `host`; an MCP server saved again over an existing one logs `mcp_server_changed`, also
+  with `host`): the provider or server was pointed at another address. A registration made after the address
+  binding refuses that for a bound secret; an earlier one is where to check which address the key was entered for.
 - `"action":"refused"` with `"reason":"secret_owner"` (a registration, an MCP server or the web search key naming a
-  secret it doesn't own) or any other `reason`, with the provider and the secret's name.
+  secret it doesn't own), `"reason":"secret_address"` (one that would send a stored secret to another address than
+  the one it was entered for) or any other `reason`, with the provider and the secret's name.
 - `"action":"refused"` with `"reason":"probe_failed"`: the model listing at registration failed. The listing asks
   the address given, with the key, so check that address.
 

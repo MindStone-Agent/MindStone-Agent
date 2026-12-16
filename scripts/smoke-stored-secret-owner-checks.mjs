@@ -38,6 +38,8 @@ const fixture = JSON.parse(readFileSync(join(ROOT, "scripts/fixtures/stored-secr
 for (const [name, expected] of Object.entries(fixture.names)) check(`name ${name}`, ownerOf(name) === expected, `${name} gives ${ownerOf(name)}, the fixture says ${expected}`);
 check("fixture rule", fixture.rule === core.STORED_SECRET_OWNER_RULE, "the rule differs from the fixture");
 check("fixture texts", JSON.stringify(fixture.providerKeyTexts) === JSON.stringify(core.PROVIDER_KEY_TEXTS), "PROVIDER_KEY_TEXTS differs from the fixture");
+for (const [user, fix] of Object.entries(fixture.fixes ?? {})) check(`fixture fix ${user}`, core.secretOwnerFix(core.parseSecretOwner(user)) === fix, `the fix for ${user} differs from the fixture`);
+check("fixture fixes", Object.keys(fixture.fixes ?? {}).length >= 7, "the fixture names no fixes");
 check("provider- prefix first", ownerOf("provider-provider-x.key") === "provider:provider-x", "provider-<id>.key isn't read as provider <id>");
 check("enterprise field", ownerOf("enterprise-openai.header-x-y") === "provider:enterprise-openai", "an enterprise header secret isn't its endpoint's");
 check("enterprise unknown", ownerOf("enterprise-other.secret") === null, "an unknown enterprise kind gives an owner");
