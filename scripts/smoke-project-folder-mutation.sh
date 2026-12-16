@@ -361,6 +361,8 @@ installer_mutant I122 "(P6) cfg-shell-subshell: refused" ';&|<>()' ';&|<>'
 installer_mutant I123 "(P6) cfg-quote-join-single: refused" $'| tr -d "\\"\'")"' $'| tr -d \'"\')"'
 installer_mutant I124 "(P6) cfg-shell-newline: refused" $'  [[ "$1" != *$\'\\n\'* && "$1" != *$\'\\r\'* ]] || return 0' '  :'
 installer_mutant I125 "(P6) cfg-shell-param-default: refused" "SHELL_PARAM_BRACED='[\$][{][A-Za-z_][A-Za-z0-9_]*[}]'" "SHELL_PARAM_BRACED='[\$][{][^}]*[}]'"
+# A pipeline in yours or the system's, read a part at a time (security review of #618, round 4).
+installer_mutant I127 "(P6) cfg-global-pager-pipe-in: refused" '            [[ "${rest}" == *"|"* ]] || break' '            break'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -504,9 +506,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 193 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 194 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=193
+all=194
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

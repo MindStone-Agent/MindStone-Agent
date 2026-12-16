@@ -607,6 +607,13 @@ global_setting cfg-global-fsmonitor-abs "git runs a command from the folder (cor
 mkrepo "${P}/cfg-global-hook-command"; global_cfg cfg-global-hook-command hook.lint.command ./tools/lint.sh hook.lint.event pre-commit
 GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-hook-command.gitconfig" setting_refused cfg-global-hook-command "git runs a command from the folder (hook.lint.command = ./tools/lint.sh, $(GLOBAL_AT cfg-global-hook-command))"
 global_setting cfg-global-pager-unchecked "${SHELLCMD} (core.pager = less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-unchecked))" core.pager 'less $(cat tools/x)'
+# A pipeline in yours (diff-so-fancy's documented pager) is read a part at a time: accepted when no part names the
+# folder; refused when one does, or when a part is empty.
+mkrepo "${P}/cfg-global-pager-pipe-ok"; global_cfg cfg-global-pager-pipe-ok core.pager 'diff-so-fancy | less --tabs=4 -RFX'
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-pager-pipe-ok.gitconfig" run "${S}/cfg-global-pager-pipe-ok" --project "${P}/cfg-global-pager-pipe-ok"
+check "(P6c) cfg-global-pager-pipe-ok: your pager diff-so-fancy | less --tabs=4 -RFX is accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-global-pager-pipe-ok" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-global-pager-pipe-ok" ]]'
+global_setting cfg-global-pager-pipe-in "git runs a command from the folder (core.pager = diff-so-fancy | tools/pager.sh, $(GLOBAL_AT cfg-global-pager-pipe-in))" core.pager 'diff-so-fancy | tools/pager.sh'
+global_setting cfg-global-pager-pipe-empty "${SHELLCMD} (core.pager = less ||, $(GLOBAL_AT cfg-global-pager-pipe-empty))" core.pager 'less ||'
 global_setting cfg-global-shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, $(GLOBAL_AT cfg-global-shell-ifs))" core.pager 'sh${IFS}p.sh'
 # A configuration git can't read (here your own; the repository's own fails the index read before this).
 printf '[core\n' >"${TMP_DIR}/broken.gitconfig"; mkrepo "${P}/cfg-unreadable"

@@ -1115,9 +1115,10 @@ shell_syntax() {
 #   of which names a file in DIR (words_point_in);
 # - the system's and yours (system and global scopes, and what they include), which only you write: the settings git
 #   runs on its own (core.fsmonitor, core.sshCommand, diff.external, diff, merge and filter drivers, and the like),
-#   refused when a word names a file in DIR or the command can't be checked. Your aliases run only when you type them.
+#   refused when a word names a file in DIR or the command can't be checked; a pipeline is read a part at a time, each
+#   held to those rules. Your aliases run only when you type them.
 git_config_points_in() {
-  local dir="$1" list scope origin kv key value file shown where strict why="" fix="" checked="" fields=() i
+  local dir="$1" list scope origin kv key value file shown where strict rest part why="" fix="" checked="" fields=() i
   # -z: each setting is its scope, its origin and then "key<newline>value", each ended by a NUL, with paths as they are
   # (without it git quotes a path with an accented letter in it, which would read as a relative one). The NULs become
   # \037, which the shell can hold.
@@ -1154,6 +1155,19 @@ git_config_points_in() {
         # An alias with "!" in the repository's configuration is a shell command git runs at the top of the folder (one
         # without runs git itself).
         case "${key}" in alias.*) why="git runs an alias through the shell at the top of the folder (${key} = ${value}, ${where})"; fix="move ${key} to your own configuration (git config --global), or remove it from ${shown}"; break ;; esac
+        # Yours and the system's: a pipeline (diff-so-fancy | less) is read a part at a time, each part held to the rules
+        # for one simple command; an empty part (||, or a pipe at either end) can't be checked.
+        if [[ -z "${strict}" && "${value}" == *"|"* ]]; then
+          rest="${value}"
+          while :; do
+            part="${rest%%|*}"
+            if [[ -z "${part//[[:space:]]/}" ]] || shell_syntax "${part}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break 2; fi
+            if words_point_in "${dir}" "${part}"; then why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break 2; fi
+            [[ "${rest}" == *"|"* ]] || break
+            rest="${rest#*|}"
+          done
+          continue
+        fi
         # Shell syntax beyond one simple command with plain words (shell_syntax), whose words can't be checked.
         if shell_syntax "${value}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break; fi
         if words_point_in "${dir}" "${value}"; then why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break; fi ;;
