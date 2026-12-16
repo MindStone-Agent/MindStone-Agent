@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
-import { literalConfigValueText } from "./local-models.js";
+import { literalConfigValueText, providerKeyEnvNames, providerKeyFix, providerKeyRule } from "./local-models.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
 export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
@@ -276,4 +276,61 @@ export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "prov
 /** The error for a refused value: names the field, never the value. */
 export function refusedKeySourceMessage(description: string, _source?: unknown): string {
   return `${printableKeySourceText(description)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
+}
+
+/**
+ * Why a key or header value of a provider whose key sources are pinned (providerKeyEnvNames: a local
+ * provider, Ollama Cloud) isn't used, or undefined when it is: it runs a command, or it reads a variable other
+ * than the provider's own. A literal (a stored secret) is always used. Any other provider: undefined.
+ * Whatever MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES says.
+ */
+export function pinnedKeySourceRefusal(providerId: string, value: string): { kind: "bang" } | { kind: "env"; name: string } | undefined {
+  const allowed = providerKeyEnvNames(providerId);
+  if (!allowed) return undefined;
+  if (isBangKeySource(value)) return { kind: "bang" };
+  const name = configValueEnvNames(value).find((entry) => !allowed.includes(entry));
+  return name === undefined ? undefined : { kind: "env", name };
+}
+
+/** Whether the resolver's source (a command, or a variable by name) is refused for this provider by its pinned key sources. */
+export function isPinnedKeySourceRefused(providerId: string, source: { kind: "bang" } | { kind: "env"; name: string }): boolean {
+  const allowed = providerKeyEnvNames(providerId);
+  if (!allowed) return false;
+  return source.kind === "bang" || !allowed.includes(source.name);
+}
+
+/** The error for a pinned provider's refused value: the field, where it reads from, the rule and the fix. Never the value. */
+export function pinnedKeySourceMessage(description: string, providerId: string, source: { kind: "bang" } | { kind: "env"; name: string }): string {
+  const from = source.kind === "bang" ? "runs a command" : `reads ${printableKeySourceText(source.name)}`;
+  return `${printableKeySourceText(description)} ${from}, so it isn't used: ${printableKeySourceText(providerKeyRule(providerId))}; ${printableKeySourceText(providerKeyFix(providerId))}`;
+}
+
+/** A pinned provider's key or header value that isn't used (pinnedKeySourceRefusal). Never carries the value. */
+export type PinnedKeySourceRefusal = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field" | "modelId"> & {
+  source: { kind: "bang" } | { kind: "env"; name: string };
+};
+
+/**
+ * The pinned providers' (local providers', Ollama Cloud's) key and header values in these Pi agent
+ * directories (models.json and auth.json) that aren't used: each runs a command or reads a variable other than
+ * the provider's own. With `providerId`, only that provider's.
+ */
+export function findPinnedKeySourceRefusals(agentDirs: string[], options: { providerId?: string } = {}): PinnedKeySourceRefusal[] {
+  const found: PinnedKeySourceRefusal[] = [];
+  for (const dir of [...new Set(agentDirs.map((entry) => resolve(entry)))]) {
+    const auth = readJsonObject(join(dir, "auth.json"), "auth.json");
+    const models = readJsonObject(join(dir, "models.json"), "models.json");
+    const sources: Array<[RefusedKeySource["file"], FieldValue[]]> = [];
+    if (models) sources.push(["models.json", modelsJsonFields(models, () => undefined)]);
+    if (auth) sources.push(["auth.json", authJsonFields(auth)]);
+    for (const [file, fields] of sources) {
+      for (const { providerId, field, value, modelId } of fields) {
+        if (options.providerId !== undefined && providerId !== options.providerId) continue;
+        if (typeof value !== "string") continue;
+        const source = pinnedKeySourceRefusal(providerId, value);
+        if (source) found.push({ dir, file, providerId, field, ...(modelId === undefined ? {} : { modelId }), source });
+      }
+    }
+  }
+  return found;
 }
