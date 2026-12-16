@@ -84,7 +84,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, bindStoredSecretsAtUpgrade, providerAddressFrom, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner } from "@mindstone-agent/core";
+import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerAddressFrom, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -8120,7 +8120,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     teamsTestTimes.push(now);
     const secrets = new Set<string>();
     const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
-    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "teams" }) : undefined;
     if (resolved?.present) secrets.add(resolved.value);
     const ctx: ConnectorContext = {
       config: loaded.config,
@@ -12446,11 +12446,12 @@ async function startOneConnector(
     const paths = runtimePathsFromEnv();
     const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
     if (problem) throw new ConnectorConfigError(`credential refused: a credential setting names ${problem}`);
+    if (connectorId === "synapse") await bindSynapseTokenAtStart(channelConfig, paths);
   }
   const ref = connectorCredentialRefFromChannelConfig(channelConfig);
   let credential: string | undefined;
   if (ref) {
-    const resolved = resolveConnectorCredential(ref);
+    const resolved = resolveConnectorCredential(ref, { connectorId });
     if (!resolved.present) throw new ConnectorConfigError(`credential unresolved: ${resolved.error}`);
     credential = resolved.value;
   }
@@ -12713,11 +12714,47 @@ async function bindStoredSecretsInUseAtStart(): Promise<void> {
       mcpServers = [];
     }
     const webSecret = webSearchSecretName((loaded.config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
-    const bound = await withAdminWriteLock(() => bindStoredSecretsAtUpgrade({ dataDir: paths.dataDir, agentDirs: [agentDir], mcpServers, ...(webSecret ? { webSearchSecret: webSecret } : {}), skip: hostCredentialFiles(loaded.config, configPath) }));
-    if (bound.length) console.warn(`[mindstone] stored secrets bound to the addresses they are sent to (the stored secret ownership rule's upgrade step): ${bound.map((entry) => `${entry.name} -> ${entry.address}`).join(", ")}`);
+    const connectors = connectorFilesForUpgrade(loaded.config, paths);
+    const bound = await withAdminWriteLock(() => bindStoredSecretsAtUpgrade({ dataDir: paths.dataDir, agentDirs: [agentDir], mcpServers, ...(webSecret ? { webSearchSecret: webSecret } : {}), connectors, skip: hostCredentialFiles(loaded.config, configPath) }));
+    if (bound.length) console.warn(`[mindstone] stored secrets bound or adopted by the stored secret ownership rule's upgrade step: ${bound.map((entry) => `${entry.name}${entry.adoptedBy ? ` (adopted by connector ${entry.adoptedBy})` : ""}${entry.address ? ` -> ${entry.address}` : ""}`).join(", ")}`);
   } catch (error) {
     console.warn(`[mindstone] the stored secret ownership rule's upgrade step didn't finish: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+/**
+ * Each configured connector's credential files (every `…File` setting, resolved as the connectors resolve them) and,
+ * for Synapse, its address (baseUrl): what the upgrade step adopts and binds.
+ */
+function connectorFilesForUpgrade(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): Array<{ id: string; files: string[]; address?: string }> {
+  const out: Array<{ id: string; files: string[]; address?: string }> = [];
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    const settings = section as Record<string, unknown>;
+    const files = Object.entries(settings)
+      .filter(([key, value]) => /File$/.test(key) && typeof value === "string" && value.trim())
+      .map(([, value]) => resolveConnectorSecretPath(value as string, paths));
+    const baseUrl = id === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+    if (files.length) out.push({ id, files, ...(baseUrl ? { address: baseUrl } : {}) });
+  }
+  return out;
+}
+
+/**
+ * Synapse's settings are set on the gateway host (no admin registration), so its start is where its stored token is
+ * bound to the address it is sent to, its baseUrl (the stored secret ownership rule): a token Synapse owns that isn't
+ * bound yet is bound here. One bound to another address isn't bound again; readSynapseToken refuses it.
+ */
+async function bindSynapseTokenAtStart(channelConfig: Record<string, unknown>, paths: MindStoneRuntimePaths): Promise<void> {
+  const tokenFile = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const baseUrl = typeof channelConfig.baseUrl === "string" ? channelConfig.baseUrl.trim() : "";
+  if (!tokenFile || !baseUrl) return;
+  const file = resolveConnectorSecretPath(tokenFile, paths);
+  await withAdminWriteLock(() => {
+    const names = storedSecretNamesOfFile(paths.dataDir, file);
+    if (names.length === 0 || connectorSecretRefusal(paths.dataDir, "synapse", "tokenFile", file, { address: baseUrl, requireBound: false })) return;
+    for (const name of names) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");
+  }).catch((error: unknown) => console.warn(`[mindstone] Synapse's token couldn't be bound to its address: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 /** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */

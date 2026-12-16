@@ -122,7 +122,7 @@ export function secretOwnerFix(user: SecretOwner): string {
   const own = ownSecretName(user);
   if (user.kind === "web-search") return `enter the Brave key again in the Console's settings (Web search and pages), which stores it as ${own}, or store it with POST /admin/secrets/${own}`;
   if (user.kind === "mcp") return `enter the token again for ${user.id} on the Console's MCP servers page, which stores it as ${own} and saves the server again, or store it with POST /admin/secrets/${own} and save the server with POST /admin/mcp/servers/${user.id}`;
-  if (user.kind === "connector") return `enter the token again in ${user.id}'s card in the Console, which stores it as ${own}`;
+  if (user.kind === "connector") return connectorSecretFix(user.id, "tokenFile");
   const kind = Object.values(ENTERPRISE_KINDS).find((info) => info.providerId === user.id)?.kind;
   if (kind) return `enter the key again in the Enterprise endpoints form on the Console's Model providers page, which stores it as ${own} and registers ${user.id} again, or store it with POST /admin/secrets/${own} and call POST /admin/providers/enterprise/${kind}`;
   return `enter the key again under Hosted providers (API key) on the Console's Model providers page, which stores it as ${own} and sets it for ${user.id}, or store it with POST /admin/secrets/${own} and call POST /admin/auth/${user.id}`;
@@ -194,9 +194,9 @@ export function secretOwnerRecordsPath(dataDir: string): string {
 }
 
 /** What is recorded for a stored secret: its owner, and the address it was entered for once it is bound to one. */
-export type SecretRecord = { owner?: SecretOwner; address?: string; boundBy?: "registration" | "upgrade" };
+export type SecretRecord = { owner?: SecretOwner; address?: string; boundBy?: "registration" | "upgrade"; adopted?: boolean };
 
-type RawRecord = { owner?: string; storedAt?: string; address?: string; boundAt?: string; boundBy?: string };
+type RawRecord = { owner?: string; storedAt?: string; address?: string; boundAt?: string; boundBy?: string; adoptedAt?: string };
 
 /** The records file's text, parsed strictly: undefined when it is missing, `{ error }` when it can't be read or isn't the expected shape. */
 function readRawRecords(dataDir: string): Record<string, RawRecord> | undefined | { error: string } {
@@ -224,6 +224,7 @@ function readRawRecords(dataDir: string): Record<string, RawRecord> | undefined 
     if (raw.owner !== undefined && !parseSecretOwner(raw.owner)) return broken;
     if (raw.address !== undefined && typeof raw.address !== "string") return broken;
     if (raw.boundBy !== undefined && raw.boundBy !== "registration" && raw.boundBy !== "upgrade") return broken;
+    if (raw.adoptedAt !== undefined && typeof raw.adoptedAt !== "string") return broken;
     out[name] = raw;
   }
   return out;
@@ -241,7 +242,7 @@ export function readSecretRecords(dataDir: string): { records: Map<string, Secre
   if ("error" in raw && typeof raw.error === "string") return { records, error: raw.error };
   for (const [name, entry] of Object.entries(raw as Record<string, RawRecord>)) {
     const owner = entry.owner === undefined ? undefined : parseSecretOwner(entry.owner);
-    records.set(name, { ...(owner ? { owner } : {}), ...(entry.address ? { address: entry.address } : {}), ...(entry.boundBy ? { boundBy: entry.boundBy as "registration" | "upgrade" } : {}) });
+    records.set(name, { ...(owner ? { owner } : {}), ...(entry.address ? { address: entry.address } : {}), ...(entry.boundBy ? { boundBy: entry.boundBy as "registration" | "upgrade" } : {}), ...(entry.adoptedAt ? { adopted: true } : {}) });
   }
   return { records };
 }
@@ -360,11 +361,13 @@ export function bindStoredSecretsAtUpgrade(options: {
   agentDirs: string[];
   mcpServers: Array<{ id: string; url: string; secret?: string }>;
   webSearchSecret?: string;
+  /** Each configured connector's credential files (every `…File` setting, resolved), and Synapse's address (its baseUrl). */
+  connectors?: Array<{ id: string; files: string[]; address?: string }>;
   skip?: readonly string[];
-}): Array<{ name: string; address: string }> {
+}): Array<{ name: string; address?: string; adoptedBy?: string }> {
   const marker = secretBindingsMigratedPath(options.dataDir);
   if (existsSync(marker)) return [];
-  const bound: Array<{ name: string; address: string }> = [];
+  const bound: Array<{ name: string; address?: string; adoptedBy?: string }> = [];
   const read = readSecretRecords(options.dataDir);
   if (read.error) return bound;
   const bind = (name: string, address: string) => {
@@ -386,6 +389,26 @@ export function bindStoredSecretsAtUpgrade(options: {
     if (server.secret && sameSecretOwner(storedSecretOwner(options.dataDir, server.secret, ownersOf(read.records)), { kind: "mcp", id: server.id })) bind(server.secret, server.url);
   }
   if (options.webSearchSecret && sameSecretOwner(storedSecretOwner(options.dataDir, options.webSearchSecret, ownersOf(read.records)), { kind: "web-search" })) bind(options.webSearchSecret, WEB_SEARCH_KEY_ADDRESS);
+  // A connector's credential file that is a stored secret with no owner (a file the host put in the secrets folder,
+  // or a <name>.secret stored without an owner) is given to the connector whose settings name it now: adopted, once.
+  for (const connector of options.connectors ?? []) {
+    for (const file of connector.files) {
+      for (const name of storedSecretNamesOfFile(options.dataDir, file)) {
+        const owner = storedSecretOwner(options.dataDir, name, ownersOf(read.records));
+        if (owner === undefined && !bound.some((entry) => entry.name === name)) {
+          const address = connector.address === undefined ? undefined : normalizeSecretAddress(connector.address);
+          const now = new Date().toISOString();
+          writeSecretRecords(options.dataDir, (owners) => {
+            if (owners[name]?.owner) return;
+            owners[name] = { ...owners[name], owner: `connector:${connector.id}`, adoptedAt: now, ...(address ? { address, boundAt: now, boundBy: "upgrade" } : {}) };
+          });
+          bound.push({ name, ...(address ? { address } : {}), adoptedBy: connector.id });
+        } else if (connector.address !== undefined && owner?.kind === "connector" && connectorMayUse(owner.id, connector.id)) {
+          bind(name, connector.address);
+        }
+      }
+    }
+  }
   mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
   writeFileSync(marker, `${new Date().toISOString()}\n`, { mode: 0o600 });
   return bound;
@@ -425,6 +448,102 @@ export function ownerToRecord(name: string, given: unknown): { owner?: SecretOwn
   if (!owner) return { error: 'owner must be "provider:<id>", "mcp:<id>", "web-search" or "connector:<id>"' };
   if (fromName && !sameSecretOwner(fromName, owner)) return { error: `${name} belongs to ${describeSecretOwner(fromName)} by its name; store the key for ${describeSecretOwner(owner)} as ${ownSecretName(owner)}` };
   return { owner };
+}
+
+// ---------------------------------------------------------------- connectors
+
+/** The token files the Console's connector cards store, by connector and setting (CONSOLE_TOKEN_FILES in the gateway, without `secrets/`; checked equal by smoke-stored-secret-owner-checks.mjs). */
+export const CONNECTOR_CARD_TOKEN_FILES: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
+  discord: { tokenFile: "discord-bot.token" },
+  slack: { appTokenFile: "slack-app.token", tokenFile: "slack-bot.token" },
+  teams: { tokenFile: "teams-app.secret" },
+  telegram: { tokenFile: "telegram-bot.token" },
+});
+
+/** Where each card is in the Console: the setup's Connectors step (Telegram, Slack, Discord), and Microsoft Teams' own card. */
+const CONNECTOR_CARD_PLACES: Readonly<Record<string, string>> = Object.freeze({
+  discord: "the Console's setup (Connectors step, Discord)",
+  slack: "the Console's setup (Connectors step, Slack)",
+  teams: "the Console's Microsoft Teams card",
+  telegram: "the Console's setup (Connectors step, Telegram)",
+});
+
+/** Connectors that may share one credential (the gateway's SHARED_CREDENTIAL_GROUPS): Gmail and Google Calendar. */
+const CONNECTOR_SHARED_GROUPS: ReadonlyArray<readonly string[]> = [["email", "calendar"]];
+
+/** Whether a secret a connector owns may be read by connector `connectorId`: the same one, or one in its shared group. */
+export function connectorMayUse(ownerId: string, connectorId: string): boolean {
+  return ownerId === connectorId || CONNECTOR_SHARED_GROUPS.some((group) => group.includes(ownerId) && group.includes(connectorId));
+}
+
+/** Where a connector's token is entered again: its Console card, or (a connector set up on the gateway host) a secret stored with its owner. */
+export function connectorSecretFix(connectorId: string, setting: string): string {
+  const card = Object.hasOwn(CONNECTOR_CARD_TOKEN_FILES, connectorId) ? CONNECTOR_CARD_TOKEN_FILES[connectorId]! : undefined;
+  const file = card && Object.hasOwn(card, setting) ? card[setting] : undefined;
+  if (file) return `enter the token again in ${CONNECTOR_CARD_PLACES[connectorId]}, which stores it as ${file}, or store it with POST /admin/secrets/${file}; then restart the gateway`;
+  const id = shownInMessage(connectorId, 64);
+  return `store the token with POST /admin/secrets/${id}.secret and "owner": "connector:${id}", set channels.${id}.${shownInMessage(setting, 64)} to secrets/${id}.secret on the gateway host, then restart the gateway`;
+}
+
+/**
+ * The names a file is stored under in `<dataDir>/secrets`, by file identity (device and inode): a link to a stored
+ * secret, another path to it, a hard link or a case variant of its name is that secret. Empty when the file isn't a
+ * stored secret, or doesn't exist (the reader reports that).
+ */
+export function storedSecretNamesOfFile(dataDir: string, path: string): string[] {
+  let target;
+  try {
+    target = statSync(path);
+  } catch {
+    return [];
+  }
+  const dir = join(dataDir, "secrets");
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const names: string[] = [];
+  for (const name of entries) {
+    try {
+      const entry = statSync(join(dir, name));
+      if (entry.dev === target.dev && entry.ino === target.ino) names.push(name);
+    } catch {
+      // Gone, or a dangling link: not this file.
+    }
+  }
+  return names.sort();
+}
+
+/**
+ * Why connector `connectorId` may not read the file its setting `setting` names, or undefined. A file that is a
+ * stored secret (storedSecretNamesOfFile) is read only when every name it is stored under belongs to this connector
+ * (or one it shares a credential with); a file outside the secrets folder is the host's and isn't checked here.
+ * With `address` (Synapse: its baseUrl; every other connector's address is pinned), the secret must also be bound to
+ * that address. The refusal names the setting, the secret and its owner, the rule and the fix; never a value.
+ */
+export function connectorSecretRefusal(dataDir: string, connectorId: string, setting: string, path: string, options: { address?: string; requireBound?: boolean } = {}): string | undefined {
+  const names = storedSecretNamesOfFile(dataDir, path);
+  if (names.length === 0) return undefined;
+  const user: SecretOwner = { kind: "connector", id: connectorId };
+  const where = `channels.${shownInMessage(connectorId, 64)}.${shownInMessage(setting, 64)}`;
+  const read = readSecretRecords(dataDir);
+  if (read.error) return `${where} names the stored secret ${shownInMessage(names[0]!, 64)}, and the recorded secret owners can't be read, so it isn't used: ${STORED_SECRET_OWNER_RULE}. Fix: make ${secretOwnerRecordsPath(dataDir)} readable by the gateway, then restart the gateway`;
+  const owners = ownersOf(read.records);
+  for (const name of names) {
+    const owner = storedSecretOwner(dataDir, name, owners);
+    if (owner?.kind === "connector" && connectorMayUse(owner.id, connectorId)) continue;
+    const whose = owner ? `belongs to ${describeSecretOwner(owner)}` : "has no owner";
+    return `${where} names the stored secret ${shownInMessage(name, 64)}, which ${whose}, so ${describeSecretOwner(user)} can't use it: ${STORED_SECRET_OWNER_RULE}. Fix: ${connectorSecretFix(connectorId, setting)}`;
+  }
+  if (options.address !== undefined) {
+    for (const name of names) {
+      const refusal = storedSecretAddressRefusal(dataDir, name, user, options.address, { requireBound: options.requireBound ?? true, records: read.records });
+      if (refusal) return refusal;
+    }
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------- exact names

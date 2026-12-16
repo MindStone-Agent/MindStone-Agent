@@ -49,6 +49,14 @@ check("no owner", ownerOf("anything.secret") === null && ownerOf("gateway-token"
 // The connector names equal the gateway's own table.
 const consoleNames = Object.entries(CONSOLE_TOKEN_FILES).flatMap(([id, files]) => Object.values(files).map((file) => [file.replace(/^secrets\//, ""), id]));
 check("connector names", JSON.stringify(Object.fromEntries(consoleNames.sort())) === JSON.stringify(Object.fromEntries(Object.entries(core.CONNECTOR_SECRET_NAMES).sort())), "CONNECTOR_SECRET_NAMES differs from CONSOLE_TOKEN_FILES");
+const cardFiles = Object.fromEntries(Object.entries(CONSOLE_TOKEN_FILES).map(([id, files]) => [id, Object.fromEntries(Object.entries(files).map(([setting, file]) => [setting, file.replace(/^secrets\//, "")]).sort())]).sort());
+check("connector card files", JSON.stringify(cardFiles) === JSON.stringify(Object.fromEntries(Object.entries(core.CONNECTOR_CARD_TOKEN_FILES).map(([id, files]) => [id, Object.fromEntries(Object.entries(files).sort())]).sort())), "CONNECTOR_CARD_TOKEN_FILES differs from CONSOLE_TOKEN_FILES");
+check("connector groups", core.connectorMayUse("email", "calendar") && core.connectorMayUse("calendar", "email") && !core.connectorMayUse("telegram", "synapse") && !core.connectorMayUse("email", "synapse"), "a connector may use another's secret outside the email/calendar group");
+for (const [id, setting] of [["telegram", "tokenFile"], ["slack", "appTokenFile"], ["synapse", "tokenFile"], ["email", "clientSecretFile"]]) {
+  const fix = core.connectorSecretFix(id, setting);
+  check(`connector fix ${id}`, maskInlineSecrets(fix) === fix && fix.length > 40, `the connector fix for ${id} is missing or masked`);
+}
+check("connector fix slack app", core.connectorSecretFix("slack", "appTokenFile").includes("slack-app.token"), "Slack's app token fix doesn't name slack-app.token");
 
 // Owners when storing.
 const disagree = core.ownerToRecord("provider-openai.key", "provider:local-openai");

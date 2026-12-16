@@ -3,8 +3,9 @@ import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
-import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
+import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
 import { readMcpRegistry } from "../mcp/registry.js";
+import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -1110,6 +1111,23 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (webSecret) {
       const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? storedSecretAddressRefusal(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS, { requireBound: true });
       if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key, the stored secret ${shownInMessage(webSecret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    // Each connector's credential files: a stored secret is read only by the connector that owns it, and Synapse's
+    // (the one connector address not pinned) only at the address it was entered for.
+    for (const [connectorId, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+      if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+      const settings = section as Record<string, unknown>;
+      const baseUrl = connectorId === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+      for (const [setting, value] of Object.entries(settings)) {
+        if (!/File$/.test(setting) || typeof value !== "string" || !value.trim()) continue;
+        const refusal = connectorSecretRefusal(paths.dataDir, connectorId, setting, resolveConnectorSecretPath(value, paths), baseUrl ? { address: baseUrl } : {});
+        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.${printableKeySourceText(connectorId)}.${printableKeySourceText(setting)}`), `Connector ${shownInMessage(connectorId, 64)}: its ${shownInMessage(setting, 64)} isn't read`, printableKeySourceText(refusal));
+      }
+    }
+    // Secrets the upgrade step gave to the connector whose settings named them, when they had no owner: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (!record.adopted || record.owner?.kind !== "connector") continue;
+      check(checks, "info", `secrets.adoptedAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)}, which had no owner, was given to connector ${shownInMessage(record.owner.id, 64)} when the stored secret ownership rule arrived, because its settings named it`, "only that connector reads it; if it isn't that connector's token, store the right one in the connector's own setting");
     }
     // Secrets the upgrade step bound to the address they were sent to when the rule arrived: named, so each can be checked.
     for (const [name, record] of readSecretRecords(paths.dataDir).records) {
