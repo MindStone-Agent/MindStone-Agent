@@ -96,7 +96,13 @@ MUTANTS["rpc-not-implemented-code"] = locate_rpc()
 
 # MUTATION_ANCHORS_ONLY=1 (#610): how many times a mutant's OLD is within 3000 characters after its ANCHOR, where that
 # isn't 1 (the apply changes the first). Anchors-only mode wants exactly this count.
-ANCHORS_WINDOW_COUNTS = {"doctor-invalid-mode-no-fix": 2}
+# The two connector-audience mutants: the provider quota answer (#582) added a second, identical audience line
+# (quotaAudience) within the window; the apply changes the first, which is the setup line's (setupAudience).
+ANCHORS_WINDOW_COUNTS = {
+    "doctor-invalid-mode-no-fix": 2,
+    "connector-channel-gets-admin-text": 2,
+    "connector-email-owner-gets-user-text": 2,
+}
 
 
 def restore(originals):
