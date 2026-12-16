@@ -431,6 +431,14 @@ setting_at shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, local configurati
 setting_at shell-param-join "${SHELLCMD} (core.pager = sh \${X}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh ${X}p.sh'
 setting_at shell-ansi-c "${SHELLCMD} (core.pager = sh \$'p.sh', local configuration, set in .git/config)" p.sh core.pager "sh \$'p.sh'"
 setting_at shell-ansi-c-plain "${SHELLCMD} (core.pager = sh \$'p', local configuration, set in .git/config)" p core.pager "sh \$'p'"
+# Each kind of shell syntax on its own (the parts the round-4 hand mutants took out), and single-quote joins.
+setting_at shell-subshell "${SHELLCMD} (core.pager = (sh p.sh), local configuration, set in .git/config)" p.sh core.pager '(sh p.sh)'
+setting_at shell-backquote "${SHELLCMD} (core.pager = less \`sh p.sh\`, local configuration, set in .git/config)" p.sh core.pager 'less `sh p.sh`'
+setting_at shell-substitution "${SHELLCMD} (core.pager = less \$(sh p.sh), local configuration, set in .git/config)" p.sh core.pager 'less $(sh p.sh)'
+# (The answer is JSON, so the newline comes back as \n.)
+setting_at shell-newline "${SHELLCMD} (core.pager = less\\nsh p.sh, local configuration, set in .git/config)" p.sh core.pager "less"$'\n'"sh p.sh"
+setting_at shell-param-default "${SHELLCMD} (core.pager = sh \${X:-p.sh}, local configuration, set in .git/config)" p.sh core.pager 'sh ${X:-p.sh}'
+setting_at quote-join-single "git runs a command from the folder (core.pager = sh 'p''.sh', local configuration, set in .git/config)" p.sh core.pager "sh 'p''.sh'"
 # Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
 : >"${PROJECT}/build.sh"
 # (The answer is JSON, so the quotes in the setting come back as \".)
@@ -496,6 +504,7 @@ parity hook-command refused hook.lint.command tools/lint.sh
 parity gpg-ssh-keycommand refused gpg.ssh.defaultKeyCommand 'sh tools/key.sh'
 parity shell-ifs refused core.pager 'sh${IFS}p.sh' p.sh
 parity shell-ansi-c-plain refused core.pager "sh \$'p'" p
+parity quote-join-single refused core.pager "sh 'p''.sh'" p.sh
 parity param-whole-words accepted mergetool.y.cmd 'code --wait --merge $REMOTE $LOCAL $BASE $MERGED'
 
 echo "== (C18) a command already running when another repository appears is stopped =="

@@ -568,6 +568,13 @@ setting_at cfg-shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, local configu
 setting_at cfg-shell-param-join "${SHELLCMD} (core.pager = sh \${X}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh ${X}p.sh'
 setting_at cfg-shell-ansi-c "${SHELLCMD} (core.pager = sh \$'p.sh', local configuration, set in .git/config)" p.sh core.pager "sh \$'p.sh'"
 setting_at cfg-shell-ansi-c-plain "${SHELLCMD} (core.pager = sh \$'p', local configuration, set in .git/config)" p core.pager "sh \$'p'"
+# Each kind of shell syntax on its own (the parts the round-4 hand mutants took out), and single-quote joins.
+setting_at cfg-shell-subshell "${SHELLCMD} (core.pager = (sh p.sh), local configuration, set in .git/config)" p.sh core.pager '(sh p.sh)'
+setting_at cfg-shell-backquote "${SHELLCMD} (core.pager = less \`sh p.sh\`, local configuration, set in .git/config)" p.sh core.pager 'less `sh p.sh`'
+setting_at cfg-shell-substitution "${SHELLCMD} (core.pager = less \$(sh p.sh), local configuration, set in .git/config)" p.sh core.pager 'less $(sh p.sh)'
+setting_at cfg-shell-newline "${SHELLCMD} (core.pager = less"$'\n'"sh p.sh, local configuration, set in .git/config)" p.sh core.pager "less"$'\n'"sh p.sh"
+setting_at cfg-shell-param-default "${SHELLCMD} (core.pager = sh \${X:-p.sh}, local configuration, set in .git/config)" p.sh core.pager 'sh ${X:-p.sh}'
+setting_at cfg-quote-join-single "git runs a command from the folder (core.pager = sh 'p''.sh', local configuration, set in .git/config)" p.sh core.pager "sh 'p''.sh'"
 # Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
 mkrepo "${P}/cfg-quote-join"; : >"${P}/cfg-quote-join/build.sh"; "${REAL_GIT}" -C "${P}/cfg-quote-join" config filter.x.clean 'sh "build"".sh"'
 setting_refused cfg-quote-join "git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", local configuration, set in .git/config)"
