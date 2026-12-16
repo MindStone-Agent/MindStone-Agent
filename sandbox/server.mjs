@@ -438,38 +438,44 @@ const shellSyntax = (value) => SHELL_SYNTAX.test(String(value).replace(/\$\{[A-Z
 /**
  * Why the repository's own git configuration (.git/config, .git/config.worktree when extensions.worktreeConfig is on,
  * and what they include) makes git run, or read configuration from, something in the folder the agent can write (#613),
- * or undefined: core.hooksPath in the folder; an include or includeIf path into it (or a file it reads from there); a
- * setting whose command names a file there. Read through git, every scope but the system's and the user's (the sandbox's
- * own aren't the host's), so git adds the worktree's file exactly when it would read it.
+ * as {why, fix}, or undefined: core.hooksPath in the folder; an include or includeIf path into it (or a file it reads
+ * from there); an alias that starts with "!"; a command with shell syntax beyond one simple command; a command that
+ * names a file there. Read through git with the system's and the user's configuration off (the sandbox's own aren't
+ * the host's), so git adds the worktree's file exactly when it would read it. Every setting read here has the local or
+ * worktree scope: configuration the agent could write, so all of it is read strictly, as the installer reads those
+ * scopes (the installer also reads the system's and the developer's, for what git runs on its own).
  */
 async function configProblem() {
-  const answer = await gitRead(["config", "--includes", "--list", "--show-origin", "-z"], { GIT_CONFIG_NOSYSTEM: "1" });
-  if (!answer.ok) return `its git configuration can't be read (${answer.why})`;
+  const answer = await gitRead(["config", "--includes", "--list", "--show-scope", "--show-origin", "-z"], { GIT_CONFIG_NOSYSTEM: "1" });
+  if (!answer.ok) return { why: `its git configuration can't be read (${answer.why})`, fix: "fix the configuration so git can read it" };
   const fields = answer.out.toString("utf8").split("\0");
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    const origin = fields[i];
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const scope = fields[i];
+    const origin = fields[i + 1];
     // Only files: the settings gitRead itself passes with -c come from the command line.
     if (!origin.startsWith("file:")) continue;
-    const newline = fields[i + 1].indexOf("\n");
-    const key = newline < 0 ? fields[i + 1] : fields[i + 1].slice(0, newline);
-    const value = newline < 0 ? "" : fields[i + 1].slice(newline + 1);
-    const file = origin.startsWith("file:") ? origin.slice(5) : "";
-    const fromFile = file ? normalize(isAbsolute(file) ? file : join(PROJECT_DIR, file)) : "";
-    const shown = `${key} = ${value}`;
-    if (fromFile && (await pointsIntoProject(fromFile, PROJECT_DIR))) return `git reads its configuration from a file in the folder (${fromFile.slice(PROJECT_DIR.length + 1) || fromFile})`;
+    const newline = fields[i + 2].indexOf("\n");
+    const key = newline < 0 ? fields[i + 2] : fields[i + 2].slice(0, newline);
+    const value = newline < 0 ? "" : fields[i + 2].slice(newline + 1);
+    const file = origin.slice(5);
+    const fromFile = normalize(isAbsolute(file) ? file : join(PROJECT_DIR, file));
+    const shownFile = inside(fromFile, PROJECT_DIR) ? fromFile.slice(PROJECT_DIR.length + 1) : fromFile;
+    const shown = `${key} = ${value}, ${scope} configuration, set in ${shownFile}`;
+    const pointOut = `point ${key} outside the folder, or remove it from ${shownFile}`;
+    if (await pointsIntoProject(fromFile, PROJECT_DIR)) return { why: `git reads its ${scope} configuration from a file in the folder (${shownFile})`, fix: "move that file out of the folder" };
     if (key === "core.hookspath") {
       // A hooks folder is in the project when a hook in it would be.
-      if (await pointsIntoProject(join(value, "pre-commit"), PROJECT_DIR)) return `git runs its hooks from the folder (${shown})`;
+      if (await pointsIntoProject(join(value, "pre-commit"), PROJECT_DIR)) return { why: `git runs its hooks from the folder (${shown})`, fix: pointOut };
     } else if (key === "include.path" || /^includeif\..+\.path$/.test(key)) {
-      if (await pointsIntoProject(value, fromFile ? dirname(fromFile) : join(PROJECT_DIR, ".git"))) return `git reads configuration from the folder (${shown})`;
+      if (await pointsIntoProject(value, dirname(fromFile))) return { why: `git reads configuration from the folder (${shown})`, fix: pointOut };
     } else if (COMMAND_KEY.test(key)) {
       if (key === "core.fsmonitor" && GIT_BOOLEAN.test(value.trim())) continue;
       // An alias without "!" runs git itself; one with "!" is a shell command git runs at the top of the folder.
       if (key.startsWith("alias.")) {
         if (!value.trimStart().startsWith("!")) continue;
-        return `git runs an alias through the shell at the top of the folder (${shown})`;
+        return { why: `git runs an alias through the shell at the top of the folder (${shown})`, fix: `move ${key} to your own configuration (git config --global), or remove it from ${shownFile}` };
       }
-      if (shellSyntax(value)) return `git runs a command through the shell whose parts can't be checked (${shown})`;
+      if (shellSyntax(value)) return { why: `git runs a command through the shell whose parts can't be checked (${shown})`, fix: `write ${key} without that shell syntax, or remove it from ${shownFile}` };
       // A word that is a path, or a later word (an argument, not the program, which the shell finds on PATH) naming a
       // file at the top of the folder: git runs these commands there.
       const words = commandWords(value);
@@ -477,7 +483,7 @@ async function configProblem() {
         const word = words[w];
         const named = word.includes("/") || word.startsWith("~") ||
           (w > 0 && (await lstat(join(PROJECT_DIR, word)).then((info) => info.isFile() || info.isSymbolicLink(), () => false)));
-        if (named && (await pointsIntoProject(word, PROJECT_DIR))) return `git runs a command from the folder (${shown})`;
+        if (named && (await pointsIntoProject(word, PROJECT_DIR))) return { why: `git runs a command from the folder (${shown})`, fix: pointOut };
       }
     }
   }
@@ -503,10 +509,10 @@ async function repositoryProblem() {
   try {
     config = await configProblem();
   } catch (error) {
-    config = `its git configuration can't be checked (${error?.code ?? error?.message ?? "error"})`;
+    config = { why: `its git configuration can't be checked (${error?.code ?? error?.message ?? "error"})`, fix: "fix the configuration so git can read it" };
   }
   if (config) {
-    return `${config}, which a project folder doesn't support: the agent could put code there that git run on the host would run; point that setting outside the folder, or remove it`;
+    return `${config.why}, which a project folder doesn't support: the agent could put code there that git run on the host would run; ${config.fix}`;
   }
   let nested;
   try {

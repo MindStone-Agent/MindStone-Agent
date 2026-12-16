@@ -169,13 +169,19 @@ A plain `docker compose up -d` starts a sandbox without the folder. The gateway 
 
   The installer refuses a folder that holds either, naming it. The tools refuse to write a `.git` anywhere, but `bash` can still make either form. The exec server looks for both before every write and command, and while one is there it refuses them all (reads still work); `mindstone doctor` names it. **Never `git add` a repository the agent made inside the folder:** remove its `.git` first (git warns "adding embedded git repository" when you are about to).
 - **We recommend `git config --global safe.bareRepository explicit`** (git 2.38 and later) on the host. With it, your git doesn't use a folder of the second form unless you name it with `--git-dir`, whatever the folder holds.
-- **Git settings that run or read something in the folder aren't supported.** The agent could put code there that your own git runs. So the installer refuses a folder when the git configuration used there (the repository's, yours and the system's, and every file they include) has:
+- **Git settings that run or read something in the folder aren't supported.** The agent could put code there that your own git runs. The installer reads the git configuration used there with each setting's scope (`git config --show-scope`). In every scope (the repository's, yours and the system's, and every file they include), it refuses:
   - `core.hooksPath` in the folder (husky's `.husky/_` is one);
   - an `include.path` or `includeIf` path into it;
+  - or a configuration file that is itself in the folder.
+
+  In the repository's own configuration (the local and worktree scopes, and what they include), which the agent could write, it also refuses:
   - a setting git runs as a command (`core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `diff.external`, diff, merge and filter drivers, credential helpers, and the like) in which a word, once quotes and a leading `!` are taken out, is a path (it holds a `/` or starts with `~`) into the folder, or a word after the first names a file at the folder's top;
   - such a command that uses shell syntax beyond one simple command with plain words, whose words therefore can't be checked: `;`, `&`, `|`, `<`, `>`, parentheses, a backquote, a backslash, a newline, `*`, `?`, `[`, `]`, a brace other than in `${NAME}`, or a leading `NAME=value` (a parameter such as `"$LOCAL"` and git's `%f` are plain words);
-  - any alias that starts with `!`, whatever it says: git runs it through the shell at the top of the folder (an alias without `!` runs git itself, and is fine);
-  - or a configuration file that is itself in the folder.
+  - any alias that starts with `!`, whatever it says: git runs it through the shell at the top of the folder (an alias without `!` runs git itself, and is fine).
+
+  In yours and the system's (the global and system scopes), which only you write, it refuses only what git runs on its own: one of those command settings (aliases aren't among them) in which a word names a file in the folder (a relative path is taken from the repository's top), or whose shell syntax can't be checked. Your own aliases aren't refused: a `!` alias runs only when you type it. Keep in mind that commands you run yourself in the project folder, including your own git aliases, run what the agent wrote there.
+
+  Each refusal names the setting, its scope, the file it is set in, and what to change.
 
   The check reads a command's words, not what its program does: a simple command that names nothing in the folder but whose program reads files there on its own (`make` reads a `Makefile`, `npm run` reads `package.json`) isn't caught. Those files are among what the agent writes and the host may run later (see "What it doesn't stop").
 

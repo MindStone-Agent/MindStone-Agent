@@ -13,10 +13,23 @@
 # named for another case. Each smoke a mutant uses must first pass whole on the real files, or the run is refused.
 # ONLY=<regex of mutant ids> runs just those; MUTATION_EXPECT=<n> (default: every mutant this machine runs, when ONLY is
 # unset) fails a run that kills fewer, and a run of none fails. Ports: the smokes' own (MINDSTONE_SMOKE_PORT_BASE).
+# MUTATION_SMOKE_LIMIT=<seconds> (default 900): a smoke still running then is stopped, which is not a kill. After each
+# smoke, and every few seconds while one runs, git's fsmonitor daemons holding a file in this run's folders are stopped:
+# a mutant that lets git read the smoke's core.fsmonitor = true starts one, and git can wait on it without end.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
-T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder-mutation.XXXXXX")"
+T="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder-mutation.XXXXXX")" && pwd -P)"
+# The installer smoke's folders, in a folder of this run's own (in the home, which the installer accepts as a parent).
+MUT_PARENT="$(cd -P "$(mktemp -d "${SMOKE_PROJECT_PARENT:-${HOME}}/mindstone-project-mutation.XXXXXX")" && pwd -P)"
+export SMOKE_PROJECT_PARENT="${MUT_PARENT}"
+# stop_fsmonitors: stops each git fsmonitor daemon that holds a file in this run's folders (never another's).
+stop_fsmonitors() {
+  local pid
+  for pid in $(pgrep -f 'git fsmonitor--daemon' 2>/dev/null || true); do
+    if lsof -p "${pid}" -Fn 2>/dev/null | grep -qF -e "n${MUT_PARENT}/" -e "n${T}/"; then kill "${pid}" 2>/dev/null || true; fi
+  done
+}
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
 # The sources a mutant is written into, and what their clean builds hash to.
@@ -46,7 +59,9 @@ cleanup() {
   for i in "${!BUILT[@]}"; do
     [[ "$(sum "${BUILT[i]}")" == "${BUILT_SUMS[i]}" ]] || { echo "ERROR: ${BUILT[i]} differs from the clean build after the run" >&2; status=1; }
   done
-  rm -rf "${T}"
+  stop_fsmonitors
+  chmod -R u+rwx "${MUT_PARENT}" 2>/dev/null || true
+  rm -rf "${T}" "${MUT_PARENT}"
   # bash 3.2 reports an unbound variable to an EXIT trap as status 0: only reaching the end counts.
   # Said whatever the status: bash 3.2 reports it as 0, newer bash as 1.
   if [[ -z "${completed}" ]]; then echo "ERROR: the mutation check stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
@@ -72,15 +87,23 @@ open(dst, "w").write(s)
 PY
 
 # --- The smokes, each run whole on the real files before its first mutant --------------------------------------------
-run_smoke() { # run_smoke KIND [ENV=VALUE...]: sets out and mrc
-  local kind="$1"; shift
+LIMIT="${MUTATION_SMOKE_LIMIT:-900}"
+run_smoke() { # run_smoke KIND [ENV=VALUE...]: sets out and mrc (142: stopped at the time limit)
+  local kind="$1" watch smoke; shift
   mrc=0
   case "${kind}" in
-    installer) out="$(env "$@" bash scripts/smoke-project-folder.sh </dev/null 2>&1)" || mrc=$? ;;
-    confinement) out="$(env "$@" bash scripts/smoke-sandbox-confinement.sh </dev/null 2>&1)" || mrc=$? ;;
-    stack) out="$(env PATH="${T}/nodocker:${PATH}" "$@" bash scripts/smoke-docker-stack.sh </dev/null 2>&1)" || mrc=$? ;;
-    doctor) out="$(env "$@" bash scripts/smoke-doctor.sh </dev/null 2>&1)" || mrc=$? ;;
+    installer) smoke=(env "$@" bash scripts/smoke-project-folder.sh) ;;
+    confinement) smoke=(env "$@" bash scripts/smoke-sandbox-confinement.sh) ;;
+    stack) smoke=(env PATH="${T}/nodocker:${PATH}" "$@" bash scripts/smoke-docker-stack.sh) ;;
+    doctor) smoke=(env "$@" bash scripts/smoke-doctor.sh) ;;
   esac
+  # The watchdog ends with this run, however it ends.
+  ( while kill -0 "$$" 2>/dev/null; do sleep 5; stop_fsmonitors; done ) >/dev/null 2>&1 &
+  watch=$!
+  out="$(perl -e 'alarm shift; exec @ARGV' "${LIMIT}" "${smoke[@]}" </dev/null 2>&1)" || mrc=$?
+  kill "${watch}" 2>/dev/null || true
+  wait "${watch}" 2>/dev/null || true
+  stop_fsmonitors
 }
 FINAL_LINE_installer="Project folder smoke passed."
 FINAL_LINE_confinement="Sandbox confinement smoke passed."
@@ -111,6 +134,7 @@ judge() {
   if [[ "${mrc}" == 0 ]]; then echo "SURVIVED: ${id}" >&2; exit 1; fi
   case "${kind}" in
     installer | confinement)
+      if [[ "${mrc}" == 142 ]]; then echo "NOT A KILL: ${id} ran past the smoke's time limit (${LIMIT} s)" >&2; exit 1; fi
       if [[ "${out}" != *"check(s) failed."* ]]; then printf '%s\n' "${out}" | tail -n 5 >&2; echo "NOT A KILL: ${id} stopped the smoke before its end (exit ${mrc})" >&2; exit 1; fi
       grep -qF -- "FAIL: ${tag}" <<<"${out}" || { echo "WRONG KILL: ${id} should fail a check named '${tag}'; it failed: $(grep -m1 '^FAIL' <<<"${out}" || echo 'nothing named')" >&2; exit 1; } ;;
     stack | doctor)
@@ -320,6 +344,9 @@ installer_mutant I109 "(P6) nested-bare-refs: refused" '    d="${1%/*}"; [ "${d}
 installer_mutant I110 "(P6) cfg-alias-plain: refused" '        case "${key}" in alias.*) why="git runs an alias' '        case "${key}" in alias-never.*) why="git runs an alias'
 installer_mutant I111 "(P6) cfg-shell-list: refused" '        if shell_syntax "${value}"; then why=' '        if false; then why='
 installer_mutant I112 "(P6) cfg-quote-join: refused" $'| tr -d "\\"\'")"' $'| tr "\\"\'" \'  \')"'
+# The scope split: yours and the system's read for what git runs on its own (security review of #618, round 4).
+installer_mutant I113 "(P6c) cfg-global-alias-ok" '        case "${key}" in alias.*) [[ -n "${strict}" ]] || continue ;; esac' '        :'
+installer_mutant I114 "(P6) cfg-global-hookspath-abs: refused" '    case "${scope}" in system | global) strict="" ;; *) strict=1 ;; esac' '    case "${scope}" in system | global) continue ;; *) strict=1 ;; esac'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -410,7 +437,7 @@ server_mutant S49 "(C17) hookspath-tilde: a write" '    if (!PROJECT_HOST_DIR) r
     const rest' '    return false;
     const rest'
 server_mutant S50 "(C17) hookspath-link: a write" '    if (inside(at, project) && outsideGit(at.slice(project.length + 1))) return true;' '    void at;'
-server_mutant S51 "(C17) config-fails: git that can't list" "  if (!answer.ok) return \`its git configuration can't be read (\${answer.why})\`;" '  if (!answer.ok) return undefined;'
+server_mutant S51 "(C17) config-fails: git that can't list" '  if (!answer.ok) return { why:' '  if (!answer.ok) return undefined; if (false) return { why:'
 server_mutant S52 "(C17) outside: settings that point outside" '        const named = word.includes("/") || word.startsWith("~") ||' '        const named = true ||'
 server_mutant S53 "(C18) a running command is stopped" '        if (problem) for (const child of running) child.stopFor?.(problem);' '        void problem;'
 # A folder git would use as a repository without a .git (security review of #618, round 3).
@@ -421,7 +448,7 @@ server_mutant S55 "(C16) nested-wide: a write" '    for (let i = 0; i < level.le
 server_mutant S56 "(C17) worktree-config: a write" '  const answer = await gitRead(["config", "--includes",' '  const answer = await gitRead(["config", "--local", "--includes",'
 # Aliases with "!", shell syntax beyond one simple command, and quotes taken out as the shell does (security review of
 # #618, round 3).
-server_mutant S57 "(C17) alias-plain: a write" '        return `git runs an alias through the shell at the top of the folder (${shown})`;' '        void shown;'
+server_mutant S57 "(C17) alias-plain: a write" '        return { why: `git runs an alias through the shell' '        if (false) return { why: `git runs an alias through the shell'
 server_mutant S58 "(C17) shell-list: a write" '      if (shellSyntax(value)) return' '      if (false) return'
 server_mutant S59 "(C17) quote-join: a write" $'.replace(/["\']/g, "").split' $'.replace(/["\']/g, " ").split'
 
@@ -447,9 +474,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 171 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 173 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=171
+all=173
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

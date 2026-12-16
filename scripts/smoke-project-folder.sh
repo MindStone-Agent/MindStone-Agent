@@ -260,7 +260,7 @@ if [[ -n "${CASELESS}" ]]; then
 else
   check "(P1) a case-sensitive folder: no caseless key and no compose.project-caseless.yml" '[[ -z "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" && ! -e "${A}/compose.project-caseless.yml" ]]'
 fi
-check "(P2) nothing in the folder was created, changed or run (git only reads its index and lists its configuration, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -e "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage" -e "-c core.fsmonitor=false config --list --show-origin --includes"'
+check "(P2) nothing in the folder was created, changed or run (git only reads its index and lists its configuration, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -e "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage" -e "-c core.fsmonitor=false config --list --show-scope --show-origin --includes"'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
@@ -518,40 +518,73 @@ if [[ "$(id -u)" != 0 ]]; then
 fi
 # A git setting (the repository's, yours or the system's, and what they include) that runs or reads something in the
 # folder: hooks, includes, and commands that name a file there.
-SETTING_FIX="which a project folder doesn't support yet (the agent could put code there that your git would run); point that setting outside the folder, or remove it"
+SETTING_WHY="which a project folder doesn't support yet (the agent could put code there that your git would run)"
+SHELLCMD="git runs a command through the shell whose parts can't be checked"
+# setting_fix WANT: the fix a refusal naming WANT ends with: the setting and the file, from WANT's "(key = value, ...,
+# set in file)".
+setting_fix() {
+  local k="${1#*(}" f="${1##*, set in }"
+  k="${k%% = *}"; f="${f%)}"
+  case "$1" in
+    "${SHELLCMD} ("*) printf 'write %s without that shell syntax, or remove it from %s' "${k}" "${f}" ;;
+    "git runs an alias "*) printf 'move %s to your own configuration (git config --global), or remove it from %s' "${k}" "${f}" ;;
+    *) printf 'point %s outside the folder, or remove it from %s' "${k}" "${f}" ;;
+  esac
+}
+# setting_refused LABEL WANT: the repo P/LABEL is refused naming WANT (with the place in it) and its fix.
+setting_refused() { refused_exact "$1" "$2, ${SETTING_WHY}; $(setting_fix "$2")" --project "${P}/$1"; }
 setting() { # setting LABEL WANT KEY VALUE: the repo P/LABEL with KEY = VALUE in its .git/config is refused, naming WANT
   mkrepo "${P}/$1"; "${REAL_GIT}" -C "${P}/$1" config "$3" "$4"
-  refused_exact "$1" "$2, ${SETTING_FIX}" --project "${P}/$1"
+  setting_refused "$1" "$2"
 }
-setting cfg-hookspath "git runs its hooks from the folder (core.hooksPath = .githooks, set in .git/config)" core.hooksPath .githooks
-setting cfg-husky "git runs its hooks from the folder (core.hooksPath = .husky/_, set in .git/config)" core.hooksPath .husky/_
-setting cfg-hookspath-abs "git runs its hooks from the folder (core.hooksPath = ${P}/cfg-hookspath-abs/tools/hooks, set in .git/config)" core.hooksPath "${P}/cfg-hookspath-abs/tools/hooks"
+setting cfg-hookspath "git runs its hooks from the folder (core.hooksPath = .githooks, local configuration, set in .git/config)" core.hooksPath .githooks
+setting cfg-husky "git runs its hooks from the folder (core.hooksPath = .husky/_, local configuration, set in .git/config)" core.hooksPath .husky/_
+setting cfg-hookspath-abs "git runs its hooks from the folder (core.hooksPath = ${P}/cfg-hookspath-abs/tools/hooks, local configuration, set in .git/config)" core.hooksPath "${P}/cfg-hookspath-abs/tools/hooks"
 ln -s "${P}/cfg-hookspath-link" "${PARENT}/plink"
-setting cfg-hookspath-link "git runs its hooks from the folder (core.hooksPath = ${PARENT}/plink/hooks, set in .git/config)" core.hooksPath "${PARENT}/plink/hooks"
-setting cfg-include "git reads configuration from the folder (include.path = ../shared.gitconfig, set in .git/config)" include.path ../shared.gitconfig
-setting cfg-includeif "git reads configuration from the folder (includeif.gitdir:/elsewhere/.path = ${P}/cfg-includeif/team.gitconfig, set in .git/config)" "includeIf.gitdir:/elsewhere/.path" "${P}/cfg-includeif/team.gitconfig"
-setting cfg-fsmonitor "git runs a command from the folder (core.fsmonitor = ./tools/fsmon.sh, set in .git/config)" core.fsmonitor ./tools/fsmon.sh
-setting cfg-sshcommand "git runs a command from the folder (core.sshcommand = ssh -F tools/ssh_config, set in .git/config)" core.sshCommand "ssh -F tools/ssh_config"
-setting cfg-diff-external "git runs a command from the folder (diff.external = tools/diff.sh, set in .git/config)" diff.external tools/diff.sh
-setting cfg-filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, set in .git/config)" filter.x.smudge "node tools/smudge.js"
-setting cfg-merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
+setting cfg-hookspath-link "git runs its hooks from the folder (core.hooksPath = ${PARENT}/plink/hooks, local configuration, set in .git/config)" core.hooksPath "${PARENT}/plink/hooks"
+setting cfg-include "git reads configuration from the folder (include.path = ../shared.gitconfig, local configuration, set in .git/config)" include.path ../shared.gitconfig
+setting cfg-includeif "git reads configuration from the folder (includeif.gitdir:/elsewhere/.path = ${P}/cfg-includeif/team.gitconfig, local configuration, set in .git/config)" "includeIf.gitdir:/elsewhere/.path" "${P}/cfg-includeif/team.gitconfig"
+setting cfg-fsmonitor "git runs a command from the folder (core.fsmonitor = ./tools/fsmon.sh, local configuration, set in .git/config)" core.fsmonitor ./tools/fsmon.sh
+setting cfg-sshcommand "git runs a command from the folder (core.sshcommand = ssh -F tools/ssh_config, local configuration, set in .git/config)" core.sshCommand "ssh -F tools/ssh_config"
+setting cfg-diff-external "git runs a command from the folder (diff.external = tools/diff.sh, local configuration, set in .git/config)" diff.external tools/diff.sh
+setting cfg-filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, local configuration, set in .git/config)" filter.x.smudge "node tools/smudge.js"
+setting cfg-merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, local configuration, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
 # An alias with "!" is a shell command git runs at the top of the folder: refused whatever it says.
-setting cfg-alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh, set in .git/config)" alias.t '!cd tools && sh build.sh'
-setting cfg-alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline, set in .git/config)" alias.lg '!git log --oneline'
+setting cfg-alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh, local configuration, set in .git/config)" alias.t '!cd tools && sh build.sh'
+setting cfg-alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline, local configuration, set in .git/config)" alias.lg '!git log --oneline'
 # A command with shell syntax beyond one simple command with plain words: its words can't be checked.
-SHELLCMD="git runs a command through the shell whose parts can't be checked"
-setting cfg-shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh, set in .git/config)" core.pager 'cd tools && sh pager.sh'
-setting cfg-shell-pipe "${SHELLCMD} (core.pager = cat | less -R, set in .git/config)" core.pager 'cat | less -R'
-setting cfg-shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi, set in .git/config)" core.editor 'ENV=editor.rc vi'
+setting cfg-shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh, local configuration, set in .git/config)" core.pager 'cd tools && sh pager.sh'
+setting cfg-shell-pipe "${SHELLCMD} (core.pager = cat | less -R, local configuration, set in .git/config)" core.pager 'cat | less -R'
+setting cfg-shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi, local configuration, set in .git/config)" core.editor 'ENV=editor.rc vi'
 # Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
 mkrepo "${P}/cfg-quote-join"; : >"${P}/cfg-quote-join/build.sh"; "${REAL_GIT}" -C "${P}/cfg-quote-join" config filter.x.clean 'sh "build"".sh"'
-refused_exact cfg-quote-join "git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", set in .git/config), ${SETTING_FIX}" --project "${P}/cfg-quote-join"
+setting_refused cfg-quote-join "git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", local configuration, set in .git/config)"
 # Your own configuration: a relative core.hooksPath is taken in each repository's folder; a configuration file in it.
 printf '[core]\n\thooksPath = .githooks\n' >"${TMP_DIR}/relative-hooks.gitconfig"
 mkrepo "${P}/cfg-global-hooks"
-GIT_CONFIG_GLOBAL="${TMP_DIR}/relative-hooks.gitconfig" refused_exact cfg-global-hooks "git runs its hooks from the folder (core.hooksPath = .githooks, set in ${TMP_DIR}/relative-hooks.gitconfig), ${SETTING_FIX}" --project "${P}/cfg-global-hooks"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/relative-hooks.gitconfig" setting_refused cfg-global-hooks "git runs its hooks from the folder (core.hooksPath = .githooks, global configuration, set in ${TMP_DIR}/relative-hooks.gitconfig)"
 mkrepo "${P}/cfg-global-file"; printf '[user]\n\tname = t\n' >"${P}/cfg-global-file/team.gitconfig"
-GIT_CONFIG_GLOBAL="${P}/cfg-global-file/team.gitconfig" refused_exact cfg-global-file "git reads its configuration from a file in the folder (${P}/cfg-global-file/team.gitconfig), ${SETTING_FIX}" --project "${P}/cfg-global-file"
+GIT_CONFIG_GLOBAL="${P}/cfg-global-file/team.gitconfig" refused_exact cfg-global-file "git reads its global configuration from a file in the folder (${P}/cfg-global-file/team.gitconfig), ${SETTING_WHY}; move that file out of the folder" --project "${P}/cfg-global-file"
+# The scope split: yours and the system's are read for what git runs on its own. An alias of yours runs only when you
+# type it, so a "!" alias and a pager there are accepted; a setting git runs by itself that names a file in the folder
+# (by a relative path, taken in the repository's folder, or an absolute one) is refused, naming its scope and file.
+global_cfg() { # global_cfg NAME KEY VALUE [KEY VALUE...]: writes TMP_DIR/NAME.gitconfig with those settings
+  local f="${TMP_DIR}/$1.gitconfig"; shift; : >"${f}"
+  while [[ $# -gt 1 ]]; do "${REAL_GIT}" config -f "${f}" "$1" "$2"; shift 2; done
+}
+mkrepo "${P}/cfg-global-alias-ok"
+global_cfg alias-ok alias.lg '!git log --oneline | head' core.pager 'less -FRX'
+GIT_CONFIG_GLOBAL="${TMP_DIR}/alias-ok.gitconfig" run "${S}/cfg-global-alias-ok" --project "${P}/cfg-global-alias-ok"
+check "(P6c) cfg-global-alias-ok: your own \"!\" alias and pager are accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-global-alias-ok" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-global-alias-ok" ]]'
+global_setting() { # global_setting LABEL WANT KEY VALUE: the repo P/LABEL, with KEY = VALUE in your configuration, is refused
+  mkrepo "${P}/$1"; global_cfg "$1" "$3" "$4"
+  GIT_CONFIG_GLOBAL="${TMP_DIR}/$1.gitconfig" setting_refused "$1" "$2"
+}
+GLOBAL_AT() { printf 'global configuration, set in %s' "${TMP_DIR}/$1.gitconfig"; }
+global_setting cfg-global-hookspath-abs "git runs its hooks from the folder (core.hooksPath = ${P}/cfg-global-hookspath-abs/.githooks, $(GLOBAL_AT cfg-global-hookspath-abs))" core.hooksPath "${P}/cfg-global-hookspath-abs/.githooks"
+global_setting cfg-global-fsmonitor-rel "git runs a command from the folder (core.fsmonitor = tools/fsmon.sh, $(GLOBAL_AT cfg-global-fsmonitor-rel))" core.fsmonitor tools/fsmon.sh
+global_setting cfg-global-fsmonitor-abs "git runs a command from the folder (core.fsmonitor = ${P}/cfg-global-fsmonitor-abs/tools/fsmon.sh, $(GLOBAL_AT cfg-global-fsmonitor-abs))" core.fsmonitor "${P}/cfg-global-fsmonitor-abs/tools/fsmon.sh"
+global_setting cfg-global-pager-unchecked "${SHELLCMD} (core.pager = less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-unchecked))" core.pager 'less $(cat tools/x)'
 # A configuration git can't read (here your own; the repository's own fails the index read before this).
 printf '[core\n' >"${TMP_DIR}/broken.gitconfig"; mkrepo "${P}/cfg-unreadable"
 GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-unreadable "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" --project "${P}/cfg-unreadable"

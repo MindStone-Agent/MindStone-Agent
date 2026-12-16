@@ -1055,6 +1055,33 @@ in_folder() {
   return 1
 }
 
+# command_words VALUE: sets WORDS to the words of VALUE as the shell would split one simple command, roughly: quotes
+# taken out (the shell joins p"".sh into p.sh), and a leading "!" dropped from each.
+command_words() {
+  local word split=()
+  WORDS=()
+  read -r -a split <<<"$(printf '%s' "$1" | tr -d "\"'")"
+  for word in ${split[@]+"${split[@]}"}; do
+    word="${word#!}"
+    [[ -z "${word}" ]] || WORDS+=("${word}")
+  done
+}
+
+# words_point_in DIR VALUE: 0 when a word of the simple command VALUE is a path (it holds a / or starts with ~) into
+# DIR, or a word after the first (an argument, not the program, which the shell finds on PATH) names a file at DIR's
+# top: git runs these commands there.
+words_point_in() {
+  local dir="$1" word first=1
+  command_words "$2"
+  for word in ${WORDS[@]+"${WORDS[@]}"}; do
+    if [[ "${word}" == */* || "${word}" == "~"* ]] || [[ -z "${first}" && ( -f "${dir}/${word}" || -L "${dir}/${word}" ) ]]; then
+      if in_folder "${dir}" "${word}" "${dir}"; then return 0; fi
+    fi
+    first=""
+  done
+  return 1
+}
+
 # shell_syntax VALUE: 0 when a command git runs through the shell is more than one simple command with plain words:
 # operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), or a
 # leading NAME=value. Parameters such as "$LOCAL" and git's %f placeholders are plain words.
@@ -1069,59 +1096,61 @@ shell_syntax() {
 }
 
 # git_config_points_in DIR: prints why the git configuration used in DIR (the system's, yours, the repository's, and every
-# file they include) makes git run, or read configuration from, something in DIR the agent could write, and returns 0;
-# 1 when nothing does; 2 when it can't be read. That is: a configuration file in DIR; core.hooksPath in DIR (husky's
-# .husky/_, ignored by git status, is one); an include or includeIf path into DIR (whether or not its condition holds
-# now); or a setting whose command names a file in DIR (core.fsmonitor, core.sshCommand, diff.external, diff, merge and
-# filter drivers, and the like). git only lists the configuration here; nothing it names runs.
+# file they include) makes git run, or read configuration from, something in DIR the agent could write, then \037 and
+# the fix, and returns 0; 1 when nothing does; 2 when it can't be read. git only lists the configuration here; nothing
+# it names runs. The scope of each setting (git config --show-scope) decides how it is read:
+# - every scope: a configuration file in DIR; core.hooksPath in DIR (husky's .husky/_, ignored by git status, is one);
+#   an include or includeIf path into DIR (whether or not its condition holds now);
+# - the repository's own (local and worktree scopes, and what they include), which the agent could write: every alias
+#   that starts with "!", any command with shell syntax beyond one simple command (shell_syntax), and a command a word
+#   of which names a file in DIR (words_point_in);
+# - the system's and yours (system and global scopes, and what they include), which only you write: the settings git
+#   runs on its own (core.fsmonitor, core.sshCommand, diff.external, diff, merge and filter drivers, and the like),
+#   refused when a word names a file in DIR or the command can't be checked. Your aliases run only when you type them.
 git_config_points_in() {
-  local dir="$1" list origin kv key value file word words=() why="" checked="" first fields=() i
-  # -z: each setting is its origin and then "key<newline>value", each ended by a NUL, with paths as they are (without
-  # it git quotes a path with an accented letter in it, which would read as a relative one). The NULs become \037, which
-  # the shell can hold.
-  list="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" -c core.fsmonitor=false config --list --show-origin --includes -z 2>/dev/null | tr '\0' '\037')" || return 2
+  local dir="$1" list scope origin kv key value file shown where strict why="" fix="" checked="" fields=() i
+  # -z: each setting is its scope, its origin and then "key<newline>value", each ended by a NUL, with paths as they are
+  # (without it git quotes a path with an accented letter in it, which would read as a relative one). The NULs become
+  # \037, which the shell can hold.
+  list="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" -c core.fsmonitor=false config --list --show-scope --show-origin --includes -z 2>/dev/null | tr '\0' '\037')" || return 2
   IFS=$'\037' read -r -d '' -a fields <<<"${list}" || true
-  for (( i = 0; i + 1 < ${#fields[@]}; i += 2 )); do
-    origin="${fields[i]}"; kv="${fields[i + 1]}"
+  for (( i = 0; i + 2 < ${#fields[@]}; i += 3 )); do
+    scope="${fields[i]}"; origin="${fields[i + 1]}"; kv="${fields[i + 2]}"
     key="${kv%%$'\n'*}"; value=""; [[ "${kv}" != *$'\n'* ]] || value="${kv#*$'\n'}"
     case "${origin}" in file:*) file="${origin#file:}" ;; *) continue ;; esac
+    # Only the system's and yours are read for what git runs on its own; any other scope is read strictly.
+    case "${scope}" in system | global) strict="" ;; *) strict=1 ;; esac
     [[ "${file}" == /* ]] || file="${dir}/${file}"
+    shown="${file#"${dir}/"}"
+    where="${scope} configuration, set in ${shown}"
     if [[ "${file}" != "${checked}" ]]; then
       checked="${file}"
-      if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its configuration from a file in the folder ($(lexical "${file}"))"; break; fi
+      if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its ${scope} configuration from a file in the folder ($(lexical "${file}"))"; fix="move that file out of the folder"; break; fi
     fi
     case "${key}" in
       core.hookspath)
         # A hooks folder is in the folder when a hook in it would be.
-        if [[ -n "${value}" ]] && in_folder "${dir}" "${value%/}/pre-commit" "${dir}"; then why="git runs its hooks from the folder (core.hooksPath = ${value}, set in ${file#"${dir}/"})"; break; fi ;;
+        if [[ -n "${value}" ]] && in_folder "${dir}" "${value%/}/pre-commit" "${dir}"; then why="git runs its hooks from the folder (core.hooksPath = ${value}, ${where})"; fix="point core.hooksPath outside the folder, or remove it from ${shown}"; break; fi ;;
       include.path | includeif.*.path)
-        if [[ -n "${value}" ]] && in_folder "${dir}" "${value}" "$(dirname "${file}")"; then why="git reads configuration from the folder (${key} = ${value}, set in ${file#"${dir}/"})"; break; fi ;;
+        if [[ -n "${value}" ]] && in_folder "${dir}" "${value}" "$(dirname "${file}")"; then why="git reads configuration from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break; fi ;;
       core.fsmonitor | core.sshcommand | core.gitproxy | core.askpass | core.editor | core.pager | core.alternaterefscommand | \
       sequence.editor | diff.external | gpg.program | credential.helper | uploadpack.packobjectshook | \
       diff.*.command | diff.*.textconv | merge.*.driver | filter.*.clean | filter.*.smudge | filter.*.process | \
       gpg.*.program | credential.*.helper | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | \
       pager.* | remote.*.uploadpack | remote.*.receivepack | alias.*)
         case "${key}" in core.fsmonitor) [[ ! "${value}" =~ ^([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|1|0)$ ]] || continue ;; alias.*) [[ "${value}" == '!'* ]] || continue ;; esac
-        # An alias with "!" is a shell command git runs at the top of the folder (one without runs git itself).
-        case "${key}" in alias.*) why="git runs an alias through the shell at the top of the folder (${key} = ${value}, set in ${file#"${dir}/"})"; break ;; esac
+        # Your own aliases and the system's run only when you type them, like any command you run yourself.
+        case "${key}" in alias.*) [[ -n "${strict}" ]] || continue ;; esac
+        # An alias with "!" in the repository's configuration is a shell command git runs at the top of the folder (one
+        # without runs git itself).
+        case "${key}" in alias.*) why="git runs an alias through the shell at the top of the folder (${key} = ${value}, ${where})"; fix="move ${key} to your own configuration (git config --global), or remove it from ${shown}"; break ;; esac
         # Shell syntax beyond one simple command with plain words (shell_syntax), whose words can't be checked.
-        if shell_syntax "${value}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, set in ${file#"${dir}/"})"; break; fi
-        # Each word that is a path, or a later word (an argument, not the program, which the shell finds on PATH) naming a
-        # file at the top of the folder: git runs these commands there. Quotes are taken out, as the shell joins p"".sh.
-        read -r -a words <<<"$(printf '%s' "${value}" | tr -d "\"'")"
-        first=1
-        for word in ${words[@]+"${words[@]}"}; do
-          word="${word#!}"
-          [[ -n "${word}" ]] || continue
-          if [[ "${word}" == */* || "${word}" == "~"* ]] || [[ -z "${first}" && ( -f "${dir}/${word}" || -L "${dir}/${word}" ) ]]; then
-            if in_folder "${dir}" "${word}" "${dir}"; then why="git runs a command from the folder (${key} = ${value}, set in ${file#"${dir}/"})"; break 2; fi
-          fi
-          first=""
-        done ;;
+        if shell_syntax "${value}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break; fi
+        if words_point_in "${dir}" "${value}"; then why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break; fi ;;
     esac
   done
   [[ -n "${why}" ]] || return 1
-  printf '%s' "${why}"
+  printf '%s\037%s' "${why}" "${fix}"
 }
 
 # Whether this runs in WSL (Windows): a project folder there waits for its Windows test, as install-stack.ps1's does.
@@ -1182,7 +1211,7 @@ engine_class() {
 # Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
 # in the folder.
 check_project_dir() {
-  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested fix
   user="$(id -un 2>/dev/null || id -u)"
   PROJECT_RESOLVED=""
   # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
@@ -1285,8 +1314,9 @@ check_project_dir() {
   esac
   # 14. A git configuration that makes git run, or read configuration from, a file in the folder (git_config_points_in).
   rc=0; why="$(git_config_points_in "${dir}")" || rc=$?
+  fix="${why#*$'\037'}"; why="${why%%$'\037'*}"
   case "${rc}" in
-    0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); point that setting outside the folder, or remove it" ;;
+    0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); ${fix}" ;;
     2) project_refuse "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" ;;
   esac
   # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.

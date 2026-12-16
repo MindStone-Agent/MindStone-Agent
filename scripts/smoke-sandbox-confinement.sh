@@ -20,6 +20,7 @@
 #            reads something in the folder (hooks, includes, commands), named by path, by the host's path, through a
 #            link or from ~; settings pointing elsewhere don't
 #   (C18)    a command already running when one of those appears is stopped
+#   (C19)    the exec server and the installer's own check give the same verdict on the same repository configuration
 #   (C1) (G1-G4) the gateway's own sandbox tools against the same server: see the second half
 # SERVER (default sandbox/server.mjs) runs another copy (the mutation check does). Ports: base+86 to base+89.
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
@@ -374,44 +375,57 @@ rm -f "${PROJECT}/src/after.py"
 
 echo "== (C17) a git setting that runs or reads something in the folder =="
 CONFIGURED="which a project folder doesn't support: the agent could put code there that git run on the host would run"
+SHELLCMD="git runs a command through the shell whose parts can't be checked"
+# setting_fix WANT: the fix a refusal naming WANT ends with: the setting and the file, from WANT's "(key = value, ...,
+# set in file)".
+setting_fix() {
+  local k="${1#*(}" f="${1##*, set in }"
+  k="${k%% = *}"; f="${f%)}"
+  case "$1" in
+    "${SHELLCMD} ("*) printf 'write %s without that shell syntax, or remove it from %s' "${k}" "${f}" ;;
+    "git runs an alias "*) printf 'move %s to your own configuration (git config --global), or remove it from %s' "${k}" "${f}" ;;
+    *) printf 'point %s outside the folder, or remove it from %s' "${k}" "${f}" ;;
+  esac
+}
+# configured LABEL WANT: writes and commands are refused naming WANT (with its place), then the fix.
+configured() { expect_unusable "(C17) $1" "$2, ${CONFIGURED}; $(setting_fix "$2")"; }
 # setting LABEL WANT KEY VALUE: with KEY = VALUE in .git/config, writes and commands are refused naming WANT; then unset.
 setting() {
   gw config "$3" "$4"
-  expect_unusable "(C17) $1" "$2, ${CONFIGURED}"
+  configured "$1" "$2"
   gw config --unset "$3"
 }
-setting hookspath "git runs its hooks from the folder (core.hookspath = .githooks)" core.hooksPath .githooks
-setting husky "git runs its hooks from the folder (core.hookspath = .husky/_)" core.hooksPath .husky/_
-setting hookspath-abs "git runs its hooks from the folder (core.hookspath = ${PROJECT}/tools/hooks)" core.hooksPath "${PROJECT}/tools/hooks"
-setting hookspath-host "git runs its hooks from the folder (core.hookspath = ${HOST_PROJECT}/.githooks)" core.hooksPath "${HOST_PROJECT}/.githooks"
-setting hookspath-tilde "git runs its hooks from the folder (core.hookspath = ~/game/.githooks)" core.hooksPath "~/game/.githooks"
+setting hookspath "git runs its hooks from the folder (core.hookspath = .githooks, local configuration, set in .git/config)" core.hooksPath .githooks
+setting husky "git runs its hooks from the folder (core.hookspath = .husky/_, local configuration, set in .git/config)" core.hooksPath .husky/_
+setting hookspath-abs "git runs its hooks from the folder (core.hookspath = ${PROJECT}/tools/hooks, local configuration, set in .git/config)" core.hooksPath "${PROJECT}/tools/hooks"
+setting hookspath-host "git runs its hooks from the folder (core.hookspath = ${HOST_PROJECT}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PROJECT}/.githooks"
+setting hookspath-tilde "git runs its hooks from the folder (core.hookspath = ~/game/.githooks, local configuration, set in .git/config)" core.hooksPath "~/game/.githooks"
 ln -s "${PROJECT}" "${OUTSIDE}/plink"
-setting hookspath-link "git runs its hooks from the folder (core.hookspath = ${OUTSIDE}/plink/hooks)" core.hooksPath "${OUTSIDE}/plink/hooks"
+setting hookspath-link "git runs its hooks from the folder (core.hookspath = ${OUTSIDE}/plink/hooks, local configuration, set in .git/config)" core.hooksPath "${OUTSIDE}/plink/hooks"
 rm -f "${OUTSIDE}/plink"
-setting include "git reads configuration from the folder (include.path = ../shared.gitconfig)" include.path ../shared.gitconfig
-setting includeif "git reads configuration from the folder (includeif.gitdir:/elsewhere/.path = ${PROJECT}/team.gitconfig)" "includeIf.gitdir:/elsewhere/.path" "${PROJECT}/team.gitconfig"
-setting fsmonitor "git runs a command from the folder (core.fsmonitor = ./tools/fsmon.sh)" core.fsmonitor ./tools/fsmon.sh
-setting sshcommand "git runs a command from the folder (core.sshcommand = ssh -F tools/ssh_config)" core.sshCommand "ssh -F tools/ssh_config"
-setting diff-external "git runs a command from the folder (diff.external = tools/diff.sh)" diff.external tools/diff.sh
-setting filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js)" filter.x.smudge "node tools/smudge.js"
-setting merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B)" merge.x.driver "tools/merge.sh %O %A %B"
+setting include "git reads configuration from the folder (include.path = ../shared.gitconfig, local configuration, set in .git/config)" include.path ../shared.gitconfig
+setting includeif "git reads configuration from the folder (includeif.gitdir:/elsewhere/.path = ${PROJECT}/team.gitconfig, local configuration, set in .git/config)" "includeIf.gitdir:/elsewhere/.path" "${PROJECT}/team.gitconfig"
+setting fsmonitor "git runs a command from the folder (core.fsmonitor = ./tools/fsmon.sh, local configuration, set in .git/config)" core.fsmonitor ./tools/fsmon.sh
+setting sshcommand "git runs a command from the folder (core.sshcommand = ssh -F tools/ssh_config, local configuration, set in .git/config)" core.sshCommand "ssh -F tools/ssh_config"
+setting diff-external "git runs a command from the folder (diff.external = tools/diff.sh, local configuration, set in .git/config)" diff.external tools/diff.sh
+setting filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, local configuration, set in .git/config)" filter.x.smudge "node tools/smudge.js"
+setting merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, local configuration, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
 # An alias with "!" is a shell command git runs at the top of the folder: refused whatever it says.
-setting alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh)" alias.t '!cd tools && sh build.sh'
-setting alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline)" alias.lg '!git log --oneline'
+setting alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh, local configuration, set in .git/config)" alias.t '!cd tools && sh build.sh'
+setting alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline, local configuration, set in .git/config)" alias.lg '!git log --oneline'
 # A command with shell syntax beyond one simple command with plain words: its words can't be checked.
-SHELLCMD="git runs a command through the shell whose parts can't be checked"
-setting shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh)" core.pager 'cd tools && sh pager.sh'
-setting shell-pipe "${SHELLCMD} (core.pager = cat | less -R)" core.pager 'cat | less -R'
-setting shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi)" core.editor 'ENV=editor.rc vi'
+setting shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh, local configuration, set in .git/config)" core.pager 'cd tools && sh pager.sh'
+setting shell-pipe "${SHELLCMD} (core.pager = cat | less -R, local configuration, set in .git/config)" core.pager 'cat | less -R'
+setting shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi, local configuration, set in .git/config)" core.editor 'ENV=editor.rc vi'
 # Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
 : >"${PROJECT}/build.sh"
 # (The answer is JSON, so the quotes in the setting come back as \".)
-setting quote-join 'git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\")' filter.x.clean 'sh "build"".sh"'
+setting quote-join 'git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", local configuration, set in .git/config)' filter.x.clean 'sh "build"".sh"'
 rm -f "${PROJECT}/build.sh"
 # The worktree's own configuration (.git/config.worktree), which git reads when extensions.worktreeConfig is on.
 gw config extensions.worktreeConfig true
 gw config --worktree core.hooksPath .husky/_
-expect_unusable "(C17) worktree-config" "git runs its hooks from the folder (core.hookspath = .husky/_), ${CONFIGURED}"
+configured worktree-config "git runs its hooks from the folder (core.hookspath = .husky/_, worktree configuration, set in .git/config.worktree)"
 # With the extension off git doesn't read that file, so neither does the check.
 gw config --unset extensions.worktreeConfig
 call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
@@ -430,6 +444,40 @@ call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${P
 check "(C17) outside: settings that point outside the folder leave it usable" '[[ "${status}" == 204 ]]'
 rm -f "${PROJECT}/src/after.py"
 for key in core.hooksPath core.fsmonitor core.sshCommand filter.lfs.clean include.path alias.st core.pager mergetool.y.cmd; do gw config --unset "${key}"; done
+
+echo "== (C19) the exec server and the installer read the repository's configuration alike =="
+# The installer's own check (git_config_points_in and what it calls, taken from install-stack.sh) and the exec server
+# give the same verdict on the same repository configuration, case by case; the system's and yours are off for both.
+INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
+for fn in lexical is_or_under inside_or_at in_folder command_words words_point_in shell_syntax git_config_points_in; do
+  eval "$(awk -v f="${fn}" '!on && $0 ~ "^" f "\\(\\) \\{" { if ($0 ~ /\}$/) { print; exit } on = 1 } on { print } on && /^\}$/ { exit }' "${INSTALLER}")"
+  declare -F "${fn}" >/dev/null || { echo "FAIL: (C19) ${fn} can't be read from ${INSTALLER}"; FAILED=$((FAILED + 1)); }
+done
+eval "$(grep -E '^(SHELL_SYNTAX_RE|SHELL_PARAM_BRACED|PLAIN_PARAM_RE)=' "${INSTALLER}")"
+# parity LABEL WANT KEY VALUE [FILE...]: with KEY = VALUE in .git/config and each FILE made at the top of the project,
+# the server (a write) and the installer both give WANT (accepted or refused); then all of it is undone.
+parity() {
+  local label="$1" want="$2" key="$3" value="$4" f server installer rc; shift 4
+  for f in "$@"; do mkdir -p "$(dirname "${PROJECT}/${f}")"; : >"${PROJECT}/${f}"; done
+  gw config "${key}" "${value}"
+  call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/parity.py")")"
+  case "${status}" in 204) server=accepted ;; 503) server=refused ;; *) server="answered ${status}" ;; esac
+  rm -f "${PROJECT}/src/parity.py"
+  rc=0; GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git_config_points_in "${PROJECT}" >/dev/null || rc=$?
+  case "${rc}" in 0) installer=refused ;; 1) installer=accepted ;; *) installer="failed (${rc})" ;; esac
+  check "(C19) parity ${label}: the server and the installer both say ${want} (server ${server}, installer ${installer})" '[[ "${server}" == "${want}" && "${installer}" == "${want}" ]]'
+  gw config --unset "${key}"
+  for f in "$@"; do rm -f "${PROJECT}/${f}"; done
+}
+parity hookspath refused core.hooksPath .githooks
+parity alias-bang refused alias.lg '!git log --oneline'
+parity alias-plain accepted alias.st status
+parity pager-plain accepted core.pager 'less -FRX'
+parity pager-pipe refused core.pager 'cat | less -R'
+parity pager-names-top refused core.pager 'less p.sh' p.sh
+parity program-at-top accepted core.pager 'p.sh' p.sh
+parity merge-params accepted mergetool.y.cmd '/opt/tools/merge.sh "${LOCAL}" "$REMOTE"'
+parity filter-quote-join refused filter.x.clean 'sh "p"".sh"' p.sh
 
 echo "== (C18) a command already running when another repository appears is stopped =="
 long_start="$(date +%s)"
