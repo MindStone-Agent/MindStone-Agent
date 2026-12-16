@@ -389,7 +389,9 @@ for (const [id, entry] of Object.entries(phase)) {
   const label = `[${entry.case}] ${id}`;
   const listed = (models.providers ?? []).find((provider) => provider.id === id);
   if (!listed) fail(`${label}: /admin/models doesn't list the provider`);
-  else if (listed.availableModelCount !== 0) fail(`${label}: sink: the provider is offered as available: ${JSON.stringify(listed)}`);
+  // Availability is Pi's resolver's view, which a stored credential's env value doesn't pass through ("available":
+  // false in the phase): that entry is refused by the check before each call, below.
+  else if (entry.available !== false && listed.availableModelCount !== 0) fail(`${label}: sink: the provider is offered as available: ${JSON.stringify(listed)}`);
   const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
   if (entry.turn !== false) {
     const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
@@ -420,7 +422,7 @@ process.stdout.write(JSON.stringify({
   lmstudio: { case: "header copy of an MCP token", path: "a-lm", apiKey: "lm-studio", headers: { Authorization: `Bearer ${s["mcp-docs.token"]}` }, secret: "mcp-docs.token", field: "header \"Authorization\"" },
   ollama: { case: "auth.json key copy of a secret with no owner", path: "a-ol", auth: { key: s["old.secret"] }, secret: "old.secret", field: "stored API key" },
   "enterprise-openai": { case: "enterprise header copy of another endpoint", path: "a-ent", apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-azure.secret"] }, auth: { key: s["enterprise-openai.secret"] }, secret: "enterprise-azure.secret", field: "header \"X-Extra\"" },
-  "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"" },
+  "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"", available: false },
   "ollama-cloud": { case: "a key copy of a recorded owner", path: "a-oc", apiKey: s["rec.secret"], secret: "rec.secret", field: "API key" },
 }));')"
 write_providers "${PHASE_A}"

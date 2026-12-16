@@ -245,10 +245,10 @@ mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialE
 mutate "${GATEWAY_INDEX}" '  if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
   }
-  return { value, path: secretPath };' '  if (holdsGatewayCredential(value, config, configPath)) {
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.' '  if (holdsGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
   }
-  return { value, path: secretPath };'
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.'
 run_mutant M36 "the web search key holding a gateway credential was not refused"
 
 mutate "${GATEWAY_CREDENTIALS}" 'import { readFileSync } from "node:fs";' 'import { readFileSync } from "node:fs";
@@ -261,7 +261,7 @@ mutate "${GATEWAY_CREDENTIALS}" '  return gatewayCredentialFiles(config, configP
 run_mutant M37 "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths);
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
@@ -284,7 +284,7 @@ mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.
 run_mutant M38 "the API key route accepted a stored secret holding a gateway credential"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths);
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;

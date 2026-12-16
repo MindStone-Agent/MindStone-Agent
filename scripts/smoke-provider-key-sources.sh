@@ -618,7 +618,7 @@ echo "provider registration with that link: $(tr -d '\n' <<<"${answer}" | cut -c
 # An MCP server saved with a clean token whose stored secret later holds the gateway's credential (as one saved
 # before such values were refused): the doctor reports it, naming only the server.
 attempt -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
-answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp2.secret" -d '{"value":"clean-mcp-token-5521"}')"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp2.secret" -d '{"value":"clean-mcp-token-5521","owner":"mcp:ks-mcp2"}')"
 [[ "${answer}" == *"(200)" ]] || fail "the stored secret ks-mcp2.secret could not be set up: ${answer}"
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp2" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp2.secret"}')"
 [[ "${answer}" == *"(200)" ]] || fail "the MCP server ks-mcp2 could not be set up: ${answer}"
