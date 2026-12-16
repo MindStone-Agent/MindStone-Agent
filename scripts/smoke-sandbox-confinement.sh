@@ -349,6 +349,9 @@ bare() { expect_unusable "(C16) $1" "the project holds another git repository ($
 mkdir -p "${PROJECT}/engine/refs"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/HEAD"; bare nested-bare-refs engine; rm -rf "${PROJECT}/engine"
 mkdir -p "${PROJECT}/engine/objects"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/HEAD"; bare nested-bare-objects engine; rm -rf "${PROJECT}/engine"
 mkdir -p "${PROJECT}/a/b/OBJECTS"; printf 'ref: refs/heads/main\n' >"${PROJECT}/a/b/head"; printf '[core]\n' >"${PROJECT}/a/b/Config"; bare nested-bare-mixed-case a/b; rm -rf "${PROJECT}/a"
+# Names folded as APFS folds them, and more (NFKC): objectſ and refſ, with a long s (U+017F), are objects and refs.
+mkdir -p "${PROJECT}/engine/objectſ" "${PROJECT}/engine/refſ"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/HEAD"; bare nested-bare-long-s engine; rm -rf "${PROJECT}/engine"
+mkdir -p "${PROJECT}/a/OBJECTſ"; printf 'ref: refs/heads/main\n' >"${PROJECT}/a/head"; bare nested-bare-long-s-mixed a; rm -rf "${PROJECT}/a"
 mkdir -p "${PROJECT}/engine"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/Head"; printf '../x\n' >"${PROJECT}/engine/commondir"; bare nested-bare-commondir engine; rm -rf "${PROJECT}/engine"
 git init -q --bare "${PROJECT}/store.git"; bare nested-bare-real store.git; rm -rf "${PROJECT}/store.git"
 # One that its own .gitignore hides from the top-level git status is found all the same.

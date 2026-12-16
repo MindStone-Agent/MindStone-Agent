@@ -999,14 +999,19 @@ submodules() {
 
 # nested_git DIR: the first other git repository below DIR (any depth; links aren't followed), relative to DIR: a .git
 # other than DIR's own (a folder, file or link, any case), printed and 0; or a folder git would use as a repository
-# without one (an entry named HEAD, any case, beside one named refs, objects or commondir, any case; not DIR itself),
-# printed and 3. 1 when there is none; 2 when part of DIR can't be read.
+# without one (HEAD beside refs, objects or commondir; not DIR itself), printed and 3. 1 when there is none; 2 when
+# part of DIR can't be read. The second form is asked of the file system, as git asks it: the names are looked up, not
+# compared, so they match as the disk matches them (on APFS, head and OBJECTS, and objects with a long s, U+017F).
 nested_git() {
   local dir="$1" found rc=0
+  # Each path found ends "//", which no path find prints holds, so a name with a newline in it stays whole. The inner
+  # shell ends "exit 0": find fails when a batch it runs fails, which would read as a part that can't be read.
   # shellcheck disable=SC2016
-  found="$(find "${dir}" -path "${dir}/.git" -prune -o \( -iname .git -o -iname head -exec sh -c '
-    d="${1%/*}"; [ "${d}" != "$2" ] || exit 1
-    [ -n "$(find "${d}" -mindepth 1 -maxdepth 1 \( -iname refs -o -iname objects -o -iname commondir \) -print 2>/dev/null)" ]' sh {} "${dir}" \; \) -print -quit 2>/dev/null)" || rc=$?
+  found="$(find "${dir}" -path "${dir}/.git" -prune -o \( -iname .git -exec printf '%s//' {} \; -quit \) -o \( -type d ! -path "${dir}" -exec sh -c '
+    for d; do
+      { [ -e "$d/HEAD" ] || [ -L "$d/HEAD" ]; } && { [ -e "$d/refs" ] || [ -e "$d/objects" ] || [ -e "$d/commondir" ]; } && printf "%s/HEAD//" "$d"
+    done; exit 0' sh {} + \) 2>/dev/null)" || rc=$?
+  found="${found%%//*}"
   if [[ -n "${found}" ]]; then
     case "${found##*/}" in [Hh][Ee][Aa][Dd]) printf '%s' "$(dirname "${found#"${dir}"/}")"; return 3 ;; esac
     printf '%s' "${found#"${dir}"/}"; return 0

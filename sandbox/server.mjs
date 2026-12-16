@@ -328,8 +328,10 @@ async function submoduleMarker() {
   return undefined;
 }
 
-// The names that make a folder one git would use as a repository of its own, compared without case (APFS and NTFS
-// compare them that way): HEAD together with refs, objects or commondir. Git's own test is narrower; this one fails closed.
+// The names that make a folder one git would use as a repository of its own: HEAD together with refs, objects or
+// commondir. They are compared folded (NFKC, then lower case), which folds a superset of what APFS and NTFS fold: case,
+// and on APFS U+017F (long s) to s and U+212A (Kelvin) to k, so objectſ is objects. Git's own test is narrower; this
+// one fails closed.
 const REPOSITORY_HEAD = "head";
 const REPOSITORY_PARTS = new Set(["refs", "objects", "commondir"]);
 
@@ -360,7 +362,7 @@ async function nestedRepository() {
           if (dir === PROJECT_DIR && entry.name === ".git") continue;
           const path = join(dir, entry.name);
           if (isDotGitName(entry.name)) return { path: path.slice(PROJECT_DIR.length + 1), bare: false };
-          const folded = entry.name.toLowerCase();
+          const folded = entry.name.normalize("NFKC").toLowerCase();
           if (folded === REPOSITORY_HEAD) head = true;
           else if (REPOSITORY_PARTS.has(folded)) parts = true;
           if (entry.isDirectory()) next.push(path);

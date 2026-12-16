@@ -308,8 +308,8 @@ installer_mutant I82 "(P1) .env records" '    env_set "${ENV_FILE}" MINDSTONE_PR
 # Another repository inside the folder, git settings that point into it, the mount table read exactly, a linked home and
 # ext4 casefold (security review of #618, round 2).
 installer_mutant I83 "(P6) nested-dir: refused" '    0) project_refuse "it holds another git repository' '    0) : "it holds another git repository'
-installer_mutant I84 "(P6) nested-upper: refused" ' \( -iname .git -o -iname head' ' \( -name .git -o -iname head'
-installer_mutant I85 "(P6) nested-file: refused" ' \( -iname .git -o -iname head' ' \( -type d -iname .git -o -iname head'
+installer_mutant I84 "(P6) nested-upper: refused" ' \( -iname .git -exec printf' ' \( -name .git -exec printf'
+installer_mutant I85 "(P6) nested-file: refused" ' \( -iname .git -exec printf' ' \( -type d -iname .git -exec printf'
 installer_mutant I86 "(P6) nested-deep: refused" '  found="$(find "${dir}" -path' '  found="$(find "${dir}" -maxdepth 2 -path'
 installer_mutant I87 "(P6) nested-unreadable: refused" '    printf '"'"'%s'"'"' "${found#"${dir}"/}"; return 0
   fi
@@ -339,7 +339,7 @@ installer_mutant I106 "(P6) fs-casefold-parent: refused" '    a="$(dirname "${a}
 installer_mutant I107 "(P6) fs-casefold-unreadable: refused" '        2) printf "this folder is on ext4, and whether' '        2) : "this folder is on ext4, and whether'
 installer_mutant I108 "(P2) nothing in the folder" '-c core.fsmonitor=false config --list' 'config --list'
 # A folder git would use as a repository without a .git (security review of #618, round 3).
-installer_mutant I109 "(P6) nested-bare-refs: refused" '    d="${1%/*}"; [ "${d}" != "$2" ] || exit 1' '    exit 1'
+installer_mutant I109 "(P6) nested-bare-refs: refused" ' && printf "%s/HEAD//" "$d"' ''
 # Aliases with "!", shell syntax beyond one simple command, and quotes taken out as the shell does (round 3).
 installer_mutant I110 "(P6) cfg-alias-plain: refused" '        case "${key}" in alias.*) why="git runs an alias' '        case "${key}" in alias-never.*) why="git runs an alias'
 installer_mutant I111 "(P6) cfg-shell-list: refused" '        if shell_syntax "${value}"; then why=' '        if false; then why='
@@ -385,6 +385,9 @@ if [[ -n "${CASELESS_HERE}" ]]; then
   installer_mutant I62 "(P6) case-install-contains" '  if is_or_under "${INSTALL_DIR}" "${dir}"; then' '  if [[ "${INSTALL_DIR}" == "${dir}" || "${INSTALL_DIR}/" == "${dir}/"* ]]; then'
   installer_mutant I63 "(P6) home-other-path-hidden: refused" '"$(dirname "${a}")" -ef "${home}"' '"$(dirname "${a}")" == "${home}"'
   installer_mutant I64 "(P6) home-other-path-library: refused" 'is_or_under "${dir}" "${home}/Library"; then' 'inside_or_at "${dir}" "${home}/Library"; then'
+  # Names looked up as git looks them up (security review of #618, round 4): matched by name instead (ASCII case only),
+  # objectſ is missed.
+  installer_mutant I115 "(P6) nested-bare-long-s: refused" '{ [ -e "$d/refs" ] || [ -e "$d/objects" ] || [ -e "$d/commondir" ]; }' '[ -n "$(find "$d" -mindepth 1 -maxdepth 1 \( -iname refs -o -iname objects -o -iname commondir \) -print)" ]'
 fi
 installer_mutant I47 "(P9) a folder another account owns" '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"' '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"1000"'
 # Links not followed at all: neither cd -P nor realpath (each alone would still follow them).
@@ -467,6 +470,8 @@ server_mutant S56 "(C17) worktree-config: a write" '  const answer = await gitRe
 server_mutant S57 "(C17) alias-plain: a write" '        return { why: `git runs an alias through the shell' '        if (false) return { why: `git runs an alias through the shell'
 server_mutant S58 "(C17) shell-list: a write" '      if (shellSyntax(value)) return' '      if (false) return'
 server_mutant S59 "(C17) quote-join: a write" $'.replace(/["\']/g, "").split' $'.replace(/["\']/g, " ").split'
+# Names folded as APFS folds them (security review of #618, round 4).
+server_mutant S60 "(C16) nested-bare-long-s: a write" '          const folded = entry.name.normalize("NFKC").toLowerCase();' '          const folded = entry.name.toLowerCase();'
 # Hooks set in configuration, the SSH signing key command, the interactive diff filter and trailer commands (security
 # review of #618, round 4).
 server_mutant S61 "(C17) hook-command: a write" '|hook\..+\.command|' '|'
@@ -506,10 +511,10 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 194 everywhere; on a case-insensitive disk the 6 that only it can
-# tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=194
-if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
+# Every mutant written above that this machine runs: 195 everywhere; on a case-insensitive disk the 7 that only it can
+# tell apart (I56-I58, I62-I64, I115), on a case-sensitive one S31; and E2 where this user has a second group.
+all=195
+if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 7)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -z "${ONLY:-}" && "${total}" -ne "${all}" ]]; then echo "ERROR: ${total} mutants ran, ${all} expected on this machine" >&2; exit 1; fi

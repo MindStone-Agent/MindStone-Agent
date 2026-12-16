@@ -492,14 +492,25 @@ mkrepo "${P}/nested-file"; mkdir -p "${P}/nested-file/vendor/x"; printf 'gitdir:
 mkrepo "${P}/nested-link"; mkdir -p "${P}/nested-link/a"; ln -s /nonexistent "${P}/nested-link/a/.git"; nested nested-link a/.git
 mkrepo "${P}/nested-upper"; mkdir -p "${P}/nested-upper/tools/.GIT"; nested nested-upper tools/.GIT
 mkrepo "${P}/nested-deep"; mkdir -p "${P}/nested-deep/a/b/c/d/.Git"; nested nested-deep a/b/c/d/.Git
-# A folder git would use as a repository without a .git: HEAD with refs, objects or commondir, compared without case.
+# A folder git would use as a repository without a .git: HEAD with refs, objects or commondir, the names looked up as
+# git looks them up.
 bare() { # bare LABEL REL: the repo P/LABEL holds the folder REL git would use as a repository, and is refused, naming it
   refused_exact "$1" "it holds another git repository ($2, a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet (git you run in that folder could then run code the agent put in it); remove that folder, or move it out of the project" --project "${P}/$1"
 }
+# bare_fs LABEL REL: names only a case-insensitive disk (APFS by default) folds onto HEAD and the rest (head, OBJECTS,
+# objectſ with a long s, U+017F): refused there, as git uses the folder; accepted on a case-sensitive disk, where it
+# doesn't.
+bare_fs() {
+  if [[ -n "${CASELESS}" ]]; then bare "$1" "$2"; return 0; fi
+  run "${S}/$1" --project "${P}/$1"
+  check "(P6) $1: on a case-sensitive disk git doesn't use that folder: accepted" '[[ "${rc}" == 0 && "$(value "${S}/$1" MINDSTONE_PROJECT_DIR)" == "${P}/$1" ]]'
+}
 mkrepo "${P}/nested-bare-refs"; mkdir -p "${P}/nested-bare-refs/engine/refs"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-refs/engine/HEAD"; bare nested-bare-refs engine
 mkrepo "${P}/nested-bare-objects"; mkdir -p "${P}/nested-bare-objects/engine/objects"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-objects/engine/HEAD"; bare nested-bare-objects engine
-mkrepo "${P}/nested-bare-mixed-case"; mkdir -p "${P}/nested-bare-mixed-case/a/b/OBJECTS"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-mixed-case/a/b/head"; printf '[core]\n' >"${P}/nested-bare-mixed-case/a/b/Config"; bare nested-bare-mixed-case a/b
-mkrepo "${P}/nested-bare-commondir"; mkdir -p "${P}/nested-bare-commondir/engine"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-commondir/engine/Head"; printf '../x\n' >"${P}/nested-bare-commondir/engine/commondir"; bare nested-bare-commondir engine
+mkrepo "${P}/nested-bare-mixed-case"; mkdir -p "${P}/nested-bare-mixed-case/a/b/OBJECTS"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-mixed-case/a/b/head"; printf '[core]\n' >"${P}/nested-bare-mixed-case/a/b/Config"; bare_fs nested-bare-mixed-case a/b
+mkrepo "${P}/nested-bare-commondir"; mkdir -p "${P}/nested-bare-commondir/engine"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-commondir/engine/Head"; printf '../x\n' >"${P}/nested-bare-commondir/engine/commondir"; bare_fs nested-bare-commondir engine
+mkrepo "${P}/nested-bare-long-s"; mkdir -p "${P}/nested-bare-long-s/engine/objectſ" "${P}/nested-bare-long-s/engine/refſ"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-long-s/engine/HEAD"; bare_fs nested-bare-long-s engine
+mkrepo "${P}/nested-bare-long-s-mixed"; mkdir -p "${P}/nested-bare-long-s-mixed/a/OBJECTſ"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-long-s-mixed/a/head"; bare_fs nested-bare-long-s-mixed a
 mkrepo "${P}/nested-bare-real"; "${REAL_GIT}" init -q --bare "${P}/nested-bare-real/store.git"; bare nested-bare-real store.git
 # One that its own .gitignore hides from the top-level git status is found all the same.
 mkrepo "${P}/nested-bare-hidden"; mkdir -p "${P}/nested-bare-hidden/tools/objects/x"; : >"${P}/nested-bare-hidden/tools/objects/x/y"
