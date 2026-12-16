@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Mutation check for smoke:local-provider-keys: each mutant below removes one layer of the local provider key
-# rule, and the smoke must fail on it with the named check. A mutant that doesn't build or parse is an error
-# here, never a kill. Run it alone: it rewrites source files and the built Pi base for a moment and puts every
-# one back (checked by checksum) when it ends, however it ends.
+# Mutation check for smoke:local-provider-keys: each mutant below removes one layer of the local provider or
+# Ollama Cloud key rule (or one of the smoke's own guards), and the smoke must fail on it with the named check.
+# A mutant that doesn't build or parse is an error here, never a kill. Run it alone: it rewrites source files,
+# the smoke and the built Pi base for a moment and puts every one back (checked by checksum) when it ends,
+# however it ends.
 #   L1 registration: any variable is accepted for a local provider
 #   L2 the model listing reads and sends any variable for a local provider
 #   L3 the request path (the gateway's policy in Pi's resolver) allows any variable for a local provider
@@ -12,6 +13,15 @@
 #   L6 Pi's provider composer no longer names the provider when it resolves a models.json key
 #   L7 Pi's auth storage no longer names the provider when it resolves a stored key
 #   L8 a value no provider is named for is allowed
+#   O1 registration: any variable is accepted for Ollama Cloud
+#   O2 the model listing (and the keyed model lookup, which reads its key the same way) reads and sends any
+#       variable for Ollama Cloud
+#   O3 the request path allows any variable for Ollama Cloud
+#   O4 the provider Test no longer refuses Ollama Cloud's source with the rule
+#   O5 the doctor no longer names an Ollama Cloud entry
+#   E1 the smoke no longer writes its sentinels to env.local (the gateway would never see the hosted keys)
+#   W1 the CLI setup stores a typed local key as a template, not as typed
+#   W2 the CLI's Ollama Cloud variable prompt takes any variable
 # MUTANT_ONLY="L1 L4" runs just those (exact ids; an id that matches no mutant is an error), and
 # SKIP_UNMUTATED=1 skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -25,9 +35,11 @@ GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 GATEWAY_POLICY="packages/mindstone-gateway/src/provider-key-sources.ts"
 CORE_PROBE="packages/mindstone-core/src/provider/local-models.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
+WIZARD="packages/mindstone-core/src/wizard/config.ts"
+SMOKE="scripts/smoke-local-provider-keys.sh"
 PI_COMPOSER="vendor/pi/packages/coding-agent/dist/core/provider-composer.js"
 PI_AUTH="vendor/pi/packages/coding-agent/dist/core/auth-storage.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${DOCTOR}" "${PI_COMPOSER}" "${PI_AUTH}")
+FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${DOCTOR}" "${WIZARD}" "${SMOKE}" "${PI_COMPOSER}" "${PI_AUTH}")
 
 if [[ ! -f "${PI_COMPOSER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -69,18 +81,27 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-local-provider-keys.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="L1 L2 L3 L4 L5 L6 L7 L8"
+ALL_IDS="L1 L2 L3 L4 L5 L6 L7 L8 O1 O2 O3 O4 O5 E1 W1 W2"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
 selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
 killed=0
+# $3 "smoke": the mutant is in the smoke itself (nothing built changes; it must still parse).
 run_mutant() {
-  local id="$1" expected="$2"
+  local id="$1" expected="$2" where="${3:-source}"
   if ! selected "${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   for file in "${PI_COMPOSER}" "${PI_AUTH}"; do node --check "${file}" || { echo "ERROR ${id}: ${file} does not parse" >&2; exit 1; }; done
-  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  bash -n "${SMOKE}" || { echo "ERROR ${id}: the smoke does not parse" >&2; exit 1; }
+  if [[ "${where}" == "smoke" ]]; then
+    [[ "$(shasum -a 256 "${SMOKE}")" != "$(cd "${BACKUP}" && shasum -a 256 "${SMOKE}")" ]] || { echo "ERROR ${id}: the mutant did not change the smoke" >&2; exit 1; }
+  elif [[ "${where}" == "wizard" ]]; then
+    # The wizard runs from source (tsx) in the smoke; it must still compile.
+    cmp -s "${WIZARD}" "${BACKUP}/${WIZARD}" && { echo "ERROR ${id}: the mutant did not change the wizard" >&2; exit 1; }
+  else
+    [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  fi
   local out status=0
   out="$(SKIP_BUILD=1 SMOKE_KEEP_GOING=1 ./scripts/smoke-local-provider-keys.sh 2>&1)" || status=$?
   if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
@@ -96,21 +117,19 @@ run_mutant() {
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
 
-mutate "${GATEWAY_INDEX}" "  if (body.env !== undefined && isLocalProviderId(providerId) && body.env !== localProviderKeyEnvName(providerId)) {" "  if (body.env !== undefined && isLocalProviderId(providerId) && providerId === \"no-such-provider\") {"
+mutate "${GATEWAY_INDEX}" "  const keyEnvNames = providerKeyEnvNames(providerId);" "  const keyEnvNames = providerId === \"ollama-cloud\" ? providerKeyEnvNames(providerId) : undefined;"
 run_mutant L1 "registration: env 1 \(ANTHROPIC_API_KEY\) was not refused with 400"
 
-mutate "${CORE_PROBE}" "    if (isLocalProviderId(params.providerId) && params.key.env !== localProviderKeyEnvName(params.providerId)) {" "    if (isLocalProviderId(params.providerId) && params.providerId === \"no-such-provider\") {"
+mutate "${CORE_PROBE}" "  const allowed = providerKeyEnvNames(providerId);" "  const allowed = providerId === \"ollama-cloud\" ? providerKeyEnvNames(providerId) : undefined;"
 run_mutant L2 "FAIL probe: ANTHROPIC_API_KEY: the listing sent Authorization"
 
-mutate "${GATEWAY_POLICY}" "    if (isLocalKeySourceRefused(providerId, source)) return false;
-" ""
+mutate "${GATEWAY_POLICY}" "    if (isPinnedKeySourceRefused(providerId, source)) return false;" "    if (providerId === \"ollama-cloud\" && isPinnedKeySourceRefused(providerId, source)) return false;"
 run_mutant L3 'FAIL sink: local-openai \$ANTHROPIC_API_KEY: the resolver resolved it'
 
-mutate "${GATEWAY_POLICY}" "  if (local) return localKeySourceMessage(refusedKeySourceDescription(local), local.providerId, local.source);
-" ""
+mutate "${GATEWAY_POLICY}" "  if (local) return pinnedKeySourceMessage(" "  if (local && local.providerId === \"ollama-cloud\") return pinnedKeySourceMessage("
 run_mutant L4 "ollama: Test: the refusal doesn't give the rule and the fix"
 
-mutate "${DOCTOR}" "    for (const source of localKeySources) {" "    for (const source of localKeySources.slice(localKeySources.length)) {"
+mutate "${DOCTOR}" "    for (const source of pinnedKeySources) {" "    for (const source of pinnedKeySources.filter((entry) => entry.providerId === \"ollama-cloud\")) {"
 run_mutant L5 "local-openai: doctor: no line names the entry"
 
 mutate "${PI_COMPOSER}" '`API key for provider "${providerId}"`, env, { providerId });' '`API key for provider "${providerId}"`, env);'
@@ -121,6 +140,30 @@ run_mutant L7 "allowed ollama \(MINDSTONE_LOCAL_OLLAMA_API_KEY\): Test failed"
 
 mutate "${GATEWAY_POLICY}" "    if (providerId === undefined) return false;" "    if (providerId === undefined) return source.kind.length > 0;"
 run_mutant L8 "a value no provider is named for is allowed"
+
+mutate "${GATEWAY_INDEX}" "  const keyEnvNames = providerKeyEnvNames(providerId);" "  const keyEnvNames = providerId === \"ollama-cloud\" ? undefined : providerKeyEnvNames(providerId);"
+run_mutant O1 "registration: ollama-cloud env ANTHROPIC_API_KEY was not refused with 400"
+
+mutate "${CORE_PROBE}" "  const allowed = providerKeyEnvNames(providerId);" "  const allowed = providerId === \"ollama-cloud\" ? undefined : providerKeyEnvNames(providerId);"
+run_mutant O2 "FAIL probe: ollama-cloud ANTHROPIC_API_KEY: the listing sent Authorization"
+
+mutate "${GATEWAY_POLICY}" "    if (isPinnedKeySourceRefused(providerId, source)) return false;" "    if (providerId !== \"ollama-cloud\" && isPinnedKeySourceRefused(providerId, source)) return false;"
+run_mutant O3 'FAIL sink: ollama-cloud \$OPENAI_API_KEY: the resolver resolved it'
+
+mutate "${GATEWAY_POLICY}" "  if (local) return pinnedKeySourceMessage(" "  if (local && local.providerId !== \"ollama-cloud\") return pinnedKeySourceMessage("
+run_mutant O4 "ollama-cloud: Test: the refusal doesn't give the rule and the fix"
+
+mutate "${DOCTOR}" "    for (const source of pinnedKeySources) {" "    for (const source of pinnedKeySources.filter((entry) => entry.providerId !== \"ollama-cloud\")) {"
+run_mutant O5 "ollama-cloud: doctor: no line names the entry"
+
+mutate "${SMOKE}" 'for name in "${ENV_CHECK_NAMES[@]}"; do printf '"'"'export %s=%q\n'"'"' "${name}" "${!name}"; done >"${TEMP_RUNTIME}/env.local"' ': >"${TEMP_RUNTIME}/env.local"'
+run_mutant E1 "FAIL startup: the gateway doesn't see ANTHROPIC_API_KEY" smoke
+
+mutate "${WIZARD}" "    apiKey: apiKey === undefined ? undefined : literalConfigValue(apiKey)," "    apiKey: apiKey === undefined ? undefined : apiKey,"
+run_mutant W1 "FAIL wizard: a typed key is stored as" wizard
+
+mutate "${WIZARD}" "(OLLAMA_CLOUD_KEY_ENV_NAMES.includes(name) ? undefined" "(name.length > 0 ? undefined"
+run_mutant W2 "FAIL wizard: the Ollama Cloud variable prompt takes OPENAI_API_KEY" wizard
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Local provider keys mutation check passed: ${killed} of ${TOTAL} mutants killed =="
