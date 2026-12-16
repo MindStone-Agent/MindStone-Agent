@@ -19,6 +19,27 @@
 #   W1 the web search key's setting no longer applies the rule
 #   P1 the Pi base no longer says it asks about literal values (the gateway must fail closed)
 #   G1 the smoke stores nothing through the API (its own-secret path would never send a value)
+#   X1 memory embedding with an enterprise endpoint no longer applies the rule
+#   Y1 a stored secret's name is no longer matched exactly (case included)
+#   B1 storing a secret no longer refuses an owner records file it can't read
+#   RA an MCP tool call reads its token without the rule
+#   RB the doctor no longer names an MCP server whose token is another owner's
+#   RC web search use reads its key without the rule
+#   RP the doctor's web search probe reads its key without the rule
+#   BR a registration may point a bound secret at another address
+#   BP the model listing sends a provider's own key to another address
+#   BT the Test and chat turns send a provider's own value to another address
+#   BS the request path (Pi's resolver) sends a provider's own literal to another address
+#   BE memory embedding sends an endpoint's own key to another address
+#   BD the doctor no longer names a provider's own key bound to another address
+#   BU a key never bound to an address is used outside a registration
+#   BMS an MCP server's save may point its token at another address
+#   BMD MCP discover sends a token to another address
+#   BMC an MCP tool call reads its token for another address
+#   BW web search reads a key bound to another address
+#   K1 a provider's answer in an error is shown past its old bound
+#   A1 a refused provider is listed as available
+#   V1 a Vertex service account copy is no longer matched by value
 # MUTANT_ONLY="S1 S4" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -79,7 +100,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -183,6 +204,8 @@ run_mutant RB "doctor: no mcp.secretOwner.hand line"
 
 mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, storedSecretOwner(paths.dataDir, name) ?? { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });'
 run_mutant RC "web search: the reader returned another owner's secret"
+mutate "${GATEWAY_INDEX}" 'probeWebSearch(gateConfig.config, webSearchKeyReader(paths))' 'probeWebSearch(gateConfig.config, (name: string) => ({ value: readFileSync(join(paths.dataDir, "secrets", name), "utf8").trim() }))'
+run_mutant RP "doctor: the web search probe wasn't refused with the rule"
 
 mutate "${CORE_OWNERS}" '  if (!bound && !options.requireBound) return undefined;' '  if (!options.requireBound) return undefined;'
 run_mutant BR "bind: local-openai re-pointed to another address was not refused with the rule and the fix"

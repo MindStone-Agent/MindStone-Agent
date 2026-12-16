@@ -9,7 +9,7 @@ import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { recordPiModelCall } from "./usage-ledger.js";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 
 type PiModel = {
   id: string;
@@ -352,11 +352,13 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const all = registry.getAll();
     const available = registry.getAvailable();
     const providers = [...new Set(all.map((model) => model.provider))].sort((a, b) => registry.getProviderDisplayName(a).localeCompare(registry.getProviderDisplayName(b)));
-    // A provider refused for its key sources is listed as not configured and with nothing available, with the reason
-    // and the fix: also one whose refused value Pi's resolver never sees (a stored credential's env).
+    // A provider refused under the stored secret ownership rule is listed as not configured and with nothing
+    // available, with the reason and the fix: its refused value can be one Pi's resolver never sees (a stored
+    // credential's env). Every other key source refusal is Pi's own to report (its policy and resolver).
     const refused = refusedKeySourceProviders(this.#agentDir);
     return providers.map((provider) => {
-      const refusal = refused.has(provider) ? providerKeySourceRefusal(this.#agentDir, provider) : undefined;
+      const ownerRefusal = refused.has(provider) ? crossOwnerSecretRefusal(this.#agentDir, provider) : undefined;
+      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : undefined;
       return {
         id: provider,
         name: registry.getProviderDisplayName(provider),
