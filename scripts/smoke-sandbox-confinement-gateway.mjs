@@ -7,10 +7,13 @@
 //        included, works in /workspace/project; the setting comes from the environment only, never the config
 //   (G3) the tools are told the folder is the developer's, shared, its .git read-only, and the rest discarded
 //   (G4) the confinement's refusal reaches the tool's result word for word
-// Env: PROJECT, SCRATCH, OUTSIDE, TOKEN_FILE, SANDBOX_URL. Prints "ok:"/"FAIL:" lines, then "gateway legs done".
+//   (G5) the gateway's view of the project folder (GET /admin/tools/shell's project) names the hook managers the
+//        sandbox found in .git/hooks (pre-commit's, put there for this run), as HOOKS_WANT gives them
+// Env: PROJECT, SCRATCH, OUTSIDE, TOKEN_FILE, SANDBOX_URL, HOOKS_WANT. Prints "ok:"/"FAIL:" lines, then "gateway legs
+// done".
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { posix } from "node:path";
-import { createSandboxToolDefinitions, gatewaySandboxOptions, SANDBOX_PROJECT_ROOT } from "../packages/mindstone-gateway/dist/index.js";
+import { createSandboxToolDefinitions, gatewaySandboxOptions, projectFolderView, SANDBOX_PROJECT_ROOT } from "../packages/mindstone-gateway/dist/index.js";
 
 const { PROJECT, SCRATCH, OUTSIDE, TOKEN_FILE, SANDBOX_URL } = process.env;
 let failed = 0;
@@ -145,6 +148,11 @@ const egressNote = byName(defsFor("k", true, { egress: { allow: ["pypi.org"] } }
 check("(G3) the network sentences stay as they are", egressNote.includes("Its only network access is HTTP and HTTPS, through a proxy, to the domains the owner has approved (now: pypi.org)") && egressNote.includes("developer's project folder"), egressNote);
 const legacyNote = byName(defsFor("k", false)).write.description;
 check("(G3) without a project the tools are told what they were before", legacyNote.includes("Files persist there between turns of this conversation.") && !legacyNote.includes("developer's project folder"), legacyNote);
+
+// --- (G5) the project view, asked of the same server ------------------------------------------------------------------
+Object.assign(process.env, { MINDSTONE_SANDBOX_TOKEN_FILE: TOKEN_FILE, MINDSTONE_SANDBOX_URL: SANDBOX_URL, MINDSTONE_PROJECT_DIR: "/home/dev/game" });
+const view = await projectFolderView();
+check("(G5) the gateway's project view names the hook managers the sandbox found", JSON.stringify(view.hookManagers) === process.env.HOOKS_WANT, JSON.stringify(view));
 
 console.log(failed === 0 ? "gateway legs done" : `gateway legs done, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

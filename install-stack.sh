@@ -1182,6 +1182,88 @@ git_config_points_in() {
   printf '%s\037%s' "${why}" "${fix}"
 }
 
+# Hook managers (#613): a hook in .git/hooks that runs the commands listed in a file in the folder, which the agent can
+# edit (pre-commit's .pre-commit-config.yaml, lefthook.yml, husky's, lint-staged's). Not refused: named at approval, so
+# the developer reads the agent's changes to that file before committing. The exec server reports the same notices.
+# Git's hook names (githooks(5)): an executable file of one of these names in .git/hooks runs; *.sample files don't.
+GIT_HOOK_NAMES=" applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit post-index-change "
+LEFTHOOK_FILES="lefthook.yml .lefthook.yml lefthook.yaml .lefthook.yaml lefthook.toml .lefthook.toml lefthook.json .lefthook.json"
+HUSKY_FILES=".huskyrc .huskyrc.json .huskyrc.yaml .huskyrc.yml .huskyrc.js .huskyrc.cjs husky.config.js husky.config.cjs"
+LINT_STAGED_FILES=".lintstagedrc .lintstagedrc.json .lintstagedrc.yaml .lintstagedrc.yml .lintstagedrc.mjs .lintstagedrc.cjs .lintstagedrc.js lint-staged.config.js lint-staged.config.mjs lint-staged.config.cjs"
+
+# first_present DIR NAME...: the first NAME there is at DIR's top (anything of that name), or nothing.
+first_present() {
+  local dir="$1" name; shift
+  for name in "$@"; do
+    if [[ -e "${dir}/${name}" || -L "${dir}/${name}" ]]; then printf '%s' "${name}"; return 0; fi
+  done
+}
+
+# hook_notices DIR: one line per hook manager installed in DIR's .git/hooks and the file it reads (each hook's first
+# 64 KiB read, never run), and 0; 2 when .git/hooks or a hook in it can't be read.
+hook_notices() {
+  local dir="$1" hooks="$1/.git/hooks" f name content manager i file section lines="" line key="" prev="" group=() g
+  local cmds=() c n verb where
+  [[ -e "${hooks}" || -L "${hooks}" ]] || return 0
+  [[ -d "${hooks}" && -r "${hooks}" && -x "${hooks}" ]] || return 2
+  for f in "${hooks}"/*; do
+    name="${f##*/}"
+    [[ "${GIT_HOOK_NAMES}" == *" ${name} "* && -f "${f}" && -x "${f}" ]] || continue
+    [[ -r "${f}" ]] || return 2
+    content="$(head -c 65536 "${f}" 2>/dev/null | LC_ALL=C tr -d '\000')" || return 2
+    i=0
+    for manager in pre-commit lefthook husky lint-staged; do
+      i=$((i + 1)); file=""; section=""
+      case "${manager}" in
+        pre-commit)
+          [[ "${content}" == *pre-commit.com* || "${content}" == *hook-impl* ]] || continue
+          file="$(printf '%s' "${content}" | LC_ALL=C grep -oE -- '--config=[^ '$'\t\r\f\v''"'"'"')]+' | head -n 1)"
+          file="${file#--config=}"; file="${file:-.pre-commit-config.yaml}" ;;
+        lefthook)
+          [[ "${content}" == *lefthook* ]] || continue
+          # shellcheck disable=SC2086
+          file="$(first_present "${dir}" ${LEFTHOOK_FILES})"; file="${file:-lefthook.yml}" ;;
+        husky)
+          [[ "${content}" == *husky* ]] || continue
+          # shellcheck disable=SC2086
+          if [[ "${content}" == *.husky/* ]]; then file=".husky/${name}"; else file="$(first_present "${dir}" ${HUSKY_FILES})"; fi
+          [[ -n "${file}" ]] || { file=package.json; section=husky; } ;;
+        lint-staged)
+          [[ "${content}" == *lint-staged* ]] || continue
+          # shellcheck disable=SC2086
+          file="$(first_present "${dir}" ${LINT_STAGED_FILES})"
+          [[ -n "${file}" ]] || { file=package.json; section=lint-staged; } ;;
+      esac
+      lines+="$((i - 1))"$'\t'"${file}"$'\t'"${section}"$'\t'"${name}"$'\n'
+    done
+  done
+  # One notice per manager and file, the hooks that read it together, in a set order.
+  lines="$(printf '%s' "${lines}" | LC_ALL=C sort)"
+  while :; do
+    IFS= read -r line || line=""
+    key="${line%$'\t'*}"
+    if [[ -n "${prev}" && "${key}" != "${prev}" ]]; then
+      IFS=$'\t' read -r i file section <<<"${prev}"
+      case "${i}" in 0) manager=pre-commit ;; 1) manager=lefthook ;; 2) manager=husky ;; *) manager=lint-staged ;; esac
+      cmds=()
+      for g in "${group[@]}"; do case "${g}" in pre-commit | prepare-commit-msg | commit-msg | post-commit) cmds+=("git commit"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-push) cmds+=("git push"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in post-checkout) cmds+=("git checkout"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-merge-commit | post-merge) cmds+=("git merge"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-rebase | post-rewrite) cmds+=("git rebase"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-commit | prepare-commit-msg | commit-msg | post-commit | pre-push | post-checkout | pre-merge-commit | post-merge | pre-rebase | post-rewrite) ;; *) cmds+=("other git commands"); break ;; esac; done
+      n=${#cmds[@]}; c="${cmds[n - 1]}"; verb=runs
+      if (( n > 1 )); then verb=run; c="$(printf '%s, ' "${cmds[@]:0:n-1}")"; c="${c%, } and ${cmds[n - 1]}"; fi
+      where="${file}"; [[ -z "${section}" ]] || where="${file} (its \"${section}\" section)"
+      printf '%s in this folder %s the commands listed in %s, which the agent can edit (%s, from .git/hooks: %s)\n' "${c}" "${verb}" "${where}" "${manager}" "$(printf '%s, ' "${group[@]}" | sed 's/, $//')"
+      group=()
+    fi
+    [[ -n "${line}" ]] || break
+    prev="${key}"; group+=("${line##*$'\t'}")
+  done <<<"${lines}"
+  return 0
+}
+
 # Whether this runs in WSL (Windows): a project folder there waits for its Windows test, as install-stack.ps1's does.
 in_wsl() { [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/version 2>/dev/null; }
 
@@ -1240,7 +1322,7 @@ engine_class() {
 # Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
 # in the folder.
 check_project_dir() {
-  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested fix
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested fix notices
   user="$(id -un 2>/dev/null || id -u)"
   PROJECT_RESOLVED=""
   # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
@@ -1348,6 +1430,14 @@ check_project_dir() {
     0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); ${fix}" ;;
     2) project_refuse "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" ;;
   esac
+  # 15. Hook managers in .git/hooks run commands listed in files the agent can edit: not refused, named (hook_notices).
+  rc=0; notices="$(hook_notices "${dir}")" || rc=$?
+  if [[ "${rc}" != 0 ]]; then
+    warn "Project folder ${dir}: whether a git hook in .git/hooks runs commands from files the agent can edit can't be checked (.git/hooks or a hook in it can't be read). Read the agent's changes before you commit there."
+  fi
+  while IFS= read -r a; do
+    [[ -z "${a}" ]] || warn "Project folder ${dir}: ${a}. Read the agent's changes to that file before you run that git command there."
+  done <<<"${notices}"
   # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.
   PROJECT_CASELESS=""
   if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi

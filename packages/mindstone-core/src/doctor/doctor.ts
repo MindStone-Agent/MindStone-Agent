@@ -121,10 +121,32 @@ function projectMoved(recorded: string | undefined, result: { dev?: string; ino?
   return match[1] !== result.dev || match[2] !== result.ino;
 }
 
-/** The sandbox's answer about the project folder (#613): POST /v1/project on its exec server. Container paths only. */
+/**
+ * A hook manager in the project folder's .git/hooks (#613): its hooks (HOOKS, the names in .git/hooks) run the commands
+ * listed in FILE, which the agent can edit. NOTICE says so in a sentence.
+ */
+export type SandboxHookManager = { manager: string; hooks: string[]; file: string; notice: string };
+
+/**
+ * The sandbox's answer about the project folder (#613): POST /v1/project on its exec server. Container paths only.
+ * hookManagers: the hook managers in .git/hooks ([] for none), null when .git/hooks can't be read, absent from a sandbox
+ * that doesn't report them.
+ */
 export type SandboxProjectDoctorResult =
-  | { ok: true; project: string | null; mounted: boolean; gitReadOnly: boolean; uid?: number; gid?: number; problem?: string; dev?: string; ino?: string }
+  | { ok: true; project: string | null; mounted: boolean; gitReadOnly: boolean; uid?: number; gid?: number; problem?: string; dev?: string; ino?: string; hookManagers?: SandboxHookManager[] | null }
   | { ok: false; error: string };
+
+/** The sandbox's hookManagers, as this doctor reads them: a list of well-formed entries, or null (also for any other). */
+function readHookManagers(value: unknown): SandboxHookManager[] | null {
+  if (!Array.isArray(value) || value.length > 32) return null;
+  const read: SandboxHookManager[] = [];
+  for (const entry of value) {
+    const { manager, hooks, file, notice } = (entry ?? {}) as Record<string, unknown>;
+    if (typeof manager !== "string" || typeof file !== "string" || typeof notice !== "string" || !Array.isArray(hooks) || !hooks.every((hook) => typeof hook === "string")) return null;
+    read.push({ manager: manager.slice(0, 40), hooks: (hooks as string[]).slice(0, 32).map((hook) => hook.slice(0, 40)), file: file.slice(0, 300), notice: notice.slice(0, 600) });
+  }
+  return read;
+}
 
 /**
  * Asks the sandbox's exec server about the project folder (#613), without throwing, within timeoutMs. Undefined when
@@ -165,6 +187,7 @@ export async function sandboxProjectDoctorResult(env: NodeJS.ProcessEnv = proces
       ...(typeof body.problem === "string" ? { problem: body.problem.slice(0, 300) } : {}),
       ...(typeof body.dev === "string" && /^[0-9]{1,24}$/.test(body.dev) ? { dev: body.dev } : {}),
       ...(typeof body.ino === "string" && /^[0-9]{1,24}$/.test(body.ino) ? { ino: body.ino } : {}),
+      ...("hookManagers" in body ? { hookManagers: readHookManagers(body.hookManagers) } : {}),
     };
   } catch (error) {
     return { ok: false, error: `the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})` };
@@ -838,6 +861,15 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       check(checks, "warn", "sandbox.project", "The sandbox has a project folder mounted that the gateway doesn't know about (MINDSTONE_PROJECT_DIR isn't in its environment)", `${result.project}: start the stack with the installer's files and .env (re-run install-stack.sh)`);
     } else {
       check(checks, "info", "sandbox.project", "No project folder (install-stack.sh --project <path> sets one)", "the sandbox's working folders are in memory, per conversation");
+    }
+    // Hook managers in the folder's .git/hooks run commands listed in files the agent can edit: named, never refused.
+    if (projectDir && result?.ok && result.project !== null) {
+      if (result.hookManagers === null) {
+        check(checks, "warn", "sandbox.project.hooks", "Whether a git hook in the project folder's .git/hooks runs commands from files the agent can edit can't be checked", "the sandbox can't read .git/hooks; read the agent's changes before you commit there");
+      }
+      for (const [i, hooks] of (result.hookManagers ?? []).entries()) {
+        check(checks, "warn", i === 0 ? "sandbox.project.hooks" : `sandbox.project.hooks (${i + 1})`, `In the project folder, ${hooks.notice}`, `Read the agent's changes to ${hooks.file} before you commit there`);
+      }
     }
     const godot = (env.MINDSTONE_GODOT_VERSION || "").trim();
     check(checks, "info", "sandbox.godot", godot ? `Godot in the sandbox: ${godot}` : "Godot isn't in the sandbox image (install-stack.sh --with-godot <version> adds it)", godot || "not installed");

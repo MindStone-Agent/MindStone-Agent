@@ -10,7 +10,7 @@
 //   POST /v1/access {path, write?}                   -> 204, or 404/403 {error}
 //   POST /v1/write  {path, content}                  -> 204 (parent folders created)
 //   POST /v1/mkdir  {path}                           -> 204
-//   POST /v1/project {}                              -> {project, mounted, gitReadOnly, uid, gid, problem?}
+//   POST /v1/project {}                              -> {project, mounted, gitReadOnly, uid, gid, problem?, hookManagers?}
 //
 // A client that goes away (the turn was stopped) kills the command's whole process group.
 //
@@ -541,6 +541,103 @@ async function repositoryProblem() {
   return undefined;
 }
 
+// Hook managers (#613): a hook in .git/hooks that runs the commands listed in a file in the folder, which the agent can
+// edit (pre-commit's .pre-commit-config.yaml, lefthook.yml, husky's, lint-staged's). Not refused: named, so the
+// developer reads the agent's changes to that file before committing. The installer warns with the same notices.
+// Git's hook names (githooks(5)): an executable file of one of these names in .git/hooks runs; *.sample files don't.
+const GIT_HOOKS = new Set(["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive", "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate", "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change"]);
+// The git command each hook runs on, in the order a notice names them; any other hook is "other git commands".
+const HOOK_COMMANDS = [["git commit", ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]], ["git push", ["pre-push"]], ["git checkout", ["post-checkout"]], ["git merge", ["pre-merge-commit", "post-merge"]], ["git rebase", ["pre-rebase", "post-rewrite"]]];
+// Each manager: what its hook holds, and the files it reads its commands from (the first one there; else the last
+// entry, its default).
+const HOOK_MANAGERS = ["pre-commit", "lefthook", "husky", "lint-staged"];
+const LEFTHOOK_FILES = ["lefthook.yml", ".lefthook.yml", "lefthook.yaml", ".lefthook.yaml", "lefthook.toml", ".lefthook.toml", "lefthook.json", ".lefthook.json"];
+const HUSKY_FILES = [".huskyrc", ".huskyrc.json", ".huskyrc.yaml", ".huskyrc.yml", ".huskyrc.js", ".huskyrc.cjs", "husky.config.js", "husky.config.cjs"];
+const LINT_STAGED_FILES = [".lintstagedrc", ".lintstagedrc.json", ".lintstagedrc.yaml", ".lintstagedrc.yml", ".lintstagedrc.mjs", ".lintstagedrc.cjs", ".lintstagedrc.js", "lint-staged.config.js", "lint-staged.config.mjs", "lint-staged.config.cjs"];
+const HOOK_READ_BYTES = 65536;
+
+/** The first of NAMES at the project's top (anything of that name), or undefined. */
+async function firstPresent(names) {
+  for (const name of names) {
+    try {
+      await lstat(join(PROJECT_DIR, name));
+      return name;
+    } catch { /* not there */ }
+  }
+  return undefined;
+}
+
+/** "a", "a and b", "a, b and c". */
+const listed = (items) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`);
+
+/**
+ * The hook managers installed in the project's .git/hooks (#613), as [{manager, hooks, file, notice}], [] for none, or
+ * null when .git/hooks or a hook in it can't be read. Each hook is read (its first 64 KiB), never run.
+ */
+async function hookManagers() {
+  const hooksDir = join(PROJECT_DIR, ".git", "hooks");
+  let names;
+  try {
+    names = (await readdir(hooksDir)).filter((name) => GIT_HOOKS.has(name));
+  } catch (error) {
+    return error?.code === "ENOENT" ? [] : null;
+  }
+  const groups = new Map();
+  for (const name of names.sort()) {
+    const path = join(hooksDir, name);
+    let content;
+    try {
+      if (!(await stat(path)).isFile()) continue;
+      try {
+        await access(path, constants.X_OK);
+      } catch {
+        continue;
+      }
+      const handle = await open(path, "r");
+      try {
+        const { buffer, bytesRead } = await handle.read(Buffer.alloc(HOOK_READ_BYTES), 0, HOOK_READ_BYTES, 0);
+        content = buffer.subarray(0, bytesRead).toString("latin1").replace(/\0/g, "");
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      return null;
+    }
+    for (const manager of HOOK_MANAGERS) {
+      let file;
+      let section = "";
+      if (manager === "pre-commit") {
+        if (!content.includes("pre-commit.com") && !content.includes("hook-impl")) continue;
+        file = content.split("\n").map((line) => line.match(/--config=([^ \t\r\f\v"')]+)/)).find(Boolean)?.[1] ?? ".pre-commit-config.yaml";
+      } else if (manager === "lefthook") {
+        if (!content.includes("lefthook")) continue;
+        file = (await firstPresent(LEFTHOOK_FILES)) ?? LEFTHOOK_FILES[0];
+      } else if (manager === "husky") {
+        if (!content.includes("husky")) continue;
+        if (content.includes(".husky/")) file = `.husky/${name}`;
+        else file = await firstPresent(HUSKY_FILES);
+        if (!file) [file, section] = ["package.json", "husky"];
+      } else {
+        if (!content.includes("lint-staged")) continue;
+        file = await firstPresent(LINT_STAGED_FILES);
+        if (!file) [file, section] = ["package.json", "lint-staged"];
+      }
+      const key = `${HOOK_MANAGERS.indexOf(manager)}\t${file}\t${section}`;
+      if (!groups.has(key)) groups.set(key, { manager, file, section, hooks: [] });
+      groups.get(key).hooks.push(name);
+    }
+  }
+  return [...groups.keys()].sort().map((key) => {
+    const { manager, file, section, hooks } = groups.get(key);
+    const commands = HOOK_COMMANDS.filter(([, of]) => hooks.some((hook) => of.includes(hook))).map(([command]) => command);
+    if (hooks.some((hook) => !HOOK_COMMANDS.some(([, of]) => of.includes(hook)))) commands.push("other git commands");
+    const where = section ? `${file} (its "${section}" section)` : file;
+    const notice = `${listed(commands)} in this folder ${commands.length === 1 ? "runs" : "run"} the commands listed in ${where}, which the agent can edit (${manager}, from .git/hooks: ${hooks.join(", ")})`;
+    return { manager, hooks, file, notice };
+  });
+}
+
 /** Where a write to PATH lands: the realpath of its deepest existing part, with the missing rest appended. */
 async function resolveForWrite(path) {
   const tail = [];
@@ -912,7 +1009,9 @@ async function handle(req, res) {
           identity = { dev: String(info.dev), ino: String(info.ino) };
         } catch { /* not there: mounted is false, and the problem says why */ }
       }
-      return json(res, 200, { ...state, ...identity, uid: process.getuid?.(), gid: process.getgid?.() });
+      // Hook managers in .git/hooks (#613): named, never refused.
+      const hooks = PROJECT_DIR && state.mounted ? { hookManagers: await hookManagers().catch(() => null) } : {};
+      return json(res, 200, { ...state, ...identity, ...hooks, uid: process.getuid?.(), gid: process.getgid?.() });
     }
     default:
       return json(res, 404, { error: "not found" });

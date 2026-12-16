@@ -363,6 +363,8 @@ installer_mutant I124 "(P6) cfg-shell-newline: refused" $'  [[ "$1" != *$\'\\n\'
 installer_mutant I125 "(P6) cfg-shell-param-default: refused" "SHELL_PARAM_BRACED='[\$][{][A-Za-z_][A-Za-z0-9_]*[}]'" "SHELL_PARAM_BRACED='[\$][{][^}]*[}]'"
 # A pipeline in yours or the system's, read a part at a time (security review of #618, round 4).
 installer_mutant I127 "(P6) cfg-global-pager-pipe-in: refused" '            [[ "${rest}" == *"|"* ]] || break' '            break'
+# Hook managers in .git/hooks named at approval, never refused (security review of #618, round 4).
+installer_mutant I126 "(P6h) hooks-pre-commit" '    [[ "${GIT_HOOK_NAMES}" == *" ${name} "* && -f "${f}" && -x "${f}" ]] || continue' '    continue'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -488,11 +490,15 @@ server_mutant S69 "(C17) shell-param-default: a write" 'const PARAM_BRACED = /\$
 # An alias is a shell command only when "!" is its first character, as git and the installer read it (security review of
 # #618, round 4).
 server_mutant S70 "(C19) parity alias-leading-space" '        if (!value.startsWith("!")) continue;' '        if (!value.trimStart().startsWith("!")) continue;'
+# Hook managers in .git/hooks named in /v1/project, never refused (security review of #618, round 4).
+server_mutant S71 "(C20) hooks-pre-commit" '    for (const manager of HOOK_MANAGERS) {' '    for (const manager of []) {'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
 source_mutant G2 confinement "(G1) with a project, \`~\` in a file tool is /scratch" packages/mindstone-gateway/src/sandbox-tools.ts '  const home = input.sandbox.project ? roots.scratch : SANDBOX_WORKSPACE_ROOT;' '  const home = SANDBOX_WORKSPACE_ROOT;'
 source_mutant G3 confinement "(G2) without it there is no project" packages/mindstone-gateway/src/index.ts '    ...(env.MINDSTONE_PROJECT_DIR ? { project: true as const } : {}),' '    ...(env.MINDSTONE_PROJECT_DIR || (config?.sandbox as { project?: unknown } | undefined)?.project ? { project: true as const } : {}),'
+# The gateway's project view carries the sandbox's hook managers (security review of #618, round 4).
+source_mutant G5 confinement "(G5) the gateway's project view names the hook managers" packages/mindstone-gateway/src/index.ts '...(result.hookManagers !== undefined ? { hookManagers: result.hookManagers } : {})' '...({})'
 source_mutant G4 confinement "(G3) the tools are told the folder is the developer's" packages/mindstone-gateway/src/sandbox-tools.ts '  const toolNote = input.sandbox.project ? projectNote(note, roots) : note;' '  const toolNote = note;'
 
 # === The entrypoint: the sandbox token readable through the gateway's group ==========================================
@@ -506,14 +512,16 @@ fi
 source_mutant D1 doctor "(D2) set but not mounted" packages/mindstone-core/src/doctor/doctor.ts '        check(checks, "fail", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox' '        check(checks, "pass", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox'
 source_mutant D2 doctor "(D3) mounted with a problem" packages/mindstone-core/src/doctor/doctor.ts '      } else if (result.problem || !result.mounted || !result.gitReadOnly) {' '      } else if (result.problem !== result.problem) {'
 source_mutant D4 doctor "(D8) another folder at the approved path" packages/mindstone-core/src/doctor/doctor.ts '  return match[1] !== result.dev || match[2] !== result.ino;' '  return false;'
+# The doctor's warning for each hook manager in .git/hooks (security review of #618, round 4).
+source_mutant D5 doctor "(D9) a hook manager in .git/hooks" packages/mindstone-core/src/doctor/doctor.ts '      for (const [i, hooks] of (result.hookManagers ?? []).entries()) {' '      for (const [i, hooks] of (result.hookManagers ?? []).slice(0, 0).entries()) {'
 source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-core/src/doctor/doctor.ts '        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can'"'"'t be checked`, result.error);' '        check(checks, "pass", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can'"'"'t be checked`, result.error);'
 
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 195 everywhere; on a case-insensitive disk the 7 that only it can
+# Every mutant written above that this machine runs: 199 everywhere; on a case-insensitive disk the 7 that only it can
 # tell apart (I56-I58, I62-I64, I115), on a case-sensitive one S31; and E2 where this user has a second group.
-all=195
+all=199
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 7)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

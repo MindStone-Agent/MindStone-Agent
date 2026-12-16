@@ -281,7 +281,7 @@ set_decision ""
 # The project folder (#613): the doctor asks the sandbox (POST /v1/project, a stand-in here) and compares it with what
 # the installer set (MINDSTONE_PROJECT_DIR). D1 mounted as the installer mounts it; D2 set but not mounted (a stack
 # started without compose.project.yml); D3 mounted with a problem (.git writable); D4 mounted but unknown to the
-# gateway; D5 no folder; and Godot's line.
+# gateway; D5 no folder; D9 and D10 hook managers in .git/hooks; and Godot's line.
 SANDBOX_STUB_PORT="$(( ${MINDSTONE_SMOKE_PORT_BASE:-19800} + 92 ))"
 PROJECT_STATE="$TMP_DIR/project-state.json"
 printf '%s\n' "$(openssl rand -hex 32)" >"$TMP_DIR/sandbox-token"
@@ -313,6 +313,15 @@ line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_PROJEC
 dcheck "(D8) another folder at the approved path: a fail saying it changed since it was approved" '\[fail\] sandbox\.project: .*The project folder changed since it was approved'
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_PROJECT_ID=vm:2049:999)"; printf '%s\n' "$line"
 dcheck "(D8) on a VM-backed engine the numbers aren't compared" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted'
+# Hook managers in the folder's .git/hooks, as the sandbox names them: a warning each, the folder still passing; and a
+# warning when the sandbox can't read .git/hooks.
+printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500,"hookManagers":[{"manager":"pre-commit","hooks":["pre-commit"],"file":".pre-commit-config.yaml","notice":"git commit in this folder runs the commands listed in .pre-commit-config.yaml, which the agent can edit (pre-commit, from .git/hooks: pre-commit)"}]}' >"$PROJECT_STATE"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
+dcheck "(D9) a hook manager in .git/hooks: a warning naming it and the file it runs commands from" '\[warn\] sandbox\.project\.hooks: In the project folder, git commit in this folder runs the commands listed in \.pre-commit-config\.yaml, which the agent can edit \(pre-commit, from \.git/hooks: pre-commit\)'
+dcheck "(D9) the folder still passes" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted'
+printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500,"hookManagers":null}' >"$PROJECT_STATE"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
+dcheck "(D10) .git/hooks the sandbox can't read: a warning that it can't be checked" "\\[warn\\] sandbox\\.project\\.hooks: Whether a git hook in the project folder's \\.git/hooks runs commands from files the agent can edit can't be checked"
 printf '{"project":null,"mounted":false,"gitReadOnly":false,"uid":1000,"gid":1000}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
 dcheck "(D2) set but not mounted: a fail saying the stack was started without the installer's files" "\\[fail\\] sandbox\\.project: .*A project folder is set \\(/home/dev/game\\) but the sandbox doesn't have it mounted: the stack was started without the installer's files"

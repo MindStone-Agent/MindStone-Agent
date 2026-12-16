@@ -379,6 +379,7 @@ import {
   stackAddressDoctorHosts,
   stackAddressDoctorResult,
   sandboxProjectDoctorResult,
+  type SandboxHookManager,
   probeMemoryEmbeddingProvider,
   displayEmbeddingUrl,
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
@@ -5222,12 +5223,13 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
  * can't be asked). Nothing here or anywhere in the admin API sets it: a folder is approved on the host only
  * (install-stack.sh --project).
  */
-async function projectFolderView(): Promise<{ folder: string | null; mounted: boolean | null; problem?: string }> {
+export async function projectFolderView(): Promise<{ folder: string | null; mounted: boolean | null; problem?: string; hookManagers?: SandboxHookManager[] | null }> {
   const folder = (process.env.MINDSTONE_PROJECT_DIR || "").trim() || null;
   const result = await sandboxProjectDoctorResult(process.env, { timeoutMs: 2000 });
   if (!result || !result.ok) return { folder, mounted: null };
   const mounted = result.project !== null && result.mounted && result.gitReadOnly && !result.problem;
-  return { folder, mounted, ...(result.problem ? { problem: result.problem } : {}) };
+  // Hook managers in the folder's .git/hooks (#613): named, never refused. null when the sandbox can't read .git/hooks.
+  return { folder, mounted, ...(result.problem ? { problem: result.problem } : {}), ...(result.hookManagers !== undefined ? { hookManagers: result.hookManagers } : {}) };
 }
 
 /**
