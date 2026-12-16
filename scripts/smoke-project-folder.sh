@@ -535,6 +535,17 @@ setting cfg-sshcommand "git runs a command from the folder (core.sshcommand = ss
 setting cfg-diff-external "git runs a command from the folder (diff.external = tools/diff.sh, set in .git/config)" diff.external tools/diff.sh
 setting cfg-filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, set in .git/config)" filter.x.smudge "node tools/smudge.js"
 setting cfg-merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
+# An alias with "!" is a shell command git runs at the top of the folder: refused whatever it says.
+setting cfg-alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh, set in .git/config)" alias.t '!cd tools && sh build.sh'
+setting cfg-alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline, set in .git/config)" alias.lg '!git log --oneline'
+# A command with shell syntax beyond one simple command with plain words: its words can't be checked.
+SHELLCMD="git runs a command through the shell whose parts can't be checked"
+setting cfg-shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh, set in .git/config)" core.pager 'cd tools && sh pager.sh'
+setting cfg-shell-pipe "${SHELLCMD} (core.pager = cat | less -R, set in .git/config)" core.pager 'cat | less -R'
+setting cfg-shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi, set in .git/config)" core.editor 'ENV=editor.rc vi'
+# Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
+mkrepo "${P}/cfg-quote-join"; : >"${P}/cfg-quote-join/build.sh"; "${REAL_GIT}" -C "${P}/cfg-quote-join" config filter.x.clean 'sh "build"".sh"'
+refused_exact cfg-quote-join "git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", set in .git/config), ${SETTING_FIX}" --project "${P}/cfg-quote-join"
 # Your own configuration: a relative core.hooksPath is taken in each repository's folder; a configuration file in it.
 printf '[core]\n\thooksPath = .githooks\n' >"${TMP_DIR}/relative-hooks.gitconfig"
 mkrepo "${P}/cfg-global-hooks"
@@ -550,7 +561,7 @@ GIT_CONFIG_GLOBAL="${ACCENTED}/g.gitconfig" run "${S}/cfg-accented" --project "$
 check "(P6c) your configuration at a path with an accented letter isn't taken for a file in the folder" '[[ "${rc}" == 0 && "$(value "${S}/cfg-accented" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-accented" ]]'
 # Settings that point elsewhere, or name no file in the folder (as git-lfs and a merge tool set them): accepted.
 mkrepo "${P}/cfg-outside"
-for kv in "core.hooksPath=/usr/local/share/git-hooks" "core.fsmonitor=true" "core.sshCommand=ssh -i ~/.ssh/id_ed25519" "filter.lfs.clean=git-lfs clean -- %f" "filter.lfs.process=git-lfs filter-process" "include.path=~/.gitconfig-extra" "mergetool.x.cmd=/opt/tools/merge.sh \"\$LOCAL\" \"\$REMOTE\""; do
+for kv in "core.hooksPath=/usr/local/share/git-hooks" "core.fsmonitor=true" "core.sshCommand=ssh -i ~/.ssh/id_ed25519" "filter.lfs.clean=git-lfs clean -- %f" "filter.lfs.process=git-lfs filter-process" "include.path=~/.gitconfig-extra" "mergetool.x.cmd=/opt/tools/merge.sh \"\$LOCAL\" \"\$REMOTE\"" "mergetool.y.cmd=/opt/tools/merge.sh \"\${LOCAL}\" \"\${REMOTE}\"" "alias.st=status" "core.pager=less -R"; do
   "${REAL_GIT}" -C "${P}/cfg-outside" config "${kv%%=*}" "${kv#*=}"
 done
 run "${S}/cfg-outside" --project "${P}/cfg-outside"

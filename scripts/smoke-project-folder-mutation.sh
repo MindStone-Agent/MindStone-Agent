@@ -314,6 +314,10 @@ installer_mutant I107 "(P6) fs-casefold-unreadable: refused" '        2) printf 
 installer_mutant I108 "(P2) nothing in the folder" '-c core.fsmonitor=false config --list' 'config --list'
 # A folder git would use as a repository without a .git (security review of #618, round 3).
 installer_mutant I109 "(P6) nested-bare-refs: refused" '    d="${1%/*}"; [ "${d}" != "$2" ] || exit 1' '    exit 1'
+# Aliases with "!", shell syntax beyond one simple command, and quotes taken out as the shell does (round 3).
+installer_mutant I110 "(P6) cfg-alias-plain: refused" '        case "${key}" in alias.*) why="git runs an alias' '        case "${key}" in alias-never.*) why="git runs an alias'
+installer_mutant I111 "(P6) cfg-shell-list: refused" '        if shell_syntax "${value}"; then why=' '        if false; then why='
+installer_mutant I112 "(P6) cfg-quote-join: refused" $'| tr -d "\\"\'")"' $'| tr "\\"\'" \'  \')"'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -413,6 +417,11 @@ server_mutant S54 "(C16) nested-bare-refs: a write" '        if (head && parts &
 server_mutant S55 "(C16) nested-wide: a write" '    for (let i = 0; i < level.length; i += 32) {' '    for (let i = 0; i < Math.min(level.length, 32); i += 32) {'
 # The worktree's configuration file read as host git reads it (security review of #618, round 3).
 server_mutant S56 "(C17) worktree-config: a write" '  const answer = await gitRead(["config", "--includes",' '  const answer = await gitRead(["config", "--local", "--includes",'
+# Aliases with "!", shell syntax beyond one simple command, and quotes taken out as the shell does (security review of
+# #618, round 3).
+server_mutant S57 "(C17) alias-plain: a write" '        return `git runs an alias through the shell at the top of the folder (${shown})`;' '        void shown;'
+server_mutant S58 "(C17) shell-list: a write" '      if (shellSyntax(value)) return' '      if (false) return'
+server_mutant S59 "(C17) quote-join: a write" $'.replace(/["\']/g, "").split' $'.replace(/["\']/g, " ").split'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -436,9 +445,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 165 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 171 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=165
+all=171
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

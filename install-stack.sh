@@ -1055,6 +1055,19 @@ in_folder() {
   return 1
 }
 
+# shell_syntax VALUE: 0 when a command git runs through the shell is more than one simple command with plain words:
+# operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), or a
+# leading NAME=value. Parameters such as "$LOCAL" and git's %f placeholders are plain words.
+SHELL_SYNTAX_RE=$'[][;&|<>()`\\\\*?{}]'
+shell_syntax() {
+  local stripped
+  [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]] || return 0
+  stripped="$(printf '%s' "$1" | sed -E 's/[$][{][A-Za-z_][A-Za-z0-9_]*[}]//g')"
+  [[ ! "${stripped}" =~ ${SHELL_SYNTAX_RE} ]] || return 0
+  [[ ! "$1" =~ ^[[:space:]]*!?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*= ]] || return 0
+  return 1
+}
+
 # git_config_points_in DIR: prints why the git configuration used in DIR (the system's, yours, the repository's, and every
 # file they include) makes git run, or read configuration from, something in DIR the agent could write, and returns 0;
 # 1 when nothing does; 2 when it can't be read. That is: a configuration file in DIR; core.hooksPath in DIR (husky's
@@ -1089,9 +1102,13 @@ git_config_points_in() {
       gpg.*.program | credential.*.helper | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | \
       pager.* | remote.*.uploadpack | remote.*.receivepack | alias.*)
         case "${key}" in core.fsmonitor) [[ ! "${value}" =~ ^([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|1|0)$ ]] || continue ;; alias.*) [[ "${value}" == '!'* ]] || continue ;; esac
+        # An alias with "!" is a shell command git runs at the top of the folder (one without runs git itself).
+        case "${key}" in alias.*) why="git runs an alias through the shell at the top of the folder (${key} = ${value}, set in ${file#"${dir}/"})"; break ;; esac
+        # Shell syntax beyond one simple command with plain words (shell_syntax), whose words can't be checked.
+        if shell_syntax "${value}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, set in ${file#"${dir}/"})"; break; fi
         # Each word that is a path, or a later word (an argument, not the program, which the shell finds on PATH) naming a
-        # file at the top of the folder: git runs these commands there.
-        read -r -a words <<<"$(printf '%s' "${value}" | tr "\"'" '  ')"
+        # file at the top of the folder: git runs these commands there. Quotes are taken out, as the shell joins p"".sh.
+        read -r -a words <<<"$(printf '%s' "${value}" | tr -d "\"'")"
         first=1
         for word in ${words[@]+"${words[@]}"}; do
           word="${word#!}"

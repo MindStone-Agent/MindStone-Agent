@@ -374,7 +374,8 @@ async function nestedRepository() {
 }
 
 // Settings whose value is a command git runs (#613). core.fsmonitor is one unless it is a boolean; an alias is one when
-// it starts with "!". Matched on the key as git lists it (section and name in lower case).
+// it starts with "!" (and is then refused whatever it says). Matched on the key as git lists it (section and name in
+// lower case).
 const COMMAND_KEY = /^(core\.(fsmonitor|sshcommand|gitproxy|askpass|editor|pager|alternaterefscommand)|sequence\.editor|diff\.external|gpg\.program|credential\.helper|uploadpack\.packobjectshook|diff\..+\.(command|textconv)|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\..+\.program|credential\..+\.helper|(diff|merge)tool\..+\.(cmd|path)|pager\..+|remote\..+\.(uploadpack|receivepack)|alias\..+)$/;
 const GIT_BOOLEAN = /^(true|false|yes|no|on|off|1|0)$/i;
 // The project's path on the host (compose.project.yml sets it): a setting may name a file in the folder by that path.
@@ -423,8 +424,16 @@ async function pointsIntoProject(path, base) {
   return false;
 }
 
-/** The words of a command as the shell would see them, roughly: quotes dropped, an alias's leading "!" too. */
-const commandWords = (value) => String(value).replace(/["']/g, " ").split(/\s+/).map((word) => word.replace(/^!/, "")).filter(Boolean);
+/**
+ * The words of a simple command as the shell would see them, roughly: quotes taken out (the shell joins p"".sh into
+ * p.sh), a leading "!" dropped.
+ */
+const commandWords = (value) => String(value).replace(/["']/g, "").split(/\s+/).map((word) => word.replace(/^!/, "")).filter(Boolean);
+// Shell syntax that makes a command more than one simple command with plain words, so its words can't be checked:
+// operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), or a
+// leading NAME=value. Parameters such as "$LOCAL" and git's %f placeholders are plain words.
+const SHELL_SYNTAX = /[;&|<>()`\\\n\r*?[\]{}]/;
+const shellSyntax = (value) => SHELL_SYNTAX.test(String(value).replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, "")) || /^\s*!?\s*[A-Za-z_][A-Za-z0-9_]*=/.test(value);
 
 /**
  * Why the repository's own git configuration (.git/config, .git/config.worktree when extensions.worktreeConfig is on,
@@ -455,7 +464,12 @@ async function configProblem() {
       if (await pointsIntoProject(value, fromFile ? dirname(fromFile) : join(PROJECT_DIR, ".git"))) return `git reads configuration from the folder (${shown})`;
     } else if (COMMAND_KEY.test(key)) {
       if (key === "core.fsmonitor" && GIT_BOOLEAN.test(value.trim())) continue;
-      if (key.startsWith("alias.") && !value.trimStart().startsWith("!")) continue;
+      // An alias without "!" runs git itself; one with "!" is a shell command git runs at the top of the folder.
+      if (key.startsWith("alias.")) {
+        if (!value.trimStart().startsWith("!")) continue;
+        return `git runs an alias through the shell at the top of the folder (${shown})`;
+      }
+      if (shellSyntax(value)) return `git runs a command through the shell whose parts can't be checked (${shown})`;
       // A word that is a path, or a later word (an argument, not the program, which the shell finds on PATH) naming a
       // file at the top of the folder: git runs these commands there.
       const words = commandWords(value);

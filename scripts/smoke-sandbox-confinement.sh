@@ -395,6 +395,19 @@ setting sshcommand "git runs a command from the folder (core.sshcommand = ssh -F
 setting diff-external "git runs a command from the folder (diff.external = tools/diff.sh)" diff.external tools/diff.sh
 setting filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js)" filter.x.smudge "node tools/smudge.js"
 setting merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B)" merge.x.driver "tools/merge.sh %O %A %B"
+# An alias with "!" is a shell command git runs at the top of the folder: refused whatever it says.
+setting alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh)" alias.t '!cd tools && sh build.sh'
+setting alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline)" alias.lg '!git log --oneline'
+# A command with shell syntax beyond one simple command with plain words: its words can't be checked.
+SHELLCMD="git runs a command through the shell whose parts can't be checked"
+setting shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh)" core.pager 'cd tools && sh pager.sh'
+setting shell-pipe "${SHELLCMD} (core.pager = cat | less -R)" core.pager 'cat | less -R'
+setting shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi)" core.editor 'ENV=editor.rc vi'
+# Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
+: >"${PROJECT}/build.sh"
+# (The answer is JSON, so the quotes in the setting come back as \".)
+setting quote-join 'git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\")' filter.x.clean 'sh "build"".sh"'
+rm -f "${PROJECT}/build.sh"
 # The worktree's own configuration (.git/config.worktree), which git reads when extensions.worktreeConfig is on.
 gw config extensions.worktreeConfig true
 gw config --worktree core.hooksPath .husky/_
@@ -410,10 +423,13 @@ gw config core.fsmonitor true
 gw config core.sshCommand "ssh -i ~/.ssh/id_ed25519"
 gw config filter.lfs.clean "git-lfs clean -- %f"
 gw config include.path "~/.gitconfig-extra"
+gw config alias.st status
+gw config core.pager "less -R"
+gw config mergetool.y.cmd '/opt/tools/merge.sh "${LOCAL}" "$REMOTE"'
 call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
 check "(C17) outside: settings that point outside the folder leave it usable" '[[ "${status}" == 204 ]]'
 rm -f "${PROJECT}/src/after.py"
-for key in core.hooksPath core.fsmonitor core.sshCommand filter.lfs.clean include.path; do gw config --unset "${key}"; done
+for key in core.hooksPath core.fsmonitor core.sshCommand filter.lfs.clean include.path alias.st core.pager mergetool.y.cmd; do gw config --unset "${key}"; done
 
 echo "== (C18) a command already running when another repository appears is stopped =="
 long_start="$(date +%s)"
