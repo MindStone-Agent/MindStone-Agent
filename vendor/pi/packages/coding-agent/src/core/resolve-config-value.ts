@@ -121,11 +121,18 @@ function resolveTemplate(parts: TemplatePart[], env?: Record<string, string>): s
 /** What a config value is: one parseConfigValueReference doesn't read as a template, or a reference to an environment variable (and its value). */
 export type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
 
+/** Whose value is resolved: the provider the key or header value belongs to. Every caller in Pi names it. */
+export type ConfigValueContext = { providerId: string };
+
 export interface ConfigValuePolicy {
-	/** Whether a value from this source may be resolved. */
-	allows(source: ConfigValueSource): boolean;
-	/** The error for a refused value. It is given the field's description and the source, never the value. */
-	refusal(description: string, source: { kind: "bang" } | { kind: "env"; name: string }): string;
+	/** Whether a value from this source may be resolved for this provider (context is undefined when a caller names none). */
+	allows(source: ConfigValueSource, context: ConfigValueContext | undefined): boolean;
+	/** The error for a refused value. It is given the field's description, the source and the provider, never the value. */
+	refusal(
+		description: string,
+		source: { kind: "bang" } | { kind: "env"; name: string },
+		context: ConfigValueContext | undefined,
+	): string;
 }
 
 /** A value the host policy refused. Its message names the field, never the value. */
@@ -143,16 +150,20 @@ export function setConfigValuePolicy(policy: ConfigValuePolicy | undefined): voi
 	configValuePolicy = policy;
 }
 
+/** This hook names the provider to the policy (ConfigValueContext); a host checks for it before installing a policy that needs it. */
+export const configValuePolicyNamesProvider = true;
+
 function refusedConfigValueSource(
 	config: string,
 	env?: Record<string, string>,
+	context?: ConfigValueContext,
 ): { kind: "bang" } | { kind: "env"; name: string } | undefined {
 	const policy = configValuePolicy;
 	if (!policy) return undefined;
 	const reference = parseConfigValueReference(config);
-	if (reference.type === "command") return policy.allows({ kind: "bang" }) ? undefined : { kind: "bang" };
+	if (reference.type === "command") return policy.allows({ kind: "bang" }, context) ? undefined : { kind: "bang" };
 	for (const name of getTemplateEnvVarNames(reference.parts)) {
-		if (!policy.allows({ kind: "env", name, value: resolveEnvConfigValue(name, env) })) return { kind: "env", name };
+		if (!policy.allows({ kind: "env", name, value: resolveEnvConfigValue(name, env) }, context)) return { kind: "env", name };
 	}
 	return undefined;
 }
@@ -162,9 +173,9 @@ export function hasConfigValuePolicy(): boolean {
 	return configValuePolicy !== undefined;
 }
 
-/** Whether the host policy lets this value be resolved (always true without a policy). */
-export function isConfigValueAllowed(config: string, env?: Record<string, string>): boolean {
-	return refusedConfigValueSource(config, env) === undefined;
+/** Whether the host policy lets this value be resolved for this provider (always true without a policy). */
+export function isConfigValueAllowed(config: string, env?: Record<string, string>, context?: ConfigValueContext): boolean {
+	return refusedConfigValueSource(config, env, context) === undefined;
 }
 // End MindStone patch (provider key sources).
 
@@ -198,9 +209,14 @@ export function isConfigValueConfigured(config: string, env?: Record<string, str
  * - In non-command values, "$$" escapes a literal "$" and "$!" escapes a literal "!"
  * - Otherwise treats the value as a literal
  */
-export function resolveConfigValue(config: string, env?: Record<string, string>): string | undefined {
+// MindStone patch (provider key sources): `context` names the provider, for the host policy.
+export function resolveConfigValue(
+	config: string,
+	env?: Record<string, string>,
+	context?: ConfigValueContext,
+): string | undefined {
 	// MindStone patch (provider key sources): a refused value resolves to nothing.
-	if (refusedConfigValueSource(config, env)) return undefined;
+	if (refusedConfigValueSource(config, env, context)) return undefined;
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
 		return executeCommand(reference.config);
@@ -276,9 +292,14 @@ function executeCommand(commandConfig: string): string | undefined {
 /**
  * Resolve all header values using the same resolution logic as API keys.
  */
-export function resolveConfigValueUncached(config: string, env?: Record<string, string>): string | undefined {
+// MindStone patch (provider key sources): `context` names the provider, for the host policy.
+export function resolveConfigValueUncached(
+	config: string,
+	env?: Record<string, string>,
+	context?: ConfigValueContext,
+): string | undefined {
 	// MindStone patch (provider key sources): a refused value resolves to nothing.
-	if (refusedConfigValueSource(config, env)) return undefined;
+	if (refusedConfigValueSource(config, env, context)) return undefined;
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
 		return executeCommandUncached(reference.config);
@@ -286,11 +307,17 @@ export function resolveConfigValueUncached(config: string, env?: Record<string, 
 	return resolveTemplate(reference.parts, env);
 }
 
-export function resolveConfigValueOrThrow(config: string, description: string, env?: Record<string, string>): string {
+// MindStone patch (provider key sources): `context` names the provider, for the host policy.
+export function resolveConfigValueOrThrow(
+	config: string,
+	description: string,
+	env?: Record<string, string>,
+	context?: ConfigValueContext,
+): string {
 	// MindStone patch (provider key sources): a refused value is an error naming the field, never the value.
-	const refused = refusedConfigValueSource(config, env);
-	if (refused && configValuePolicy) throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused));
-	const resolvedValue = resolveConfigValueUncached(config, env);
+	const refused = refusedConfigValueSource(config, env, context);
+	if (refused && configValuePolicy) throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused, context));
+	const resolvedValue = resolveConfigValueUncached(config, env, context);
 	if (resolvedValue !== undefined) {
 		return resolvedValue;
 	}
@@ -319,11 +346,13 @@ export function resolveConfigValueOrThrow(config: string, description: string, e
 export function resolveHeaders(
 	headers: Record<string, string> | undefined,
 	env?: Record<string, string>,
+	// MindStone patch (provider key sources): names the provider, for the host policy.
+	context?: ConfigValueContext,
 ): Record<string, string> | undefined {
 	if (!headers) return undefined;
 	const resolved: Record<string, string> = {};
 	for (const [key, value] of Object.entries(headers)) {
-		const resolvedValue = resolveConfigValue(value, env);
+		const resolvedValue = resolveConfigValue(value, env, context);
 		if (resolvedValue) {
 			resolved[key] = resolvedValue;
 		}
@@ -335,11 +364,13 @@ export function resolveHeadersOrThrow(
 	headers: Record<string, string> | undefined,
 	description: string,
 	env?: Record<string, string>,
+	// MindStone patch (provider key sources): names the provider, for the host policy.
+	context?: ConfigValueContext,
 ): Record<string, string> | undefined {
 	if (!headers) return undefined;
 	const resolved: Record<string, string> = {};
 	for (const [key, value] of Object.entries(headers)) {
-		resolved[key] = resolveConfigValueOrThrow(value, `${description} header "${key}"`, env);
+		resolved[key] = resolveConfigValueOrThrow(value, `${description} header "${key}"`, env, context);
 	}
 	return Object.keys(resolved).length > 0 ? resolved : undefined;
 }

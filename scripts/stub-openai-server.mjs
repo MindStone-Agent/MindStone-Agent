@@ -10,6 +10,8 @@ const RECORD_TOOLS = process.env.STUB_OPENAI_RECORD_TOOLS;
 // Optional: append each chat request's full JSON body, one per line — lets a smoke
 // assert what actually reached the provider, not what the caller logged.
 const RECORD_BODIES = process.env.STUB_OPENAI_RECORD_BODIES;
+// Optional: append each model listing request's Authorization header, one per line.
+const RECORD_AUTH = process.env.STUB_OPENAI_RECORD_AUTH;
 
 const server = createServer((req, res) => {
   let body = "";
@@ -18,6 +20,7 @@ const server = createServer((req, res) => {
   });
   req.on("end", () => {
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
+      if (RECORD_AUTH) appendFileSync(RECORD_AUTH, `${req.headers.authorization ?? ""}\n`);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));
       return;
