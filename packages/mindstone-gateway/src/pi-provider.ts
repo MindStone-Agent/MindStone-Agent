@@ -350,7 +350,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
   async listProviders(): Promise<MindStoneProviderInfo[]> {
     const { registry } = await this.#load();
     const all = registry.getAll();
-    const available = registry.getAvailable();
+    // A provider refused for its key sources (a value Pi's resolver doesn't see included: a stored credential's env) has none available.
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
     const providers = [...new Set(all.map((model) => model.provider))].sort((a, b) => registry.getProviderDisplayName(a).localeCompare(registry.getProviderDisplayName(b)));
     return providers.map((provider) => ({
       id: provider,

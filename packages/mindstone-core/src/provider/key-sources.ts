@@ -265,6 +265,52 @@ export function findStoredCredentialCopies(agentDirs: string[], carriesGatewayCr
   return found;
 }
 
+/** A literal provider key, header or stored env value, with where it is. Carries the value: used only in memory, never shown. */
+export type LiteralProviderValue = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field" | "modelId"> & { text: string };
+
+/**
+ * Every literal (no variable, no command) provider key and header value in these Pi agent directories'
+ * models.json and auth.json, as Pi sends it (literalConfigValueText), and every value of an auth.json
+ * credential's `env`, which Pi hands to the provider as it is. `unreadable` names a file that exists but can't
+ * be read or parsed, so its values couldn't be listed. With `providerId`, only that provider's. For the stored
+ * secret ownership rule (secret-owners.ts); the values never leave the caller.
+ */
+export function literalProviderValues(agentDirs: string[], options: { providerId?: string } = {}): { values: LiteralProviderValue[]; unreadable: Array<{ dir: string; file: "models.json" | "auth.json" }> } {
+  const values: LiteralProviderValue[] = [];
+  const unreadable: Array<{ dir: string; file: "models.json" | "auth.json" }> = [];
+  for (const dir of [...new Set(agentDirs.map((entry) => resolve(entry)))]) {
+    const read = (file: "models.json" | "auth.json") => {
+      const path = join(dir, file);
+      if (!existsSync(path)) return undefined;
+      const parsed = readJsonObject(path, file);
+      if (!parsed) unreadable.push({ dir, file });
+      return parsed;
+    };
+    const models = read("models.json");
+    const auth = read("auth.json");
+    const sources: Array<[LiteralProviderValue["file"], FieldValue[]]> = [];
+    if (models) sources.push(["models.json", modelsJsonFields(models, () => undefined)]);
+    if (auth) sources.push(["auth.json", authJsonFields(auth)]);
+    for (const [file, fields] of sources) {
+      for (const { providerId, field, value, modelId } of fields) {
+        if (options.providerId !== undefined && providerId !== options.providerId) continue;
+        if (typeof value !== "string" || isBangKeySource(value) || configValueEnvNames(value).length > 0) continue;
+        const text = literalConfigValueText(value).trim();
+        if (text) values.push({ dir, file, providerId, field, ...(modelId === undefined ? {} : { modelId }), text });
+      }
+    }
+    for (const [providerId, raw] of Object.entries(auth ?? {})) {
+      if (options.providerId !== undefined && providerId !== options.providerId) continue;
+      const credential = asRecord(raw);
+      if (credential?.type !== "api_key") continue;
+      for (const [name, value] of Object.entries(asRecord(credential.env) ?? {})) {
+        if (typeof value === "string" && value.trim()) values.push({ dir, file: "auth.json", providerId, field: `stored env "${name}"`, text: value.trim() });
+      }
+    }
+  }
+  return { values, unreadable };
+}
+
 /** The field as Pi's resolver describes it, so a refusal reads the same wherever it is reported. */
 export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "providerId" | "field" | "modelId">): string {
   if (source.field === "API key") return `API key for provider "${source.providerId}"`;

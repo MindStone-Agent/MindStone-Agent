@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runtimePathsFromEnv } from "../paths/runtime.js";
 
 /**
  * Isolated Pi models.json management for local (Ollama / LM Studio / OpenAI-compatible)
@@ -114,9 +115,9 @@ export const LOCAL_PROVIDER_PRESETS: Record<LocalProviderPresetId, LocalProvider
  * Whether a provider is a local one: the provider the Ollama, LM Studio or
  * OpenAI-compatible preset registers (ollama, lmstudio, local-openai), at an
  * address chosen when it is registered. A local provider's key comes only from
- * a key entered in setup or the Console (stored as a secret), or from the
- * variable localProviderKeyEnvName(id) names. Ollama Cloud is not local: its
- * address is fixed.
+ * a key entered with mindstone config, a stored secret it owns, or the variable
+ * localProviderKeyEnvName(id) names (PROVIDER_KEY_TEXTS). Ollama Cloud is not
+ * local: its address is fixed.
  */
 export function isLocalProviderId(providerId: string): boolean {
   return Object.values(LOCAL_PROVIDER_PRESETS).some((preset) => preset.placeholderApiKey !== undefined && preset.providerId === providerId);
@@ -143,7 +144,7 @@ export const OLLAMA_CLOUD_KEY_ENV_NAMES: readonly string[] = Object.freeze(["OLL
  * The only environment variables a provider's key or header value may read, for the providers whose key
  * sources are pinned, or undefined for any other provider. A local provider (isLocalProviderId): its own
  * localProviderKeyEnvName. Ollama Cloud: OLLAMA_CLOUD_KEY_ENV_NAMES. A pinned provider's key otherwise comes
- * only from a key entered in setup or the Console, stored as a secret (a literal).
+ * only from a literal: a key entered in setup, or a stored secret the provider owns (secret-owners.ts).
  */
 export function providerKeyEnvNames(providerId: string): readonly string[] | undefined {
   if (isLocalProviderId(providerId)) return [localProviderKeyEnvName(providerId)];
@@ -155,16 +156,38 @@ function keyEnvNamesText(providerId: string): string {
   return (providerKeyEnvNames(providerId) ?? []).join(" or ");
 }
 
-/** Where a pinned provider's key may come from (providerKeyEnvNames), for a message. */
-export function providerKeyRule(providerId: string): string {
-  const who = isLocalProviderId(providerId) ? "a local provider's key" : "Ollama Cloud's key";
-  const names = providerKeyEnvNames(providerId) ?? [];
-  return `${who} comes only from a key entered in setup or the Console (stored as a secret) or the variable${names.length > 1 ? "s" : ""} ${keyEnvNamesText(providerId)}`;
+/**
+ * The rule and the fix for a pinned provider's key, one template each per kind. The doctor, every refusal (the
+ * registration, the request path, the provider Test, chat turns) and docs/operations/LOCAL_MODELS.md use these
+ * exact words: scripts/check-local-provider-key-fix-docs.mjs fails when the doc or the CHANGELOG quotes them
+ * differently, and scripts/fixtures/provider-key-texts.json is the copy the Console's admin proxy checks against.
+ * Placeholders: <id> the provider id, <preset> the preset that registers it, <VARIABLE> its own variable.
+ * Checked facts: the Console's setup has a key field only for Ollama Cloud (a local preset has a placeholder key,
+ * so the gateway lists it with needsKey false); mindstone config's local lane stores the key it is given as a
+ * literal; the gateway reads its environment (.runtime/env.local, or gateway.env in the Docker stack) only when
+ * it starts; and models.json keeps a variable's name until the provider is registered again.
+ */
+export const PROVIDER_KEY_TEXTS = Object.freeze({
+  localRule: "a local provider's key comes only from a key entered with mindstone config, a stored secret it owns (<id>.key), or the variable <VARIABLE>",
+  localFix: "register it again: run mindstone config --section routing on the gateway host and enter the key, or call POST /admin/providers/<preset> with \"secret\" naming <id>.key (stored first with POST /admin/secrets/<id>.key) or with \"env\" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again. The Console has no key field for a local provider",
+  cloudRule: "Ollama Cloud's key comes only from a key entered in the Console or with mindstone config, a stored secret it owns (<id>.key), or the variables <VARIABLE>",
+  cloudFix: "register it again: in the Console's model setup choose Ollama Cloud and paste the key, or run mindstone config --section routing on the gateway host, or call POST /admin/providers/<preset> with \"env\" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again",
+});
+
+/** A PROVIDER_KEY_TEXTS template with this provider's id, preset and variable(s) filled in. */
+export function fillProviderKeyText(template: string, providerId: string): string {
+  const preset = Object.values(LOCAL_PROVIDER_PRESETS).find((entry) => entry.providerId === providerId)?.presetId ?? providerId;
+  return template.replace(/<id>/g, providerId).replace(/<preset>/g, preset).replace(/<VARIABLE>/g, keyEnvNamesText(providerId));
 }
 
-/** The one-line fix for a pinned provider's key that comes from anywhere else. */
+/** Where a pinned provider's key may come from (providerKeyEnvNames), for a message. */
+export function providerKeyRule(providerId: string): string {
+  return fillProviderKeyText(isLocalProviderId(providerId) ? PROVIDER_KEY_TEXTS.localRule : PROVIDER_KEY_TEXTS.cloudRule, providerId);
+}
+
+/** The fix for a pinned provider's key that comes from anywhere else: where to register it again. */
 export function providerKeyFix(providerId: string): string {
-  return `enter the key again, or rename the variable to ${keyEnvNamesText(providerId)}`;
+  return fillProviderKeyText(isLocalProviderId(providerId) ? PROVIDER_KEY_TEXTS.localFix : PROVIDER_KEY_TEXTS.cloudFix, providerId);
 }
 
 /**
@@ -601,21 +624,48 @@ export type ProviderProbeKey = { secret: string } | { env: string };
  * For a provider whose key sources are pinned (providerKeyEnvNames: a local
  * provider, Ollama Cloud), a key from a variable is read and sent only when the
  * variable is one of its own: from any other variable nothing is read or sent,
- * and the address isn't asked at all (`refused`). A stored secret's value is
- * sent as it is. Any other provider is asked with the key as given.
+ * and the address isn't asked at all (`refused`). A stored secret's value, and
+ * every header value, is sent only when it isn't a copy of a stored secret the
+ * provider doesn't own (the stored secret ownership rule, crossOwnerSecretCopy,
+ * looked up in memory); otherwise nothing is sent (`refused`). Any other provider
+ * is asked with the key as given.
  */
 export async function probeProviderModels(params: {
   providerId: string;
   baseUrl: string;
   key?: ProviderProbeKey;
+  /** Extra request headers (an enterprise gateway's), sent with the key. */
+  headers?: Record<string, string>;
+  /** false: a redirect is an error, so the key and headers only reach this address. */
+  followRedirects?: boolean;
   env?: NodeJS.ProcessEnv;
+  /** The data folder whose stored secrets the ownership rule reads (default: this process's runtime). */
+  dataDir?: string;
   timeoutMs?: number;
 }): Promise<ProbeModelsResult & { refused?: true }> {
   const key = providerProbeKeyValue(params.providerId, params.key, params.env);
   if ("refused" in key) {
     return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: key.refused, refused: true };
   }
-  return probeOpenAiCompatibleModels({ baseUrl: params.baseUrl, apiKey: key.apiKey, ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}) });
+  // Loaded here, not at the top: secret-owners.ts reads this module's presets when it loads.
+  const { crossOwnerSecretCopy, crossOwnerCopyMessage } = await import("../security/secret-owners.js");
+  const dataDir = params.dataDir ?? runtimePathsFromEnv(params.env ?? process.env).dataDir;
+  const user = { kind: "provider" as const, id: params.providerId };
+  const sent: Array<[string, string]> = [
+    ...(params.key && "secret" in params.key ? [[`API key for provider "${params.providerId}"`, params.key.secret] as [string, string]] : []),
+    ...Object.entries(params.headers ?? {}).map(([name, value]) => [`provider "${params.providerId}" header "${name}"`, value] as [string, string]),
+  ];
+  for (const [description, value] of sent) {
+    const copy = crossOwnerSecretCopy(dataDir, user, value);
+    if (copy) return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: crossOwnerCopyMessage(description, user, copy), refused: true };
+  }
+  return probeOpenAiCompatibleModels({
+    baseUrl: params.baseUrl,
+    apiKey: key.apiKey,
+    ...(params.headers ? { headers: params.headers } : {}),
+    ...(params.followRedirects !== undefined ? { followRedirects: params.followRedirects } : {}),
+    ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+  });
 }
 
 /**

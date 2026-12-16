@@ -1,0 +1,109 @@
+#!/usr/bin/env node
+// Unit checks for the stored secret ownership rule, read from the built core and gateway (run by
+// smoke-stored-secret-owner.sh before the gateway starts; also on its own after npm run build:mindstone):
+//   - the owner each naming scheme gives (secretOwnerFromName), and the committed copy the Console checks against
+//     (scripts/fixtures/stored-secret-owner-texts.json: the names, the rule and the provider key texts);
+//   - the connector token names equal the gateway's CONSOLE_TOKEN_FILES;
+//   - a recorded owner wins over the name; a name's owner can't be given away when storing; a bad owner is refused;
+//   - the value lookup: a copy of another owner's secret is found by name (never carrying the value), a copy the
+//     user also owns is allowed, a store that can't be read says so;
+//   - the fix texts pass the gateway's masking unchanged (so every refusal shows them whole).
+// Each check prints FAIL[name]: why on failure; the last line is CHECKS_DONE count=N.
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const core = await import(pathToFileURL(join(ROOT, "packages/mindstone-core/dist/index.js")).href);
+const { CONSOLE_TOKEN_FILES } = await import(pathToFileURL(join(ROOT, "packages/mindstone-gateway/dist/connectors/endpoints.js")).href);
+const { maskInlineSecrets } = await import(pathToFileURL(join(ROOT, "packages/mindstone-gateway/dist/admin-api.js")).href);
+
+let count = 0;
+let failed = 0;
+function check(name, ok, why) {
+  count += 1;
+  if (!ok) {
+    failed += 1;
+    console.log(`FAIL[${name}]: ${why}`);
+  }
+}
+const ownerOf = (name) => {
+  const owner = core.secretOwnerFromName(name);
+  return owner ? core.secretOwnerText(owner) : null;
+};
+
+// The naming schemes, and the fixture the Console's proxy copies.
+const fixture = JSON.parse(readFileSync(join(ROOT, "scripts/fixtures/stored-secret-owner-texts.json"), "utf8"));
+for (const [name, expected] of Object.entries(fixture.names)) check(`name ${name}`, ownerOf(name) === expected, `${name} gives ${ownerOf(name)}, the fixture says ${expected}`);
+check("fixture rule", fixture.rule === core.STORED_SECRET_OWNER_RULE, "the rule differs from the fixture");
+check("fixture texts", JSON.stringify(fixture.providerKeyTexts) === JSON.stringify(core.PROVIDER_KEY_TEXTS), "PROVIDER_KEY_TEXTS differs from the fixture");
+check("provider- prefix first", ownerOf("provider-provider-x.key") === "provider:provider-x", "provider-<id>.key isn't read as provider <id>");
+check("enterprise field", ownerOf("enterprise-openai.header-x-y") === "provider:enterprise-openai", "an enterprise header secret isn't its endpoint's");
+check("enterprise unknown", ownerOf("enterprise-other.secret") === null, "an unknown enterprise kind gives an owner");
+check("mcp", ownerOf("mcp-a-b.token") === "mcp:a-b", "an MCP token isn't its server's");
+check("no owner", ownerOf("anything.secret") === null && ownerOf("gateway-token") === null, "a name with no scheme gives an owner");
+
+// The connector names equal the gateway's own table.
+const consoleNames = Object.entries(CONSOLE_TOKEN_FILES).flatMap(([id, files]) => Object.values(files).map((file) => [file.replace(/^secrets\//, ""), id]));
+check("connector names", JSON.stringify(Object.fromEntries(consoleNames.sort())) === JSON.stringify(Object.fromEntries(Object.entries(core.CONNECTOR_SECRET_NAMES).sort())), "CONNECTOR_SECRET_NAMES differs from CONSOLE_TOKEN_FILES");
+
+// Owners when storing.
+const disagree = core.ownerToRecord("provider-openai.key", "provider:local-openai");
+check("name keeps its owner", "error" in disagree, "an owner other than the name's was accepted");
+const badForm = core.ownerToRecord("x.secret", "someone");
+check("owner form", "error" in badForm, "an owner that isn't one of the forms was accepted");
+const given = core.ownerToRecord("x.secret", "mcp:docs");
+check("owner given", !("error" in given) && core.secretOwnerText(given.owner) === "mcp:docs", "a given owner for a name with none wasn't taken");
+check("owner from name", !("error" in core.ownerToRecord("mcp-a.token", undefined)) && core.secretOwnerText(core.ownerToRecord("mcp-a.token", undefined).owner) === "mcp:a", "a name's owner isn't recorded by default");
+
+// Records, and the value lookup, in a data folder of their own.
+const dataDir = mkdtempSync(join(tmpdir(), "secret-owner-checks-"));
+try {
+  mkdirSync(join(dataDir, "secrets"), { recursive: true });
+  const put = (name, value) => writeFileSync(join(dataDir, "secrets", name), value, { mode: 0o600 });
+  put("provider-openai.key", "chk-value-openai-0001");
+  put("local-openai.key", "chk-value-local-0002");
+  put("same-openai.secret", "chk-value-openai-0001");
+  put("x.secret", "chk-value-x-0003");
+  // A record that disagrees with the name (written on the host, or under an older table): the record decides.
+  mkdirSync(join(dataDir, "admin"), { recursive: true });
+  writeFileSync(core.secretOwnerRecordsPath(dataDir), JSON.stringify({ owners: { "provider-openai.key": { owner: "mcp:docs", storedAt: "x" } } }));
+  check("record wins", core.secretOwnerText(core.storedSecretOwner(dataDir, "provider-openai.key")) === "mcp:docs", "the name won over the record");
+  core.recordSecretOwner(dataDir, "provider-openai.key", undefined);
+  check("record removed", core.secretOwnerText(core.storedSecretOwner(dataDir, "provider-openai.key")) === "provider:openai", "removing a record didn't fall back to the name");
+  core.recordSecretOwner(dataDir, "x.secret", { kind: "provider", id: "local-openai" });
+  check("record kept", core.secretOwnerText(core.storedSecretOwner(dataDir, "x.secret")) === "provider:local-openai", "a recorded owner wasn't read back");
+  check("use: own", core.storedSecretUseRefusal(dataDir, "local-openai.key", { kind: "provider", id: "local-openai" }) === undefined, "a provider can't use its own secret");
+  const refusal = core.storedSecretUseRefusal(dataDir, "provider-openai.key", { kind: "provider", id: "local-openai" }) ?? "";
+  check("use: other", refusal.includes(core.STORED_SECRET_OWNER_RULE) && refusal.includes("provider openai") && refusal.includes(core.providerKeyFix("local-openai")), `the refusal doesn't give the owner, the rule and the fix: ${refusal}`);
+  const lmUser = { kind: "provider", id: "lmstudio" };
+  const copy = core.crossOwnerSecretCopy(dataDir, lmUser, "chk-value-local-0002");
+  check("copy found", copy && !("error" in copy) && copy.name === "local-openai.key", `a copy of local-openai.key wasn't found: ${JSON.stringify(copy)}`);
+  check("copy carries no value", !JSON.stringify(copy ?? {}).includes("chk-value"), "the lookup's answer carries the value");
+  check("copy in a header word", (core.crossOwnerSecretCopy(dataDir, lmUser, "Bearer chk-value-local-0002") ?? {}).name === "local-openai.key", "a copy inside a Bearer header wasn't found");
+  check("not a copy", core.crossOwnerSecretCopy(dataDir, lmUser, "chk-unrelated-9999") === undefined, "an unrelated value was matched");
+  check("placeholder", core.crossOwnerSecretCopy(dataDir, lmUser, "lm-studio") === undefined, "a preset placeholder was matched");
+  // A value stored under two owners can be used by either (a stated residual).
+  check("owned copy", core.crossOwnerSecretCopy(dataDir, { kind: "provider", id: "openai" }, "chk-value-openai-0001") === undefined, "a provider with its own copy was refused");
+  const noOwner = core.crossOwnerSecretCopy(dataDir, lmUser, "chk-value-openai-0001");
+  check("copy names the first holder", noOwner && noOwner.name === "provider-openai.key", `expected provider-openai.key, got ${JSON.stringify(noOwner)}`);
+  put("locked.secret", "chk-value-locked-0004");
+  chmodSync(join(dataDir, "secrets", "locked.secret"), 0o000);
+  const locked = core.crossOwnerSecretCopy(dataDir, lmUser, "chk-unrelated-9999");
+  check("unreadable store", locked && "error" in locked && locked.error.includes("locked.secret"), `a store that can't be read wasn't said so: ${JSON.stringify(locked)}`);
+  const found = core.findCrossOwnerSecretCopies([dataDir], dataDir, {});
+  check("unreadable store in the finder", typeof found.storeError === "string", "the finder doesn't report a store that can't be read");
+  chmodSync(join(dataDir, "secrets", "locked.secret"), 0o600);
+} finally {
+  rmSync(dataDir, { recursive: true, force: true });
+}
+
+// Every refusal shows the fix texts whole.
+for (const id of ["local-openai", "lmstudio", "ollama", "ollama-cloud"]) {
+  for (const text of [core.providerKeyFix(id), core.providerKeyRule(id)]) check(`masking ${id}`, maskInlineSecrets(text) === text, `the gateway's masking changes the text for ${id}`);
+}
+check("masking ownership", maskInlineSecrets(core.secretOwnerFix({ kind: "mcp", id: "docs" })) === core.secretOwnerFix({ kind: "mcp", id: "docs" }), "the gateway's masking changes the MCP fix");
+
+console.log(`CHECKS_DONE count=${count}`);
+process.exit(failed ? 1 : 0);

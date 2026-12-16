@@ -14,6 +14,12 @@
  * Pi names the provider for every value it resolves, so this one policy is where
  * every local provider request takes its key from.
  *
+ * A literal key or header value (no variable, no command) that is a copy of a stored secret its provider
+ * doesn't own is refused too, for every provider, with or without the flag: the stored secret ownership rule
+ * (core's secret-owners.ts), looked up in memory against the stored secrets; Pi's resolver asks about literal
+ * values (configValuePolicySeesLiterals). A stored credential's `env` values, which Pi hands to the provider
+ * without resolving them, are checked before each call (crossOwnerSecretRefusal).
+ *
  * The policy is installed in Pi's one resolver (the marked MindStone patch in
  * vendor/pi/.../resolve-config-value.ts), so it covers every file, field and
  * caller in this process. It is installed by the loaders that hand the gateway
@@ -26,10 +32,14 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  crossOwnerCopyMessage,
+  crossOwnerSecretCopy,
+  findCrossOwnerSecretCopies,
   findPinnedKeySourceRefusals,
   findRefusedKeySources,
   isPinnedKeySourceRefused,
   pinnedKeySourceMessage,
+  printableKeySourceText,
   loadMindStoneConfig,
   loadMindStoneConfigKeepingLast,
   providerKeySourcesAllowed,
@@ -39,19 +49,21 @@ import {
   runtimePathsFromEnv,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
-import { carriesGatewayCredential, gatewayCredentialEnvNames } from "./gateway-credentials.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
 
-type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
+/** What Pi asks about: a command, a variable (with its value), or a literal (with its text; asked only by a Pi base that sees literals). */
+type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string } | { kind: "literal"; value: string };
+type RefusedSource = { kind: "bang" } | { kind: "env"; name: string } | { kind: "literal"; value: string };
 
 /** The provider whose value Pi resolves. Pi names it for every value; a call that doesn't is refused. */
 type ConfigValueContext = { providerId: string } | undefined;
 
 type PiConfigValuePolicy = {
   allows(source: ConfigValueSource, context: ConfigValueContext): boolean;
-  refusal(description: string, source: { kind: "bang" } | { kind: "env"; name: string }, context: ConfigValueContext): string;
+  refusal(description: string, source: RefusedSource, context: ConfigValueContext): string;
 };
 
-type PiResolverModule = { setConfigValuePolicy?: unknown; configValuePolicyNamesProvider?: unknown };
+type PiResolverModule = { setConfigValuePolicy?: unknown; configValuePolicyNamesProvider?: unknown; configValuePolicySeesLiterals?: unknown };
 
 const RESOLVER_PATH = "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js";
 
@@ -80,6 +92,16 @@ function currentConfig(): { configPath: string; config: MindStoneConfig | undefi
 
 const loggedRefusals = new Set<string>();
 
+/**
+ * The stored secret a provider's literal key or header value is a copy of, which the provider doesn't own (the
+ * stored secret ownership rule), or `{ error }` when the stored secrets can't be read. Looked up in memory; the
+ * gateway's own credential files are left out (refused by their own rule).
+ */
+function literalCopyRefusal(providerId: string, value: string) {
+  const { config, configPath } = currentConfig();
+  return crossOwnerSecretCopy(runtimePathsFromEnv().dataDir, { kind: "provider", id: providerId }, value, hostCredentialFiles(config, configPath));
+}
+
 /** The provider Pi named, or undefined when it named none. */
 function namedProvider(context: ConfigValueContext): string | undefined {
   return context && typeof context.providerId === "string" ? context.providerId : undefined;
@@ -94,6 +116,7 @@ export const providerKeySourcePolicy: PiConfigValuePolicy = {
   allows(source, context) {
     const providerId = namedProvider(context);
     if (providerId === undefined) return false;
+    if (source.kind === "literal") return literalCopyRefusal(providerId, source.value) === undefined;
     if (isPinnedKeySourceRefused(providerId, source)) return false;
     if (providerKeySourcesAllowed()) return true;
     if (source.kind === "bang") return false;
@@ -103,6 +126,17 @@ export const providerKeySourcePolicy: PiConfigValuePolicy = {
   },
   refusal(description, source, context) {
     const providerId = namedProvider(context);
+    if (source.kind === "literal") {
+      // The secret's name and owner, never the value (looked up again: the policy has just refused this literal).
+      const user = { kind: "provider" as const, id: providerId ?? "" };
+      const copy = providerId === undefined ? undefined : literalCopyRefusal(providerId, source.value);
+      const message = crossOwnerCopyMessage(printableKeySourceText(description), user, copy ?? { name: "(unknown)" });
+      if (!loggedRefusals.has(message)) {
+        loggedRefusals.add(message);
+        console.warn(`[mindstone] refused: ${message}`);
+      }
+      return message;
+    }
     const message = providerId !== undefined && isPinnedKeySourceRefused(providerId, source)
       ? pinnedKeySourceMessage(description, providerId, source)
       : refusedKeySourceMessage(description, source);
@@ -135,15 +169,38 @@ function refusedSources(agentDir: string, providerId?: string) {
 export function providerKeySourceRefusal(agentDir: string, providerId: string, _modelId?: string): string | undefined {
   const local = findPinnedKeySourceRefusals([agentDir], { providerId })[0];
   if (local) return pinnedKeySourceMessage(refusedKeySourceDescription(local), local.providerId, local.source);
+  const owned = crossOwnerSecretRefusal(agentDir, providerId);
+  if (owned) return owned;
   const refused = refusedSources(agentDir, providerId)[0];
   if (!refused) return undefined;
   const reason = refused.reason.kind === "bang" ? { kind: "bang" as const } : { kind: "env" as const, name: refused.reason.name };
   return refusedKeySourceMessage(refusedKeySourceDescription(refused), reason);
 }
 
-/** The providers in this Pi agent directory refused for their key sources: by a pinned provider's rule, and (without the flag) the others. */
+function crossOwnerCopies(agentDir: string, providerId?: string) {
+  const { config, configPath } = currentConfig();
+  return findCrossOwnerSecretCopies([agentDir], runtimePathsFromEnv().dataDir, { ...(providerId === undefined ? {} : { providerId }), skip: hostCredentialFiles(config, configPath) });
+}
+
+/**
+ * Why a provider's key, header or stored env value isn't used under the stored secret ownership rule, or
+ * undefined: one of them is a copy of a stored secret the provider doesn't own (named, with its owner, the rule
+ * and the fix), or the stored secrets can't be read, so its values can't be checked. Never a value.
+ */
+export function crossOwnerSecretRefusal(agentDir: string, providerId: string): string | undefined {
+  const found = crossOwnerCopies(agentDir, providerId);
+  const user = { kind: "provider" as const, id: providerId };
+  const entry = found.entries[0];
+  if (entry) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(entry)), user, entry.copy);
+  const unchecked = found.unchecked[0];
+  if (unchecked && found.storeError) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(unchecked)), user, { error: found.storeError });
+  return undefined;
+}
+
+/** The providers in this Pi agent directory refused for their key sources: by a pinned provider's rule, by the stored secret ownership rule, and (without the flag) the others. */
 export function refusedKeySourceProviders(agentDir: string): Set<string> {
-  return new Set([...findPinnedKeySourceRefusals([agentDir]), ...refusedSources(agentDir)].map((source) => source.providerId));
+  const owned = crossOwnerCopies(agentDir);
+  return new Set([...findPinnedKeySourceRefusals([agentDir]), ...owned.entries, ...(owned.storeError ? owned.unchecked : []), ...refusedSources(agentDir)].map((source) => source.providerId));
 }
 
 /** What a Pi base without the policy hook means: every model call fails until it is rebuilt. */
@@ -152,9 +209,13 @@ const MISSING_HOOK = "the vendored Pi base has no provider key source policy (th
 /** What a Pi base whose hook doesn't name the provider means: built before it did, so it is rebuilt. */
 const OLD_HOOK = "the vendored Pi base's provider key source policy doesn't name the provider (it was built from an older MindStone patch in resolve-config-value.ts), so every model call fails until it is rebuilt with npm run build:pi";
 
+/** What a Pi base whose hook doesn't ask about literal values means: built before the stored secret ownership rule, so it is rebuilt. */
+const NO_LITERAL_HOOK = "the vendored Pi base's provider key source policy doesn't see literal key values (it was built from an older MindStone patch in resolve-config-value.ts), so every model call fails until it is rebuilt with npm run build:pi";
+
 function hookProblem(resolver: PiResolverModule): string | undefined {
   if (typeof resolver.setConfigValuePolicy !== "function") return MISSING_HOOK;
   if (resolver.configValuePolicyNamesProvider !== true) return OLD_HOOK;
+  if (resolver.configValuePolicySeesLiterals !== true) return NO_LITERAL_HOOK;
   return undefined;
 }
 

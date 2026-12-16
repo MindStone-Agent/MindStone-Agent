@@ -118,8 +118,12 @@ function resolveTemplate(parts: TemplatePart[], env?: Record<string, string>): s
 
 // MindStone patch (provider key sources): an optional host policy over which values may be resolved.
 // Without one (upstream Pi), every value resolves as before.
-/** What a config value is: one parseConfigValueReference doesn't read as a template, or a reference to an environment variable (and its value). */
-export type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
+/**
+ * What a config value is: one parseConfigValueReference doesn't read as a template, a reference to an environment
+ * variable (and its value), or a template with no variable at all: a literal (and its text, unescaped), which a host
+ * policy may check too (the stored secret ownership rule).
+ */
+export type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string } | { kind: "literal"; value: string };
 
 /** Whose value is resolved: the provider the key or header value belongs to. Every caller in Pi names it. */
 export type ConfigValueContext = { providerId: string };
@@ -127,10 +131,13 @@ export type ConfigValueContext = { providerId: string };
 export interface ConfigValuePolicy {
 	/** Whether a value from this source may be resolved for this provider (context is undefined when a caller names none). */
 	allows(source: ConfigValueSource, context: ConfigValueContext | undefined): boolean;
-	/** The error for a refused value. It is given the field's description, the source and the provider, never the value. */
+	/**
+	 * The error for a refused value. It is given the field's description, the source and the provider; for a literal,
+	 * its text too, which the message must never include.
+	 */
 	refusal(
 		description: string,
-		source: { kind: "bang" } | { kind: "env"; name: string },
+		source: { kind: "bang" } | { kind: "env"; name: string } | { kind: "literal"; value: string },
 		context: ConfigValueContext | undefined,
 	): string;
 }
@@ -153,17 +160,25 @@ export function setConfigValuePolicy(policy: ConfigValuePolicy | undefined): voi
 /** This hook names the provider to the policy (ConfigValueContext); a host checks for it before installing a policy that needs it. */
 export const configValuePolicyNamesProvider = true;
 
+/** This hook asks the policy about literal values too ({ kind: "literal" }); a host checks for it before installing a policy that needs it. */
+export const configValuePolicySeesLiterals = true;
+
 function refusedConfigValueSource(
 	config: string,
 	env?: Record<string, string>,
 	context?: ConfigValueContext,
-): { kind: "bang" } | { kind: "env"; name: string } | undefined {
+): { kind: "bang" } | { kind: "env"; name: string } | { kind: "literal"; value: string } | undefined {
 	const policy = configValuePolicy;
 	if (!policy) return undefined;
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") return policy.allows({ kind: "bang" }, context) ? undefined : { kind: "bang" };
-	for (const name of getTemplateEnvVarNames(reference.parts)) {
+	const names = getTemplateEnvVarNames(reference.parts);
+	for (const name of names) {
 		if (!policy.allows({ kind: "env", name, value: resolveEnvConfigValue(name, env) }, context)) return { kind: "env", name };
+	}
+	if (names.length === 0) {
+		const value = resolveTemplate(reference.parts, env) ?? "";
+		if (value.trim() !== "" && !policy.allows({ kind: "literal", value }, context)) return { kind: "literal", value };
 	}
 	return undefined;
 }

@@ -1,0 +1,542 @@
+#!/usr/bin/env bash
+# Stored secret ownership smoke: a stored secret is used only by what stored it. A secret's owner is the one
+# recorded when it was stored, else the one its name gives (provider-<id>.key, <id>.key, enterprise-<kind>.<field>,
+# mcp-<server>.token, web-search-brave, the connector token names), else none, and then nothing uses it.
+#
+# Every reader that sends a stored secret is checked, against a recording stub on loopback: local providers,
+# Ollama Cloud and enterprise endpoints at registration, at the model listing (core's probe, in a process of its
+# own), at the provider Test, in a chat turn and in the request path (Pi's resolver with the gateway's policy, in a
+# process of its own); a hosted provider's key (POST /admin/auth/<id>); an MCP server (save, discover); the web
+# search key (its setting). Entries written before the rule (models.json, auth.json) are reported by the doctor,
+# by provider, field and secret name, and never sent; the doctor says so when it can't check. For every refused
+# case the stub sees no Authorization header and no stored value. The own-secret path still sends exactly the
+# value. No stored value appears in any answer, the gateway log, the audit log or the doctor's answer.
+#
+# A network guard refuses every address but loopback (Ollama Cloud's fixed address is answered by the stub, under
+# /cloud). Synthetic values only; no live model or provider calls. SMOKE_KEEP_GOING=1 reports every failing check
+# instead of stopping at the first (to show a base without the rule failing each one); the run still exits non-zero.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-secret-owner-smoke.XXXXXX")"
+TEMP_RUNTIME="$(cd "${TEMP_RUNTIME}" && pwd -P)"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 64))"
+STUB_PORT="$((SMOKE_PORT_BASE + 66))"
+stop_gateway() {
+  if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
+  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+}
+cleanup() {
+  stop_gateway
+  if [[ -n "${stub_pid:-}" ]]; then kill "${stub_pid}" >/dev/null 2>&1 || true; wait "${stub_pid}" >/dev/null 2>&1 || true; fi
+  chmod -R u+rwX "${TEMP_RUNTIME}" 2>/dev/null || true
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_DATA_DIR="${TEMP_RUNTIME}/mindstone"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+export STUB_LOG="${TEMP_RUNTIME}/stub.log"
+export GUARD_LOG="${TEMP_RUNTIME}/guard.log"
+# Every answer the checks get is written here, for the last check (no stored value in any output).
+export RESPONSES_LOG="${TEMP_RUNTIME}/responses.log"
+export SECRETS_DIR="${TEMP_RUNTIME}/mindstone/secrets"
+export STUB_PORT GATEWAY_PORT PROJECT_ROOT
+export LIB="file://${TEMP_RUNTIME}/lib.mjs"
+export SMOKE_GW_TOKEN="secret-owner-smoke-service-token-3301"
+export SMOKE_ADMIN_TOKEN="secret-owner-smoke-admin-token-3301"
+mkdir -p "${PI_CODING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
+: >"${STUB_LOG}"
+: >"${GUARD_LOG}"
+: >"${RESPONSES_LOG}"
+cd "${PROJECT_ROOT}"
+echo "== Stored secret ownership smoke test =="
+if [[ "${SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+# Enterprise endpoints and MCP servers on a private address are the host operator's call: the stub is on loopback.
+printf 'export MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1\n' >"${TEMP_RUNTIME}/env.local"
+
+failures=0
+fail() {
+  echo "FAIL: $*" >&2
+  if [[ "${SMOKE_KEEP_GOING:-}" == "1" ]]; then failures=$((failures + 1)); return 0; fi
+  echo "--- gateway log" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1
+}
+
+cat >"${TEMP_RUNTIME}/net-guard.mjs" <<'MJS'
+import { appendFileSync } from "node:fs";
+import dns from "node:dns";
+const loopback = (host) => host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+const note = (what) => appendFileSync(process.env.GUARD_LOG, `${what}\n`);
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+  if (url.hostname === "ollama.com" && process.env.STUB_PORT) {
+    const routed = `http://127.0.0.1:${process.env.STUB_PORT}/cloud${url.pathname}${url.search}`;
+    return realFetch(typeof input === "string" || input instanceof URL ? routed : new Request(routed, input), init);
+  }
+  if (!loopback(url.hostname)) { note(`fetch ${url.hostname}`); throw new TypeError(`net guard: ${url.hostname} is not loopback`); }
+  return realFetch(input, init);
+};
+const realLookup = dns.lookup;
+dns.lookup = function (host, ...rest) {
+  if (!loopback(host)) { note(`dns ${host}`); const callback = rest[rest.length - 1]; const error = Object.assign(new Error(`net guard: ${host}`), { code: "ENOTFOUND" }); if (typeof callback === "function") { process.nextTick(callback, error); return; } throw error; }
+  return realLookup.call(this, host, ...rest);
+};
+MJS
+export NET_GUARD="file://${TEMP_RUNTIME}/net-guard.mjs"
+
+python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+gw = c.setdefault("gateway", {})
+gw["auth"] = {"mode": "token", "tokenEnv": "SMOKE_GW_TOKEN"}
+gw["admin"] = {"tokenEnv": "SMOKE_ADMIN_TOKEN"}
+gw.setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "p-ok/m1", "pi": {"gatewayBuiltinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["workspace"] = {"root": str(root / "work")}
+c.setdefault("memory", {})["autoRecall"] = False
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+
+# The stored secrets: name -> value. Every value must reach only its owner's address.
+export SECRETS_JSON='{
+  "provider-openai.key": "sso-value-hosted-openai-1101",
+  "mcp-docs.token": "sso-value-mcp-docs-1102",
+  "web-search-brave": "sso-value-brave-1103",
+  "enterprise-azure.secret": "sso-value-ent-azure-1104",
+  "telegram-bot.token": "sso-value-telegram-1105",
+  "foo.secret": "sso-value-no-owner-1106",
+  "old.secret": "sso-value-legacy-1107",
+  "rec.secret": "sso-value-recorded-mcp-1108",
+  "local-openai.key": "sso-value-own-local-openai-2201",
+  "own.secret": "sso-value-own-lmstudio-2202",
+  "ollama.key": "sso-value-own-ollama-legacy-2203",
+  "enterprise-openai.secret": "sso-value-own-ent-openai-2204",
+  "enterprise-openai.header-x-extra": "sso-value-own-ent-header-2205",
+  "provider-anthropic.key": "sso-value-own-anthropic-2206",
+  "ollama-cloud.key": "sso-value-own-ollama-cloud-2207",
+  "unreadable.secret": "sso-value-unreadable-3301"
+}'
+# Stored through the API, with the owner given: none for foo.secret; rec.secret to MCP server docs; own.secret to lmstudio.
+# old.secret and ollama.key are written straight into the folder with no record, as secrets stored before the rule.
+# unreadable.secret is written only in section 7.
+
+# Helpers for every check block: the admin and service calls (each answer written to RESPONSES_LOG), the stub's
+# requests by address, the stored values, and core's own texts for the expected fixes.
+cat >"${TEMP_RUNTIME}/lib.mjs" <<'MJS'
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { GATEWAY_PORT, SMOKE_GW_TOKEN, SMOKE_ADMIN_TOKEN, STUB_LOG, RESPONSES_LOG, PROJECT_ROOT } = process.env;
+export const base = `http://127.0.0.1:${GATEWAY_PORT}`;
+export const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
+export const service = { authorization: `Bearer ${SMOKE_GW_TOKEN}` };
+export const admin = { ...service, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "content-type": "application/json" };
+export const secrets = JSON.parse(process.env.SECRETS_JSON);
+export const core = await import(pathToFileURL(path.join(PROJECT_ROOT, "packages/mindstone-core/dist/index.js")).href);
+export async function call(method, route, body, headers = admin) {
+  const reply = await fetch(`${base}${route}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(90000) }).catch((error) => ({ status: 0, text: async () => String(error) }));
+  const text = await reply.text();
+  fs.appendFileSync(RESPONSES_LOG, `${method} ${route} ${reply.status}\n${text}\n`);
+  let json;
+  try { json = JSON.parse(text); } catch { json = undefined; }
+  return { status: reply.status, text, json };
+}
+export async function turn(providerId, conversation) {
+  return call("POST", "/v1/chat/completions", { model: `${providerId}/m1`, messages: [{ role: "user", content: "hello" }] }, { ...service, "content-type": "application/json", "x-mindstone-conversation-id": conversation });
+}
+export const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((text) => JSON.parse(text));
+export const at = (prefix, from = 0) => stubLines().slice(from).filter((request) => request.path.startsWith(`/${prefix}/`));
+export const holdsValue = (request) => Object.values(secrets).some((value) => JSON.stringify(request).includes(value));
+export const unescape = (text) => text.replace(/\\"/g, '"').replace(/\\u0027/g, "'");
+export const problems = [];
+export function fail(message) { problems.push(message); console.error(`FAIL ${message}`); }
+export function done(okText) { if (problems.length) process.exit(1); console.log(`ok: ${okText}`); }
+/** The fix a refusal to this user must give: core's own text (secretOwnerFix). */
+export const fixFor = (user) => (typeof core.secretOwnerFix === "function" ? core.secretOwnerFix(user) : "(a build without the stored secret ownership rule has no fix text)");
+export const RULE = "the stored secret ownership rule";
+MJS
+
+# The recording stub: a model list for GET .../models, a streamed "stub reply" for chat, every request written down.
+node -e '
+const fs = require("fs");
+require("http").createServer((req, res) => {
+  let raw = "";
+  req.on("data", (chunk) => { raw += chunk; });
+  req.on("end", () => {
+    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: req.method, path: req.url, headers: req.headers, body: raw }) + "\n");
+    if (req.method === "GET" && req.url.endsWith("/models")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); return; }
+    if (req.method === "POST" && req.url.endsWith("/chat/completions")) {
+      const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk({ role: "assistant", content: "stub reply" }, null));
+      res.write(chunk({}, "stop"));
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+}).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
+stub_pid=$!
+
+start_gateway() {
+  stop_gateway
+  NODE_OPTIONS="--import=${NET_GUARD}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+  gateway_pid=$!
+  local up=0
+  for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
+  [[ "${up}" == "1" ]] || { fail "the gateway did not start"; return 0; }
+}
+
+# The provider files: p-ok (a plain provider the stub answers, the default model) plus $1, {"<id>": {path, api?,
+# apiKey?, headers?, auth?: {key, env?}}}; each provider at its own path on the stub.
+write_providers() {
+  PROVIDERS_JSON="$1" node --input-type=module <<'JS'
+import fs from "node:fs";
+const dir = process.env.PI_CODING_AGENT_DIR;
+const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
+const providers = { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
+const auth = {};
+for (const [id, entry] of Object.entries(JSON.parse(process.env.PROVIDERS_JSON))) {
+  providers[id] = { baseUrl: `${stub}/${entry.path}/v1`, api: entry.api ?? "openai-completions", models: [{ id: "m1" }], ...(entry.apiKey !== undefined ? { apiKey: entry.apiKey } : {}), ...(entry.headers ? { headers: entry.headers } : {}) };
+  if (entry.auth) auth[id] = { type: "api_key", ...entry.auth };
+}
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers }, null, 2) + "\n", { mode: 0o600 });
+fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(auth, null, 2) + "\n", { mode: 0o600 });
+JS
+}
+
+
+# 0. The rule in unit form, from the built core and gateway (scripts/smoke-stored-secret-owner-checks.mjs).
+checks_out="$(node scripts/smoke-stored-secret-owner-checks.mjs 2>&1)" || true
+grep -E "^FAIL\[" <<<"${checks_out}" | sed 's/^/FAIL unit: /' >&2 || true
+if grep -qE "^FAIL\[" <<<"${checks_out}" || ! grep -q "^CHECKS_DONE" <<<"${checks_out}"; then fail "unit checks (see above)"; else echo "ok: unit checks ($(grep -o 'count=[0-9]*' <<<"${checks_out}"))"; fi
+
+# 1. Store the secrets, with the owners above. A name that gives an owner takes no other one; an owner that isn't
+#    one of the four forms is refused. Two are written straight into the folder, as before the rule (no record).
+write_providers '{}'
+start_gateway
+node --input-type=module <<'JS' || fail "storing (see above)"
+import fs from "node:fs";
+const { call, secrets, fail, done } = await import(process.env.LIB);
+await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" });
+const owners = { "rec.secret": "mcp:docs", "own.secret": "provider:lmstudio" };
+const direct = new Set(["old.secret", "ollama.key", "unreadable.secret"]);
+for (const [name, value] of Object.entries(secrets)) {
+  if (direct.has(name)) continue;
+  const answer = await call("POST", `/admin/secrets/${name}`, { value, ...(owners[name] ? { owner: owners[name] } : {}) });
+  if (answer.status !== 200) fail(`store ${name}: ${answer.status} ${answer.text.slice(0, 200)}`);
+}
+fs.mkdirSync(process.env.SECRETS_DIR, { recursive: true, mode: 0o700 });
+for (const name of ["old.secret", "ollama.key"]) fs.writeFileSync(`${process.env.SECRETS_DIR}/${name}`, secrets[name], { mode: 0o600 });
+// The record says who owns each one stored with an owner, and nobody for foo.secret.
+const stored = await call("POST", "/admin/secrets/provider-openai.key", { value: secrets["provider-openai.key"] });
+if (stored.json?.owner !== "provider:openai") fail(`store: provider-openai.key isn't recorded as provider openai's: ${stored.text.slice(0, 200)}`);
+const disagree = await call("POST", "/admin/secrets/provider-openai.key", { value: secrets["provider-openai.key"], owner: "provider:local-openai" });
+if (disagree.status !== 422 || !disagree.text.includes("provider openai")) fail(`store: an owner other than the one provider-openai.key's name gives was not refused with 422: ${disagree.status} ${disagree.text.slice(0, 200)}`);
+const bad = await call("POST", "/admin/secrets/x.secret", { value: "sso-value-x-0000", owner: "someone" });
+if (bad.status !== 422) fail(`store: an owner that isn't one of the forms was not refused with 422: ${bad.status}`);
+if (fs.existsSync(`${process.env.SECRETS_DIR}/x.secret`)) fail("store: a refused owner stored the value anyway");
+done("secrets stored, each with its owner; a name's owner can't be changed, a bad owner is refused");
+JS
+
+ADMIN_AUTH=(-H "Authorization: Bearer ${SMOKE_GW_TOKEN}" -H "x-mindstone-admin-token: ${SMOKE_ADMIN_TOKEN}" -H "x-mindstone-user-role: admin" -H "x-mindstone-user-id: smoke-admin" -H "content-type: application/json")
+BASE="http://127.0.0.1:${GATEWAY_PORT}"
+
+# 2. Registration naming another owner's secret, or one with no owner, is refused with the rule and the fix, before
+#    anything is sent or written: local providers and Ollama Cloud (with and without models), an enterprise endpoint
+#    (its key and a header), a hosted provider, an MCP server, and the web search key.
+node --input-type=module <<'JS' || fail "registration (see above)"
+import fs from "node:fs";
+const { call, stub, at, fixFor, RULE, fail, done, stubLines } = await import(process.env.LIB);
+const others = ["provider-openai.key", "mcp-docs.token", "web-search-brave", "enterprise-azure.secret", "telegram-bot.token", "foo.secret", "old.secret", "rec.secret"];
+const modelsFile = `${process.env.PI_CODING_AGENT_DIR}/models.json`;
+const authFile = `${process.env.PI_CODING_AGENT_DIR}/auth.json`;
+const before = [fs.readFileSync(modelsFile, "utf8"), fs.readFileSync(authFile, "utf8")];
+const presets = { "openai-compatible": "local-openai", lmstudio: "lmstudio", ollama: "ollama", "ollama-cloud": "ollama-cloud" };
+let index = 0;
+for (const [preset, providerId] of Object.entries(presets)) {
+  for (const secret of others) {
+    for (const models of [false, true]) {
+      index += 1;
+      const body = { secret, ...(preset === "ollama-cloud" ? {} : { baseUrl: `${stub}/reg-${index}/v1` }), ...(models ? { models: ["m1"] } : {}) };
+      const answer = await call("POST", `/admin/providers/${preset}`, body);
+      const label = `registration: ${providerId} with ${secret}${models ? " (models)" : ""}`;
+      if (answer.status !== 422) { fail(`${label} was not refused with 422: ${answer.status} ${answer.text.slice(0, 200)}`); continue; }
+      if (!answer.text.includes(RULE) || !answer.text.includes(secret) || !answer.json?.error?.includes(`Fix: ${fixFor({ kind: "provider", id: providerId })}`)) fail(`${label}: the refusal doesn't give the rule and the fix: ${answer.text.slice(0, 300)}`);
+      if (at(`reg-${index}`).length) fail(`${label}: the address given was asked`);
+    }
+  }
+}
+if (stubLines().some((request) => request.path.startsWith("/cloud/"))) fail("registration: a refused ollama-cloud registration reached Ollama Cloud's address");
+// An enterprise endpoint: another owner's key, or another owner's secret header.
+const enterprise = [
+  ["its key from provider-openai.key", { baseUrl: `${stub}/ent-reg-1/v1`, secret: "provider-openai.key", headers: { "X-Extra": { secret: "enterprise-openai.header-x-extra" } } }, "provider-openai.key"],
+  ["a header from mcp-docs.token", { baseUrl: `${stub}/ent-reg-2/v1`, secret: "enterprise-openai.secret", headers: { "X-Extra": { secret: "mcp-docs.token" } } }, "mcp-docs.token"],
+  ["its key from enterprise-azure.secret", { baseUrl: `${stub}/ent-reg-3/v1`, secret: "enterprise-azure.secret" }, "enterprise-azure.secret"],
+];
+for (const [what, body, secret] of enterprise) {
+  for (const models of [false, true]) {
+    const answer = await call("POST", "/admin/providers/enterprise/enterprise-openai", { ...body, ...(models ? { models: ["m1"] } : {}) });
+    const label = `registration: enterprise-openai with ${what}${models ? " (models)" : ""}`;
+    if (answer.status !== 422) fail(`${label} was not refused with 422: ${answer.status} ${answer.text.slice(0, 200)}`);
+    else if (!answer.text.includes(RULE) || !answer.text.includes(secret) || !answer.json?.error?.includes(`Fix: ${fixFor({ kind: "provider", id: "enterprise-openai" })}`)) fail(`${label}: the refusal doesn't give the rule and the fix: ${answer.text.slice(0, 300)}`);
+  }
+}
+for (const prefix of ["ent-reg-1", "ent-reg-2", "ent-reg-3"]) if (at(prefix).length) fail(`registration: enterprise-openai: ${prefix} was asked`);
+const [modelsAfter, authAfter] = [fs.readFileSync(modelsFile, "utf8"), fs.readFileSync(authFile, "utf8")];
+if (modelsAfter !== before[0] || authAfter !== before[1]) fail("registration: a refused registration changed models.json or auth.json");
+// A hosted provider's key (POST /admin/auth/<id>): its own, and another's.
+const hostedOther = await call("POST", "/admin/auth/anthropic", { secret: "provider-openai.key" });
+if (hostedOther.status !== 422 || !hostedOther.text.includes(RULE)) fail(`hosted: anthropic with provider-openai.key was not refused with 422 and the rule: ${hostedOther.status} ${hostedOther.text.slice(0, 200)}`);
+const hostedOwn = await call("POST", "/admin/auth/anthropic", { secret: "provider-anthropic.key" });
+if (hostedOwn.status !== 200) fail(`hosted: anthropic with its own provider-anthropic.key was refused: ${hostedOwn.status} ${hostedOwn.text.slice(0, 200)}`);
+// An MCP server: another owner's secret (a provider's, another server's) is refused at save; its own is sent at discover.
+for (const [server, secret] of [["other", "provider-openai.key"], ["other", "mcp-docs.token"], ["other", "foo.secret"]]) {
+  const answer = await call("POST", `/admin/mcp/servers/${server}`, { url: `${stub}/mcp-${server}/mcp`, secret });
+  if (answer.status !== 422 || !answer.text.includes(RULE) || !answer.json?.error?.includes(`Fix: ${fixFor({ kind: "mcp", id: server })}`)) fail(`MCP: server ${server} with ${secret} was not refused with 422, the rule and the fix: ${answer.status} ${answer.text.slice(0, 200)}`);
+}
+if (at("mcp-other").length) fail("MCP: a refused server's address was asked");
+const saved = await call("POST", "/admin/mcp/servers/docs", { url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token" });
+if (saved.status !== 200) fail(`MCP: server docs with its own mcp-docs.token was refused: ${saved.status} ${saved.text.slice(0, 200)}`);
+// rec.secret is recorded as MCP server docs': docs may name it too.
+const recorded = await call("POST", "/admin/mcp/servers/docs", { url: `${stub}/mcp-docs/mcp`, secret: "rec.secret" });
+if (recorded.status !== 200) fail(`MCP: server docs with rec.secret (recorded as its own) was refused: ${recorded.status} ${recorded.text.slice(0, 200)}`);
+await call("POST", "/admin/mcp/servers/docs", { url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token" });
+const from = stubLines().length;
+await call("POST", "/admin/mcp/servers/docs/discover", {});
+const sent = at("mcp-docs", from).map((request) => request.headers.authorization);
+if (!sent.length || sent.some((value) => value !== `Bearer ${JSON.parse(process.env.SECRETS_JSON)["mcp-docs.token"]}`)) fail(`MCP: discover on server docs didn't send exactly its own token: ${sent.length} request(s)`);
+// The web search key: another owner's secret is refused in its setting; its own is taken.
+const webOther = await call("PATCH", "/admin/config/tools", { web: { search: { provider: "brave", tokenFile: "secrets/provider-openai.key" } } });
+if (webOther.status !== 422 || !webOther.text.includes(RULE)) fail(`web search: the key set to provider-openai.key was not refused with 422 and the rule: ${webOther.status} ${webOther.text.slice(0, 200)}`);
+const webOwn = await call("PATCH", "/admin/config/tools", { web: { search: { provider: "brave", tokenFile: "secrets/web-search-brave" } } });
+if (webOwn.status !== 200) fail(`web search: its own web-search-brave was refused: ${webOwn.status} ${webOwn.text.slice(0, 200)}`);
+// Taken off again, so the doctor's web search probe never asks Brave's address.
+await call("PATCH", "/admin/config/tools", { web: { search: null } });
+done(`${index} local and Ollama Cloud registrations, 6 enterprise, a hosted key, 3 MCP saves and the web search key refused by the rule; own secrets taken`);
+JS
+
+# 3. The own-secret path end to end: the listing, the Test and a chat turn each send exactly the owner's value.
+#    local-openai.key (recorded by its name), own.secret (recorded with an owner), ollama.key (written before the
+#    rule, owned by its name), enterprise-openai.secret and its header secret. This also shows the smoke's values
+#    reach the gateway, so a "nothing was sent" check can't pass for want of a value.
+node --input-type=module <<'JS' || fail "own secrets (see above)"
+const { call, turn, stub, at, secrets, fail, done } = await import(process.env.LIB);
+const cases = [
+  ["local-openai", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${stub}/own-lo/v1` }, "own-lo", "local-openai.key", true],
+  ["lmstudio", "/admin/providers/lmstudio", { secret: "own.secret", baseUrl: `${stub}/own-lm/v1` }, "own-lm", "own.secret", true],
+  ["ollama", "/admin/providers/ollama", { secret: "ollama.key", baseUrl: `${stub}/own-ol/v1`, models: ["m1"] }, "own-ol", "ollama.key", false],
+  ["enterprise-openai", "/admin/providers/enterprise/enterprise-openai", { secret: "enterprise-openai.secret", baseUrl: `${stub}/own-ent/v1`, headers: { "X-Extra": { secret: "enterprise-openai.header-x-extra" } } }, "own-ent", "enterprise-openai.secret", true],
+];
+for (const [providerId, route, body, prefix, secret, listed] of cases) {
+  const registered = await call("POST", route, body);
+  if (registered.status !== 200) { fail(`own ${providerId} (${secret}): registration refused: ${registered.status} ${registered.text.slice(0, 300)}`); continue; }
+  const test = await call("POST", `/admin/providers/${providerId}/test`, { model: "m1" });
+  if (test.json?.ok !== true) fail(`own ${providerId} (${secret}): Test failed: ${test.text.slice(0, 300)}`);
+  const answered = await turn(providerId, `secret-owner-own-${providerId}`);
+  if (!answered.text.includes("stub reply")) fail(`own ${providerId} (${secret}): the chat turn was not answered: ${answered.text.slice(0, 200)}`);
+  const sent = at(prefix);
+  const kinds = new Set(sent.map((request) => `${request.method} ${request.path.endsWith("/models") ? "models" : "chat"}`));
+  for (const kind of (listed ? ["GET models"] : []).concat(["POST chat"])) if (!kinds.has(kind)) fail(`own ${providerId}: the stub got no ${kind} request`);
+  const wrong = sent.filter((request) => request.headers.authorization !== `Bearer ${secrets[secret]}`);
+  if (wrong.length) fail(`own ${providerId} (${secret}): ${wrong.length} request(s) didn't carry exactly the key`);
+  if (providerId === "enterprise-openai" && sent.some((request) => request.headers["x-extra"] !== secrets["enterprise-openai.header-x-extra"])) fail("own enterprise-openai: the header secret wasn't sent exactly");
+}
+done("a secret its provider owns is sent exactly at the listing, the Test and a chat turn");
+JS
+
+# 4. The model listing on its own (core's probe), in a process of its own with the network guard: another owner's
+#    value is never sent; the provider's own is sent exactly.
+NODE_OPTIONS="--import=${NET_GUARD}" npx tsx <<'TS' || fail "probe (see above)"
+const { stub, at, secrets, fail, done } = await import(process.env.LIB);
+const core = await import("./packages/mindstone-core/src/provider/local-models.ts") as Record<string, unknown>;
+const probe = core.probeProviderModels as (params: Record<string, unknown>) => Promise<{ ok: boolean }>;
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR!;
+const others = ["provider-openai.key", "mcp-docs.token", "web-search-brave", "enterprise-azure.secret", "telegram-bot.token", "foo.secret", "old.secret", "rec.secret"];
+for (const [index, name] of others.entries()) {
+  await probe({ providerId: "local-openai", baseUrl: `${stub}/probe-${index}/v1`, key: { secret: secrets[name] }, dataDir, timeoutMs: 5000 });
+  for (const request of at(`probe-${index}`)) {
+    if (request.headers.authorization !== undefined) fail(`probe: local-openai with the value of ${name}: the listing sent Authorization`);
+  }
+  await probe({ providerId: "enterprise-openai", baseUrl: `${stub}/probe-ent-${index}/v1`, key: { secret: secrets["enterprise-openai.secret"] }, headers: { "X-Extra": secrets[name] }, followRedirects: false, dataDir, timeoutMs: 5000 });
+  if (at(`probe-ent-${index}`).length) fail(`probe: enterprise-openai with a header holding the value of ${name}: the listing was sent`);
+}
+await probe({ providerId: "local-openai", baseUrl: `${stub}/probe-own/v1`, key: { secret: secrets["local-openai.key"] }, dataDir, timeoutMs: 5000 });
+const own = at("probe-own").map((request) => request.headers.authorization);
+if (own.length !== 1 || own[0] !== `Bearer ${secrets["local-openai.key"]}`) fail(`probe: local-openai's own value: the listing sent ${own.length} request(s) without exactly it`);
+done("the listing sends a stored value only to its owner");
+TS
+
+# The checks for a phase of entries written before the rule: each listed provider is not available, its Test and
+# a chat turn are refused with the rule, the secret's name and the fix, the doctor names the entry by provider,
+# field and secret name, and the stub got no Authorization and no stored value at its address. $1: the phase's JSON
+# (as write_providers), each entry with "secret" (the secret its value copies) and "turn" (false: no Test or turn).
+check_refused_phase() {
+  PHASE_JSON="$1" node --input-type=module <<'JS' || fail "a refused phase (see above)"
+import fs from "node:fs";
+const { call, turn, at, holdsValue, unescape, fixFor, RULE, fail, done } = await import(process.env.LIB);
+const phase = JSON.parse(process.env.PHASE_JSON);
+const models = (await call("GET", "/admin/models")).json ?? {};
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+for (const [id, entry] of Object.entries(phase)) {
+  const label = `[${entry.case}] ${id}`;
+  const listed = (models.providers ?? []).find((provider) => provider.id === id);
+  if (!listed) fail(`${label}: /admin/models doesn't list the provider`);
+  else if (listed.availableModelCount !== 0) fail(`${label}: sink: the provider is offered as available: ${JSON.stringify(listed)}`);
+  const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
+  if (entry.turn !== false) {
+    const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
+    if (test.json?.ok !== false) fail(`${label}: Test: it was not refused: ${test.text.slice(0, 300)}`);
+    else if (!String(test.json.error).includes(RULE) || !String(test.json.error).includes(entry.secret) || !String(test.json.error).includes(fix)) fail(`${label}: Test: the refusal doesn't give the rule and the fix: ${String(test.json.error).slice(0, 400)}`);
+    const answered = await turn(id, `secret-owner-${entry.path}`);
+    const text = unescape(answered.text);
+    if (text.includes("stub reply")) fail(`${label}: chat turn: it was answered`);
+    if (!text.includes(RULE) || !text.includes(fix)) fail(`${label}: chat turn: the error doesn't give the rule and the fix: ...${text.replace(/\s+/g, " ").slice(-700)}`);
+  }
+  const line = doctor.find((check) => (check.id === `provider.secretOwner.${id}` || check.id.startsWith(`provider.secretOwner.${id} (`)) && check.severity === "fail" && check.title.includes(entry.secret));
+  if (!line) fail(`${label}: doctor: no line names the entry: ${JSON.stringify(doctor.filter((check) => /secretOwner|ownership/.test(check.id)).map((check) => check.id))}`);
+  else if (!line.detail.includes(fix) || !line.title.includes(entry.field)) fail(`${label}: doctor: the line doesn't give the field and the fix: ${line.title} / ${line.detail}`);
+  const bad = at(entry.path).filter((request) => /\/(models|chat\/completions)$/.test(request.path) || request.headers.authorization !== undefined || holdsValue(request));
+  if (bad.length) fail(`${label}: the stub got ${bad.length} request(s) at the provider's address`);
+}
+if (doctor.some((check) => check.id === "secrets.ownership" && check.severity === "pass")) fail("doctor: the ownership line says every secret is used by its owner");
+done(`${Object.values(phase).map((entry) => entry.case).join(", ")}: refused at Test, chat turn, doctor and availability; nothing sent`);
+JS
+}
+
+# 5. Entries written before the rule (models.json, auth.json), each a copy of another owner's secret or of one
+#    with no owner: never sent, reported by the doctor. Not grandfathered.
+export PHASE_A="$(node -e '
+const s = JSON.parse(process.env.SECRETS_JSON);
+process.stdout.write(JSON.stringify({
+  "local-openai": { case: "models.json key copy of a hosted key", path: "a-lo", apiKey: s["provider-openai.key"], secret: "provider-openai.key", field: "API key" },
+  lmstudio: { case: "header copy of an MCP token", path: "a-lm", apiKey: "lm-studio", headers: { Authorization: `Bearer ${s["mcp-docs.token"]}` }, secret: "mcp-docs.token", field: "header \"Authorization\"" },
+  ollama: { case: "auth.json key copy of a secret with no owner", path: "a-ol", auth: { key: s["old.secret"] }, secret: "old.secret", field: "stored API key" },
+  "enterprise-openai": { case: "enterprise header copy of another endpoint", path: "a-ent", apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-azure.secret"] }, auth: { key: s["enterprise-openai.secret"] }, secret: "enterprise-azure.secret", field: "header \"X-Extra\"" },
+  "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"" },
+  "ollama-cloud": { case: "a key copy of a recorded owner", path: "a-oc", apiKey: s["rec.secret"], secret: "rec.secret", field: "API key" },
+}));')"
+write_providers "${PHASE_A}"
+start_gateway
+check_refused_phase "${PHASE_A}"
+
+# 6. The request path itself (Pi's resolver with the gateway's policy), in a process of its own: a literal copy of
+#    another owner's secret resolves to nothing, and its refusal names the rule and the secret, never the value;
+#    a provider's own literal resolves.
+NODE_OPTIONS="--import=${NET_GUARD}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS' || fail "sink (see above)"
+import path from "node:path";
+const { secrets, fail, done, RULE } = await import(process.env.LIB);
+const root = process.env.MINDSTONE_AGENT_ROOT!;
+const { installProviderKeySourcePolicy } = await import("./packages/mindstone-gateway/src/provider-key-sources.ts");
+await installProviderKeySourcePolicy(root);
+const resolver = await import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
+const literal = (value: string) => value.replace(/\$/g, "$$$$");
+const cases: Array<[string, string]> = [["local-openai", "provider-openai.key"], ["lmstudio", "mcp-docs.token"], ["ollama", "old.secret"], ["enterprise-openai", "enterprise-azure.secret"], ["ollama-cloud", "rec.secret"], ["local-openai", "foo.secret"], ["anthropic", "provider-openai.key"]];
+for (const [providerId, name] of cases) {
+  if (resolver.resolveConfigValue(literal(secrets[name]), undefined, { providerId }) !== undefined) fail(`sink: ${providerId} literal copy of ${name}: the resolver resolved it`);
+  let thrown = "";
+  try { resolver.resolveConfigValueOrThrow(literal(secrets[name]), `API key for provider "${providerId}"`, undefined, { providerId }); } catch (error) { thrown = (error as Error).message; }
+  if (!thrown.includes(RULE) || !thrown.includes(name)) fail(`sink: ${providerId} literal copy of ${name}: the refusal doesn't give the rule and the secret: ${thrown.slice(0, 300) || "(no error)"}`);
+  if (Object.values(secrets).some((value) => thrown.includes(value as string))) fail(`sink: ${providerId} ${name}: the refusal quotes a value`);
+}
+for (const [providerId, name] of [["local-openai", "local-openai.key"], ["lmstudio", "own.secret"], ["ollama", "ollama.key"], ["anthropic", "provider-anthropic.key"]] as const) {
+  if (resolver.resolveConfigValue(literal(secrets[name]), undefined, { providerId }) !== secrets[name]) fail(`sink: ${providerId}'s own ${name} didn't resolve`);
+}
+const [{ ModelRuntime }, { ModelRegistry }] = await Promise.all([
+  import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js")),
+  import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/model-registry.js")),
+]);
+const agentDir = process.env.PI_CODING_AGENT_DIR!;
+const runtime = await ModelRuntime.create({ authPath: path.join(agentDir, "auth.json"), modelsPath: path.join(agentDir, "models.json"), allowModelNetwork: false });
+const registry = new ModelRegistry(runtime);
+for (const providerId of ["local-openai", "ollama", "ollama-cloud"]) {
+  const model = registry.find(providerId, "m1");
+  if (!model) { fail(`sink: ${providerId}: the runtime has no model m1`); continue; }
+  const auth = await registry.getApiKeyAndHeaders(model);
+  if (auth.ok && auth.apiKey) fail(`sink: ${providerId}: the runtime resolved a key`);
+}
+done("the resolver refuses another owner's literal, names the rule and the secret, and resolves a provider's own");
+TS
+
+# 7. What the doctor can't check, it says so: a stored secret that can't be read leaves the doctor's ownership line
+#    failed with the reason, never "clean", and a provider value that can't be checked is not sent. Then the same
+#    for a recorded-owners file that can't be read.
+node -e 'const s = JSON.parse(process.env.SECRETS_JSON); require("fs").mkdirSync(process.env.SECRETS_DIR, { recursive: true }); require("fs").writeFileSync(`${process.env.SECRETS_DIR}/unreadable.secret`, s["unreadable.secret"], { mode: 0o600 });'
+chmod 000 "${SECRETS_DIR}/unreadable.secret"
+write_providers '{"local-openai":{"path":"u-lo","apiKey":"sso-literal-unrelated-4401"}}'
+start_gateway
+node --input-type=module <<'JS' || fail "unreadable (see above)"
+const { call, at, fail, done } = await import(process.env.LIB);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const line = doctor.find((check) => check.id === "secrets.ownership");
+if (!line) fail("unreadable: doctor: no ownership line when a stored secret can't be read");
+else if (line.severity !== "fail" || !/couldn't be checked/.test(line.title) || !line.detail.includes("unreadable.secret")) fail(`unreadable: doctor: the ownership line doesn't say it couldn't check: ${line.severity} ${line.title} / ${line.detail}`);
+const test = await call("POST", "/admin/providers/local-openai/test", { model: "m1" });
+if (test.json?.ok !== false || !String(test.json.error).includes("can't be checked")) fail(`unreadable: Test: a value that can't be checked was not refused with the reason: ${test.text.slice(0, 300)}`);
+if (at("u-lo").length) fail("unreadable: the provider's address was asked");
+done("a store that can't be read is reported as not checked, and its values aren't sent");
+JS
+chmod 600 "${SECRETS_DIR}/unreadable.secret"
+rm -f "${SECRETS_DIR}/unreadable.secret"
+cp "${TEMP_RUNTIME}/mindstone/admin/secret-owners.json" "${TEMP_RUNTIME}/owners.keep" 2>/dev/null || printf '{"owners":{}}\n' >"${TEMP_RUNTIME}/owners.keep"
+mkdir -p "${TEMP_RUNTIME}/mindstone/admin"
+printf '{ not json' >"${TEMP_RUNTIME}/mindstone/admin/secret-owners.json"
+node --input-type=module <<'JS' || fail "unreadable records (see above)"
+const { call, fail, done } = await import(process.env.LIB);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const line = doctor.find((check) => check.id === "secrets.ownership");
+if (!line || line.severity !== "fail" || !line.detail.includes("recorded secret owners can't be read")) fail(`unreadable records: doctor: the ownership line doesn't say the records can't be read: ${line ? `${line.severity} ${line.detail}` : "(none)"}`);
+done("recorded owners that can't be read are reported as not checked");
+JS
+cp "${TEMP_RUNTIME}/owners.keep" "${TEMP_RUNTIME}/mindstone/admin/secret-owners.json"
+
+# 8. Entering the key again under the provider's own name: a copy of another owner's secret is used once a secret
+#    the provider owns holds it, and the doctor stops naming it.
+write_providers "${PHASE_A}"
+start_gateway
+node --input-type=module <<'JS' || fail "re-entry (see above)"
+const { call, turn, at, secrets, fail, done, stubLines } = await import(process.env.LIB);
+const stored = await call("POST", "/admin/secrets/local-openai.key", { value: secrets["provider-openai.key"] });
+if (stored.status !== 200) fail(`re-entry: storing local-openai.key: ${stored.status}`);
+const from = stubLines().length;
+const test = await call("POST", "/admin/providers/local-openai/test", { model: "m1" });
+if (test.json?.ok !== true) fail(`re-entry: local-openai's Test failed after its own copy was stored: ${test.text.slice(0, 300)}`);
+const sent = at("a-lo", from).map((request) => request.headers.authorization);
+if (!sent.length || sent.some((value) => value !== `Bearer ${secrets["provider-openai.key"]}`)) fail("re-entry: local-openai didn't send exactly its key");
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+if (doctor.some((check) => check.id.startsWith("provider.secretOwner.local-openai"))) fail("re-entry: the doctor still names local-openai");
+await call("POST", "/admin/secrets/local-openai.key", { value: secrets["local-openai.key"] });
+done("a key entered again under the provider's own name is used, and the doctor is clear of it");
+JS
+
+# 9. No stored value in any output the smoke can see: every answer the checks got, the gateway log, the audit log
+#    and the doctor's answer (fetched once more here, with every refused entry in place).
+write_providers "${PHASE_A}"
+start_gateway
+curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor" >"${TEMP_RUNTIME}/doctor.json"
+stop_gateway
+node --input-type=module <<'JS' || fail "no value in any output (see above)"
+import fs from "node:fs";
+const { secrets, fail, done } = await import(process.env.LIB);
+const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+const channels = { "answers": process.env.RESPONSES_LOG, "gateway log": `${runtime}/gateway.log`, "audit log": `${runtime}/mindstone/admin/audit.jsonl`, "doctor answer": `${runtime}/doctor.json` };
+let bytes = 0;
+for (const [channel, file] of Object.entries(channels)) {
+  const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  if (!text) { fail(`no value: the ${channel} is empty, so the check would pass for want of output`); continue; }
+  bytes += text.length;
+  for (const [name, value] of Object.entries(secrets)) if (text.includes(value)) fail(`no value: the ${channel} holds the value of ${name}`);
+}
+done(`no stored value in the answers, the gateway log, the audit log or the doctor's answer (${bytes} bytes read, ${Object.keys(secrets).length} values)`);
+JS
+
+if [[ -s "${GUARD_LOG}" ]]; then fail "the network guard refused: $(sort -u "${GUARD_LOG}" | tr '\n' ' ')"; fi
+if [[ "${failures}" -gt 0 ]]; then echo "== Stored secret ownership smoke test: ${failures} failing check group(s) ==" >&2; exit 1; fi
+echo "== Stored secret ownership smoke test passed =="

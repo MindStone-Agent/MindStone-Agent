@@ -1,8 +1,10 @@
-import { webToolsSettings } from "../tools/web-config.js";
+import { webSearchSecretName, webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { STORED_SECRET_OWNER_RULE, describeSecretOwner, findCrossOwnerSecretCopies, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
+import { readMcpRegistry } from "../mcp/registry.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -1058,6 +1060,60 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       );
     }
   }
+  // The stored secret ownership rule: a provider value that is a copy of a stored secret the provider doesn't own
+  // (named, never the value), an MCP server or the web search tool naming another owner's secret, and anything that
+  // couldn't be checked, said so: an unreadable store or file is never reported as clean.
+  {
+    const skip = gatewayCredentialFiles(config, configPath);
+    const found = findCrossOwnerSecretCopies(keySourceDirs, paths.dataDir, { skip });
+    const records = readSecretOwnerRecords(paths.dataDir);
+    const couldNot = [
+      ...(found.storeError ? [`${found.storeError}${found.unchecked.length ? ` (${found.unchecked.length} provider value${found.unchecked.length === 1 ? "" : "s"} not checked)` : ""}`] : []),
+      ...found.unreadableFiles.map((file) => `${file} can't be read`),
+      ...(records.error ? [records.error] : []),
+    ];
+    const usedIds = new Set<string>();
+    const lineId = (base: string) => {
+      let id = base;
+      for (let count = 2; usedIds.has(id); count += 1) id = `${base} (${count})`;
+      usedIds.add(id);
+      return id;
+    };
+    for (const entry of found.entries) {
+      const shownId = printableKeySourceText(entry.providerId);
+      const user = { kind: "provider" as const, id: entry.providerId };
+      const whose = entry.copy.owner ? `belongs to ${describeSecretOwner(entry.copy.owner)}` : "has no owner";
+      check(
+        checks,
+        "fail",
+        lineId(`provider.secretOwner.${shownId}`),
+        `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds a copy of the stored secret ${printableKeySourceText(entry.copy.name)}, which ${whose}; not used`,
+        `${entry.file} in ${printableKeySourceText(entry.dir)}; ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`,
+      );
+    }
+    let mcpServers: Array<{ id: string; secret?: string }> = [];
+    try {
+      mcpServers = readMcpRegistry(paths).servers;
+    } catch {
+      couldNot.push("the MCP server list can't be read");
+    }
+    for (const server of mcpServers) {
+      if (typeof server.secret !== "string" || !server.secret) continue;
+      const refusal = storedSecretUseRefusal(paths.dataDir, server.secret, { kind: "mcp", id: server.id });
+      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.${printableKeySourceText(server.id)}`), `MCP server ${printableKeySourceText(server.id)}: its token is the stored secret ${printableKeySourceText(server.secret)}, which it doesn't own; not used`, printableKeySourceText(refusal));
+    }
+    const webSecret = webSearchSecretName((config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+    if (webSecret) {
+      const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" });
+      if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key is the stored secret ${printableKeySourceText(webSecret)}, which the web search tool doesn't own; not used`, printableKeySourceText(refusal));
+    }
+    if (couldNot.length) {
+      check(checks, "fail", "secrets.ownership", "The stored secret ownership rule couldn't be checked; nothing here is known to be clean", `${couldNot.map((item) => printableKeySourceText(item)).join("; ")}. Fix: make them readable by the gateway (or remove what can't be read), then run the doctor again`);
+    } else if (usedIds.size === 0) {
+      check(checks, "pass", "secrets.ownership", "Every stored secret in use is used by its owner");
+    }
+  }
+
   for (const serverId of options.mcpStoredSecretRefusals ?? []) {
     check(
       checks,
