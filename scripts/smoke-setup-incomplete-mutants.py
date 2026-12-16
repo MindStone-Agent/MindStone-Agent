@@ -117,6 +117,18 @@ def main():
         rel, anchor, old, new, _, _ = MUTANTS[name]
         # MUTATION_ANCHORS_ONLY=1 (#610): find the text in the build as below, but restore, write and parse-check nothing.
         anchors_only = os.environ.get("MUTATION_ANCHORS_ONLY", "0") == "1"
+
+        # Exit 3: a stale anchor, which the suite reports as STALE ANCHOR. Any other exit is a crash, which the suite
+        # reports as a helper crash.
+        def stale(msg):
+            print(msg, file=sys.stderr)
+            sys.exit(3)
+
+        def stop(msg):  # a stale anchor in anchors-only mode, an error in a real run
+            if anchors_only:
+                stale(msg)
+            sys.exit(msg)
+
         if not anchors_only: restore(originals)
         path = os.path.join(ROOT, rel)
         text = open(path).read()
@@ -126,20 +138,20 @@ def main():
             # from ANCHOR to 3000 characters after it.
             anchors = text.count(anchor)
             if anchors != 1:
-                sys.exit(f"mutant {name}: its anchor is in the build {anchors} times, wanted exactly 1: {anchor!r}")
+                stale(f"mutant {name}: its anchor is in the build {anchors} times, wanted exactly 1: {anchor!r}")
             start = text.find(anchor)
             olds, wanted = text[start:start + 3000 + len(old)].count(old), ANCHORS_WINDOW_COUNTS.get(name, 1)
             if olds != wanted:
-                sys.exit(f"mutant {name}: its text is in the build {olds} times within 3000 characters after the anchor, wanted exactly {wanted}: {old!r}")
+                stale(f"mutant {name}: its text is in the build {olds} times within 3000 characters after the anchor, wanted exactly {wanted}: {old!r}")
         at = text.find(anchor)
         if at < 0:
-            sys.exit(f"mutant {name}: its anchor is not in the build: {anchor!r}")
+            stop(f"mutant {name}: its anchor is not in the build: {anchor!r}")
         at_old = text.find(old, at)
         if at_old < 0 or (len(old) > 0 and at_old - at > 3000):
-            sys.exit(f"mutant {name}: its text is not in the build near the anchor: {old!r}")
+            stop(f"mutant {name}: its text is not in the build near the anchor: {old!r}")
         mutated = text[:at_old] + new + text[at_old + len(old):]
         if mutated == text:
-            sys.exit(f"mutant {name}: the change is a no-op")
+            stop(f"mutant {name}: the change is a no-op")
         if anchors_only:
             return
         open(path, "w").write(mutated)

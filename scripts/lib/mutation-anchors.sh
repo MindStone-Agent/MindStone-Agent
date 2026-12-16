@@ -55,8 +55,9 @@ _anchors_scratch() {
   local current=""
   eval "set -- $(trap -p EXIT)"
   [[ $# -lt 3 ]] || current="$3"
+  # set +e, or under set -e the (exit rc) below ends the trap and the suite's own EXIT trap never runs.
   # shellcheck disable=SC2064  # the folder's name is fixed now, on purpose
-  trap "_anchors_rc=\$?; rm -rf '${_MUTATION_ANCHORS_SCRATCH}'; (exit \${_anchors_rc})${current:+; ${current}}" EXIT
+  trap "_anchors_rc=\$?; rm -rf '${_MUTATION_ANCHORS_SCRATCH}'; set +e; (exit \${_anchors_rc})${current:+; ${current}}" EXIT
 }
 
 # anchors_edit FILE OLD NEW [RULE]: OLD must be in FILE, as the mutant's earlier edits left it, by RULE. Occurrences

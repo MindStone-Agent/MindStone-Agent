@@ -15,7 +15,8 @@
 #   - exits non-zero or stops before its own line (a variable it can't resolve, a crash of the suite or of the anchors
 #     helper, each named as such), or takes over 5 minutes (MUTATION_ANCHORS_TIMEOUT, in seconds);
 #   - checks no mutant;
-#   - changes the working tree (git status, the diff, or an untracked file's content), in a git work tree.
+#   - changes the working tree (git status, the diff, an untracked file's content, or a built file in any dist folder,
+#     which git ignores), in a git work tree.
 # Suites that anchor on built output need a build first. Without one they report SKIPPED; under CI=1 or
 # MUTATION_ANCHORS_REQUIRE_DIST=1 a missing build fails instead. Nothing is skipped without a line saying so.
 # Residual: only scripts/smoke-*-mutation.sh are found by default. A mutation harness named any other way is not
@@ -36,7 +37,9 @@ if [[ ${#suites[@]} -eq 0 ]]; then
 fi
 if [[ ${#suites[@]} -eq 0 ]]; then echo "Mutation anchors check failed: no suite found."; exit 1; fi
 
-# The working tree as git sees it: status (untracked files listed one by one), the diff, and each untracked file's hash.
+# The working tree as git sees it: status (untracked files listed one by one), the diff, each untracked file's hash,
+# and the hash of every dist folder in the tree (git ignores them, packages/*/dist and vendor/pi/packages/*/dist alike,
+# so a suite that changes built output would otherwise go unseen).
 in_git=0
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 && in_git=1
 tree_state() {
@@ -44,6 +47,14 @@ tree_state() {
   git status --porcelain --untracked-files=all
   echo "diff $(git diff --no-ext-diff --binary | shasum | cut -c1-40)"
   git ls-files -z --others --exclude-standard | while IFS= read -r -d '' f; do echo "untracked $(shasum <"${f}" | cut -c1-40) ${f}"; done
+  # find hands shasum each path as one argument (no shell splitting), so a built file whose name has a space is
+  # hashed whole, and nothing is silenced: a file shasum cannot read leaves its line out, which changes the digest.
+  local dists=() d
+  while IFS= read -r -d '' d; do dists+=("${d}"); done \
+    < <(find . \( -name node_modules -o -name .git \) -prune -o -type d -name dist -prune -print0)
+  if [[ ${#dists[@]} -gt 0 ]]; then
+    echo "dist $(find "${dists[@]}" -type f -exec shasum {} + | shasum | cut -c1-40)"
+  fi
 }
 
 echo "== Mutation anchors check (${#suites[@]} suites) =="
@@ -82,11 +93,13 @@ for suite in "${suites[@]}"; do
     failed=$((failed + 1))
   elif [[ ${rc} -ne 0 ]]; then
     # A suite that counts in its own code says how many times it found the text on the line before (stderr), as
-    # "occurs N times" or "found N times"; that count is carried onto the stale line.
+    # "occurs N times" or "found N times"; that phrase alone is carried onto the stale line, so the rest of the line
+    # (a path, cut at 200 characters) is left out.
     awk -v name="${name}" '
       /^STALE ANCHOR: / {
         line = $0
-        if (line !~ /[0-9]+ times/ && prev ~ /[0-9]+ times/ && prev !~ /^STALE ANCHOR: /) line = line " (" substr(prev, 1, 200) ")"
+        if (line !~ /[0-9]+ times/ && prev ~ /[0-9]+ times/ && prev !~ /^STALE ANCHOR: / && match(prev, /[a-z]+ [0-9]+ times/))
+          line = line " (" substr(prev, RSTART, RLENGTH) ")"
         print "FAIL " name ": " line
       }
       { prev = $0 }' "${LOG}"

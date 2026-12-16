@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 source "${ROOT}/scripts/lib/mutation-anchors.sh"
-T="$(mktemp -d)"
+T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-ports-mutation.XXXXXX")"
 holder=""
 trap 'if [[ -n "${holder}" ]]; then kill "${holder}" >/dev/null 2>&1 || true; fi; rm -rf "${T}"' EXIT
 
