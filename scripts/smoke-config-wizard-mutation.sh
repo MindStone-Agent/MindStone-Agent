@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Mutation check for smoke:config-wizard: each mutant drops the literal escaping on one pasted
-# secret step (or adds it to an environment-variable reference), and the smoke must fail on it
-# with the named assertion. A mutant that doesn't build is an error here, never a kill. Run it
-# alone: it rewrites source files for a moment and puts every one back (checked by checksum) when
-# it ends, however it ends.
+# Mutation check for smoke:config-wizard: each mutant breaks how one setup step stores or sends a
+# pasted secret (or escapes an environment-variable reference), or how the doctor's auth summary
+# reads a stored value, and the smoke must fail on it with the named assertion. A mutant that
+# doesn't build is an error here, never a kill. Run it alone: it rewrites source files for a
+# moment and puts every one back (checked by checksum) when it ends, however it ends.
 #   M1  local model provider stores a pasted key unescaped
 #   M2  Ollama Cloud stores a pasted key unescaped
 #   M3  provider auth stores a pasted key unescaped in auth.json
 #   M4  Ollama Cloud escapes its environment-variable reference
 #   M5  provider auth escapes its environment-variable reference
 #   M6  the stored-key auth summary reads an escaped literal as an environment reference
+#   M7  the local model step's live model listing sends the escaped key, not the key as typed
+#   M8  the auth summary's parser names environment variables in a "!command" value
+#   M9  the auth summary labels a "!command" value a stored key
+#   M10 Ollama Cloud escapes a pasted key only when it contains "!"
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -103,5 +107,21 @@ mutate "${LOCAL_MODELS}" '  const envVars = configValueEnvNames(apiKey);
   if (envVars.length) return `env: ${envVars.join(", ")}`;' '  const envVars = apiKey.match(/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/g)?.map((entry) => entry.replace(/[${}]/g, ""));
   if (envVars?.length) return `env: ${envVars.join(", ")}`;'
 run_mutant M6 "wizard\.local\.authSummaryLiteral"
+
+mutate "${WIZARD}" '    probeApiKey: apiKey,' '    probeApiKey: apiKey === undefined ? undefined : literalConfigValue(apiKey),'
+run_mutant M7 "wizard\.local\.probeKeyAsTyped"
+
+mutate "${LOCAL_MODELS}" 'export function configValueEnvNames(value: string): string[] {
+  if (value.startsWith("!")) return [];
+' 'export function configValueEnvNames(value: string): string[] {
+'
+run_mutant M8 "wizard\.authSummary\.parsesAsPi"
+
+mutate "${LOCAL_MODELS}" '  if (apiKey.startsWith("!")) return "command (not used: refused as a key source)";
+' ''
+run_mutant M9 "wizard\.authSummary\.commandLabel"
+
+mutate "${WIZARD}" '    apiKey = literalConfigValue(probeApiKey);' '    apiKey = probeApiKey.includes("!") ? literalConfigValue(probeApiKey) : probeApiKey;'
+run_mutant M10 "wizard\.ollamaCloud\.pastedKeyLiteral"
 
 echo "all ${killed} mutants killed"

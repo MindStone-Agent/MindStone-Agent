@@ -693,12 +693,13 @@ export type IsolatedModelsStatus = {
 
 function sanitizedAuthSummary(apiKey: string | undefined): string {
   if (!apiKey) return "none (uses isolated auth.json if present)";
+  if (apiKey.startsWith("!")) return "command (not used: refused as a key source)";
   const envVars = configValueEnvNames(apiKey);
   if (envVars.length) return `env: ${envVars.join(", ")}`;
   return "models.json key (stored)";
 }
 
-/** Sanitized view of custom providers in the isolated models.json for status/doctor. */
+/** Sanitized view of custom providers in the isolated models.json for the doctor. */
 export function getIsolatedModelsStatus(agentDir: string): IsolatedModelsStatus {
   const read = readIsolatedModelsConfig(agentDir);
   return {

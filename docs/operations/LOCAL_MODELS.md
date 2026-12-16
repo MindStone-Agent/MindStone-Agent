@@ -182,7 +182,8 @@ Expected: a real model answer, an assistant entry in the canonical transcript
 
 - `mindstone doctor` reports each custom provider in the isolated `models.json` with
   base URL, model count, and a sanitized auth summary (`models.json key (stored)`,
-  `env: OLLAMA_API_KEY`, or `none`). Key material is never printed.
+  `env: OLLAMA_API_KEY`, `command (not used: refused as a key source)`, or `none`). Key
+  material is never printed.
 - A malformed `models.json` is reported as a warning and is never overwritten by setup
   flows.
 - A provider key or header value the gateway refuses (see above) is a failed doctor check
