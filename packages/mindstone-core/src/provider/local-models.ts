@@ -185,6 +185,48 @@ export function literalConfigValueText(stored: string): string {
   return unbanged.replace(/\$\$/g, "$");
 }
 
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_NAME_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+/**
+ * The environment variable names a Pi config value reads, parsed as Pi's
+ * resolve-config-value.ts does: "$$" and "$!" are escapes, "${NAME}" and
+ * "$NAME" are references. A value refused for its form names none.
+ */
+export function configValueEnvNames(value: string): string[] {
+  if (value.startsWith("!")) return [];
+  const names: string[] = [];
+  let index = 0;
+  while (index < value.length) {
+    const dollar = value.indexOf("$", index);
+    if (dollar < 0) break;
+    const next = value[dollar + 1];
+    if (next === "$" || next === "!") {
+      index = dollar + 2;
+      continue;
+    }
+    if (next === "{") {
+      const end = value.indexOf("}", dollar + 2);
+      if (end < 0) {
+        index = dollar + 1;
+        continue;
+      }
+      const name = value.slice(dollar + 2, end);
+      if (ENV_NAME.test(name) && !names.includes(name)) names.push(name);
+      index = end + 1;
+      continue;
+    }
+    const match = value.slice(dollar + 1).match(ENV_NAME_PREFIX);
+    if (match) {
+      if (!names.includes(match[0])) names.push(match[0]);
+      index = dollar + 1 + match[0].length;
+      continue;
+    }
+    index = dollar + 1;
+  }
+  return names;
+}
+
 /** A model id a provider listing may register: short, printable, no spaces or control/bidi characters. */
 export const MODEL_ID_PATTERN = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]{1,200}$/;
 
@@ -651,12 +693,13 @@ export type IsolatedModelsStatus = {
 
 function sanitizedAuthSummary(apiKey: string | undefined): string {
   if (!apiKey) return "none (uses isolated auth.json if present)";
-  const envVars = apiKey.match(/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/g);
-  if (envVars?.length) return `env: ${envVars.map((entry) => entry.replace(/[${}]/g, "")).join(", ")}`;
+  if (apiKey.startsWith("!")) return "command (refused as a key source unless the host allows it)";
+  const envVars = configValueEnvNames(apiKey);
+  if (envVars.length) return `env: ${envVars.join(", ")}`;
   return "models.json key (stored)";
 }
 
-/** Sanitized view of custom providers in the isolated models.json for status/doctor. */
+/** Sanitized view of custom providers in the isolated models.json for the doctor. */
 export function getIsolatedModelsStatus(agentDir: string): IsolatedModelsStatus {
   const read = readIsolatedModelsConfig(agentDir);
   return {
