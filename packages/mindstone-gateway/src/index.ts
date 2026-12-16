@@ -50,7 +50,7 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
-import { providerKeySourceHookProblem } from "./provider-key-sources.js";
+import { keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -879,8 +879,9 @@ function resultStopReason(result: { raw?: unknown }): string | undefined {
 function routingFailureMessage(body: unknown, audience: RouteAudience): string {
   if (!modelCallFailed(body)) return "MindStone routing failed";
   const detail = typeof (body as { error?: unknown }).error === "string" ? (body as { error: string }).error : "";
-  // Long enough for a key refusal's rule and fix (the stored secret ownership rule, a pinned provider's key rule).
-  return audience === "owner" ? detail.slice(0, 1500) : "the model did not answer: its provider returned an error";
+  // A key refusal the gateway built (its rule and fix, names bounded) is shown whole; anything else (a provider's or an
+  // input's words) keeps its cap.
+  return audience === "owner" ? keyRefusalText(detail, 1500) ?? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
 }
 
 /** True for a route result whose model call the provider refused because the account is out of quota (#582). */
@@ -4690,8 +4691,9 @@ async function runConfiguredRouteUncounted(input: {
     if (quotaKind) {
       return refuseQuotaTurn({ input, agentPaths, source, runId: run.id, providerId: provider.id, modelId: model.id, kind: quotaKind });
     }
-    // Room for a key refusal's rule and fix (routingFailureMessage gives the owner up to 1500 characters of it).
-    const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 1520) : error instanceof Error ? error.message : String(error);
+    // A key refusal the gateway built is kept whole (routingFailureMessage gives the owner up to 1500 characters of
+    // it); a provider's words keep their cap.
+    const text = modelFailed ? keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
     if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
@@ -7584,7 +7586,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     if (result.ok) {
       sendJson(res, 200, { ok: true, providerId, model: result.model, latencyMs: result.latencyMs, reply: maskInlineSecrets(result.reply) });
     } else {
-      sendJson(res, 200, { ok: false, providerId, model: result.model ?? `${providerId}/${modelId}`, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), error: maskInlineSecrets(result.error).slice(0, 1500) });
+      sendJson(res, 200, { ok: false, providerId, model: result.model ?? `${providerId}/${modelId}`, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), error: keyRefusalText(result.error, 1500) ?? maskInlineSecrets(result.error).slice(0, 500) });
     }
     return;
   }

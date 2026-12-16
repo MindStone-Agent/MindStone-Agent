@@ -172,6 +172,8 @@ require("http").createServer((req, res) => {
   req.on("data", (chunk) => { raw += chunk; });
   req.on("end", () => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: req.method, path: req.url, headers: req.headers, body: raw }) + "\n");
+    // A provider that answers with a long error body, echoing the Authorization it got at its end.
+    if (req.url.includes("/echo-") && req.url.endsWith("/chat/completions")) { res.writeHead(401, { "content-type": "text/plain" }); res.end("E".repeat(600) + "sso-echo-sentinel-600" + "F".repeat(1300) + " auth=" + (req.headers.authorization ?? "")); return; }
     if (req.method === "GET" && req.url.endsWith("/models")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); return; }
     if (req.method === "POST" && req.url.endsWith("/chat/completions")) {
       const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
@@ -787,6 +789,47 @@ if (!at("upg-ol").some((request) => request.headers.authorization === `Bearer ${
 const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 if (!doctor.some((check) => check.id === "secrets.boundAtUpgrade.ollama.key")) fail("upgrade: the doctor doesn't name ollama.key as bound by the upgrade step");
 done("the upgrade step binds a secret in use to its address once, and the doctor names it");
+JS
+
+# 11. Error text: a key refusal the gateway built is shown whole (its fix intact, names bounded); a provider's own
+#     words keep their usual bound, so a long answer is cut before anything past it.
+write_providers '{}'
+start_gateway
+node --input-type=module <<'JS' || fail "error text: a provider's words (see above)"
+const { call, turn, stub, secrets, fail, done } = await import(process.env.LIB);
+const registered = await call("POST", "/admin/providers/openai-compatible", { secret: "local-openai.key", baseUrl: `${stub}/echo-lo/v1`, models: ["m1"] });
+if (registered.status !== 200) fail(`error text: registering local-openai at the echoing address failed: ${registered.status} ${registered.text.slice(0, 200)}`);
+const test = await call("POST", "/admin/providers/local-openai/test", { model: "m1" });
+const testError = String(test.json?.error ?? "");
+if (test.json?.ok !== false || !testError) fail(`error text: the Test against a failing provider didn't fail: ${test.text.slice(0, 200)}`);
+if (testError.length > 500 || testError.includes("sso-echo-sentinel-600")) fail(`error text: the Test shows ${testError.length} characters of the provider's answer, past the old bound`);
+const answered = await turn("local-openai", "error-text-echo");
+const message = String(answered.json?.error?.message ?? answered.text);
+if (message.length > 520 || message.includes("sso-echo-sentinel-600")) fail(`error text: the chat turn shows ${message.length} characters of the provider's answer, past the old bound`);
+for (const value of Object.values(secrets)) if (testError.includes(value) || message.includes(value)) fail("error text: a stored value is shown");
+done("a provider's long answer is cut at its usual bound, at the Test and in a chat turn");
+JS
+LONG_PHASE="$(node -e '
+const s = JSON.parse(process.env.SECRETS_JSON);
+process.stdout.write(JSON.stringify({
+  "local-openai": { case: "a 64-character header name", path: "long-lo", apiKey: "local", headers: { ["X-" + "a".repeat(62)]: s["provider-openai.key"] } },
+  "ollama-cloud": { case: "a key copy", path: "long-oc", apiKey: s["provider-openai.key"] },
+}));')"
+write_providers "${LONG_PHASE}"
+start_gateway
+node --input-type=module <<'JS' || fail "error text: refusals with long names (see above)"
+const { call, turn, secrets, core, unescape, RULE, fail, done } = await import(process.env.LIB);
+for (const id of ["local-openai", "ollama-cloud"]) {
+  const fix = core.providerKeyFix(id);
+  const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
+  const testError = String(test.json?.error ?? "");
+  if (!testError.includes(RULE) || !testError.endsWith(fix)) fail(`error text: ${id}: the Test's refusal doesn't end with the whole fix (${testError.length} characters): ...${testError.slice(-120)}`);
+  const answered = await turn(id, `error-text-long-${id}`);
+  const message = unescape(String(answered.json?.error?.message ?? answered.text));
+  if (!message.includes(RULE) || !message.endsWith(fix)) fail(`error text: ${id}: the chat turn's refusal doesn't end with the whole fix (${message.length} characters): ...${message.slice(-120)}`);
+  for (const value of Object.values(secrets)) if (testError.includes(value) || message.includes(value)) fail(`error text: ${id}: a stored value is shown`);
+}
+done("a refusal with the longest names ends with its whole fix, at the Test and in a chat turn");
 JS
 
 # 9. No stored value in any output the smoke can see: every answer the checks got, the gateway log, the audit log

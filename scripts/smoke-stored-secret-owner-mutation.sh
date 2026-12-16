@@ -78,7 +78,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC BR BP BT BS BE BD BU BMS BMD BMC BW"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC BR BP BT BS BE BD BU BMS BMD BMC BW K1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -216,6 +216,11 @@ run_mutant BMC "bind: MCP call: docs's token read for another address"
 
 mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" });'
 run_mutant BW "bind: web search: the key was read although it was entered for another address"
+
+mutate "${GATEWAY_INDEX}" 'error: keyRefusalText(result.error, 1500) ?? maskInlineSecrets(result.error).slice(0, 500) });' 'error: keyRefusalText(result.error, 1500) ?? maskInlineSecrets(result.error).slice(0, 1500) });'
+mutate "${GATEWAY_INDEX}" 'keyRefusalText(detail, 1500) ?? detail.slice(0, 400)' 'keyRefusalText(detail, 1500) ?? detail.slice(0, 1500)'
+mutate "${GATEWAY_INDEX}" 'keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520)' 'keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 1520)'
+run_mutant K1 "error text: the Test shows [0-9]+ characters of the provider's answer, past the old bound"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

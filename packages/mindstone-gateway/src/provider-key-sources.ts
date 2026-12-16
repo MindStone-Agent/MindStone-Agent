@@ -93,6 +93,36 @@ function currentConfig(): { configPath: string; config: MindStoneConfig | undefi
 
 const loggedRefusals = new Set<string>();
 
+/** Every refusal this process built from its own templates (rule, fix) and names: the only text shown past the usual caps. */
+const producedRefusals = new Set<string>();
+
+function produced<T extends string | undefined>(message: T): T {
+  if (message) {
+    producedRefusals.delete(message);
+    producedRefusals.add(message);
+    if (producedRefusals.size > 1000) producedRefusals.delete(producedRefusals.values().next().value as string);
+  }
+  return message;
+}
+
+/** The refusal this process built that `text` holds (the longest one), or undefined: then `text` is a provider's or an input's words. */
+export function keyRefusalIn(text: string): string | undefined {
+  let found: string | undefined;
+  for (const message of [...loggedRefusals, ...producedRefusals]) if (text.includes(message) && (!found || message.length > found.length)) found = message;
+  return found;
+}
+
+/**
+ * The text to show for an error that holds a refusal this process built, at most `max` characters: the whole text when
+ * it adds only a short prefix ("the model call failed: "), else the refusal alone. Undefined when it holds none, so the
+ * caller keeps its usual cap for a provider's or an input's words.
+ */
+export function keyRefusalText(text: string, max: number): string | undefined {
+  const refusal = keyRefusalIn(text);
+  if (!refusal) return undefined;
+  return (text.length <= refusal.length + 64 ? text : refusal).slice(0, max);
+}
+
 /**
  * The stored secret a provider's literal key or header value is a copy of, which the provider doesn't own (the
  * stored secret ownership rule), or `{ error }` when the stored secrets can't be read. Looked up in memory; the
@@ -170,7 +200,11 @@ function refusedSources(agentDir: string, providerId?: string) {
  * with or without the flag. The model is accepted for the callers'
  * convenience; it doesn't narrow this.
  */
-export function providerKeySourceRefusal(agentDir: string, providerId: string, _modelId?: string): string | undefined {
+export function providerKeySourceRefusal(agentDir: string, providerId: string, modelId?: string): string | undefined {
+  return produced(providerKeySourceRefusalText(agentDir, providerId, modelId));
+}
+
+function providerKeySourceRefusalText(agentDir: string, providerId: string, _modelId?: string): string | undefined {
   const local = findPinnedKeySourceRefusals([agentDir], { providerId })[0];
   if (local) return pinnedKeySourceMessage(refusedKeySourceDescription(local), local.providerId, local.source);
   const owned = crossOwnerSecretRefusal(agentDir, providerId);
@@ -192,6 +226,10 @@ function crossOwnerCopies(agentDir: string, providerId?: string) {
  * and the fix), or the stored secrets can't be read, so its values can't be checked. Never a value.
  */
 export function crossOwnerSecretRefusal(agentDir: string, providerId: string): string | undefined {
+  return produced(crossOwnerSecretRefusalText(agentDir, providerId));
+}
+
+function crossOwnerSecretRefusalText(agentDir: string, providerId: string): string | undefined {
   const found = crossOwnerCopies(agentDir, providerId);
   const user = { kind: "provider" as const, id: providerId };
   const entry = found.entries[0];
