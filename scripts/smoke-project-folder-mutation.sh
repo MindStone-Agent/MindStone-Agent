@@ -353,6 +353,9 @@ installer_mutant I116 "(P6) cfg-hook-command: refused" 'hook.*.command | gpg.ssh
 installer_mutant I117 "(P6) cfg-gpg-ssh-keycommand: refused" 'gpg.ssh.defaultkeycommand | ' ''
 installer_mutant I118 "(P6) cfg-interactive-difffilter: refused" 'interactive.difffilter | ' ''
 installer_mutant I119 "(P6) cfg-trailer-cmd: refused" 'trailer.*.cmd | trailer.*.command | ' ''
+# Words the shell builds by expansion, and $'...' quotes (security review of #618, round 4).
+installer_mutant I120 "(P6) cfg-shell-ifs: refused" '    [[ "${word}" != *'"'"'$'"'"'* || "${word}" =~ ${PLAIN_PARAM_RE} ]] || return 0' '    :'
+installer_mutant I121 "(P6) cfg-shell-ansi-c-plain: refused" $'  [[ "$1" != *\'$\'[\\\'\\"]* ]] || return 0' '  :'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -463,6 +466,9 @@ server_mutant S61 "(C17) hook-command: a write" '|hook\..+\.command|' '|'
 server_mutant S62 "(C17) gpg-ssh-keycommand: a write" '|gpg\.ssh\.defaultkeycommand|' '|'
 server_mutant S63 "(C17) interactive-difffilter: a write" '|interactive\.difffilter|' '|'
 server_mutant S64 "(C17) trailer-cmd: a write" '|trailer\..+\.(cmd|command)|' '|'
+# Words the shell builds by expansion, and $'...' quotes (security review of #618, round 4).
+server_mutant S65 "(C17) shell-ifs: a write" '  commandWords(value).some((word) => word.includes("$") && !PLAIN_PARAM.test(word));' '  false;'
+server_mutant S66 "(C17) shell-ansi-c-plain: a write" $'  /\\$[\'"]/.test(value) ||' '  false ||'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -486,9 +492,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 181 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 185 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=181
+all=185
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

@@ -1083,15 +1083,24 @@ words_point_in() {
 }
 
 # shell_syntax VALUE: 0 when a command git runs through the shell is more than one simple command with plain words:
-# operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), or a
-# leading NAME=value. Parameters such as "$LOCAL" and git's %f placeholders are plain words.
+# operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), a
+# leading NAME=value, a $'...' or $"..." quote, or a word the shell would build by expansion: one that holds a $ without
+# being a single parameter ($NAME or ${NAME}), such as sh${IFS}p.sh. Parameters such as "$LOCAL" and git's %f
+# placeholders are plain words. One pattern names a parameter in braces, for the brace rule and the word rule alike.
 SHELL_SYNTAX_RE=$'[][;&|<>()`\\\\*?{}]'
+SHELL_PARAM_BRACED='[$][{][A-Za-z_][A-Za-z0-9_]*[}]'
+PLAIN_PARAM_RE="^(${SHELL_PARAM_BRACED}|[$][A-Za-z_][A-Za-z0-9_]*)\$"
 shell_syntax() {
-  local stripped
+  local stripped word
   [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]] || return 0
-  stripped="$(printf '%s' "$1" | sed -E 's/[$][{][A-Za-z_][A-Za-z0-9_]*[}]//g')"
+  stripped="$(printf '%s' "$1" | sed -E "s/${SHELL_PARAM_BRACED}//g")"
   [[ ! "${stripped}" =~ ${SHELL_SYNTAX_RE} ]] || return 0
   [[ ! "$1" =~ ^[[:space:]]*!?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*= ]] || return 0
+  [[ "$1" != *'$'[\'\"]* ]] || return 0
+  command_words "$1"
+  for word in ${WORDS[@]+"${WORDS[@]}"}; do
+    [[ "${word}" != *'$'* || "${word}" =~ ${PLAIN_PARAM_RE} ]] || return 0
+  done
   return 1
 }
 

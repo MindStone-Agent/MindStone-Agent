@@ -561,6 +561,13 @@ setting cfg-alias-plain "git runs an alias through the shell at the top of the f
 setting cfg-shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh, local configuration, set in .git/config)" core.pager 'cd tools && sh pager.sh'
 setting cfg-shell-pipe "${SHELLCMD} (core.pager = cat | less -R, local configuration, set in .git/config)" core.pager 'cat | less -R'
 setting cfg-shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi, local configuration, set in .git/config)" core.editor 'ENV=editor.rc vi'
+# setting_at LABEL WANT FILE KEY VALUE: as setting, with an empty FILE made at the repository's top first.
+setting_at() { mkrepo "${P}/$1"; : >"${P}/$1/$3"; "${REAL_GIT}" -C "${P}/$1" config "$4" "$5"; setting_refused "$1" "$2"; }
+# Words the shell would build by expansion (a word holding a $ that isn't one parameter), and $'...' quotes.
+setting_at cfg-shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh${IFS}p.sh'
+setting_at cfg-shell-param-join "${SHELLCMD} (core.pager = sh \${X}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh ${X}p.sh'
+setting_at cfg-shell-ansi-c "${SHELLCMD} (core.pager = sh \$'p.sh', local configuration, set in .git/config)" p.sh core.pager "sh \$'p.sh'"
+setting_at cfg-shell-ansi-c-plain "${SHELLCMD} (core.pager = sh \$'p', local configuration, set in .git/config)" p core.pager "sh \$'p'"
 # Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
 mkrepo "${P}/cfg-quote-join"; : >"${P}/cfg-quote-join/build.sh"; "${REAL_GIT}" -C "${P}/cfg-quote-join" config filter.x.clean 'sh "build"".sh"'
 setting_refused cfg-quote-join "git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", local configuration, set in .git/config)"
@@ -593,6 +600,7 @@ global_setting cfg-global-fsmonitor-abs "git runs a command from the folder (cor
 mkrepo "${P}/cfg-global-hook-command"; global_cfg cfg-global-hook-command hook.lint.command ./tools/lint.sh hook.lint.event pre-commit
 GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-hook-command.gitconfig" setting_refused cfg-global-hook-command "git runs a command from the folder (hook.lint.command = ./tools/lint.sh, $(GLOBAL_AT cfg-global-hook-command))"
 global_setting cfg-global-pager-unchecked "${SHELLCMD} (core.pager = less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-unchecked))" core.pager 'less $(cat tools/x)'
+global_setting cfg-global-shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, $(GLOBAL_AT cfg-global-shell-ifs))" core.pager 'sh${IFS}p.sh'
 # A configuration git can't read (here your own; the repository's own fails the index read before this).
 printf '[core\n' >"${TMP_DIR}/broken.gitconfig"; mkrepo "${P}/cfg-unreadable"
 GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-unreadable "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" --project "${P}/cfg-unreadable"

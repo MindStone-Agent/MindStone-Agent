@@ -431,10 +431,18 @@ async function pointsIntoProject(path, base) {
  */
 const commandWords = (value) => String(value).replace(/["']/g, "").split(/\s+/).map((word) => word.replace(/^!/, "")).filter(Boolean);
 // Shell syntax that makes a command more than one simple command with plain words, so its words can't be checked:
-// operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), or a
-// leading NAME=value. Parameters such as "$LOCAL" and git's %f placeholders are plain words.
+// operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), a
+// leading NAME=value, a $'...' or $"..." quote, or a word the shell would build by expansion: one that holds a $ without
+// being a single parameter ($NAME or ${NAME}), such as sh${IFS}p.sh. Parameters such as "$LOCAL" and git's %f
+// placeholders are plain words. One pattern names a parameter in braces, for the brace rule and the word rule alike.
 const SHELL_SYNTAX = /[;&|<>()`\\\n\r*?[\]{}]/;
-const shellSyntax = (value) => SHELL_SYNTAX.test(String(value).replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, "")) || /^\s*!?\s*[A-Za-z_][A-Za-z0-9_]*=/.test(value);
+const PARAM_BRACED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
+const PLAIN_PARAM = new RegExp(`^(?:${PARAM_BRACED.source}|\\$[A-Za-z_][A-Za-z0-9_]*)$`);
+const shellSyntax = (value) =>
+  SHELL_SYNTAX.test(String(value).replace(new RegExp(PARAM_BRACED.source, "g"), "")) ||
+  /^\s*!?\s*[A-Za-z_][A-Za-z0-9_]*=/.test(value) ||
+  /\$['"]/.test(value) ||
+  commandWords(value).some((word) => word.includes("$") && !PLAIN_PARAM.test(word));
 
 /**
  * Why the repository's own git configuration (.git/config, .git/config.worktree when extensions.worktreeConfig is on,

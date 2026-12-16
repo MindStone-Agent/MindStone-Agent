@@ -424,6 +424,13 @@ setting alias-plain "git runs an alias through the shell at the top of the folde
 setting shell-list "${SHELLCMD} (core.pager = cd tools && sh pager.sh, local configuration, set in .git/config)" core.pager 'cd tools && sh pager.sh'
 setting shell-pipe "${SHELLCMD} (core.pager = cat | less -R, local configuration, set in .git/config)" core.pager 'cat | less -R'
 setting shell-assign "${SHELLCMD} (core.editor = ENV=editor.rc vi, local configuration, set in .git/config)" core.editor 'ENV=editor.rc vi'
+# setting_at LABEL WANT FILE KEY VALUE: as setting, with an empty FILE at the project's top while it is set.
+setting_at() { : >"${PROJECT}/$3"; setting "$1" "$2" "$4" "$5"; rm -f "${PROJECT}/$3"; }
+# Words the shell would build by expansion (a word holding a $ that isn't one parameter), and $'...' quotes.
+setting_at shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh${IFS}p.sh'
+setting_at shell-param-join "${SHELLCMD} (core.pager = sh \${X}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh ${X}p.sh'
+setting_at shell-ansi-c "${SHELLCMD} (core.pager = sh \$'p.sh', local configuration, set in .git/config)" p.sh core.pager "sh \$'p.sh'"
+setting_at shell-ansi-c-plain "${SHELLCMD} (core.pager = sh \$'p', local configuration, set in .git/config)" p core.pager "sh \$'p'"
 # Quotes are taken out before the words are read, as the shell joins "build"".sh" into build.sh.
 : >"${PROJECT}/build.sh"
 # (The answer is JSON, so the quotes in the setting come back as \".)
@@ -487,6 +494,9 @@ parity merge-params accepted mergetool.y.cmd '/opt/tools/merge.sh "${LOCAL}" "$R
 parity filter-quote-join refused filter.x.clean 'sh "p"".sh"' p.sh
 parity hook-command refused hook.lint.command tools/lint.sh
 parity gpg-ssh-keycommand refused gpg.ssh.defaultKeyCommand 'sh tools/key.sh'
+parity shell-ifs refused core.pager 'sh${IFS}p.sh' p.sh
+parity shell-ansi-c-plain refused core.pager "sh \$'p'" p
+parity param-whole-words accepted mergetool.y.cmd 'code --wait --merge $REMOTE $LOCAL $BASE $MERGED'
 
 echo "== (C18) a command already running when another repository appears is stopped =="
 long_start="$(date +%s)"
