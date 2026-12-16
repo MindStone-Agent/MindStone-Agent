@@ -1127,12 +1127,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // Secrets the upgrade step gave to the connector whose settings named them, when they had no owner: named, so each can be checked.
     for (const [name, record] of readSecretRecords(paths.dataDir).records) {
       if (!record.adopted || record.owner?.kind !== "connector") continue;
-      check(checks, "info", `secrets.adoptedAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)}, which had no owner, was given to connector ${shownInMessage(record.owner.id, 64)} when the stored secret ownership rule arrived, because its settings named it`, "only that connector reads it; if it isn't that connector's token, store the right one in the connector's own setting");
+      check(checks, "warn", `secrets.adoptedAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)}, which had no owner, was given to connector ${shownInMessage(record.owner.id, 64)} when the stored secret ownership rule arrived, because its settings named it`, "only that connector reads it; if it isn't that connector's token, store the right one in the connector's own setting");
     }
     // Secrets the upgrade step bound to the address they were sent to when the rule arrived: named, so each can be checked.
     for (const [name, record] of readSecretRecords(paths.dataDir).records) {
       if (record.boundBy !== "upgrade" || !record.address) continue;
-      check(checks, "info", `secrets.boundAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)} was bound to ${shownInMessage(record.address)} when the stored secret ownership rule arrived`, "it is sent only there; if that isn't the address it was entered for, enter the key again in its owner's own setting");
+      check(checks, "warn", `secrets.boundAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)} was bound to ${shownInMessage(record.address)} when the stored secret ownership rule arrived`, "it is sent only there; if that isn't the address it was entered for, enter the key again in its owner's own setting");
     }
     for (const variant of caseVariantSecretNames(paths.dataDir)) {
       check(checks, "warn", lineId(`secrets.caseVariant.${printableKeySourceText(variant.name)}`), `The stored secret ${printableKeySourceText(variant.name)} differs only in case from ${printableKeySourceText(variant.like)} (${describeSecretOwner(variant.owner)}'s name); it isn't used`, "stored secret names are matched exactly, case included. Fix: remove it, or enter the key again in its owner's own setting");

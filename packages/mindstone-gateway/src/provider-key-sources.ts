@@ -34,7 +34,7 @@ import { pathToFileURL } from "node:url";
 import {
   crossOwnerCopyMessage,
   crossOwnerSecretCopy,
-  providerSendAddress,
+  providerSendAddresses,
   findCrossOwnerSecretCopies,
   findPinnedKeySourceRefusals,
   findRefusedKeySources,
@@ -133,7 +133,7 @@ function literalCopyRefusal(providerId: string, value: string) {
   const paths = runtimePathsFromEnv();
   // A copy the provider owns is sent only to the address it was entered for: where the provider sends now.
   const agentDir = config?.routing?.pi?.agentDir ?? paths.piAgentDir;
-  return crossOwnerSecretCopy(paths.dataDir, { kind: "provider", id: providerId }, value, hostCredentialFiles(config, configPath), { address: providerSendAddress(agentDir, providerId) });
+  return crossOwnerSecretCopy(paths.dataDir, { kind: "provider", id: providerId }, value, hostCredentialFiles(config, configPath), { address: providerSendAddresses(agentDir, providerId) });
 }
 
 /** The provider Pi named, or undefined when it named none. */

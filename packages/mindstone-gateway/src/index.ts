@@ -84,7 +84,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerAddressFrom, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner } from "@mindstone-agent/core";
+import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -7073,6 +7073,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       const refuseConnectorToken = () =>
         refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: providerId });
+      // The key is bound to the one address the provider sends to (the stored secret ownership rule). A provider whose
+      // models send to several (a model's own baseUrl set on the gateway host) is refused: it is changed there.
+      const sendAddresses = providerSendAddresses(agentDir, providerId);
+      if (sendAddresses.length !== 1) {
+        refuse(409, { error: `${providerId} sends to more than one address (${sendAddresses.map((address) => shownInMessage(address)).join(", ")}), set on the gateway host; change it there` }, { reason: "host_settings", provider: providerId });
+        return;
+      }
       // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
       // not a connector's token file).
       const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });
@@ -7394,7 +7401,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     // Where this registration sends its secrets, as the provider will be written (the stored secret ownership rule).
-    const enterpriseAddress = providerAddressFrom(info.providerId, parsed.baseUrl, Object.fromEntries(Object.entries(parsed.env).filter(([, value]) => typeof value === "string")));
+    const enterpriseAddress = requestAddress(info.providerId, info.api, parsed.baseUrl, Object.fromEntries(Object.entries(parsed.env).filter(([, value]) => typeof value === "string")), "secret" in parsed.key ? "(a stored key)" : parsed.key.placeholder);
     // Every secret is read now, with the same guards as a local provider's
     // key: never a gateway credential, never a connector's token, never a link.
     const secretValues = new Map<string, { value: string; path: string }>();
@@ -7437,6 +7444,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ? Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, literalConfigValue(typeof value === "string" ? value : secretValue(value.secret))]))
       : undefined;
     const keySources = enterpriseSecretNames(parsed).map((name) => `secret:${name}`);
+    // Its stored secrets are bound to this address before anything is sent, the model listing included.
+    const preBound = await bindBeforeSending(paths.dataDir, enterpriseSecretNames(parsed), { kind: "provider", id: info.providerId }, enterpriseAddress);
+    if ("refusal" in preBound) {
+      refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: info.providerId, secret: preBound.name, host: parsed.host, listed: false });
+      return;
+    }
+    const boundHere = preBound.bound;
     let models = parsed.models;
     if (!models) {
       // The listing sends a key or header value only when it isn't another owner's stored secret (probeProviderModels).
@@ -7450,6 +7464,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         timeoutMs: 5_000,
       });
       if (!probe.ok) {
+        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));
         refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: info.providerId, host: parsed.host, keySources });
         return;
       }
@@ -7458,17 +7473,20 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const registeredModels = models;
     await withAdminWriteLock(async () => {
       if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
         refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
         return;
       }
       const current = readIsolatedModelsConfig(agentDir);
       if (current.error) {
+        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
         refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: info.providerId });
         return;
       }
       const existing = Object.hasOwn(current.config.providers, info.providerId) ? current.config.providers[info.providerId] : undefined;
-      if (existing && (existing.authHeader !== undefined || existing.modelOverrides)) {
-        refuse(409, { error: `${info.name} has settings made on the gateway host (overrides); change it there` }, { reason: "host_settings", provider: info.providerId });
+      if (existing && (existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
+        refuse(409, { error: `${info.name} has settings made on the gateway host (overrides or a model's own address); change it there` }, { reason: "host_settings", provider: info.providerId });
         return;
       }
       let previous: Awaited<ReturnType<typeof piProviderCredential>>;
@@ -7496,7 +7514,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       for (const name of enterpriseSecretNames(parsed)) {
         const bindRefusal = bindForRegistration(paths.dataDir, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
         if (bindRefusal) {
-          refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name });
+          refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name, host: parsed.host, listed: !parsed.models });
           return;
         }
       }
@@ -7702,10 +7720,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // re-registration; they must not follow it to a URL chosen here.
     const agentDirForCheck = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const existing = readIsolatedModelsConfig(agentDirForCheck).config.providers[preset.providerId];
-    if (existing && (existing.headers || existing.authHeader !== undefined || existing.modelOverrides)) {
-      refuse(409, { error: `${preset.name} has settings made on the gateway host (headers or overrides); change it there` }, { reason: "host_settings", provider: presetId });
+    if (existing && (existing.headers || existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+      refuse(409, { error: `${preset.name} has settings made on the gateway host (headers, overrides or a model's own address); change it there` }, { reason: "host_settings", provider: presetId });
       return;
     }
+    // The stored secret is bound to this address before anything is sent, the model listing included.
+    const preBound = parsed.secret ? await bindBeforeSending(paths.dataDir, [parsed.secret], { kind: "provider", id: preset.providerId }, parsed.baseUrl) : { bound: [] as string[] };
+    if ("refusal" in preBound) {
+      refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: false });
+      return;
+    }
+    const boundHere = preBound.bound;
     let models = parsed.models;
     let notChatModels: string[] = [];
     // What Ollama says each model does with images (#228): with vision, registered with image input, so
@@ -7716,6 +7741,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
       const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), dataDir: paths.dataDir, timeoutMs: 5_000 });
       if (!probe.ok) {
+        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));
         // The key was sent to the URL, so the attempt is audited too.
         refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
         return;
@@ -7740,6 +7766,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       // The permission is read again at write time: it may have been revoked while the probe ran.
       if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+        unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
         refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: presetId });
         return;
       }
@@ -7747,7 +7774,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // The stored secret is bound to this address (the stored secret ownership rule), before anything is written.
       const bindRefusal = parsed.secret ? bindForRegistration(paths.dataDir, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
       if (bindRefusal) {
-        refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret });
+        refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: !parsed.models });
         return;
       }
       const result = upsertIsolatedProvider(agentDir, preset.providerId, {
@@ -7759,6 +7786,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // An earlier registration may have stored the models left out now; they go too.
       }, { removeModelIds: notChatModels });
       if (result.error) {
+        unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
         refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: presetId });
         return;
       }
@@ -8898,6 +8926,39 @@ const TEAMS_TEST_WINDOW_MS = 60_000;
  * admin write lock and before anything is written: the refusal text when it is bound elsewhere, or the records can't
  * be written. A secret not yet bound is bound to this address; one bound to it already stays as it is.
  */
+/**
+ * Binds a registration's stored secrets to the address it sends them to, under the admin write lock, before anything
+ * is sent (its model listing included) or written (the stored secret ownership rule): of two registrations at once,
+ * the second is refused before it sends anything. Gives the refusal and the secret it names, or the names this call
+ * bound, which unbindRegistration takes back when the registration doesn't complete.
+ */
+async function bindBeforeSending(dataDir: string, names: readonly string[], user: SecretOwner, address: string): Promise<{ refusal: string; name: string } | { bound: string[] }> {
+  return withAdminWriteLock(() => {
+    const before = readSecretRecords(dataDir).records;
+    const bound: string[] = [];
+    for (const name of names) {
+      const refusal = bindForRegistration(dataDir, name, user, address);
+      if (refusal) {
+        unbindRegistration(dataDir, bound, address);
+        return { refusal, name };
+      }
+      if (!before.get(name)?.address) bound.push(name);
+    }
+    return { bound };
+  });
+}
+
+/** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */
+function unbindRegistration(dataDir: string, names: readonly string[], address: string): void {
+  for (const name of names) {
+    try {
+      unbindSecretAddress(dataDir, name, address);
+    } catch {
+      // The records can't be read: the binding stays, and the next registration's answer says why.
+    }
+  }
+}
+
 function bindForRegistration(dataDir: string, name: string, user: SecretOwner, address: string): string | undefined {
   const refusal = storedSecretAddressRefusal(dataDir, name, user, address, { requireBound: false });
   if (refusal) return refusal;

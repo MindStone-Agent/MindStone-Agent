@@ -526,12 +526,16 @@ export function enterpriseProviderOrigins(agentDir: string): Set<string> {
   const origins = new Set<string>();
   const providers = readIsolatedModelsConfig(agentDir).config.providers;
   for (const info of Object.values(ENTERPRISE_KINDS)) {
-    const baseUrl = Object.hasOwn(providers, info.providerId) ? providers[info.providerId]?.baseUrl : undefined;
-    if (typeof baseUrl !== "string" || baseUrl.includes("{")) continue;
-    try {
-      origins.add(new URL(baseUrl).origin);
-    } catch {
-      // not a URL: nothing to guard
+    const provider = Object.hasOwn(providers, info.providerId) ? providers[info.providerId] : undefined;
+    // The provider's address and each model's own (which Pi takes over the provider's).
+    const addresses = [provider?.baseUrl, ...(provider?.models ?? []).map((model) => (model as { baseUrl?: unknown }).baseUrl)];
+    for (const baseUrl of addresses) {
+      if (typeof baseUrl !== "string" || baseUrl.includes("{")) continue;
+      try {
+        origins.add(new URL(baseUrl).origin);
+      } catch {
+        // not a URL: nothing to guard
+      }
     }
   }
   try {

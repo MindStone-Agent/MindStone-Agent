@@ -14,6 +14,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { configValueEnvNames, literalConfigValueText, providerKeyEnvNames, providerKeyFix, providerKeyRule } from "./local-models.js";
+import { shownInMessage } from "../security/shown.js";
 import { vertexServiceAccountPath } from "./enterprise.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
@@ -293,7 +294,7 @@ export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "prov
 
 /** The error for a refused value: names the field, never the value. */
 export function refusedKeySourceMessage(description: string, _source?: unknown): string {
-  return `${printableKeySourceText(description)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
+  return `${shownInMessage(printableKeySourceText(description), 200)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
 }
 
 /**
@@ -319,8 +320,8 @@ export function isPinnedKeySourceRefused(providerId: string, source: { kind: "ba
 
 /** The error for a pinned provider's refused value: the field, where it reads from, the rule and the fix. Never the value. */
 export function pinnedKeySourceMessage(description: string, providerId: string, source: { kind: "bang" } | { kind: "env"; name: string }): string {
-  const from = source.kind === "bang" ? "runs a command" : `reads ${printableKeySourceText(source.name)}`;
-  return `${printableKeySourceText(description)} ${from}, so it isn't used: ${printableKeySourceText(providerKeyRule(providerId))}; ${printableKeySourceText(providerKeyFix(providerId))}`;
+  const from = source.kind === "bang" ? "runs a command" : `reads ${shownInMessage(printableKeySourceText(source.name), 64)}`;
+  return `${shownInMessage(printableKeySourceText(description), 200)} ${from}, so it isn't used: ${printableKeySourceText(providerKeyRule(providerId))}; ${printableKeySourceText(providerKeyFix(providerId))}`;
 }
 
 /** A pinned provider's key or header value that isn't used (pinnedKeySourceRefusal). Never carries the value. */

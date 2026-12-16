@@ -31,14 +31,9 @@ export type SecretOwner =
 /** The rule, in the words every refusal and doctor line uses. */
 export const STORED_SECRET_OWNER_RULE = "a stored secret is used only by what stored it, and sent only to the address it was entered for (the stored secret ownership rule)";
 
-/** The longest part of a message that comes from a setting or a file (a name, a field, an address): longer is cut, so the fix always fits. */
-const MAX_SHOWN = 120;
+import { shownInMessage } from "./shown.js";
 
-/** A name, field or address in a message: printable, and at most MAX_SHOWN characters (cut at the end, marked). */
-export function shownInMessage(text: string, max = MAX_SHOWN): string {
-  const printable = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ");
-  return printable.length > max ? `${printable.slice(0, max)}...` : printable;
-}
+export { shownInMessage };
 
 const OWNER_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -121,7 +116,7 @@ export function secretOwnerFix(user: SecretOwner): string {
   if (user.kind === "provider" && (isLocalProviderId(user.id) || providerKeyEnvNames(user.id) !== undefined)) return providerKeyFix(user.id);
   const own = ownSecretName(user);
   if (user.kind === "web-search") return `enter the Brave key again in the Console's settings (Web search and pages), which stores it as ${own}, or store it with POST /admin/secrets/${own}`;
-  if (user.kind === "mcp") return `enter the token again for ${user.id} on the Console's MCP servers page, which stores it as ${own} and saves the server again, or store it with POST /admin/secrets/${own} and save the server with POST /admin/mcp/servers/${user.id}`;
+  if (user.kind === "mcp") return `remove ${user.id} on the Console's MCP servers page and add it again with its token, which stores it as ${own}, or store it with POST /admin/secrets/${own} and save the server with POST /admin/mcp/servers/${user.id}`;
   if (user.kind === "connector") return connectorSecretFix(user.id, "tokenFile");
   const kind = Object.values(ENTERPRISE_KINDS).find((info) => info.providerId === user.id)?.kind;
   if (kind) return `enter the key again in the Enterprise endpoints form on the Console's Model providers page, which stores it as ${own} and registers ${user.id} again, or store it with POST /admin/secrets/${own} and call POST /admin/providers/enterprise/${kind}`;
@@ -154,36 +149,109 @@ export function normalizeSecretAddress(raw: string): string {
 }
 
 /**
- * Where a provider's requests go, as the provider is written (models.json's baseUrl; for Azure, the stored
- * AZURE_OPENAI_BASE_URL; Vertex's "{location}" from the stored GOOGLE_CLOUD_LOCATION), normalized. A provider with no
- * baseUrl is at its built-in address: `default:<provider>`.
+ * The built-in providers whose API takes its address from settings rather than the baseUrl alone, as Pi's catalog
+ * lists them (vendor/pi packages/ai/src/providers/data; smoke-stored-secret-owner-checks.mjs checks this against it).
  */
-export function providerAddressFrom(providerId: string, baseUrl: unknown, env: Record<string, unknown> | undefined): string {
-  const azure = env?.AZURE_OPENAI_BASE_URL;
-  if (typeof azure === "string" && azure.trim()) return normalizeSecretAddress(azure);
-  if (typeof baseUrl === "string" && baseUrl.trim()) {
-    if (baseUrl.includes("{location}")) {
-      const location = typeof env?.GOOGLE_CLOUD_LOCATION === "string" ? env.GOOGLE_CLOUD_LOCATION.trim() : "";
-      const host = location && location !== "global" ? `${location}-aiplatform.googleapis.com` : "aiplatform.googleapis.com";
-      return normalizeSecretAddress(`https://${host}`);
-    }
-    return normalizeSecretAddress(baseUrl);
-  }
-  return normalizeSecretAddress(`default:${providerId}`);
+export const BUILT_IN_PROVIDER_APIS: Readonly<Record<string, string>> = Object.freeze({
+  "amazon-bedrock": "bedrock-converse-stream",
+  "azure-openai-responses": "azure-openai-responses",
+  "google-vertex": "google-vertex",
+});
+
+/** A setting as Pi reads it (getProviderEnvValue): the provider's own env in auth.json, else the gateway's environment. */
+function piSetting(env: Record<string, unknown> | undefined, name: string): string | undefined {
+  const own = env?.[name];
+  if (typeof own === "string" && own) return own.trim() || undefined;
+  return process.env[name]?.trim() || undefined;
 }
 
-/** Where a provider in this Pi agent directory sends its requests now (providerAddressFrom over models.json and auth.json). */
-export function providerSendAddress(agentDir: string, providerId: string): string {
-  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as { baseUrl?: unknown } | undefined;
-  let env: Record<string, unknown> | undefined;
+const BEDROCK_STANDARD_HOST = /^bedrock-runtime(?:-fips)?\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/;
+
+/**
+ * Where one request of a model goes, as Pi resolves it for the model's API (vendor/pi packages/ai/src/api), normalized:
+ * - `azure-openai-responses`: AZURE_OPENAI_BASE_URL, else `https://<AZURE_OPENAI_RESOURCE_NAME>.openai.azure.com`,
+ *   else the baseUrl;
+ * - `google-vertex`: the baseUrl unless it holds `{location}`; then Google's Vertex host, the global one with an API
+ *   key (or with GOOGLE_CLOUD_LOCATION unset or `global`), `aiplatform.<us|eu>.rep.googleapis.com` for a
+ *   multi-region, else `<location>-aiplatform.googleapis.com`;
+ * - `bedrock-converse-stream`: the baseUrl when it isn't a standard Bedrock runtime host, or when it is one and no
+ *   region is set; else the runtime host of the region (the model id's ARN, AWS_REGION or AWS_DEFAULT_REGION). With an
+ *   AWS_PROFILE in the gateway's environment and no region, the AWS SDK takes the region from that profile, which the
+ *   gateway can't read: `aws-profile-region:<provider>`, which no secret is bound to;
+ * - any other API: the baseUrl.
+ * A model with no baseUrl of its own or its provider's is at Pi's built-in address for the provider: `default:<id>`.
+ */
+export function requestAddress(providerId: string, api: unknown, baseUrl: unknown, env: Record<string, unknown> | undefined, apiKey?: unknown, modelId?: unknown): string {
+  const base = typeof baseUrl === "string" && baseUrl.trim() ? baseUrl.trim() : undefined;
+  const builtIn = normalizeSecretAddress(`default:${providerId}`);
+  if (api === "azure-openai-responses") {
+    const azure = piSetting(env, "AZURE_OPENAI_BASE_URL");
+    if (azure) return normalizeSecretAddress(azure);
+    const resource = piSetting(env, "AZURE_OPENAI_RESOURCE_NAME");
+    if (resource) return normalizeSecretAddress(`https://${resource}.openai.azure.com/openai/v1`);
+  } else if (api === "google-vertex") {
+    if (base && !base.includes("{location}")) return normalizeSecretAddress(base);
+    const key = typeof apiKey === "string" ? apiKey.trim() : "";
+    const hasKey = key !== "" && key !== "gcp-vertex-credentials" && !/^<[^>]+>$/.test(key);
+    const location = piSetting(env, "GOOGLE_CLOUD_LOCATION");
+    if (hasKey || !location || location === "global") return normalizeSecretAddress("https://aiplatform.googleapis.com");
+    if (location === "us" || location === "eu") return normalizeSecretAddress(`https://aiplatform.${location}.rep.googleapis.com`);
+    return normalizeSecretAddress(`https://${location}-aiplatform.googleapis.com`);
+  } else if (api === "bedrock-converse-stream") {
+    let endpointRegion: string | undefined;
+    try {
+      endpointRegion = base ? BEDROCK_STANDARD_HOST.exec(new URL(base).hostname.toLowerCase())?.[1] : undefined;
+    } catch {
+      endpointRegion = undefined;
+    }
+    if (base && !endpointRegion) return normalizeSecretAddress(base);
+    const configured = piSetting(env, "AWS_REGION") ?? piSetting(env, "AWS_DEFAULT_REGION");
+    const ambientProfile = Boolean(process.env.AWS_PROFILE?.trim());
+    const arnRegion = typeof modelId === "string" ? /^arn:aws(?:-[a-z0-9-]+)?:bedrock:([a-z0-9-]+):/.exec(modelId)?.[1] : undefined;
+    if (!configured && !ambientProfile) return base ? normalizeSecretAddress(base) : builtIn;
+    const region = arnRegion ?? configured;
+    if (!region) return normalizeSecretAddress(`aws-profile-region:${providerId}`);
+    return normalizeSecretAddress(`https://bedrock-runtime.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`);
+  }
+  return base ? normalizeSecretAddress(base) : builtIn;
+}
+
+type ProviderEntryForAddress = { baseUrl?: unknown; api?: unknown; apiKey?: unknown; models?: Array<{ id?: unknown; baseUrl?: unknown; api?: unknown }> };
+
+/**
+ * Every address a provider in this Pi agent directory sends its key to, as Pi resolves each request: its built-in
+ * models and the provider level (its baseUrl, which Pi gives its built-in models), each model listed in models.json
+ * (a model's own baseUrl and api over the provider's), and, for an enterprise endpoint, where memory embedding sends
+ * (enterpriseEmbeddingEndpoint: Azure's AZURE_OPENAI_BASE_URL from auth.json, else the provider's baseUrl). Sorted.
+ */
+export function providerSendAddresses(agentDir: string, providerId: string): string[] {
+  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as ProviderEntryForAddress | undefined;
+  let credential: { key?: unknown; env?: Record<string, unknown> } | undefined;
   try {
     const path = join(agentDir, "auth.json");
-    const data = existsSync(path) ? (JSON.parse(readFileSync(path, "utf-8")) as Record<string, { env?: Record<string, unknown> }>) : {};
-    env = Object.hasOwn(data, providerId) ? data[providerId]?.env : undefined;
+    const data = existsSync(path) ? (JSON.parse(readFileSync(path, "utf-8")) as Record<string, { key?: unknown; env?: Record<string, unknown> }>) : {};
+    credential = Object.hasOwn(data, providerId) ? data[providerId] : undefined;
   } catch {
-    env = undefined;
+    credential = undefined;
   }
-  return providerAddressFrom(providerId, provider?.baseUrl, env);
+  const env = credential?.env;
+  const apiKey = provider?.apiKey ?? credential?.key;
+  const providerApi = provider?.api ?? (Object.hasOwn(BUILT_IN_PROVIDER_APIS, providerId) ? BUILT_IN_PROVIDER_APIS[providerId] : undefined);
+  const addresses = new Set<string>([requestAddress(providerId, providerApi, provider?.baseUrl, env, apiKey)]);
+  for (const model of Array.isArray(provider?.models) ? provider!.models : []) {
+    addresses.add(requestAddress(providerId, model?.api ?? providerApi, model?.baseUrl ?? provider?.baseUrl, env, apiKey, model?.id));
+  }
+  if (Object.values(ENTERPRISE_KINDS).some((info) => info.providerId === providerId) && typeof provider?.baseUrl === "string" && provider.baseUrl.trim()) {
+    const azure = providerId === "enterprise-azure" && typeof env?.AZURE_OPENAI_BASE_URL === "string" ? env.AZURE_OPENAI_BASE_URL : undefined;
+    if (!provider.baseUrl.includes("{")) addresses.add(normalizeSecretAddress(azure ?? provider.baseUrl));
+    else if (azure) addresses.add(normalizeSecretAddress(azure));
+  }
+  return [...addresses].sort();
+}
+
+/** The address a provider sends to when it sends to one (providerSendAddresses); callers that bind check there is one. */
+export function providerSendAddress(agentDir: string, providerId: string): string {
+  return providerSendAddresses(agentDir, providerId)[0]!;
 }
 
 // ---------------------------------------------------------------- records
@@ -332,6 +400,21 @@ export function bindSecretAddress(dataDir: string, name: string, address: string
 }
 
 /**
+ * Undo a registration's binding of `name` to `address` (a registration that bound it and then didn't complete): the
+ * address is removed only while the record still says this registration bound it there. The caller holds the admin
+ * write lock. Throws SecretRecordsUnreadableError when the records can't be read.
+ */
+export function unbindSecretAddress(dataDir: string, name: string, address: string): void {
+  const normalized = normalizeSecretAddress(address);
+  writeSecretRecords(dataDir, (owners) => {
+    const current = owners[name];
+    if (!current || current.address !== normalized || current.boundBy !== "registration") return;
+    const { address: _address, boundAt: _boundAt, boundBy: _boundBy, ...rest } = current;
+    owners[name] = rest;
+  });
+}
+
+/**
  * Why `user` may not send the stored secret `name` to `address`, or undefined: it is bound to another address, or
  * (with `requireBound`, at a use rather than a registration) to none yet. Names and addresses, never a value.
  */
@@ -383,7 +466,9 @@ export function bindStoredSecretsAtUpgrade(options: {
     for (const part of credentialCandidates(text)) for (const name of index.names.get(part) ?? []) holders.add(name);
     const owned = [...holders].filter((name) => sameSecretOwner(storedSecretOwner(options.dataDir, name, ownersOf(read.records)), user)).sort();
     if (owned.some((name) => read.records.get(name)?.address)) continue;
-    for (const name of owned) bind(name, providerSendAddress(dir, providerId));
+    // Bound only when the provider sends to one address; one that sends to several is left unbound, and refused at use.
+    const addresses = providerSendAddresses(dir, providerId);
+    if (addresses.length === 1) for (const name of owned) bind(name, addresses[0]!);
   }
   for (const server of options.mcpServers) {
     if (server.secret && sameSecretOwner(storedSecretOwner(options.dataDir, server.secret, ownersOf(read.records)), { kind: "mcp", id: server.id })) bind(server.secret, server.url);
@@ -672,7 +757,7 @@ export function crossOwnerSecretCopy(
   user: SecretOwner,
   value: string,
   skip: readonly string[] = [],
-  binding?: { address: string; allowUnbound?: boolean },
+  binding?: { address: string | readonly string[]; allowUnbound?: boolean },
 ): CrossOwnerCopy | { error: string } | undefined {
   if (NOT_A_COPY.has(value.trim())) return undefined;
   const index = storedSecretValueIndex(dataDir, skip);
@@ -688,11 +773,12 @@ export function crossOwnerSecretCopy(
   if (owned.length) {
     // The provider owns a copy: it is sent only to the address that copy was entered for.
     if (!binding) return undefined;
-    const target = normalizeSecretAddress(binding.address);
-    if (owned.some((name) => read.records.get(name)?.address === target)) return undefined;
+    // Every address the provider sends to (providerSendAddresses): a copy passes only when one name it owns is bound to all of them.
+    const targets = (typeof binding.address === "string" ? [binding.address] : [...binding.address]).map(normalizeSecretAddress);
+    if (owned.some((name) => targets.every((target) => read.records.get(name)?.address === target))) return undefined;
     if (binding.allowUnbound && owned.some((name) => !read.records.get(name)?.address)) return undefined;
     const boundTo = owned.map((name) => read.records.get(name)?.address).find((address) => address);
-    return { name: owned[0]!, owner: user, addressMismatch: { ...(boundTo ? { boundTo } : {}), sentTo: target } };
+    return { name: owned[0]!, owner: user, addressMismatch: { ...(boundTo ? { boundTo } : {}), sentTo: targets.find((target) => target !== boundTo) ?? targets[0]! } };
   }
   const owner = storedSecretOwner(dataDir, sorted[0]!, owners);
   return { name: sorted[0]!, ...(owner ? { owner } : {}) };
@@ -736,7 +822,7 @@ export function findCrossOwnerSecretCopies(
       if (!NOT_A_COPY.has(text)) unchecked.push(where);
       continue;
     }
-    const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? [], { address: providerSendAddress(where.dir, where.providerId) });
+    const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? [], { address: providerSendAddresses(where.dir, where.providerId) });
     if (!copy) continue;
     if ("error" in copy) {
       unchecked.push(where);
