@@ -117,7 +117,7 @@ mutate "${LOCAL_MODELS}" 'export function configValueEnvNames(value: string): st
 '
 run_mutant M8 "wizard\.authSummary\.parsesAsPi"
 
-mutate "${LOCAL_MODELS}" '  if (apiKey.startsWith("!")) return "command (not used: refused as a key source)";
+mutate "${LOCAL_MODELS}" '  if (apiKey.startsWith("!")) return "command (refused as a key source unless the host allows it)";
 ' ''
 run_mutant M9 "wizard\.authSummary\.commandLabel"
 

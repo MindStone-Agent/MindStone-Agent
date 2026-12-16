@@ -693,7 +693,7 @@ export type IsolatedModelsStatus = {
 
 function sanitizedAuthSummary(apiKey: string | undefined): string {
   if (!apiKey) return "none (uses isolated auth.json if present)";
-  if (apiKey.startsWith("!")) return "command (not used: refused as a key source)";
+  if (apiKey.startsWith("!")) return "command (refused as a key source unless the host allows it)";
   const envVars = configValueEnvNames(apiKey);
   if (envVars.length) return `env: ${envVars.join(", ")}`;
   return "models.json key (stored)";

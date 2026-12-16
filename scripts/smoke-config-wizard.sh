@@ -218,7 +218,7 @@ if (commandProviders.length !== 2) {
   process.exit(1);
 }
 for (const provider of commandProviders) {
-  if (provider.auth !== "command (not used: refused as a key source)") {
+  if (provider.auth !== "command (refused as a key source unless the host allows it)") {
     console.error(`FAIL wizard.authSummary.commandLabel: ${provider.providerId} summary ${JSON.stringify(provider.auth)}, expected a command label`);
     process.exit(1);
   }
