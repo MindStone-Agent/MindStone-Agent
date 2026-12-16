@@ -175,7 +175,7 @@ A plain `docker compose up -d` starts a sandbox without the folder. The gateway 
   - or a configuration file that is itself in the folder.
 
   In the repository's own configuration (the local and worktree scopes, and what they include), which the agent could write, it also refuses:
-  - a setting git runs as a command (`core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `diff.external`, diff, merge and filter drivers, credential helpers, and the like) in which a word, once quotes and a leading `!` are taken out, is a path (it holds a `/` or starts with `~`) into the folder, or a word after the first names a file at the folder's top;
+  - a setting git runs as a command (`core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `diff.external`, diff, merge and filter drivers, credential helpers, hooks set in configuration (`hook.<name>.command`, git 2.54's other way to give hooks besides `core.hooksPath`), `gpg.ssh.defaultKeyCommand`, `interactive.diffFilter`, trailer commands, and the like) in which a word, once quotes and a leading `!` are taken out, is a path (it holds a `/` or starts with `~`) into the folder, or a word after the first names a file at the folder's top;
   - such a command that uses shell syntax beyond one simple command with plain words, whose words therefore can't be checked: `;`, `&`, `|`, `<`, `>`, parentheses, a backquote, a backslash, a newline, `*`, `?`, `[`, `]`, a brace other than in `${NAME}`, or a leading `NAME=value` (a parameter such as `"$LOCAL"` and git's `%f` are plain words);
   - any alias that starts with `!`, whatever it says: git runs it through the shell at the top of the folder (an alias without `!` runs git itself, and is fine).
 

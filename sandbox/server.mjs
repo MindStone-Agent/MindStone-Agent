@@ -373,10 +373,11 @@ async function nestedRepository() {
   return undefined;
 }
 
-// Settings whose value is a command git runs (#613). core.fsmonitor is one unless it is a boolean; an alias is one when
-// it starts with "!" (and is then refused whatever it says). Matched on the key as git lists it (section and name in
+// Settings whose value is a command git runs (#613), hooks set in configuration (hook.<name>.command) among them.
+// core.fsmonitor is one unless it is a boolean; an alias is one when it starts with "!" (and is then refused whatever it
+// says). Matched on the key as git lists it (section and name in
 // lower case).
-const COMMAND_KEY = /^(core\.(fsmonitor|sshcommand|gitproxy|askpass|editor|pager|alternaterefscommand)|sequence\.editor|diff\.external|gpg\.program|credential\.helper|uploadpack\.packobjectshook|diff\..+\.(command|textconv)|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\..+\.program|credential\..+\.helper|(diff|merge)tool\..+\.(cmd|path)|pager\..+|remote\..+\.(uploadpack|receivepack)|alias\..+)$/;
+const COMMAND_KEY = /^(core\.(fsmonitor|sshcommand|gitproxy|askpass|editor|pager|alternaterefscommand)|sequence\.editor|diff\.external|gpg\.program|credential\.helper|uploadpack\.packobjectshook|diff\..+\.(command|textconv)|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\..+\.program|credential\..+\.helper|(diff|merge)tool\..+\.(cmd|path)|pager\..+|remote\..+\.(uploadpack|receivepack)|hook\..+\.command|gpg\.ssh\.defaultkeycommand|interactive\.difffilter|trailer\..+\.(cmd|command)|alias\..+)$/;
 const GIT_BOOLEAN = /^(true|false|yes|no|on|off|1|0)$/i;
 // The project's path on the host (compose.project.yml sets it): a setting may name a file in the folder by that path.
 const PROJECT_HOST_DIR = process.env.SANDBOX_PROJECT_HOST_DIR ? normalize(process.env.SANDBOX_PROJECT_HOST_DIR).replace(/\/+$/, "") : "";

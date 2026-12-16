@@ -1137,6 +1137,7 @@ git_config_points_in() {
       sequence.editor | diff.external | gpg.program | credential.helper | uploadpack.packobjectshook | \
       diff.*.command | diff.*.textconv | merge.*.driver | filter.*.clean | filter.*.smudge | filter.*.process | \
       gpg.*.program | credential.*.helper | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | \
+      hook.*.command | gpg.ssh.defaultkeycommand | interactive.difffilter | trailer.*.cmd | trailer.*.command | \
       pager.* | remote.*.uploadpack | remote.*.receivepack | alias.*)
         case "${key}" in core.fsmonitor) [[ ! "${value}" =~ ^([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|1|0)$ ]] || continue ;; alias.*) [[ "${value}" == '!'* ]] || continue ;; esac
         # Your own aliases and the system's run only when you type them, like any command you run yourself.

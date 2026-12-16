@@ -331,6 +331,8 @@ expect_unusable() {
   check "${label}: a read still answers" '[[ "${status}" == 200 && "${body}" == *"print("* ]]'
   call "${P_PROJECT}" /v1/mime "$(printf '{"path":%s}' "$(jstr "${PROJECT}/src/main.py")")"
   check "${label}: mime and access-for-reading still answer" '[[ "${status}" == 200 ]] && call "${P_PROJECT}" /v1/access "$(printf "{\"path\":%s}" "$(jstr "${PROJECT}/src/main.py")")" && [[ "${status}" == 204 ]]'
+  # What a server that missed it let through goes, so the next leg is judged on its own.
+  rm -f "${PROJECT}/src/blocked.py" "${PROJECT}/ran-here"
 }
 NESTED="which a project folder doesn't support yet: git run on the host in the folder could run code the agent put in it"
 nested() { expect_unusable "(C16) $1" "the project holds another git repository ($2), ${NESTED}"; }
@@ -410,6 +412,11 @@ setting sshcommand "git runs a command from the folder (core.sshcommand = ssh -F
 setting diff-external "git runs a command from the folder (diff.external = tools/diff.sh, local configuration, set in .git/config)" diff.external tools/diff.sh
 setting filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, local configuration, set in .git/config)" filter.x.smudge "node tools/smudge.js"
 setting merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, local configuration, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
+# Hooks set in configuration (git 2.54), the SSH signing key command, the interactive diff filter and trailer commands.
+setting hook-command "git runs a command from the folder (hook.lint.command = tools/lint.sh, local configuration, set in .git/config)" hook.lint.command tools/lint.sh
+setting gpg-ssh-keycommand "git runs a command from the folder (gpg.ssh.defaultkeycommand = sh tools/key.sh, local configuration, set in .git/config)" gpg.ssh.defaultKeyCommand "sh tools/key.sh"
+setting interactive-difffilter "git runs a command from the folder (interactive.difffilter = tools/filter.sh, local configuration, set in .git/config)" interactive.diffFilter tools/filter.sh
+setting trailer-cmd "git runs a command from the folder (trailer.sign.cmd = tools/trailer.sh, local configuration, set in .git/config)" trailer.sign.cmd tools/trailer.sh
 # An alias with "!" is a shell command git runs at the top of the folder: refused whatever it says.
 setting alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh, local configuration, set in .git/config)" alias.t '!cd tools && sh build.sh'
 setting alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline, local configuration, set in .git/config)" alias.lg '!git log --oneline'
@@ -478,6 +485,8 @@ parity pager-names-top refused core.pager 'less p.sh' p.sh
 parity program-at-top accepted core.pager 'p.sh' p.sh
 parity merge-params accepted mergetool.y.cmd '/opt/tools/merge.sh "${LOCAL}" "$REMOTE"'
 parity filter-quote-join refused filter.x.clean 'sh "p"".sh"' p.sh
+parity hook-command refused hook.lint.command tools/lint.sh
+parity gpg-ssh-keycommand refused gpg.ssh.defaultKeyCommand 'sh tools/key.sh'
 
 echo "== (C18) a command already running when another repository appears is stopped =="
 long_start="$(date +%s)"

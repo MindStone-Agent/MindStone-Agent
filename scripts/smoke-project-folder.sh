@@ -549,6 +549,11 @@ setting cfg-sshcommand "git runs a command from the folder (core.sshcommand = ss
 setting cfg-diff-external "git runs a command from the folder (diff.external = tools/diff.sh, local configuration, set in .git/config)" diff.external tools/diff.sh
 setting cfg-filter "git runs a command from the folder (filter.x.smudge = node tools/smudge.js, local configuration, set in .git/config)" filter.x.smudge "node tools/smudge.js"
 setting cfg-merge "git runs a command from the folder (merge.x.driver = tools/merge.sh %O %A %B, local configuration, set in .git/config)" merge.x.driver "tools/merge.sh %O %A %B"
+# Hooks set in configuration (git 2.54), the SSH signing key command, the interactive diff filter and trailer commands.
+setting cfg-hook-command "git runs a command from the folder (hook.lint.command = tools/lint.sh, local configuration, set in .git/config)" hook.lint.command tools/lint.sh
+setting cfg-gpg-ssh-keycommand "git runs a command from the folder (gpg.ssh.defaultkeycommand = sh tools/key.sh, local configuration, set in .git/config)" gpg.ssh.defaultKeyCommand "sh tools/key.sh"
+setting cfg-interactive-difffilter "git runs a command from the folder (interactive.difffilter = tools/filter.sh, local configuration, set in .git/config)" interactive.diffFilter tools/filter.sh
+setting cfg-trailer-cmd "git runs a command from the folder (trailer.sign.cmd = tools/trailer.sh, local configuration, set in .git/config)" trailer.sign.cmd tools/trailer.sh
 # An alias with "!" is a shell command git runs at the top of the folder: refused whatever it says.
 setting cfg-alias-shell "git runs an alias through the shell at the top of the folder (alias.t = !cd tools && sh build.sh, local configuration, set in .git/config)" alias.t '!cd tools && sh build.sh'
 setting cfg-alias-plain "git runs an alias through the shell at the top of the folder (alias.lg = !git log --oneline, local configuration, set in .git/config)" alias.lg '!git log --oneline'
@@ -584,6 +589,9 @@ GLOBAL_AT() { printf 'global configuration, set in %s' "${TMP_DIR}/$1.gitconfig"
 global_setting cfg-global-hookspath-abs "git runs its hooks from the folder (core.hooksPath = ${P}/cfg-global-hookspath-abs/.githooks, $(GLOBAL_AT cfg-global-hookspath-abs))" core.hooksPath "${P}/cfg-global-hookspath-abs/.githooks"
 global_setting cfg-global-fsmonitor-rel "git runs a command from the folder (core.fsmonitor = tools/fsmon.sh, $(GLOBAL_AT cfg-global-fsmonitor-rel))" core.fsmonitor tools/fsmon.sh
 global_setting cfg-global-fsmonitor-abs "git runs a command from the folder (core.fsmonitor = ${P}/cfg-global-fsmonitor-abs/tools/fsmon.sh, $(GLOBAL_AT cfg-global-fsmonitor-abs))" core.fsmonitor "${P}/cfg-global-fsmonitor-abs/tools/fsmon.sh"
+# A hook set in your configuration runs on its own (git status, commit, checkout): refused when it names the folder.
+mkrepo "${P}/cfg-global-hook-command"; global_cfg cfg-global-hook-command hook.lint.command ./tools/lint.sh hook.lint.event pre-commit
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-hook-command.gitconfig" setting_refused cfg-global-hook-command "git runs a command from the folder (hook.lint.command = ./tools/lint.sh, $(GLOBAL_AT cfg-global-hook-command))"
 global_setting cfg-global-pager-unchecked "${SHELLCMD} (core.pager = less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-unchecked))" core.pager 'less $(cat tools/x)'
 # A configuration git can't read (here your own; the repository's own fails the index read before this).
 printf '[core\n' >"${TMP_DIR}/broken.gitconfig"; mkrepo "${P}/cfg-unreadable"

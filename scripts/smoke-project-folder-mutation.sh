@@ -97,8 +97,7 @@ run_smoke() { # run_smoke KIND [ENV=VALUE...]: sets out and mrc (142: stopped at
     stack) smoke=(env PATH="${T}/nodocker:${PATH}" "$@" bash scripts/smoke-docker-stack.sh) ;;
     doctor) smoke=(env "$@" bash scripts/smoke-doctor.sh) ;;
   esac
-  # The watchdog ends with this run, however it ends.
-  ( while kill -0 "$$" 2>/dev/null; do sleep 5; stop_fsmonitors; done ) >/dev/null 2>&1 &
+  ( while :; do sleep 5; stop_fsmonitors; done ) >/dev/null 2>&1 &
   watch=$!
   out="$(perl -e 'alarm shift; exec @ARGV' "${LIMIT}" "${smoke[@]}" </dev/null 2>&1)" || mrc=$?
   kill "${watch}" 2>/dev/null || true
@@ -347,6 +346,12 @@ installer_mutant I112 "(P6) cfg-quote-join: refused" $'| tr -d "\\"\'")"' $'| tr
 # The scope split: yours and the system's read for what git runs on its own (security review of #618, round 4).
 installer_mutant I113 "(P6c) cfg-global-alias-ok" '        case "${key}" in alias.*) [[ -n "${strict}" ]] || continue ;; esac' '        :'
 installer_mutant I114 "(P6) cfg-global-hookspath-abs: refused" '    case "${scope}" in system | global) strict="" ;; *) strict=1 ;; esac' '    case "${scope}" in system | global) continue ;; *) strict=1 ;; esac'
+# Hooks set in configuration, the SSH signing key command, the interactive diff filter and trailer commands (security
+# review of #618, round 4).
+installer_mutant I116 "(P6) cfg-hook-command: refused" 'hook.*.command | gpg.ssh' 'gpg.ssh'
+installer_mutant I117 "(P6) cfg-gpg-ssh-keycommand: refused" 'gpg.ssh.defaultkeycommand | ' ''
+installer_mutant I118 "(P6) cfg-interactive-difffilter: refused" 'interactive.difffilter | ' ''
+installer_mutant I119 "(P6) cfg-trailer-cmd: refused" 'trailer.*.cmd | trailer.*.command | ' ''
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -451,6 +456,12 @@ server_mutant S56 "(C17) worktree-config: a write" '  const answer = await gitRe
 server_mutant S57 "(C17) alias-plain: a write" '        return { why: `git runs an alias through the shell' '        if (false) return { why: `git runs an alias through the shell'
 server_mutant S58 "(C17) shell-list: a write" '      if (shellSyntax(value)) return' '      if (false) return'
 server_mutant S59 "(C17) quote-join: a write" $'.replace(/["\']/g, "").split' $'.replace(/["\']/g, " ").split'
+# Hooks set in configuration, the SSH signing key command, the interactive diff filter and trailer commands (security
+# review of #618, round 4).
+server_mutant S61 "(C17) hook-command: a write" '|hook\..+\.command|' '|'
+server_mutant S62 "(C17) gpg-ssh-keycommand: a write" '|gpg\.ssh\.defaultkeycommand|' '|'
+server_mutant S63 "(C17) interactive-difffilter: a write" '|interactive\.difffilter|' '|'
+server_mutant S64 "(C17) trailer-cmd: a write" '|trailer\..+\.(cmd|command)|' '|'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -474,9 +485,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 173 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 181 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=173
+all=181
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
