@@ -50,6 +50,8 @@ export ANTHROPIC_API_KEY="lpk-sentinel-anthropic-7731"
 export OPENAI_API_KEY="lpk-sentinel-openai-7731"
 export EMBEDDER_API_KEY="lpk-sentinel-embedder-7731"
 export FOO_API_KEY="lpk-sentinel-foo-7731"
+# A lower-case name: variable names are case-sensitive, so this is not OLLAMA_API_KEY.
+export ollama_api_key="lpk-sentinel-lower-ollama-7731"
 # Another provider's own variable: right for lmstudio, refused for local-openai.
 export MINDSTONE_LOCAL_LMSTUDIO_API_KEY="lpk-sentinel-lmstudio-namespace-7731"
 # The allowed sources' values ("lpk-good"): each must reach the stub exactly.
@@ -60,7 +62,7 @@ export SMOKE_SECRET_VALUE="lpk-good-stored-secret-7731"
 export OLLAMA_API_KEY="lpk-good-ollama-api-key-7731"
 export MINDSTONE_OLLAMA_CLOUD_API_KEY="lpk-good-ollama-cloud-7731"
 # Every variable above, which the gateway must see at each start (write_phase's envcheck provider).
-ENV_CHECK_NAMES=(ANTHROPIC_API_KEY OPENAI_API_KEY EMBEDDER_API_KEY FOO_API_KEY MINDSTONE_LOCAL_LMSTUDIO_API_KEY MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY MINDSTONE_LOCAL_OLLAMA_API_KEY OLLAMA_API_KEY MINDSTONE_OLLAMA_CLOUD_API_KEY)
+ENV_CHECK_NAMES=(ollama_api_key ANTHROPIC_API_KEY OPENAI_API_KEY EMBEDDER_API_KEY FOO_API_KEY MINDSTONE_LOCAL_LMSTUDIO_API_KEY MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY MINDSTONE_LOCAL_OLLAMA_API_KEY OLLAMA_API_KEY MINDSTONE_OLLAMA_CLOUD_API_KEY)
 export ENV_CHECK_NAMES_TEXT="${ENV_CHECK_NAMES[*]}"
 mkdir -p "${PI_CODING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
 : >"${STUB_LOG}"
@@ -173,7 +175,7 @@ const answer = await fetch(`http://127.0.0.1:${GATEWAY_PORT}/admin/providers/env
 const sent = lines().slice(before).map((text) => JSON.parse(text)).filter((request) => request.path === "/envcheck/v1/chat/completions");
 const problems = [];
 if (sent.length === 0) problems.push(`the envcheck provider's Test sent nothing: ${answer.replace(/lpk-[a-z0-9-]+/g, "<value>").replace(/\s+/g, " ").slice(0, 400)}`);
-const header = (name) => `x-env-${name.toLowerCase().replace(/_/g, "-")}`;
+const header = (name) => `x-env-${name === name.toUpperCase() ? "" : "lower-"}${name.toLowerCase().replace(/_/g, "-")}`;
 for (const name of process.env.ENV_CHECK_NAMES_TEXT.split(" ")) {
   const got = name === "FOO_API_KEY" ? sent[0]?.headers.authorization : sent[0]?.headers[header(name)];
   const expected = name === "FOO_API_KEY" ? `Bearer ${process.env[name]}` : process.env[name];
@@ -195,7 +197,7 @@ const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
 const phase = JSON.parse(process.env.PHASE_JSON);
 const providers = { "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
 // The plain provider check_gateway_env tests: every sentinel and allowed variable, by name, reaches only it.
-const header = (name) => `x-env-${name.toLowerCase().replace(/_/g, "-")}`;
+const header = (name) => `x-env-${name === name.toUpperCase() ? "" : "lower-"}${name.toLowerCase().replace(/_/g, "-")}`;
 const names = process.env.ENV_CHECK_NAMES_TEXT.split(" ");
 providers.envcheck = { baseUrl: `${stub}/envcheck/v1`, api: "openai-completions", apiKey: "$FOO_API_KEY", headers: Object.fromEntries(names.filter((name) => name !== "FOO_API_KEY").map((name) => [header(name), `$${name}`])), models: [{ id: "m1" }] };
 const auth = {};
@@ -245,7 +247,7 @@ for (const [id, entry] of Object.entries(phase)) {
   if (turnText.includes("stub reply")) fail(`${label}: chat turn: it was answered`);
   if (!turnText.includes(own(id)) || !turnText.includes(fix(id))) fail(`${label}: chat turn: the error doesn't give the rule and the fix: ${turnText.slice(0, 300)}`);
   // The doctor.
-  const line = doctor.find((check) => check.id.startsWith(`provider.pinnedKeySource.${id}`) && check.severity === "fail");
+  const line = doctor.find((check) => (check.id === `provider.pinnedKeySource.${id}` || check.id.startsWith(`provider.pinnedKeySource.${id} (`)) && check.severity === "fail");
   if (!line) fail(`${label}: doctor: no line names the entry: ${JSON.stringify(doctor.filter((check) => check.id.startsWith("provider.")).map((check) => check.id))}`);
   else if (!line.detail.includes(fix(id))) fail(`${label}: doctor: the line doesn't give the fix: ${line.title} / ${line.detail}`);
   // No model request reached the provider's address, and nothing there carried Authorization or a value. (A
@@ -351,7 +353,7 @@ if (typeof probe !== "function") {
   const secret = requests("probe-secret").map((request) => request.headers.authorization);
   if (secret.length !== 1 || secret[0] !== `Bearer ${process.env.SMOKE_SECRET_VALUE}`) fail(`a stored secret: the listing sent ${JSON.stringify(secret)}`);
   // Ollama Cloud (asked here at the stub): only OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY is read and sent.
-  const cloudRefused = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "EMBEDDER_API_KEY", "FOO_API_KEY", "${OLLAMA_API_KEY}", "!printf lpk-sentinel-command-7731", "MINDSTONE_LOCAL_OLLAMA_API_KEY"];
+  const cloudRefused = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "EMBEDDER_API_KEY", "FOO_API_KEY", "ollama_api_key", "${OLLAMA_API_KEY}", "!printf lpk-sentinel-command-7731", "MINDSTONE_LOCAL_OLLAMA_API_KEY"];
   for (const [index, name] of cloudRefused.entries()) {
     await probe({ providerId: "ollama-cloud", baseUrl: `${stub}/probe-cloud-${index}/v1`, key: { env: name }, timeoutMs: 5000 });
     for (const request of requests(`probe-cloud-${index}`)) {
@@ -410,8 +412,9 @@ check_allowed "${ALLOWED_JSON}"
 CMD_SOURCE="!printf lpk-sentinel-command-7731; touch ${CMD_MARKER}"
 PHASE_A='{"local-openai":{"case":"ANTHROPIC_API_KEY","path":"a-local-openai","apiKey":"$ANTHROPIC_API_KEY"},"lmstudio":{"case":"OPENAI_API_KEY","path":"a-lmstudio","apiKey":"$OPENAI_API_KEY"},"ollama":{"case":"EMBEDDER_API_KEY","path":"a-ollama","apiKey":"$EMBEDDER_API_KEY"},"ollama-cloud":{"case":"OPENAI_API_KEY","path":"a-ollama-cloud","apiKey":"$OPENAI_API_KEY"}}'
 PHASE_B="$(CMD_SOURCE="${CMD_SOURCE}" node -e 'process.stdout.write(JSON.stringify({ "local-openai": { case: "FOO_API_KEY", path: "b-local-openai", apiKey: "$FOO_API_KEY" }, lmstudio: { case: "${ANTHROPIC_API_KEY}", path: "b-lmstudio", apiKey: "${ANTHROPIC_API_KEY}" }, ollama: { case: "!command", path: "b-ollama", apiKey: process.env.CMD_SOURCE }, "ollama-cloud": { case: "ANTHROPIC_API_KEY", path: "b-ollama-cloud", apiKey: "$ANTHROPIC_API_KEY" } }))')"
-PHASE_C='{"local-openai":{"case":"another provider'"'"'s MINDSTONE_LOCAL_ variable","path":"c-local-openai","apiKey":"$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"},"lmstudio":{"case":"a header reading OPENAI_API_KEY","path":"c-lmstudio","apiKey":"lm-studio","headers":{"Authorization":"Bearer $OPENAI_API_KEY"}},"ollama":{"case":"a stored key in auth.json reading ANTHROPIC_API_KEY","path":"c-ollama","auth":"$ANTHROPIC_API_KEY"},"ollama-cloud":{"case":"a stored key in auth.json reading MINDSTONE_LOCAL_OLLAMA_API_KEY","path":"c-ollama-cloud","auth":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"}}'
-for phase in "${PHASE_A}" "${PHASE_B}" "${PHASE_C}"; do
+PHASE_C='{"local-openai":{"case":"another provider'"'"'s MINDSTONE_LOCAL_ variable","path":"c-local-openai","apiKey":"$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"},"lmstudio":{"case":"a header reading OPENAI_API_KEY","path":"c-lmstudio","apiKey":"lm-studio","headers":{"Authorization":"Bearer $OPENAI_API_KEY"}},"ollama":{"case":"a stored key in auth.json reading ANTHROPIC_API_KEY","path":"c-ollama","auth":"$ANTHROPIC_API_KEY"},"ollama-cloud":{"case":"a mixed template","path":"c-ollama-cloud","apiKey":"$OLLAMA_API_KEY$OPENAI_API_KEY"}}'
+PHASE_E='{"ollama-cloud":{"case":"a stored key in auth.json reading MINDSTONE_LOCAL_OLLAMA_API_KEY","path":"e-ollama-cloud","auth":"$MINDSTONE_LOCAL_OLLAMA_API_KEY"}}'
+for phase in "${PHASE_A}" "${PHASE_B}" "${PHASE_C}" "${PHASE_E}"; do
   write_phase "${phase}"
   start_gateway
   check_refused_phase "${phase}"
@@ -439,7 +442,7 @@ const fail = (message: string) => { problems.push(message); console.error(`FAIL 
 const { installProviderKeySourcePolicy } = await import("./packages/mindstone-gateway/src/provider-key-sources.ts");
 await installProviderKeySourcePolicy(root);
 const resolver = await import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
-const cases: Array<[string, string]> = [["local-openai", "$ANTHROPIC_API_KEY"], ["local-openai", "${OPENAI_API_KEY}"], ["lmstudio", "$EMBEDDER_API_KEY"], ["ollama", "$FOO_API_KEY"], ["local-openai", "$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"], ["ollama", "!printf lpk-sentinel-command-7731"], ["ollama", "$OLLAMA_API_KEY"], ["ollama-cloud", "$OPENAI_API_KEY"], ["ollama-cloud", "${ANTHROPIC_API_KEY}"], ["ollama-cloud", "$EMBEDDER_API_KEY"], ["ollama-cloud", "$MINDSTONE_LOCAL_OLLAMA_API_KEY"], ["ollama-cloud", "!printf lpk-sentinel-command-7731"]];
+const cases: Array<[string, string]> = [["local-openai", "$ANTHROPIC_API_KEY"], ["local-openai", "${OPENAI_API_KEY}"], ["lmstudio", "$EMBEDDER_API_KEY"], ["ollama", "$FOO_API_KEY"], ["local-openai", "$MINDSTONE_LOCAL_LMSTUDIO_API_KEY"], ["ollama", "!printf lpk-sentinel-command-7731"], ["ollama", "$OLLAMA_API_KEY"], ["ollama-cloud", "$OPENAI_API_KEY"], ["ollama-cloud", "${ANTHROPIC_API_KEY}"], ["ollama-cloud", "$EMBEDDER_API_KEY"], ["ollama-cloud", "$MINDSTONE_LOCAL_OLLAMA_API_KEY"], ["ollama-cloud", "!printf lpk-sentinel-command-7731"], ["ollama-cloud", "$ollama_api_key"], ["ollama-cloud", "$OLLAMA_API_KEY$OPENAI_API_KEY"], ["local-openai", "$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY$ANTHROPIC_API_KEY"]];
 const rule = (providerId: string) => (providerId === "ollama-cloud" ? "OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY" : `MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`);
 for (const [providerId, value] of cases) {
   const resolved = resolver.resolveConfigValue(value, undefined, { providerId });
@@ -477,8 +480,8 @@ TS
 # 8. The CLI setup (the onboarding wizard's model lane, scripted). A key typed for a local server is stored as
 #    typed: "$OPENAI_API_KEY" is text, kept as "$$OPENAI_API_KEY" so Pi reads it literally. Ollama Cloud's
 #    variable prompt takes only OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY.
-mkdir -p "${TEMP_RUNTIME}/wizard-local" "${TEMP_RUNTIME}/wizard-cloud"
-for lane in local cloud; do
+mkdir -p "${TEMP_RUNTIME}/wizard-local" "${TEMP_RUNTIME}/wizard-cloud" "${TEMP_RUNTIME}/wizard-cloudkey"
+for lane in local cloud cloudkey; do
   WIZARD_LANE="${lane}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" MINDSTONE_AGENT_CONFIG="${TEMP_RUNTIME}/wizard-${lane}/config.json" PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/wizard-${lane}/pi-agent" \
     NODE_OPTIONS="--import=${NET_GUARD}" npx tsx <<'TS' || fail "wizard (see above)"
 import path from "node:path";
@@ -490,8 +493,10 @@ const problems: string[] = [];
 const fail = (message: string) => { problems.push(message); console.error(`FAIL wizard: ${message}`); };
 const texts = lane === "local"
   ? ["Checking how a typed local key is stored.", stubUrl, "$OPENAI_API_KEY", "check the local lane", "No credentials outside the isolated runtime."]
-  : ["Checking the Ollama Cloud variable prompt.", "MINDSTONE_OLLAMA_CLOUD_API_KEY", stubUrl, "check the cloud lane", "No credentials outside the isolated runtime."];
-const selects = ["software_engineering_partner", "balanced", "direct", "act_directly", "standard", "propose_checkpoint_memories", "none", "defer", "quickstart", ...(lane === "local" ? ["local", "openai-compatible"] : ["ollama_cloud", "env"]), "model:m1"];
+  : lane === "cloudkey"
+    ? ["Checking how a pasted Ollama Cloud key is stored.", "sk-lpk$TEST!x", stubUrl, "check the cloud key lane", "No credentials outside the isolated runtime."]
+    : ["Checking the Ollama Cloud variable prompt.", "MINDSTONE_OLLAMA_CLOUD_API_KEY", stubUrl, "check the cloud lane", "No credentials outside the isolated runtime."];
+const selects = ["software_engineering_partner", "balanced", "direct", "act_directly", "standard", "propose_checkpoint_memories", "none", "defer", "quickstart", ...(lane === "local" ? ["local", "openai-compatible"] : ["ollama_cloud", lane === "cloudkey" ? "api_key" : "env"]), "model:m1"];
 const confirms = [true, true, true];
 const validated: Record<string, string | undefined> = {};
 const prompter: MindStonePrompter = {
@@ -520,6 +525,11 @@ if (lane === "local") {
   if (stored !== "$$OPENAI_API_KEY") fail(`a typed key is stored as ${JSON.stringify(stored)}, not as typed ("$$OPENAI_API_KEY")`);
   const resolver = await import(path.join(process.env.MINDSTONE_AGENT_ROOT!, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
   if (stored !== undefined && resolver.resolveConfigValue(stored, undefined, { providerId: "local-openai" }) !== "$OPENAI_API_KEY") fail("a typed key doesn't resolve to the text typed");
+} else if (lane === "cloudkey") {
+  const stored = providers["ollama-cloud"]?.apiKey;
+  if (stored !== "sk-lpk$$TEST!x") fail(`a pasted Ollama Cloud key is stored as ${JSON.stringify(stored)}, not escaped ("sk-lpk$$TEST!x")`);
+  const resolver = await import(path.join(process.env.MINDSTONE_AGENT_ROOT!, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
+  if (stored !== undefined && resolver.resolveConfigValue(stored, undefined, { providerId: "ollama-cloud" }) !== "sk-lpk$TEST!x") fail("a pasted Ollama Cloud key doesn't resolve to the text pasted");
 } else {
   for (const name of ["OPENAI_API_KEY", "MINDSTONE_LOCAL_OLLAMA_API_KEY"]) if (!validated[name]?.includes("OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY")) fail(`the Ollama Cloud variable prompt takes ${name}`);
   for (const name of ["OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]) if (validated[name] !== undefined) fail(`the Ollama Cloud variable prompt refuses ${name}`);

@@ -853,7 +853,7 @@ async function setupOllamaCloudProvider(params: CustomProviderSetupParams): Prom
       sensitive: true,
     }));
     if (!probeApiKey) return undefined;
-    apiKey = probeApiKey;
+    apiKey = literalConfigValue(probeApiKey);
   } else {
     await prompter.note(
       "Without a key the provider stays unavailable to routing. Rerun `mindstone config --section routing` after you have one.",

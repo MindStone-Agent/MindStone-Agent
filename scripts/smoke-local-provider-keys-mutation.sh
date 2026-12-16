@@ -22,6 +22,10 @@
 #   E1 the smoke no longer writes its sentinels to env.local (the gateway would never see the hosted keys)
 #   W1 the CLI setup stores a typed local key as a template, not as typed
 #   W2 the CLI's Ollama Cloud variable prompt takes any variable
+#   W3 the CLI setup stores a pasted Ollama Cloud key as typed (a template), not as text
+#   R2 the request path compares a variable's name without regard to case
+#   R4 the Test and turn pre-check (and the doctor) read only the first variable of a template
+#   R7 the model listing compares a variable's name without regard to case
 # MUTANT_ONLY="L1 L4" runs just those (exact ids; an id that matches no mutant is an error), and
 # SKIP_UNMUTATED=1 skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -34,12 +38,13 @@ export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 GATEWAY_POLICY="packages/mindstone-gateway/src/provider-key-sources.ts"
 CORE_PROBE="packages/mindstone-core/src/provider/local-models.ts"
+CORE_KEY_SOURCES="packages/mindstone-core/src/provider/key-sources.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 WIZARD="packages/mindstone-core/src/wizard/config.ts"
 SMOKE="scripts/smoke-local-provider-keys.sh"
 PI_COMPOSER="vendor/pi/packages/coding-agent/dist/core/provider-composer.js"
 PI_AUTH="vendor/pi/packages/coding-agent/dist/core/auth-storage.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${DOCTOR}" "${WIZARD}" "${SMOKE}" "${PI_COMPOSER}" "${PI_AUTH}")
+FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${DOCTOR}" "${WIZARD}" "${CORE_KEY_SOURCES}" "${SMOKE}" "${PI_COMPOSER}" "${PI_AUTH}")
 
 if [[ ! -f "${PI_COMPOSER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -81,7 +86,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-local-provider-keys.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="L1 L2 L3 L4 L5 L6 L7 L8 O1 O2 O3 O4 O5 E1 W1 W2"
+ALL_IDS="L1 L2 L3 L4 L5 L6 L7 L8 O1 O2 O3 O4 O5 E1 W1 W2 W3 R2 R4 R7"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -164,6 +169,18 @@ run_mutant W1 "FAIL wizard: a typed key is stored as" wizard
 
 mutate "${WIZARD}" "(OLLAMA_CLOUD_KEY_ENV_NAMES.includes(name) ? undefined" "(name.length > 0 ? undefined"
 run_mutant W2 "FAIL wizard: the Ollama Cloud variable prompt takes OPENAI_API_KEY" wizard
+
+mutate "${WIZARD}" "    apiKey = literalConfigValue(probeApiKey);" "    apiKey = probeApiKey;"
+run_mutant W3 "FAIL wizard: a pasted Ollama Cloud key is stored as" wizard
+
+mutate "${CORE_KEY_SOURCES}" '  return source.kind === "bang" || !allowed.includes(source.name);' '  return source.kind === "bang" || !allowed.includes(source.name.toUpperCase());'
+run_mutant R2 'FAIL sink: ollama-cloud \$ollama_api_key: the resolver resolved it'
+
+mutate "${CORE_KEY_SOURCES}" "  const name = configValueEnvNames(value).find((entry) => !allowed.includes(entry));" "  const name = configValueEnvNames(value).slice(0, 1).find((entry) => !allowed.includes(entry));"
+run_mutant R4 "FAIL \[a mixed template\] ollama-cloud: doctor: no line names the entry"
+
+mutate "${CORE_PROBE}" "  if (allowed && !allowed.includes(key.env)) return" "  if (allowed && !allowed.includes(key.env.toUpperCase())) return"
+run_mutant R7 "FAIL probe: ollama-cloud ollama_api_key: the listing sent"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Local provider keys mutation check passed: ${killed} of ${TOTAL} mutants killed =="
