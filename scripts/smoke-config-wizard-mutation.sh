@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Mutation check for smoke:config-wizard: each mutant drops the literal escaping on one pasted
+# secret step (or adds it to an environment-variable reference), and the smoke must fail on it
+# with the named assertion. A mutant that doesn't build is an error here, never a kill. Run it
+# alone: it rewrites source files for a moment and puts every one back (checked by checksum) when
+# it ends, however it ends.
+#   M1  local model provider stores a pasted key unescaped
+#   M2  Ollama Cloud stores a pasted key unescaped
+#   M3  provider auth stores a pasted key unescaped in auth.json
+#   M4  Ollama Cloud escapes its environment-variable reference
+#   M5  provider auth escapes its environment-variable reference
+#   M6  the stored-key auth summary reads an escaped literal as an environment reference
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-config-wizard-mutation.XXXXXX")"
+
+WIZARD="packages/mindstone-core/src/wizard/config.ts"
+LOCAL_MODELS="packages/mindstone-core/src/provider/local-models.ts"
+PROVIDER_AUTH="packages/mindstone-cli/src/provider-auth.ts"
+FILES=("${WIZARD}" "${LOCAL_MODELS}" "${PROVIDER_AUTH}")
+
+for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
+checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
+BEFORE="$(checksums)"
+# Every build is forced: a restored file keeps no older timestamp an incremental build could skip.
+build() { npx tsc -b --force packages/mindstone-core packages/mindstone-gateway packages/mindstone-pi-adapter packages/mindstone-cli; }
+built_sum() { find packages/*/dist -name '*.js' -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256; }
+restore() {
+  for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
+  if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
+}
+cleanup() {
+  restore
+  build >/dev/null
+  if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+
+# Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
+mutate() {
+  FILE="$1" OLD="$2" NEW="$3" python3 - <<'PY'
+import os, sys
+path, old, new = os.environ["FILE"], os.environ["OLD"], os.environ["NEW"]
+text = open(path).read()
+count = text.count(old)
+if count != 1:
+    sys.exit(f"mutation anchor found {count} times in {path}: {old!r}")
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
+echo "== config wizard pasted secret mutation check =="
+build >/dev/null
+CLEAN_BUILT="$(built_sum)"
+echo "-- unmutated: the smoke passes"
+SKIP_BUILD=1 ./scripts/smoke-config-wizard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+
+killed=0
+run_mutant() {
+  local id="$1" expected="$2"
+  # The mutant must build (TypeScript type-checks and emits): a broken file is not a kill.
+  build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
+  # The mutant reached the built files the smoke runs, and only it: the previous mutant is gone.
+  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  local out status=0
+  out="$(SKIP_BUILD=1 ./scripts/smoke-config-wizard.sh 2>&1)" || status=$?
+  if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
+  if ! grep -Eq "^FAIL ${expected}:" <<<"${out}"; then
+    echo "SURVIVED ${id}: the smoke failed, but not with the expected assertion ${expected}" >&2
+    grep -E "^FAIL" <<<"${out}" | head -20 >&2
+    exit 1
+  fi
+  echo "killed ${id} by ${expected} (all failures: $(grep -E "^FAIL" <<<"${out}" | cut -d: -f1 | sed 's/^FAIL //' | tr '\n' ' '))"
+  killed=$((killed + 1))
+  restore
+  build >/dev/null
+  [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
+}
+
+mutate "${WIZARD}" '    apiKey: typedKey === undefined ? undefined : literalConfigValue(typedKey),
+    probeApiKey: typedKey,' '    apiKey: typedKey,
+    probeApiKey: typedKey,'
+run_mutant M1 "wizard\.local\.pastedKeyLiteral"
+
+mutate "${WIZARD}" '    probeApiKey = typedKey;
+    apiKey = literalConfigValue(typedKey);' '    probeApiKey = typedKey;
+    apiKey = typedKey;'
+run_mutant M2 "wizard\.ollamaCloud\.pastedKeyLiteral"
+
+mutate "${PROVIDER_AUTH}" '    : { type: "api_key", key: literalConfigValue(request.apiKey) };' '    : { type: "api_key", key: request.apiKey };'
+run_mutant M3 "wizard\.auth\.pastedKeyLiteral"
+
+mutate "${WIZARD}" '    apiKey = `$${envVar}`;' '    apiKey = literalConfigValue(`$${envVar}`);'
+run_mutant M4 "wizard\.ollamaCloud\.envReferenceUnchanged"
+
+mutate "${PROVIDER_AUTH}" '    ? { type: "api_key", key: `$${request.envVar}` }' '    ? { type: "api_key", key: literalConfigValue(`$${request.envVar}`) }'
+run_mutant M5 "wizard\.auth\.envReferenceUnchanged"
+
+mutate "${LOCAL_MODELS}" '  const envVars = configValueEnvNames(apiKey);
+  if (envVars.length) return `env: ${envVars.join(", ")}`;' '  const envVars = apiKey.match(/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/g)?.map((entry) => entry.replace(/[${}]/g, ""));
+  if (envVars?.length) return `env: ${envVars.join(", ")}`;'
+run_mutant M6 "wizard\.local\.authSummaryLiteral"
+
+echo "all ${killed} mutants killed"

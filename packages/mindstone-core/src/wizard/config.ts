@@ -30,6 +30,7 @@ import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/inde
 import { subscriptionSignInOffered } from "../provider/subscription-sign-in.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  literalConfigValue,
   readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
@@ -668,7 +669,7 @@ type CustomProviderSetupParams = {
 async function finishCustomProviderRegistration(params: CustomProviderSetupParams & {
   preset: LocalProviderPreset;
   baseUrl: string;
-  /** Value written to models.json (may be a "$ENV_VAR" reference). */
+  /** Value written to models.json: an escaped literal key or a "$ENV_VAR" reference. */
   apiKey?: string;
   /** Resolved key used only for the live endpoint probe. */
   probeApiKey?: string;
@@ -777,7 +778,7 @@ async function setupLocalModelProvider(params: CustomProviderSetupParams): Promi
     message: "Model server base URL (OpenAI-compatible)",
     initialValue: preset.baseUrl,
   })) ?? preset.baseUrl;
-  const apiKey = trimOrUndefined(await prompter.text({
+  const typedKey = trimOrUndefined(await prompter.text({
     message: "API key (most local servers ignore this; keep the default unless yours requires one)",
     initialValue: preset.placeholderApiKey,
   })) ?? preset.placeholderApiKey;
@@ -786,8 +787,10 @@ async function setupLocalModelProvider(params: CustomProviderSetupParams): Promi
     ...params,
     preset,
     baseUrl,
-    apiKey,
-    probeApiKey: apiKey,
+    // Pi reads models.json apiKey as a template (a leading "!" runs a command, "$VAR" reads the environment):
+    // a pasted key is stored escaped, so it is used exactly as typed.
+    apiKey: typedKey === undefined ? undefined : literalConfigValue(typedKey),
+    probeApiKey: typedKey,
     manualModelHint: "model id as served, e.g. llama3.1:8b",
   });
 }
@@ -834,13 +837,16 @@ async function setupOllamaCloudProvider(params: CustomProviderSetupParams): Prom
       );
     }
   } else if (keyChoice === "api_key") {
-    probeApiKey = trimOrUndefined(await prompter.text({
+    const typedKey = trimOrUndefined(await prompter.text({
       message: "Ollama Cloud API key",
       placeholder: "paste API key",
       sensitive: true,
     }));
-    if (!probeApiKey) return undefined;
-    apiKey = probeApiKey;
+    if (!typedKey) return undefined;
+    // Pi reads models.json apiKey as a template (a leading "!" runs a command, "$VAR" reads the environment):
+    // a pasted key is stored escaped, so it is used exactly as typed.
+    probeApiKey = typedKey;
+    apiKey = literalConfigValue(typedKey);
   } else {
     await prompter.note(
       "Without a key the provider stays unavailable to routing. Rerun `mindstone config --section routing` after you have one.",

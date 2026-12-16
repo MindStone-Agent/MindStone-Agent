@@ -18,6 +18,12 @@ mode 0600) and routes through the normal `pi-session` path — there is no separ
 `models.json` or an entry in the isolated `auth.json`; keyless local servers get a
 placeholder key (for example `ollama`), which local servers ignore.
 
+A key pasted in a CLI setup step (local model, Ollama Cloud, or provider auth) is
+stored escaped in `models.json` or `auth.json`, so Pi reads it as literal text: a
+leading `!` does not run as a command, and `$NAME`, `${NAME}` and `$$` are not
+expanded or folded. Choosing an environment variable still stores a plain `$NAME`
+reference.
+
 ### Provider key and header values
 
 The gateway refuses certain provider key and header values in `models.json` and `auth.json` as key
@@ -42,7 +48,8 @@ The wizard:
 1. asks which server you run — Ollama (`http://localhost:11434/v1`), LM Studio
    (`http://localhost:1234/v1`), or any OpenAI-compatible base URL;
 2. probes `GET <baseUrl>/models` and lists the models actually installed;
-3. registers the provider + models in the isolated `models.json`;
+3. registers the provider + models in the isolated `models.json` (a typed API key
+   is stored escaped, so Pi uses it as typed);
 4. sets `routing.mode = "pi-session"` with your selected model as default.
 
 If the endpoint is down, you can still register it with a manually entered model id —
@@ -59,7 +66,7 @@ config-wizard provider list. You need an ollama.com account and an API key from
 The wizard:
 
 1. stores the key as either an env-var reference (default `$OLLAMA_API_KEY`, recommended)
-   or a literal value in the isolated `models.json` (0600);
+   or a literal value in the isolated `models.json` (0600), escaped so Pi uses it as typed;
 2. probes `https://ollama.com/v1/models` (this endpoint lists models even without a key;
    chat calls require one);
 3. registers the provider and sets the selected cloud model as routing default.

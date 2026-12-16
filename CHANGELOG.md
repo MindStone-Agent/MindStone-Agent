@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **API keys pasted in CLI setup are stored literally.** The local model provider, Ollama Cloud and provider auth setup steps escape a pasted key before writing it to the isolated `models.json` or `auth.json`, so Pi resolves it to exactly the pasted text: a leading `!` does not run as a command, and `$NAME`, `${NAME}` or `$$` is not expanded or folded. Environment-variable choices still store a `$NAME` reference unchanged. The status and doctor auth summary reads an escaped stored key as a literal, not an environment reference, and never names part of the key as a variable. `npm run smoke:config-wizard` covers each pasted-key step with a key holding `!`, `$` and `$$`, checks that the stored-key summary stays literal, and `npm run smoke:config-wizard-mutation` checks that dropping the escaping on any step, escaping an environment reference, or misreading an escaped key as an environment reference fails a named assertion.
+
 ## [0.3.12-beta] - 2026-12-15
 
 Tested with **MindStone Console 0.2.9-beta**.
