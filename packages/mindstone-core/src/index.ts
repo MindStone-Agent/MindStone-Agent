@@ -20,6 +20,7 @@ export * from "./wizard/config.js";
 export * from "./routing/session.js";
 export * from "./routing/run.js";
 export * from "./routing/setup-incomplete.js";
+export * from "./routing/provider-quota.js";
 export * from "./runner/index.js";
 export * from "./chat/index.js";
 export * from "./security/policy.js";
