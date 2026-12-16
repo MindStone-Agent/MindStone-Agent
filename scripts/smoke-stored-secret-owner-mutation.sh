@@ -40,6 +40,13 @@
 #   K1 a provider's answer in an error is shown past its old bound
 #   A1 a refused provider is listed as available
 #   V1 a Vertex service account copy is no longer matched by value
+#   CR a connector reads a credential file that is another owner's stored secret (resolveConnectorCredential)
+#   CI a link to a stored secret from outside the secrets folder is no longer that secret
+#   CS Synapse reads a token file that is another owner's stored secret
+#   CA Synapse reads its token without checking the address it was entered for
+#   CB Synapse's start no longer binds its token to its address
+#   CU the upgrade step no longer adopts a connector's token with no owner
+#   CD the doctor no longer names a connector's credential file it doesn't read
 # MUTANT_ONLY="S1 S4" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -56,9 +63,11 @@ CORE_PROBE="packages/mindstone-core/src/provider/local-models.ts"
 CORE_OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 EMBEDDING="packages/mindstone-core/src/memory/embedding.ts"
+CREDENTIALS="packages/mindstone-core/src/channels/credentials.ts"
+SYNAPSE="packages/mindstone-gateway/src/connectors/synapse.ts"
 SMOKE="scripts/smoke-stored-secret-owner.sh"
 PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${SMOKE}" "${PI_RESOLVER}")
+FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -100,7 +109,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -252,5 +261,19 @@ run_mutant A1 "\[auth.json env copy of a connector token\] enterprise-bedrock: s
 mutate "${CORE_OWNERS}" '    if (serviceAccount && serviceAccount !== value) names.set(' '    if (serviceAccount && serviceAccount === value) names.set('
 run_mutant V1 "\[a Vertex service account key copy\] enterprise-vertex: doctor: no line names the entry"
 
+mutate "${CREDENTIALS}" '    if (refusal) return { present: false, error: refusal };' '    if (refusal && path === "-") return { present: false, error: refusal };'
+run_mutant CR "connectors: Telegram on provider-openai.key: the stub got"
+mutate "${CORE_OWNERS}" '      if (entry.dev === target.dev && entry.ino === target.ino) names.push(name);' '      if (join(dir, name) === path) names.push(name);'
+run_mutant CI "connectors: Telegram through a link to provider-openai.key: the stub got"
+mutate "${SYNAPSE}" '  if (refusal) return { ok: false, error: refusal };' '  if (refusal && tokenFile === "-") return { ok: false, error: refusal };'
+run_mutant CS "connectors: Synapse (at another address|on mcp-docs.token): the stub got"
+mutate "${SYNAPSE}" 'baseUrl === undefined ? {} : { address: baseUrl }' '{}'
+run_mutant CA "connectors: Synapse at another address: the stub got"
+mutate "${GATEWAY_INDEX}" '    for (const name of names) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");' '    for (const name of names.filter(() => false)) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");'
+run_mutant CB "connectors: Synapse's token entered again was not sent to its new address"
+mutate "${CORE_OWNERS}" '        if (owner === undefined && !bound.some((entry) => entry.name === name)) {' '        if (owner === undefined && name === "-" && !bound.some((entry) => entry.name === name)) {'
+run_mutant CU "adoption: synapse.token wasn't adopted by connector synapse"
+mutate "${DOCTOR}" '        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.' '        if (refusal && connectorId === "-") check(checks, "fail", lineId(`connector.secretOwner.'
+run_mutant CD "doctor: no connector.secretOwner.telegram.tokenFile line"
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

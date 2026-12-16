@@ -123,11 +123,14 @@ export SECRETS_JSON='{
   "ollama-cloud.key": "sso-value-own-ollama-cloud-2207",
   "enterprise-bedrock.bearerTokenSecret": "sso-value-own-bedrock-2208",
   "enterprise-azure.serviceAccountSecret": "{\"type\":\"service_account\",\"project_id\":\"sso-project\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nsso-value-sa-key-2209\\n-----END PRIVATE KEY-----\\n\",\"client_email\":\"sso@sso-project.iam.gserviceaccount.com\"}",
-  "unreadable.secret": "sso-value-unreadable-3301"
+  "unreadable.secret": "sso-value-unreadable-3301",
+  "synapse.token": "sso-value-synapse-host-4401",
+  "synapse.secret": "sso-value-synapse-own-4402"
 }'
 # Stored through the API, with the owner given: none for foo.secret; rec.secret to MCP server docs; own.secret to lmstudio.
 # old.secret and ollama.key are written straight into the folder with no record, as secrets stored before the rule.
 # unreadable.secret is written only in section 7.
+# synapse.token (written by the host, no record) and synapse.secret (stored with its owner) are written only in section 12.
 
 # Helpers for every check block: the admin and service calls (each answer written to RESPONSES_LOG), the stub's
 # requests by address, the stored values, and core's own texts for the expected fixes.
@@ -238,7 +241,7 @@ import fs from "node:fs";
 const { call, secrets, fail, done } = await import(process.env.LIB);
 await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" });
 const owners = { "rec.secret": "mcp:docs", "own.secret": "provider:lmstudio" };
-const direct = new Set(["old.secret", "ollama.key", "unreadable.secret"]);
+const direct = new Set(["old.secret", "ollama.key", "unreadable.secret", "synapse.token", "synapse.secret"]);
 for (const [name, value] of Object.entries(secrets)) {
   if (direct.has(name)) continue;
   const answer = await call("POST", `/admin/secrets/${name}`, { value, ...(owners[name] ? { owner: owners[name] } : {}) });
@@ -840,6 +843,131 @@ for (const id of ["local-openai", "ollama-cloud"]) {
 done("a refusal with the longest names ends with its whole fix, at the Test and in a chat turn");
 JS
 
+# 12. Connectors. A connector reads a credential file that is a stored secret only when it owns it (its own name, or
+#     a secret with no owner that its settings named when the rule arrived, adopted then), whatever path or link
+#     names the file. Synapse, the one connector whose address isn't pinned, reads its token only at the address it
+#     was entered for. Connector settings are set on the gateway host, so they are written straight into the config.
+export MINDSTONE_CONNECTOR_ALLOW_STUB=1
+write_connectors() {
+  CONNECTORS_JSON="$1" node --input-type=module <<'JS'
+import fs from "node:fs";
+const file = `${process.env.MINDSTONE_AGENT_DATA_DIR}/config.json`;
+const config = JSON.parse(fs.readFileSync(file, "utf8"));
+const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
+const other = `http://localhost:${process.env.STUB_PORT}`;
+const given = JSON.parse(process.env.CONNECTORS_JSON.replaceAll("@STUB@", stub).replaceAll("@OTHER@", other).replaceAll("@WORK@", `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/work`));
+const channels = { ...(config.channels ?? {}) };
+for (const [id, section] of Object.entries(given)) channels[id] = { enabled: true, allowedSenders: ["*"], ...section };
+config.channels = channels;
+fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
+JS
+}
+# Synapse's token, written by the host into the secrets folder (no record: a secret with no owner), and a link to
+# the hosted key from outside the folder.
+SYNAPSE_VALUE="$(node -e 'process.stdout.write(JSON.parse(process.env.SECRETS_JSON)["synapse.token"])')"
+printf '%s' "${SYNAPSE_VALUE}" >"${SECRETS_DIR}/synapse.token"
+chmod 600 "${SECRETS_DIR}/synapse.token"
+ln -sf "${SECRETS_DIR}/provider-openai.key" "${TEMP_RUNTIME}/work/linked-token"
+SYN='"handle": "assistant", "channels": ["general"], "tokenFile": "secrets/synapse.token"'
+
+# 12a. When the rule arrives: Synapse's token (no owner, named by its settings) is adopted and bound to its baseUrl,
+#      and sent there; Telegram's own token is sent.
+stop_gateway
+node -e 'require("fs").rmSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-bindings-migrated`, { force: true })'
+write_connectors '{"telegram": {"tokenFile": "secrets/telegram-bot.token", "apiBaseUrl": "@STUB@/tg-own"}, "synapse": {"baseUrl": "@STUB@/syn-a", '"${SYN}"'}}'
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: adoption and own tokens (see above)"
+import fs from "node:fs";
+const { at, call, secrets, fail, done, RULE } = await import(process.env.LIB);
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+if (!(await waitFor(() => at("tg-own").some((r) => r.path.includes(secrets["telegram-bot.token"]))))) fail("connectors: Telegram's own token (telegram-bot.token) was not sent to its address");
+if (!(await waitFor(() => at("syn-a").some((r) => String(r.headers.authorization ?? "").includes(secrets["synapse.token"]))))) fail("connectors: Synapse's adopted token was not sent to its address");
+const records = JSON.parse(fs.readFileSync(`${dataDir}/admin/secret-owners.json`, "utf8")).owners;
+if (records["synapse.token"]?.owner !== "connector:synapse" || !records["synapse.token"]?.adoptedAt) fail(`adoption: synapse.token wasn't adopted by connector synapse: ${JSON.stringify(records["synapse.token"])}`);
+if (records["synapse.token"]?.address !== `http://127.0.0.1:${process.env.STUB_PORT}`) fail(`adoption: synapse.token wasn't bound to Synapse's address: ${records["synapse.token"]?.address}`);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+if (!doctor.some((check) => check.id === "secrets.adoptedAtUpgrade.synapse.token")) fail("adoption: the doctor doesn't name synapse.token as adopted");
+if (doctor.some((check) => String(check.id).startsWith("connector.secretOwner."))) fail(`connectors: the doctor refuses a connector's own token: ${doctor.filter((c) => String(c.id).startsWith("connector.secretOwner.")).map((c) => c.id)}`);
+done("a connector's own token is sent; a token with no owner that the settings named when the rule arrived is adopted, bound to Synapse's address and named by the doctor");
+JS
+
+# 12b. Refused: Telegram (its address pinned) on the hosted key, and through a link to it; Synapse pointed at another
+#      address than its token was entered for. Nothing reaches either address; the doctor names each.
+stop_gateway
+write_connectors '{"telegram": {"tokenFile": "secrets/provider-openai.key", "apiBaseUrl": "@STUB@/tg-other"}, "synapse": {"baseUrl": "@OTHER@/syn-b", '"${SYN}"'}}'
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: another owner's secret and another address (see above)"
+import fs from "node:fs";
+const { at, call, secrets, fail, done, RULE, unescape } = await import(process.env.LIB);
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+const status = (id) => { try { return fs.readFileSync(`${dataDir}/connectors/${id}/status.json`, "utf8"); } catch { return ""; } };
+const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+await waitFor(() => unescape(status("telegram")).includes(RULE) && unescape(status("synapse")).includes(RULE));
+await new Promise((r) => setTimeout(r, 1500));
+if (at("tg-other").length) fail(`connectors: Telegram on provider-openai.key: the stub got ${at("tg-other").length} request(s)${at("tg-other").some((r) => r.path.includes(secrets["provider-openai.key"])) ? ", with the hosted key" : ""}`);
+if (!unescape(status("telegram")).includes("belongs to provider openai")) fail(`connectors: Telegram's status doesn't say whose secret it named: ${status("telegram").slice(0, 300)}`);
+const synB = at("syn-b");
+if (synB.length) fail(`connectors: Synapse at another address: the stub got ${synB.length} request(s)${synB.some((r) => String(r.headers.authorization ?? "").includes(secrets["synapse.token"])) ? ", with its token" : ""}`);
+if (!unescape(status("synapse")).includes("was entered for")) fail(`connectors: Synapse's status doesn't say its token was entered for another address: ${status("synapse").slice(0, 300)}`);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const line = (id) => doctor.find((check) => check.id === id && check.severity === "fail");
+const tg = line("connector.secretOwner.telegram.tokenFile");
+if (!tg || !tg.detail.includes(RULE) || !tg.detail.includes("Fix: enter the token again in the Console's setup (Connectors step, Telegram)")) fail(`doctor: no connector.secretOwner.telegram.tokenFile line with the rule and the fix: ${tg ? tg.detail.slice(0, 300) : "(none)"}`);
+const syn = line("connector.secretOwner.synapse.tokenFile");
+if (!syn || !syn.detail.includes("was entered for") || !syn.detail.includes('"owner": "connector:synapse"')) fail(`doctor: no connector.secretOwner.synapse.tokenFile line for another address with the fix: ${syn ? syn.detail.slice(0, 300) : "(none)"}`);
+done("a connector's file holding another owner's secret is not read (Telegram, its address pinned), and Synapse's token is not sent to another address; the status and the doctor say why");
+JS
+
+# 12c. Refused: Telegram through a link to the hosted key from outside the secrets folder; Synapse at its own
+#      address on an MCP server's token. (Each names a different file, so neither is refused as another connector's.)
+stop_gateway
+write_connectors '{"telegram": {"tokenFile": "@WORK@/linked-token", "apiBaseUrl": "@STUB@/tg-link"}, "synapse": {"baseUrl": "@STUB@/syn-c", "handle": "assistant", "channels": ["general"], "tokenFile": "secrets/mcp-docs.token"}}'
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: a link and Synapse on another owner's secret (see above)"
+import fs from "node:fs";
+const { at, call, secrets, fail, done, RULE, unescape } = await import(process.env.LIB);
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+const status = (id) => { try { return fs.readFileSync(`${dataDir}/connectors/${id}/status.json`, "utf8"); } catch { return ""; } };
+const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+await waitFor(() => unescape(status("telegram")).includes(RULE) && unescape(status("synapse")).includes(RULE));
+await new Promise((r) => setTimeout(r, 1500));
+if (at("tg-link").length) fail(`connectors: Telegram through a link to provider-openai.key: the stub got ${at("tg-link").length} request(s)`);
+if (at("syn-c").length) fail(`connectors: Synapse on mcp-docs.token: the stub got ${at("syn-c").length} request(s)${at("syn-c").some((r) => String(r.headers.authorization ?? "").includes(secrets["mcp-docs.token"])) ? ", with the MCP token" : ""}`);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const syn = doctor.find((check) => check.id === "connector.secretOwner.synapse.tokenFile" && check.severity === "fail");
+if (!syn || !syn.detail.includes("belongs to MCP server docs")) fail(`doctor: no connector.secretOwner.synapse.tokenFile line naming the MCP token's owner: ${syn ? syn.detail.slice(0, 300) : "(none)"}`);
+const tg = doctor.find((check) => check.id === "connector.secretOwner.telegram.tokenFile" && check.severity === "fail");
+if (!tg || !tg.detail.includes("belongs to provider openai")) fail(`doctor: no connector.secretOwner.telegram.tokenFile line for the link to the hosted key: ${tg ? tg.detail.slice(0, 300) : "(none)"}`);
+done("a link from outside the secrets folder to another owner's secret is that secret; Synapse doesn't read another owner's secret either");
+JS
+
+# 12d. The fix: Synapse's token stored again with its owner (which clears the address) is bound at its next start to
+#      the address it is sent to then, and sent there.
+stop_gateway
+write_connectors '{"telegram": {"tokenFile": "secrets/telegram-bot.token", "apiBaseUrl": "@STUB@/tg-own"}, "synapse": {"baseUrl": "@OTHER@/syn-d", "handle": "assistant", "channels": ["general"], "tokenFile": "secrets/synapse.secret"}}'
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: a token entered again (see above)"
+import fs from "node:fs";
+const { call, secrets, fail, done } = await import(process.env.LIB);
+const stored = await call("POST", "/admin/secrets/synapse.secret", { value: secrets["synapse.secret"], owner: "connector:synapse" });
+if (stored.status !== 200) fail(`connectors: storing synapse.secret for connector synapse was refused: ${stored.status} ${stored.text.slice(0, 200)}`);
+done("Synapse's token is stored again with its owner");
+JS
+stop_gateway
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: a token entered again (see above)"
+import fs from "node:fs";
+const { at, secrets, fail, done } = await import(process.env.LIB);
+const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+if (!(await waitFor(() => at("syn-d").some((r) => String(r.headers.authorization ?? "").includes(secrets["synapse.secret"]))))) fail("connectors: Synapse's token entered again was not sent to its new address");
+const records = JSON.parse(fs.readFileSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`, "utf8")).owners;
+if (records["synapse.secret"]?.address !== `http://localhost:${process.env.STUB_PORT}`) fail(`connectors: synapse.secret wasn't bound to Synapse's address at its start: ${records["synapse.secret"]?.address}`);
+done("Synapse's token entered again with its owner is bound to its address at its next start and sent there");
+JS
+stop_gateway
+write_connectors '{"telegram": {"enabled": false}, "synapse": {"enabled": false}}'
+
 # 9. No stored value in any output the smoke can see: every answer the checks got, the gateway log, the audit log
 #    and the doctor's answer (fetched once more here, with every refused entry in place).
 write_providers "${PHASE_A}"
@@ -851,6 +979,7 @@ import fs from "node:fs";
 const { secrets, fail, done } = await import(process.env.LIB);
 const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const channels = { "answers": process.env.RESPONSES_LOG, "gateway log": `${runtime}/gateway.log`, "audit log": `${runtime}/mindstone/admin/audit.jsonl`, "doctor answer": `${runtime}/doctor.json` };
+for (const id of ["telegram", "synapse"]) channels[`${id} connector status`] = `${runtime}/mindstone/connectors/${id}/status.json`;
 let bytes = 0;
 for (const [channel, file] of Object.entries(channels)) {
   const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
@@ -858,7 +987,7 @@ for (const [channel, file] of Object.entries(channels)) {
   bytes += text.length;
   for (const [name, value] of Object.entries(secrets)) if (text.includes(value)) fail(`no value: the ${channel} holds the value of ${name}`);
 }
-done(`no stored value in the answers, the gateway log, the audit log or the doctor's answer (${bytes} bytes read, ${Object.keys(secrets).length} values)`);
+done(`no stored value in the answers, the gateway log, the audit log, the doctor's answer or the connector statuses (${bytes} bytes read, ${Object.keys(secrets).length} values)`);
 JS
 
 if [[ -s "${GUARD_LOG}" ]]; then fail "the network guard refused: $(sort -u "${GUARD_LOG}" | tr '\n' ' ')"; fi
