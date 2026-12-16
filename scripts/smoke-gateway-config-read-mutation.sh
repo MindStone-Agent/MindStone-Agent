@@ -25,7 +25,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-config-read-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
-EXPECTED_MUTANTS=22
+EXPECTED_MUTANTS=23
 
 LOAD="packages/mindstone-core/src/config/load.ts"
 WRITE="packages/mindstone-core/src/config/write.ts"
@@ -215,6 +215,8 @@ mutate "${GATEWAY}" '    const loadedConfig = loadGatewayConfig();
     if (loadedConfig.error) { sendJson(res, 503, { ok: false, error: "config_error" }); return; }
     const config = memoryScope === "none"'
 run_mutant T3 "L unparseable: with the token, /agents/default/runs runs on the last config that loaded"
+mutate "${EGRESS}" '  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, mode);' '  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, undefined);'
+run_mutant N3 "W a 0600 config stays 0600 after the egress writer"
 mutate "${EGRESS}" 'import { readFileSync, realpathSync, statSync } from "node:fs";' 'import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";'
 mutate "${EGRESS}" '  writeFileAtomicSync(target, `${JSON.stringify(updated, null, 2)}\n`, mode);' '  void writeFileAtomicSync;
   writeFileSync(target, `${JSON.stringify(updated, null, 2)}\n`, { mode });'

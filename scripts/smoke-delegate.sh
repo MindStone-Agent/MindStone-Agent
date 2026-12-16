@@ -25,8 +25,8 @@ TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-delegate-smoke.XXXXXX
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 65))"
 EMBED_PORT="$((SMOKE_PORT_BASE + 66))"
-# Stop a background process and wait until it has exited: the gateway writes transcripts and the memory index while
-# it shuts down, so removing the runtime before it is gone races with those writes (#608).
+# Stop a background process and wait until it has exited: a gateway sent SIGTERM but not waited for could still be
+# writing into the runtime while it is removed (#608).
 stop_process() {
   local pid="${1:-}" waited=0
   [[ -n "${pid}" ]] || return 0

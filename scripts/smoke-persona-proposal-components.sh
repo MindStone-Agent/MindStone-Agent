@@ -657,7 +657,7 @@ rm -f "${PROMPT_REC}"
 # the check below would read a missing file, so say plainly that nothing was recorded.
 prompt_status=0
 (sleep 3; printf '\r') | tty_record "${PROMPT_REC}" ./scripts/mindstone approvals approve 00000000-dead-4bee-8000-000000000003 >"${TEMP_RUNTIME}/prompt.out" 2>&1 || prompt_status=$?
-[[ -s "${PROMPT_REC}" ]] || { echo "the approve prompt was not recorded (script exited ${prompt_status}): $(cat -v "${TEMP_RUNTIME}/prompt.out" 2>/dev/null | head -20)" >&2; exit 1; }
+[[ -s "${PROMPT_REC}" ]] || { echo "the approve prompt was not recorded, or script refused to start (script exited ${prompt_status}): $(cat -v "${TEMP_RUNTIME}/prompt.out" 2>/dev/null | head -20)" >&2; exit 1; }
 grep -q 'u{1b}\[8mHIDDEN-MEM' "${PROMPT_REC}" || { echo "the approve prompt didn't show the memory content: $(cat -v "${PROMPT_REC}" | head -40)" >&2; exit 1; }
 if grep -q $'\x1b\[8mHIDDEN' "${PROMPT_REC}" || grep -q $'\xf3\xa0\x81\x81' "${PROMPT_REC}"; then echo "the approve prompt sent a raw escape or tag character to the terminal" >&2; exit 1; fi
 [[ "$(status_of 00000000-dead-4bee-8000-000000000003)" == pending ]] || { echo "the cancelled prompt decided the card" >&2; exit 1; }
