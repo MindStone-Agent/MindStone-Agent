@@ -244,7 +244,7 @@ Smokes: `npm run smoke:project-folder` (the installer, stubbed), `npm run smoke:
 - **The sandbox can't be reached:** each tool call fails with "the sandbox can't be reached", and the model sees that error. A sandbox that stops answering (frozen) fails a call after 60 seconds of silence: a running command sends a heartbeat every 15.
 - **A wrong token:** each call fails with `unauthorized`.
 - **Stopping a turn** (Stop in the Console, a closed connection) aborts the tool call, and the sandbox kills the command's whole process group.
-- **When a command ends, background jobs end with it.** The call doesn't wait for a background job that keeps the output open. Processes that started a session of their own (`setsid`) are killed too: after each command, the sandbox kills every process that isn't in a running command's group.
+- **When a command ends, background jobs end with it.** The call doesn't wait for a background job that keeps the output open. Processes that started a session of their own (`setsid`) are killed too: after each command, the sandbox looks once for processes that aren't in a running command's group and kills those it finds. It is a single pass, so a process that keeps starting new sessions and forking faster than that pass can miss it and outlive its command.
 
 **How the tools are guarded:**
 - The sandbox's tools are handed to Pi as SDK tools. Pi registers those after its built-ins and after every extension's tools, so no extension can replace them.
