@@ -14,7 +14,7 @@
  * Neither ever puts a value in what it returns: only secret names.
  */
 
-import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ENTERPRISE_KINDS } from "../provider/enterprise.js";
@@ -120,44 +120,92 @@ export function secretOwnerRecordsPath(dataDir: string): string {
   return join(dataDir, "admin", "secret-owners.json");
 }
 
-/** The recorded owners by secret name. A file that exists but can't be read gives `error` and no records. */
-export function readSecretOwnerRecords(dataDir: string): { records: Map<string, SecretOwner>; error?: string } {
-  const records = new Map<string, SecretOwner>();
+/** What is recorded for a stored secret: its owner, and the address it was entered for once it is bound to one. */
+export type SecretRecord = { owner?: SecretOwner; address?: string; boundBy?: "registration" | "upgrade" };
+
+type RawRecord = { owner?: string; storedAt?: string; address?: string; boundAt?: string; boundBy?: string };
+
+/** The records file's text, parsed strictly: undefined when it is missing, `{ error }` when it can't be read or isn't the expected shape. */
+function readRawRecords(dataDir: string): Record<string, RawRecord> | undefined | { error: string } {
   const path = secretOwnerRecordsPath(dataDir);
   let text: string;
   try {
     text = readFileSync(path, "utf-8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { records };
-    return { records, error: "the recorded secret owners can't be read" };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return { error: "the recorded secret owners can't be read" };
   }
+  const broken = { error: "the recorded secret owners can't be read" };
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(text) as { owners?: Record<string, { owner?: unknown }> };
-    for (const [name, entry] of Object.entries(parsed?.owners ?? {})) {
-      const owner = parseSecretOwner(entry?.owner);
-      if (owner) records.set(name, owner);
-    }
-    return { records };
+    parsed = JSON.parse(text);
   } catch {
-    return { records: new Map(), error: "the recorded secret owners can't be read" };
+    return broken;
+  }
+  const owners = (parsed as { owners?: unknown } | null)?.owners;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !owners || typeof owners !== "object" || Array.isArray(owners)) return broken;
+  const out: Record<string, RawRecord> = {};
+  for (const [name, entry] of Object.entries(owners as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return broken;
+    const raw = entry as RawRecord;
+    if (raw.owner !== undefined && !parseSecretOwner(raw.owner)) return broken;
+    if (raw.address !== undefined && typeof raw.address !== "string") return broken;
+    if (raw.boundBy !== undefined && raw.boundBy !== "registration" && raw.boundBy !== "upgrade") return broken;
+    out[name] = raw;
+  }
+  return out;
+}
+
+/**
+ * The records by secret name: owner and bound address. A file that exists but can't be read, or isn't the expected
+ * shape (an entry that isn't an object, an owner that doesn't parse), gives `error` and no records: nothing is
+ * known then, and every write is refused until it is fixed on the gateway host (writeSecretRecords).
+ */
+export function readSecretRecords(dataDir: string): { records: Map<string, SecretRecord>; error?: string } {
+  const raw = readRawRecords(dataDir);
+  const records = new Map<string, SecretRecord>();
+  if (raw === undefined) return { records };
+  if ("error" in raw && typeof raw.error === "string") return { records, error: raw.error };
+  for (const [name, entry] of Object.entries(raw as Record<string, RawRecord>)) {
+    const owner = entry.owner === undefined ? undefined : parseSecretOwner(entry.owner);
+    records.set(name, { ...(owner ? { owner } : {}), ...(entry.address ? { address: entry.address } : {}), ...(entry.boundBy ? { boundBy: entry.boundBy as "registration" | "upgrade" } : {}) });
+  }
+  return { records };
+}
+
+/** The recorded owners by secret name (readSecretRecords). */
+export function readSecretOwnerRecords(dataDir: string): { records: Map<string, SecretOwner>; error?: string } {
+  const read = readSecretRecords(dataDir);
+  const owners = new Map<string, SecretOwner>();
+  for (const [name, record] of read.records) if (record.owner) owners.set(name, record.owner);
+  return { records: owners, ...(read.error ? { error: read.error } : {}) };
+}
+
+/** A records file that exists but can't be read: kept as it is, a copy kept beside it as .bak, and every write refused. */
+export class SecretRecordsUnreadableError extends Error {
+  constructor(path: string) {
+    super(`the recorded secret owners (${path}) can't be read; fix or remove the file on the gateway host (a copy is kept as ${path}.bak)`);
+    this.name = "SecretRecordsUnreadableError";
   }
 }
 
 /**
- * Record (or, with undefined, remove) a secret's owner. The caller holds the admin write lock and has just
- * written (or removed) the secret's value in the same request. Throws when the file can't be written.
+ * Change the records under the caller's admin write lock. A file that can't be read is never overwritten: a copy is
+ * kept as .bak (once) and SecretRecordsUnreadableError is thrown, so nothing is written. Other write failures throw too.
  */
-export function recordSecretOwner(dataDir: string, name: string, owner: SecretOwner | undefined): void {
+export function writeSecretRecords(dataDir: string, change: (records: Record<string, RawRecord>) => void): void {
   const path = secretOwnerRecordsPath(dataDir);
-  let owners: Record<string, { owner: string; storedAt: string }> = {};
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf-8")) as { owners?: Record<string, { owner: string; storedAt: string }> };
-    if (parsed?.owners && typeof parsed.owners === "object") owners = { ...parsed.owners };
-  } catch {
-    // Missing or unreadable: written afresh (an unreadable file gave no records anyway).
+  const raw = readRawRecords(dataDir);
+  if (raw !== undefined && "error" in raw && typeof raw.error === "string") {
+    try {
+      if (!existsSync(`${path}.bak`)) copyFileSync(path, `${path}.bak`);
+    } catch {
+      // The copy is best effort; the original is never touched either way.
+    }
+    throw new SecretRecordsUnreadableError(path);
   }
-  if (owner) owners[name] = { owner: secretOwnerText(owner), storedAt: new Date().toISOString() };
-  else delete owners[name];
+  const owners: Record<string, RawRecord> = { ...((raw as Record<string, RawRecord> | undefined) ?? {}) };
+  change(owners);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
   try {
@@ -168,6 +216,28 @@ export function recordSecretOwner(dataDir: string, name: string, owner: SecretOw
     rmSync(temp, { force: true });
     throw error;
   }
+}
+
+/** Throws SecretRecordsUnreadableError (keeping a .bak copy) when the records file exists but can't be read. */
+export function assertSecretRecordsWritable(dataDir: string): void {
+  const raw = readRawRecords(dataDir);
+  if (raw !== undefined && "error" in raw && typeof raw.error === "string") writeSecretRecords(dataDir, () => undefined);
+}
+
+/**
+ * Record a secret just stored (its value supplied in this request): its owner (`"keep"` keeps the recorded one), a
+ * new storedAt, and no address: a key entered again is bound afresh by its next registration. With undefined, the
+ * record is removed (the secret was deleted). Throws SecretRecordsUnreadableError when the records can't be read.
+ */
+export function recordSecretOwner(dataDir: string, name: string, owner: SecretOwner | undefined | "keep" | "none"): void {
+  writeSecretRecords(dataDir, (owners) => {
+    if (owner === undefined) {
+      delete owners[name];
+      return;
+    }
+    const kept = owner === "keep" ? owners[name]?.owner : owner === "none" ? undefined : secretOwnerText(owner);
+    owners[name] = { ...(kept ? { owner: kept } : {}), storedAt: new Date().toISOString() };
+  });
 }
 
 /** A secret's owner: the recorded one, else the one its name gives, else undefined. */
@@ -198,6 +268,42 @@ export function ownerToRecord(name: string, given: unknown): { owner?: SecretOwn
   if (!owner) return { error: 'owner must be "provider:<id>", "mcp:<id>", "web-search" or "connector:<id>"' };
   if (fromName && !sameSecretOwner(fromName, owner)) return { error: `${name} belongs to ${describeSecretOwner(fromName)} by its name; store the key for ${describeSecretOwner(owner)} as ${ownSecretName(owner)}` };
   return { owner };
+}
+
+// ---------------------------------------------------------------- exact names
+
+/**
+ * Whether a file is stored under exactly this name, case included. On a case-insensitive filesystem a lookup of
+ * `mcp-a.token` would otherwise open `MCP-A.token`, a different secret that may have no owner.
+ */
+export function storedSecretNameExact(dataDir: string, name: string): boolean {
+  try {
+    return readdirSync(join(dataDir, "secrets")).includes(name);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Stored secret names that differ only in case from a name that gives an owner (`MCP-A.token` beside the scheme
+ * `mcp-a.token`): never used under that name (lookups are exact), and named by the doctor. Each with the owner its
+ * lower-case form would give.
+ */
+export function caseVariantSecretNames(dataDir: string): Array<{ name: string; like: string; owner: SecretOwner }> {
+  let names: string[];
+  try {
+    names = readdirSync(join(dataDir, "secrets"));
+  } catch {
+    return [];
+  }
+  const found: Array<{ name: string; like: string; owner: SecretOwner }> = [];
+  for (const name of names.sort()) {
+    const like = name.toLowerCase();
+    if (like === name || secretOwnerFromName(name)) continue;
+    const owner = secretOwnerFromName(like);
+    if (owner) found.push({ name, like, owner });
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------- values (in memory only)

@@ -84,7 +84,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner } from "@mindstone-agent/core";
+import { assertSecretRecordsWritable, storedSecretNameExact, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -8377,13 +8377,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "this secret name isn't a file; change it on the gateway host" }, { reason: "not_a_file", secret: name });
         return;
       }
+      try {
+        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can't be read" }, { reason: "records_unreadable", secret: name });
+        return;
+      }
       const usedBy = connectorsReading(config, configPath, paths, target);
       unlinkSync(target);
-      try {
-        recordSecretOwner(paths.dataDir, name, undefined);
-      } catch {
-        // The value is gone; a record left behind gives a later value of this name nothing (a new store rewrites it).
-      }
+      recordSecretOwner(paths.dataDir, name, undefined);
       appendAdminAudit(paths.dataDir, { userId, action: "secret_deleted", secret: name, usedBy });
       sendJson(res, 200, { ok: true, name, usedBy });
     });
@@ -8442,6 +8444,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(403, { error: "replacing a secret or setting a connector's token needs the advanced-settings permission" }, { reason: "advanced", secret: name });
         return;
       }
+      // A records file that can't be read is never overwritten: nothing is stored until it is fixed on the host.
+      try {
+        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can't be read" }, { reason: "records_unreadable", secret: name });
+        return;
+      }
       mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
       chmodSync(secretsDir, 0o700);
       if (targetExists) {
@@ -8489,16 +8498,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return;
         }
       }
-      // A new secret's record is this request's (none without an owner); a replaced one keeps its record unless
-      // an owner is given or its name gives one.
-      if (ownerChoice.owner !== undefined || !targetExists) {
-        try {
-          recordSecretOwner(paths.dataDir, name, ownerChoice.owner);
-        } catch {
-          appendAdminAudit(paths.dataDir, { userId, action: "failed", status: 500, reason: "owner_not_recorded", secret: name });
-          sendJson(res, 500, { ok: false, error: "the secret was stored, but its owner couldn't be recorded, so nothing can use it; store it again" });
-          return;
-        }
+      // The record for the value this request supplies: its owner (a replaced secret keeps its recorded owner unless
+      // one is given or its name gives one), and no address, so the next registration binds it afresh.
+      try {
+        recordSecretOwner(paths.dataDir, name, ownerChoice.owner ?? (targetExists ? "keep" : "none"));
+      } catch {
+        appendAdminAudit(paths.dataDir, { userId, action: "failed", status: 500, reason: "owner_not_recorded", secret: name });
+        sendJson(res, 500, { ok: false, error: "the secret was stored, but its owner couldn't be recorded, so nothing can use it; store it again" });
+        return;
       }
       const ownerText = ownerChoice.owner ? secretOwnerText(ownerChoice.owner) : undefined;
       appendAdminAudit(paths.dataDir, { userId, action: "secret_stored", secret: name, ...(ownerText ? { owner: ownerText } : {}) });
@@ -8867,11 +8874,12 @@ function readProviderSecret(
   }
   let value = "";
   try {
-    if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
+    // Exactly this name, case included: on a case-insensitive filesystem another name could open a different file.
+    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
   } catch {
     // Missing: handled below.
   }
-  if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
+  if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first (names are matched exactly, case included)`, reason: "no_secret" };
   if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }

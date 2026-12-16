@@ -78,7 +78,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -128,7 +128,7 @@ run_mutant S4 "\[auth.json env copy of a connector token\] enterprise-bedrock: T
 mutate "${DOCTOR}" '    for (const entry of found.entries) {' '    for (const entry of found.entries.filter((item) => item.providerId === "-")) {'
 run_mutant S5 "local-openai: doctor: no line names the entry"
 
-mutate "${GATEWAY_INDEX}" '          recordSecretOwner(paths.dataDir, name, ownerChoice.owner);' '          recordSecretOwner(paths.dataDir, name, undefined);'
+mutate "${GATEWAY_INDEX}" '        recordSecretOwner(paths.dataDir, name, ownerChoice.owner ?? (targetExists ? "keep" : "none"));' '        recordSecretOwner(paths.dataDir, name, targetExists ? "keep" : "none");'
 run_mutant S6 "own lmstudio \(own.secret\): registration refused"
 
 mutate "${CORE_OWNERS}" '  return recorded ?? secretOwnerFromName(name);' '  return recorded === undefined ? secretOwnerFromName(name) : secretOwnerFromName(name);'
@@ -157,6 +157,22 @@ run_mutant G1 "own local-openai \(local-openai.key\): registration refused" smok
 
 mutate "${EMBEDDING}" '    const unavailable = "error" in endpoint ? endpoint.error : ownerRefusal;' '    const unavailable = "error" in endpoint ? endpoint.error : (ownerRefusal ?? undefined) && undefined;'
 run_mutant X1 "enterprise-openai: embedding: the endpoint was asked"
+
+mutate "${GATEWAY_INDEX}" '    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile())' '    if ((storedSecretNameExact(paths.dataDir, name) || name.length > 0) && lstatSync(secretPath).isFile())'
+run_mutant Y1 "case: MCP server evil with mcp-evil.token beside MCP-Evil.token was not refused with 400"
+
+mutate "${GATEWAY_INDEX}" '        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can'"'"'t be read" }, { reason: "records_unreadable", secret: name });
+        return;
+      }
+      mkdirSync(secretsDir' '        if (name.length < 0) assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can'"'"'t be read" }, { reason: "records_unreadable", secret: name });
+        return;
+      }
+      mkdirSync(secretsDir'
+run_mutant B1 "unreadable records \\(unparseable\\): a store was not refused with 409"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

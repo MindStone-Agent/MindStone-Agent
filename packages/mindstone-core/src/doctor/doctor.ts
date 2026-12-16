@@ -3,7 +3,7 @@ import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
-import { STORED_SECRET_OWNER_RULE, describeSecretOwner, findCrossOwnerSecretCopies, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
+import { STORED_SECRET_OWNER_RULE, caseVariantSecretNames, describeSecretOwner, findCrossOwnerSecretCopies, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
 import { readMcpRegistry } from "../mcp/registry.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
@@ -1106,6 +1106,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (webSecret) {
       const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" });
       if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key is the stored secret ${printableKeySourceText(webSecret)}, which the web search tool doesn't own; not used`, printableKeySourceText(refusal));
+    }
+    for (const variant of caseVariantSecretNames(paths.dataDir)) {
+      check(checks, "warn", lineId(`secrets.caseVariant.${printableKeySourceText(variant.name)}`), `The stored secret ${printableKeySourceText(variant.name)} differs only in case from ${printableKeySourceText(variant.like)} (${describeSecretOwner(variant.owner)}'s name); it isn't used`, "stored secret names are matched exactly, case included. Fix: remove it, or enter the key again in its owner's own setting");
     }
     if (couldNot.length) {
       check(checks, "fail", "secrets.ownership", "The stored secret ownership rule couldn't be checked; nothing here is known to be clean", `${couldNot.map((item) => printableKeySourceText(item)).join("; ")}. Fix: make them readable by the gateway (or remove what can't be read), then run the doctor again`);

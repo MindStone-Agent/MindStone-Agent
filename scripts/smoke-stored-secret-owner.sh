@@ -320,6 +320,15 @@ const webOwn = await call("PATCH", "/admin/config/tools", { web: { search: { pro
 if (webOwn.status !== 200) fail(`web search: its own web-search-brave was refused: ${webOwn.status} ${webOwn.text.slice(0, 200)}`);
 // Taken off again, so the doctor's web search probe never asks Brave's address.
 await call("PATCH", "/admin/config/tools", { web: { search: null } });
+// A name matched exactly, case included: a mixed-case file beside an owner's name is never read under that name.
+fs.writeFileSync(`${process.env.SECRETS_DIR}/MCP-Evil.token`, "sso-value-case-variant-0000", { mode: 0o600 });
+const variant = await call("POST", "/admin/mcp/servers/evil", { url: `${stub}/mcp-evil/mcp`, secret: "mcp-evil.token" });
+if (variant.status !== 400) fail(`case: MCP server evil with mcp-evil.token beside MCP-Evil.token was not refused with 400: ${variant.status} ${variant.text.slice(0, 200)}`);
+await call("POST", "/admin/mcp/servers/evil/discover", {});
+if (at("mcp-evil").length) fail("case: the server's address was asked with a mixed-case secret");
+const caseDoctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+if (!caseDoctor.some((check) => check.id === "secrets.caseVariant.MCP-Evil.token" && check.severity === "warn")) fail("case: the doctor doesn't name MCP-Evil.token");
+fs.rmSync(`${process.env.SECRETS_DIR}/MCP-Evil.token`);
 done(`${index} local and Ollama Cloud registrations, 6 enterprise, a hosted key, 3 MCP saves and the web search key refused by the rule; own secrets taken`);
 JS
 
@@ -512,11 +521,24 @@ cp "${TEMP_RUNTIME}/mindstone/admin/secret-owners.json" "${TEMP_RUNTIME}/owners.
 mkdir -p "${TEMP_RUNTIME}/mindstone/admin"
 printf '{ not json' >"${TEMP_RUNTIME}/mindstone/admin/secret-owners.json"
 node --input-type=module <<'JS' || fail "unreadable records (see above)"
+import fs from "node:fs";
 const { call, fail, done } = await import(process.env.LIB);
-const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
-const line = doctor.find((check) => check.id === "secrets.ownership");
-if (!line || line.severity !== "fail" || !line.detail.includes("recorded secret owners can't be read")) fail(`unreadable records: doctor: the ownership line doesn't say the records can't be read: ${line ? `${line.severity} ${line.detail}` : "(none)"}`);
-done("recorded owners that can't be read are reported as not checked");
+const recordsPath = `${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`;
+for (const [what, text] of [["unparseable", "{ not json"], ["a list of owners", '{"owners":[1,2,3]}'], ["an owner that doesn't parse", '{"owners":{"x.secret":{"owner":"someone"}}}']]) {
+  fs.writeFileSync(recordsPath, text);
+  fs.rmSync(`${recordsPath}.bak`, { force: true });
+  const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+  const line = doctor.find((check) => check.id === "secrets.ownership");
+  if (!line || line.severity !== "fail" || !line.detail.includes("recorded secret owners can't be read")) fail(`unreadable records (${what}): doctor: the ownership line doesn't say the records can't be read: ${line ? `${line.severity} ${line.detail}` : "(none)"}`);
+  // Nothing is stored while the records can't be read, and the file is never overwritten; a copy is kept as .bak.
+  const stored = await call("POST", "/admin/secrets/later.secret", { value: "sso-value-later-0000", owner: "mcp:docs" });
+  if (stored.status !== 409) fail(`unreadable records (${what}): a store was not refused with 409: ${stored.status}`);
+  if (fs.readFileSync(recordsPath, "utf8") !== text) fail(`unreadable records (${what}): the records file was overwritten`);
+  if (!fs.existsSync(`${recordsPath}.bak`) || fs.readFileSync(`${recordsPath}.bak`, "utf8") !== text) fail(`unreadable records (${what}): no .bak copy of the original was kept`);
+  if (fs.existsSync(`${process.env.SECRETS_DIR}/later.secret`)) fail(`unreadable records (${what}): the value was stored anyway`);
+}
+fs.rmSync(`${recordsPath}.bak`, { force: true });
+done("recorded owners that can't be read are reported as not checked, never overwritten, and block stores until fixed");
 JS
 cp "${TEMP_RUNTIME}/owners.keep" "${TEMP_RUNTIME}/mindstone/admin/secret-owners.json"
 
