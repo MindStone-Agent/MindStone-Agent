@@ -505,6 +505,7 @@ parity gpg-ssh-keycommand refused gpg.ssh.defaultKeyCommand 'sh tools/key.sh'
 parity shell-ifs refused core.pager 'sh${IFS}p.sh' p.sh
 parity shell-ansi-c-plain refused core.pager "sh \$'p'" p
 parity quote-join-single refused core.pager "sh 'p''.sh'" p.sh
+parity alias-leading-space accepted alias.q ' !sh p.sh' p.sh
 parity param-whole-words accepted mergetool.y.cmd 'code --wait --merge $REMOTE $LOCAL $BASE $MERGED'
 
 echo "== (C18) a command already running when another repository appears is stopped =="

@@ -477,6 +477,9 @@ server_mutant S65 "(C17) shell-ifs: a write" '  commandWords(value).some((word) 
 server_mutant S66 "(C17) shell-ansi-c-plain: a write" $'  /\\$[\'"]/.test(value) ||' '  false ||'
 server_mutant S67 "(C17) shell-subshell: a write" '<>()`' '<>'
 server_mutant S68 "(C17) quote-join-single: a write" $'.replace(/["\']/g, "").split' '.replace(/["]/g, "").split'
+# An alias is a shell command only when "!" is its first character, as git and the installer read it (security review of
+# #618, round 4).
+server_mutant S70 "(C19) parity alias-leading-space" '        if (!value.startsWith("!")) continue;' '        if (!value.trimStart().startsWith("!")) continue;'
 server_mutant S69 "(C17) shell-param-default: a write" 'const PARAM_BRACED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;' 'const PARAM_BRACED = /\$\{[^}]*\}/;'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
@@ -501,9 +504,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 192 everywhere; on a case-insensitive disk the 6 that only it can
+# Every mutant written above that this machine runs: 193 everywhere; on a case-insensitive disk the 6 that only it can
 # tell apart (I56-I58, I62-I64), on a case-sensitive one S31; and E2 where this user has a second group.
-all=192
+all=193
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 6)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

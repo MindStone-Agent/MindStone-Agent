@@ -479,9 +479,10 @@ async function configProblem() {
       if (await pointsIntoProject(value, dirname(fromFile))) return { why: `git reads configuration from the folder (${shown})`, fix: pointOut };
     } else if (COMMAND_KEY.test(key)) {
       if (key === "core.fsmonitor" && GIT_BOOLEAN.test(value.trim())) continue;
-      // An alias without "!" runs git itself; one with "!" is a shell command git runs at the top of the folder.
+      // An alias without "!" runs git itself; one with "!" is a shell command git runs at the top of the folder. Only a
+      // "!" that is the value's first character counts, as git reads it (" !x" runs git with the command "!x").
       if (key.startsWith("alias.")) {
-        if (!value.trimStart().startsWith("!")) continue;
+        if (!value.startsWith("!")) continue;
         return { why: `git runs an alias through the shell at the top of the folder (${shown})`, fix: `move ${key} to your own configuration (git config --global), or remove it from ${shownFile}` };
       }
       if (shellSyntax(value)) return { why: `git runs a command through the shell whose parts can't be checked (${shown})`, fix: `write ${key} without that shell syntax, or remove it from ${shownFile}` };
