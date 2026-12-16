@@ -6,9 +6,19 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.13-beta] - 2026-12-16
+
+Tested with **MindStone Console 0.2.10-beta**.
+
+### What's new for you
+- **When your model provider's account is out of quota, MindStone says so.** A turn refused before it writes anything, because an Ollama Cloud plan's usage limit is spent or an OpenAI account's quota is used up, is answered in plain words in the Console, the API and every connector, instead of a generic failure, and the provider is asked only once.
+- **A local model provider no longer takes another provider's key from the gateway's environment.** A local provider (Ollama, LM Studio or a compatible server) now takes its key only from a stored key or from its own `MINDSTONE_LOCAL_<ID>_API_KEY`, and Ollama Cloud only from a stored key, `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`.
+
 ### Before you upgrade
-- **A local provider's key now comes only from a key you entered or from the provider's own `MINDSTONE_LOCAL_<ID>_API_KEY`.** For Ollama, LM Studio and a local OpenAI-compatible server (`ollama`, `lmstudio`, `local-openai`), a key or header value that reads any other environment variable or runs a command is no longer used, and that provider stops answering until it is changed. If you registered one with an environment variable, enter its key again in the Console, or rename the variable to `MINDSTONE_LOCAL_OLLAMA_API_KEY`, `MINDSTONE_LOCAL_LMSTUDIO_API_KEY` or `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY`. After the upgrade, the doctor names each entry that needs it, with its fix.
-- **Ollama Cloud's key now comes only from a key you entered, `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`.** An Ollama Cloud (`ollama-cloud`) key or header value that reads any other environment variable or runs a command is no longer used, and Ollama Cloud stops answering until it is changed. If you registered it with another variable, enter its key again in the Console, or rename the variable to `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`. The doctor names each entry that needs it, with its fix.
+- **Update the Console to 0.2.10-beta with this release.** Its admin proxy applies the same key rules, and the gateway refuses the same registrations itself.
+- **Who the key change affects.** The launchers (`scripts/env.sh`, and the `mindstone` command's own start-up) already removed `OPENAI_API_KEY` and the other hosted provider keys (not `OLLAMA_API_KEY`) from the gateway's environment unless `MSA_ALLOW_HOST_PROVIDER_ENV=1` was set, so a local provider registered with one of those variables only answered if the value was in the runtime's `env.local` or that flag was set.
+- **A local provider's key now comes only from a key you entered or from the provider's own `MINDSTONE_LOCAL_<ID>_API_KEY`.** For Ollama, LM Studio and a local OpenAI-compatible server (`ollama`, `lmstudio`, `local-openai`), a key or header value that reads any other environment variable or runs a command is no longer used, and that provider stops answering until it is changed. If you registered one with an environment variable, register it again: from the Console's setup if the server needs no key; if it needs one, type the key in `mindstone config` on the gateway host, or put it in the provider's own variable (`MINDSTONE_LOCAL_OLLAMA_API_KEY`, `MINDSTONE_LOCAL_LMSTUDIO_API_KEY` or `MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY`) in the gateway's environment, restart the gateway, and register the provider with that variable through the admin API. After the upgrade, the doctor names each entry that needs it, with its fix.
+- **Ollama Cloud's key now comes only from a key you entered, `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY`.** An Ollama Cloud (`ollama-cloud`) key or header value that reads any other environment variable or runs a command is no longer used, and Ollama Cloud stops answering until it is changed. If you registered it with another variable, paste the key again in the Console's Ollama Cloud setup, or put it in `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY` in the gateway's environment, restart the gateway, and choose that variable in setup. The doctor names each entry that needs it, with its fix.
 
 ### Changed
 - **Local providers: keys only from a stored secret or the local-provider namespace.** A local provider (`ollama`, `lmstudio`, `local-openai`) is registered at an address the Admin chooses, so its key comes from a key entered in setup or the Console (stored as a secret, written to `models.json` as a literal) or from `MINDSTONE_LOCAL_<ID>_API_KEY`, `<ID>` being the provider id upper-cased with every other character as `_` (`localProviderKeyEnvName` in core, the one definition). Every layer applies the rule, whatever `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES` says, and each refusal gives the reason and the fix:
@@ -898,7 +908,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.12-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.13-beta...HEAD
+[0.3.13-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.12-beta...v0.3.13-beta
 [0.3.12-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.11-beta...v0.3.12-beta
 [0.3.11-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.10-beta...v0.3.11-beta
 [0.3.10-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.9-beta...v0.3.10-beta
