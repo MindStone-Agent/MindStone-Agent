@@ -98,7 +98,7 @@ export MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1   # exactly 1
 
 in the gateway's environment (`.runtime/env.local` for a native gateway, the gateway service's environment in Docker). It is host-only: the gateway reads it once when it starts, and no admin API route or config section can set it. **Set it only if you control `models.json` and `auth.json` on the gateway host and trust every value in them: with it on, the gateway uses those values without these checks.** While it is on, the doctor shows a warning, "Provider key sources the gateway would otherwise refuse are allowed (MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1)". `mindstone doctor` reports the flag as set in its own environment, the terminal it runs in; the Console's doctor reports the gateway's own.
 
-A local provider's key (`ollama`, `lmstudio`, `local-openai`) has its own rule, which the flag doesn't change: it comes only from a stored key or the provider's own `MINDSTONE_LOCAL_<ID>_API_KEY` ([LOCAL_MODELS.md](LOCAL_MODELS.md#local-provider-keys)). Pi tells the policy which provider each value belongs to.
+A local provider's key (`ollama`, `lmstudio`, `local-openai`) has its own rule, which the flag doesn't change: it comes only from a stored key or the provider's own `MINDSTONE_LOCAL_<ID>_API_KEY`, and Ollama Cloud's only from a stored key, `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY` ([LOCAL_MODELS.md](LOCAL_MODELS.md#local-provider-keys)). Pi tells the policy which provider each value belongs to.
 
 The gateway needs a Pi base built with this release (`npm run build:pi`; Docker images build it). With an older build it starts, logs why at start, and every model call fails with that reason until the Pi base is rebuilt.
 

@@ -530,13 +530,13 @@ console.log(`ok: wizard ${lane} lane`);
 TS
 done
 # (No grep -q at the end of a pipe: under pipefail its early exit fails the pipe and hides the match.)
-wizard_leaks="$(grep '"path":"/wizard-' "${STUB_LOG}" | grep "lpk-sentinel" || true)"
-[[ -z "${wizard_leaks}" ]] || fail "wizard: the setup sent a refused value"
+wizard_refused_sent="$(grep '"path":"/wizard-' "${STUB_LOG}" | grep "lpk-sentinel" || true)"
+[[ -z "${wizard_refused_sent}" ]] || fail "wizard: the setup sent a refused value"
 
 # 9. Nothing anywhere: no request to the stub carried a sentinel, no command ran, nothing left loopback.
 # (envcheck, check_gateway_env's plain provider, gets every value by design.)
-leaks="$(grep -v '"path":"/envcheck/' "${STUB_LOG}" | grep "lpk-sentinel" || true)"
-[[ -z "${leaks}" ]] || fail "a refused value reached the stub: $(grep -o '"path":"[^"]*"' <<<"${leaks}" | sort -u | head -5 | tr '\n' ' ')"
+refused_sent="$(grep -v '"path":"/envcheck/' "${STUB_LOG}" | grep "lpk-sentinel" || true)"
+[[ -z "${refused_sent}" ]] || fail "a refused value reached the stub: $(grep -o '"path":"[^"]*"' <<<"${refused_sent}" | sort -u | head -5 | tr '\n' ' ')"
 [[ ! -e "${CMD_MARKER}" ]] || fail "a !command key ran"
 if [[ -s "${GUARD_LOG}" ]]; then echo "network guard refused (not loopback): $(sort -u "${GUARD_LOG}" | tr '\n' ' ')"; fi
 ! grep -q "lpk-sentinel" "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log holds a refused value"
