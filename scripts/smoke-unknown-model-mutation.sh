@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Mutation check for smoke:unknown-model (#638): each mutant below turns off or weakens one part of the refusal of a
+# model the gateway doesn't have, and the smoke must fail on it with the named check (and route, where the mutant is
+# in one route's provider). A mutant that doesn't apply exactly once or doesn't build is an error here, never a kill.
+# Run it alone: it rewrites source files for a moment and puts every one back (checked by checksum) when it ends,
+# however it ends. Binds the smoke's port (base+133), one mutant at a time.
+#   M1  the refusal never refuses: the default model answers and the reply names the requested model (the issue)
+#   M2  chat completions skips its own check (the turn's check answers instead, after storing the message)
+#   M3  chat completions checks only a request that isn't streamed
+#   M4  the Responses endpoint skips its own check
+#   M5  the turn skips its check (/chat/send and App Engine runs)
+#   M6  the refusal doesn't name the model
+#   M7  the refusal answers 400, not 404
+#   M8  an agent alias (mindstone/default) is checked as if it named a model
+#   M9  the session route's provider says it knows every model
+#   M10 the session route's provider says it knows no model
+#   M11 the session route's provider wrapper doesn't offer the check
+#   M12 the pi route's provider says it knows every model
+#   M13 the pi route's provider says it knows no model
+# MUTANT_ONLY="M1 M4" runs just those (exact ids), and SKIP_UNMUTATED=1 skips the unmutated run.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-unknown-model-mutation.XXXXXX")"
+export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+
+GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
+EXECUTOR="packages/mindstone-gateway/src/pi-session-executor.ts"
+SESSION_PROVIDER="packages/mindstone-gateway/src/pi-session-provider.ts"
+PI_PROVIDER="packages/mindstone-gateway/src/pi-provider.ts"
+FILES=("${GATEWAY_INDEX}" "${EXECUTOR}" "${SESSION_PROVIDER}" "${PI_PROVIDER}")
+
+for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
+checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
+BEFORE="$(checksums)"
+# Every build is forced, so the built files are always the sources'.
+build() { npx tsc -b --force packages/mindstone-core packages/mindstone-gateway packages/mindstone-pi-adapter packages/mindstone-cli; }
+built_sum() { find packages/*/dist -name '*.js' -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256; }
+restore() {
+  for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
+  if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
+}
+cleanup() {
+  restore
+  build >/dev/null
+  if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+
+# Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
+mutate() {
+  FILE="$1" OLD="$2" NEW="$3" python3 - <<'PY'
+import os, sys
+path, old, new = os.environ["FILE"], os.environ["OLD"], os.environ["NEW"]
+text = open(path).read()
+count = text.count(old)
+if count != 1:
+    sys.exit(f"mutation anchor found {count} times in {path}: {old!r}")
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
+echo "== Unknown model mutation check =="
+build >/dev/null
+CLEAN_BUILT="$(built_sum)"
+if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+  echo "-- unmutated: the smoke passes"
+  out="$(SMOKE_SKIP_BUILD=1 ./scripts/smoke-unknown-model.sh 2>&1)" || { echo "the smoke fails without a mutant:" >&2; grep -E '^FAIL' <<<"${out}" >&2; exit 1; }
+  grep -q '^Unknown model smoke test passed' <<<"${out}" || { echo "the smoke did not report a pass" >&2; exit 1; }
+fi
+
+ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13"
+SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
+for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
+TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
+selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
+killed=0
+# $2: the check the smoke must fail on, as a pattern for its FAIL line ("U1\[pi-session\]", or "U1\[" for any route).
+run_mutant() {
+  local id="$1" expected="$2"
+  if ! selected "${id}"; then restore; return 0; fi
+  build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
+  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  local out status=0
+  out="$(SMOKE_SKIP_BUILD=1 ./scripts/smoke-unknown-model.sh 2>&1)" || status=$?
+  if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
+  if ! grep -Eq "^FAIL ${expected}" <<<"${out}"; then
+    echo "SURVIVED ${id}: the smoke failed, but not with the expected check /${expected}/" >&2
+    grep -E '^FAIL' <<<"${out}" | cut -c1-200 | head -20 >&2
+    exit 1
+  fi
+  echo "killed ${id}: $(grep -Em1 "^FAIL ${expected}" <<<"${out}" | cut -c1-200)"
+  killed=$((killed + 1))
+  restore
+}
+
+selected M1 && mutate "${GATEWAY_INDEX}" '  if (known) return undefined;' '  if (known || !known) return undefined;'
+run_mutant M1 'U1\['
+selected M2 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel) {' '    if (chatUnknownModel && Math.random() < 0) {'
+run_mutant M2 'U1\['
+selected M3 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel) {' '    if (chatUnknownModel && input.stream !== true) {'
+run_mutant M3 'U2\['
+selected M4 && mutate "${GATEWAY_INDEX}" '    if (responsesUnknownModel) {' '    if (responsesUnknownModel && Math.random() < 0) {'
+run_mutant M4 'U3\['
+selected M5 && mutate "${GATEWAY_INDEX}" '  if (unknownModel) return {' '  if (unknownModel && Math.random() < 0) return {'
+run_mutant M5 'U5\['
+selected M6 && mutate "${GATEWAY_INDEX}" 'return `The model ${shown} isn'"'"'t available' 'return `The model isn'"'"'t available'
+run_mutant M6 'U1\['
+selected M7 && mutate "${GATEWAY_INDEX}" 'const UNKNOWN_MODEL_STATUS = 404;' 'const UNKNOWN_MODEL_STATUS = 400;'
+run_mutant M7 'U1\['
+selected M8 && mutate "${GATEWAY_INDEX}" '  if (resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id !== requested) return undefined;' '  void resolveRouteModel;'
+run_mutant M8 'C5\['
+selected M9 && mutate "${EXECUTOR}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) || true;'
+run_mutant M9 'U1\[pi-session\]'
+selected M10 && mutate "${EXECUTOR}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) && false;'
+run_mutant M10 'C1\[pi-session\]'
+selected M11 && mutate "${SESSION_PROVIDER}" '  knowsModel(modelId: string): Promise<boolean> {' '  knowsModelRemoved(modelId: string): Promise<boolean> {'
+run_mutant M11 'U1\[pi-session\]'
+selected M12 && mutate "${PI_PROVIDER}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) || true;'
+run_mutant M12 'U1\[pi\]'
+selected M13 && mutate "${PI_PROVIDER}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) && false;'
+run_mutant M13 'C1\[pi\]'
+
+echo "Unknown model mutation check passed: ${killed} of ${TOTAL} mutants killed."
