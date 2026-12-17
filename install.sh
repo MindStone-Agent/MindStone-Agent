@@ -147,7 +147,7 @@ if [[ -d "${INSTALL_DIR}/.git" ]]; then
     log "Updating existing checkout..."
     update_checkout "${INSTALL_DIR}" "${BRANCH}"
   else
-    log "Skipping checkout update because --no-update was supplied."
+    log "Skipping the fetch and fast-forward because --no-update was supplied."
   fi
 elif [[ -e "${INSTALL_DIR}" && -n "$(find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
   fail "Install directory exists and is not an empty git checkout: ${INSTALL_DIR}"
