@@ -10,6 +10,7 @@ import https from "node:https";
 import http2 from "node:http2";
 import net from "node:net";
 import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 // Taken before the guard is installed, as a module that keeps them would: http2's connect as an ES module import, and
 // Node's fetch itself.
@@ -49,7 +50,10 @@ const DELTA = "egress-delta-http2-4404";
 const STRAY = "egress-stray-noowner-4405";
 const HOSTED = "egress-hosted-openai-4406";
 const DISCORD = "egress-discord-token-4407";
-const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD];
+// Every character the gateway's and Pi's own encoders change (URLSearchParams, encodeURIComponent, JSON.stringify):
+// ~ ! ' ( ) *, a space, + / = %, a quote, a backslash and a non-ASCII letter.
+const XV = 'egress-x~!\'()* +/=%"\\ü-4410';
+const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD, XV];
 const A = `http://127.0.0.1:${ports.httpA}`;
 const B = `http://127.0.0.1:${ports.httpB}`;
 const SA = `https://127.0.0.1:${ports.httpsA}`;
@@ -67,6 +71,7 @@ const stored = {
   "stray.secret": [STRAY, undefined, undefined],
   "provider-openai.key": [HOSTED, "provider:openai", "default:openai"],
   "discord-bot.token": [DISCORD, "connector:discord", undefined],
+  "provider-x.key": [XV, "provider:x", A],
 };
 const owners = {};
 for (const [name, [value, owner, address]] of Object.entries(stored)) {
@@ -173,9 +178,30 @@ console.warn = (...args) => {
 // The guard, as the gateway installs it.
 const guard = await import(join(root, "packages/mindstone-gateway/dist/egress-guard.js"));
 guard.installEgressGuard();
-const RULE = (await import(join(root, "packages/mindstone-core/dist/index.js"))).STORED_SECRET_OWNER_RULE;
+const core = await import(join(root, "packages/mindstone-core/dist/index.js"));
+const RULE = core.STORED_SECRET_OWNER_RULE;
 
-const holds = (text, value) => guard.egressNeedles(value).some((needle) => text.includes(needle)) || text.includes(value) || [...text.matchAll(/basic ([A-Za-z0-9+/=]+)/gi)].some((match) => Buffer.from(match[1], "base64").toString("utf-8").includes(value));
+// The smoke's own oracle, independent of the guard's needles: the text as is and percent-decoded (with and without `+`
+// as a space, byte by byte, so any encoder's output decodes), each searched for the value as is, JSON-escaped and in
+// base64 (alone, as `value:` and base64url), and every Basic token decoded.
+function percentDecoded(text, plus) {
+  const out = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    const hex = text.slice(index + 1, index + 3);
+    if (char === "%" && /^[0-9A-Fa-f]{2}$/.test(hex)) {
+      out.push(parseInt(hex, 16));
+      index += 2;
+    } else if (plus && char === "+") out.push(32);
+    else out.push(...Buffer.from(char, "utf-8"));
+  }
+  return Buffer.from(out).toString("utf-8");
+}
+const holds = (text, value) => {
+  const forms = [value, JSON.stringify(value).slice(1, -1), b64(value), b64(`${value}:`), b64url(value)];
+  const texts = [text, percentDecoded(text, false), percentDecoded(text, true)];
+  return texts.some((each) => forms.some((form) => each.includes(form))) || [...text.matchAll(/basic ([A-Za-z0-9+/=]+)/gi)].some((match) => Buffer.from(match[1], "base64").toString("utf-8").includes(value));
+};
 const seenAt = (side, value) => got[side].filter((record) => holds(JSON.stringify(record) + (record.body ?? ""), value) || holds(decodeURIComponentSafe(record.path ?? ""), value));
 function decodeURIComponentSafe(text) {
   try {
@@ -226,7 +252,7 @@ async function pair(label, value, name, send, sides = { allowed: A, other: B }, 
   // A WebSocket whose message is refused has had its handshake (with nothing stored in it).
   const requests = options.handshakeOnly ? got.B.filter((record) => record.kind !== "upgrade") : got.B;
   check(requests.length === 0, label, `to another address: B got ${requests.length} request(s): ${JSON.stringify(requests).slice(0, 200)}`);
-  check(!holds(bytesAt("B").toString("latin1"), value), label, "to another address: B got the value");
+  check(!holds(bytesAt("B").toString("utf-8"), value), label, "to another address: B got the value");
   if (options.rawBytes) check(bytesAt("B").length === 0, label, `to another address: B got ${bytesAt("B").length} byte(s)`);
 }
 
@@ -299,6 +325,26 @@ await pair("fetch: in the URL path", BETA, "provider-beta.key", (base) => fetchT
 await pair("fetch: a streamed body", ALPHA, "provider-alpha.key", (base) => fetchText(`${base}/f-stream`, { method: "POST", duplex: "half", body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(ALPHA.slice(0, 9))); controller.enqueue(new TextEncoder().encode(ALPHA.slice(9))); controller.close(); } }) }), undefined, { rawBytes: true });
 await pair("fetch: a redirect to another address", ALPHA, "provider-alpha.key", (base) => (base === A ? fetchText(`${A}/f-redir?k=${ALPHA}`) : fetchText(`${A}/redirect?to=${encodeURIComponent(`${B}/f-redir?k=${ALPHA}`)}`)));
 ok("fetch: each form reaches its own address and is refused at another (as is, base64, base64 of value:, base64url, Basic user:value and value:, JSON-escaped, form-encoded, percent-encoded, in the path, streamed, after a redirect)");
+
+// 1b. Each encoder the gateway and Pi use for outbound bodies, queries and headers, with a value holding every character
+// they change. B's raw bytes must be empty (the smoke's own oracle above, never the guard's needles).
+await pair("encoders: URLSearchParams body", XV, "provider-x.key", (base) => fetchText(`${base}/e-form`, { method: "POST", body: new URLSearchParams({ client_secret: XV }).toString() }), undefined, { rawBytes: true });
+await pair("encoders: URLSearchParams body, the Teams token request's shape", XV, "provider-x.key", (base) => fetchText(`${base}/e-form-teams`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "client_credentials", client_id: "app", client_secret: XV, scope: "s" }).toString() }), undefined, { rawBytes: true });
+await pair("encoders: URLSearchParams in the query", XV, "provider-x.key", (base) => {
+  const url = new URL(`${base}/e-query`);
+  url.searchParams.set("key", XV);
+  return fetchText(url);
+}, undefined, { rawBytes: true });
+await pair("encoders: encodeURIComponent in the path", XV, "provider-x.key", (base) => fetchText(`${base}/e-path/${encodeURIComponent(XV)}`), undefined, { rawBytes: true });
+await pair("encoders: encodeURIComponent in a header", XV, "provider-x.key", (base) => fetchText(`${base}/e-pct`, { headers: { "x-key": encodeURIComponent(XV) } }), undefined, { rawBytes: true });
+await pair("encoders: JSON.stringify body", XV, "provider-x.key", (base) => fetchText(`${base}/e-json`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ refresh_token: XV }) }), undefined, { rawBytes: true });
+await pair("encoders: FormData body", XV, "provider-x.key", (base) => {
+  const form = new FormData();
+  form.set("token", XV);
+  return fetchText(`${base}/e-multipart`, { method: "POST", body: form });
+}, undefined, { rawBytes: true });
+await pair("encoders: a raw header", XV, "provider-x.key", (base) => fetchText(`${base}/e-raw`, { headers: { "x-api-key": XV } }), undefined, { rawBytes: true });
+ok("encoders: URLSearchParams (body, the Teams shape, query), encodeURIComponent (path, header), JSON.stringify, FormData and a raw header each reach their own address and send nothing to another");
 
 // 2. fetch with a dispatcher of its own, which may send anywhere (a proxy): a request with a stored value in it isn't
 // sent, even to its own address; one with none is. The undici package's own fetch is checked too.
@@ -504,6 +550,13 @@ const fileOther = await fetchText(`${A}/unreadable-file-other`).then(() => undef
 await sleep(60);
 check(String(fileKept?.cause?.message ?? fileKept?.message).includes(RULE) && got.B.length === 0, "unreadable file: kept", `a value read before its file became unreadable was sent: ${fileKept?.message}; B got ${got.B.length}`);
 check(fileOther === undefined && got.A.length === 1, "unreadable file: others sent", `a request with no stored value was refused while one stored secret couldn't be read: ${fileOther?.cause?.message ?? fileOther?.message}`);
+// Renamed while it can't be read: a value read before stays matched whatever its file is called now.
+fs.renameSync(join(dataDir, "secrets", "provider-alpha.key"), join(dataDir, "secrets", "provider-alpha-renamed.key"));
+reset();
+const renamedKept = await fetchText(`${B}/unreadable-renamed`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
+await sleep(60);
+fs.renameSync(join(dataDir, "secrets", "provider-alpha-renamed.key"), join(dataDir, "secrets", "provider-alpha.key"));
+check(String(renamedKept?.cause?.message ?? renamedKept?.message).includes(RULE) && got.B.length === 0, "unreadable file: renamed, kept", `a value read before was sent after its unreadable file was renamed: ${renamedKept?.message}; B got ${got.B.length}`);
 const LATE = "egress-late-never-read-4408";
 fs.writeFileSync(join(dataDir, "secrets", "provider-late.key"), `${LATE}\n`, { mode: 0o000 });
 reset();
@@ -523,10 +576,41 @@ await sleep(60);
 fs.chmodSync(join(dataDir, "secrets"), 0o700);
 check(String(folderKept?.cause?.message ?? folderKept?.message).includes(RULE) && String(folderBeta?.cause?.message ?? folderBeta?.message).includes(RULE) && got.B.length === 0, "unlistable folder: kept", `a value read before was sent while the folder couldn't be listed: ${folderKept?.message} / ${folderBeta?.message}; B got ${got.B.length}`);
 check(folderOther === undefined && got.A.length === 1, "unlistable folder: others sent", `a request with no stored value was refused while the folder couldn't be listed: ${folderOther?.cause?.message ?? folderOther?.message}`);
+// A folder that is listable but not searchable (0600): each name is listed but can't be looked at; the values read
+// before are kept in the value index itself, by name. Read once first, with the folder as it should be.
+check(core.storedSecretValueIndex(dataDir).names.has(ALPHA), "unsearchable folder: read first", "the value index didn't read provider-alpha.key with the folder readable");
+fs.chmodSync(join(dataDir, "secrets"), 0o600);
+reset();
+const unsearchable = core.storedSecretValueIndex(dataDir);
+const unsearchableKept = await fetchText(`${B}/unsearchable`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
+const unsearchableOther = await fetchText(`${A}/unsearchable-other`).then(() => undefined, (error) => error);
+await sleep(60);
+fs.chmodSync(join(dataDir, "secrets"), 0o700);
+check(unsearchable.unreadable.includes("provider-alpha.key") && (unsearchable.names.get(ALPHA) ?? []).includes("provider-alpha.key"), "unsearchable folder: kept", `the value index dropped a value read before when the folder couldn't be searched: unreadable ${JSON.stringify(unsearchable.unreadable)}`);
+check(String(unsearchableKept?.cause?.message ?? unsearchableKept?.message).includes(RULE) && unsearchableOther === undefined && got.B.length === 0, "unsearchable folder: refused", `with the folder unsearchable: ${unsearchableKept?.message} / ${unsearchableOther?.message}; B got ${got.B.length}`);
+// A folder that is searchable but not listable (0300), in a process that has read nothing yet: each secret the owner
+// records name is read by its path. The child reports only the refusal's text (names, never a value).
+fs.chmodSync(join(dataDir, "secrets"), 0o300);
+reset();
+const childReport = await new Promise((resolve) => {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    const guard = await import(${JSON.stringify(join(root, "packages/mindstone-gateway/dist/egress-guard.js"))});
+    console.warn = () => {};
+    guard.installEgressGuard();
+    const error = await fetch(process.env.EGRESS_CHILD_TARGET, { headers: { authorization: "Bearer " + process.env.EGRESS_CHILD_VALUE }, signal: AbortSignal.timeout(10000) }).then(() => undefined, (failure) => failure);
+    process.stdout.write(JSON.stringify({ refusal: String(error?.cause?.message ?? error?.message ?? "sent") }));
+  `], { env: { ...process.env, EGRESS_CHILD_TARGET: `${B}/records-seeded`, EGRESS_CHILD_VALUE: ALPHA }, stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  child.stdout.on("data", (chunk) => { out += chunk; });
+  child.on("close", () => { try { resolve(JSON.parse(out)); } catch { resolve({ refusal: `no report: ${out.slice(0, 100)}` }); } });
+});
+await sleep(60);
+fs.chmodSync(join(dataDir, "secrets"), 0o700);
+check(childReport.refusal.includes(RULE) && childReport.refusal.includes("provider-alpha.key") && got.B.length === 0, "unlistable folder: read by records", `a fresh process with the folder unlistable sent a stored value the records name: ${childReport.refusal.slice(0, 200)}; B got ${got.B.length}`);
 const added = [...fs.readdirSync(dataDir, { recursive: true })].filter((name) => !filesBefore.has(name));
 const written = [...fs.readdirSync(dataDir, { recursive: true })].filter((name) => !String(name).startsWith("secrets")).map((name) => join(dataDir, name)).filter((path) => fs.statSync(path).isFile()).filter((path) => VALUES.some((value) => holds(fs.readFileSync(path, "utf-8"), value)));
 check(added.length === 0 && written.length === 0, "kept in memory only", `a kept value reached a file: new ${JSON.stringify(added)}, holding a value ${JSON.stringify(written)}`);
-ok("per secret: a file that can't be read, or a folder that can't be listed, stops nothing else; the values read before are still matched, in memory only");
+ok("per secret: a file that can't be read (renamed too), or a folder that can't be listed or searched, stops nothing else; the values read before are still matched, in memory only; a fresh process reads the secrets the records name");
 
 // A body over the bound is refused as it is written, before the request ends.
 reset();

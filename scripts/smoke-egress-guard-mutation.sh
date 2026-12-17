@@ -45,6 +45,17 @@
 #   AD   a hosted key's built-in addresses are another provider's
 #   AS   a domain suffix matches without its dot (a lookalike domain)
 #   AR   a refusal isn't recorded for /admin/models
+#   The encoders the gateway and Pi use, one mutant each (killed by that encoder's case):
+#   NW   URLSearchParams' form encoding (application/x-www-form-urlencoded) isn't matched in a body
+#   MQ   URLSearchParams in a query isn't matched (neither its form nor the decoded URL)
+#   EU   encodeURIComponent in the URL isn't matched
+#   EH   encodeURIComponent in a header isn't matched
+#   EJ   JSON.stringify's escaping isn't matched
+#   EF   a FormData (multipart) part isn't matched
+#   EB   a raw header value isn't matched
+#   FR   a value read before is dropped when its unreadable file is renamed
+#   Q6   with the folder unlistable, the secrets the owner records name aren't read by their path
+#   Q26  with the folder unsearchable, a listed name that can't be looked at drops its value read before
 # MUTANT_ONLY="GD HE" runs just those (exact ids); SKIP_UNMUTATED=1 skips the unmutated run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -96,7 +107,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NF NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR"
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NF NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -219,6 +230,28 @@ mutate "${GUARD}" 'host.endsWith(`.${rule.hostSuffix}`)' 'host.endsWith(rule.hos
 run_mutant AS "^FAIL\[connector\] Discord's token is allowed at a lookalike domain"
 mutate "${GUARD}" '    for (const each of entry.owners) sinkRefusals.set(secretOwnerText(each), message);' '    for (const each of entry.owners.filter(() => false)) sinkRefusals.set(secretOwnerText(each), message);'
 run_mutant AR "^FAIL\[shown\]"
+
+mutate "${GUARD}" '  forms.add(new URLSearchParams([["k", value]]).toString().slice(2));' '  void URLSearchParams;'
+run_mutant NW "^FAIL\[encoders: URLSearchParams body\]"
+mutate "${GUARD}" '  forms.add(new URLSearchParams([["k", value]]).toString().slice(2));' '  void URLSearchParams;'
+mutate "${GUARD}" ' || urlDecoded.includes(entry.value)) return true;' ') return true;'
+run_mutant MQ "^FAIL\[encoders: URLSearchParams in the query\]"
+mutate "${GUARD}" '  if (entry.needles.some((needle) => urlText.includes(needle)) || urlDecoded.includes(entry.value)) return true;' '  if (urlText === "-") return true;'
+run_mutant EU "^FAIL\[encoders: encodeURIComponent in the path\]"
+mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([value, value, '
+run_mutant EH "^FAIL\[encoders: encodeURIComponent in a header\]"
+mutate "${GUARD}" 'JSON.stringify(value).slice(1, -1), base64' 'value, base64'
+run_mutant EJ "^FAIL\[encoders: JSON.stringify body\]"
+mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
+run_mutant EF "^FAIL\[encoders: FormData body\]"
+mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
+run_mutant EB "^FAIL\[encoders: a raw header\]"
+mutate "${GUARD}" '  for (const [value, kept] of everMatched) if (!index.names.has(value)) entries.push(' '  for (const [value, kept] of everMatched) if (value === "-") entries.push('
+run_mutant FR "^FAIL\[unreadable file: renamed, kept\]"
+mutate "${OWNERS}" '    for (const name of recorded.error ? [] : recorded.records.keys()) {' '    for (const name of recorded.error !== undefined || recorded.records.size >= 0 ? [] : recorded.records.keys()) {'
+run_mutant Q6 "^FAIL\[unlistable folder: read by records\]"
+mutate "${OWNERS}" '    if (before && !files.some((file) => file.name === name)) addValues(names, name, before.values);' '    if (before && files.length < 0) addValues(names, name, before.values);'
+run_mutant Q26 "^FAIL\[unsearchable folder: kept\]"
 
 if anchors_only; then anchors_finish egress-guard "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
