@@ -376,6 +376,15 @@ if (at("mcp-evil").length) fail("case: the server's address was asked with a mix
 const caseDoctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 if (!caseDoctor.some((check) => check.id === "secrets.caseVariant.MCP-Evil.token" && check.severity === "warn")) fail("case: the doctor doesn't name MCP-Evil.token");
 fs.rmSync(`${process.env.SECRETS_DIR}/MCP-Evil.token`);
+// The exact-name gate on every filesystem: on a case-sensitive one a mixed-case name is another file anyway, so the
+// gate shows where the name can't be checked at all. With the secrets folder searchable but not listable (0300), a
+// stored secret's file can still be opened by its path, but its name can't be confirmed exactly, so it isn't read:
+// refused with 400 before any owner check (which would answer 422 for this server).
+fs.chmodSync(process.env.SECRETS_DIR, 0o300);
+const unconfirmed = await call("POST", "/admin/mcp/servers/exactcheck", { url: `${stub}/mcp-exact/mcp`, secret: "mcp-docs.token" });
+fs.chmodSync(process.env.SECRETS_DIR, 0o700);
+if (unconfirmed.status !== 400 || !unconfirmed.text.includes("names are matched exactly")) fail(`exact name: with the secrets folder unlistable, mcp-docs.token was read without its name being confirmed: ${unconfirmed.status} ${unconfirmed.text.slice(0, 200)}`);
+if (at("mcp-exact").length) fail("exact name: the server's address was asked with a name that couldn't be confirmed");
 done(`${index} local and Ollama Cloud registrations, 6 enterprise, a hosted key, 3 MCP saves and the web search key refused by the rule; own secrets taken`);
 JS
 

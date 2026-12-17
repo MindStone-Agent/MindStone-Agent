@@ -20,7 +20,7 @@
 #   P1 the Pi base no longer says it asks about literal values (the gateway must fail closed)
 #   G1 the smoke stores nothing through the API (its own-secret path would never send a value)
 #   X1 memory embedding with an enterprise endpoint no longer applies the rule
-#   Y1 a stored secret's name is no longer matched exactly (case included)
+#   Y1 a stored secret's name is no longer matched exactly (case included), nor refused when it can't be confirmed
 #   B1 storing a secret no longer refuses an owner records file it can't read
 #   RA an MCP tool call reads its token without the rule
 #   RB the doctor no longer names an MCP server whose token is another owner's
@@ -236,7 +236,8 @@ mutate "${EMBEDDING}" '    const unavailable = "error" in endpoint ? endpoint.er
 run_mutant X1 "enterprise-openai: embedding: the doctor's sample request doesn't give the rule and the secret" source "enterprise-openai: embedding: the endpoint was asked"
 
 mutate "${GATEWAY_INDEX}" '    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile())' '    if ((storedSecretNameExact(paths.dataDir, name) || name.length > 0) && lstatSync(secretPath).isFile())'
-run_mutant Y1 "case: MCP server evil with mcp-evil.token beside MCP-Evil.token was not refused with 400"
+# Killed on every filesystem by the unlistable-folder case (on a case-insensitive one the mixed-case case fails too).
+run_mutant Y1 "exact name: with the secrets folder unlistable, mcp-docs.token was read without its name being confirmed"
 
 mutate "${GATEWAY_INDEX}" '        assertSecretRecordsWritable(paths.dataDir);
       } catch (error) {
