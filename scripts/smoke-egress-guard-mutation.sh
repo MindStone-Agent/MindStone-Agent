@@ -186,7 +186,7 @@ run_mutant MU "^FAIL\[fetch: base64 of value: in the query\] to another address"
 mutate "${GUARD}" ' || urlDecoded.includes(entry.value)) return true;' ') return true;'
 run_mutant MD "^FAIL\[fetch: in the URL path\] to another address"
 mutate "${GUARD}" '    if (basic && Buffer.from(basic[1]!, "base64").toString("utf-8").includes(entry.value)) return true;' '    if (basic && basic.length < 0) return true;'
-run_mutant MB "^FAIL\[fetch: Basic user:value\] to another address"
+run_mutant MB "^FAIL\[fetch: Basic user:value, a short value\] to another address"
 mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
 run_mutant NR "^FAIL\[fetch: as is in the body\] to another address"
 mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([value, value, '
