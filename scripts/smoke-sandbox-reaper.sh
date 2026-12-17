@@ -1,31 +1,37 @@
 #!/usr/bin/env bash
-# The exec server's stray reaper (#659): when a command ends, it kills what commands left behind, and nothing else.
+# The exec server's stray reaper (#659): when a command ends, it kills every process except those on its keep list
+# (sandbox/reap.mjs): PID 1, running commands' groups, the server's own group, and processes whose ancestry below PID 1
+# reaches one that started before the server or one whose parent is 0 (`docker exec`).
 #
 # Part 1, any OS, no ports: sandbox/reap.mjs on made-up process tables (REAP_MODULE points at another copy; the mutation
 # check uses that). selectStrays is called directly; reapLeftovers is handed a reader whose table changes between
 # passes, and a kill and a log that record what they get. Each check is named; scripts/smoke-sandbox-reaper-mutation.sh
 # breaks one rule at a time and needs the check named for it to fail.
-#   T1   a command's setsid stray is reaped               T10  the whole table selects exactly the strays
-#   T2   a docker exec process (parent 0) stays           T11  stat parsing: a name with spaces and parentheses
-#   T3   a child of init started before the server stays T12  a group whose members are all zombies is gone
-#   T3b  one started after the server, before the        T13  a stray's own child is reaped with it
-#        command, is reaped                                T14  a three-deep tree is reaped in one finish (each named)
-#   T4   a harness process outside the server stays      T15  a child of a docker exec process stays
-#   T5   a running command's group stays                  T16  a stray whose parent is still dying in the group is reaped
-#   T6   the server stays                                 T17  a fork between the read and the kill is caught next pass
-#   T7   a stray started in the server's tick is reaped  T18  at the pass bound the reap stops and logs the count left
-#   T8   PID 1 stays                                      T19  what the pass bound left is reaped at the next command's end
-#   T9   without the server's start time nothing is reaped
+#   T1   a command's setsid stray is reaped                 T14  a three-deep tree is reaped in one pass (exactly)
+#   T2   a docker exec process (parent 0) stays             T15  a child of a docker exec process stays
+#   T3   a child of init started before the server stays   T16  a stray whose parent is still dying in the group is reaped
+#   T3b  one started after the server, before the          T17  a fork between the read and the kill is caught next pass
+#        command, is reaped                                  T18  at the pass bound the reap stops and logs the count left
+#   T4   a harness process outside the server stays        T19  what the pass bound left is reaped at the next command's end
+#   T5   a running command's group stays                    T20  a server child in a group of its own is reaped
+#   T6   the server stays                                   T21  a server child in the server's group is kept
+#   T7   a stray started in the server's tick is reaped    T22  a docker exec descendant two levels down is kept
+#   T8   PID 1 stays                                        T23  an orphan whose chain holds a pre-server process is kept
+#   T9   without the server's start time nothing is reaped T24  a parent cycle is reaped and the walk ends (T24b: a
+#   T10  the whole table selects exactly the strays             missing parent is reaped)
+#   T11  stat parsing: a name with spaces and parentheses  T25  an orphan re-parented to PID 1, started after the
+#   (T12 is retired: no wait for the group is needed)           server, is reaped: PID 1 doesn't count in the walk
 #
 # Part 2, Linux only (needs /proc): the real server (sandbox/server.mjs, or SERVER) run with node, sharing this script's
 # PID namespace.
 #   L1   a command's setsid stray is reaped after the command ends
 #   L1b  so is one whose parent is a background job that dies only in the group kill
 #   L1c  so is a three-deep tree in a session of its own: the root, its child and its grandchild, each named
-#   L2   kept: a child of this script, and an orphan started before the server
+#   L2   kept: a child of this script, and an orphan in a session of its own started before the server
 #   L3   this script survives the command (it reaches its end)
-#   L5   an orphan this script started after the server, before the command, is reaped when the command ends: the
-#        bound is the server's start, not the command's (the mutation check's W1 needs this leg to fail)
+#   L5   an orphan in a session of its own that this script started after the server, before the command, is reaped
+#        when the command ends: the bound is the server's start, not the command's (the mutation check's W1 needs this
+#        leg to fail). Its own session keeps it out of this script's group, which is the server's group here.
 # L1, L1b, L1c and L5 need orphans adopted by PID 1, as in the sandbox container. Where a subreaper adopts them instead
 # (a desktop session under systemd --user), they are skipped, named in a SKIP line and in the last line, and the
 # others still run. On macOS there is no /proc: the reaper does nothing there, and part 2 prints a SKIP.
@@ -54,7 +60,8 @@ echo "== Sandbox stray reaper smoke test (#659) =="
 
 # --- Part 1: the selection and the passes, on made-up tables -------------------------------------------------------
 node --input-type=module <<'NODE'
-const { parseStat, selectStrays, groupAlive, reapLeftovers } = await import(process.env.REAP_MODULE);
+import { spawnSync } from "node:child_process";
+const { parseStat, selectStrays, reapLeftovers } = await import(process.env.REAP_MODULE);
 let failed = 0;
 const check = (name, ok, detail) => {
   if (ok) console.log(`ok ${name}`);
@@ -62,48 +69,38 @@ const check = (name, ok, detail) => {
 };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const show = (v) => JSON.stringify(v);
-// The server (pid 500) started at tick 1000; the command that just ended (group 750) started at tick 2000; command 700
-// is still running; the harness (pid 400) shares the PID namespace.
+// The launcher (pid 400, started at tick 900) started the server (pid 500, group 500) at tick 1000. Command 700 (its
+// shell, the server's child, in a group of its own) is still running. PID 1 started at tick 1.
 const S = 1000;
 const p = (pid, ppid, pgrp, start, state = "S") => ({ pid, ppid, pgrp, start, state });
-const opts = { serverStart: S, serverPid: 500, runningGroups: new Set([700]), finishedGroup: 750 };
-const server = p(500, 1, 500, S);
-const harness = p(400, 300, 400, 900);
-const stray = p(801, 1, 801, 2050);
-const dockerExec = p(802, 0, 802, 2050);
-const beforeServer = p(803, 1, 803, 999);
-const harnessChild = p(804, 400, 400, 2050);
-const runningMember = p(805, 1, 700, 2050);
-const afterServer = p(806, 1, 806, 1500);
-const sameTick = p(807, 1, 807, S);
+const opts = { serverStart: S, serverPid: 500, serverGroup: 500, runningGroups: new Set([700]) };
 const init = p(1, 0, 1, 1);
+const launcher = p(400, 300, 400, 900);
+const server = p(500, 400, 500, S);
+const runningShell = p(700, 500, 700, 1800);
+const base = [init, launcher, server, runningShell];
 const sel = (entries, o = opts) => selectStrays(entries, o);
 const one = (name, entries, want, o) => {
-  const got = sel([server, harness, ...entries], o);
+  const got = sel([...base, ...entries], o);
   check(name, same(got, want), `selected ${show(got)} from ${show(entries)}, wanted ${show(want)}`);
 };
-one("T1 a command's setsid stray is reaped", [stray], [801]);
-one("T2 a docker exec process (parent 0) started during the command stays", [dockerExec], []);
-one("T3 a child of init started before the server stays", [beforeServer], []);
-one("T3b a child of init started after the server but before the command is reaped", [afterServer], [806]);
-one("T4 a harness process outside the server stays", [harnessChild], []);
-one("T5 a running command's group stays", [runningMember], []);
+one("T1 a command's setsid stray is reaped", [p(801, 1, 801, 2050)], [801]);
+one("T2 a docker exec process (parent 0) started during the command stays", [p(802, 0, 802, 2050)], []);
+one("T3 a child of init started before the server stays", [p(803, 1, 803, 999)], []);
+one("T3b a child of init started after the server but before the command is reaped", [p(806, 1, 806, 1500)], [806]);
+one("T4 a harness process outside the server stays", [p(804, 400, 400, 2050)], []);
+one("T5 a running command's group stays", [p(705, 700, 700, 1900), p(706, 1, 700, 1950)], []);
+one("T6 the server stays", [], []);
+one("T7 a stray started in the server's own clock tick is reaped", [p(807, 1, 807, S)], [807]);
+one("T8 PID 1 stays", [], []);
 {
-  // Only the server rule keeps the server here: its parent is 1 and it started in its own tick.
-  const got = sel([server]);
-  check("T6 the server stays", same(got, []), `selected ${show(got)}`);
-}
-one("T7 a stray started in the server's own clock tick is reaped", [sameTick], [807]);
-one("T8 PID 1 stays", [init], []);
-{
-  const got = sel([server, harness, stray, sameTick, afterServer], { ...opts, serverStart: undefined });
+  const got = sel([...base, p(801, 1, 801, 2050)], { ...opts, serverStart: undefined });
   check("T9 without the server's start time nothing is reaped", same(got, []), `selected ${show(got)}`);
 }
-{
-  const table = [init, harness, server, stray, dockerExec, beforeServer, harnessChild, runningMember, afterServer, sameTick];
-  const got = sel(table);
-  check("T10 the whole table selects exactly the strays", same(got, [801, 806, 807]), `selected ${show(got)}`);
-}
+one("T10 the whole table selects exactly the strays", [
+  p(801, 1, 801, 2050), p(802, 0, 802, 2050), p(803, 1, 803, 999), p(804, 400, 400, 2050), p(705, 700, 700, 1900),
+  p(806, 1, 806, 1500), p(807, 1, 807, S), p(860, 500, 860, 2100), p(870, 500, 500, 2100), p(881, 802, 881, 2060),
+], [801, 806, 807, 860]);
 {
   // A full 52-field line; the name holds spaces and parentheses. starttime (field 22) is 98765.
   const after = ["S", "1", "123", "123", "0", "-1", "4194560", "0", "0", "0", "0", "0", "0", "0", "0", "20", "0", "1", "0", "98765"];
@@ -112,22 +109,29 @@ one("T8 PID 1 stays", [init], []);
   const want = { pid: 123, ppid: 1, pgrp: 123, state: "S", start: 98765 };
   check("T11 stat parsing: a name with spaces and parentheses", same(got, want), `parsed ${show(got)}, wanted ${show(want)}`);
 }
-{
-  const zombies = [p(900, 1, 900, 2050, "Z"), p(901, 1, 900, 2050, "Z"), stray];
-  const gone = !groupAlive(zombies, 900);
-  const alive = groupAlive([...zombies, p(902, 1, 900, 2050)], 900);
-  check("T12 a group whose members are all zombies is gone", gone && alive, `all zombies alive=${!gone}, with a sleeping member alive=${alive}`);
-}
+// (T12, the wait for the finished command's group, is retired: deny by default needs no wait.)
 one("T13 a stray's own child is reaped with it", [p(810, 1, 810, 2050), p(811, 810, 810, 2060)], [810, 811]);
 one("T15 a child of a docker exec process stays", [p(812, 0, 812, 2050), p(813, 812, 812, 2060)], []);
+// The finished command's background job (751, group 750) is still dying, adopted by PID 1; its setsid child names it.
+one("T16 a stray whose parent is still dying in the finished command's group is reaped", [p(751, 1, 750, 2010), p(831, 751, 831, 2060)], [751, 831]);
+one("T20 a server child that left the command's group (a group of its own) is reaped, with its child", [p(860, 500, 860, 2100), p(861, 860, 860, 2110), p(862, 500, 500, 2100)], [860, 861]);
+one("T21 a server child in the server's group is kept", [p(870, 500, 500, 2100), p(871, 870, 500, 2110)], []);
+one("T22 a docker exec descendant two levels down is kept", [p(880, 0, 880, 2050), p(881, 880, 881, 2060), p(882, 881, 881, 2070)], []);
+one("T23 an orphan whose chain holds a process started before the server is kept", [p(890, 1, 890, 950), p(891, 890, 891, 2050)], []);
 {
-  // The finished command's shell (750, the server's child) still dying at the cap; its setsid child names it as parent.
-  const got = sel([server, p(750, 500, 750, 2000), p(831, 750, 831, 2060)]);
-  check("T16 a stray whose parent is still dying in the finished command's group is reaped", same(got, [831]), `selected ${show(got)}`);
+  // A cycle (a torn read can show one) must end the walk; it runs in a child process so a walk that loops fails here.
+  const code = `const { selectStrays } = await import(${show(process.env.REAP_MODULE)});
+    const p = (pid, ppid, pgrp, start) => ({ pid, ppid, pgrp, start, state: "S" });
+    console.log(JSON.stringify(selectStrays([p(1, 0, 1, 1), p(500, 400, 500, 1000), p(895, 896, 895, 2050), p(896, 895, 896, 2050)], { serverStart: 1000, serverPid: 500, serverGroup: 500, runningGroups: new Set() })));`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 10000 });
+  const got = r.stdout.trim();
+  check("T24 a table with a parent cycle is reaped and the walk ends", r.status === 0 && got === "[895,896]", `status ${r.status}, signal ${r.signal}, output ${show(got)}`);
 }
+one("T24b a chain with a parent missing from the table is reaped", [p(897, 999, 897, 2050)], [897]);
+one("T25 an orphan re-parented to PID 1, started after the server, is reaped", [p(898, 1, 898, 2050), p(899, 898, 898, 2060)], [898, 899]);
 
 // reapLeftovers with a scripted /proc: tables[i] is what the i-th read returns (the last one repeats).
-async function run(tables, { passes = 5, finishedGroup = 750 } = {}) {
+async function run(tables, { passes = 5 } = {}) {
   let reads = 0;
   const killed = [];
   const logs = [];
@@ -137,28 +141,28 @@ async function run(tables, { passes = 5, finishedGroup = 750 } = {}) {
     pause: async () => undefined,
     log: (text) => logs.push(text),
   };
-  const result = await reapLeftovers(io, { serverStart: S, serverPid: 500, runningGroups: () => new Set([700]), finishedGroup, waitPolls: 50, passes });
+  const result = await reapLeftovers(io, { serverStart: S, serverPid: 500, serverGroup: 500, runningGroups: () => new Set([700]), passes });
   return { ...result, kills: killed, logs, reads };
 }
 {
-  // T14: a setsid root, its child and its grandchild, all in one finish; the next read finds nothing.
-  const r = await run([[server, harness, p(821, 1, 821, 2050), p(822, 821, 821, 2060), p(823, 822, 821, 2070)], [server, harness]]);
-  check("T14 a three-deep tree is reaped in one finish: the root", r.kills.includes(821), show(r));
-  check("T14 a three-deep tree is reaped in one finish: its child", r.kills.includes(822), show(r));
-  check("T14 a three-deep tree is reaped in one finish: its grandchild", r.kills.includes(823), show(r));
+  // T14: a setsid root, its child and its grandchild go in the first pass; the second read finds nothing.
+  const r = await run([[...base, p(821, 1, 821, 2050), p(822, 821, 821, 2060), p(823, 822, 821, 2070)], base]);
+  const exact = same(r.kills, [821, 822, 823]) && same(r.left, []) && r.reads === 2;
+  check("T14 a three-deep tree is reaped in one pass: the root", exact, `wanted kills [821,822,823] in one pass; ${show(r)}`);
+  check("T14 a three-deep tree is reaped in one pass: its child", exact, `wanted kills [821,822,823] in one pass; ${show(r)}`);
+  check("T14 a three-deep tree is reaped in one pass: its grandchild", exact, `wanted kills [821,822,823] in one pass; ${show(r)}`);
 }
 {
-  // T17: 842 was forked between the first read and the kill; by the second read init has it.
-  const r = await run([[server, harness, p(841, 1, 841, 2050)], [server, harness, p(842, 1, 842, 2100)], [server, harness]]);
+  // T17: 842 was forked between the first read and the kill; the second read sees it.
+  const r = await run([[...base, p(841, 1, 841, 2050)], [...base, p(842, 1, 842, 2100)], base]);
   check("T17 a process that forks between the read and the kill is caught on the next pass", same(r.kills, [841, 842]) && same(r.left, []) && r.logs.length === 0, show(r));
 }
 {
-  // T18, T19: a process that keeps forking: every read finds a new one. With 2 passes, the third is left, and logged.
-  const forking = [850, 851, 852].map((pid) => [server, harness, p(pid, 1, pid, 2000 + pid)]);
+  // T18, T19: a process that keeps forking: every read finds a new one. With 2 passes the third is left, and logged.
+  const forking = [850, 851, 852].map((pid) => [...base, p(pid, 1, pid, 2000 + pid)]);
   const r = await run(forking, { passes: 2 });
   check("T18 at the pass bound the reap stops and logs how many are still selected", same(r.kills, [850, 851]) && same(r.left, [852]) && r.logs.length === 1 && r.logs[0].includes("with 1 still selected"), show(r));
-  // The next command (group 760) ends: 852 started after the server, so its reap takes it.
-  const next = await run([[server, harness, p(852, 1, 852, 2852)], [server, harness]], { finishedGroup: 760 });
+  const next = await run([[...base, p(852, 1, 852, 2852)], base]);
   check("T19 what the pass bound left is reaped when the next command ends", same(next.kills, [852]), show(next));
 }
 if (failed) { console.log(`${failed} synthetic check(s) failed`); process.exit(1); }
@@ -206,12 +210,13 @@ call_exec() { # call_exec COMMAND: the NDJSON response, decoded output lines the
 }
 
 TAG=$((RANDOM % 9000 + 1000))
-# Before the server: a child of this script, and an orphan (L2). The subshell has exited when orphan returns (bash
-# waits for it), so the orphan already has its new parent.
+# Before the server: a child of this script, and an orphan in a session of its own (L2), out of this script's group,
+# which the server joins. The subshell has exited when orphan returns (bash waits for it), so the orphan already has
+# its new parent. setsid doesn't fork here (the subshell's child isn't a group leader), so the pid is the sleep's.
 sleep "7${TAG}3" </dev/null >/dev/null 2>&1 &
 CHILD_CANARY=$!
 PIDS+=("${CHILD_CANARY}")
-ORPHAN_CANARY="$(orphan sleep "7${TAG}4")"
+ORPHAN_CANARY="$(orphan setsid sleep "7${TAG}4")"
 PIDS+=("${ORPHAN_CANARY}")
 ADOPTER="$(field "${ORPHAN_CANARY}" 4)"
 echo "an orphan here is adopted by pid ${ADOPTER}"
@@ -222,8 +227,8 @@ SERVER_PID=$!
 PIDS+=("${SERVER_PID}")
 for _ in $(seq 1 100); do curl -fs "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 && break; sleep 0.05; done
 curl -fs "http://127.0.0.1:${PORT}/health" >/dev/null || { echo "the exec server did not start: $(cat "${TMP_DIR}/server.log")" >&2; exit 1; }
-# After the server, before the command: an orphan of this script's own (L5).
-LATE_ORPHAN="$(orphan sleep "7${TAG}6")"
+# After the server, before the command: an orphan in a session of its own (L5).
+LATE_ORPHAN="$(orphan setsid sleep "7${TAG}6")"
 PIDS+=("${LATE_ORPHAN}")
 check "control: the canaries and the late orphan are running before the command" 'alive "${CHILD_CANARY}" "sleep 7${TAG}3" && alive "${ORPHAN_CANARY}" "sleep 7${TAG}4" && alive "${LATE_ORPHAN}" "sleep 7${TAG}6"'
 

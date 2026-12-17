@@ -2,12 +2,21 @@
 // selectStrays works on parsed /proc entries, and reapLeftovers is handed its reads, kills, pauses and log, so
 // scripts/smoke-sandbox-reaper.sh tests both on made-up process tables on any OS.
 //
-// A stray is a process a command started that left the command's process group (setsid, a new group), so the group
-// kill at the end of the command missed it. Once the process that started it has exited, its parent is PID 1. Its own
-// children still name it as their parent until it dies, so they are selected with it, and so are theirs. A process
-// whose parent is 0 (a `docker exec` process, the health check) is never a root, nor is one that started before the
-// server (init's older children). The bound is the server's start, not the command's: anything one command's reap
-// misses (a fork between a read and the kill past the last pass) is still taken when the next command ends.
+// Deny by default: when a command ends, every process is killed except those on a keep list. What a command leaves
+// behind is whatever it started that outlived it, however it got there; listing that would mean listing every way out,
+// so the list is of what to keep instead:
+//   1. PID 1.
+//   2. A process in a running command's process group.
+//   3. A process in the server's own process group: the server itself and its helpers. A command can't join it: each
+//      command is spawned detached, in a session of its own, and a process can only join a group in its own session.
+//   4. A process whose ancestry reaches a process that started before the server, or one whose parent is 0 (a
+//      `docker exec` process: the health check, an admin's shell, and everything they start). The walk goes by parent
+//      from the process itself upward and stops at the server and at PID 1 without counting either: every orphan's
+//      parent is PID 1, and PID 1 always started before the server, so counting it would keep every orphaned stray.
+//      Only a real ancestor below PID 1 counts.
+// Everything else is reaped: what the server started outside rules 2 and 3, and orphans whose whole chain up to PID 1
+// started after the server. The bound is the server's start, not the command's: whatever one command's reap misses is
+// tried again when the next command ends.
 
 /**
  * Parses /proc/<pid>/stat. The name (field 2) is cut at the LAST ")", since a name may hold spaces and parentheses.
@@ -30,65 +39,46 @@ export function parseStat(text) {
 }
 
 /**
- * The pids to kill, in table order: every stray, and every process it started. A process is kept (never selected,
- * and the walk doesn't go through it) when it is the server, is in a running command's group, or started before the
- * server. A root is a process that isn't kept and either
- *   - has PID 1 as its parent (a parent of 0, a `docker exec` process, never matches), or
- *   - while the finished command's group is still dying, has a parent in that group and is not in it itself.
- * Then every descendant of a root (by parent, in this table) that isn't kept is selected with it.
- * Without a known serverStart (no /proc, or the read failed) nothing is selected.
+ * The pids to kill, in table order: every process not on the keep list above. The ancestry walk (rule 4) uses only this
+ * table. A parent missing from it (it exited between the reads, or isn't visible) ends the walk with nothing found, and
+ * so does a cycle (a torn read can show one): the chain is then treated as started after the server, and reaped. A
+ * parent is missing when it exited between the reads (its children then belong to PID 1 anyway) or when the server
+ * can't see it; either way the chain counts as started after the server. Without a known serverStart and serverGroup
+ * (no /proc, or the read failed) nothing is selected.
  */
-export function selectStrays(entries, { serverStart, serverPid, runningGroups, finishedGroup }) {
-  if (!Number.isFinite(serverStart)) return [];
+export function selectStrays(entries, { serverStart, serverPid, serverGroup, runningGroups }) {
+  if (!Number.isFinite(serverStart) || !Number.isFinite(serverGroup)) return [];
   const byPid = new Map(entries.map((e) => [e.pid, e]));
-  const kept = (e) => e.pid === serverPid || runningGroups.has(e.pgrp) || !(e.start >= serverStart);
-  const isRoot = (e) => {
-    if (kept(e)) return false;
-    if (e.ppid === 1) return true;
-    const parent = byPid.get(e.ppid);
-    return finishedGroup !== undefined && parent !== undefined && parent.pgrp === finishedGroup && e.pgrp !== finishedGroup;
+  const anchored = (e) => {
+    const seen = new Set();
+    for (let cur = e; cur !== undefined; cur = byPid.get(cur.ppid)) {
+      if (cur.pid === serverPid || cur.pid === 1) return false;
+      if (seen.has(cur.pid)) return false;
+      seen.add(cur.pid);
+      if (!(cur.start >= serverStart)) return true;
+      if (cur.ppid === 0) return true;
+    }
+    return false;
   };
-  const children = new Map();
-  for (const e of entries) children.set(e.ppid, [...(children.get(e.ppid) ?? []), e]);
-  const selected = new Set();
-  const stack = entries.filter(isRoot);
-  while (stack.length) {
-    const e = stack.pop();
-    if (selected.has(e.pid)) continue;
-    selected.add(e.pid);
-    for (const child of children.get(e.pid) ?? []) if (!kept(child)) stack.push(child);
-  }
-  return entries.filter((e) => selected.has(e.pid)).map((e) => e.pid);
-}
-
-/** True while some process in the group is still alive: a zombie (state Z) has already exited and doesn't count. */
-export function groupAlive(entries, pgrp) {
-  return entries.some((e) => e.pgrp === pgrp && e.state !== "Z");
+  const keep = (e) => e.pid === 1 || runningGroups.has(e.pgrp) || e.pgrp === serverGroup || anchored(e);
+  return entries.filter((e) => !keep(e)).map((e) => e.pid);
 }
 
 /**
  * One reap, when a command ends. io: read() -> entries or null (no /proc), kill(pid), pause(), log(line).
- * First it waits, up to waitPolls pauses, for the finished command's group to die: the group was just sent SIGKILL,
- * and a stray whose parent is still dying in it shows that parent, not PID 1, until the parent has exited. At the cap
- * it goes on with what it sees.
- * Then it selects and kills, and reads again, until a pass selects nothing: a process can fork between a read and the
- * kill. After `passes` passes that each killed something it stops, and if processes are still selected it logs how
- * many; they started after the server, so the next command's reap takes them. Returns what it killed and left.
+ * It selects and kills, and reads again, until a pass selects nothing: a process can fork between a read and the kill.
+ * After `passes` passes that each killed something it stops, and if processes are still selected it logs how many;
+ * they started after the server, so each later command's reap tries them again. A process the server can't signal
+ * (one run as root) is selected at every pass and logged at every command's end. Returns what it killed and left.
  */
-export async function reapLeftovers(io, { serverStart, serverPid, runningGroups, finishedGroup, waitPolls, passes }) {
-  if (!Number.isFinite(serverStart)) return { killed: [], left: [] };
+export async function reapLeftovers(io, { serverStart, serverPid, serverGroup, runningGroups, passes }) {
   let entries = await io.read();
-  if (!entries) return { killed: [], left: [] };
-  for (let i = 0; i < waitPolls && groupAlive(entries, finishedGroup); i += 1) {
-    await io.pause();
-    entries = (await io.read()) ?? [];
-  }
   const killed = [];
-  for (let pass = 0; ; pass += 1) {
-    const pids = selectStrays(entries, { serverStart, serverPid, runningGroups: runningGroups(), finishedGroup });
-    if (pids.length === 0) return { killed, left: [] };
+  for (let pass = 0; entries; pass += 1) {
+    const pids = selectStrays(entries, { serverStart, serverPid, serverGroup, runningGroups: runningGroups() });
+    if (pids.length === 0) break;
     if (pass >= passes) {
-      io.log(`reap stopped at its bound of ${passes} passes with ${pids.length} still selected; the next command's reap takes them`);
+      io.log(`reap stopped at its bound of ${passes} passes with ${pids.length} still selected; each command's end tries again`);
       return { killed, left: pids };
     }
     for (const pid of pids) { io.kill(pid); killed.push(pid); }
@@ -96,4 +86,5 @@ export async function reapLeftovers(io, { serverStart, serverPid, runningGroups,
     const next = await io.read();
     entries = next ?? [];
   }
+  return { killed, left: [] };
 }

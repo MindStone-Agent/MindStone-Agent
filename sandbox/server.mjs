@@ -14,7 +14,7 @@
 // A client that goes away (the turn was stopped) kills the command's whole process group.
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { constants, createWriteStream, readFileSync } from "node:fs";
+import { constants, createWriteStream, existsSync, readFileSync } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
@@ -199,31 +199,33 @@ async function readProc() {
   return entries;
 }
 
-// The server's own start, in clock ticks since boot (/proc/self/stat field 22), read once; undefined without /proc.
-// The reaper never selects a process that started before it.
-const SERVER_START = (() => {
-  try { return parseStat(readFileSync("/proc/self/stat", "utf8"))?.start; } catch { return undefined; }
+// The server's own /proc entry, read once: its start (clock ticks since boot, field 22) is the reaper's bound, and its
+// process group is where its helpers run (sandbox/reap.mjs, rules 3 and 4). Undefined without /proc (macOS), where
+// the reaper does nothing; if /proc is there but the read fails, that is logged once, and the reaper does nothing.
+const SELF = (() => {
+  try { return parseStat(readFileSync("/proc/self/stat", "utf8")) ?? undefined; } catch { return undefined; }
 })();
-// The reaper's bounds (sandbox/reap.mjs). It waits for the finished command's group to die, polling every 20 ms for
-// up to 1 s: a stray whose parent is still dying in that group shows that parent, not PID 1, until it has exited. At
-// the cap it reaps with what /proc shows then. It then makes at most 5 passes: a stray is selected with its whole
-// tree in one pass, so another pass is needed only for a process forked between a read and the kill. Five covers a
-// burst of those while a process that keeps forking can't hold the reaper; what is left is logged and taken by the
-// next command's reap, since it started after the server.
-const REAP_WAIT_POLLS = 50;
+if (SELF === undefined && existsSync("/proc/self")) {
+  console.log("[mindstone-sandbox] the server's start time can't be read from /proc: processes commands leave behind won't be stopped");
+}
+const SERVER_START = SELF?.start;
+// The reaper's passes (sandbox/reap.mjs): it selects, kills and looks again, every 20 ms, until a pass selects nothing,
+// at most 5 times. A tree is selected whole in one pass, so another pass is needed only for a process forked between a
+// look and the kill. Five covers a burst of those while a process that keeps forking can't hold the reaper; what is
+// left is logged, and each later command's reap tries again, since it started after the server.
 const REAP_POLL_MS = 20;
 const REAP_PASSES = 5;
 
 /**
- * Kills what commands left behind (#659), after the command whose group was finishedGroup ends: processes whose parent
- * is PID 1 and that started after this server, with every process they started, other than this server and anything
- * in a running command's group (selectStrays and reapLeftovers in sandbox/reap.mjs). A `docker exec` process and the
- * health check are never selected (their parent is 0), nor is anything that started before the server. A process an
- * admin's shell left behind, or (on a Linux host, outside the container) one another program started after the server
- * and init adopted, is selected. Without /proc (macOS) it does nothing. Nothing waits for it: the command's response
- * is sent while it runs.
+ * Kills what commands left behind (#659), when a command ends: every process except PID 1, the members of running
+ * commands' groups and of the server's own group, and processes whose ancestry (below PID 1, up to the server) reaches
+ * one that started before the server or one whose parent is 0 (selectStrays and reapLeftovers in sandbox/reap.mjs).
+ * So a `docker exec` process and the health check stay, with everything they start, and so does anything older than
+ * the server. A process an admin's shell left running after the shell exited is stopped. A process the server can't
+ * signal (run as root) is logged and stays. Without /proc (macOS) it does nothing. Nothing waits for it: the
+ * command's response is sent while it runs.
  */
-async function reapStrays(finishedGroup) {
+async function reapStrays() {
   if (!Number.isFinite(SERVER_START)) return;
   const io = {
     read: readProc,
@@ -234,9 +236,8 @@ async function reapStrays(finishedGroup) {
   await reapLeftovers(io, {
     serverStart: SERVER_START,
     serverPid: process.pid,
+    serverGroup: SELF?.pgrp,
     runningGroups: () => new Set([...running].map((child) => child.pid).filter(Boolean)),
-    finishedGroup,
-    waitPolls: REAP_WAIT_POLLS,
     passes: REAP_PASSES,
   });
 }
@@ -332,7 +333,7 @@ async function exec(req, res, body) {
     const rest = decoder.end();
     if (rest) capped.push(Buffer.from(rest, "utf8"));
     if (log) { capped.finish(logPath); log.end(); }
-    reapStrays(child.pid).catch(() => undefined);
+    reapStrays().catch(() => undefined);
     void pruneOutputLogs(logDir);
     line(result);
     res.end();
