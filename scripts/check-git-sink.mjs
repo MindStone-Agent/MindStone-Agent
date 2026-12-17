@@ -4,9 +4,10 @@
 // sandbox/git-sealed.mjs for the exec server. A guard against the common ways of spawning git, not a proof that no
 // other way exists: it fails, naming file:line, on the spawn forms below, and on no other.
 //   - shell (install-stack.sh, install.sh, deploy/**/*.sh, scripts/*.sh that aren't tests): git as a command word (at
-//     the start, or after ; | & ( $( ` { !, if, elif, while, until, then, do, else; after command, exec [-a NAME],
-//     builtin, time, nohup, xargs, sudo, nice, timeout, xcrun, stdbuf, each with its options; after env with its
-//     options and assignments; after NAME=value), with or without a folder before it; "git" quoted as a word; a
+//     the start, or after ; | & ( $( ` { !, if, elif, while, until, then, do, else; after command -p or --; after
+//     builtin, time, nohup, exec, xargs, sudo, nice, timeout, xcrun or stdbuf, each with its options, an option's own
+//     argument (-I {}, -o L, -s KILL, -a NAME) and a number (timeout 5); after env with its options (-u NAME, -C DIR)
+//     and assignments; after NAME=value), with or without a folder before it; "git" quoted as a word; a
 //     variable set to git, or to git's path ($(command -v git), $(which git), $(type -P git)); ${NAME:-git} and the
 //     like; a quoted command starting with git given to eval or to sh, bash, zsh or dash -c. Quoted text, comments
 //     and here-document bodies are otherwise text, not commands ($(...) and `...` inside "..." are code).
@@ -119,7 +120,7 @@ export function shellCode(text) {
 
 const SHELL_GIT = new RegExp(
   String.raw`(?:^|[;&|(\x60{!]|\$\(|\b(?:then|do|else|if|elif|while|until)\b)\s*` +
-  String.raw`(?:(?:command|builtin|time|nohup|exec(?:\s+-a\s+\S+)?|xargs(?:\s+-\S+)*|sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*|nice(?:\s+-n\s+\S+|\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+|xcrun(?:\s+-\S+)*|stdbuf(?:\s+-\S+)*)\s+|env(?:\s+(?:-u\s+\S+|-\S+|[A-Za-z_][A-Za-z0-9_]*=\S*))*\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*` +
+  String.raw`(?:command(?:\s+(?:-p|--))*\s+|(?:builtin|time|nohup|exec|xargs|sudo|nice|timeout|xcrun|stdbuf)(?:\s+(?:--|-\S+(?:\s+(?!(?:\S*\/)?git(?:\s|$))[^-\s]\S*)?|\d\S*))*\s+|env(?:\s+(?:--|-[uC]\s+\S+|-\S+|[A-Za-z_][A-Za-z0-9_]*=\S*))*\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*` +
   String.raw`(?:\S*/)?git(?=\s|$|;|\)|&|\|)`,
 );
 const SHELL_GIT_VAR = /(?:^|\s)[A-Za-z_][A-Za-z0-9_]*=(?:\S*\/)?git(?=\s|$|;)/;
@@ -281,6 +282,15 @@ function selftest() {
     ["which git in a variable", "G=$(which git)"],
     ["eval of git", 'eval "git status"'],
     ["bash -c git", "bash -c 'git status'"],
+    ["command -p git", "command -p git status"],
+    ["command -- git", "command -- git status"],
+    ["time -p git", "time -p git status"],
+    ["timeout -s KILL 5 git", "timeout -s KILL 5 git status"],
+    ["stdbuf -o L git", "stdbuf -o L git status"],
+    ["xargs -I {} git", "echo x | xargs -I {} git {}"],
+    ["nohup -- git", "nohup -- git status"],
+    ["exec -c git", "exec -c git status"],
+    ["env -C / git", "env -C / git status"],
   ];
   for (const [label, line] of sh) fires(`shell: ${label}`, scanShell(`#!/bin/bash\n${line}\n`), 2);
   const allowed = [
