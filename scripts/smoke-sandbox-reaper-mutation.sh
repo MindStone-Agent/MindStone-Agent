@@ -38,15 +38,20 @@ anchors_only || echo "unmutated copy: test passes"
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 K1 the PID 1 keep is dropped@@  const keep = (e) => e.pid === 1 || @@  const keep = (e) => @@T8 PID 1 stays
-K2 running commands' groups are not kept (rule 2)@@runningGroups.has(e.pgrp) || @@@@T5 a running command's group stays
+K2 running commands' sessions are not kept (rule 2)@@runningSessions.has(e.session) || @@@@T5 a running command's group stays
+K2b rule 2 keeps running commands' groups only, not their sessions@@runningSessions.has(e.session) || @@runningSessions.has(e.pgrp) || @@T26 a running command's process in a group of its own, same session, is kept while the command runs
 K3 the server's group is not kept (rule 3)@@e.pgrp === serverGroup || @@@@T21 a server child in the server's group is kept
 K4 the walk doesn't stop at the server@@      if (cur.pid === serverPid || cur.pid === 1) return false;@@      if (cur.pid === 1) return false;@@T20 a server child that left the command's group (a group of its own) is reaped, with its child
 K5 PID 1 counts in the walk as started before the server@@      if (cur.pid === serverPid || cur.pid === 1) return false;@@      if (cur.pid === serverPid) return false;@@T25 an orphan re-parented to PID 1, started after the server, is reaped
 K6 a parent of 0 doesn't keep (docker exec)@@      if (cur.ppid === 0) return true;\n@@@@T2 a docker exec process (parent 0) started during the command stays
+K6b a parent of 0 keeps only the process itself@@      if (cur.ppid === 0) return true;@@      if (cur.ppid === 0 && cur === e) return true;@@T15 a child of a docker exec process stays
+K6c a parent of 0 keeps only the process and its child@@      if (cur.ppid === 0) return true;@@      if (cur.ppid === 0 && (cur === e || cur.pid === e.ppid)) return true;@@T22 a docker exec descendant two levels down is kept
 K7 starting before the server doesn't keep@@      if (!(cur.start >= serverStart)) return true;\n@@@@T3 a child of init started before the server stays
 K7b the start bound moves past the server's own tick@@!(cur.start >= serverStart)@@!(cur.start > serverStart)@@T7 a stray started in the server's own clock tick is reaped
 K8 an unknown server start reaps everything@@  if (!Number.isFinite(serverStart) || !Number.isFinite(serverGroup)) return [];@@  serverStart ??= 0;@@T9 without the server's start time nothing is reaped
+K8b an unknown server group falls through to the other rules@@  if (!Number.isFinite(serverStart) || !Number.isFinite(serverGroup)) return [];@@  if (!Number.isFinite(serverStart)) return [];@@T9b without the server's group nothing is reaped
 K9 the cycle guard is dropped@@      if (seen.has(cur.pid)) return false;\n@@@@T24 a table with a parent cycle is reaped and the walk ends
+K11 the walk doesn't go above the process itself@@for (let cur = e; cur !== undefined; cur = byPid.get(cur.ppid))@@for (let cur = e; cur !== undefined; cur = undefined)@@T23 an orphan whose chain holds a process started before the server is kept
 K10 a missing parent keeps the chain@@    }\n    return false;\n  };@@    }\n    return true;\n  };@@T24b a chain with a parent missing from the table is reaped
 R9 a single pass@@    const next = await io.read();\n    entries = next ?? [];@@    return { killed, left: [] };@@T17 a process that forks between the read and the kill is caught on the next pass
 R10 the pass bound stops without a log@@      io.log(`reap stopped at its bound of ${passes} passes with ${pids.length} still selected; each command's end tries again`);\n@@@@T18 at the pass bound the reap stops and logs how many are still selected

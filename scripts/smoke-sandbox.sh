@@ -472,7 +472,7 @@ for _ in $(seq 1 20); do sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DOCKER
 sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DOCKER_EXEC_SLEEP}" || fail "control: the docker exec sleep 60 is not running as uid 1000 with parent 0: $(sandbox_exec 'ps -eo ppid,uid,cmd')"
 REAP_PROBE="$(curl -s -m 30 -X POST -H "authorization: Bearer ${SANDBOX_TOKEN}" "http://127.0.0.1:${RELAY_PORT}/v1/exec" -d '{"command":"echo REAP-PROBE","cwd":"/workspace/reap"}')"
 grep -q '"exit":0' <<<"${REAP_PROBE}" || fail "the command after the docker exec did not finish: ${REAP_PROBE}"
-sleep 1.5 # past the reaper's wait for the command's group
+sleep 1.5 # past the reaper's passes (at most 5, 20 ms apart, with their reads)
 sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DOCKER_EXEC_SLEEP}" || fail "a docker exec process (sleep 60, started before the command) was killed when the command ended"
 echo "ok: a docker exec process started before a command is still running after it"
 # The same for one started while a command runs, as the health check does every 10 s: the server's start bound can't
@@ -488,7 +488,7 @@ sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DURING_SLEEP}" || fail "control
 sandbox_exec "ps -eo uid,cmd" | grep -Eq '^ *1000 +sleep 3$' || fail "control: the docker exec sleep 61 did not start while the long command ran"
 wait "${LONG_CURL}" || fail "the long command's call failed"
 grep -q '"exit":0' "${TEMP_RUNTIME}/long.ndjson" || fail "the long command did not finish: $(cat "${TEMP_RUNTIME}/long.ndjson")"
-sleep 1.5 # past the reaper's wait for the command's group
+sleep 1.5 # past the reaper's passes (at most 5, 20 ms apart, with their reads)
 sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DURING_SLEEP}" || fail "a docker exec process (sleep 61, started while a command ran) was killed when the command ended"
 echo "ok: a docker exec process started during a command is still running after it"
 # Invalid UTF-8 (each byte decodes to three) doesn't push Pi past its spill limit onto the gateway's disk.

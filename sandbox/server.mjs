@@ -218,12 +218,12 @@ const REAP_PASSES = 5;
 
 /**
  * Kills what commands left behind (#659), when a command ends: every process except PID 1, the members of running
- * commands' groups and of the server's own group, and processes whose ancestry (below PID 1, up to the server) reaches
- * one that started before the server or one whose parent is 0 (selectStrays and reapLeftovers in sandbox/reap.mjs).
- * So a `docker exec` process and the health check stay, with everything they start, and so does anything older than
- * the server. A process an admin's shell left running after the shell exited is stopped. A process the server can't
- * signal (run as root) is logged and stays. Without /proc (macOS) it does nothing. Nothing waits for it: the
- * command's response is sent while it runs.
+ * commands' sessions and of the server's own group, and processes whose ancestry (below PID 1, up to the server)
+ * reaches one that started before the server or one whose parent is 0 (selectStrays and reapLeftovers in
+ * sandbox/reap.mjs). So a `docker exec` process and the health check stay, with everything they start, and so does
+ * anything older than the server. A process an admin's shell left running after the shell exited is stopped. A process
+ * the server can't signal (run as root) that isn't kept is logged and stays. Without /proc (macOS) it does nothing.
+ * Nothing waits for it: the command's response is sent while it runs.
  */
 async function reapStrays() {
   if (!Number.isFinite(SERVER_START)) return;
@@ -237,7 +237,8 @@ async function reapStrays() {
     serverStart: SERVER_START,
     serverPid: process.pid,
     serverGroup: SELF?.pgrp,
-    runningGroups: () => new Set([...running].map((child) => child.pid).filter(Boolean)),
+    // A command's shell leads its own session (spawned detached), so its pid is the session id.
+    runningSessions: () => new Set([...running].map((child) => child.pid).filter(Boolean)),
     passes: REAP_PASSES,
   });
 }

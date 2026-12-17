@@ -6,7 +6,11 @@
 // behind is whatever it started that outlived it, however it got there; listing that would mean listing every way out,
 // so the list is of what to keep instead:
 //   1. PID 1.
-//   2. A process in a running command's process group.
+//   2. A process in a running command's session. Each command is spawned detached, so its shell leads a session of its
+//      own and the session id is the command's pid. The session, not the process group, so that what a running command
+//      moves into a group of its own inside its session (`timeout`, a job under `set -m`) is kept while it runs. This
+//      lets nothing new in: a finished command's session is no longer a running one, a process that calls setsid
+//      leaves the session (and stays reapable), and no process can join another session.
 //   3. A process in the server's own process group: the server itself and its helpers. A command can't join it: each
 //      command is spawned detached, in a session of its own, and a process can only join a group in its own session.
 //   4. A process whose ancestry reaches a process that started before the server, or one whose parent is 0 (a
@@ -14,13 +18,14 @@
 //      from the process itself upward and stops at the server and at PID 1 without counting either: every orphan's
 //      parent is PID 1, and PID 1 always started before the server, so counting it would keep every orphaned stray.
 //      Only a real ancestor below PID 1 counts.
-// Everything else is reaped: what the server started outside rules 2 and 3, and orphans whose whole chain up to PID 1
-// started after the server. The bound is the server's start, not the command's: whatever one command's reap misses is
+// Everything else is reaped: what the server started outside rules 2 and 3, what a finished command left behind, and
+// orphans whose whole chain up to PID 1 started after the server. The bound is the server's start, not the command's: whatever one command's reap misses is
 // tried again when the next command ends.
 
 /**
  * Parses /proc/<pid>/stat. The name (field 2) is cut at the LAST ")", since a name may hold spaces and parentheses.
- * After it: field 3 state, 4 ppid, 5 pgrp, 22 starttime (clock ticks since boot). Returns null for a line it can't read.
+ * After it: field 3 state, 4 ppid, 5 pgrp, 6 session, 22 starttime (clock ticks since boot). Returns null for a line it
+ * can't read.
  */
 export function parseStat(text) {
   if (typeof text !== "string") return null;
@@ -33,20 +38,19 @@ export function parseStat(text) {
   const state = fields[0];
   const ppid = Number(fields[1]);
   const pgrp = Number(fields[2]);
+  const session = Number(fields[3]);
   const start = Number(fields[19]);
-  if (![pid, ppid, pgrp, start].every(Number.isInteger) || !state) return null;
-  return { pid, ppid, pgrp, state, start };
+  if (![pid, ppid, pgrp, session, start].every(Number.isInteger) || !state) return null;
+  return { pid, ppid, pgrp, session, state, start };
 }
 
 /**
  * The pids to kill, in table order: every process not on the keep list above. The ancestry walk (rule 4) uses only this
- * table. A parent missing from it (it exited between the reads, or isn't visible) ends the walk with nothing found, and
- * so does a cycle (a torn read can show one): the chain is then treated as started after the server, and reaped. A
- * parent is missing when it exited between the reads (its children then belong to PID 1 anyway) or when the server
- * can't see it; either way the chain counts as started after the server. Without a known serverStart and serverGroup
- * (no /proc, or the read failed) nothing is selected.
+ * table. A parent missing from it (it exited between the reads, or the server can't see it) or a cycle (a torn read can
+ * show one) ends the walk with nothing found: the chain is then treated as started after the server, and reaped.
+ * Without a known serverStart and serverGroup (no /proc, or the read failed) nothing is selected.
  */
-export function selectStrays(entries, { serverStart, serverPid, serverGroup, runningGroups }) {
+export function selectStrays(entries, { serverStart, serverPid, serverGroup, runningSessions }) {
   if (!Number.isFinite(serverStart) || !Number.isFinite(serverGroup)) return [];
   const byPid = new Map(entries.map((e) => [e.pid, e]));
   const anchored = (e) => {
@@ -60,7 +64,7 @@ export function selectStrays(entries, { serverStart, serverPid, serverGroup, run
     }
     return false;
   };
-  const keep = (e) => e.pid === 1 || runningGroups.has(e.pgrp) || e.pgrp === serverGroup || anchored(e);
+  const keep = (e) => e.pid === 1 || runningSessions.has(e.session) || e.pgrp === serverGroup || anchored(e);
   return entries.filter((e) => !keep(e)).map((e) => e.pid);
 }
 
@@ -69,13 +73,14 @@ export function selectStrays(entries, { serverStart, serverPid, serverGroup, run
  * It selects and kills, and reads again, until a pass selects nothing: a process can fork between a read and the kill.
  * After `passes` passes that each killed something it stops, and if processes are still selected it logs how many;
  * they started after the server, so each later command's reap tries them again. A process the server can't signal
- * (one run as root) is selected at every pass and logged at every command's end. Returns what it killed and left.
+ * (one run as root) that isn't kept is selected at every pass and logged at every command's end. Returns what it killed
+ * and left.
  */
-export async function reapLeftovers(io, { serverStart, serverPid, serverGroup, runningGroups, passes }) {
+export async function reapLeftovers(io, { serverStart, serverPid, serverGroup, runningSessions, passes }) {
   let entries = await io.read();
   const killed = [];
   for (let pass = 0; entries; pass += 1) {
-    const pids = selectStrays(entries, { serverStart, serverPid, serverGroup, runningGroups: runningGroups() });
+    const pids = selectStrays(entries, { serverStart, serverPid, serverGroup, runningSessions: runningSessions() });
     if (pids.length === 0) break;
     if (pass >= passes) {
       io.log(`reap stopped at its bound of ${passes} passes with ${pids.length} still selected; each command's end tries again`);

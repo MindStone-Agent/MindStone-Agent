@@ -18,9 +18,11 @@
 #   T7   a stray started in the server's tick is reaped    T22  a docker exec descendant two levels down is kept
 #   T8   PID 1 stays                                        T23  an orphan whose chain holds a pre-server process is kept
 #   T9   without the server's start time nothing is reaped T24  a parent cycle is reaped and the walk ends (T24b: a
-#   T10  the whole table selects exactly the strays             missing parent is reaped)
-#   T11  stat parsing: a name with spaces and parentheses  T25  an orphan re-parented to PID 1, started after the
-#   (T12 is retired: no wait for the group is needed)           server, is reaped: PID 1 doesn't count in the walk
+#   T9b  nor without the server's group                         missing parent is reaped)
+#   T10  the whole table selects exactly the strays        T25  an orphan re-parented to PID 1, started after the
+#   T11  stat parsing: a name with spaces and parentheses       server, is reaped: PID 1 doesn't count in the walk
+#   (T12 is retired: no wait for the group is needed)      T26  a running command's process in a group of its own, in
+#                                                               its session, is kept while it runs (T26b: reaped after)
 #
 # Part 2, Linux only (needs /proc): the real server (sandbox/server.mjs, or SERVER) run with node, sharing this script's
 # PID namespace.
@@ -32,7 +34,9 @@
 #   L5   an orphan in a session of its own that this script started after the server, before the command, is reaped
 #        when the command ends: the bound is the server's start, not the command's (the mutation check's W1 needs this
 #        leg to fail). Its own session keeps it out of this script's group, which is the server's group here.
-# L1, L1b, L1c and L5 need orphans adopted by PID 1, as in the sandbox container. Where a subreaper adopts them instead
+#   L6   two commands at once: a long command's `timeout` (a group of its own in the command's session) is kept when a
+#        short command ends; L6b: it is reaped, with its sleep, once the long command has ended
+# L1, L1b, L1c, L5 and L6b need orphans adopted by PID 1, as in the sandbox container. Where a subreaper adopts them instead
 # (a desktop session under systemd --user), they are skipped, named in a SKIP line and in the last line, and the
 # others still run. On macOS there is no /proc: the reaper does nothing there, and part 2 prints a SKIP.
 # The server's wiring (its start-time read, the call at the end of a command) is checked only by part 2.
@@ -70,10 +74,11 @@ const check = (name, ok, detail) => {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const show = (v) => JSON.stringify(v);
 // The launcher (pid 400, started at tick 900) started the server (pid 500, group 500) at tick 1000. Command 700 (its
-// shell, the server's child, in a group of its own) is still running. PID 1 started at tick 1.
+// shell, the server's child, leading a session of its own) is still running. PID 1 started at tick 1.
 const S = 1000;
-const p = (pid, ppid, pgrp, start, state = "S") => ({ pid, ppid, pgrp, start, state });
-const opts = { serverStart: S, serverPid: 500, serverGroup: 500, runningGroups: new Set([700]) };
+// session defaults to the group: a process in a group of its own here leads its own session unless one is given.
+const p = (pid, ppid, pgrp, start, state = "S", session = pgrp) => ({ pid, ppid, pgrp, session, start, state });
+const opts = { serverStart: S, serverPid: 500, serverGroup: 500, runningSessions: new Set([700]) };
 const init = p(1, 0, 1, 1);
 const launcher = p(400, 300, 400, 900);
 const server = p(500, 400, 500, S);
@@ -97,6 +102,10 @@ one("T8 PID 1 stays", [], []);
   const got = sel([...base, p(801, 1, 801, 2050)], { ...opts, serverStart: undefined });
   check("T9 without the server's start time nothing is reaped", same(got, []), `selected ${show(got)}`);
 }
+{
+  const got = sel([...base, p(801, 1, 801, 2050)], { ...opts, serverGroup: undefined });
+  check("T9b without the server's group nothing is reaped", same(got, []), `selected ${show(got)}`);
+}
 one("T10 the whole table selects exactly the strays", [
   p(801, 1, 801, 2050), p(802, 0, 802, 2050), p(803, 1, 803, 999), p(804, 400, 400, 2050), p(705, 700, 700, 1900),
   p(806, 1, 806, 1500), p(807, 1, 807, S), p(860, 500, 860, 2100), p(870, 500, 500, 2100), p(881, 802, 881, 2060),
@@ -106,7 +115,7 @@ one("T10 the whole table selects exactly the strays", [
   const after = ["S", "1", "123", "123", "0", "-1", "4194560", "0", "0", "0", "0", "0", "0", "0", "0", "20", "0", "1", "0", "98765"];
   while (after.length < 50) after.push("0");
   const got = parseStat(`123 (a) (b c) ${after.join(" ")}\n`);
-  const want = { pid: 123, ppid: 1, pgrp: 123, state: "S", start: 98765 };
+  const want = { pid: 123, ppid: 1, pgrp: 123, session: 123, state: "S", start: 98765 };
   check("T11 stat parsing: a name with spaces and parentheses", same(got, want), `parsed ${show(got)}, wanted ${show(want)}`);
 }
 // (T12, the wait for the finished command's group, is retired: deny by default needs no wait.)
@@ -122,13 +131,22 @@ one("T23 an orphan whose chain holds a process started before the server is kept
   // A cycle (a torn read can show one) must end the walk; it runs in a child process so a walk that loops fails here.
   const code = `const { selectStrays } = await import(${show(process.env.REAP_MODULE)});
     const p = (pid, ppid, pgrp, start) => ({ pid, ppid, pgrp, start, state: "S" });
-    console.log(JSON.stringify(selectStrays([p(1, 0, 1, 1), p(500, 400, 500, 1000), p(895, 896, 895, 2050), p(896, 895, 896, 2050)], { serverStart: 1000, serverPid: 500, serverGroup: 500, runningGroups: new Set() })));`;
+    console.log(JSON.stringify(selectStrays([p(1, 0, 1, 1), p(500, 400, 500, 1000), p(895, 896, 895, 2050), p(896, 895, 896, 2050)], { serverStart: 1000, serverPid: 500, serverGroup: 500, runningSessions: new Set() })));`;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 10000 });
   const got = r.stdout.trim();
   check("T24 a table with a parent cycle is reaped and the walk ends", r.status === 0 && got === "[895,896]", `status ${r.status}, signal ${r.signal}, output ${show(got)}`);
 }
 one("T24b a chain with a parent missing from the table is reaped", [p(897, 999, 897, 2050)], [897]);
 one("T25 an orphan re-parented to PID 1, started after the server, is reaped", [p(898, 1, 898, 2050), p(899, 898, 898, 2060)], [898, 899]);
+{
+  // A running command's process moved into a group of its own inside the command's session (as `timeout` and a job
+  // under `set -m` are), with its child: kept while command 700 runs, reaped once it has ended.
+  const own = [p(710, 700, 710, 1900, "S", 700), p(711, 710, 710, 1910, "S", 700)];
+  const running = sel([...base, ...own]);
+  check("T26 a running command's process in a group of its own, same session, is kept while the command runs", same(running, []), `selected ${show(running)}`);
+  const ended = sel([init, launcher, server, ...own], { ...opts, runningSessions: new Set() });
+  check("T26b the same process is reaped once the command has ended", same(ended, [710, 711]), `selected ${show(ended)}`);
+}
 
 // reapLeftovers with a scripted /proc: tables[i] is what the i-th read returns (the last one repeats).
 async function run(tables, { passes = 5 } = {}) {
@@ -141,7 +159,7 @@ async function run(tables, { passes = 5 } = {}) {
     pause: async () => undefined,
     log: (text) => logs.push(text),
   };
-  const result = await reapLeftovers(io, { serverStart: S, serverPid: 500, serverGroup: 500, runningGroups: () => new Set([700]), passes });
+  const result = await reapLeftovers(io, { serverStart: S, serverPid: 500, serverGroup: 500, runningSessions: () => new Set([700]), passes });
   return { ...result, kills: killed, logs, reads };
 }
 {
@@ -280,9 +298,36 @@ else
   SKIPPED="L1, L1b, L1c, L5 (orphans adopted by pid ${ADOPTER}, not PID 1)"
   echo "SKIP ${SKIPPED}: a stray's parent is never 1 here; run where PID 1 adopts orphans (a CI runner, a container)"
 fi
-sleep 1.2 # past the reaper's wait, so a canary it would kill is gone by now
+sleep 1.2 # past the reaper's passes, so a canary it would kill is gone by now
 check "L2 a canary that is this script's child is kept" 'alive "${CHILD_CANARY}" "sleep 7${TAG}3"'
 check "L2 an orphan started before the server (adopted by pid ${ADOPTER}) is kept" 'alive "${ORPHAN_CANARY}" "sleep 7${TAG}4"'
+
+# L6: two commands at once. The long one puts `timeout` in the background, which moves itself (and its sleep) into a
+# group of its own inside the command's session; a short command ends while it runs.
+find_pid() { local d; for d in /proc/[0-9]*; do cmdline_is "${d#/proc/}" "$1" && { echo "${d#/proc/}"; return 0; }; done; return 1; }
+call_exec "timeout 60 sleep 7${TAG}7 >/dev/null 2>&1 </dev/null & sleep 4; echo LONG-DONE" >"${TMP_DIR}/long.out" 2>&1 &
+LONG_CALL=$!
+TO=""; TS=""
+for _ in $(seq 1 60); do
+  TO="$(find_pid "timeout 60 sleep 7${TAG}7")" || TO=""
+  TS="$(find_pid "sleep 7${TAG}7")" || TS=""
+  [[ -n "${TO}" && -n "${TS}" ]] && break
+  sleep 0.05
+done
+for pid in "${TO}" "${TS}"; do [[ -n "${pid}" ]] && PIDS+=("${pid}"); done
+check "control: the long command's timeout is in a group of its own, in the command's session" '[[ -n "${TO}" && -n "${TS}" && "$(field "${TO}" 5)" == "${TO}" && "$(field "${TO}" 6)" == "$(field "${TO}" 4)" && "$(field "${TS}" 5)" == "${TO}" ]]'
+SHORT="$(call_exec "echo SHORT-DONE")"
+check "control: the short command ran to its end" '[[ "${SHORT}" == *SHORT-DONE* && "${SHORT}" == *"\"exit\":0"* ]]'
+sleep 1.2 # past the short command's reap
+check "L6 a running command's timeout (a group of its own, same session) is kept when another command ends" 'alive "${TO}" "timeout 60 sleep 7${TAG}7" && alive "${TS}" "sleep 7${TAG}7"'
+wait "${LONG_CALL}" || true
+check "control: the long command ran to its end" 'grep -q LONG-DONE "${TMP_DIR}/long.out"'
+if [[ "${ADOPTER}" == "1" ]]; then
+  check "L6b the timeout and its sleep are reaped once their command has ended" 'gone_within "${TO}" "timeout 60 sleep 7${TAG}7" 3 && gone_within "${TS}" "sleep 7${TAG}7" 3'
+else
+  SKIPPED="${SKIPPED%% (*}, L6b (orphans adopted by pid ${ADOPTER}, not PID 1)"
+  echo "SKIP L6b: orphans here are adopted by pid ${ADOPTER}, not PID 1"
+fi
 check "control: the server is still up" 'curl -fs "http://127.0.0.1:${PORT}/health" >/dev/null'
 
 if [[ "${FAILED}" -ne 0 ]]; then echo "${FAILED} native check(s) failed"; exit 1; fi
