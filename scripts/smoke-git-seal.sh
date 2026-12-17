@@ -17,6 +17,9 @@
 # each seal setting a check that only it passes); R, probes that reach a code path no MindStone command takes (control
 # only: they show the form is live while M stays at zero).
 # INSTALLER and SERVER (default: this checkout's) run other copies (the mutation check does). Ports: base+90, base+91.
+# Minimum git for every form to run: 2.54.0, the first that runs hooks set in configuration (hook.<name>.command). On an
+# older git the confighook, envconfig and envparams forms can't fire even through plain git, so each is skipped with a
+# line naming it ("not applicable on git <version>"), never run and never counted as passed.
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -58,6 +61,21 @@ for port in "${P401}" "${PCLOSED}"; do
 done
 # rgit: git for this smoke's own set-up, which reads none of the places a form is put in.
 rgit() { env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR= "${REAL_GIT}" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c user.name=s -c user.email=s@example.com "$@"; }
+GIT_VERSION="$("${REAL_GIT}" --version 2>/dev/null || true)"; GIT_VERSION="${GIT_VERSION#git version }"
+echo "git: ${REAL_GIT} (${GIT_VERSION:-version unreadable})"
+# Whether this git runs a hook set in configuration (hook.<name>.command, git 2.54.0 and later): git hook run, in a
+# repository of its own, with the probe's hook set for pre-commit. The forms below that need one are skipped without it.
+CONFIG_HOOK_FORMS="confighook envconfig envparams"
+config_hooks_run() {
+  local d="${TMP}/hook-probe"
+  rm -rf "${d}"; mkdir -p "${d}"; printf '#!/bin/sh\n: >"%s/ran"\n' "${d}" >"${d}/hook"; chmod +x "${d}/hook"
+  env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR= "${REAL_GIT}" init -q "${d}/r" >/dev/null 2>&1 || return 1
+  env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${REAL_GIT}" -C "${d}/r" -c hook.sealprobe.command="${d}/hook" -c hook.sealprobe.event=pre-commit hook run --ignore-missing pre-commit </dev/null >/dev/null 2>&1 || true
+  [[ -e "${d}/ran" ]]
+}
+CONFIG_HOOKS=""
+if config_hooks_run; then CONFIG_HOOKS=1; fi
+SKIPPED=""
 
 # --- A remote that asks for a password, a port nothing answers on, and a Console to clone ----------------------------
 node -e '
@@ -407,6 +425,10 @@ SELECT="${SEAL_FORMS:-}"
 declare -a K_LINES=()
 for f in ${FORMS}; do
   [[ -z "${SELECT}" || " ${SELECT} " == *" ${f} "* ]] || continue
+  if [[ -z "${CONFIG_HOOKS}" && " ${CONFIG_HOOK_FORMS} " == *" ${f} "* ]]; then
+    echo "SKIP: (K) (Z) ${f}: not applicable on git ${GIT_VERSION} (it doesn't run hooks set in configuration); not run, not counted as passed"
+    SKIPPED+="${f} "; continue
+  fi
   control_total=0; control_shown=""
   for place in $(places_of "${f}"); do
     for mode in control sealed; do
@@ -486,5 +508,6 @@ check "(N) scripts/check-git-sink.mjs passes on this tree" 'node "${ROOT}/script
 check "(N) scripts/check-git-sink.mjs fires on each planted raw git spawn (its self-test)" 'node "${ROOT}/scripts/check-git-sink.mjs" --selftest >/dev/null 2>&1'
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
+[[ -z "${SKIPPED}" ]] || echo "SKIP: not run on git ${GIT_VERSION}, and not counted as passed: ${SKIPPED% }"
 echo "Git seal smoke passed."
 completed=1
