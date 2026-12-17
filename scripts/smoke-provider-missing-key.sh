@@ -198,6 +198,8 @@ if (TURN_EXPECT === "reach") {
   else if (chat.headers.authorization !== `Bearer ${TURN_BEARER}`) problems.push(`the provider request carried ${JSON.stringify(chat.headers.authorization ?? null)}, not the key's value as its bearer token`);
 } else {
   if (sent.length !== 0) problems.push(`the provider endpoint got ${sent.length} request(s): ${JSON.stringify(sent[0])}`);
+  // A model the gateway doesn't know is refused before the fallback runs (#638), which would pass this case unseen.
+  if (TURN_EXPECT === "nothing-sent" && body?.error?.code === "model_not_found") problems.push(`the turn was refused as an unknown model, so the first-available fallback never ran: ${shown}`);
   for (const [name, value] of [["KEY_VALUE", KEY_VALUE], ["STORED_ENV_VALUE", STORED_ENV_VALUE], ["COMMAND_TEXT", COMMAND_TEXT]]) {
     if (!value) problems.push(`${name} is not set for the check`);
     else {
@@ -348,13 +350,14 @@ set_routing pi local-openai/m1
 start_gateway blank
 turn "pi stored whitespace" local-openai/m1 missing "${KEY_VAR}"
 
-# 5. With no default model, the first available model is never that provider.
+# 5. With no default model, the agent alias falls back to the first available model, which is never that provider.
+# (An unknown model id would be refused before the fallback runs, #638.)
 set_routing pi-session none
 start_gateway blank
-turn "pi-session fallback stored whitespace" missing-key-unknown/x nothing-sent
+turn "pi-session fallback stored whitespace" mindstone/default nothing-sent
 set_routing pi none
 start_gateway blank
-turn "pi fallback stored whitespace" missing-key-unknown/x nothing-sent
+turn "pi fallback stored whitespace" mindstone/default nothing-sent
 
 # 6. A stored auth.json key "$VAR" with the variable unset; then with its value in the credential's own env.
 set_routing pi-session local-openai/m1
