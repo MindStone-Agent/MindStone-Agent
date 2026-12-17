@@ -4,7 +4,8 @@
 # loopback: beta (beta/stub-model, the configured default) and alpha (alpha/alpha-model). No live model is called.
 # Each check runs on both Pi routes, `pi-session` and `pi`; a failure names its check and route:
 #   U1  an API client's chat completion (no role header) naming lmstudio/m1 is refused: 404, an OpenAI-shaped error
-#       with type invalid_request_error and code model_not_found, and a message that names the model
+#       with type invalid_request_error and code model_not_found, and a message that names the model; so is
+#       BETA/stub-model, the configured default's id in other letter case (the lookup is exact), with no provider request
 #   U2  a streamed chat completion naming it is refused the same way, as JSON (no stream starts)
 #   U3  a Responses request naming it is refused the same way, streamed or not (the endpoint doesn't stream), and
 #       also with a role header: the Console's reply rule is chat completions' only
@@ -17,11 +18,17 @@
 #   C4  /chat/send and an App Engine run naming the configured model still answer, on that model
 #   C5  the agent alias mindstone/default still answers, on the configured default (beta)
 #   C6  a non-owner naming lmstudio/m1 is not refused: a non-owner never chooses the model and gets the agent's
+#   C7  with no routing.defaultModel, the agent alias mindstone/default still answers for an API client, a Console
+#       admin and a Console user (the alias then resolves to itself, and is still not a model the owner names)
 #   K1  the Console (a role header sent) naming it gets the refusal as the assistant's reply: 200, the plain message as
 #       the reply's text, finish_reason stop, no provider request
 #   K2  the same streamed: a 200 event stream whose text is the message, ending [DONE], no error event, no provider request
 #   K3  what those two stored: the user's message and a model_not_found event holding the message, never a reply, and
 #       nothing in a Pi session file (on pi-session, C1's turn is found in one, so the look can find a turn)
+#   K4  the Console's refused turn gives identity formation back and leaves the conversation's path alone: with setup
+#       finished and the agent's IDENTITY.md gone, a refused first turn (k4a) leaves nothing under identity-formation/
+#       and no new console/paths file, and the next conversation (k4b, a configured model) has one
+#       identity_formation_prompted event
 # Binds gateway port base+133; the stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,16 +69,20 @@ for (const [id, url, model] of [["alpha", process.env.ALPHA_URL!, "alpha-model"]
 TS
 
 # The gateway reads config.json for every request, so the smoke switches the route between checks without a restart.
-config() {
-  ROUTING_MODE="$1" node -e '
+# NO_DEFAULT=1 leaves routing.defaultModel out (C7); ONBOARDING=1 marks setup finished, so the owner's first Console
+# conversation starts identity formation (K4). The checks below run the same writer through CONFIG_WRITER.
+export CONFIG_WRITER="${TEMP_RUNTIME}/write-config.cjs"
+cat >"${CONFIG_WRITER}" <<'CJS'
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true }, responses: { enabled: true } } };
-c.routing = { mode: process.env.ROUTING_MODE, defaultAgentId: "default", defaultModel: "beta/stub-model", pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
+c.routing = { mode: process.env.ROUTING_MODE, defaultAgentId: "default", ...(process.env.NO_DEFAULT === "1" ? {} : { defaultModel: "beta/stub-model" }), pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
+if (process.env.ONBOARDING === "1") c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
+else if (c.onboarding) delete c.onboarding.identity;
 fs.writeFileSync(p, JSON.stringify(c, null, 2));
-'
-}
+CJS
+config() { ROUTING_MODE="$1" node "${CONFIG_WRITER}"; }
 config pi-session
 
 env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}" MS_SMOKE_TOKEN="unknown-model-smoke-token" \
@@ -84,8 +95,9 @@ status=0
 for mode in pi-session pi; do
   config "${mode}"
   URL="${BASE}" MODE="${mode}" node --input-type=module <<'JS' || status=1
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 const MODE = process.env.MODE;
 const RUNTIME = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const UNKNOWN = "lmstudio/m1";
@@ -126,17 +138,22 @@ const stored = () => {
   walk(join(RUNTIME, "mindstone"));
   return out.join("\n");
 };
-const refused = (result) => result.status === 404 && result.json?.error?.type === "invalid_request_error" && result.json?.error?.code === "model_not_found"
-  && typeof result.json.error.message === "string" && result.json.error.message.includes(UNKNOWN) && result.json.error.message.includes("isn't available");
+const refused = (result, model = UNKNOWN) => result.status === 404 && result.json?.error?.type === "invalid_request_error" && result.json?.error?.code === "model_not_found"
+  && typeof result.json.error.message === "string" && result.json.error.message.includes(model) && result.json.error.message.includes("isn't available");
 const refusedPlain = (result) => result.status === 404 && result.json?.code === "model_not_found"
   && typeof result.json.error === "string" && result.json.error.includes(UNKNOWN) && result.json.error.includes("isn't available");
-const shown = (result) => `${result.status} ${result.text.slice(0, 300)}`;
+// On one line, so each FAIL line holds its whole message.
+const shown = (result) => `${result.status} ${result.text.replace(/\s*\n\s*/g, " ").slice(0, 300)}`;
 
 // U1 to U4: the issue's test, on every OpenAI-compatible surface.
 const before = callCount();
 // An API client: the service token and no role header, so the owner, and no Console reply rule.
 const u1 = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: `U1-${MODE}-MARKER which model answers?` }] });
-check("U1", refused(u1), `expected 404 invalid_request_error model_not_found naming ${UNKNOWN}, got ${shown(u1)}`);
+// The lookup is exact: the configured default's id in other letter case is a model the gateway doesn't have.
+const CASED = "BETA/stub-model";
+const u1c = await post("/v1/chat/completions", { model: CASED, messages: [{ role: "user", content: `U1C-${MODE}-MARKER which model answers?` }] });
+check("U1", refused(u1) && refused(u1c, CASED) && callCount() === before,
+  `expected 404 invalid_request_error model_not_found naming ${UNKNOWN}, then ${CASED}, and no provider request, got ${shown(u1)}; ${CASED}: ${shown(u1c)}; provider requests ${callCount() - before}`);
 const u2 = await post("/v1/chat/completions", { model: UNKNOWN, stream: true, messages: [{ role: "user", content: `U2-${MODE}-MARKER which model answers?` }] });
 check("U2", refused(u2) && u2.type.includes("application/json"), `expected a 404 JSON invalid_request_error model_not_found naming ${UNKNOWN}, got ${u2.type} ${shown(u2)}`);
 const u3 = await post("/v1/responses", { model: UNKNOWN, input: `U3-${MODE}-MARKER which model answers?` });
@@ -145,7 +162,7 @@ const u3r = await post("/v1/responses", { model: UNKNOWN, input: `U3R-${MODE}-MA
 check("U3", refused(u3) && refused(u3s) && u3s.type.includes("application/json") && refused(u3r),
   `expected 404 invalid_request_error model_not_found naming ${UNKNOWN} three times, got plain ${shown(u3)}; streamed ${u3s.type} ${shown(u3s)}; role header ${shown(u3r)}`);
 const transcripts = stored();
-const leaked = ["U1", "U2", "U3", "U3S", "U3R"].filter((id) => transcripts.includes(`${id}-${MODE}-MARKER`));
+const leaked = ["U1", "U1C", "U2", "U3", "U3S", "U3R"].filter((id) => transcripts.includes(`${id}-${MODE}-MARKER`));
 check("U4", callCount() === before && leaked.length === 0, `provider requests ${callCount() - before} (expected 0); stored: ${leaked.join(", ") || "none"}`);
 
 // U5, U6: the other surfaces that take a model the owner names.
@@ -233,6 +250,76 @@ for (const id of ["K1", "K2"]) {
 // The control: on pi-session, the turn C1 ran is in a Pi session file, so the look above can find one.
 if (MODE === "pi-session" && !sessionFiles.some((path) => readFileSync(path, "utf8").includes(`C1-${MODE}-MARKER`))) k3Problems.push("control: C1's turn is in no Pi session file");
 check("K3", k3Problems.length === 0, k3Problems.join("; "));
+
+// The config writer the bash config() runs, with its switches (NO_DEFAULT, ONBOARDING).
+const writeConfig = (switches = {}) => execFileSync(process.execPath, [process.env.CONFIG_WRITER], { env: { ...process.env, ROUTING_MODE: MODE, ...switches } });
+
+// C7: with no routing.defaultModel, the agent alias resolves to itself (mindstone/default), and it is still an alias,
+// not a model id the owner names: an API client, a Console admin and a Console user all get the agent's answer.
+writeConfig({ NO_DEFAULT: "1" });
+try {
+  const answered = (result) => result.status === 200 && /(ALPHA|BETA)-ANSWERED/.test(result.json?.choices?.[0]?.message?.content ?? "");
+  const c7Problems = [];
+  for (const [who, role] of [["an API client", undefined], ["role admin", "admin"], ["role user", "user"]]) {
+    mark = callCount();
+    const result = await post("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "which model answers?" }] }, role, role ? `c7-${role}` : undefined);
+    if (!answered(result) || callCount() !== mark + 1) c7Problems.push(`${who}: ${shown(result)}, provider requests ${callCount() - mark}`);
+  }
+  check("C7", c7Problems.length === 0, `expected 200 with the agent's answer three times, got ${c7Problems.join("; ")}`);
+} finally {
+  writeConfig();
+}
+
+// K4: the Console's refused turn asked no model, so it gives identity formation back and leaves the conversation's
+// path alone (turnNotAsked). Setup finished and the default agent's IDENTITY.md gone: its first Console turn would start
+// formation. The refused turn must leave no claim behind and write no path, and the next conversation must form.
+const DATA = join(RUNTIME, "mindstone");
+const FORMATION = join(DATA, "identity-formation");
+const pathFiles = () => {
+  const out = [];
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (path.includes("/console/paths/")) out.push(path);
+    }
+  };
+  walk(RUNTIME);
+  return out.length;
+};
+// The previous route's K4 formed the agent: start again from "not formed".
+rmSync(FORMATION, { recursive: true, force: true });
+rmSync(join(DATA, "agents", "default", "IDENTITY.md"), { force: true });
+writeConfig({ ONBOARDING: "1" });
+try {
+  const k4Problems = [];
+  const pathsBefore = pathFiles();
+  const k4a = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: `K4A-${MODE}-MARKER which model answers?` }] }, "admin", "k4a");
+  if (!(k4a.status === 200 && plainMessage(k4a.json?.choices?.[0]?.message?.content))) k4Problems.push(`k4a: expected 200 with the refusal, got ${shown(k4a)}`);
+  const claims = existsSync(FORMATION) ? readdirSync(FORMATION) : [];
+  if (claims.length) k4Problems.push(`k4a left ${claims.length} file(s) under identity-formation/: ${claims.join(", ")}`);
+  if (pathFiles() !== pathsBefore) k4Problems.push(`k4a wrote ${pathFiles() - pathsBefore} conversation path file(s)`);
+  const k4b = await post("/v1/chat/completions", { model: "alpha/alpha-model", messages: [{ role: "user", content: `K4B-${MODE}-MARKER which model answers?` }] }, "admin", "k4b");
+  if (k4b.status !== 200) k4Problems.push(`k4b: expected 200, got ${shown(k4b)}`);
+  const transcripts = [];
+  const walkTranscripts = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walkTranscripts(path);
+      else if (entry.name.endsWith(".jsonl") && path.includes("transcripts")) transcripts.push(path);
+    }
+  };
+  walkTranscripts(DATA);
+  const k4bFile = transcripts.find((path) => readFileSync(path, "utf8").includes(`K4B-${MODE}-MARKER`));
+  const k4bEntries = k4bFile ? readFileSync(k4bFile, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+  const formed = k4bEntries.filter((entry) => entry.metadata?.event === "identity_formation_prompted").length;
+  if (formed !== 1) k4Problems.push(`k4b: ${formed} identity_formation_prompted events (expected 1)${k4bFile ? "" : ", no transcript found"}`);
+  check("K4", k4Problems.length === 0, k4Problems.join("; "));
+} finally {
+  writeConfig();
+}
 
 process.exit(failures.length ? 1 : 0);
 JS

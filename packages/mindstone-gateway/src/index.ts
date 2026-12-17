@@ -1383,6 +1383,10 @@ async function unknownModelRefusal(input: {
   if (!input.provider?.knowsModel) return undefined;
   const requested = input.metadata?.model;
   if (typeof requested !== "string" || !requested) return undefined;
+  // Only the owner chooses the model (a User agent's own turn is "agent_owner", its model fixed), and an agent alias
+  // names the agent, not a model. Both are checked here, not through the resolved model below: with no
+  // routing.defaultModel an alias resolves to itself (mindstone/<agentId>), which that check can't tell from a model id.
+  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;
   // The model the turn would run on is the requested id only when the owner names a model, not an agent alias.
   if (resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id !== requested) return undefined;
   let known: boolean;

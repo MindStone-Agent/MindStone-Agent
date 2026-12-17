@@ -11,7 +11,8 @@
 #   M5  the turn skips its check (/chat/send and App Engine runs)
 #   M6  the refusal doesn't name the model
 #   M7  the refusal answers 400, not 404
-#   M8  an agent alias (mindstone/default) is checked as if it named a model
+#   M8  an agent alias (mindstone/default) is checked as if it named a model (seen with no routing.defaultModel, where
+#       the alias resolves to itself)
 #   M9  the session route's provider says it knows every model
 #   M10 the session route's provider says it knows no model
 #   M11 the session route's provider wrapper doesn't offer the check
@@ -22,6 +23,10 @@
 #   M16 the Console (a role header sent) gets the 404, not the refusal as the assistant's reply
 #   M17 the Console's refused turn isn't answered as a reply (it gets the route's failure)
 #   M18 the Console's refusal is stored as a reply, not an event
+#   M19 the Console's refused turn counts as asked: identity formation isn't given back and the path is moved on
+#   M20 the owner-and-not-an-alias guard is gone: with no routing.defaultModel the alias is refused for everyone
+#   M21 the session route's lookup ignores letter case
+#   M22 the pi route's lookup ignores letter case
 # MUTANT_ONLY="M1 M4" runs just those (exact ids), and SKIP_UNMUTATED=1 skips the unmutated run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,7 +81,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   grep -q '^Unknown model smoke test passed' <<<"${out}" || { echo "the smoke did not report a pass" >&2; exit 1; }
 fi
 
-ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18"
+ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19 M20 M21 M22"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -115,8 +120,8 @@ selected M6 && mutate "${GATEWAY_INDEX}" 'return `The model ${shown} isn'"'"'t a
 run_mutant M6 'U1\['
 selected M7 && mutate "${GATEWAY_INDEX}" 'const UNKNOWN_MODEL_STATUS = 404;' 'const UNKNOWN_MODEL_STATUS = 400;'
 run_mutant M7 'U1\['
-selected M8 && mutate "${GATEWAY_INDEX}" '  if (resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id !== requested) return undefined;' '  void resolveRouteModel;'
-run_mutant M8 'C5\['
+selected M8 && mutate "${GATEWAY_INDEX}" '  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;' '  if (input.audience !== "owner") return undefined;'
+run_mutant M8 'C7\['
 selected M9 && mutate "${EXECUTOR}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) || true;'
 run_mutant M9 'U1\[pi-session\]'
 selected M10 && mutate "${EXECUTOR}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) && false;'
@@ -137,5 +142,13 @@ selected M17 && mutate "${GATEWAY_INDEX}" '    if (routed.routed && roleHeaderSe
 run_mutant M17 'K1\['
 selected M18 && mutate "${GATEWAY_INDEX}" $'        role: "event",\n        text: typeof refusalText' $'        role: "assistant",\n        text: typeof refusalText'
 run_mutant M18 'K3\['
+selected M19 && mutate "${GATEWAY_INDEX}" '  return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);' '  return classificationRefused(body) || setupIncompleteAnswered(body);'
+run_mutant M19 'K4\['
+selected M20 && mutate "${GATEWAY_INDEX}" $'  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;\n' ''
+run_mutant M20 'C7\['
+selected M21 && mutate "${EXECUTOR}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) || Boolean(await this.#explicitPiModel(modelId.toLowerCase()));'
+run_mutant M21 'U1\[pi-session\]'
+selected M22 && mutate "${PI_PROVIDER}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) || Boolean(await this.#explicitPiModel(modelId.toLowerCase()));'
+run_mutant M22 'U1\[pi\]'
 
 echo "Unknown model mutation check passed: ${killed} of ${TOTAL} mutants killed."
