@@ -200,6 +200,29 @@ server_mutant() { # server_mutant ID TAG OLD NEW [OLD NEW...]
   node --check "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   judge_or_queue "${id}" confinement "${tag}" SERVER="${file}"
 }
+# Hooks set in configuration (hook.<name>.command) run from git 2.54.0, and scripts/smoke-git-seal.sh skips the forms
+# that need them (confighook, envconfig, envparams) on an older git, with the same probe as here. A seal mutant judged
+# by one of those forms is then not applicable: said by name, left out of the total and never counted as killed.
+CONFIG_HOOK_FORMS="confighook envconfig envparams"
+GIT_V="$(git --version 2>/dev/null || true)"; GIT_V="${GIT_V#git version }"
+config_hooks_run() {
+  local d="${T}/hook-probe"
+  rm -rf "${d}"; mkdir -p "${d}"; printf '#!/bin/sh\n: >"%s/ran"\n' "${d}" >"${d}/hook"; chmod +x "${d}/hook"
+  env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR= git init -q "${d}/r" >/dev/null 2>&1 || return 1
+  env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "${d}/r" -c hook.sealprobe.command="${d}/hook" -c hook.sealprobe.event=pre-commit hook run --ignore-missing pre-commit </dev/null >/dev/null 2>&1 || true
+  [[ -e "${d}/ran" ]]
+}
+CONFIG_HOOKS=""
+if anchors_only || config_hooks_run; then CONFIG_HOOKS=1; fi
+not_applicable=0
+# not_applicable_here ID TAG: 0, saying so, when TAG is a (Z) check of a form this git can't run.
+not_applicable_here() {
+  [[ -z "${CONFIG_HOOKS}" && "$2" == "(Z) "* ]] || return 1
+  local f="${2#*: }"; f="${f%% in *}"
+  [[ " ${CONFIG_HOOK_FORMS} " == *" ${f} "* ]] || return 1
+  echo "${1} not applicable on git ${GIT_V} (config-set hooks need 2.54.0)"
+  not_applicable=$((not_applicable + 1))
+}
 # seal_forms TAG: with MUTATION_SEAL_FORMS_FROM_TAG=1, SEAL_FORMS=<the form TAG names> (none for an (A) or (F) check),
 # so the seal smoke runs that form's legs and its (A), (F) and (N) checks only; else nothing (the whole smoke).
 seal_forms() {
@@ -212,6 +235,7 @@ seal_forms() {
 seal_installer_mutant() { # seal_installer_mutant ID TAG OLD NEW [OLD NEW...]: install-stack.sh, judged by the seal smoke
   local id="$1" tag="$2" file="${T}/install-stack-$1.sh"; shift 2
   selected "${id}" || return 0
+  ! not_applicable_here "${id}" "${tag}" || return 0
   base seal
   total=$((total + 1))
   python3 "${T}/mutate.py" install-stack.sh "${file}" "$@"
@@ -221,6 +245,7 @@ seal_installer_mutant() { # seal_installer_mutant ID TAG OLD NEW [OLD NEW...]: i
 seal_server_mutant() { # seal_server_mutant ID TAG OLD NEW [OLD NEW...]: sandbox/git-sealed.mjs, judged by the seal smoke
   local id="$1" tag="$2" dir="${T}/seal-$1"; shift 2
   selected "${id}" || return 0
+  ! not_applicable_here "${id}" "${tag}" || return 0
   base seal
   total=$((total + 1))
   mkdir -p "${dir}"
@@ -703,8 +728,15 @@ expect="${MUTATION_EXPECT:-}"
 all=275
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
+# The mutants not applicable on this git (above) are out of every count: the machine's total and a given expectation.
+all=$((all - not_applicable))
+[[ -z "${MUTATION_EXPECT:-}" ]] || expect=$((expect - not_applicable))
+if [[ "${total}" -eq 0 && "${not_applicable}" -gt 0 ]]; then
+  echo "Project folder mutation check: none of the ${not_applicable} mutants selected applies on git ${GIT_V}; none ran, none counted."; completed=1; exit 0
+fi
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -z "${ONLY:-}" && "${total}" -ne "${all}" ]]; then echo "ERROR: ${total} mutants ran, ${all} expected on this machine" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Project folder mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
+[[ "${not_applicable}" == 0 ]] || echo "Not applicable on git ${GIT_V}, not run and not counted: ${not_applicable} (config-set hooks need 2.54.0)."
 completed=1
