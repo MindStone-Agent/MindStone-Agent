@@ -354,7 +354,7 @@ installer_mutant I41 "(P3) with compose.override.yml" '  [[ -f "${INSTALL_DIR}/c
   [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")' '  [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")
   [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")'
 installer_mutant I42 "(P3) the new keys exported" 'MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID |' 'MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_GID |'
-# Docker's build asking the host's git for each context's commit (claim check of #618, ruling 1).
+# Docker's build asking the host's git for each context's commit (review of #618).
 installer_mutant IB1 "(P15) and no git runs during the build" ' BUILDX_GIT_INFO=0 BUILDX_GIT_LABELS=0 docker compose' ' docker compose'
 installer_mutant I45 "(P7) --uninstall removes compose.project.yml" '    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR' '    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR'

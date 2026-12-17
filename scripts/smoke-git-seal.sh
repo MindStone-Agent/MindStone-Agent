@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# The sealed git sink (#613): every git command MindStone runs on the host, from the installer (install-stack.sh, sgit)
-# and from the exec server (sandbox/git-sealed.mjs), runs no program a git setting names, whatever the configuration
-# says. Each form below plants a marker program in the agent's folder that leaves a file when it runs, and is put in
-# each place git reads settings from: the system's file (a stand-in GIT_CONFIG_SYSTEM), yours (a stand-in HOME), an
+# The sealed git sink (#613): every git command install-stack.sh, install.sh and the exec server run (install-stack.sh's
+# sgit, install.sh's copy of it, and sandbox/git-sealed.mjs) runs no program a git setting names, whatever the
+# configuration says (install-stack.ps1's Invoke-Git has the same settings, but this smoke doesn't run it). Each form
+# below plants a marker program in the agent's folder that leaves a file when it runs, and is put in each place git
+# reads settings from: the system's file (a stand-in GIT_CONFIG_SYSTEM), yours (a stand-in HOME), an
 # includeIf in yours, the repository's own .git/config, a file it includes, its hooks folder, and your environment.
 # install.sh's commands run in a clone of their own: its update of an existing checkout reads that checkout's own
 # configuration, and is outside the seal (docs/operations/SANDBOX.md).
-#   (A)  the command set is every git command MindStone runs: each installer function that calls sgit, sgit in main
-#        (--version only), and each git call of the exec server
+#   (A)  the command set is every git command install-stack.sh, install.sh and the exec server run: each installer
+#        function that calls sgit, sgit in main (--version only), and each git call of the exec server
 #   (K)  the control: the same commands through plain git (sgit replaced by git; the server's module with its seal
 #        taken out) run each form's marker at least once; a form whose control doesn't fire proves nothing
 #   (Z)  sealed: no marker runs, per form, per place, per side
 #   (F)  each sealed command still does its job, including on a repository another user owns (safe.directory)
 #   (N)  the one-sink check passes on this tree and fires on a planted raw git spawn
 # Three kinds of command: M, MindStone's own (both runs); S, probes that only the seal holds back (both runs: they give
-# each seal setting a check that only it passes); R, probes that reach a code path no MindStone command takes (control
+# each seal setting a check that only it passes); R, probes that reach a code path none of those commands takes (control
 # only: they show the form is live while M stays at zero).
 # INSTALLER and SERVER (default: this checkout's) run other copies (the mutation check does). Ports: base+90, base+91.
 # Minimum git for every form to run: 2.54.0, the first that runs hooks set in configuration (hook.<name>.command). On an
@@ -170,7 +171,7 @@ CONFIG_PLACES="system global includeif local localinclude"
 CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter filtereq filterprocess filterfuture textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
 FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envproxy envallowproto envaskpass envexecpath userproto partialclone"
 places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env* | userproto) echo env ;; partialclone) echo local ;; *) echo "${CONFIG_PLACES}" ;; esac; }
-# S probes, per form (the seal must hold them back); R probes (control only; a path no MindStone command takes).
+# S probes, per form (the seal must hold them back); R probes (control only; a path none of those commands takes).
 s_probes() {
   case "$1" in
     # A configured hook runs in a repository of its own (initcheckout makes one): the seal holds back yours and the
@@ -386,7 +387,7 @@ installer_run() {
           tty) if [[ "${mode}" == control ]]; then with_tty "cd '${P}' && git log -1"; else with_tty "$(declare -f sgit); sgit -C '${P}' log -1"; fi ;;
         esac
       done
-      # R: probes that reach a path no MindStone command takes (control only).
+      # R: probes that reach a path none of those commands takes (control only).
       if [[ "${mode}" == control ]]; then
         for r in $(r_probes "${f}"); do
           case "${r}" in
