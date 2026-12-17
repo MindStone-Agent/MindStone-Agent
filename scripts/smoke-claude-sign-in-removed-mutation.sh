@@ -62,6 +62,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-claude-sign-in-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -94,7 +95,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -110,10 +111,10 @@ PY
 }
 
 echo "== Claude sign-in removed mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-SKIP_BUILD=1 ./scripts/smoke-claude-sign-in-removed.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || SKIP_BUILD=1 ./scripts/smoke-claude-sign-in-removed.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
 run_mutant() {
@@ -145,6 +146,7 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${SIGN_IN}" 'SUBSCRIPTION_SIGN_IN_PROVIDERS: readonly string[] = ["openai-codex"];' 'SUBSCRIPTION_SIGN_IN_PROVIDERS: readonly string[] = ["openai-codex", "anthropic"];'
 run_mutant M1 "cli\.refuse\.anthropic"
@@ -333,5 +335,6 @@ run_mutant M54 "wizardKey\.escapesBang"
 
 mutate "${SIGN_IN}" '  if (key.startsWith("!")) return true;' '  if (key.startsWith("!")) return false;'
 run_mutant M55 "unresolved\.bang\.takesOver"
+if anchors_only; then anchors_finish claude-sign-in-removed "exactly once"; fi
 
 echo "== Claude sign-in removed mutation check passed: ${killed} of 55 mutants killed =="

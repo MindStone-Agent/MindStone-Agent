@@ -350,7 +350,8 @@ export function readMultiUserMigrationMarker(dataDir: string): { state: "absent"
   return { state: "ok", marker: { version: MULTI_USER_MIGRATION_VERSION, steps: { ...(steps as Record<string, string>) } } };
 }
 
-// --- Reserved agent ids (F3): a new `config.agents` key may not start with "ua-".
+// --- Reserved agent ids (F3): a new `config.agents` key may not start with "ua-", nor be a word the agents API's
+// routes use ("options", #534).
 
 const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}" (in any case), which is kept for Users' agents`;
 
@@ -360,6 +361,27 @@ const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}" (in a
  */
 function hasReservedPrefix(id: string): boolean {
   return id.toLowerCase().startsWith(USER_AGENT_ID_PREFIX);
+}
+
+/**
+ * Agent ids the agents API (#534) uses as words in its routes, so no agent can take one: `/admin/agents/options` is the
+ * options route, and an agent named "options" could never be read, changed or removed there. Compared in any case.
+ */
+export const RESERVED_AGENT_ROUTE_IDS: readonly string[] = ["options"];
+const RESERVED_ROUTE_ID_RULE = `can't be ${RESERVED_AGENT_ROUTE_IDS.map((id) => `"${id}"`).join(" or ")} (in any case), which the agents API uses as a route`;
+
+function isReservedRouteId(id: string): boolean {
+  return RESERVED_AGENT_ROUTE_IDS.includes(id.toLowerCase());
+}
+
+/** Whether an id is kept away from configured agents: the User agent prefix or a route word, in any case. */
+export function isReservedAgentId(id: string): boolean {
+  return hasReservedPrefix(id) || isReservedRouteId(id);
+}
+
+/** Whether an id starts with the prefix kept for Users' agents, in any case (`ua-`, `UA-`, ...). */
+export function hasUserAgentIdPrefix(id: string): boolean {
+  return hasReservedPrefix(id);
 }
 
 /**
@@ -376,6 +398,10 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
     if (Object.keys(agents).some((key) => hasReservedPrefix(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
     }
+    // A word the agents API uses as a route (#534), the same way: only a key the write adds counts.
+    if (Object.keys(agents).some((key) => isReservedRouteId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${RESERVED_ROUTE_ID_RULE}`);
+    }
   }
   // The default agent's id too: connectors and the Console fall back to it, and its identity folder is
   // `<dataDir>/agents/<id>/`, where a User agent's store would be. One already in the config never blocks a save.
@@ -383,6 +409,9 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
   const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
   if (typeof defaultId === "string" && hasReservedPrefix(defaultId) && (checkAll || defaultId !== hadDefault)) {
     issues.push(`routing.defaultAgentId ${RESERVED_AGENT_ID_RULE}`);
+  }
+  if (typeof defaultId === "string" && isReservedRouteId(defaultId) && (checkAll || defaultId !== hadDefault)) {
+    issues.push(`routing.defaultAgentId ${RESERVED_ROUTE_ID_RULE}`);
   }
   return issues;
 }

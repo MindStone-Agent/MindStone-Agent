@@ -17,6 +17,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 MUTANTS_PY="scripts/smoke-setup-incomplete-mutants.py"
 T="$(mktemp -d)"
 ORIG="${T}/orig"
@@ -44,7 +45,36 @@ finish() { # finish <killed> <total> <exit code>: prints the marker last
   exit "$3"
 }
 
-all_names="$(python3 "${MUTANTS_PY}" list)"
+# In anchors-only mode the list's exit status counts: a list that printed every name and then failed is a crash of that
+# helper, never a run over the names it managed to print. Without MUTATION_ANCHORS_ONLY the run is unchanged: the
+# status is ignored and the run goes on over the names it printed, as it always did.
+if anchors_only; then
+  list_rc=0
+  all_names="$(python3 "${MUTANTS_PY}" list 2>"${T}/list.err")" || list_rc=$?
+  if [[ ${list_rc} -ne 0 ]]; then
+    echo "MUTATION ANCHORS HELPER CRASHED: ${MUTANTS_PY} list exited ${list_rc}: $(tail -3 "${T}/list.err" | tr '\n' ' ')"
+    exit 2
+  fi
+else
+  all_names="$(python3 "${MUTANTS_PY}" list)"
+fi
+if anchors_only; then
+  # Every mutant, whatever MUTANTS selects, through the mutants script's own apply, which in this mode only finds the text
+  # in the build (restores, writes and parse-checks nothing).
+  anchors_need_built setup-incomplete packages/mindstone-core/dist/routing/setup-incomplete.js packages/mindstone-core/dist/doctor/doctor.js packages/mindstone-core/dist/memory/sqlite-memory.js packages/mindstone-gateway/dist/webchat-ui.js packages/mindstone-gateway/dist/admin-api.js packages/mindstone-gateway/dist/index.js
+  # The mutants script exits 3 for a stale anchor; any other failure is a crash, which is never a stale anchor.
+  for name in ${all_names}; do
+    apply_rc=0
+    apply_out="$(MUTATION_ANCHORS_ONLY=1 python3 "${MUTANTS_PY}" apply "${name}" "${ORIG}" 2>&1)" || apply_rc=$?
+    if [[ ${apply_rc} -eq 0 ]]; then anchors_ok
+    elif [[ ${apply_rc} -eq 3 ]]; then anchors_stale "${name}" "${apply_out}"
+    else
+      echo "MUTATION ANCHORS HELPER CRASHED: ${MUTANTS_PY} apply ${name} exited ${apply_rc}: $(printf '%s' "${apply_out}" | tail -3 | tr '\n' ' ')"
+      exit 2
+    fi
+  done
+  anchors_finish setup-incomplete "first OLD within 3000 chars after ANCHOR; ANCHOR exactly once, OLD exactly once there or its recorded count"
+fi
 selected=""
 selected_count=0
 for name in ${all_names}; do

@@ -33,6 +33,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-key-sources-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -48,6 +49,7 @@ GATEWAY_CREDENTIALS="packages/mindstone-gateway/src/gateway-credentials.ts"
 CLI_LOGIN="packages/mindstone-cli/src/pi-login.ts"
 FILES=("${GATEWAY_POLICY}" "${CORE_FLAG}" "${DOCTOR}" "${PROVIDER_LOADER}" "${SESSION_LOADER}" "${GATEWAY_INDEX}" "${GATEWAY_CREDENTIALS}" "${CLI_LOGIN}" "${PI_RESOLVER}" "${PI_COMPOSER}")
 
+if anchors_only; then anchors_need_built provider-key-sources "${PI_RESOLVER}" "${PI_COMPOSER}"; fi
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -68,7 +70,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -84,10 +86,10 @@ PY
 }
 
 echo "== Provider key sources mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-./scripts/smoke-provider-key-sources.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || ./scripts/smoke-provider-key-sources.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
 run_mutant() {
@@ -111,6 +113,7 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${GATEWAY_POLICY}" "if (providerKeySourcesAllowed()) return true;" "if (providerKeySourcesAllowed() || source.kind.length > 0) return true;"
 # The provider list counts a provider refused for its key sources as unavailable whatever the resolver says
@@ -327,5 +330,6 @@ mutate "${GATEWAY_INDEX}" "    } catch (error) {
     }
     const report = getMindStoneDoctorReport("
 run_mutant M43 "the doctor doesn't answer when the MCP server list can't be read"
+if anchors_only; then anchors_finish provider-key-sources "exactly once"; fi
 
 echo "== Provider key sources mutation check passed: ${killed} of 43 mutants killed =="
