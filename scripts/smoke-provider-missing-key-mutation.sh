@@ -23,10 +23,13 @@
 #   R6 the pi route checks for a missing key before the key source refusal (it asks for the refused variable)
 # MUTANT_ONLY="K1 K6" runs just those (exact ids; an id that matches no mutant is an error), and
 # SKIP_UNMUTATED=1 skips the unmutated run, so the set can be split across several runs.
+# MUTATION_ANCHORS_ONLY=1 builds nothing and runs no smoke: it checks that each mutant's text is still in its file exactly
+# once, edits applied in order (scripts/lib/mutation-anchors.sh; npm run check:mutation-anchors runs every suite this way).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-missing-key-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -52,7 +55,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -68,9 +71,9 @@ PY
 }
 
 echo "== Provider missing key mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   echo "-- unmutated: the smoke passes"
   SKIP_BUILD=1 ./scripts/smoke-provider-missing-key.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
@@ -104,6 +107,10 @@ mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then
+  # Each mutant's edits go to a scratch copy in order; each anchor must be in its file exactly once.
+  mutant() { local id="$1"; shift 2; while [[ $# -gt 0 ]]; do anchors_edit "$1" "$2" "$3"; shift 3; done; anchors_mutant "${id}"; }
+fi
 
 mutant K1 "FAIL pi-session stored whitespace: the provider endpoint got" \
   "${GATEWAY_POLICY}" 'names.filter((_name, index) => (values[index] ?? "").trim() === "")' 'names.filter((_name, index) => (values[index] ?? "") === "")'
@@ -168,6 +175,7 @@ mutant R6 "FAIL pi refused key variable: the refused variable was said as a miss
     if (refusal) throw new PiSessionModelCallFailedError(refusal);
 '
 
+if anchors_only; then anchors_finish provider-missing-key "exactly once"; fi
 if [[ -n "${MUTANT_ONLY:-}" ]]; then
   for id in ${MUTANT_ONLY}; do [[ " ${ran} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 fi
