@@ -56,16 +56,50 @@ fail() {
 # runs from /: every path given to it is absolute.
 sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
 
-# restore_generated DIR: files an earlier install rewrites (npm's lockfiles, and Pi's model lists, which older installs
-# regenerated from live provider APIs) would block the fast-forward pull or break the build: the committed copies are
-# restored first; npm install below brings the lockfiles up to date again.
+# checkout_config_plain DIR BRANCH: 0 when DIR's own git configuration holds only the keys git clone writes (those
+# below, with BRANCH the branch it checked out), so the sealed git below runs no program a setting there names: hooks
+# set in configuration, filters, fetch programs, remote helpers, proxies, and includes of any of them (git config
+# --local lists an include as its own key, not what it includes, so one is never on the list). Listing the keys runs
+# nothing. Otherwise 1, saying once which keys it found, that the update was skipped, and how to update by hand.
+checkout_config_plain() {
+  local dir="$1" branch="$2" keys key extra="" url
+  if keys="$(sgit -C "${dir}" -c safe.directory="${dir}" config --local --list --name-only 2>/dev/null)"; then
+    while IFS= read -r key; do
+      case "${key}" in
+        "" | core.repositoryformatversion | core.filemode | core.bare | core.logallrefupdates | core.ignorecase | \
+          core.precomposeunicode | core.symlinks | remote.origin.url | remote.origin.fetch | \
+          "branch.${branch}.remote" | "branch.${branch}.merge") ;;
+        *) extra+="${extra:+, }${key}" ;;
+      esac
+    done <<<"${keys}"
+    url="$(sgit -C "${dir}" -c safe.directory="${dir}" config --local --get remote.origin.url 2>/dev/null || true)"
+    # A URL naming a remote helper (helper::address) runs that program.
+    [[ "${url}" != *::* ]] || extra+="${extra:+, }remote.origin.url (${url})"
+  else
+    extra="its configuration, which git can't read"
+  fi
+  [[ -n "${extra}" ]] || return 0
+  if [[ -z "${CHECKOUT_SKIP_SAID:-}" ]]; then
+    CHECKOUT_SKIP_SAID=1
+    log "Not updating ${dir}: its git configuration sets ${extra}, which a fresh clone doesn't, and the installer runs git there only when it holds no more than a clone writes (a setting can name a program git would run). The install goes on with the checkout as it is. To update it yourself: git -C ${dir} pull --ff-only origin ${branch}"
+  fi
+  return 1
+}
+
+# restore_generated DIR BRANCH: files an earlier install rewrites (npm's lockfiles, and Pi's model lists, which older
+# installs regenerated from live provider APIs) would block the fast-forward pull or break the build: the committed
+# copies are restored first; npm install below brings the lockfiles up to date again. Only in a checkout whose own
+# configuration is a clone's (checkout_config_plain).
 restore_generated() {
+  checkout_config_plain "$1" "$2" || return 0
   sgit -C "$1" checkout -- package-lock.json vendor/pi/package-lock.json \
     vendor/pi/packages/ai/src/models.generated.ts vendor/pi/packages/ai/src/image-models.generated.ts 2>/dev/null || true
 }
 
-# update_checkout DIR BRANCH: DIR's checkout fetched and fast-forwarded to BRANCH of its origin.
+# update_checkout DIR BRANCH: DIR's checkout fetched and fast-forwarded to BRANCH of its origin, only when its own
+# configuration is a clone's (checkout_config_plain).
 update_checkout() {
+  checkout_config_plain "$1" "$2" || return 0
   sgit -C "$1" fetch origin "$2"
   sgit -C "$1" checkout "$2" 2>/dev/null || sgit -C "$1" checkout -B "$2" "origin/$2"
   sgit -C "$1" pull --ff-only origin "$2"
@@ -140,7 +174,7 @@ log "Install dir: ${INSTALL_DIR}"
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
   log "Existing checkout found."
   cd "${INSTALL_DIR}"
-  restore_generated "${INSTALL_DIR}"
+  restore_generated "${INSTALL_DIR}" "${BRANCH}"
   if [[ "${UPDATE_EXISTING}" == "1" ]]; then
     log "Updating existing checkout..."
     update_checkout "${INSTALL_DIR}" "${BRANCH}"
