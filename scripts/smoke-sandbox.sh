@@ -345,6 +345,13 @@ expect_in "Read references/x.md" "$(tool_result)" "reading the skill's SKILL.md 
 expect_in "in the sandbox, read-only, at /skills/dock-cli/" "$(tool_result)" "skill_load points at the skill's files"
 echo "ok: a skill installed from the CLI is readable at /skills/<id>/ in the sandbox, and skill_load points there"
 # D4: nothing under /skills can be written, as uid 1000 (the files' owner on the volume) or as root.
+# Here the files are in a host folder the runner owns, not on the stack's volume (#663). Linux answers a write
+# to a read-only mount with "read-only file system" only when the user could otherwise write the file, so for a
+# runner other than uid 1000 the edit tool got EACCES and an append got "Permission denied". Every file is made
+# writable by everyone first: uid 1000 can then write them, as it can on the volume, and only the read-only
+# mount can stop the writes below.
+find "${SKILL_FILES_HOST}/dock-cli" -type f -exec chmod a+w {} + || fail "making the skill's files writable for the read-only checks"
+[[ -z "$(find "${SKILL_FILES_HOST}/dock-cli" -type f ! -perm -0222)" ]] || fail "a skill file is still not writable by everyone: $(ls -lR "${SKILL_FILES_HOST}/dock-cli")"
 HASH_BEFORE="$(cd "${SKILL_FILES_HOST}" && find . -type f -exec shasum -a 256 {} + | sort | shasum -a 256)"
 [[ "$(turn skills 'TOOL:write:{"path":"/skills/dock-cli/new.txt","content":"NOPE"}')" == 200 ]] || fail "the write-to-skills turn"
 expect_in "read-only file system" "$(tool_result | tr 'A-Z' 'a-z')" "write under /skills"
