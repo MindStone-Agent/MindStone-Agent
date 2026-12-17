@@ -277,6 +277,7 @@ chmod +x "${T}/bin/uname" "${T}/bin/loginctl"
 # check reads this run's heartbeat and can't pass on a file that was never written.
 rm -f "${S}/updater.json"
 fresh; FAKE_UNAME_S=Darwin FAKE_LINGER=yes run
+[[ -f "${S}/updater.json" ]] || { echo "the run off Linux wrote no heartbeat" >&2; exit 1; }
 want "${S}/updater.json" updaterVersion "$(sed -n 's/^UPDATER_VERSION=\([0-9]*\).*/\1/p' "${UPDATER}")" "the heartbeat off Linux"
 node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
   || { echo "a heartbeat off Linux should have no linger field: $(cat "${S}/updater.json")" >&2; exit 1; }
