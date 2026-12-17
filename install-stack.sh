@@ -585,16 +585,20 @@ describe_source() {
   fi
 }
 
-# git_lazy_fetch_warning: warns when the host's git is older than 2.44, which ignores GIT_NO_LAZY_FETCH: describing a
-# --source checkout that is a partial clone can then make git fetch the objects it lacks, running the fetch program the
-# checkout's configuration names. A warning, never a refusal.
+# git_lazy_fetch_warning: warns when the host's git ignores GIT_NO_LAZY_FETCH, which the sealed git sets so that a
+# partial clone's missing objects aren't fetched (fetching runs the program the checkout's configuration names). From
+# git's own source: 2.45.0 and later honour it, and so do the May 2024 maintenance releases and later ones in their
+# series (2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, 2.44.1); every other release ignores it. A suffix after the patch
+# number (.windows.1, " (Apple Git-154)") doesn't count. A warning, never a refusal.
 git_lazy_fetch_warning() {
-  local v
-  v="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+  local v ma mi pa min
+  v="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')"
   [[ -n "${v}" ]] || return 0
-  if (( ${v% *} < 2 || ( ${v% *} == 2 && ${v#* } < 44 ) )); then
-    warn "git ${v% *}.${v#* } is older than 2.44, which ignores GIT_NO_LAZY_FETCH: describing a --source checkout that is a partial clone can make git fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
-  fi
+  read -r ma mi pa <<<"${v}"
+  (( ma < 2 || ( ma == 2 && mi < 45 ) )) || return 0
+  case "${ma}.${mi}" in 2.39) min=4 ;; 2.40) min=2 ;; 2.41) min=1 ;; 2.42) min=2 ;; 2.43) min=4 ;; 2.44) min=1 ;; *) min="" ;; esac
+  [[ -z "${min}" ]] || (( pa < min )) || return 0
+  warn "git ${ma}.${mi}.${pa} ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honour it, and so do 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 and later in their series): a git command the installer runs in a checkout that is a partial clone can then fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
 }
 
 # Whether a folder is a stack from before the marker file existed: it has the

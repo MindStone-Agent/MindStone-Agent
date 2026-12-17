@@ -1001,16 +1001,20 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     }
 
     # How a local checkout is shown: its path, commit and whether it has local changes.
-    # git before 2.44 ignores GIT_NO_LAZY_FETCH: describing a -Source checkout that is
-    # a partial clone can then make git fetch the objects it lacks, running the
-    # program the checkout's configuration names for that. A warning, never a refusal.
+    # Whether the host's git ignores GIT_NO_LAZY_FETCH, which Invoke-Git sets so that a
+    # partial clone's missing objects aren't fetched (fetching runs the program the
+    # checkout's configuration names). From git's source: 2.45.0 and later honour it,
+    # and so do 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 and later in their
+    # series; any other release ignores it. A suffix after the patch number
+    # (.windows.1) doesn't count. A warning, never a refusal (as install-stack.sh's).
     function Show-GitLazyFetchWarning {
         $version = (Invoke-Git @('--version')).Output
-        if ($version -match 'git version (\d+)\.(\d+)') {
-            $major = [int]$Matches[1]; $minor = [int]$Matches[2]
-            if ($major -lt 2 -or ($major -eq 2 -and $minor -lt 44)) {
-                Write-InstallWarning "git $major.$minor is older than 2.44, which ignores GIT_NO_LAZY_FETCH: describing a -Source checkout that is a partial clone can make git fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
-            }
+        if ($version -match 'git version (\d+)\.(\d+)\.(\d+)') {
+            $major = [int]$Matches[1]; $minor = [int]$Matches[2]; $patch = [int]$Matches[3]
+            if ($major -gt 2 -or ($major -eq 2 -and $minor -ge 45)) { return }
+            $fixed = @{ 39 = 4; 40 = 2; 41 = 1; 42 = 2; 43 = 4; 44 = 1 }
+            if ($major -eq 2 -and $fixed.ContainsKey($minor) -and $patch -ge $fixed[$minor]) { return }
+            Write-InstallWarning "git $major.$minor.$patch ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honour it, and so do 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 and later in their series): a git command the installer runs in a checkout that is a partial clone can then fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
         }
     }
 

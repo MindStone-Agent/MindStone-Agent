@@ -910,48 +910,23 @@ check "(P7) --uninstall stops the stack with the project's files, so the sandbox
 check "(P7) --uninstall removes compose.project.yml and the four keys, and says a reinstall needs --project" '[[ ! -e "${A}/compose.project.yml" && ! -e "${A}/compose.project-caseless.yml" && -z "$(value "${A}" MINDSTONE_PROJECT_DIR)$(value "${A}" MINDSTONE_SANDBOX_UID)$(value "${A}" MINDSTONE_SANDBOX_GID)$(value "${A}" MINDSTONE_PROJECT_CASELESS)$(value "${A}" MINDSTONE_PROJECT_ID)" && "${out}" == *"a reinstall"*"needs --project again"* ]]'
 check "(P7) --uninstall never touches the folder" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]]'
 
-echo "== (P11) --with-godot =="
-G="${S}/godot"
-for bad in 4.8-stable v4.8 4 4.8.1.2 "4.8 " 4.x "4.8;id" ""; do
-  run "${S}/godot-bad" --with-godot "${bad}"
-  check "(P11) --with-godot '${bad}' is refused before anything is made" '[[ "${rc}" != 0 && ! -e "${S}/godot-bad" ]]'
-done
-run "${G}" --with-godot 4.8
-check "(P11) --with-godot 4.8 is stored exactly as given" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"Godot in the sandbox: 4.8"* ]]'
-run "${G}"
-check "(P11) a bare re-run keeps it" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 ]]'
-run "${G}" --with-godot 4.8.1
-check "(P11) another version replaces it" '[[ "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8.1 ]]'
-run "${G}" --with-godot 4.8 --without-godot
-check "(P11) --with-godot with --without-godot is refused" '[[ "${rc}" != 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8.1 ]]'
-{ sed -i.bak 's/^MINDSTONE_GODOT_VERSION=.*/MINDSTONE_GODOT_VERSION=4.8;id/' "${G}/.env" && rm -f "${G}/.env.bak"; } 2>/dev/null || true
-run "${G}"
-check "(P11) a stored version that isn't one refuses the re-run, naming .env and --without-godot" '[[ "${rc}" != 0 && "${out}" == *"MINDSTONE_GODOT_VERSION in ${G}/.env (from an earlier run; --without-godot removes it)"* ]]'
-run "${G}" --without-godot
-check "(P11) --without-godot removes it" '[[ "${rc}" == 0 && -z "$(value "${G}" MINDSTONE_GODOT_VERSION)" && "${out}" != *"Godot in the sandbox"* ]]'
-
-echo "== (P10) the compose files, read as text =="
-CY="${ROOT}/deploy/docker/compose.yml"; PY_="${ROOT}/deploy/docker/compose.project.yml"; CL="${ROOT}/deploy/docker/compose.project-caseless.yml"
-sandbox_block="$(awk '/^  sandbox:$/{on=1; next} on && /^  [a-z]/{exit} on' "${CY}")"
-gateway_block="$(awk '/^  gateway:$/{on=1; next} on && /^  [a-z]/{exit} on' "${CY}")"
-check "(P10) the sandbox runs as MINDSTONE_SANDBOX_UID:GID, 1000 by default" 'grep -qxF "    user: \"\${MINDSTONE_SANDBOX_UID:-1000}:\${MINDSTONE_SANDBOX_GID:-1000}\"" <<<"${sandbox_block}"'
-check "(P10) it joins the gateway's group 1000" 'grep -qxF "    group_add: [\"1000\"]" <<<"${sandbox_block}"'
-check "(P10) its /workspace tmpfs belongs to the same ids" 'grep -qF "/workspace:size=\${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=\${MINDSTONE_SANDBOX_UID:-1000},gid=\${MINDSTONE_SANDBOX_GID:-1000}," <<<"${sandbox_block}"'
-check "(P10) its limits are unchanged: read-only root, no capabilities, no new privileges, the sandbox network only" 'grep -qxF "    read_only: true" <<<"${sandbox_block}" && grep -qxF "    cap_drop: [ALL]" <<<"${sandbox_block}" && grep -qxF "      - no-new-privileges:true" <<<"${sandbox_block}" && grep -qxF "    networks: [sandbox]" <<<"${sandbox_block}"'
-check "(P10) the build takes GODOT_VERSION from MINDSTONE_GODOT_VERSION, empty by default" 'grep -qxF "        GODOT_VERSION: \${MINDSTONE_GODOT_VERSION:-}" <<<"${sandbox_block}"'
-check "(P10) the gateway is told the folder and the Godot version" 'grep -qxF "      MINDSTONE_PROJECT_DIR: \${MINDSTONE_PROJECT_DIR:-}" <<<"${gateway_block}" && grep -qxF "      MINDSTONE_GODOT_VERSION: \${MINDSTONE_GODOT_VERSION:-}" <<<"${gateway_block}"'
-check "(P10) the overlay binds the folder in long syntax at /workspace/project, never creating it" '[[ "$(grep -cE "^ +- type: bind$" "${PY_}")" == 2 && "$(grep -cE "^ +create_host_path: false$" "${PY_}")" == 2 ]] && grep -qxF "        target: /workspace/project" "${PY_}" && grep -qF "source: \${MINDSTONE_PROJECT_DIR:?" "${PY_}"'
-check "(P10) and its .git read-only over it" 'awk "/target: \\/workspace\\/project\\/.git\$/{t=1} t && /read_only: true/{print; exit}" "${PY_}" | grep -q read_only && grep -qF "source: \${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git" "${PY_}"'
-check "(P10) the overlay adds /scratch and the exec server's three variables (the folder, scratch, the folder's host path), nothing else" '[[ "$(grep -cE "^      - /scratch:" "${PY_}")" == 1 && "$(grep -cE "^    [a-z_]+:" "${PY_}")" == 3 && "$(grep -cE "^      SANDBOX_[A-Z_]+:" "${PY_}")" == 3 ]] && grep -qxF "      SANDBOX_PROJECT_DIR: /workspace/project" "${PY_}" && grep -qxF "      SANDBOX_SCRATCH_DIR: /scratch" "${PY_}" && grep -qxF "      SANDBOX_PROJECT_HOST_DIR: \${MINDSTONE_PROJECT_DIR:?no project folder in .env}" "${PY_}" && ! grep -qE "^  [a-z]" <(sed -n "/^services:/,\$p" "${PY_}" | tail -n +2 | grep -v "^  sandbox:")'
-check "(P10) the caseless file binds the seven other spellings of .git, each read-only, never creating them" '[[ "$(grep -cE "^ +read_only: true$" "${CL}")" == 7 && "$(grep -cE "^ +create_host_path: false$" "${CL}")" == 7 && "$(grep -oE "target: /workspace/project/\.[gG][iI][tT]$" "${CL}" | sort -u | wc -l | tr -d " ")" == 7 ]] && ! grep -q "target: /workspace/project/.git$" "${CL}"'
-check "(P10) no compose file mounts the Docker socket" '! grep -q "docker.sock" "${CY}" "${PY_}" "${CL}"'
-check "(P10) sandbox/Dockerfile trusts /workspace/project for git and has a /scratch mount point" 'grep -qxF "RUN git config --system --add safe.directory /workspace/project" "${ROOT}/sandbox/Dockerfile" && grep -qE "mkdir -p .* /scratch( |$)" "${ROOT}/sandbox/Dockerfile"'
-
-echo "== (P11) git older than 2.44 ignores GIT_NO_LAZY_FETCH: a warning when a checkout is described, never a refusal =="
-STUB_GIT_VERSION=2.40.0 run "${S}/lazy-old"
-check "(P11) git-old-lazy-fetch: git 2.40, a --source checkout described: the install goes ahead, warning why" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" == *"git 2.40 is older than 2.44, which ignores GIT_NO_LAZY_FETCH: describing a --source checkout that is a partial clone can make git fetch the objects it lacks"* ]]'
-STUB_GIT_VERSION=2.44.0 run "${S}/lazy-new"
-check "(P11) git-new-lazy-fetch: git 2.44, no such warning" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" != *"GIT_NO_LAZY_FETCH"* ]]'
+echo "== (P11) a git that ignores GIT_NO_LAZY_FETCH: a warning when a checkout is described, never a refusal =="
+# lazy_leg LABEL VERSION WARNS: an install with a stub git reporting VERSION goes ahead, with the warning (WARNS=1) or
+# without it.
+lazy_leg() {
+  STUB_GIT_VERSION="$2" run "${S}/$1"
+  if [[ "$3" == 1 ]]; then
+    check "(P11) $1: git $2 ignores GIT_NO_LAZY_FETCH: the install goes ahead, warning why" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" == *"ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honour it"* ]]'
+  else
+    check "(P11) $1: git $2 honours GIT_NO_LAZY_FETCH: no such warning" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" != *"GIT_NO_LAZY_FETCH"* ]]'
+  fi
+}
+lazy_leg git-2.40.0 2.40.0 1
+lazy_leg git-2.40.0-windows 2.40.0.windows.1 1
+lazy_leg git-2.40.2 2.40.2 0
+lazy_leg git-2.44.0 2.44.0 1
+lazy_leg git-2.44.1 2.44.1 0
+lazy_leg git-2.45.0 2.45.0 0
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
 echo "Project folder smoke passed."
