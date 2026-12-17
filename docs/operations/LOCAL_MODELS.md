@@ -131,7 +131,7 @@ The web search key is bound to Brave Search (`https://api.search.brave.com:443`)
   registration, a secret with no address isn't sent; a `models.json` or `auth.json` edited by hand doesn't bind
   anything.
 
-**At the network.** The gateway refuses to send a stored secret anywhere except the address it was entered for.
+**At the network.** The gateway refuses to send a stored secret, as is or in the encodings its own clients produce (listed here), anywhere except the address it was entered for.
 The checks above predict where a provider sends; the outbound guard checks every request the gateway's process
 sends as it leaves, wherever its client took the address from: `fetch` and its redirects, a WebSocket's handshake
 and messages, `http`/`https` requests (with the proxy an agent names, and a request through a forward proxy), and

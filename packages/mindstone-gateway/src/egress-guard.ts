@@ -12,8 +12,9 @@
  * - a message sent on the global WebSocket (Discord's identify, for one).
  *
  * A request whose URL (path and query), headers (an `Authorization: Basic` token decoded) or body holds a stored
- * secret's value (as is, percent-encoded, form-encoded as URLSearchParams writes it, JSON-escaped or base64; the URL
- * is also matched decoded) may go only to the address that
+ * secret's value (as is, percent-encoded, form-encoded as URLSearchParams writes it or as the AWS SDK's query protocol
+ * writes it, JSON-escaped or base64, also inside a longer base64 text; the URL is also matched decoded) may go only to
+ * the address that
  * secret was entered for: a provider's, an MCP server's or the web search key's bound address (`default:<id>`: Pi's
  * built-in addresses for that provider), a connector's pinned service, or Synapse's bound address. Through a proxy,
  * the proxy must be allowed too. Anything else is refused before any of the request is written, with the rule and
