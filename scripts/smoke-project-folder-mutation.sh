@@ -121,6 +121,9 @@ based=" "
 base() { # base KIND: the smoke passes whole on the real files, once per run, or the run is refused
   local kind="$1" final extra=()
   [[ "${based}" != *" ${kind} "* ]] || return 0
+  # MUTATION_BASE_DONE="<kind> ...": the caller ran that smoke whole on this same tree and it passed (a run split in
+  # parts runs each base once, not once per part). Said, never silent.
+  if [[ " ${MUTATION_BASE_DONE:-} " == *" ${kind} "* ]]; then echo "base: the ${kind} smoke was run whole on these files by the caller (MUTATION_BASE_DONE)"; based+="${kind} "; return 0; fi
   # MUTATION_SELFTEST_BROKEN_BASE=1 (the harness self-test): the installer smoke's base runs a missing installer.
   if [[ "${kind}" == installer && "${MUTATION_SELFTEST_BROKEN_BASE:-}" == "1" ]]; then extra=(INSTALLER="${T}/no-such-installer.sh"); fi
   run_smoke "${kind}" ${extra[@]+"${extra[@]}"}
@@ -197,6 +200,15 @@ server_mutant() { # server_mutant ID TAG OLD NEW [OLD NEW...]
   node --check "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   judge_or_queue "${id}" confinement "${tag}" SERVER="${file}"
 }
+# seal_forms TAG: with MUTATION_SEAL_FORMS_FROM_TAG=1, SEAL_FORMS=<the form TAG names> (none for an (A) or (F) check),
+# so the seal smoke runs that form's legs and its (A), (F) and (N) checks only; else nothing (the whole smoke).
+seal_forms() {
+  [[ "${MUTATION_SEAL_FORMS_FROM_TAG:-}" == 1 ]] || return 0
+  case "$1" in
+    "(Z) "*) local f="${1#*: }"; printf 'SEAL_FORMS=%s' "${f%% in *}" ;;
+    *) printf 'SEAL_FORMS=none' ;;
+  esac
+}
 seal_installer_mutant() { # seal_installer_mutant ID TAG OLD NEW [OLD NEW...]: install-stack.sh, judged by the seal smoke
   local id="$1" tag="$2" file="${T}/install-stack-$1.sh"; shift 2
   selected "${id}" || return 0
@@ -204,7 +216,7 @@ seal_installer_mutant() { # seal_installer_mutant ID TAG OLD NEW [OLD NEW...]: i
   total=$((total + 1))
   python3 "${T}/mutate.py" install-stack.sh "${file}" "$@"
   bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  judge_or_queue "${id}" seal "${tag}" INSTALLER="${file}"
+  judge_or_queue "${id}" seal "${tag}" INSTALLER="${file}" $(seal_forms "${tag}")
 }
 seal_server_mutant() { # seal_server_mutant ID TAG OLD NEW [OLD NEW...]: sandbox/git-sealed.mjs, judged by the seal smoke
   local id="$1" tag="$2" dir="${T}/seal-$1"; shift 2
@@ -215,7 +227,7 @@ seal_server_mutant() { # seal_server_mutant ID TAG OLD NEW [OLD NEW...]: sandbox
   cp sandbox/server.mjs "${dir}/server.mjs"
   python3 "${T}/mutate.py" sandbox/git-sealed.mjs "${dir}/git-sealed.mjs" "$@"
   node --check "${dir}/git-sealed.mjs" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  judge_or_queue "${id}" seal "${tag}" SERVER="${dir}/server.mjs"
+  judge_or_queue "${id}" seal "${tag}" SERVER="${dir}/server.mjs" $(seal_forms "${tag}")
 }
 seal_native_mutant() { # seal_native_mutant ID TAG OLD NEW [OLD NEW...]: install.sh, judged by the seal smoke
   local id="$1" tag="$2" file="${T}/install-$1.sh"; shift 2
@@ -224,7 +236,7 @@ seal_native_mutant() { # seal_native_mutant ID TAG OLD NEW [OLD NEW...]: install
   total=$((total + 1))
   python3 "${T}/mutate.py" install.sh "${file}" "$@"
   bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  judge_or_queue "${id}" seal "${tag}" NATIVE_INSTALLER="${file}"
+  judge_or_queue "${id}" seal "${tag}" NATIVE_INSTALLER="${file}" $(seal_forms "${tag}")
 }
 source_mutant() { # source_mutant ID KIND TAG FILE OLD NEW: written into FILE, built when TypeScript, put back
   local id="$1" kind="$2" tag="$3" file="$4" built_before="" i; shift 4

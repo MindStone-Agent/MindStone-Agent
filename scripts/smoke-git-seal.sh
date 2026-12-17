@@ -329,10 +329,12 @@ installer_run() {
     export HOME="${H}" GIT_CONFIG_SYSTEM="${SYSF}"
     unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM XDG_CONFIG_HOME GIT_DIR GIT_WORK_TREE GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_PAGER PAGER GIT_ASKPASS SSH_ASKPASS GIT_SSH_COMMAND GIT_TEMPLATE_DIR
     [[ ${#DEV_ENV[@]} -eq 0 ]] || export "${DEV_ENV[@]}"
-    # shellcheck disable=SC1090
-    source "${INST_FNS}" >/dev/null 2>&1
+    # install.sh's functions, then the installer's: its sgit is the one they all run (install.sh's is the same line,
+    # (A) above; its functional legs, below, run its own).
     # shellcheck disable=SC1090
     source "${NATIVE_FNS}" >/dev/null 2>&1
+    # shellcheck disable=SC1090
+    source "${INST_FNS}" >/dev/null 2>&1
     set +e +u +o pipefail
     if [[ "${mode}" == control ]]; then sgit() { if [[ -n "${SGIT_INDEX_FILE:-}" ]]; then GIT_INDEX_FILE="${SGIT_INDEX_FILE}" git "$@"; else git "$@"; fi; }; fi
     INSTALL_DIR="${INSTALL}"; CONSOLE_GIT_URL="${FILE_URL}"
