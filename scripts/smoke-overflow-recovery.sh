@@ -479,8 +479,8 @@ check "window: the provider's own ratio is a floor under the window count, and a
 model_switch_scale() {
   local log="${TEMP_RUNTIME}/model-switch-vitest.log"
   (cd vendor/pi/packages/coding-agent && NO_COLOR=1 npx vitest --run test/suite/agent-session-boundaries.test.ts -t "after a model switch by the new model's count" >"${log}" 2>&1) || { tail -30 "${log}" >&2; return 1; }
-  # The summary is read with any colour codes taken out: vitest can colour it even with NO_COLOR set (FORCE_COLOR in the
-  # caller's environment), and a coloured line doesn't match.
+  # The summary is read with any color codes taken out: vitest can color it even with NO_COLOR set (FORCE_COLOR in the
+  # caller's environment), and a colored line doesn't match.
   perl -ne 's/\e\[[0-9;]*m//g; $found = 1 if /Tests +2 passed/; END { exit($found ? 0 : 1) }' "${log}" || { echo "model-switch: expected 2 vendored tests to pass" >&2; tail -10 "${log}" >&2; return 1; }
 }
 check "model-switch: a provider scale learned on one model sizes neither a summary nor a fallback for another" model_switch_scale
