@@ -24,7 +24,7 @@ RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
 # The project folder (#613) may show another owner than the sandbox's uid (a VM's file sharing): git trusts it.
 RUN git config --system --add safe.directory /workspace/project
 
-COPY sandbox/server.mjs sandbox/git-sealed.mjs /opt/mindstone-sandbox/
+COPY sandbox/server.mjs sandbox/git-sealed.mjs sandbox/reap.mjs /opt/mindstone-sandbox/
 
 ENV SANDBOX_PORT=8080 \
     SANDBOX_TOKEN_FILE=/run/mindstone-sandbox/token \

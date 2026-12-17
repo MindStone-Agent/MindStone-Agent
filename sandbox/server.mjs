@@ -30,12 +30,13 @@
 import { spawn } from "node:child_process";
 import { sealedGit } from "./git-sealed.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
+import { constants, createWriteStream, existsSync, readFileSync } from "node:fs";
 import { access, lstat, mkdir, open, readdir, readFile, readlink, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, posix } from "node:path";
+import { parseStat, reapLeftovers } from "./reap.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
@@ -945,28 +946,63 @@ function watchRunning() {
   watchTimer.unref?.();
 }
 
+/** Every process in /proc, parsed (sandbox/reap.mjs). A process that is gone by the time it is read is left out. */
+async function readProc() {
+  let names;
+  try { names = await readdir("/proc"); } catch { return null; }
+  const entries = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let text;
+    try { text = await readFile(`/proc/${name}/stat`, "utf8"); } catch { continue; }
+    const entry = parseStat(text);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+// The server's own /proc entry, read once: its start (clock ticks since boot, field 22) is the reaper's bound, and its
+// process group is where its helpers run (sandbox/reap.mjs, rules 3 and 4). Undefined without /proc (macOS), where
+// the reaper does nothing; if /proc is there but the read fails, that is logged once, and the reaper does nothing.
+const SELF = (() => {
+  try { return parseStat(readFileSync("/proc/self/stat", "utf8")) ?? undefined; } catch { return undefined; }
+})();
+if (SELF === undefined && existsSync("/proc/self")) {
+  console.log("[mindstone-sandbox] the server's start time can't be read from /proc: processes commands leave behind won't be stopped");
+}
+const SERVER_START = SELF?.start;
+// The reaper's passes (sandbox/reap.mjs): it selects, kills and looks again, every 20 ms, until a pass selects nothing,
+// at most 5 times. A tree is selected whole in one pass, so another pass is needed only for a process forked between a
+// look and the kill. Five covers a burst of those while a process that keeps forking can't hold the reaper; what is
+// left is logged, and each later command's reap tries again, since it started after the server.
+const REAP_POLL_MS = 20;
+const REAP_PASSES = 5;
+
 /**
- * Kills every process outside a running command's process group, other than PID 1 (init) and this
- * server: what a command left behind in a session of its own (setsid) after its group was killed.
+ * Kills what commands left behind (#659), when a command ends: every process except PID 1, the members of running
+ * commands' sessions and of the server's own group, and processes whose ancestry (below PID 1, up to the server)
+ * reaches one that started before the server or one whose parent is 0 (selectStrays and reapLeftovers in
+ * sandbox/reap.mjs). So a `docker exec` process and the health check stay, with everything they start, and so does
+ * anything older than the server. A process an admin's shell left running after the shell exited is stopped. A process
+ * the server can't signal (run as root) that isn't kept is logged and stays. Without /proc (macOS) it does nothing.
+ * Nothing waits for it: the command's response is sent while it runs.
  */
 async function reapStrays() {
-  const live = new Set([...running].map((child) => child.pid).filter(Boolean));
-  let entries;
-  try { entries = await readdir("/proc"); } catch { return; }
-  for (const entry of entries) {
-    const pid = Number(entry);
-    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
-    let stat;
-    try { stat = await readFile(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    const ppid = Number(fields[1]);
-    const pgrp = Number(fields[2]);
-    if (live.has(pgrp)) continue;
-    // The server's own children that aren't commands (none today) and init's other children stay.
-    if (pid === process.ppid) continue;
-    void ppid;
-    try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ }
-  }
+  if (!Number.isFinite(SERVER_START)) return;
+  const io = {
+    read: readProc,
+    kill: (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ } },
+    pause: () => new Promise((resolve) => setTimeout(resolve, REAP_POLL_MS)),
+    log: (text) => console.log(`[mindstone-sandbox] ${text}`),
+  };
+  await reapLeftovers(io, {
+    serverStart: SERVER_START,
+    serverPid: process.pid,
+    serverGroup: SELF?.pgrp,
+    // A command's shell leads its own session (spawned detached), so its pid is the session id.
+    runningSessions: () => new Set([...running].map((child) => child.pid).filter(Boolean)),
+    passes: REAP_PASSES,
+  });
 }
 
 /** Keeps the newest output logs. */
@@ -1069,7 +1105,7 @@ async function exec(req, res, body) {
     const rest = decoder.end();
     if (rest) capped.push(Buffer.from(rest, "utf8"));
     if (log) { capped.finish(logPath); log.end(); }
-    reapStrays();
+    reapStrays().catch(() => undefined);
     void pruneOutputLogs(logDir);
     line(result);
     res.end();

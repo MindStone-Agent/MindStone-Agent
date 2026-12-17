@@ -196,7 +196,9 @@ server_mutant() { # server_mutant ID TAG OLD NEW [OLD NEW...]
   total=$((total + 1))
   mkdir -p "$(dirname "${file}")"
   python3 "${T}/mutate.py" sandbox/server.mjs "${file}" "$@"
+  # The server's own modules beside it, as sandbox/Dockerfile copies them.
   cp sandbox/git-sealed.mjs "$(dirname "${file}")/git-sealed.mjs"
+  cp sandbox/reap.mjs "$(dirname "${file}")/reap.mjs"
   node --check "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   judge_or_queue "${id}" confinement "${tag}" SERVER="${file}"
 }
@@ -258,7 +260,7 @@ seal_server_mutant() { # seal_server_mutant ID TAG OLD NEW [OLD NEW...]: sandbox
   base seal
   total=$((total + 1))
   mkdir -p "${dir}"
-  cp sandbox/server.mjs "${dir}/server.mjs"
+  cp sandbox/server.mjs sandbox/reap.mjs "${dir}/"
   python3 "${T}/mutate.py" sandbox/git-sealed.mjs "${dir}/git-sealed.mjs" "$@"
   node --check "${dir}/git-sealed.mjs" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   judge_or_queue "${id}" seal "${tag}" SERVER="${dir}/server.mjs" $(seal_forms "${tag}")
