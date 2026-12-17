@@ -203,6 +203,8 @@
     "smoke:long-conversation-mutation": "./scripts/smoke-long-conversation-mutation.sh",
     "smoke:window-counting": "./scripts/smoke-window-counting.sh",
     "smoke:window-counting-mutation": "./scripts/smoke-window-counting-mutation.sh",
+    "smoke:overflow-recovery": "./scripts/smoke-overflow-recovery.sh",
+    "smoke:overflow-recovery-mutation": "./scripts/smoke-overflow-recovery-mutation.sh",
     "smoke:pi-compaction-settings-mutation": "./scripts/smoke-pi-compaction-settings-mutation.sh",
     "smoke:pi-session-ids": "./scripts/smoke-pi-session-ids.sh",
     "smoke:pi-session-ids-mutation": "./scripts/smoke-pi-session-ids-mutation.sh",

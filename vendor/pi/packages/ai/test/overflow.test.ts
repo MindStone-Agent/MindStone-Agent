@@ -156,6 +156,35 @@ describe("isContextOverflow", () => {
 		expect(isContextOverflow(message, 1048576)).toBe(true);
 	});
 
+	it("detects a length stop with one output token at a filled context window", () => {
+		const message = createLengthStopMessage({
+			input: 126720,
+			cacheRead: 0,
+			output: 1,
+			provider: "ollama",
+			model: "qwen3.5:35b",
+		});
+		expect(isContextOverflow(message, 128000)).toBe(true);
+		expect(isContextOverflow(message, 128000, 4096)).toBe(true);
+	});
+
+	it("does not count a near-zero length stop that reached the requested output limit as overflow", () => {
+		const message = createLengthStopMessage({
+			input: 126720,
+			cacheRead: 0,
+			output: 32,
+			provider: "ollama",
+			model: "qwen3.5:35b",
+		});
+		expect(isContextOverflow(message, 128000, 32)).toBe(false);
+		expect(isContextOverflow(message, 128000, 4096)).toBe(true);
+	});
+
+	it("does not count a near-zero length stop far below the context window as overflow", () => {
+		const message = createLengthStopMessage({ input: 1000, cacheRead: 0, output: 1 });
+		expect(isContextOverflow(message, 128000)).toBe(false);
+	});
+
 	it("treats a length stop below the desired output limit as recoverable", () => {
 		const message = createLengthStopMessage({
 			input: 3,

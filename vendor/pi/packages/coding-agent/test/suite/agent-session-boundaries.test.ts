@@ -1029,7 +1029,8 @@ describe("durable length recovery", () => {
 		);
 	});
 
-	it("keeps omissions and does not retry when recovery compaction fails", async () => {
+	// MindStone patch (overflow recovery): a failed recovery summary falls back to a cut without a model call.
+	it("keeps omissions and retries after a no-model fallback when recovery compaction fails", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
 			settings: {
@@ -1041,14 +1042,17 @@ describe("durable length recovery", () => {
 		harness.setResponses([
 			fauxAssistantMessage("partial response", { stopReason: "length" }),
 			fauxAssistantMessage("summary failed", { stopReason: "error", errorMessage: "summary failed" }),
-			fauxAssistantMessage("must not retry"),
+			fauxAssistantMessage("answered after fallback"),
 		]);
 
 		await harness.session.prompt("x".repeat(5000));
 
 		const entries = harness.sessionManager.getEntries();
 		expect(entries.some((entry) => entry.type === "context_edit")).toBe(true);
-		expect(entries.some((entry) => entry.type === "compaction")).toBe(false);
+		const compaction = entries.find((entry) => entry.type === "compaction");
+		expect(compaction?.type === "compaction" ? compaction.details : undefined).toMatchObject({
+			fallback: { reason: "summarization_failed", shortenedMessages: 1 },
+		});
 		expect(
 			entries.some((entry) => entry.type === "message" && getMessageText(entry.message) === "partial response"),
 		).toBe(true);
@@ -1057,6 +1061,11 @@ describe("durable length recovery", () => {
 				.buildSessionProjection()
 				.messages.some((message) => getMessageText(message) === "partial response"),
 		).toBe(false);
-		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(
+			harness.sessionManager
+				.buildSessionProjection()
+				.messages.some((message) => getMessageText(message) === "answered after fallback"),
+		).toBe(true);
 	});
 });
