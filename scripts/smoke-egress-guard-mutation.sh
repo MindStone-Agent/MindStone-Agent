@@ -6,7 +6,8 @@
 #   GD   the global dispatcher (fetch, WebSocket handshakes) isn't guarded
 #   GF   fetch no longer guards a global dispatcher set after the guard
 #   GW   a WebSocket no longer guards a global dispatcher set after the guard
-#   GU   Pi's undici isn't loaded at install (it replaces Node's dispatcher when Pi loads it)
+#   GU   Pi's undici isn't loaded at install (it replaces Node's dispatcher when Pi loads it); not applicable, and left
+#        out of the count, on a Node whose own fetch already sets the v2 global dispatcher slot
 #   GO   a fetch given its own dispatcher isn't checked
 #   HE   an http(s) request isn't checked when it ends
 #   HF   flushHeaders sends without a check
@@ -116,6 +117,16 @@ fi
 ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26 NA NQ RC RD RF NE NS NV"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
+# GU removes the guard's early load of Pi's undici. That load matters only on a Node whose own fetch leaves the v2
+# global dispatcher slot unset (its bundled undici sets only the v1 slot): there, Pi's undici sets its own global
+# dispatcher when it loads, after the guard. On a Node whose own fetch already sets the v2 slot, Pi's undici leaves
+# the global dispatcher alone, GU changes nothing, and it is reported as not applicable here, never as killed.
+GU_APPLIES="$(node -e 'void globalThis.Headers; process.stdout.write(globalThis[Symbol.for("undici.globalDispatcher.2")] === undefined ? "1" : "0")')"
+if [[ "${GU_APPLIES}" != "1" && " ${SELECTED} " == *" GU "* ]]; then
+  echo "-- GU not applicable on node $(node -v) (bundled undici $(node -p process.versions.undici)): its own fetch sets the v2 global dispatcher, so Pi's undici leaves it alone"
+  SELECTED=" ${SELECTED} "
+  SELECTED="$(xargs <<<"${SELECTED// GU / }")"
+fi
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
 selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
 killed=0
@@ -152,7 +163,7 @@ mutate "${GUARD}" '        guardGlobalDispatchers();
         return Reflect.construct' '        return Reflect.construct'
 run_mutant GW "^FAIL\[later dispatcher: WebSocket\]"
 mutate "${GUARD}" '"vendor/pi/packages/coding-agent/package.json"))("undici");' '"vendor/pi/packages/coding-agent/package.json")).resolve("undici");'
-run_mutant GU "^FAIL\[later dispatcher: Node's fetch kept from before\]"
+run_mutant GU "^FAIL\[Pi's undici: guarded on every path\]"
 mutate "${GUARD}" '    if (init?.dispatcher && !(init.dispatcher as { [GUARDED]?: boolean })[GUARDED]) {' '    if (init?.dispatcher && !(init.dispatcher as { [GUARDED]?: boolean })[GUARDED] && String(init.dispatcher) === "-") {'
 run_mutant GO "^FAIL\[fetch: its own dispatcher\]"
 mutate "${GUARD}" '    const refusal = requestRefusal(this, body);' '    const refusal = requestRefusal(this, body) && undefined;'

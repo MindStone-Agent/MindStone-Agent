@@ -437,14 +437,25 @@ ok("values kept by value: the current owner wins, the last addresses apply, and 
 
 // 2. fetch with a dispatcher of its own, which may send anywhere (a proxy): a request with a stored value in it isn't
 // sent, even to its own address; one with none is. The undici package's own fetch is checked too.
-// Pi's settings load the undici package, which sets its own global dispatcher: Node's fetch kept from before the guard,
-// used straight after (nothing through the guard in between), is still checked.
+// Pi's settings load Pi's undici (through http-dispatcher.js), which sets its own global dispatcher when Node's own fetch
+// left the v2 slot unset. After that load, on every Node: both global dispatcher slots are guarded, and a stored value
+// is refused on each path, sent in this order (the guard's own fetch re-guards the slots, so it goes last): Node's
+// fetch kept from before the guard, Pi's undici fetch, then globalThis.fetch. The unbound address gets nothing.
 await import(join(root, "vendor/pi/packages/coding-agent/dist/core/settings-manager.js"));
-reset();
-const keptError = await rawFetch(`${B}/kept`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
-await sleep(60);
-check(String(keptError?.cause?.message ?? keptError?.message).includes(RULE) && got.B.length === 0, "later dispatcher: Node's fetch kept from before", `not refused after Pi's settings loaded: ${keptError?.message}; B got ${got.B.length}`);
 const undici = createRequire(join(root, "vendor/pi/packages/coding-agent/package.json"))("undici");
+const slotsGuarded = [Symbol.for("undici.globalDispatcher.1"), Symbol.for("undici.globalDispatcher.2")].map((symbol) => Boolean(globalThis[symbol]?.[Symbol.for("mindstone.egressGuarded")]));
+reset();
+const piPaths = [];
+for (const [label, send] of [
+  ["Node's fetch kept from before the guard", () => rawFetch(`${B}/pi-kept`, { headers: { authorization: `Bearer ${ALPHA}` } })],
+  ["Pi's undici fetch", () => undici.fetch(`${B}/pi-undici`, { headers: { authorization: `Bearer ${ALPHA}` } })],
+  ["globalThis.fetch", () => fetch(`${B}/pi-global`, { headers: { authorization: `Bearer ${ALPHA}` } })],
+]) {
+  const error = await send().then(() => undefined, (failure) => failure);
+  piPaths.push([label, String(error?.cause?.message ?? error?.message ?? "sent").includes(RULE)]);
+}
+await sleep(60);
+check(slotsGuarded.every(Boolean) && piPaths.every(([, refused]) => refused) && got.B.length === 0, "Pi's undici: guarded on every path", `after Pi's settings loaded: slots guarded (v1, v2) ${JSON.stringify(slotsGuarded)}; refused ${JSON.stringify(piPaths)}; B got ${got.B.length} request(s)`);
 const ownDispatcher = { dispatch: (options, handler) => globalThis[Symbol.for("undici.globalDispatcher.1")].dispatch(options, handler) };
 reset();
 const ownError = await fetchText(`${A}/f-own`, { headers: { authorization: `Bearer ${ALPHA}` }, dispatcher: ownDispatcher }).then(() => undefined, (error) => error);
