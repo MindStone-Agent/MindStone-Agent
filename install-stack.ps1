@@ -111,7 +111,7 @@ function Install-MindStoneStack {
     if ($OnWindows) { $PathComparison = [StringComparison]::OrdinalIgnoreCase }
     # The Console's clone is made with no user or system git config and none of git's location
     # variables (see Invoke-Git): these are removed from its environment.
-    $GitEnvPattern = '^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CEILING_DIRECTORIES|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_.*|GIT_CONFIG_VALUE_.*|GIT_SSH_COMMAND|GIT_COMMON_DIR|GIT_NAMESPACE|GIT_EXEC_PATH)$'
+    $GitEnvPattern = '^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CEILING_DIRECTORIES|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_.*|GIT_CONFIG_VALUE_.*|GIT_SSH_COMMAND|GIT_PROXY_COMMAND|GIT_COMMON_DIR|GIT_NAMESPACE|GIT_EXEC_PATH)$'
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.

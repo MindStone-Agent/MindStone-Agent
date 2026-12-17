@@ -505,7 +505,9 @@ seal_installer_mutant IS4 "(Z) installer: hooklink in hooks" ' git -c core.hooks
 seal_installer_mutant IS5 "(Z) installer: fsmonitor in local" ' -c core.fsmonitor=false -c credential.helper= -c core.sshCommand=' ' -c credential.helper= -c core.sshCommand='
 seal_installer_mutant IS6 "(Z) installer: credhelper in local" ' -c credential.helper= -c core.sshCommand=' ' -c core.sshCommand='
 seal_installer_mutant IS7 "(Z) installer: sshF in local" ' -c core.sshCommand= -c protocol.ext.allow=never' ' -c protocol.ext.allow=never'
-seal_installer_mutant IS8 "(Z) installer: envssh in env" ' -u GIT_SSH_COMMAND ${SGIT_INDEX_FILE' ' ${SGIT_INDEX_FILE'
+seal_installer_mutant IS8 "(Z) installer: envssh in env" ' -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND' ' -u GIT_PROXY_COMMAND'
+# GIT_PROXY_COMMAND from the environment (security review of #618, round 8, N-c).
+seal_installer_mutant IS21 "(Z) installer: envproxy in env" ' -u GIT_PROXY_COMMAND ${SGIT_INDEX_FILE' ' ${SGIT_INDEX_FILE'
 seal_installer_mutant IS9 "(Z) installer: envconfig in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_CONFIG_PARAMETERS -u GIT_SSH_COMMAND'
 seal_installer_mutant IS10 "(Z) installer: askpass in local" ' GIT_ASKPASS= GIT_NO_LAZY_FETCH=1' ' GIT_NO_LAZY_FETCH=1'
 seal_installer_mutant IS11 "(Z) installer: pager in local" ' GIT_PAGER=cat git -c' ' git -c'
@@ -540,6 +542,8 @@ seal_server_mutant SS8 "(Z) server: envssh in env" '  delete env.GIT_SSH_COMMAND
 seal_server_mutant SS9 "(Z) server: envconfig in env" '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]' '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS"]'
 seal_server_mutant SS14 "(Z) server: envparams in env" '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]' '"GIT_CONFIG", "GIT_CONFIG_COUNT"]'
 seal_server_mutant SS12 "(Z) server: partialclone in local" '  GIT_NO_LAZY_FETCH: "1",
+' ''
+seal_server_mutant SS15 "(Z) server: envproxy in env" '  delete env.GIT_PROXY_COMMAND;
 ' ''
 seal_server_mutant SS13 "(Z) server: envexecpath in env" '"GIT_NAMESPACE", "GIT_EXEC_PATH", ' '"GIT_NAMESPACE", '
 seal_server_mutant SS10 "(Z) server: askpass in local" '  GIT_ASKPASS: "",
@@ -692,9 +696,9 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 272 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 274 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
-all=272
+all=274
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

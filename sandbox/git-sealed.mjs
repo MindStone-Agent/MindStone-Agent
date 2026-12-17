@@ -27,6 +27,7 @@ export function sealedEnv(base = {}) {
   const env = { ...base };
   for (const name of UNSET) delete env[name];
   delete env.GIT_SSH_COMMAND;
+  delete env.GIT_PROXY_COMMAND;
   return { ...env, ...SEAL_ENV };
 }
 
