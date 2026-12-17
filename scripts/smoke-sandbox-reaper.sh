@@ -191,7 +191,7 @@ if [[ "${SANDBOX_REAPER_SYNTHETIC_ONLY:-}" == "1" ]]; then completed=1; exit 0; 
 
 # --- Part 2: the real server, on Linux -------------------------------------------------------------------------------
 if [[ ! -r /proc/self/stat ]]; then
-  echo "SKIP native legs (L1, L1b, L1c, L2, L3, L5): no /proc on this OS ($(uname -s)); the reaper does nothing here."
+  echo "SKIP native legs (L1, L1b, L1c, L2, L3, L5, L6, L6b): no /proc on this OS ($(uname -s)); the reaper does nothing here."
   completed=1
   exit 0
 fi
