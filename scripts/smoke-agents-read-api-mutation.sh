@@ -17,6 +17,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-agents-read-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Agents read API mutation check =="
 MARKER="${WORK}/started"
 : >"${MARKER}"
@@ -164,7 +165,8 @@ node "${WORK}/mutants.cjs" parse "${WORK}/mutants.txt" "${WORK}/mutants.jsonl"
 
 # The parse sweep: every mutant's edits apply exactly once and the result parses as TypeScript. And the smoke parses.
 bash -n "${PROJECT_ROOT}/scripts/smoke-agents-read-api.sh" || { echo "the smoke does not parse (bash -n)"; exit 1; }
-node "${WORK}/mutants.cjs" sweep "${WORK}/mutants.jsonl" "${PROJECT_ROOT}" || { echo "the parse sweep failed"; exit 1; }
+# In anchors-only mode the loop below names each stale anchor by its mutant, so the sweep would only stop it early.
+anchors_only || node "${WORK}/mutants.cjs" sweep "${WORK}/mutants.jsonl" "${PROJECT_ROOT}" || { echo "the parse sweep failed"; exit 1; }
 # Which mutants run: all, or the filter's. A filter that matches nothing fails.
 node "${WORK}/mutants.cjs" select "${WORK}/mutants.jsonl" "${WORK}/selected.jsonl" || exit 1
 
@@ -188,9 +190,9 @@ run_smoke() {
   grep -q "^PASS: the agents read API matches the config" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 killed=0
 total=0
@@ -203,8 +205,9 @@ while IFS= read -r row; do
   total=$((total + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! node "${WORK}/mutants.cjs" apply "${row}" "${WORK}/tree"; then
-    broken+=("${name} (text not found once)"); echo "BROKEN: ${name} (text not found once)"; continue
+    anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); echo "BROKEN: ${name} (text not found once)"; continue
   fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); echo "BROKEN: ${name} (does not build)"; tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: each replacement is in the built file, and each original that it removed is not.
   if ! node "${WORK}/mutants.cjs" inbuild "${row}" "${WORK}/tree"; then
@@ -224,6 +227,7 @@ while IFS= read -r row; do
     echo "SURVIVED: ${name} (failed on: $(grep -o '^FAIL R[0-9]*' "${WORK}/smoke.log" | sort -u | tr '\n' ' '))"
   fi
 done <"${WORK}/selected.jsonl"
+if anchors_only; then anchors_finish agents-read-api "exactly once"; fi
 
 # Nothing under the real node_modules or vendor may change: the copy only links them.
 changed="$(find "${PROJECT_ROOT}/node_modules" "${PROJECT_ROOT}/vendor" -newer "${MARKER}" -type f 2>/dev/null | head -5)"
