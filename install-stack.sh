@@ -498,8 +498,7 @@ valid_clone_ref() {
 # sgit: the one way this installer runs git (#613; scripts/check-git-sink.mjs fails on the other spawn forms it
 # knows, listed there). Sealed against the git settings that run programs: no system or user configuration
 # (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
-# GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them; GIT_INDEX_FILE only
-# as a call site gives it, in SGIT_INDEX_FILE); no fetch of a partial clone's missing objects (GIT_NO_LAZY_FETCH, git
+# GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a partial clone's missing objects (GIT_NO_LAZY_FETCH, git
 # 2.44 and later); no template folder (GIT_TEMPLATE_DIR empty); no hooks, no fsmonitor, no credential helper and no
 # SSH command (core.sshCommand empty: git can't start it; GIT_SSH_COMMAND unset), no git:// proxy from the environment
 # (GIT_PROXY_COMMAND unset); no password program or prompt
@@ -509,7 +508,7 @@ valid_clone_ref() {
 # absolute. A setting a command needs (safe.directory for a repository found from
 # a folder) is given with -c at the call site, never one of the above. (Proxies set in the environment, HTTPS_PROXY
 # and the like, still apply.) The proof: scripts/smoke-git-seal.sh.
-sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND ${SGIT_INDEX_FILE:+"GIT_INDEX_FILE=${SGIT_INDEX_FILE}"} GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
+sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
 
 # The commit a tag or branch of a repository is at (#461), asked of the repository itself (git
 # ls-remote, no API rate limit). A tag is preferred to a branch of the same name, as git does; an
@@ -556,31 +555,14 @@ clone_console() {
 # How a pinned ref is shown: its commit, or that it isn't pinned (no git).
 shown_commit() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then printf 'commit %s' "$1"; else printf 'not pinned to a commit'; fi; }
 
-# How a local checkout is shown: its path, commit and whether it has local changes: a file git sees as changed from
-# the commit, or one git doesn't track and doesn't ignore. The checkout is found from its folder, so it is named safe to
-# git (an absolute path, from check_source). Changes are read without git reading a file's contents: git compares a
-# file's contents (through the clean filter a setting names) only when its details match the index's and the index is
-# no newer than the file, so git diff-index reads a copy of the index dated far ahead (SGIT_INDEX_FILE), which leaves it
-# nothing to compare by contents, whatever filters the configuration names. (A file changed in the same second as git
-# last wrote the index, keeping its size, then reads as unchanged; the description is only a description.)
+# How a local checkout is shown: its path and the commit it is at. Nothing about changes in it: telling a changed file
+# from the committed one can make git compare their contents, through the clean filter the checkout's configuration
+# names. The checkout is found from its folder, so it is named safe to git (an absolute path, from check_source).
 describe_source() {
-  local commit idx="" index changed=""
+  local commit
   commit="$(sgit -C "$1" -c safe.directory="$1" rev-parse --short HEAD 2>/dev/null || true)"
   if [[ -z "${commit}" ]]; then
     printf '%s (local folder, not a git checkout)' "$1"
-    return 0
-  fi
-  index="$(sgit -C "$1" -c safe.directory="$1" rev-parse --git-path index 2>/dev/null || true)"
-  [[ -z "${index}" || "${index}" == /* ]] || index="$1/${index}"
-  if [[ -n "${index}" && -f "${index}" ]] && idx="$(mktemp "${TMPDIR:-/tmp}/mindstone-index.XXXXXX")" && cp "${index}" "${idx}" && touch -t 209912312359 "${idx}"; then
-    SGIT_INDEX_FILE="${idx}" sgit -C "$1" -c safe.directory="$1" diff-index --quiet --ignore-submodules HEAD -- >/dev/null 2>&1 || changed=1
-  else
-    changed=1
-  fi
-  [[ -z "${idx}" ]] || rm -f "${idx}"
-  [[ -n "${changed}" || -z "$(sgit -C "$1" -c safe.directory="$1" ls-files --others --exclude-standard 2>/dev/null | head -n 1)" ]] || changed=1
-  if [[ -n "${changed}" ]]; then
-    printf '%s (local checkout at %s, with uncommitted changes)' "$1" "${commit}"
   else
     printf '%s (local checkout at %s)' "$1" "${commit}"
   fi

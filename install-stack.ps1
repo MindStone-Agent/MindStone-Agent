@@ -259,8 +259,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             [switch]$Capture,
             [string]$InputText,
             [switch]$ComposeEnv,
-            [switch]$SafeGit,
-            [string]$GitIndexFile
+            [switch]$SafeGit
         )
         $info = New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName = $FilePath
@@ -282,7 +281,6 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             $info.EnvironmentVariables['GIT_ASKPASS'] = ''
             $info.EnvironmentVariables['GIT_PAGER'] = 'cat'
             $info.EnvironmentVariables['GIT_NO_LAZY_FETCH'] = '1'
-            if ($GitIndexFile) { $info.EnvironmentVariables['GIT_INDEX_FILE'] = $GitIndexFile }
             # git starts outside any repository (as install-stack.sh's sgit runs from /): a command that names none
             # reads none from the folder the installer was started in. Every path given to it is absolute.
             $info.WorkingDirectory = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath())
@@ -904,10 +902,10 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     # a setting can't make it run anything. (Proxies set in the environment,
     # HTTPS_PROXY and the like, still apply.) Files keep the line endings the
     # repository gives them, and Windows allows long paths.
-    function Invoke-Git([string[]]$ArgumentList, [string]$IndexFile) {
+    function Invoke-Git([string[]]$ArgumentList) {
         $all = @('-c', "core.hooksPath=$NullDevice", '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'core.sshCommand=', '-c', 'protocol.ext.allow=never', '-c', 'core.autocrlf=false')
         if ($OnWindows) { $all += @('-c', 'core.longpaths=true') }
-        return Invoke-Native -FilePath $S.Git -ArgumentList ($all + $ArgumentList) -Capture -SafeGit -GitIndexFile $IndexFile
+        return Invoke-Native -FilePath $S.Git -ArgumentList ($all + $ArgumentList) -Capture -SafeGit
     }
 
     # A git ref the installer accepts. The refs go into download URLs and into git:
@@ -1026,23 +1024,9 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             if ($result.ExitCode -eq 0) { $commit = $result.Output.Trim() }
         }
         if (-not $commit) { return "$Dir (local folder, not a git checkout)" }
-        # A file git sees as changed from the commit, read without git reading a file's
-        # contents (which runs the clean filter a setting names): git diff-index reads
-        # a copy of the index dated far ahead, which leaves it nothing to compare by
-        # contents (as install-stack.sh's describe_source does).
-        $changed = $true
-        $indexPath = (Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'rev-parse', '--git-path', 'index')).Output.Trim()
-        if ($indexPath -and -not [IO.Path]::IsPathRooted($indexPath)) { $indexPath = [IO.Path]::Combine($Dir, $indexPath) }
-        if ($indexPath -and [IO.File]::Exists($indexPath)) {
-            $copy = [IO.Path]::GetTempFileName()
-            try {
-                [IO.File]::Copy($indexPath, $copy, $true)
-                [IO.File]::SetLastWriteTimeUtc($copy, [DateTime]::new(2099, 12, 31, 0, 0, 0, [DateTimeKind]::Utc))
-                $changed = (Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'diff-index', '--quiet', '--ignore-submodules', 'HEAD', '--') -IndexFile $copy).ExitCode -ne 0
-            } catch { $changed = $true } finally { [IO.File]::Delete($copy) }
-        }
-        $untracked = Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'ls-files', '--others', '--exclude-standard')
-        if ($changed -or ($untracked.ExitCode -eq 0 -and $untracked.Output.Trim())) { return "$Dir (local checkout at $commit, with uncommitted changes)" }
+        # Nothing about changes in it: telling a changed file from the committed one can
+        # make git compare their contents, through the clean filter the checkout's
+        # configuration names (as install-stack.sh's describe_source).
         return "$Dir (local checkout at $commit)"
     }
 

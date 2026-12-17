@@ -507,7 +507,7 @@ seal_installer_mutant IS6 "(Z) installer: credhelper in local" ' -c credential.h
 seal_installer_mutant IS7 "(Z) installer: sshF in local" ' -c core.sshCommand= -c protocol.ext.allow=never' ' -c protocol.ext.allow=never'
 seal_installer_mutant IS8 "(Z) installer: envssh in env" ' -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND' ' -u GIT_PROXY_COMMAND'
 # GIT_PROXY_COMMAND from the environment (security review of #618, round 8, N-c).
-seal_installer_mutant IS21 "(Z) installer: envproxy in env" ' -u GIT_PROXY_COMMAND ${SGIT_INDEX_FILE' ' ${SGIT_INDEX_FILE'
+seal_installer_mutant IS21 "(Z) installer: envproxy in env" ' -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null' ' GIT_CONFIG_GLOBAL=/dev/null'
 seal_installer_mutant IS9 "(Z) installer: envconfig in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_CONFIG_PARAMETERS -u GIT_SSH_COMMAND'
 seal_installer_mutant IS10 "(Z) installer: askpass in local" ' GIT_ASKPASS= GIT_NO_LAZY_FETCH=1' ' GIT_NO_LAZY_FETCH=1'
 seal_installer_mutant IS11 "(Z) installer: pager in local" ' GIT_PAGER=cat git -c' ' git -c'
@@ -515,11 +515,10 @@ seal_installer_mutant IS12 "(Z) installer: ext in local" ' -c protocol.ext.allow
 seal_installer_mutant IS13 "(Z) installer: gitproxy in local" 'sgit() { ( cd / && exec env' 'sgit() { ( exec env'
 seal_installer_mutant IS14 "(F) submodules: found on a repository another user owns" 'staged="$(sgit -C "${dir}" -c safe.directory="${dir}" ls-files --stage' 'staged="$(sgit -C "${dir}" ls-files --stage'
 seal_installer_mutant IS15 "(F) describe_source: shown on a repository another user owns" 'commit="$(sgit -C "$1" -c safe.directory="$1" rev-parse' 'commit="$(sgit -C "$1" rev-parse'
-# describe_source back to git status, which runs a clean filter to compare contents: the reason it reads file details.
-# describe_source back to git status, which compares contents (through a clean filter); and its diff-index reading
-# the real index, where a racily clean file is compared by contents (security review of #618, round 7, S2-1).
-seal_installer_mutant IS16 "(Z) installer: filter in local" '    SGIT_INDEX_FILE="${idx}" sgit -C "$1" -c safe.directory="$1" diff-index --quiet --ignore-submodules HEAD -- >/dev/null 2>&1 || changed=1' '    [[ -z "$(sgit -C "$1" -c safe.directory="$1" status --porcelain 2>/dev/null)" ]] || changed=1'
-seal_installer_mutant IS17 "(Z) installer: filtereq in local" '    SGIT_INDEX_FILE="${idx}" sgit -C "$1" -c safe.directory="$1" diff-index' '    sgit -C "$1" -c safe.directory="$1" diff-index'
+# describe_source asking git about changes again: git status (contents compared through a clean filter) and git
+# diff-index (a file dated past the index's own date compared the same way) (security review of #618, rounds 7, 8).
+seal_installer_mutant IS16 "(Z) installer: filter in local" $'    printf \'%s (local checkout at %s)\' "$1" "${commit}"' $'    sgit -C "$1" -c safe.directory="$1" status --porcelain >/dev/null 2>&1; printf \'%s (local checkout at %s)\' "$1" "${commit}"'
+seal_installer_mutant IS17 "(Z) installer: filterfuture in local" $'    printf \'%s (local checkout at %s)\' "$1" "${commit}"' $'    sgit -C "$1" -c safe.directory="$1" diff-index --quiet HEAD -- >/dev/null 2>&1; printf \'%s (local checkout at %s)\' "$1" "${commit}"'
 # A partial clone's missing objects fetched (S2-2), git's own folder from the environment (N2), and settings given in
 # GIT_CONFIG_PARAMETERS alone (N3).
 seal_installer_mutant IS18 "(Z) installer: partialclone in local" ' GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat' ' GIT_PAGER=cat'

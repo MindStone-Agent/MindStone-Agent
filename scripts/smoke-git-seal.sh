@@ -146,7 +146,7 @@ JS
 # Every config form is put in each of these places; hooklink/hookdirlink in the repository's hooks folder; the env forms
 # in your environment.
 CONFIG_PLACES="system global includeif local localinclude"
-CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter filtereq filterprocess textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
+CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter filtereq filterprocess filterfuture textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
 FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envproxy envaskpass envexecpath userproto partialclone"
 places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env* | userproto) echo env ;; partialclone) echo local ;; *) echo "${CONFIG_PLACES}" ;; esac; }
 # S probes, per form (the seal must hold them back); R probes (control only; a path no MindStone command takes).
@@ -167,7 +167,7 @@ s_probes() {
 r_probes() {
   case "$1" in
     gitproxy) echo lsgp ;;
-    filter | filtereq | filterprocess) echo status ;;
+    filter | filtereq | filterprocess | filterfuture) echo status ;;
     textconv | diffexternal) echo diff ;;
     confighook | gpg) echo commit ;;
     editor) echo editor ;;
@@ -216,7 +216,7 @@ form_config() {
     askpass) marker "${m}/askpass" "${t}"; printf '[core]\n\taskPass = %s\n' "${m}/askpass" ;;
     gitproxy) marker "${m}/gitproxy" "${t}"; printf '[core]\n\tgitProxy = %s\n[url "git://seal.example/x"]\n\tinsteadOf = %s\n' "${m}/gitproxy" "${CLOSED}/gp.git" ;;
     ext) marker "${m}/ext" "${t}"; printf '[protocol "ext"]\n\tallow = always\n[url "ext::%s"]\n\tinsteadOf = %s\n' "${m}/ext" "${CLOSED}/ext.git" ;;
-    filter) marker "${m}/clean" "${t}" cat; printf '[filter "seal"]\n\tclean = %s\n' "${m}/clean" ;;
+    filter | filterfuture) marker "${m}/clean" "${t}" cat; printf '[filter "seal"]\n\tclean = %s\n' "${m}/clean" ;;
     # A driver whose name holds "=", which a -c setting can't name (a.txt's attribute names it: setup).
     filtereq) marker "${m}/clean" "${t}" cat; printf '[filter "a=b"]\n\tclean = %s\n' "${m}/clean" ;;
     # A long-running filter, process only.
@@ -255,10 +255,11 @@ setup() {
   # a.txt's filter and diff driver, named in .git/info/attributes (no .gitattributes to change before it).
   mkdir -p "${P}/.git/info"
   if [[ "${f}" == filtereq ]]; then printf 'a.txt filter=a=b diff=seal\n' >"${P}/.git/info/attributes"; else printf 'a.txt filter=seal diff=seal\n' >"${P}/.git/info/attributes"; fi
-  # The agent's later edit to a.txt: the same size, in the same second as git last wrote the index, so git can't tell
-  # it from the committed file without comparing contents (through the clean filter): racily clean, on purpose. Made
-  # at the start of a second, and checked (mtime and ctime), so it doesn't depend on the clock.
-  racy_edit
+  # The agent's later edit to a.txt, the same size (git tells it from the committed file by comparing contents,
+  # through the clean filter). For filterfuture, a file dated in 2100 that the developer's own git has refreshed in
+  # the index (git compares a file dated at or after the index's own date by contents).
+  printf 'two\n' >"${P}/a.txt"
+  if [[ "${f}" == filterfuture ]]; then touch -t 210001010000 "${P}/a.txt"; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true; fi
   DEV_ENV=()
   PC=""
   case "${place}" in
@@ -304,18 +305,6 @@ setup() {
       esac ;;
   esac
 }
-mtimes() { stat -f '%m %c' "$1" 2>/dev/null || stat -c '%Y %Z' "$1"; }
-# racy_edit: a.txt staged as "one", then rewritten "two" in the same second (mtime and ctime), as the index is.
-racy_edit() {
-  local try t
-  for try in 1 2 3 4 5 6 7 8; do
-    perl -MTime::HiRes=time,sleep -e 'sleep(1 - (time() - int(time())) + 0.02)'
-    printf 'one\n' >"${P}/a.txt"; rgit -C "${P}" add a.txt; printf 'two\n' >"${P}/a.txt"
-    t="$(mtimes "${P}/a.txt")"
-    [[ "${t% *}" == "${t#* }" && "${t% *}" == "$(mtimes "${P}/.git/index" | cut -d' ' -f1)" ]] && return 0
-  done
-  echo "FAIL: (setup) a.txt couldn't be made racily clean"; FAILED=$((FAILED + 1))
-}
 # marks: how many times a marker ran (each run leaves a line).
 marks() { find "${MK}" -type f -exec cat {} + 2>/dev/null | wc -l | tr -d ' '; }
 
@@ -342,7 +331,7 @@ installer_run() {
     # shellcheck disable=SC1090
     source "${INST_FNS}" >/dev/null 2>&1
     set +e +u +o pipefail
-    if [[ "${mode}" == control ]]; then sgit() { if [[ -n "${SGIT_INDEX_FILE:-}" ]]; then GIT_INDEX_FILE="${SGIT_INDEX_FILE}" git "$@"; else git "$@"; fi; }; fi
+    if [[ "${mode}" == control ]]; then sgit() { git "$@"; }; fi
     INSTALL_DIR="${INSTALL}"; CONSOLE_GIT_URL="${FILE_URL}"
     {
       # M: what the installer runs.
@@ -437,14 +426,11 @@ check "(F) ls-remote: a tag (followed to its commit) and a branch resolve" '[[ "
 check "(F) ls-remote: a remote that can't be reached is exit 2" '[[ "$(f_run "resolve_ref ${CLOSED}/x.git main; echo \$?")" == 2 ]]'
 check "(F) init, fetch, checkout, rev-parse: the Console is cloned at the ref" '[[ "$(f_run "clone_console v1")" == "${CON_MAIN}" && -f "${INSTALL}/$(f_run "printf %s \${CONSOLE_CLONE_NAME}")/Dockerfile" ]]'
 short="$(rgit -C "${P}" rev-parse --short HEAD)"
-printf 'three\n' >"${P}/a.txt"
-check "(F) describe_source: the commit, and local changes (a changed file)" '[[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short}, with uncommitted changes)" ]]'
-# (The developer's own git refreshes the index, as git status does.)
-rgit -C "${P}" checkout -q -- a.txt; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true
-check "(F) describe_source: a clean checkout" '[[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short})" ]]'
-: >"${P}/untracked.txt"
-check "(F) describe_source: an untracked file is a local change" '[[ "$(f_run "describe_source ${P}")" == *"with uncommitted changes)" ]]'
-rm -f "${P}/untracked.txt"
+printf 'three\n' >"${P}/a.txt"; : >"${P}/untracked.txt"
+check "(F) describe_source: the commit only, nothing about changes (a changed file, an untracked file)" '[[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short})" ]]'
+rgit -C "${P}" checkout -q -- a.txt; rm -f "${P}/untracked.txt"
+check "(F) describe_source: a clean checkout, the same words" '[[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short})" ]]'
+
 check "(F) describe_source: a folder that isn't a checkout" '[[ "$(f_run "describe_source ${TMP}")" == "${TMP} (local folder, not a git checkout)" ]]'
 check "(F) submodules: none (index read)" '[[ "$(f_run "submodules ${P}; echo \$?")" == 1 ]]'
 rgit -C "${P}" update-index --add --cacheinfo "160000,${CON_MAIN},sub"
@@ -465,8 +451,6 @@ check "(F) hooks_folder: .git/hooks when none is set" '[[ "$(f_run "hooks_folder
 rgit -C "${P}" config sealtest.key here
 calls="[$(printf '%s\n' "${SERVER_CALLS}" | paste -sd, -)]"
 srv_out="$(cd "${P}" && node "${TMP}/driver.mjs" "${SEALED_MODULE}" "${P}" "${SCRATCH}" "${calls}" </dev/null 2>&1 || true)"
-check "(F) describe_source: a racily clean edit (same size, same second) reads as unchanged, contents never compared" 'racy_edit; [[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short})" ]]'
-rgit -C "${P}" checkout -q -- a.txt; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true
 # install.sh's git commands, sealed: a clone at the branch, a fast-forward to a new commit, the generated files restored.
 n_run() { ( set +e +u; cd / || exit 1; source "${NATIVE_FNS}" >/dev/null 2>&1; set +e +u +o pipefail; eval "$1" ) 2>/dev/null </dev/null; }
 NAT="${TMP}/native-f"
