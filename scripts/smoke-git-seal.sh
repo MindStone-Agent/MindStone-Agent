@@ -264,10 +264,11 @@ setup() {
   mkdir -p "${P}/.git/info"
   if [[ "${f}" == filtereq ]]; then printf 'a.txt filter=a=b diff=seal\n' >"${P}/.git/info/attributes"; else printf 'a.txt filter=seal diff=seal\n' >"${P}/.git/info/attributes"; fi
   # The agent's later edit to a.txt, the same size (git tells it from the committed file by comparing contents,
-  # through the clean filter). For filterfuture, a file dated in 2100 that the developer's own git has refreshed in
-  # the index (git compares a file dated at or after the index's own date by contents).
+  # through the clean filter). For filterfuture, the committed file left as it is but dated in 2100, which the
+  # developer's own git has refreshed in the index: its details match the index's, and git compares a file dated at or
+  # after the index's own date by contents. (A changed file isn't refreshed, so git tells it by its details alone.)
   printf 'two\n' >"${P}/a.txt"
-  if [[ "${f}" == filterfuture ]]; then touch -t 210001010000 "${P}/a.txt"; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true; fi
+  if [[ "${f}" == filterfuture ]]; then printf 'one\n' >"${P}/a.txt"; touch -t 210001010000 "${P}/a.txt"; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true; fi
   DEV_ENV=()
   PC=""
   NATIVE=""
