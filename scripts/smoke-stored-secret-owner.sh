@@ -242,6 +242,23 @@ fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(auth, null, 2) + "\n", { mod
 JS
 }
 
+# Connector settings (set on the gateway host, so written straight into the config): $1 is {"<id>": {settings}},
+# with @STUB@ (the stub), @OTHER@ (the stub under its other name) and @WORK@ replaced.
+write_connectors() {
+  CONNECTORS_JSON="$1" node --input-type=module <<'JS'
+import fs from "node:fs";
+const file = `${process.env.MINDSTONE_AGENT_DATA_DIR}/config.json`;
+const config = JSON.parse(fs.readFileSync(file, "utf8"));
+const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
+const other = `http://localhost:${process.env.STUB_PORT}`;
+const given = JSON.parse(process.env.CONNECTORS_JSON.replaceAll("@STUB@", stub).replaceAll("@OTHER@", other).replaceAll("@WORK@", `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/work`));
+const channels = { ...(config.channels ?? {}) };
+for (const [id, section] of Object.entries(given)) channels[id] = { enabled: true, allowedSenders: ["*"], ...section };
+config.channels = channels;
+fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
+JS
+}
+
 
 # 0. The rule in unit form, from the built core and gateway (scripts/smoke-stored-secret-owner-checks.mjs).
 checks_out="$(node scripts/smoke-stored-secret-owner-checks.mjs 2>&1)" || true
@@ -527,26 +544,123 @@ for (const providerId of ["local-openai", "ollama", "ollama-cloud"]) {
 done("the resolver refuses another owner's literal, names the rule and the secret, and resolves a provider's own");
 TS
 
-# 7. What the doctor can't check, it says so: a stored secret that can't be read leaves the doctor's ownership line
-#    failed with the reason, never "clean", and a provider value that can't be checked is not sent. Then the same
-#    for a recorded-owners file that can't be read.
-node -e 'const s = JSON.parse(process.env.SECRETS_JSON); require("fs").mkdirSync(process.env.SECRETS_DIR, { recursive: true }); require("fs").writeFileSync(`${process.env.SECRETS_DIR}/unreadable.secret`, s["unreadable.secret"], { mode: 0o600 });'
+# 7. Per secret: a stored secret that can't be read holds back only the settings that use it, and everything else
+#    still sends. The doctor fails by name for each, never "clean".
+#    7a. unreadable.secret (provider lmstudio's), unreadable from the start and never read: lmstudio is refused with
+#        the secret's name and nothing reaches its address; local-openai (a Test and a chat turn) and Telegram (its
+#        own token) still send.
+#    7b. mcp-docs.token, read, then made unreadable: ollama's key, a copy of its value, is still recognized from the
+#        value read before (in memory) and not sent; the doctor names the secret.
+#    7c. The secrets folder made unlistable: the doctor names the folder; local-openai still sends; ollama's copy is
+#        still not sent.
+#    Then a recorded-owners file that can't be read.
+node -e '
+const fs = require("fs");
+const s = JSON.parse(process.env.SECRETS_JSON);
+fs.mkdirSync(process.env.SECRETS_DIR, { recursive: true });
+fs.writeFileSync(`${process.env.SECRETS_DIR}/unreadable.secret`, s["unreadable.secret"], { mode: 0o600 });
+const file = `${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`;
+const data = JSON.parse(fs.readFileSync(file, "utf8"));
+data.owners["unreadable.secret"] = { owner: "provider:lmstudio", storedAt: new Date().toISOString() };
+fs.writeFileSync(file, JSON.stringify(data, null, 2));'
 chmod 000 "${SECRETS_DIR}/unreadable.secret"
-write_providers '{"local-openai":{"path":"u-lo","apiKey":"sso-literal-unrelated-4401"}}'
-start_gateway
+write_providers "$(node -e 'const s = JSON.parse(process.env.SECRETS_JSON); process.stdout.write(JSON.stringify({ "local-openai": { path: "u-lo", apiKey: "sso-literal-unrelated-4401" }, lmstudio: { path: "u-lm", apiKey: "sso-literal-lmstudio-4402" }, ollama: { path: "u-ol", auth: { key: s["mcp-docs.token"] } } }))')"
+write_connectors '{"telegram": {"tokenFile": "secrets/telegram-bot.token", "apiBaseUrl": "@STUB@/tg-u7"}}'
+MINDSTONE_CONNECTOR_ALLOW_STUB=1 start_gateway
+cat >"${TEMP_RUNTIME}/unreadable-lib.mjs" <<'MJS'
+const { call, turn, at, secrets, unescape, holdsValue, fail } = await import(process.env.LIB);
+export const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+export const doctorLines = async () => (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+/** The doctor's lines for what can't be read, printed for the run's record (names only; section 9 checks for values). */
+export function show(label, doctor) {
+  for (const line of doctor.filter((check) => /^secrets\.(unreadable|folder|ownership)/.test(check.id))) console.log(`  doctor (${label}): ${line.severity} ${line.id}: ${line.title} | ${line.detail}`);
+}
+/** Another provider still sends: its Test passes and its address gets exactly its key. */
+export async function otherSends(label, conversation) {
+  const before = at("u-lo").length;
+  const test = await call("POST", "/admin/providers/local-openai/test", { model: "m1" });
+  if (test.json?.ok !== true) fail(`${label}: another provider's Test failed: ${test.text.slice(0, 300)}`);
+  if (conversation) {
+    const answered = await turn("local-openai", conversation);
+    if (!answered.text.includes("stub reply")) fail(`${label}: another provider's chat turn was not answered: ${unescape(answered.text).slice(0, 300)}`);
+  }
+  const sent = at("u-lo").slice(before);
+  if (!sent.length || sent.some((request) => request.headers.authorization !== "Bearer sso-literal-unrelated-4401")) fail(`${label}: another provider's address didn't get exactly its key (${sent.length} request(s))`);
+}
+/**
+ * ollama's key, a copy of mcp-docs.token's value: refused by that secret's name, and no model call, no key and no
+ * stored value reaches its address (the gateway's keyless capability probe of a local Ollama at start is not a send).
+ */
+export async function copyRefused(label) {
+  const test = await call("POST", "/admin/providers/ollama/test", { model: "m1" });
+  if (test.json?.ok !== false || !String(test.json.error).includes("mcp-docs.token")) fail(`${label}: a copy of mcp-docs.token's value was not refused by that secret's name: ${test.text.slice(0, 300)}`);
+  const bad = at("u-ol").filter((request) => /\/(models|chat\/completions)$/.test(request.path) || request.headers.authorization !== undefined || holdsValue(request));
+  if (bad.length) fail(`${label}: ollama's address was asked (${bad.length} request(s)), with ${bad.some((request) => JSON.stringify(request).includes(secrets["mcp-docs.token"])) ? "" : "out "}mcp-docs.token's value`);
+}
+MJS
 node --input-type=module <<'JS' || fail "unreadable (see above)"
-const { call, at, fail, done } = await import(process.env.LIB);
-const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+const { call, turn, at, secrets, unescape, RULE, fail, done } = await import(process.env.LIB);
+const { waitFor, doctorLines, show, otherSends, copyRefused } = await import(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/unreadable-lib.mjs`);
+await otherSends("unreadable (a)", "secret-owner-unreadable-lo");
+if (!(await waitFor(() => at("tg-u7").some((request) => request.path.includes(secrets["telegram-bot.token"]))))) fail("unreadable (a): Telegram didn't send its own token while another stored secret couldn't be read");
+const lm = await call("POST", "/admin/providers/lmstudio/test", { model: "m1" });
+if (lm.json?.ok !== false || !String(lm.json.error).includes("the stored secret unreadable.secret can't be read") || !String(lm.json.error).includes(RULE)) fail(`unreadable (a): Test: the provider that uses unreadable.secret was not refused with its name: ${lm.text.slice(0, 300)}`);
+const lmTurn = unescape((await turn("lmstudio", "secret-owner-unreadable-lm")).text);
+if (lmTurn.includes("stub reply") || !lmTurn.includes("unreadable.secret")) fail(`unreadable (a): chat turn: the provider that uses unreadable.secret wasn't refused with its name: ...${lmTurn.replace(/\s+/g, " ").slice(-400)}`);
+if (at("u-lm").length) fail(`unreadable (a): the address of the provider that uses unreadable.secret was asked (${at("u-lm").length} request(s))`);
+const listed = ((await call("GET", "/admin/models")).json?.providers ?? []);
+const lmListed = listed.find((provider) => provider.id === "lmstudio");
+const loListed = listed.find((provider) => provider.id === "local-openai");
+if (!lmListed || lmListed.availableModelCount !== 0 || !String(lmListed.refused ?? "").includes("unreadable.secret")) fail(`unreadable (a): /admin/models offers the provider that uses unreadable.secret, or doesn't name it: ${JSON.stringify(lmListed)}`);
+if (!loListed || loListed.refused || !(loListed.availableModelCount > 0)) fail(`unreadable (a): /admin/models doesn't offer another provider: ${JSON.stringify(loListed)}`);
+await copyRefused("unreadable (a)");
+const doctor = await doctorLines();
+show("a", doctor);
+const named = doctor.find((check) => check.id === "secrets.unreadable.unreadable.secret");
+if (!named || named.severity !== "fail" || !named.title.includes("provider lmstudio's settings that use it aren't used")) fail(`unreadable (d): doctor: no failing line names unreadable.secret and its owner: ${named ? `${named.severity} ${named.title}` : "(none)"}`);
 const line = doctor.find((check) => check.id === "secrets.ownership");
-if (!line) fail("unreadable: doctor: no ownership line when a stored secret can't be read");
-else if (line.severity !== "fail" || !/couldn't be checked/.test(line.title) || !line.detail.includes("unreadable.secret")) fail(`unreadable: doctor: the ownership line doesn't say it couldn't check: ${line.severity} ${line.title} / ${line.detail}`);
-const test = await call("POST", "/admin/providers/local-openai/test", { model: "m1" });
-if (test.json?.ok !== false || !String(test.json.error).includes("can't be checked")) fail(`unreadable: Test: a value that can't be checked was not refused with the reason: ${test.text.slice(0, 300)}`);
-if (at("u-lo").length) fail("unreadable: the provider's address was asked");
-done("a store that can't be read is reported as not checked, and its values aren't sent");
+if (!line || line.severity !== "fail" || !/couldn't be checked/.test(line.title) || !line.detail.includes("the stored secret unreadable.secret can't be read")) fail(`unreadable (d): doctor: the ownership line doesn't say what it couldn't check: ${line ? `${line.severity} ${line.title} / ${line.detail}` : "(none)"}`);
+done("(a) a stored secret never read and unreadable holds back only the provider that owns it, by name; another provider and Telegram still send; the doctor names it");
 JS
+chmod 000 "${SECRETS_DIR}/mcp-docs.token"
+node --input-type=module <<'JS' || fail "unreadable after it was read (see above)"
+const { fail, done } = await import(process.env.LIB);
+const { doctorLines, show, otherSends, copyRefused } = await import(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/unreadable-lib.mjs`);
+await copyRefused("unreadable (b)");
+await otherSends("unreadable (b)");
+const doctor = await doctorLines();
+show("b", doctor);
+const named = doctor.find((check) => check.id === "secrets.unreadable.mcp-docs.token");
+if (!named || named.severity !== "fail" || !named.title.includes("MCP server docs's settings that use it aren't used") || !named.detail.includes("read before stays matched")) fail(`unreadable (d): doctor: no failing line names mcp-docs.token, its owner and the value kept: ${named ? `${named.severity} ${named.title} / ${named.detail}` : "(none)"}`);
+done("(b) a stored secret read, then made unreadable: a copy of its value is still recognized and not sent; another provider still sends; the doctor names it");
+JS
+chmod 600 "${SECRETS_DIR}/mcp-docs.token"
+chmod 000 "${SECRETS_DIR}"
+node --input-type=module <<'JS' || fail "unlistable folder (see above)"
+const { fail, done } = await import(process.env.LIB);
+const { doctorLines, show, otherSends, copyRefused } = await import(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/unreadable-lib.mjs`);
+await copyRefused("unlistable (c)");
+await otherSends("unlistable (c)");
+const doctor = await doctorLines();
+show("c", doctor);
+const folder = doctor.find((check) => check.id === "secrets.folder");
+if (!folder || folder.severity !== "fail" || !folder.title.includes(`${process.env.SECRETS_DIR} can't be listed`)) fail(`unlistable (d): doctor: no failing line names the folder: ${folder ? `${folder.severity} ${folder.title}` : "(none)"}`);
+const line = doctor.find((check) => check.id === "secrets.ownership");
+if (!line || line.severity !== "fail" || !line.detail.includes("can't be listed")) fail(`unlistable (d): doctor: the ownership line doesn't say the folder can't be listed: ${line ? `${line.severity} ${line.detail}` : "(none)"}`);
+done("(c) a secrets folder that can't be listed: the values read before are still matched, another provider still sends, the doctor names the folder");
+JS
+chmod 700 "${SECRETS_DIR}"
 chmod 600 "${SECRETS_DIR}/unreadable.secret"
 rm -f "${SECRETS_DIR}/unreadable.secret"
+node -e '
+const fs = require("fs");
+const file = `${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`;
+const data = JSON.parse(fs.readFileSync(file, "utf8"));
+delete data.owners["unreadable.secret"];
+fs.writeFileSync(file, JSON.stringify(data, null, 2));
+const config = JSON.parse(fs.readFileSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/config.json`, "utf8"));
+delete config.channels?.telegram;
+fs.writeFileSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/config.json`, JSON.stringify(config, null, 2) + "\n");'
 cp "${TEMP_RUNTIME}/mindstone/admin/secret-owners.json" "${TEMP_RUNTIME}/owners.keep" 2>/dev/null || printf '{"owners":{}}\n' >"${TEMP_RUNTIME}/owners.keep"
 mkdir -p "${TEMP_RUNTIME}/mindstone/admin"
 printf '{ not json' >"${TEMP_RUNTIME}/mindstone/admin/secret-owners.json"
@@ -1036,20 +1150,6 @@ JS
 #     names the file. Synapse, the one connector whose address isn't pinned, reads its token only at the address it
 #     was entered for. Connector settings are set on the gateway host, so they are written straight into the config.
 export MINDSTONE_CONNECTOR_ALLOW_STUB=1
-write_connectors() {
-  CONNECTORS_JSON="$1" node --input-type=module <<'JS'
-import fs from "node:fs";
-const file = `${process.env.MINDSTONE_AGENT_DATA_DIR}/config.json`;
-const config = JSON.parse(fs.readFileSync(file, "utf8"));
-const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
-const other = `http://localhost:${process.env.STUB_PORT}`;
-const given = JSON.parse(process.env.CONNECTORS_JSON.replaceAll("@STUB@", stub).replaceAll("@OTHER@", other).replaceAll("@WORK@", `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/work`));
-const channels = { ...(config.channels ?? {}) };
-for (const [id, section] of Object.entries(given)) channels[id] = { enabled: true, allowedSenders: ["*"], ...section };
-config.channels = channels;
-fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
-JS
-}
 # Synapse's token, written by the host into the secrets folder (no record: a secret with no owner), and a link to
 # the hosted key from outside the folder.
 SYNAPSE_VALUE="$(node -e 'process.stdout.write(JSON.parse(process.env.SECRETS_JSON)["synapse.token"])')"

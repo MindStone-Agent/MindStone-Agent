@@ -32,7 +32,11 @@
 #   NC   the base64 of `value:` isn't matched
 #   NU   its base64url isn't matched
 #   PX   a proxy that isn't allowed is let through
-#   FI   stored secrets that can't be read are taken as none
+#   FI   recorded owners that can't be read are taken as none
+#   FG   one stored secret that can't be read refuses every request again (the whole store fails closed)
+#   FO   one stored secret that can't be read stops every other value being matched
+#   FU   a value read before its file became unreadable is dropped
+#   FD   a folder that can't be listed drops the values read before
 #   FB   a body over the bound, given whole, is checked as far as it goes
 #   FS   a streamed body is read on past the bound
 #   FA   an address that doesn't parse is sent
@@ -48,11 +52,14 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-egress-guard-mutation.XXXXXX")"
 GUARD="packages/mindstone-gateway/src/egress-guard.ts"
-FILES=("${GUARD}")
+OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
+FILES=("${GUARD}" "${OWNERS}")
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
 BEFORE="$(checksums)"
 BUILT="packages/mindstone-gateway/dist/egress-guard.js"
+BUILT_OWNERS="packages/mindstone-core/dist/security/secret-owners.js"
+built_sums() { shasum -a 256 "${BUILT}" "${BUILT_OWNERS}"; }
 build() { npx tsc -b packages/mindstone-gateway; }
 restore() {
   for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
@@ -61,7 +68,7 @@ restore() {
 cleanup() {
   restore
   build >/dev/null
-  if [[ -n "${CLEAN_BUILT:-}" && "$(shasum -a 256 "${BUILT}")" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built guard differs from the clean build after the run" >&2; exit 1; fi
+  if [[ -n "${CLEAN_BUILT:-}" && "$(built_sums)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built guard differs from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
 trap cleanup EXIT
@@ -82,13 +89,13 @@ PY
 
 echo "== Outbound guard mutation check =="
 build >/dev/null
-CLEAN_BUILT="$(shasum -a 256 "${BUILT}")"
+CLEAN_BUILT="$(built_sums)"
 if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   echo "-- unmutated: the smoke passes"
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NF NJ N6 NC NU PX FI FB FS FA FK AN AD AS AR"
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NF NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -99,7 +106,8 @@ run_mutant() {
   if ! selected "${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   node --check "${BUILT}" || { echo "ERROR ${id}: the built guard does not parse" >&2; exit 1; }
-  [[ "$(shasum -a 256 "${BUILT}")" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built guard" >&2; exit 1; }
+  node --check "${BUILT_OWNERS}" || { echo "ERROR ${id}: the built secret owners module does not parse" >&2; exit 1; }
+  [[ "$(built_sums)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built guard" >&2; exit 1; }
   local out status=0
   out="$(SKIP_BUILD=1 perl -e 'alarm shift; exec @ARGV' 240 ./scripts/smoke-egress-guard.sh 2>&1)" || status=$?
   if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
@@ -177,8 +185,20 @@ mutate "${GUARD}" ', base64(value).replace(/\+/g, "-").replace(/\//g, "_").repla
 run_mutant NU "^FAIL\[fetch: base64url in the body\] to another address"
 mutate "${GUARD}" '    const proxyAllowed = request.proxy === undefined || (' '    const proxyAllowed = request.proxy !== null || ('
 run_mutant PX "^FAIL\[http.request: through a proxy agent\] to another address"
-mutate "${GUARD}" '  if (index.error) return { error: index.error };' '  if (index.error && dataDir === "-") return { error: index.error };'
-run_mutant FI "^FAIL\[fail closed: unreadable\]"
+mutate "${GUARD}" '  if (read.error) return { error: read.error };' '  if (read.error && dataDir === "-") return { error: read.error };'
+run_mutant FI "^FAIL\[fail closed: records\]"
+mutate "${GUARD}" '  const index = storedSecretValueIndex(dataDir, skippedFiles());' '  const index = storedSecretValueIndex(dataDir, skippedFiles());
+  if (index.unreadable.length || index.folderUnreadable) return { error: "the stored secrets can'"'"'t all be read" };'
+run_mutant FG "^FAIL\[unreadable file: not global\]"
+mutate "${OWNERS}" '      unreadableNames.push(file.name);
+      addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);
+      continue;' '      unreadableNames.push(file.name);
+      return { names: new Map(), unreadable: [file.name] };'
+run_mutant FO "^FAIL\[unreadable file: others matched\]"
+mutate "${OWNERS}" '      addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);' '      addValues(names, file.name, []);'
+run_mutant FU "^FAIL\[unreadable file: kept\]"
+mutate "${OWNERS}" '        else addValues(names, entry.name, entry.values);' '        else void entry;'
+run_mutant FD "^FAIL\[unlistable folder: kept\]"
 mutate "${GUARD}" '  if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES) return' '  if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES * 4) return'
 run_mutant FB "^FAIL\[fail closed: dispatched body\]"
 mutate "${GUARD}" '        if (size > EGRESS_MAX_BODY_BYTES) return failHandler' '        if (size < 0) return failHandler'

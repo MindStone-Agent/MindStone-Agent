@@ -70,6 +70,13 @@
 #   SR /admin/models doesn't show a refusal at the network
 #   MO1 a sign-in (OAuth) entry's tokens aren't checked before sending (the outbound guard must still hold)
 #   MB4 a Bedrock proxy in the provider's env isn't an address (the outbound guard must still hold)
+#   UG one stored secret that can't be read refuses every request at the network again (the whole store fails closed)
+#   UC one stored secret that can't be read holds back every provider's values again, not only its owner's
+#   UN the owner of a stored secret that can't be read isn't held back
+#   UK a value read before its file became unreadable is dropped
+#   UF a secrets folder that can't be listed drops the values read before
+#   UD the doctor doesn't name a stored secret that can't be read
+#   UL the doctor doesn't name a secrets folder that can't be listed
 # A mutant with a fourth argument must also not fail that check: for MO1 and MB4, nothing reaches the other address
 # or the proxy, which shows the outbound guard alone holds when the check before sending is gone.
 # MUTANT_ONLY="S1 S4" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
@@ -95,7 +102,8 @@ SMOKE="scripts/smoke-stored-secret-owner.sh"
 PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
 KEY_SOURCES="packages/mindstone-core/src/provider/key-sources.ts"
 REDIRECT_GUARD="packages/mindstone-gateway/src/enterprise-redirect-guard.ts"
-FILES=("${REDIRECT_GUARD}" "${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SHOWN}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}" "${KEY_SOURCES}")
+EGRESS_GUARD="packages/mindstone-gateway/src/egress-guard.ts"
+FILES=("${EGRESS_GUARD}" "${REDIRECT_GUARD}" "${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SHOWN}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}" "${KEY_SOURCES}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -137,7 +145,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -199,7 +207,7 @@ mutate "${CORE_OWNERS}" '  return recorded ?? secretOwnerFromName(name);' '  ret
 run_mutant S7 "own lmstudio \(own.secret\): registration refused"
 
 mutate "${DOCTOR}" '    if (couldNot.length) {' '    if (couldNot.length < 0) {'
-run_mutant D1 "unreadable: doctor: the ownership line doesn't say it couldn't check"
+run_mutant D1 "unreadable \\(d\\): doctor: the ownership line doesn't say what it couldn't check"
 
 mutate "${GATEWAY_INDEX}" 'readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: info.providerId }, { address: enterpriseAddress, requireBound: false });' 'readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: name.replace(/\..*$/, "") }, { address: enterpriseAddress, requireBound: false });'
 run_mutant E1 "registration: enterprise-openai with its key from enterprise-azure.secret \(models\) was not refused with 422"
@@ -292,7 +300,7 @@ run_mutant K1 "error text: the Test shows [0-9]+ characters of the provider's an
 mutate "${PI_PROVIDER}" '        availableModelCount: refusal ? 0 : available.filter((model) => model.provider === provider).length,' '        availableModelCount: available.filter((model) => model.provider === provider).length,'
 run_mutant A1 "\[auth.json env copy of a connector token\] enterprise-bedrock: sink: the provider is offered as available"
 
-mutate "${CORE_OWNERS}" '    if (serviceAccount && serviceAccount !== value) names.set(' '    if (serviceAccount && serviceAccount === value) names.set('
+mutate "${CORE_OWNERS}" '  return serviceAccount && serviceAccount !== value ? [value, serviceAccount] : [value];' '  return serviceAccount && serviceAccount === value ? [value, serviceAccount] : [value];'
 run_mutant V1 "\[a Vertex service account key copy\] enterprise-vertex: doctor: no line names the entry"
 
 mutate "${CREDENTIALS}" '    if (refusal) return { present: false, error: refusal };' '    if (refusal && path === "-") return { present: false, error: refusal };'
@@ -361,6 +369,22 @@ mutate "${KEY_SOURCES}" '      if (credential?.type !== "oauth") continue;' '   
 run_mutant MO1 "sink: \\[a Radius sign-in\\] radius: the provider is offered as available" source "the other address got|network guard refused"
 mutate "${CORE_OWNERS}" '  if (usesBedrock && proxyInEnv) addresses.add(' '  if (usesBedrock && proxyInEnv && providerId === "-") addresses.add('
 run_mutant MB4 "sink: \\[a Bedrock proxy in the provider's env\\] enterprise-bedrock: the provider is offered as available" source "the other address got|network guard refused"
+
+mutate "${EGRESS_GUARD}" '  const index = storedSecretValueIndex(dataDir, skippedFiles());' '  const index = storedSecretValueIndex(dataDir, skippedFiles());
+  if (index.unreadable.length || index.folderUnreadable) return { error: "the stored secrets can'"'"'t all be read" };'
+run_mutant UG "unreadable \\(a\\): another provider's Test failed"
+mutate "${CORE_OWNERS}" '    return mine.length ? { error: `the stored secret ${shownInMessage(mine[0]!, 64)} can'"'"'t be read` } : undefined;' '    return index.unreadable.length ? { error: `the stored secret ${shownInMessage(index.unreadable[0]!, 64)} can'"'"'t be read` } : undefined;'
+run_mutant UC "unreadable \\(a\\): another provider's Test failed"
+mutate "${CORE_OWNERS}" '    return mine.length ? { error: `the stored secret ${shownInMessage(mine[0]!, 64)} can'"'"'t be read` } : undefined;' '    return undefined;'
+run_mutant UN "unreadable \\(a\\): Test: the provider that uses unreadable.secret was not refused with its name"
+mutate "${CORE_OWNERS}" '      addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);' '      addValues(names, file.name, []);'
+run_mutant UK "unreadable \\(b\\): a copy of mcp-docs.token's value was not refused by that secret's name"
+mutate "${CORE_OWNERS}" '        else addValues(names, entry.name, entry.values);' '        else void entry;'
+run_mutant UF "unlistable \\(c\\): a copy of mcp-docs.token's value was not refused by that secret's name"
+mutate "${DOCTOR}" '      for (const name of index.unreadable) {' '      for (const name of index.unreadable.filter(() => false)) {'
+run_mutant UD "unreadable \\(d\\): doctor: no failing line names unreadable.secret"
+mutate "${DOCTOR}" '      if (index.folderUnreadable) {' '      if (index.folderUnreadable && paths.dataDir === "-") {'
+run_mutant UL "unlistable \\(d\\): doctor: no failing line names the folder"
 
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

@@ -475,14 +475,52 @@ const blobError = await new Promise((resolve) => {
   socket.addEventListener("error", () => resolve(new Error("no connection")));
 });
 check(blobError?.code === "MINDSTONE_EGRESS_REFUSED", "fail closed: WebSocket message kind", `a Blob message was not refused: ${blobError?.message}`);
-fs.chmodSync(join(dataDir, "secrets"), 0o000);
+const recordsFile = join(dataDir, "admin", "secret-owners.json");
+fs.chmodSync(recordsFile, 0o000);
 reset();
 const unreadable = await fetchText(`${A}/unreadable`).then(() => undefined, (error) => error);
-fs.chmodSync(join(dataDir, "secrets"), 0o700);
-check(String(unreadable?.cause?.message ?? unreadable?.message).includes("couldn't read its stored secrets"), "fail closed: unreadable", `a request was sent while the stored secrets couldn't be read: ${unreadable?.message}`);
+fs.chmodSync(recordsFile, 0o600);
+check(String(unreadable?.cause?.message ?? unreadable?.message).includes("couldn't read its stored secrets"), "fail closed: records", `a request was sent while the recorded owners couldn't be read: ${unreadable?.message}`);
 await sleep(60);
 check(got.A.length === 0 && got.B.length === 0, "fail closed", `something was sent: A ${got.A.length}, B ${got.B.length}`);
-ok("what the guard can't check is refused: a body over its bound (fetch, http), a body of a kind it can't read (dispatch, http, a WebSocket Blob), an address that doesn't parse, stored secrets it can't read");
+ok("what the guard can't check is refused: a body over its bound (fetch, http), a body of a kind it can't read (dispatch, http, a WebSocket Blob), an address that doesn't parse, recorded owners it can't read");
+
+// Per secret, not the whole store. Every value above was read by now. (b) A stored secret whose file becomes
+// unreadable: a request carrying its value (read before, kept in memory) is still refused, and a request carrying no
+// stored value still goes. (a, at the guard) A stored secret never read, unreadable from the start: the other values
+// are still matched, and other traffic still goes. (c) A secrets folder that can't be listed: the values read before
+// are still matched, and other traffic still goes. Nothing of a kept value is written anywhere.
+const filesBefore = new Set(fs.readdirSync(dataDir, { recursive: true }));
+fs.chmodSync(join(dataDir, "secrets", "provider-alpha.key"), 0o000);
+reset();
+const fileKept = await fetchText(`${B}/unreadable-file`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
+const fileOther = await fetchText(`${A}/unreadable-file-other`).then(() => undefined, (error) => error);
+await sleep(60);
+check(String(fileKept?.cause?.message ?? fileKept?.message).includes(RULE) && got.B.length === 0, "unreadable file: kept", `a value read before its file became unreadable was sent: ${fileKept?.message}; B got ${got.B.length}`);
+check(fileOther === undefined && got.A.length === 1, "unreadable file: others sent", `a request with no stored value was refused while one stored secret couldn't be read: ${fileOther?.cause?.message ?? fileOther?.message}`);
+const LATE = "egress-late-never-read-4408";
+fs.writeFileSync(join(dataDir, "secrets", "provider-late.key"), `${LATE}\n`, { mode: 0o000 });
+reset();
+const lateOther = await fetchText(`${A}/never-read-other`).then(() => undefined, (error) => error);
+const lateBeta = await fetchText(`${B}/never-read-beta`, { method: "POST", body: BETA }).then(() => undefined, (error) => error);
+await sleep(60);
+check(lateOther === undefined && got.A.length === 1, "unreadable file: not global", `a request with no stored value was refused while a stored secret never read couldn't be read: ${lateOther?.cause?.message ?? lateOther?.message}`);
+check(String(lateBeta?.cause?.message ?? lateBeta?.message).includes(RULE) && got.B.length === 0, "unreadable file: others matched", `another stored value was sent while one stored secret couldn't be read: ${lateBeta?.message}; B got ${got.B.length}`);
+fs.rmSync(join(dataDir, "secrets", "provider-late.key"), { force: true });
+fs.chmodSync(join(dataDir, "secrets", "provider-alpha.key"), 0o600);
+fs.chmodSync(join(dataDir, "secrets"), 0o000);
+reset();
+const folderKept = await fetchText(`${B}/unlistable`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
+const folderBeta = await fetchText(`${B}/unlistable-beta`, { method: "POST", body: BETA }).then(() => undefined, (error) => error);
+const folderOther = await fetchText(`${A}/unlistable-other`).then(() => undefined, (error) => error);
+await sleep(60);
+fs.chmodSync(join(dataDir, "secrets"), 0o700);
+check(String(folderKept?.cause?.message ?? folderKept?.message).includes(RULE) && String(folderBeta?.cause?.message ?? folderBeta?.message).includes(RULE) && got.B.length === 0, "unlistable folder: kept", `a value read before was sent while the folder couldn't be listed: ${folderKept?.message} / ${folderBeta?.message}; B got ${got.B.length}`);
+check(folderOther === undefined && got.A.length === 1, "unlistable folder: others sent", `a request with no stored value was refused while the folder couldn't be listed: ${folderOther?.cause?.message ?? folderOther?.message}`);
+const added = [...fs.readdirSync(dataDir, { recursive: true })].filter((name) => !filesBefore.has(name));
+const written = [...fs.readdirSync(dataDir, { recursive: true })].filter((name) => !String(name).startsWith("secrets")).map((name) => join(dataDir, name)).filter((path) => fs.statSync(path).isFile()).filter((path) => VALUES.some((value) => holds(fs.readFileSync(path, "utf-8"), value)));
+check(added.length === 0 && written.length === 0, "kept in memory only", `a kept value reached a file: new ${JSON.stringify(added)}, holding a value ${JSON.stringify(written)}`);
+ok("per secret: a file that can't be read, or a folder that can't be listed, stops nothing else; the values read before are still matched, in memory only");
 
 // A body over the bound is refused as it is written, before the request ends.
 reset();

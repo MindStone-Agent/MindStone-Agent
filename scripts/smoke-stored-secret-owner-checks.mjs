@@ -98,12 +98,33 @@ try {
   check("owned copy", core.crossOwnerSecretCopy(dataDir, { kind: "provider", id: "openai" }, "chk-value-openai-0001") === undefined, "a provider with its own copy was refused");
   const noOwner = core.crossOwnerSecretCopy(dataDir, lmUser, "chk-value-openai-0001");
   check("copy names the first holder", noOwner && noOwner.name === "provider-openai.key", `expected provider-openai.key, got ${JSON.stringify(noOwner)}`);
+  // Per secret: a stored secret that can't be read holds back only its owner's values; a value read before it became
+  // unreadable is still matched (in memory); one never read is named, not matched.
   put("locked.secret", "chk-value-locked-0004");
+  core.recordSecretOwner(dataDir, "locked.secret", { kind: "mcp", id: "docs" });
+  check("read before", core.storedSecretValueIndex(dataDir).names.has("chk-value-locked-0004"), "the value index didn't read locked.secret");
   chmodSync(join(dataDir, "secrets", "locked.secret"), 0o000);
-  const locked = core.crossOwnerSecretCopy(dataDir, lmUser, "chk-unrelated-9999");
-  check("unreadable store", locked && "error" in locked && locked.error.includes("locked.secret"), `a store that can't be read wasn't said so: ${JSON.stringify(locked)}`);
+  put("never.secret", "chk-value-never-0005");
+  chmodSync(join(dataDir, "secrets", "never.secret"), 0o000);
+  const index = core.storedSecretValueIndex(dataDir);
+  check("unreadable named", JSON.stringify(index.unreadable) === JSON.stringify(["locked.secret", "never.secret"]), `the unreadable secrets weren't named: ${JSON.stringify(index.unreadable)}`);
+  check("unreadable kept", (index.names.get("chk-value-locked-0004") ?? []).includes("locked.secret"), "a value read before its file became unreadable was dropped");
+  check("unreadable others", index.names.has("chk-value-local-0002") && index.names.has("chk-value-x-0003"), "an unreadable secret stopped the other values being matched");
+  check("never read", !index.names.has("chk-value-never-0005"), "a value never read was matched");
+  check("unreadable: others pass", core.crossOwnerSecretCopy(dataDir, lmUser, "chk-unrelated-9999") === undefined, "another owner's unreadable secret held back an unrelated value");
+  const lockedCopy = core.crossOwnerSecretCopy(dataDir, lmUser, "chk-value-locked-0004");
+  check("unreadable: copy found", lockedCopy && lockedCopy.name === "locked.secret", `a copy of an unreadable secret's value read before wasn't found: ${JSON.stringify(lockedCopy)}`);
+  const ownerHeld = core.crossOwnerSecretCopy(dataDir, { kind: "mcp", id: "docs" }, "chk-unrelated-9999");
+  check("unreadable: owner held", ownerHeld && "error" in ownerHeld && ownerHeld.error.includes("locked.secret"), `the owner of an unreadable secret wasn't held back by name: ${JSON.stringify(ownerHeld)}`);
   const found = core.findCrossOwnerSecretCopies([dataDir], dataDir, {});
-  check("unreadable store in the finder", typeof found.storeError === "string", "the finder doesn't report a store that can't be read");
+  check("unreadable in the finder", found.readProblems.some((text) => text.includes("locked.secret")) && found.readProblems.some((text) => text.includes("never.secret")), `the finder doesn't name the unreadable secrets: ${JSON.stringify(found.readProblems)}`);
+  chmodSync(join(dataDir, "secrets", "never.secret"), 0o600);
+  // A folder that can't be listed: the values read before are still matched, and the folder is named.
+  chmodSync(join(dataDir, "secrets"), 0o000);
+  const folder = core.storedSecretValueIndex(dataDir);
+  chmodSync(join(dataDir, "secrets"), 0o700);
+  check("folder named", folder.folderUnreadable === true && core.storedSecretReadProblems(dataDir, folder).some((text) => text.includes("can't be listed")), `a folder that can't be listed wasn't said so: ${JSON.stringify(folder.folderUnreadable)}`);
+  check("folder kept", folder.names.has("chk-value-local-0002") && folder.names.has("chk-value-locked-0004"), "a folder that can't be listed dropped the values read before");
   chmodSync(join(dataDir, "secrets", "locked.secret"), 0o600);
 } finally {
   rmSync(dataDir, { recursive: true, force: true });
