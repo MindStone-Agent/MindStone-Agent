@@ -11,7 +11,7 @@ set -euo pipefail
 #   bash `hostname` answers the sandbox's name; reading the gateway's auth file fails; the command's
 #   environment holds nothing of the gateway's; curl to the internet fails; write, read and edit
 #   change files in the sandbox and nothing on the gateway; a stopped turn kills its `sleep 600`.
-#   A setsid process ends with its command, and a `docker exec` process started before a command outlives it (#659).
+#   A setsid process ends with its command, and a `docker exec` process started before or during a command outlives it (#659).
 # Fail closed: an unreachable sandbox, a wrong token and a missing token each run nothing anywhere.
 # Also: the compose definition and the running container carry the hardening; no service mounts the
 # Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode, and a
@@ -475,6 +475,22 @@ grep -q '"exit":0' <<<"${REAP_PROBE}" || fail "the command after the docker exec
 sleep 1.5 # past the reaper's wait for the command's group
 sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DOCKER_EXEC_SLEEP}" || fail "a docker exec process (sleep 60, started before the command) was killed when the command ended"
 echo "ok: a docker exec process started before a command is still running after it"
+# The same for one started while a command runs, as the health check does every 10 s: the server's start bound can't
+# keep it (it started after the server, and after the command), only its parent of 0 can. Plain `docker exec` again.
+DURING_SLEEP='^ *0 +1000 +sleep 61$'
+curl -s -m 30 -X POST -H "authorization: Bearer ${SANDBOX_TOKEN}" "http://127.0.0.1:${RELAY_PORT}/v1/exec" -d '{"command":"sleep 3; echo LONG-DONE","cwd":"/workspace/reap"}' >"${TEMP_RUNTIME}/long.ndjson" &
+LONG_CURL=$!
+for _ in $(seq 1 20); do sandbox_exec "ps -eo uid,cmd" | grep -Eq '^ *1000 +sleep 3$' && break; sleep 0.1; done
+sandbox_exec "ps -eo uid,cmd" | grep -Eq '^ *1000 +sleep 3$' || fail "control: the long command was not running"
+docker exec -d "${SANDBOX_ID}" sleep 61
+for _ in $(seq 1 20); do sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DURING_SLEEP}" && break; sleep 0.1; done
+sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DURING_SLEEP}" || fail "control: the docker exec sleep 61 is not running as uid 1000 with parent 0: $(sandbox_exec 'ps -eo ppid,uid,cmd')"
+sandbox_exec "ps -eo uid,cmd" | grep -Eq '^ *1000 +sleep 3$' || fail "control: the docker exec sleep 61 did not start while the long command ran"
+wait "${LONG_CURL}" || fail "the long command's call failed"
+grep -q '"exit":0' "${TEMP_RUNTIME}/long.ndjson" || fail "the long command did not finish: $(cat "${TEMP_RUNTIME}/long.ndjson")"
+sleep 1.5 # past the reaper's wait for the command's group
+sandbox_exec "ps -eo ppid,uid,cmd" | grep -Eq "${DURING_SLEEP}" || fail "a docker exec process (sleep 61, started while a command ran) was killed when the command ended"
+echo "ok: a docker exec process started during a command is still running after it"
 # Invalid UTF-8 (each byte decodes to three) doesn't push Pi past its spill limit onto the gateway's disk.
 SPILL_DIR="$(node -e 'console.log(require("os").tmpdir())')"
 spills() { find "${SPILL_DIR}" -maxdepth 1 -name 'pi-bash-*' 2>/dev/null | wc -l | tr -d ' '; }

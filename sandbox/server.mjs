@@ -20,7 +20,7 @@ import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, normalize } from "node:path";
-import { groupAlive, parseStat, selectStrays } from "./reap.mjs";
+import { parseStat, reapLeftovers } from "./reap.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
@@ -199,37 +199,46 @@ async function readProc() {
   return entries;
 }
 
-/** A command's start time in clock ticks since boot (/proc/<pid>/stat field 22), or undefined without /proc. */
-function startTicks(pid) {
-  try { return parseStat(readFileSync(`/proc/${pid}/stat`, "utf8"))?.start; } catch { return undefined; }
-}
-
-// How long the reaper waits for the finished command's group to die before it selects: up to 1 s, every 20 ms.
-// The group was just sent SIGKILL, and a stray whose parent is still dying in it shows that parent, not PID 1,
-// until the parent has exited. If the cap is reached, it selects with what /proc shows then.
-const REAP_WAIT_MS = 1000;
+// The server's own start, in clock ticks since boot (/proc/self/stat field 22), read once; undefined without /proc.
+// The reaper never selects a process that started before it.
+const SERVER_START = (() => {
+  try { return parseStat(readFileSync("/proc/self/stat", "utf8"))?.start; } catch { return undefined; }
+})();
+// The reaper's bounds (sandbox/reap.mjs). It waits for the finished command's group to die, polling every 20 ms for
+// up to 1 s: a stray whose parent is still dying in that group shows that parent, not PID 1, until it has exited. At
+// the cap it reaps with what /proc shows then. It then makes at most 5 passes: a stray is selected with its whole
+// tree in one pass, so another pass is needed only for a process forked between a read and the kill. Five covers a
+// burst of those while a process that keeps forking can't hold the reaper; what is left is logged and taken by the
+// next command's reap, since it started after the server.
+const REAP_WAIT_POLLS = 50;
 const REAP_POLL_MS = 20;
+const REAP_PASSES = 5;
 
 /**
- * Kills what the command that just ended left behind (#659): processes whose parent is PID 1, that started at or
- * after that command (commandStart), that aren't this server and aren't in a running command's group (selectStrays
- * in sandbox/reap.mjs). Nothing else is touched: not `docker exec` processes or the health check (their parent is
- * 0), not processes outside the server, not init's older children. Without /proc (macOS) or a start time it does
- * nothing. Nothing waits for it: the command's response is sent while it runs.
+ * Kills what commands left behind (#659), after the command whose group was finishedGroup ends: processes whose parent
+ * is PID 1 and that started after this server, with every process they started, other than this server and anything
+ * in a running command's group (selectStrays and reapLeftovers in sandbox/reap.mjs). A `docker exec` process and the
+ * health check are never selected (their parent is 0), nor is anything that started before the server. A process an
+ * admin's shell left behind, or (on a Linux host, outside the container) one another program started after the server
+ * and init adopted, is selected. Without /proc (macOS) it does nothing. Nothing waits for it: the command's response
+ * is sent while it runs.
  */
-async function reapStrays(finishedGroup, commandStart) {
-  if (!Number.isFinite(commandStart)) return;
-  let entries = await readProc();
-  if (!entries) return;
-  const deadline = Date.now() + REAP_WAIT_MS;
-  while (groupAlive(entries, finishedGroup) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, REAP_POLL_MS));
-    entries = (await readProc()) ?? [];
-  }
-  const runningGroups = new Set([...running].map((child) => child.pid).filter(Boolean));
-  for (const pid of selectStrays(entries, { commandStart, serverPid: process.pid, runningGroups })) {
-    try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ }
-  }
+async function reapStrays(finishedGroup) {
+  if (!Number.isFinite(SERVER_START)) return;
+  const io = {
+    read: readProc,
+    kill: (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ } },
+    pause: () => new Promise((resolve) => setTimeout(resolve, REAP_POLL_MS)),
+    log: (text) => console.log(`[mindstone-sandbox] ${text}`),
+  };
+  await reapLeftovers(io, {
+    serverStart: SERVER_START,
+    serverPid: process.pid,
+    runningGroups: () => new Set([...running].map((child) => child.pid).filter(Boolean)),
+    finishedGroup,
+    waitPolls: REAP_WAIT_POLLS,
+    passes: REAP_PASSES,
+  });
 }
 
 /** Keeps the newest output logs. */
@@ -287,9 +296,6 @@ async function exec(req, res, body) {
   let child;
   try {
     child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    // Read before anything yields to the event loop: the child can't be reaped until then, so its /proc entry is
-    // there even if it has already exited. Every process it starts starts at or after this.
-    child.startTicks = child.pid ? startTicks(child.pid) : undefined;
   } catch (error) {
     clearInterval(heartbeat);
     line({ error: `could not start the command: ${error.message}` });
@@ -326,7 +332,7 @@ async function exec(req, res, body) {
     const rest = decoder.end();
     if (rest) capped.push(Buffer.from(rest, "utf8"));
     if (log) { capped.finish(logPath); log.end(); }
-    reapStrays(child.pid, child.startTicks).catch(() => undefined);
+    reapStrays(child.pid).catch(() => undefined);
     void pruneOutputLogs(logDir);
     line(result);
     res.end();
