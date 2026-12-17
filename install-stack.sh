@@ -500,15 +500,17 @@ valid_clone_ref() {
 # (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
 # GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a
 # partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honour, and 2.39.4, 2.40.2, 2.41.1,
-# 2.42.2, 2.43.4 and 2.44.1 and later in their series: git_lazy_fetch_warning); no template folder (GIT_TEMPLATE_DIR empty); no hooks, no fsmonitor, no credential helper and no
-# SSH command (core.sshCommand empty: git can't start it; GIT_SSH_COMMAND unset), no git:// proxy from the environment
-# (GIT_PROXY_COMMAND unset); no password program or prompt
-# (GIT_ASKPASS empty, which git takes before core.askPass and SSH_ASKPASS; GIT_TERMINAL_PROMPT=0); never the ext::
-# transport, which runs a command (protocol.ext.allow=never, and GIT_ALLOW_PROTOCOL unset, which git would take first); no pager (GIT_PAGER=cat, which git takes as none). It
-# runs from /, so a command that names no repository reads none from the caller's folder: every path given to it is
-# absolute. A setting a command needs (safe.directory for a repository found from
-# a folder) is given with -c at the call site, never one of the above. (Proxies set in the environment, HTTPS_PROXY
-# and the like, still apply.) The proof: scripts/smoke-git-seal.sh.
+# 2.42.2, 2.43.4 and 2.44.1 and later in their series: git_lazy_fetch_warning); no template folder (GIT_TEMPLATE_DIR
+# empty); no hooks from a hooks folder, no fsmonitor, no credential helper and no SSH command (core.sshCommand empty:
+# git can't start it; GIT_SSH_COMMAND unset), no git:// proxy from the environment (GIT_PROXY_COMMAND unset); no
+# password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and SSH_ASKPASS;
+# GIT_TERMINAL_PROMPT=0); never the ext:: transport, which runs a command (protocol.ext.allow=never, and
+# GIT_ALLOW_PROTOCOL unset, which git would take first); no pager (GIT_PAGER=cat, which git takes as none). So none of
+# the settings it turns off can run a program, and the commands it runs fire none of the others
+# (scripts/smoke-git-seal.sh). It runs from /, so a command that names no repository reads none from the caller's
+# folder: every path given to it is absolute. A setting a command needs (safe.directory for a repository found from a
+# folder) is given with -c at the call site, never one of the above. (Proxies set in the environment, HTTPS_PROXY and
+# the like, still apply.)
 sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_ALLOW_PROTOCOL -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
 
 # The commit a tag or branch of a repository is at (#461), asked of the repository itself (git

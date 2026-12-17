@@ -51,9 +51,10 @@ fail() {
 }
 
 # sgit: the one way this installer runs git, sealed as install-stack.sh's sgit is (the same line, byte for byte;
-# scripts/smoke-git-seal.sh checks it): no system or user git configuration, no hooks, fsmonitor, template, credential
-# helper, SSH command, password program, pager or ext:: transport, so a git setting can't make it run a program (its
-# update of its own checkout aside: see update_checkout). It runs from /: every path given to it is absolute.
+# scripts/smoke-git-seal.sh checks it): no system or user git configuration, no hooks from a hooks folder, fsmonitor,
+# template, credential helper, SSH command, password program, pager or ext:: transport, so none of the settings it
+# turns off can run a program, and the commands it runs fire none of the others (scripts/smoke-git-seal.sh; its update
+# of its own checkout aside: see update_checkout). It runs from /: every path given to it is absolute.
 sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_ALLOW_PROTOCOL -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
 
 # restore_generated DIR: files an earlier install rewrites (npm's lockfiles, and Pi's model lists, which older installs

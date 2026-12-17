@@ -893,9 +893,11 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # The one way this installer runs git (#613; scripts/check-git-sink.mjs fails on
     # any other), sealed as install-stack.sh's sgit is: no user or system git config
-    # and none of git's location variables; no template, hooks, fsmonitor,
-    # credential helper, SSH command, password program, pager or ext:: transport:
-    # a setting can't make it run anything. (Proxies set in the environment,
+    # and none of git's repository-location variables; no template, hooks from a
+    # hooks folder, fsmonitor, credential helper, SSH command, password program,
+    # pager or ext:: transport, so none of the settings it turns off can run a
+    # program, and the commands it runs fire none of the others
+    # (scripts/smoke-git-seal.sh). (Proxies set in the environment,
     # HTTPS_PROXY and the like, still apply.) Files keep the line endings the
     # repository gives them, and Windows allows long paths.
     function Invoke-Git([string[]]$ArgumentList) {
