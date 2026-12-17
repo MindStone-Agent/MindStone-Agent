@@ -150,8 +150,10 @@ const legacyNote = byName(defsFor("k", false)).write.description;
 check("(G3) without a project the tools are told what they were before", legacyNote.includes("Files persist there between turns of this conversation.") && !legacyNote.includes("developer's project folder"), legacyNote);
 
 // --- (G5) the project view, asked of the same server ------------------------------------------------------------------
+// The gateway's own view code, asking the stand-in with plain fetch, as the doctor smoke's legs do (#665): the stack
+// fetch keeps to the stack network and refuses a loopback sandbox when this smoke runs in a container (/.dockerenv).
 Object.assign(process.env, { MINDSTONE_SANDBOX_TOKEN_FILE: TOKEN_FILE, MINDSTONE_SANDBOX_URL: SANDBOX_URL, MINDSTONE_PROJECT_DIR: "/home/dev/game" });
-const view = await projectFolderView();
+const view = await projectFolderView({ fetchImpl: fetch });
 check("(G5) the gateway's project view names the hook managers the sandbox found", JSON.stringify(view.hookManagers) === process.env.HOOKS_WANT, JSON.stringify(view));
 
 console.log(failed === 0 ? "gateway legs done" : `gateway legs done, ${failed} failed`);

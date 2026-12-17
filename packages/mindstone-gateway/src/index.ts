@@ -5283,10 +5283,12 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
  * gateway's environment) and whether the sandbox has it mounted as the installer mounts it (null when the sandbox
  * can't be asked). Nothing here or anywhere in the admin API sets it: a folder is approved on the host only
  * (install-stack.sh --project).
+ * `fetchImpl` is for tests only (#665): a smoke's stand-in sandbox on loopback is reached with plain fetch, which the
+ * stack fetch refuses inside a container. The admin route passes nothing, so the gateway always asks with the stack fetch.
  */
-export async function projectFolderView(): Promise<{ folder: string | null; mounted: boolean | null; problem?: string; hookManagers?: SandboxHookManager[] | null }> {
+export async function projectFolderView(options: { fetchImpl?: typeof fetch } = {}): Promise<{ folder: string | null; mounted: boolean | null; problem?: string; hookManagers?: SandboxHookManager[] | null }> {
   const folder = (process.env.MINDSTONE_PROJECT_DIR || "").trim() || null;
-  const result = await sandboxProjectDoctorResult(process.env, { timeoutMs: 2000 });
+  const result = await sandboxProjectDoctorResult(process.env, { timeoutMs: 2000, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
   if (!result || !result.ok) return { folder, mounted: null };
   const mounted = result.project !== null && result.mounted && result.gitReadOnly && !result.problem;
   // Hook managers in the folder's .git/hooks (#613): named, never refused. null when the sandbox can't read .git/hooks.
