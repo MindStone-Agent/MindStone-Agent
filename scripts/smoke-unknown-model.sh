@@ -3,10 +3,12 @@
 # default model answered and the reply's `model` still named the requested one. Two recording stub providers on
 # loopback: beta (beta/stub-model, the configured default) and alpha (alpha/alpha-model). No live model is called.
 # Each check runs on both Pi routes, `pi-session` and `pi`; a failure names its check and route:
-#   U1  a chat completion naming lmstudio/m1 is refused: 404, code model_not_found, the message names the model
+#   U1  an API client's chat completion (no role header) naming lmstudio/m1 is refused: 404, an OpenAI-shaped error
+#       with type invalid_request_error and code model_not_found, and a message that names the model
 #   U2  a streamed chat completion naming it is refused the same way, as JSON (no stream starts)
-#   U3  a Responses request naming it is refused the same way
-#   U4  none of the three reached a provider, and none stored anything in the transcript
+#   U3  a Responses request naming it is refused the same way, streamed or not (the endpoint doesn't stream), and
+#       also with a role header: the Console's reply rule is chat completions' only
+#   U4  none of those reached a provider, and none stored anything in the transcript
 #   U5  /chat/send naming it in metadata.model is refused (404, model_not_found, the model named), no provider asked
 #   U6  an App Engine run (/agents/default/runs) naming it in metadata.model is refused the same way
 #   C1  a configured model the owner names (alpha/alpha-model) still answers, on that model, with its name in `model`
@@ -15,6 +17,11 @@
 #   C4  /chat/send and an App Engine run naming the configured model still answer, on that model
 #   C5  the agent alias mindstone/default still answers, on the configured default (beta)
 #   C6  a non-owner naming lmstudio/m1 is not refused: a non-owner never chooses the model and gets the agent's
+#   K1  the Console (a role header sent) naming it gets the refusal as the assistant's reply: 200, the plain message as
+#       the reply's text, finish_reason stop, no provider request
+#   K2  the same streamed: a 200 event stream whose text is the message, ending [DONE], no error event, no provider request
+#   K3  what those two stored: the user's message and a model_not_found event holding the message, never a reply, and
+#       nothing in a Pi session file (on pi-session, C1's turn is found in one, so the look can find a turn)
 # Binds gateway port base+133; the stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -119,7 +126,7 @@ const stored = () => {
   walk(join(RUNTIME, "mindstone"));
   return out.join("\n");
 };
-const refused = (result) => result.status === 404 && result.json?.error?.code === "model_not_found"
+const refused = (result) => result.status === 404 && result.json?.error?.type === "invalid_request_error" && result.json?.error?.code === "model_not_found"
   && typeof result.json.error.message === "string" && result.json.error.message.includes(UNKNOWN) && result.json.error.message.includes("isn't available");
 const refusedPlain = (result) => result.status === 404 && result.json?.code === "model_not_found"
   && typeof result.json.error === "string" && result.json.error.includes(UNKNOWN) && result.json.error.includes("isn't available");
@@ -127,14 +134,18 @@ const shown = (result) => `${result.status} ${result.text.slice(0, 300)}`;
 
 // U1 to U4: the issue's test, on every OpenAI-compatible surface.
 const before = callCount();
-const u1 = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: `U1-${MODE}-MARKER which model answers?` }] }, "admin", "u1");
-check("U1", refused(u1), `expected 404 model_not_found naming ${UNKNOWN}, got ${shown(u1)}`);
-const u2 = await post("/v1/chat/completions", { model: UNKNOWN, stream: true, messages: [{ role: "user", content: `U2-${MODE}-MARKER which model answers?` }] }, "admin", "u2");
-check("U2", refused(u2) && u2.type.includes("application/json"), `expected a 404 JSON model_not_found naming ${UNKNOWN}, got ${u2.type} ${shown(u2)}`);
-const u3 = await post("/v1/responses", { model: UNKNOWN, input: `U3-${MODE}-MARKER which model answers?` }, "admin", "u3");
-check("U3", refused(u3), `expected 404 model_not_found naming ${UNKNOWN}, got ${shown(u3)}`);
+// An API client: the service token and no role header, so the owner, and no Console reply rule.
+const u1 = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: `U1-${MODE}-MARKER which model answers?` }] });
+check("U1", refused(u1), `expected 404 invalid_request_error model_not_found naming ${UNKNOWN}, got ${shown(u1)}`);
+const u2 = await post("/v1/chat/completions", { model: UNKNOWN, stream: true, messages: [{ role: "user", content: `U2-${MODE}-MARKER which model answers?` }] });
+check("U2", refused(u2) && u2.type.includes("application/json"), `expected a 404 JSON invalid_request_error model_not_found naming ${UNKNOWN}, got ${u2.type} ${shown(u2)}`);
+const u3 = await post("/v1/responses", { model: UNKNOWN, input: `U3-${MODE}-MARKER which model answers?` });
+const u3s = await post("/v1/responses", { model: UNKNOWN, stream: true, input: `U3S-${MODE}-MARKER which model answers?` });
+const u3r = await post("/v1/responses", { model: UNKNOWN, input: `U3R-${MODE}-MARKER which model answers?` }, "admin", "u3r");
+check("U3", refused(u3) && refused(u3s) && u3s.type.includes("application/json") && refused(u3r),
+  `expected 404 invalid_request_error model_not_found naming ${UNKNOWN} three times, got plain ${shown(u3)}; streamed ${u3s.type} ${shown(u3s)}; role header ${shown(u3r)}`);
 const transcripts = stored();
-const leaked = ["U1", "U2", "U3"].filter((id) => transcripts.includes(`${id}-${MODE}-MARKER`));
+const leaked = ["U1", "U2", "U3", "U3S", "U3R"].filter((id) => transcripts.includes(`${id}-${MODE}-MARKER`));
 check("U4", callCount() === before && leaked.length === 0, `provider requests ${callCount() - before} (expected 0); stored: ${leaked.join(", ") || "none"}`);
 
 // U5, U6: the other surfaces that take a model the owner names.
@@ -148,7 +159,7 @@ check("U6", refusedPlain(u6) && callCount() === mark, `expected 404 model_not_fo
 // Controls: what the gateway runs on purpose still runs, on the model it should.
 const lastModel = (stub) => calls(stub).at(-1)?.model;
 mark = calls("alpha").length;
-const c1 = await post("/v1/chat/completions", { model: "alpha/alpha-model", messages: [{ role: "user", content: "which model answers?" }] }, "admin", "c1");
+const c1 = await post("/v1/chat/completions", { model: "alpha/alpha-model", messages: [{ role: "user", content: `C1-${MODE}-MARKER which model answers?` }] }, "admin", "c1");
 check("C1", c1.status === 200 && c1.json?.model === "alpha/alpha-model" && c1.json?.choices?.[0]?.message?.content?.includes("ALPHA-ANSWERED") && calls("alpha").length === mark + 1 && lastModel("alpha") === "alpha-model",
   `expected 200 from alpha/alpha-model, got ${shown(c1)}, alpha requests ${calls("alpha").length - mark}`);
 mark = calls("alpha").length;
@@ -172,6 +183,56 @@ mark = calls("beta").length;
 const c6 = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: "which model answers?" }] }, "user", "c6");
 check("C6", c6.status === 200 && c6.json?.choices?.[0]?.message?.content?.includes("BETA-ANSWERED") && calls("beta").length === mark + 1,
   `expected a non-owner's turn to run on the agent's model (beta), got ${shown(c6)}`);
+
+// K1 to K3: the Console's chat (it forwards the user's role) gets the refusal as the assistant's reply (#638), as the
+// setup line (#561) and the quota refusal (#582) are: the Console shows any non-2xx answer as a provider failure.
+const plainMessage = (text) => typeof text === "string" && text.includes(UNKNOWN) && text.includes("isn't available");
+mark = callCount();
+const k1 = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: `K1-${MODE}-MARKER which model answers?` }] }, "admin", "k1");
+check("K1", k1.status === 200 && k1.json?.object === "chat.completion" && plainMessage(k1.json?.choices?.[0]?.message?.content)
+  && k1.json?.choices?.[0]?.message?.role === "assistant" && k1.json?.choices?.[0]?.finish_reason === "stop" && callCount() === mark,
+  `expected 200 with the refusal naming ${UNKNOWN} as the assistant's reply and no provider request, got ${shown(k1)}, provider requests ${callCount() - mark}`);
+mark = callCount();
+const k2 = await post("/v1/chat/completions", { model: UNKNOWN, stream: true, messages: [{ role: "user", content: `K2-${MODE}-MARKER which model answers?` }] }, "admin", "k2");
+const k2Events = k2.text.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice(6));
+const k2Chunks = k2Events.filter((data) => data !== "[DONE]").map((data) => { try { return JSON.parse(data); } catch { return undefined; } });
+const k2Text = k2Chunks.map((chunk) => chunk?.choices?.[0]?.delta?.content ?? "").join("");
+check("K2", k2.status === 200 && k2.type.includes("text/event-stream") && plainMessage(k2Text) && k2Events.at(-1) === "[DONE]"
+  && k2Chunks.every((chunk) => chunk && !chunk.error) && callCount() === mark,
+  `expected a 200 event stream whose text is the refusal naming ${UNKNOWN}, ending [DONE], and no provider request, got ${k2.type} ${shown(k2)}, provider requests ${callCount() - mark}`);
+// What the two Console turns stored: one transcript file per session.
+const transcriptFiles = [];
+const sessionFiles = [];
+const walkAll = (dir) => {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) walkAll(path);
+    else if (entry.name.endsWith(".jsonl") && path.includes("transcripts")) transcriptFiles.push(path);
+    // Pi's session files only: the stubs' recorded request bodies sit in the runtime too.
+    else if (entry.name.endsWith(".jsonl") && path.includes("pi-sessions")) sessionFiles.push(path);
+  }
+};
+walkAll(RUNTIME);
+const sessionOf = (marker) => {
+  const file = transcriptFiles.find((path) => readFileSync(path, "utf8").includes(marker));
+  return file ? readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+};
+const k3Problems = [];
+for (const id of ["K1", "K2"]) {
+  const marker = `${id}-${MODE}-MARKER`;
+  const entries = sessionOf(marker);
+  if (!entries.some((entry) => entry.role === "user" && String(entry.text).includes(marker))) k3Problems.push(`${id}: no stored user message`);
+  const events = entries.filter((entry) => entry.role === "event" && entry.metadata?.event === "model_not_found");
+  if (events.length !== 1 || !plainMessage(events[0].text)) k3Problems.push(`${id}: ${events.length} model_not_found events (expected 1 holding the message)`);
+  const replies = entries.filter((entry) => entry.role === "assistant");
+  if (replies.length) k3Problems.push(`${id}: ${replies.length} stored replies`);
+  const inSession = sessionFiles.filter((path) => readFileSync(path, "utf8").includes(marker));
+  if (inSession.length) k3Problems.push(`${id}: in ${inSession.length} Pi session file(s)`);
+}
+// The control: on pi-session, the turn C1 ran is in a Pi session file, so the look above can find one.
+if (MODE === "pi-session" && !sessionFiles.some((path) => readFileSync(path, "utf8").includes(`C1-${MODE}-MARKER`))) k3Problems.push("control: C1's turn is in no Pi session file");
+check("K3", k3Problems.length === 0, k3Problems.join("; "));
 
 process.exit(failures.length ? 1 : 0);
 JS

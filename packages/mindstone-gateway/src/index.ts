@@ -3373,9 +3373,22 @@ function setupIncompleteAnswered(body: unknown): boolean {
   return (body as { setupIncomplete?: unknown } | undefined)?.setupIncomplete === true;
 }
 
-/** A turn that asked no model and wrote nothing into the session: classification refused it, or setup isn't finished. */
+/** A turn the route refused for naming a model the gateway doesn't have (#638): no model was asked. */
+function unknownModelRefused(body: unknown): boolean {
+  return (body as { code?: unknown } | undefined)?.code === UNKNOWN_MODEL_CODE;
+}
+
+/** A Console turn answered with that refusal as the assistant's reply (#638): no model was asked, so it never reaches the session. */
+function unknownModelAnswered(body: unknown): boolean {
+  return (body as { unknownModel?: unknown } | undefined)?.unknownModel === true;
+}
+
+/**
+ * A turn that asked no model and wrote nothing into the session: classification refused it, setup isn't finished, or
+ * it named a model the gateway doesn't have.
+ */
 function turnNotAsked(body: unknown): boolean {
-  return classificationRefused(body) || setupIncompleteAnswered(body);
+  return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);
 }
 
 /**
@@ -11133,9 +11146,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked,
-    // as JSON also for a streamed request, since no stream has started.
+    // as JSON also for a streamed request, since no stream has started. Not a request that forwards a role (the
+    // Console's): the Console shows any non-2xx answer as a model provider failure, so its turn goes on to the route,
+    // which refuses it before any model is asked, and the refusal is the assistant's reply below (the setup line's rule).
     const chatUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
-    if (chatUnknownModel) {
+    if (chatUnknownModel && !roleHeaderSent) {
       sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(chatUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
       return;
     }
@@ -11482,6 +11497,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // refusal after text is #551's cut-off, so this holds also when a tool note already started the stream.
       const refusal = routed.body as { entry?: TranscriptEntry };
       routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
+    }
+    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) {
+      // A model the owner named that the gateway doesn't have (#638), asked by the Console: the same rule as the setup
+      // line and the quota refusal above. The refusal is the assistant's reply in the chat, and what the turn stores is
+      // an event that holds it, never a reply; nothing is added to the session (the route refused it before any model
+      // was asked), and the conversation's path isn't moved on (turnNotAsked).
+      const refusalText = (routed.body as { error?: unknown }).error;
+      const entry = appendTranscriptEntry({
+        sessionKey,
+        agentId,
+        role: "event",
+        text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
+        source,
+        metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model },
+      }, { paths: store.paths });
+      routed = { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
     }
     stopHeld();
     res.off("close", onClientClose);

@@ -17,6 +17,11 @@
 #   M11 the session route's provider wrapper doesn't offer the check
 #   M12 the pi route's provider says it knows every model
 #   M13 the pi route's provider says it knows no model
+#   M14 chat completions' refusal has another error type
+#   M15 the Responses refusal has another error type
+#   M16 the Console (a role header sent) gets the 404, not the refusal as the assistant's reply
+#   M17 the Console's refused turn isn't answered as a reply (it gets the route's failure)
+#   M18 the Console's refusal is stored as a reply, not an event
 # MUTANT_ONLY="M1 M4" runs just those (exact ids), and SKIP_UNMUTATED=1 skips the unmutated run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,7 +76,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   grep -q '^Unknown model smoke test passed' <<<"${out}" || { echo "the smoke did not report a pass" >&2; exit 1; }
 fi
 
-ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13"
+ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -98,9 +103,9 @@ run_mutant() {
 
 selected M1 && mutate "${GATEWAY_INDEX}" '  if (known) return undefined;' '  if (known || !known) return undefined;'
 run_mutant M1 'U1\['
-selected M2 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel) {' '    if (chatUnknownModel && Math.random() < 0) {'
+selected M2 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel && !roleHeaderSent) {' '    if (chatUnknownModel && !roleHeaderSent && Math.random() < 0) {'
 run_mutant M2 'U1\['
-selected M3 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel) {' '    if (chatUnknownModel && input.stream !== true) {'
+selected M3 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel && !roleHeaderSent) {' '    if (chatUnknownModel && !roleHeaderSent && input.stream !== true) {'
 run_mutant M3 'U2\['
 selected M4 && mutate "${GATEWAY_INDEX}" '    if (responsesUnknownModel) {' '    if (responsesUnknownModel && Math.random() < 0) {'
 run_mutant M4 'U3\['
@@ -122,5 +127,15 @@ selected M12 && mutate "${PI_PROVIDER}" '    return Boolean(await this.#explicit
 run_mutant M12 'U1\[pi\]'
 selected M13 && mutate "${PI_PROVIDER}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) && false;'
 run_mutant M13 'C1\[pi\]'
+selected M14 && mutate "${GATEWAY_INDEX}" 'openAiError(chatUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE)' 'openAiError(chatUnknownModel, "not_found_error", UNKNOWN_MODEL_CODE)'
+run_mutant M14 'U1\['
+selected M15 && mutate "${GATEWAY_INDEX}" 'openAiError(responsesUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE)' 'openAiError(responsesUnknownModel, "not_found_error", UNKNOWN_MODEL_CODE)'
+run_mutant M15 'U3\['
+selected M16 && mutate "${GATEWAY_INDEX}" '    if (chatUnknownModel && !roleHeaderSent) {' '    if (chatUnknownModel) {'
+run_mutant M16 'K1\['
+selected M17 && mutate "${GATEWAY_INDEX}" '    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) {' '    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body) && Math.random() < 0) {'
+run_mutant M17 'K1\['
+selected M18 && mutate "${GATEWAY_INDEX}" $'        role: "event",\n        text: typeof refusalText' $'        role: "assistant",\n        text: typeof refusalText'
+run_mutant M18 'K3\['
 
 echo "Unknown model mutation check passed: ${killed} of ${TOTAL} mutants killed."
