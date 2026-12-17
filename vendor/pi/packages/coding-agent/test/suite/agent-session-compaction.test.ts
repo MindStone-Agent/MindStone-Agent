@@ -698,7 +698,7 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.faux.state.callCount).toBe(2);
 		expect(harness.eventsOfType("compaction_start").filter((event) => event.reason === "overflow")).toHaveLength(1);
 		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toBe(
-			"Truncated response recovery failed after one compact-and-retry attempt.",
+			"Truncated response recovery failed after compacting and retrying, including cuts without a model call.",
 		);
 	});
 
@@ -726,7 +726,7 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(1);
 		expect(compactionErrors).toContain(
-			"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+			"Context overflow recovery failed after compacting and retrying, including cuts without a model call. Try reducing context or switching to a larger-context model.",
 		);
 	});
 
@@ -822,7 +822,7 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(1);
 		expect(compactionErrors).toContain(
-			"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+			"Context overflow recovery failed after compacting and retrying, including cuts without a model call. Try reducing context or switching to a larger-context model.",
 		);
 	});
 

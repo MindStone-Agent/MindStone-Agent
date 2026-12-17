@@ -1287,8 +1287,10 @@ export function piSessionOverflowRecoveryLog(event: PiAgentEvent): string | unde
     const count = (key: string): number => numberValue(fallback[key]) ?? 0;
     const after = numberValue(fallback.estimatedTokensAfter);
     const target = numberValue(fallback.targetTokens);
+    const scale = numberValue(fallback.providerScale);
     const fit = after !== undefined && target !== undefined ? `; about ${after} tokens kept for a target of ${target}` : "";
-    return `[mindstone] [chat] context overflow recovery failed: ${failed} (no-model fallback dropped ${count("droppedMessages")} earlier messages, left out ${count("droppedCurrentTurnMessages")} messages of the current turn, replaced ${count("droppedToolResults")} tool results and shortened ${count("shortenedMessages")} messages${fit})`;
+    const scaled = scale !== undefined ? `; provider scale ${scale.toFixed(2)}` : "";
+    return `[mindstone] [chat] context overflow recovery failed: ${failed} (no-model fallback dropped ${count("droppedMessages")} earlier messages, left out ${count("droppedCurrentTurnMessages")} messages of the current turn, replaced ${count("droppedToolResults")} tool results and shortened ${count("shortenedMessages")} messages${fit}${scaled})`;
   }
   const errorMessage = typeof record.errorMessage === "string" && record.errorMessage.trim() ? record.errorMessage.trim() : undefined;
   if (errorMessage) return `[mindstone] [chat] context overflow recovery failed: ${errorMessage}`;

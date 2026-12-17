@@ -1205,6 +1205,14 @@ export type ExtensionEvent =
 
 export interface ContextEventResult {
 	messages?: AgentMessage[];
+	// MindStone patch (overflow recovery): an extension that trims requests reports the provider's count.
+	/**
+	 * The provider's prompt tokens over the characters/4 estimate of the last request this
+	 * extension saw answered, paired with what that request actually sent. Overflow recovery
+	 * sizes its work by the larger of this and its own estimate from the branch, which pairs a
+	 * reply with the whole stored conversation and so reads low once an extension trims requests.
+	 */
+	providerScale?: number;
 }
 
 export type TurnEndEventResult = BoundaryResult;

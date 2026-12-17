@@ -152,7 +152,11 @@ function isNearZeroOutput(output: number, maxOutputTokens: number | undefined): 
  *   is not counted as a near-zero overflow (output exactly 0 still is).
  * @returns true if the message indicates a context overflow
  */
-export function isContextOverflow(message: AssistantMessage, contextWindow?: number, maxOutputTokens?: number): boolean {
+export function isContextOverflow(
+	message: AssistantMessage,
+	contextWindow?: number,
+	maxOutputTokens?: number,
+): boolean {
 	// Case 1: Check error message patterns
 	if (message.stopReason === "error" && message.errorMessage) {
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)

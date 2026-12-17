@@ -7,11 +7,15 @@
 #   current  the same with no earlier turn: only the current turn's oldest tool results can go
 #   chunk    the summary span is too large for one summary request; summaries in parts let recovery succeed
 #   scale    a provider counting 2x characters/4: the fallback sizes its drops to the provider's count
+#   pruned   the same after the window has pruned every request, so only the ratio the window paired with what it
+#            sent reads the provider's count: the fallback uses it and the first retry fits
 #   refused  a provider counting 2x that refuses with an error and no usage: each further fallback cuts deeper
+#   capped   a provider that refuses every request: three fallbacks, each at half the share, then recovery stops
 #   big      a single 600,000-character user turn: the fallback shortens it instead of sending it again
 # Direct checks (scripts/check-overflow-recovery.mjs) cover the near-zero length rule and the output cap, summary
 # requests sized by the provider's count and split when one still overflows, tool call arguments shortened by the
-# fallback, and the window's provider ratio.
+# fallback with the system prompt and tools counted, the current turn's oldest rounds left out at a reply, and the
+# window's provider ratio. Last, no stub or gateway process may be left running.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -28,10 +32,33 @@ BIG_FILES="${TOOL_DIR}/big"
 mkdir -p "${LOOP_FILES}" "${BIG_FILES}"
 
 STUB_PIDS=()
-cleanup() {
-  for pid in "${STUB_PIDS[@]:-}"; do kill "${pid}" 2>/dev/null || true; done
+stop_processes() {
+  for pid in "${STUB_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then kill "${pid}" 2>/dev/null || true; fi
+  done
   if [[ -n "${GW_PID:-}" ]]; then kill "${GW_PID}" 2>/dev/null || true; fi
   wait 2>/dev/null || true
+}
+# Every stub has this run's directory on its command line (see start_stub), so a stub that outlived its kill shows up
+# here; the gateway is checked by its pid. Prints the pids left, if any.
+leftover_processes() {
+  local left=""
+  if command -v pgrep >/dev/null 2>&1; then
+    left="$(pgrep -f "${TEMP_RUNTIME}" || true)"
+  else
+    left="$(ps -eo pid=,args= | grep -F "${TEMP_RUNTIME}" | grep -v grep | awk '{print $1}' || true)"
+  fi
+  if [[ -n "${GW_PID:-}" ]] && kill -0 "${GW_PID}" 2>/dev/null; then left="${left} ${GW_PID}"; fi
+  echo "${left}" | tr -s ' \n' ' ' | sed 's/^ *//; s/ *$//'
+}
+cleanup() {
+  stop_processes
+  local left
+  left="$(leftover_processes)"
+  if [[ -n "${left}" ]]; then
+    # shellcheck disable=SC2086
+    kill -9 ${left} 2>/dev/null || true
+  fi
   if [[ -n "${OVERFLOW_RECOVERY_KEEP:-}" ]]; then
     mkdir -p "${OVERFLOW_RECOVERY_KEEP}"
     cp -R "${TEMP_RUNTIME}/." "${OVERFLOW_RECOVERY_KEEP}/" 2>/dev/null || true
@@ -62,31 +89,35 @@ for (let i = 0; i < 4; i++) fs.writeFileSync(process.argv[1] + "/chunk-" + i + "
 for (let i = 0; i < 14; i++) fs.writeFileSync(process.argv[2] + "/chunk-" + i + ".txt", fill(48000));
 ' "${LOOP_FILES}" "${BIG_FILES}"
 
+# Starts one stub in this shell (not a $(...) subshell, which would lose its pid and leave it running) and sets
+# STUB_PORT. The run's directory is passed as an argument the stub ignores, so leftover_processes can find it.
 start_stub() {
   local name="$1"
   shift
   local ready="${TEMP_RUNTIME}/${name}.port"
   env STUB_RECORD="${TEMP_RUNTIME}/${name}.jsonl" STUB_WINDOW=128000 "$@" \
-    node "${SCRIPT_DIR}/stub-overflow-recovery.mjs" > "${ready}.out" 2> "${TEMP_RUNTIME}/${name}.stub.err" &
+    node "${SCRIPT_DIR}/stub-overflow-recovery.mjs" "${TEMP_RUNTIME}/${name}" > "${ready}.out" 2> "${TEMP_RUNTIME}/${name}.stub.err" &
   STUB_PIDS+=("$!")
-  local port=""
+  STUB_PORT=""
   for _ in $(seq 1 100); do
     if [[ -s "${ready}.out" ]]; then
-      port="$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").trim()).port))}catch{}' "${ready}.out" 2>/dev/null || true)"
-      [[ -n "${port}" ]] && break
+      STUB_PORT="$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").trim()).port))}catch{}' "${ready}.out" 2>/dev/null || true)"
+      [[ -n "${STUB_PORT}" ]] && break
     fi
     sleep 0.1
   done
-  [[ -n "${port}" ]] || fatal "${name} stub did not start"
-  echo "${port}"
+  [[ -n "${STUB_PORT}" ]] || fatal "${name} stub did not start"
 }
 
-LOOP_STUB="$(start_stub loop STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=4 STUB_TOOL_DIR="${LOOP_FILES}")"
-RECOVER_STUB="$(start_stub recover STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=14 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_FAIL=1)"
-CHUNK_STUB="$(start_stub chunk STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=14 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_PROMPT_MAX=73000)"
-SCALE_STUB="$(start_stub scale STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=1 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_FAIL=1)"
-BIG_STUB="$(start_stub big STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=0 STUB_SUMMARY_FAIL=1)"
-REFUSED_STUB="$(start_stub refused STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=0 STUB_SUMMARY_FAIL=1 STUB_OVERFLOW_ERROR=1)"
+start_stub loop STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=4 STUB_TOOL_DIR="${LOOP_FILES}"; LOOP_STUB="${STUB_PORT}"
+start_stub recover STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=14 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_FAIL=1; RECOVER_STUB="${STUB_PORT}"
+start_stub chunk STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=14 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_PROMPT_MAX=73000; CHUNK_STUB="${STUB_PORT}"
+start_stub scale STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=1 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_FAIL=1; SCALE_STUB="${STUB_PORT}"
+start_stub pruned STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=14 STUB_TOOL_DIR="${BIG_FILES}" STUB_SUMMARY_FAIL=1; PRUNED_STUB="${STUB_PORT}"
+start_stub big STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=0 STUB_SUMMARY_FAIL=1; BIG_STUB="${STUB_PORT}"
+start_stub refused STUB_TOKEN_RATIO=2 STUB_TOOL_CALLS=0 STUB_SUMMARY_FAIL=1 STUB_OVERFLOW_ERROR=1; REFUSED_STUB="${STUB_PORT}"
+# A window of 1 token: every turn request is refused as over the window, with no usage.
+start_stub capped STUB_TOKEN_RATIO=1 STUB_TOOL_CALLS=0 STUB_SUMMARY_FAIL=1 STUB_OVERFLOW_ERROR=1 STUB_WINDOW=1; CAPPED_STUB="${STUB_PORT}"
 
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 cd "${PROJECT_ROOT}"
@@ -98,7 +129,7 @@ fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 DATA="${TEMP_RUNTIME}/mindstone"
 
-LOOP_URL="http://127.0.0.1:${LOOP_STUB}/v1" RECOVER_URL="http://127.0.0.1:${RECOVER_STUB}/v1" CHUNK_URL="http://127.0.0.1:${CHUNK_STUB}/v1" SCALE_URL="http://127.0.0.1:${SCALE_STUB}/v1" BIG_URL="http://127.0.0.1:${BIG_STUB}/v1" REFUSED_URL="http://127.0.0.1:${REFUSED_STUB}/v1" \
+LOOP_URL="http://127.0.0.1:${LOOP_STUB}/v1" RECOVER_URL="http://127.0.0.1:${RECOVER_STUB}/v1" CHUNK_URL="http://127.0.0.1:${CHUNK_STUB}/v1" SCALE_URL="http://127.0.0.1:${SCALE_STUB}/v1" PRUNED_URL="http://127.0.0.1:${PRUNED_STUB}/v1" CAPPED_URL="http://127.0.0.1:${CAPPED_STUB}/v1" BIG_URL="http://127.0.0.1:${BIG_STUB}/v1" REFUSED_URL="http://127.0.0.1:${REFUSED_STUB}/v1" \
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
 import { upsertIsolatedProvider } from "./packages/mindstone-core/src/index.ts";
 const agentDir = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent`;
@@ -107,6 +138,8 @@ for (const [id, url, model] of [
   ["recover", process.env.RECOVER_URL!, "recover-model"],
   ["chunk", process.env.CHUNK_URL!, "chunk-model"],
   ["scale", process.env.SCALE_URL!, "scale-model"],
+  ["pruned", process.env.PRUNED_URL!, "pruned-model"],
+  ["capped", process.env.CAPPED_URL!, "capped-model"],
   ["big", process.env.BIG_URL!, "big-model"],
   ["refused", process.env.REFUSED_URL!, "refused-model"],
 ] as const) {
@@ -212,6 +245,7 @@ check "a length stop that used its whole output limit is not overflow" node scri
 check "summary requests are sized by the provider's count and leave room for the summary" node scripts/check-overflow-recovery.mjs summary-scale
 check "a summary part the provider reports as overflowing is split and sent again" node scripts/check-overflow-recovery.mjs summary-split
 check "the fallback shortens oversized tool call arguments to fit" node scripts/check-overflow-recovery.mjs tool-arguments
+check "current-turn-cut: a turn of small tool rounds is cut at a reply, leaving out its oldest rounds with no orphaned tool result" node scripts/check-overflow-recovery.mjs current-turn-cut
 
 # 2. Sliding window cuts inside the tool loop when the provider counts more than chars/4.
 turn loop TURN-01 loop/loop-model 160000
@@ -340,6 +374,38 @@ if (turns.length === 0 || !/ACK TURN-02/.test(turns.at(-1).reply)) { console.err
 if (turns.at(-1).promptTokens >= 128000) { console.error("scale: replayed overflow turn was still over the window: " + JSON.stringify(turns.at(-1))); process.exit(1); }
 ' "${TEMP_RUNTIME}/scale-replies.tsv" "${TEMP_RUNTIME}/scale.jsonl" "${TEMP_RUNTIME}/scale.log"
 
+# 5b. The same 2x provider after the window has pruned every request: Pi's own pairing of each reply with the stored
+# conversation reads below 1 here, so the fallback must use the ratio the window paired with what it actually sent.
+# Twelve turns of 40,000 characters: from the fifth on, the window cuts every request.
+for n in 01 02 03 04 05 06 07 08 09 10 11 12; do turn pruned "TURN-${n}" pruned/pruned-model 40000; done
+turn pruned TURN-13 pruned/pruned-model 0 loop
+turn pruned TURN-14 pruned/pruned-model 0
+check "pruned-scale: after the window has pruned every request, the fallback is sized by the provider's ratio for what was sent and the first retry fits" \
+  node -e "${FALLBACK_LOG_JS}"'
+const fs = require("fs");
+const replies = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map((line) => line.split("\t"));
+const reply = Object.fromEntries(replies.map(([marker, _model, text]) => [marker, text]));
+for (let i = 1; i <= 14; i += 1) {
+  const marker = `TURN-${String(i).padStart(2, "0")}`;
+  if (!new RegExp(`ACK ${marker}`).test(reply[marker] ?? "")) { console.error(`pruned: ${marker} answered: ` + (reply[marker] ?? "")); process.exit(1); }
+}
+const cuts = fs.readFileSync(process.argv[4], "utf8").trim().split("\n").filter(Boolean);
+if (cuts.length < 8) { console.error("pruned: the window cut only " + cuts.length + " requests, so it had not pruned the conversation"); process.exit(1); }
+const fb = fallbackLog(fs.readFileSync(process.argv[3], "utf8"));
+if (!fb) { console.error("pruned: no fallback was logged"); process.exit(1); }
+const scale = Number((fb.line.match(/provider scale (\d+\.\d+)/) ?? [])[1] ?? NaN);
+if (fb.count !== 1) { console.error("pruned: expected one fallback sized by the provider count, got " + fb.count + " (scale " + scale + ")"); process.exit(1); }
+if (!(scale >= 1.8)) { console.error("pruned: the fallback used provider scale " + scale + " for a provider counting 2x"); process.exit(1); }
+const rows = fs.readFileSync(process.argv[2], "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+if (rows.some((r) => r.kind === "overflow-length" && r.marker !== "TURN-13")) { console.error("pruned: a turn before the tool loop overflowed, so the window was not keeping it under the provider limit"); process.exit(1); }
+const first = rows.findIndex((r) => r.kind === "overflow-length" && r.marker === "TURN-13");
+if (first < 0) { console.error("pruned: the stub never returned a near-window length stop for the tool loop"); process.exit(1); }
+const retry = rows.slice(first + 1).find((r) => r.marker === "TURN-13" && r.kind !== "summary");
+if (!retry || retry.kind !== "turn" || !/ACK TURN-13/.test(retry.reply) || retry.promptTokens >= 128000) { console.error("pruned: the first retry after the fallback did not fit: " + JSON.stringify(retry && { kind: retry.kind, promptTokens: retry.promptTokens })); process.exit(1); }
+const next = rows.filter((r) => r.marker === "TURN-14").at(-1);
+if (!next || next.promptTokens >= 128000) { console.error("pruned: next turn prompt was not under the window: " + JSON.stringify(next)); process.exit(1); }
+' "${TEMP_RUNTIME}/pruned-replies.tsv" "${TEMP_RUNTIME}/pruned.jsonl" "${TEMP_RUNTIME}/pruned.log" "${TEMP_RUNTIME}/pruned-cuts.log"
+
 # 6. A single oversized user turn: no older turn to drop, so the fallback must shorten the message itself.
 turn big TURN-70 big/big-model 600000
 turn big TURN-71 big/big-model 0
@@ -386,9 +452,34 @@ const next = rows.filter((r) => r.marker === "TURN-61").at(-1);
 if (!next || next.promptTokens > 128000) { console.error("refused: next turn prompt was over the window: " + JSON.stringify(next)); process.exit(1); }
 ' "${TEMP_RUNTIME}/refused-replies.tsv" "${TEMP_RUNTIME}/refused.jsonl" "${TEMP_RUNTIME}/refused.log"
 
+# 6c. A provider that refuses every request: recovery applies three fallbacks, each at half the share of the one before
+# (0.6, 0.3, then 0.15 of the window), then stops and says recovery failed, rather than retrying for ever.
+turn capped TURN-80 capped/capped-model 600000
+check "capped: a provider that refuses every retry gets three fallbacks, each at half the share, then recovery stops and says so" \
+  node -e '
+const fs = require("fs");
+const log = fs.readFileSync(process.argv[2], "utf8");
+const lines = log.split("\n").filter((line) => /context overflow recovery failed: .*no-model fallback/.test(line));
+const targets = lines.map((line) => Number((line.match(/for a target of (\d+)/) ?? [])[1] ?? NaN));
+if (JSON.stringify(targets) !== JSON.stringify([76800, 38400, 19200])) { console.error("capped: expected three fallbacks with targets 76800, 38400 and 19200, got " + JSON.stringify(targets)); process.exit(1); }
+if (!/context overflow recovery failed: Context overflow recovery failed after compacting and retrying, including cuts without a model call/.test(log)) { console.error("capped: the gateway did not log that recovery stopped"); process.exit(1); }
+const rows = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const refused = rows.filter((r) => r.kind === "overflow-error" && r.marker === "TURN-80").length;
+if (refused !== 4) { console.error("capped: expected the turn and three retries to be refused, got " + refused + " refusals"); process.exit(1); }
+' "${TEMP_RUNTIME}/capped.jsonl" "${TEMP_RUNTIME}/capped.log"
+
 # 7. The window's count: the provider's own ratio is a floor under the margin, and is never taken from a stale reply.
 check "window: the provider's own ratio is a floor under the window count, and a reply kept across a compaction and a retry does not inflate it" \
   node scripts/check-overflow-recovery.mjs window-ratio
+
+# 8. Nothing this run started is left running: every stub and the gateway are stopped.
+stop_processes
+no_leftovers() {
+  local left
+  left="$(leftover_processes)"
+  if [[ -n "${left}" ]]; then echo "still running: ${left}" >&2; return 1; fi
+}
+check "cleanup: no stub or gateway process is left running" no_leftovers
 
 if [[ "${FAILURES}" -ne 0 ]]; then
   echo "Overflow recovery smoke test failed (${FAILURES} check(s))." >&2

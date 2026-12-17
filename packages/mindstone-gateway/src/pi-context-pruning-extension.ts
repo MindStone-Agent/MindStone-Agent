@@ -40,7 +40,12 @@ export type MindStonePiContext = {
 };
 
 export type MindStonePiContextResult = {
-  messages: MindStonePiContextMessage[];
+  messages?: MindStonePiContextMessage[];
+  /**
+   * The provider's own ratio for the last answered request this window sent (#642), so Pi's overflow recovery
+   * sizes its cuts by what the provider counted for what was actually sent, not for the whole stored conversation.
+   */
+  providerScale?: number;
 };
 
 export type MindStonePiContextHandler = (
@@ -455,7 +460,16 @@ export function createMindStoneContextPruningExtension(
   if (policy.mode !== "sliding_window") return undefined;
 
   return (api: MindStonePiExtensionApi): void => {
-    api.on("context", (event, ctx) => {
+    // The provider's own ratio this request was counted with, handed to Pi with the handler's result (#642). Pi's
+    // overflow recovery sizes its cuts by it: its own estimate pairs each reply with the whole stored conversation,
+    // which reads low once this window trims requests.
+    let requestProviderRatio: number | undefined;
+    const reportingProviderRatio = (handler: MindStonePiContextHandler): MindStonePiContextHandler => (event, ctx) => {
+      requestProviderRatio = undefined;
+      const result = handler(event, ctx) as MindStonePiContextResult | undefined;
+      return requestProviderRatio === undefined ? result : { ...result, providerScale: requestProviderRatio };
+    };
+    api.on("context", reportingProviderRatio((event, ctx) => {
       const contextWindow = ctx.model?.contextWindow ?? 0;
       const modelKey = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
       let sessionKey: string | undefined;
@@ -471,6 +485,7 @@ export function createMindStoneContextPruningExtension(
         systemPrompt = "";
       }
       const { margin, source, providerRatio } = windowMargin(sessionKey, modelKey, event.messages);
+      requestProviderRatio = providerRatio;
       const counts: WindowRequestCounts = {
         systemTokens: Math.ceil(systemPrompt.length / 4),
         toolTokens: toolSchemaTokens(api),
@@ -487,7 +502,7 @@ export function createMindStoneContextPruningExtension(
       // One line per cut: what QA reads to see the window at work (#519).
       console.info(`[mindstone] [window] left out ${cut.messagesBefore - cut.messagesAfter} of ${cut.messagesBefore} messages: estimated ${cut.usedAfter} of ${contextWindow} (system ${counts.systemTokens}, tools ${counts.toolTokens}, messages ${cut.messageTokensAfter}, reply ${counts.replyTokens}; margin ${counts.marginSource} ${counts.margin.toFixed(2)}${counts.providerRatio !== undefined && counts.providerRatio > counts.margin ? `; provider ratio ${counts.providerRatio.toFixed(2)}` : ""})`);
       return { messages: withCurrentUsage(cut.messages, counts) };
-    });
+    }));
   };
 }
 

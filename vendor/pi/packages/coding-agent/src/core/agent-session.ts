@@ -347,7 +347,9 @@ function estimateRequestTokens(messages: AgentMessage[], fallbackOverheadTokens:
  * usage for the current model. Each reply is compared with the context it was sent: the branch
  * up to it, so a later compaction or edit does not distort the ratio. The largest ratio among
  * the samples is used, because a request the gateway's window had already cut reports less
- * than the branch held. 1 when nothing was reported.
+ * than the branch held. Once a window trims every request, every sample reads below the true
+ * ratio, so the session also takes the ratio an extension reports for what it sent (see
+ * `_providerTokenScale`). 1 when nothing was reported.
  */
 function providerTokenScale(
 	branch: SessionEntry[],
@@ -367,7 +369,9 @@ function providerTokenScale(
 		if (promptTokens <= 0) continue;
 		samples += 1;
 		const sent = estimateRequestTokens(buildSessionProjection(branch.slice(0, i)).messages, overheadTokens);
-		if (sent > 0) scale = Math.max(scale, promptTokens / sent);
+		// A sample that is not a number (a provider's malformed usage) is skipped, not allowed to reset the scale.
+		const ratio = promptTokens / sent;
+		if (Number.isFinite(ratio)) scale = Math.max(scale, ratio);
 	}
 	return normalizeProviderScale(scale);
 }
@@ -2678,8 +2682,22 @@ export class AgentSession {
 		// compaction boundary. This prevents a stale pre-compaction usage/error
 		// from retriggering compaction on the first prompt after compaction.
 		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
-		const assistantIsFromBeforeCompaction =
+		let assistantIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
+		// MindStone patch (overflow recovery): a reply written after a fallback compaction is not stale.
+		// A no-model fallback compaction is followed at once by its retry, and a provider that refuses
+		// quickly can answer within the same millisecond, so the timestamps alone would read the retry's
+		// overflow as older than the fallback and end recovery without a word. Other compactions keep
+		// the timestamp rule.
+		const latestIsFallback = Boolean((compactionEntry?.details as { fallback?: unknown } | undefined)?.fallback);
+		if (assistantIsFromBeforeCompaction && compactionEntry && latestIsFallback) {
+			const branchEntries = this.sessionManager.getBranch();
+			const compactionIndex = branchEntries.findIndex((entry) => entry.id === compactionEntry.id);
+			const replyIndex = branchEntries.findIndex(
+				(entry) => entry.type === "message" && entry.message === assistantMessage,
+			);
+			if (compactionIndex >= 0 && replyIndex > compactionIndex) assistantIsFromBeforeCompaction = false;
+		}
 		if (assistantIsFromBeforeCompaction) {
 			return false;
 		}
@@ -2715,7 +2733,8 @@ export class AgentSession {
 		const contextOverflow =
 			sameModel &&
 			((explicitOverflow && assistantRetainedForExplicitRecovery) ||
-				(assistantUsageMatchesProjection && isContextOverflow(assistantMessage, contextWindow, this.model?.maxTokens)));
+				(assistantUsageMatchesProjection &&
+					isContextOverflow(assistantMessage, contextWindow, this.model?.maxTokens)));
 		const recoverableLength =
 			sameModel && assistantIsProjected && isRecoverableLength(assistantMessage, this.model?.maxTokens ?? 0);
 		if (contextOverflow || recoverableLength) {
@@ -2743,8 +2762,8 @@ export class AgentSession {
 					}
 				}
 				const errorMessage = contextOverflow
-					? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
-					: "Truncated response recovery failed after one compact-and-retry attempt.";
+					? "Context overflow recovery failed after compacting and retrying, including cuts without a model call. Try reducing context or switching to a larger-context model."
+					: "Truncated response recovery failed after compacting and retrying, including cuts without a model call.";
 				this._emit({
 					type: "compaction_end",
 					reason: "overflow",
@@ -2810,7 +2829,9 @@ export class AgentSession {
 	// MindStone patch (overflow recovery): deterministic fallback when a model summary fails.
 	/** Characters/4 tokens every request sends besides its messages: the system prompt and the tools. */
 	private _requestOverheadTokens(): number {
-		const system = getCurrentSystemMessage(this.agent.state.messages as Parameters<typeof getCurrentSystemMessage>[0]);
+		const system = getCurrentSystemMessage(
+			this.agent.state.messages as Parameters<typeof getCurrentSystemMessage>[0],
+		);
 		if (system) return estimateTokens(system as AgentMessage);
 		const tools = this.agent.state.tools.map((tool) => ({
 			name: tool.name,
@@ -2820,11 +2841,21 @@ export class AgentSession {
 		return Math.ceil((this.systemPrompt.length + JSON.stringify(tools).length) / 4);
 	}
 
-	/** The provider's prompt tokens over the characters/4 estimate, for the current model (at least 1). */
-	private _providerTokenScale(): number {
+	/**
+	 * The provider's prompt tokens over the characters/4 estimate, for the current model (at least 1):
+	 * the larger of the branch's own estimate and the ratio a context extension reported for the
+	 * request it actually sent. The branch estimate pairs each reply with the whole stored
+	 * conversation, so it reads low once an extension (the gateway's sliding window) trims requests.
+	 */
+	private _providerTokenScale(
+		pathEntries: SessionEntry[] = this.sessionManager.getBranch(),
+		overheadTokens: number = this._requestOverheadTokens(),
+	): number {
 		const model = this.model;
 		if (!model) return 1;
-		return providerTokenScale(this.sessionManager.getBranch(), model, this._requestOverheadTokens());
+		const branchScale = providerTokenScale(pathEntries, model, overheadTokens);
+		const reportedScale = this._extensionRunner?.getReportedProviderScale?.(model) ?? 1;
+		return normalizeProviderScale(Math.max(branchScale, reportedScale));
 	}
 
 	/**
@@ -2845,7 +2876,7 @@ export class AgentSession {
 		const pathEntries = this.sessionManager.getBranch();
 		const overheadTokens = this._requestOverheadTokens();
 		const fallback = prepareOverflowFallbackCompaction(pathEntries, model.contextWindow ?? 0, failedSummaryError, {
-			providerScale: providerTokenScale(pathEntries, model, overheadTokens),
+			providerScale: this._providerTokenScale(pathEntries, overheadTokens),
 			overheadTokens,
 			keepWindowShare: FALLBACK_KEEP_WINDOW_SHARE / 2 ** this._overflowFallbackAttempts,
 		});
@@ -2922,6 +2953,23 @@ export class AgentSession {
 						false,
 					);
 					if (fallbackResult.applied) return fallbackResult.continue;
+					// MindStone patch (overflow recovery): a recovery that can neither summarize nor cut says so.
+					const errorMessage = "Context overflow recovery found nothing to summarize or cut";
+					this._emit({
+						type: "compaction_end",
+						reason,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						errorMessage,
+					});
+					await this._emitSessionCompactFailed({
+						reason,
+						errorMessage,
+						aborted: false,
+						willRetry: false,
+						fromExtension: false,
+					});
 				}
 				return false;
 			}

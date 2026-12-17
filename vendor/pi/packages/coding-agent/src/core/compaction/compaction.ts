@@ -9,10 +9,10 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import {
 	contentText,
 	getCurrentSystemMessage,
+	isContextOverflow,
 	normalizeContext,
 	type RetryCallbacks,
 	type RetryPolicy,
-	isContextOverflow,
 	retryAssistantCall,
 	uuidv7,
 } from "@earendil-works/pi-ai";
@@ -922,7 +922,14 @@ export async function generateSummaryWithUsage(
 		previousSummary,
 		buildPrompt,
 		complete: (promptText) =>
-			completeSummarization(model, buildSummarizationContext(promptText), completionOptions, streamFn, retry, callbacks),
+			completeSummarization(
+				model,
+				buildSummarizationContext(promptText),
+				completionOptions,
+				streamFn,
+				retry,
+				callbacks,
+			),
 		label: "Summarization",
 		providerScale: providerCount?.providerScale,
 	});
@@ -1180,10 +1187,16 @@ function shortenToolCall(call: Record<string, unknown>, maxChars: number): Recor
 	if (name.length + json.length <= maxChars) return call;
 	const previewChars = Math.max(0, maxChars - name.length - SHORTENED_ARGUMENTS_NOTE.length - 32);
 	const preview = previewChars > 0 ? shortenFallbackText(json, previewChars) : "";
-	return { ...call, arguments: preview ? { note: SHORTENED_ARGUMENTS_NOTE, preview } : { note: SHORTENED_ARGUMENTS_NOTE } };
+	return {
+		...call,
+		arguments: preview ? { note: SHORTENED_ARGUMENTS_NOTE, preview } : { note: SHORTENED_ARGUMENTS_NOTE },
+	};
 }
 
-function fallbackReplacementForEntry(entry: ProjectedSessionEntry, maxChars: number): ContextEditableContent | undefined {
+function fallbackReplacementForEntry(
+	entry: ProjectedSessionEntry,
+	maxChars: number,
+): ContextEditableContent | undefined {
 	const projected = entry.messages[0] as { role?: string; content?: unknown } | undefined;
 	if (!projected?.role) return undefined;
 	if (projected.role === "user" || projected.role === "custom" || projected.role === "toolResult") {
@@ -1243,7 +1256,7 @@ function isEditableFallbackEntry(entry: ProjectedSessionEntry): boolean {
  * 4. leave out the oldest messages of the current turn, keeping its request in the summary.
  * The previous compaction summary is kept, shortened when it is long. The summary says what
  * was dropped or shortened. Undefined when nothing needs cutting, so the caller does not send
- * the same context again.
+ * the same context again; shortening an earlier fallback's own summary does not count as a cut.
  */
 export function prepareOverflowFallbackCompaction(
 	pathEntries: SessionEntry[],
@@ -1391,10 +1404,18 @@ export function prepareOverflowFallbackCompaction(
 		}
 	}
 
-	const droppedMessages = droppedEntries.flatMap((entry) => entry.messages.filter((message) => message.role !== "system"));
-	const previousSummaryShortened = Boolean(prevCompaction) && previousSummary.length < (prevCompaction?.summary.length ?? 0);
+	const droppedMessages = droppedEntries.flatMap((entry) =>
+		entry.messages.filter((message) => message.role !== "system"),
+	);
+	const previousSummaryShortened =
+		Boolean(prevCompaction) && previousSummary.length < (prevCompaction?.summary.length ?? 0);
+	// Shortening an earlier fallback's own summary again is not a cut: that summary only says what an
+	// earlier fallback dropped, so counting it would let a fallback that removes nothing be applied again
+	// on every retry.
+	const previousIsFallback = Boolean((prevCompaction?.details as { fallback?: unknown } | undefined)?.fallback);
+	const previousSummaryCut = previousSummaryShortened && !previousIsFallback;
 	// A fallback that cuts nothing would only send the same context again.
-	if (droppedMessages.length === 0 && edits.size === 0 && droppedCurrentTurnMessages === 0 && !previousSummaryShortened) {
+	if (droppedMessages.length === 0 && edits.size === 0 && droppedCurrentTurnMessages === 0 && !previousSummaryCut) {
 		return undefined;
 	}
 	const droppedRoles: Record<string, number> = {};
@@ -1434,7 +1455,7 @@ export function prepareOverflowFallbackCompaction(
 	const estimatedTokensAfter = Math.ceil((overheadTokens + keptTokens + summaryTokens) * scale);
 
 	const previousDetails =
-		prevCompaction && prevCompaction.details && typeof prevCompaction.details === "object"
+		prevCompaction?.details && typeof prevCompaction.details === "object"
 			? (prevCompaction.details as Partial<CompactionDetails>)
 			: undefined;
 	const details: OverflowFallbackDetails = {
@@ -1628,7 +1649,16 @@ async function generateTurnPrefixSummary(
 	providerCount?: ProviderCountOptions,
 ): Promise<{ text: string; usage: Usage }> {
 	const maxTokens = summaryMaxTokens(model, reserveTokens, 0.5); // Smaller budget for turn prefix
-	const completionOptions = createSummarizationOptions(model, maxTokens, apiKey, headers, env, signal, thinkingLevel, sessionId);
+	const completionOptions = createSummarizationOptions(
+		model,
+		maxTokens,
+		apiKey,
+		headers,
+		env,
+		signal,
+		thinkingLevel,
+		sessionId,
+	);
 	const llmMessages = convertToLlm(messages);
 	const buildPrompt = (conversationText: string, prior: string | undefined): string => {
 		if (!prior) {
@@ -1645,7 +1675,14 @@ async function generateTurnPrefixSummary(
 		previousSummary: undefined,
 		buildPrompt,
 		complete: (promptText) =>
-			completeSummarization(model, buildSummarizationContext(promptText), completionOptions, streamFn, retry, callbacks),
+			completeSummarization(
+				model,
+				buildSummarizationContext(promptText),
+				completionOptions,
+				streamFn,
+				retry,
+				callbacks,
+			),
 		label: "Turn prefix summarization",
 		providerScale: providerCount?.providerScale,
 	});

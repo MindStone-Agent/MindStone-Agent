@@ -360,6 +360,8 @@ export class ExtensionRunner {
 	private modelRegistry: ModelRegistry;
 	private errorListeners: Set<ExtensionErrorListener> = new Set();
 	private getModel: () => Model<any> | undefined = () => undefined;
+	// MindStone patch (overflow recovery): the provider scale a context handler reported, and for which model.
+	private reportedProviderScale: { scale: number; modelKey: string } | undefined = undefined;
 	private getScopedModels: () => readonly ScopedModel[] = () => [];
 	private isIdleFn: () => boolean = () => true;
 	private isProjectTrustedFn: () => boolean = () => true;
@@ -1190,6 +1192,14 @@ export class ExtensionRunner {
 	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
 		const ctx = this.createContext();
 		let currentMessages = structuredClone(messages);
+		// MindStone patch (overflow recovery): keep the provider scale this request's handlers report.
+		let reportedScale: number | undefined;
+		const noteScale = (result: ContextEventResult | undefined): void => {
+			const scale = result?.providerScale;
+			if (typeof scale === "number" && Number.isFinite(scale) && scale > 0) {
+				reportedScale = Math.max(reportedScale ?? 0, scale);
+			}
+		};
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context")) {
 			for (const handler of handlers) {
@@ -1198,6 +1208,7 @@ export class ExtensionRunner {
 					const visibleSnapshot = visibleMessages.slice();
 					const event: ContextEvent = { type: "context", messages: visibleMessages };
 					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
+					noteScale(handlerResult);
 
 					// Handlers may return a new list or edit event.messages in place.
 					const returned =
@@ -1224,6 +1235,7 @@ export class ExtensionRunner {
 					const hadLeadingSystemMessage = currentMessages[0]?.role === "system";
 					const event: ContextWithSystemEvent = { type: "context_with_system", messages: currentMessages };
 					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
+					noteScale(handlerResult);
 					currentMessages = handlerResult?.messages ?? currentMessages;
 					// Providers read the prompt and initial tools from the leading system message.
 					// Losing it is never intended; report it but honor the handler's output.
@@ -1247,8 +1259,23 @@ export class ExtensionRunner {
 			}
 		}
 
+		const model = this.getModel();
+		this.reportedProviderScale =
+			reportedScale !== undefined && model
+				? { scale: reportedScale, modelKey: `${model.provider}/${model.id}` }
+				: undefined;
 		return currentMessages;
 	}
+
+	/**
+	 * The provider scale the context handlers reported for the last request, when it was for this
+	 * model (a ratio learned on one model's tokenizer is not reused after a switch).
+	 */
+	getReportedProviderScale(model: { provider: string; id: string }): number | undefined {
+		const reported = this.reportedProviderScale;
+		return reported && reported.modelKey === `${model.provider}/${model.id}` ? reported.scale : undefined;
+	}
+	// End MindStone patch (overflow recovery).
 
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
 		const ctx = this.createContext();
