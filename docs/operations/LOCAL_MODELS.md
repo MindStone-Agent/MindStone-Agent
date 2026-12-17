@@ -136,7 +136,9 @@ The checks above predict where a provider sends; the outbound guard checks every
 sends as it leaves, wherever its client took the address from: `fetch` and its redirects, a WebSocket's handshake
 and messages, `http`/`https` requests (with the proxy an agent names, and a request through a forward proxy), and
 `http2`. A request whose URL, headers (an `Authorization: Basic` token decoded) or body (up to 64 MiB) holds a
-stored value, as is, percent-encoded, form-encoded, JSON-escaped or base64 (alone or as `value:`), goes only to that
+stored value, as is, percent-encoded (`encodeURIComponent`), form-encoded (as `URLSearchParams` writes it, and as
+`encodeURIComponent` with `+` for a space), JSON-escaped or base64 (alone or as `value:`, and base64url); the URL is
+also matched decoded (those are the encodings the gateway's and Pi's own clients use): such a request goes only to that
 secret's address (a hosted key: Pi's built-in addresses for its provider; a connector's token: its pinned service);
 through a proxy, the proxy must be that address too. Anything else is refused before it connects, and the gateway
 logs the secret's name and the address, never the value. A request it can't check (a larger body, a body of a kind
@@ -148,7 +150,8 @@ settings that use it: its owner's provider values, all of them, since the gatewa
 values is that file's (refused at the Test, in a chat turn and in `/admin/models`, naming the secret and the owner),
 and a connector, MCP server or web search key that reads the file can't read it. Every other
 provider, connector and tool keeps sending, and the guard keeps matching every value it can read. A value the
-gateway read before its file became unreadable stays matched for the life of the process, in memory only. A
+gateway read before stays matched by the outbound guard for the life of the process, in memory only, whatever its
+file is called since (renamed, re-linked or removed), with where it could go when it was last read. A
 secrets folder that can't be listed works the same way: the values read before (and each secret the owner records
 name, where the folder can still be searched) stay matched, and nothing else is held back. The doctor fails each
 by name: `secrets.unreadable.<name>` for a secret (with its owner) and `secrets.folder` for the folder. A stored
@@ -160,8 +163,11 @@ What it doesn't see: a child process (an MCP server run over stdio, a shell tool
 starts, by its command and arguments, not watched at the network; a raw `net`/`tls` socket opened outside these
 clients; messages on a WebSocket made with the `ws` library after its handshake; the `undici` package's own
 request functions given a dispatcher of their own; a value derived from a secret rather than the secret (a request
-signature, as Bedrock's AWS signing makes); a stored value shorter than 8 characters; and where a host name
-resolves (DNS). A global dispatcher set after the guard is guarded the next time `fetch` or a WebSocket goes
+signature, as Bedrock's AWS signing makes); a stored value shorter than 8 characters; where a host name
+resolves (DNS); an encoding the gateway's and Pi's clients don't use (a value encoded twice, a compressed body, a
+value enciphered by the sender); and, used by no gateway or Pi code today, a method called on the global dispatcher
+itself, undici's `query` dispatch option, HTTP/2 trailers, and a `createConnection` given to a request or set on an
+agent instance. A global dispatcher set after the guard is guarded the next time `fetch` or a WebSocket goes
 through it. Whoever can write the gateway host's files (its config, `models.json`, `auth.json`, the records) can
 change where things are sent.
 
