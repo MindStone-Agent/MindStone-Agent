@@ -26,7 +26,10 @@
  * What it doesn't see: a child process (it is bound at spawn: its command and arguments); a raw socket opened with
  * `net`/`tls` outside these clients; frames on a `ws` WebSocket after its handshake; a global dispatcher installed
  * after this guard (only Pi's own entry points install one, not the gateway); a value derived from a secret rather
- * than the secret (a request signature); a stored value shorter than 8 characters; and, used by no gateway or Pi code
+ * than the secret (a request signature); a stored value shorter than 8 characters (and, inside a longer base64 text,
+ * one shorter than 12); an encoding the gateway's and Pi's clients don't use (a value encoded twice, a body encoded
+ * with `+` for a space by code other than ours, a compressed body, a value enciphered by the sender, a FormData string
+ * part whose line breaks are rewritten); and, used by no gateway or Pi code
  * today, a method called on the global dispatcher itself, undici's `query` dispatch option, HTTP/2 trailers, and a
  * `createConnection` given to a request or set on an agent instance.
  */
@@ -173,15 +176,24 @@ function base64(text: string): string {
 }
 
 /**
- * The forms a value travels in, one for each encoder the gateway and Pi use: as is (raw headers, FormData parts),
- * percent-encoded (encodeURIComponent), form-encoded as URLSearchParams writes it (application/x-www-form-urlencoded,
- * which also encodes `~ ! ' ( )` and writes a space as `+`), JSON-escaped (JSON.stringify), and base64 (alone, as
- * `value:`) and base64url.
+ * The forms a value travels in, one for each encoder the gateway and Pi use: as is (raw headers, FormData file
+ * parts), percent-encoded (encodeURIComponent), form-encoded as URLSearchParams writes it (application/x-www-form-urlencoded,
+ * which also encodes `~ ! ' ( )` and writes a space as `+`), as the AWS SDK's query protocol writes it (encodeURIComponent
+ * with `! ' ( ) *` also encoded), JSON-escaped (JSON.stringify), and base64 (alone, as `value:`, base64url, and inside a
+ * longer base64 or base64url text at each of the three byte alignments, as the Gmail reply's whole message is sent).
  */
 export function egressNeedles(value: string): string[] {
   const encoded = encodeURIComponent(value);
   const forms = new Set([value, encoded, JSON.stringify(value).slice(1, -1), base64(value), base64(`${value}:`), base64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")]);
   forms.add(new URLSearchParams([["k", value]]).toString().slice(2));
+  forms.add(encoded.replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`));
+  // Inside a longer base64 text (a Gmail reply's raw MIME is base64url): the characters the value alone determines, at
+  // each of the three byte alignments, as gateway-credentials.ts's base64Forms does for the gateway's own credentials.
+  for (let shift = 0; shift < 3; shift += 1) {
+    const whole = Buffer.from("\0".repeat(shift) + value, "utf-8").toString("base64");
+    const core = whole.slice(Math.ceil((shift * 4) / 3), whole.length - 4);
+    if (core.length >= 12) forms.add(core).add(core.replace(/\+/g, "-").replace(/\//g, "_"));
+  }
   return [...forms].filter((form) => form.length >= EGRESS_MIN_VALUE_LENGTH);
 }
 
