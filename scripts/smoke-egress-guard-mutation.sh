@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Mutation check for smoke:egress-guard: each mutant below removes one branch of the outbound guard, and the smoke
+# must fail on it with the named check. A mutant that doesn't build is an error here, never a kill; so is a smoke
+# that is stopped or doesn't reach its end. Run it alone: it rewrites the guard's source for a moment and puts it back
+# (checked by checksum) when it ends, however it ends.
+#   GD   the global dispatcher (fetch, WebSocket handshakes) isn't guarded
+#   GF   fetch no longer guards a global dispatcher set after the guard
+#   GW   a WebSocket no longer guards a global dispatcher set after the guard
+#   GU   Pi's undici isn't loaded at install (it replaces Node's dispatcher when Pi loads it)
+#   GO   a fetch given its own dispatcher isn't checked
+#   HE   an http(s) request isn't checked when it ends
+#   HF   flushHeaders sends without a check
+#   HW   a body over the bound isn't refused as it is written
+#   HT   an http(s) request's address isn't taken where its agent queues it
+#   HA   an http(s) request isn't checked before it connects (a CONNECT reaches the proxy)
+#   HD   a request with no agent (the ws library) doesn't get its address from its arguments
+#   HP   an agent's proxy isn't taken
+#   HX   the address connected to isn't taken as the proxy of a whole-URL path
+#   H2   an HTTP/2 request's headers aren't checked
+#   HB   an HTTP/2 request's body isn't checked
+#   HM   http2's connect taken as an ES module import isn't guarded
+#   WS   a WebSocket message isn't checked
+#   WK   a WebSocket message of a kind the guard can't read is sent
+#   MU   the URL isn't matched
+#   MD   the decoded URL isn't matched
+#   MB   Authorization: Basic isn't decoded
+#   NR   the value as is isn't matched
+#   NP   its percent-encoded form isn't matched
+#   NF   its form-encoded form isn't matched
+#   NJ   its JSON-escaped form isn't matched
+#   N6   its base64 isn't matched
+#   NC   the base64 of `value:` isn't matched
+#   NU   its base64url isn't matched
+#   PX   a proxy that isn't allowed is let through
+#   FI   stored secrets that can't be read are taken as none
+#   FB   a body over the bound, given whole, is checked as far as it goes
+#   FS   a streamed body is read on past the bound
+#   FA   an address that doesn't parse is sent
+#   FK   a body of a kind the guard can't read is sent
+#   AN   a secret with no owner may go to loopback
+#   AD   a hosted key's built-in addresses are another provider's
+#   AS   a domain suffix matches without its dot (a lookalike domain)
+#   AR   a refusal isn't recorded for /admin/models
+# MUTANT_ONLY="GD HE" runs just those (exact ids); SKIP_UNMUTATED=1 skips the unmutated run.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-egress-guard-mutation.XXXXXX")"
+GUARD="packages/mindstone-gateway/src/egress-guard.ts"
+FILES=("${GUARD}")
+for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
+checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
+BEFORE="$(checksums)"
+BUILT="packages/mindstone-gateway/dist/egress-guard.js"
+build() { npx tsc -b packages/mindstone-gateway; }
+restore() {
+  for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
+  if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
+}
+cleanup() {
+  restore
+  build >/dev/null
+  if [[ -n "${CLEAN_BUILT:-}" && "$(shasum -a 256 "${BUILT}")" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built guard differs from the clean build after the run" >&2; exit 1; fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM ALRM
+
+# Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
+mutate() {
+  FILE="$1" OLD="$2" NEW="$3" python3 - <<'PY'
+import os, sys
+path, old, new = os.environ["FILE"], os.environ["OLD"], os.environ["NEW"]
+text = open(path).read()
+count = text.count(old)
+if count != 1:
+    sys.exit(f"mutation anchor found {count} times in {path}: {old!r}")
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
+echo "== Outbound guard mutation check =="
+build >/dev/null
+CLEAN_BUILT="$(shasum -a 256 "${BUILT}")"
+if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+  echo "-- unmutated: the smoke passes"
+  SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+fi
+
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NF NJ N6 NC NU PX FI FB FS FA FK AN AD AS AR"
+SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
+for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
+TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
+selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
+killed=0
+run_mutant() {
+  local id="$1" expected="$2"
+  if ! selected "${id}"; then restore; return 0; fi
+  build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
+  node --check "${BUILT}" || { echo "ERROR ${id}: the built guard does not parse" >&2; exit 1; }
+  [[ "$(shasum -a 256 "${BUILT}")" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built guard" >&2; exit 1; }
+  local out status=0
+  out="$(SKIP_BUILD=1 perl -e 'alarm shift; exec @ARGV' 240 ./scripts/smoke-egress-guard.sh 2>&1)" || status=$?
+  if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
+  # The smoke prints EGRESS_DONE when it ran to its end; anything else (stopped, timed out, crashed) is no kill.
+  if ! grep -q "^EGRESS_DONE count=[0-9]* failures=[1-9][0-9]*$" <<<"${out}"; then echo "ERROR ${id}: the smoke did not run to its end (status ${status}): not a kill" >&2; tail -5 <<<"${out}" >&2; exit 1; fi
+  if ! grep -Eq "${expected}" <<<"${out}"; then
+    echo "SURVIVED ${id}: the smoke failed, but not with the expected check /${expected}/" >&2
+    grep -E "^FAIL" <<<"${out}" | head -20 >&2
+    exit 1
+  fi
+  echo "killed ${id}: $(grep -Em1 "${expected}" <<<"${out}" | cut -c1-200)"
+  killed=$((killed + 1))
+  restore
+}
+
+mutate "${GUARD}" '    if (current && !(current as { [GUARDED]?: boolean })[GUARDED]) holder[symbol] = guardDispatcher(current, undefined);' '    if (current && String(symbol) === "-") holder[symbol] = guardDispatcher(current, undefined);'
+run_mutant GD "^FAIL\[fetch: Bearer \(as is\)\] to another address"
+mutate "${GUARD}" '    guardGlobalDispatchers();
+    if (init?.dispatcher' '    if (init?.dispatcher'
+run_mutant GF "^FAIL\[later dispatcher: fetch\]"
+mutate "${GUARD}" '        guardGlobalDispatchers();
+        return Reflect.construct' '        return Reflect.construct'
+run_mutant GW "^FAIL\[later dispatcher: WebSocket\]"
+mutate "${GUARD}" '"vendor/pi/packages/coding-agent/package.json"))("undici");' '"vendor/pi/packages/coding-agent/package.json")).resolve("undici");'
+run_mutant GU "^FAIL\[later dispatcher: Node's fetch kept from before\]"
+mutate "${GUARD}" '    if (init?.dispatcher && !(init.dispatcher as { [GUARDED]?: boolean })[GUARDED]) {' '    if (init?.dispatcher && !(init.dispatcher as { [GUARDED]?: boolean })[GUARDED] && String(init.dispatcher) === "-") {'
+run_mutant GO "^FAIL\[fetch: its own dispatcher\]"
+mutate "${GUARD}" '    const refusal = requestRefusal(this, body);' '    const refusal = requestRefusal(this, body) && undefined;'
+run_mutant HE "^FAIL\[http.request: chunked body\] to another address"
+mutate "${GUARD}" '    const refusal = requestRefusal(this, undefined);' '    const refusal = requestRefusal(this, undefined) && undefined;'
+run_mutant HF "^FAIL\[http.request: flushHeaders\] to another address"
+mutate "${GUARD}" '    if (held.size > EGRESS_MAX_BODY_BYTES) {' '    if (held.size > EGRESS_MAX_BODY_BYTES * 4) {'
+run_mutant HW "^FAIL\[fail closed: http body as written\]"
+mutate "${GUARD}" '      request[TARGET] = { url: new URL(`${protocol}//${host}:${String(options.port ?? "")}`), ...(proxy ? { proxy } : {}) };' '      request[TARGET] = { url: new URL(`${protocol}//${host}:1`), ...(proxy ? { proxy } : {}) };'
+run_mutant HT "^FAIL\[http.request: chunked body\] to its own address"
+mutate "${GUARD}" '    const early = requestRefusal(request, undefined);' '    const early = requestRefusal(request, undefined) && undefined;'
+run_mutant HA "^FAIL\[https.request: through an HTTPS proxy agent\] the proxy was connected to"
+mutate "${GUARD}" '        pendingTarget = directTarget(args, defaultProtocol);' '        pendingTarget = directTarget(args, defaultProtocol) && undefined;'
+run_mutant HD "^FAIL\[ws library: the handshake\] to its own address"
+mutate "${GUARD}" '  if (!agent || agent === http.globalAgent || agent === https.globalAgent) return undefined;' '  if (agent || agent === http.globalAgent || agent === https.globalAgent) return undefined;'
+run_mutant HP "^FAIL\[http.request: through a proxy agent\] to another address"
+mutate "${GUARD}" '    const proxy = target.proxy ?? (absolute && requestOrigin(url) !== requestOrigin(target.url) ? target.url : undefined);' '    const proxy = target.proxy;'
+run_mutant HX "^FAIL\[http.request: an unbound forward proxy\]"
+mutate "${GUARD}" '      const refusal = egressRefusal({ url, headers: pairs, via: "http2" });' '      const refusal = egressRefusal({ url, headers: pairs, via: "http2" }) && undefined;'
+run_mutant H2 "^FAIL\[http2: header, the stream ended later\] to another address"
+mutate "${GUARD}" '        const bodyRefusal = egressRefusal({ url, headers: pairs, body, via: "http2" });' '        const bodyRefusal = egressRefusal({ url, headers: pairs, body, via: "http2" }) && undefined;'
+run_mutant HB "^FAIL\[http2: body\] to another address"
+mutate "${GUARD}" '  syncBuiltinESMExports();
+}' '  void syncBuiltinESMExports;
+}'
+run_mutant HM "^FAIL\[http2: an ES module import\]"
+mutate "${GUARD}" '    const refusal = egressRefusal({ url, headers: [], body, via: "websocket" });' '    const refusal = egressRefusal({ url, headers: [], body, via: "websocket" }) && undefined;'
+run_mutant WS "^FAIL\[WebSocket: a message\] to another address"
+mutate "${GUARD}" '    else throw new EgressRefusedError(refusedFailClosed("a WebSocket message of a kind the gateway can'"'"'t check"));' '    else return originalSend.call(this, data);'
+run_mutant WK "^FAIL\[fail closed: WebSocket message kind\]"
+mutate "${GUARD}" '  if (entry.needles.some((needle) => urlText.includes(needle)) || urlDecoded.includes(entry.value)) return true;' '  if (urlText === "-") return true;'
+run_mutant MU "^FAIL\[fetch: base64 of value: in the query\] to another address"
+mutate "${GUARD}" ' || urlDecoded.includes(entry.value)) return true;' ') return true;'
+run_mutant MD "^FAIL\[fetch: in the URL path\] to another address"
+mutate "${GUARD}" '    if (basic && Buffer.from(basic[1]!, "base64").toString("utf-8").includes(entry.value)) return true;' '    if (basic && basic.length < 0) return true;'
+run_mutant MB "^FAIL\[fetch: Basic user:value\] to another address"
+mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
+run_mutant NR "^FAIL\[fetch: as is in the body\] to another address"
+mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([value, value, '
+run_mutant NP "^FAIL\[fetch: percent-encoded in a header\] to another address"
+mutate "${GUARD}" 'encoded.replace(/%20/g, "+"), JSON' 'value, JSON'
+run_mutant NF "^FAIL\[fetch: form-encoded in the body\] to another address"
+mutate "${GUARD}" 'JSON.stringify(value).slice(1, -1), base64' 'value, base64'
+run_mutant NJ "^FAIL\[fetch: JSON-escaped in the body\] to another address"
+mutate "${GUARD}" ', base64(value), base64(`' ', value, base64(`'
+run_mutant N6 "^FAIL\[fetch: base64 in the body\] to another address"
+mutate "${GUARD}" 'base64(`${value}:`), ' 'value, '
+run_mutant NC "^FAIL\[fetch: base64 of value: in the query\] to another address"
+mutate "${GUARD}" ', base64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")])' ', value])'
+run_mutant NU "^FAIL\[fetch: base64url in the body\] to another address"
+mutate "${GUARD}" '    const proxyAllowed = request.proxy === undefined || (' '    const proxyAllowed = request.proxy !== null || ('
+run_mutant PX "^FAIL\[http.request: through a proxy agent\] to another address"
+mutate "${GUARD}" '  if (index.error) return { error: index.error };' '  if (index.error && dataDir === "-") return { error: index.error };'
+run_mutant FI "^FAIL\[fail closed: unreadable\]"
+mutate "${GUARD}" '  if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES) return' '  if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES * 4) return'
+run_mutant FB "^FAIL\[fail closed: dispatched body\]"
+mutate "${GUARD}" '        if (size > EGRESS_MAX_BODY_BYTES) return failHandler' '        if (size < 0) return failHandler'
+run_mutant FS "^FAIL\[fail closed: endless body\]"
+mutate "${GUARD}" '      return failHandler(handler, refusedFailClosed("a request whose address doesn'"'"'t parse can'"'"'t be checked for stored secrets"));' '      return target.dispatch(options, handler);'
+run_mutant FA "^FAIL\[fail closed: address\]"
+mutate "${GUARD}" '    if (typeof iterable[Symbol.asyncIterator] !== "function") return failHandler(handler, refusedFailClosed("a request body of a kind the gateway can'"'"'t check"));' '    if (typeof iterable[Symbol.asyncIterator] !== "function") return target.dispatch(options, handler);'
+run_mutant FK "^FAIL\[fail closed: body kind\]"
+mutate "${GUARD}" '  if (!owner) return [];' '  if (!owner) return [{ loopback: true }];'
+run_mutant AN "^FAIL\[no owner\]"
+mutate "${GUARD}" 'catalogOrigins(address.slice("default:".length))' 'catalogOrigins("anthropic")'
+run_mutant AD "^FAIL\[default address\]"
+mutate "${GUARD}" 'host.endsWith(`.${rule.hostSuffix}`)' 'host.endsWith(rule.hostSuffix)'
+run_mutant AS "^FAIL\[connector\] Discord's token is allowed at a lookalike domain"
+mutate "${GUARD}" '    for (const each of entry.owners) sinkRefusals.set(secretOwnerText(each), message);' '    for (const each of entry.owners.filter(() => false)) sinkRefusals.set(secretOwnerText(each), message);'
+run_mutant AR "^FAIL\[shown\]"
+
+[[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
+echo "== Outbound guard mutation check passed: ${killed} of ${TOTAL} mutants killed =="

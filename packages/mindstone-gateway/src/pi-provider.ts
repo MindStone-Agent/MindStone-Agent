@@ -10,6 +10,7 @@ import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck 
 import { recordPiModelCall } from "./usage-ledger.js";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { sinkRefusalFor } from "./egress-guard.js";
 
 type PiModel = {
   id: string;
@@ -358,7 +359,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const refused = refusedKeySourceProviders(this.#agentDir);
     return providers.map((provider) => {
       const ownerRefusal = refused.has(provider) ? crossOwnerSecretRefusal(this.#agentDir, provider) : undefined;
-      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : undefined;
+      // A refusal at the network (the outbound guard) shows here too, so the list agrees with what is sent.
+      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : sinkRefusalFor(`provider:${provider}`);
       return {
         id: provider,
         name: registry.getProviderDisplayName(provider),

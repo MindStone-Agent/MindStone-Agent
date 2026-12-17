@@ -229,7 +229,7 @@ export function findStoredCredentialCopies(agentDirs: string[], carriesGatewayCr
 }
 
 /** A literal provider key, header or stored env value, with where it is. Carries the value: used only in memory, never shown. */
-export type LiteralProviderValue = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field" | "modelId"> & { text: string };
+export type LiteralProviderValue = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field" | "modelId"> & { text: string; signIn?: true };
 
 /**
  * Every literal (no variable, no command) provider key and header value in these Pi agent directories'
@@ -278,6 +278,17 @@ export function literalProviderValues(agentDirs: string[], options: { providerId
             unreadable.push({ dir, file: "auth.json" });
           }
         }
+      }
+    }
+    // A sign-in (OAuth) entry's tokens are sent as the provider's key too, to an address the sign-in itself can carry
+    // (Radius's gateway, GitHub Copilot's enterprise domain); Pi's key resolver never sees them.
+    for (const [providerId, raw] of Object.entries(auth ?? {})) {
+      if (options.providerId !== undefined && providerId !== options.providerId) continue;
+      const credential = asRecord(raw);
+      if (credential?.type !== "oauth") continue;
+      for (const field of ["access", "refresh"] as const) {
+        const value = credential[field];
+        if (typeof value === "string" && value.trim()) values.push({ dir, file: "auth.json", providerId, field: `sign-in ${field} token`, text: value.trim(), signIn: true });
       }
     }
   }

@@ -14,8 +14,8 @@
  * Neither ever puts a value in what it returns: only secret names.
  */
 
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ENTERPRISE_KINDS, sanitizeServiceAccountKey } from "../provider/enterprise.js";
 import { credentialCandidates, literalProviderValues, type LiteralProviderValue } from "../provider/key-sources.js";
@@ -241,6 +241,11 @@ export function providerSendAddresses(agentDir: string, providerId: string): str
   for (const model of Array.isArray(provider?.models) ? provider!.models : []) {
     addresses.add(requestAddress(providerId, model?.api ?? providerApi, model?.baseUrl ?? provider?.baseUrl, env, apiKey, model?.id));
   }
+  // Pi's Bedrock API sends through a proxy named in the provider's own env (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, read
+  // before the gateway's environment), which reads the whole request for an http endpoint: no secret is bound to one.
+  const usesBedrock = providerApi === "bedrock-converse-stream" || (Array.isArray(provider?.models) && provider!.models.some((model) => model?.api === "bedrock-converse-stream"));
+  const proxyInEnv = ["http_proxy", "https_proxy", "all_proxy"].some((name) => [name, name.toUpperCase()].some((key) => typeof env?.[key] === "string" && String(env[key]).trim()));
+  if (usesBedrock && proxyInEnv) addresses.add(normalizeSecretAddress(`proxy:${providerId}`));
   if (Object.values(ENTERPRISE_KINDS).some((info) => info.providerId === providerId) && typeof provider?.baseUrl === "string" && provider.baseUrl.trim()) {
     const azure = providerId === "enterprise-azure" && typeof env?.AZURE_OPENAI_BASE_URL === "string" ? env.AZURE_OPENAI_BASE_URL : undefined;
     if (!provider.baseUrl.includes("{")) addresses.add(normalizeSecretAddress(azure ?? provider.baseUrl));
@@ -262,7 +267,7 @@ export function secretOwnerRecordsPath(dataDir: string): string {
 }
 
 /** What is recorded for a stored secret: its owner, and the address it was entered for once it is bound to one. */
-export type SecretRecord = { owner?: SecretOwner; address?: string; boundBy?: "registration" | "upgrade"; adopted?: boolean };
+export type SecretRecord = { owner?: SecretOwner; address?: string; boundAt?: string; boundBy?: "registration" | "upgrade"; adopted?: boolean };
 
 type RawRecord = { owner?: string; storedAt?: string; address?: string; boundAt?: string; boundBy?: string; adoptedAt?: string };
 
@@ -310,7 +315,7 @@ export function readSecretRecords(dataDir: string): { records: Map<string, Secre
   if ("error" in raw && typeof raw.error === "string") return { records, error: raw.error };
   for (const [name, entry] of Object.entries(raw as Record<string, RawRecord>)) {
     const owner = entry.owner === undefined ? undefined : parseSecretOwner(entry.owner);
-    records.set(name, { ...(owner ? { owner } : {}), ...(entry.address ? { address: entry.address } : {}), ...(entry.boundBy ? { boundBy: entry.boundBy as "registration" | "upgrade" } : {}), ...(entry.adoptedAt ? { adopted: true } : {}) });
+    records.set(name, { ...(owner ? { owner } : {}), ...(entry.address ? { address: entry.address } : {}), ...(typeof entry.boundAt === "string" ? { boundAt: entry.boundAt } : {}), ...(entry.boundBy ? { boundBy: entry.boundBy as "registration" | "upgrade" } : {}), ...(entry.adoptedAt ? { adopted: true } : {}) });
   }
   return { records };
 }
@@ -393,22 +398,31 @@ export function bindSecretAddress(dataDir: string, name: string, address: string
   writeSecretRecords(dataDir, (owners) => {
     const current = owners[name] ?? {};
     if (current.address && current.address !== normalized) throw new Error(`the stored secret ${name} is bound to another address`);
-    if (current.address === normalized) return;
+    // Every registration that binds a secret, or relies on its binding, stamps it afresh (a generation): a
+    // registration that doesn't complete takes back only a binding still carrying its own stamp (unbindSecretAddress).
+    const boundAt = `${new Date().toISOString()}#${randomUUID().slice(0, 8)}`;
+    if (current.address === normalized) {
+      owners[name] = { ...current, boundAt };
+      return;
+    }
     const derived = secretOwnerFromName(name);
-    owners[name] = { ...current, ...(current.owner || !derived ? {} : { owner: secretOwnerText(derived) }), address: normalized, boundAt: new Date().toISOString(), boundBy: by };
+    owners[name] = { ...current, ...(current.owner || !derived ? {} : { owner: secretOwnerText(derived) }), address: normalized, boundAt, boundBy: by };
   });
 }
 
 /**
  * Undo a registration's binding of `name` to `address` (a registration that bound it and then didn't complete): the
- * address is removed only while the record still says this registration bound it there. The caller holds the admin
+ * address is removed only while the record still carries the stamp this registration set (`boundAt`), so a binding
+ * another registration has relied on since stays. The caller holds the admin
  * write lock. Throws SecretRecordsUnreadableError when the records can't be read.
  */
-export function unbindSecretAddress(dataDir: string, name: string, address: string): void {
+export function unbindSecretAddress(dataDir: string, name: string, address: string, boundAt: string): void {
   const normalized = normalizeSecretAddress(address);
   writeSecretRecords(dataDir, (owners) => {
     const current = owners[name];
     if (!current || current.address !== normalized || current.boundBy !== "registration") return;
+    // Another registration has relied on this binding since (it stamped it afresh): it stays.
+    if (current.boundAt !== boundAt) return;
     const { address: _address, boundAt: _boundAt, boundBy: _boundBy, ...rest } = current;
     owners[name] = rest;
   });
@@ -478,9 +492,12 @@ export function bindStoredSecretsAtUpgrade(options: {
   // or a <name>.secret stored without an owner) is given to the connector whose settings name it now: adopted, once.
   for (const connector of options.connectors ?? []) {
     for (const file of connector.files) {
-      for (const name of storedSecretNamesOfFile(options.dataDir, file)) {
+      const names = storedSecretNamesOfFile(options.dataDir, file);
+      // A file one of whose names has an owner is that owner's: none of its other names is adopted.
+      const ownedElsewhere = names.some((name) => storedSecretOwner(options.dataDir, name, ownersOf(read.records)) !== undefined);
+      for (const name of names) {
         const owner = storedSecretOwner(options.dataDir, name, ownersOf(read.records));
-        if (owner === undefined && !bound.some((entry) => entry.name === name)) {
+        if (owner === undefined && !ownedElsewhere && !bound.some((entry) => entry.name === name)) {
           const address = connector.address === undefined ? undefined : normalizeSecretAddress(connector.address);
           const now = new Date().toISOString();
           writeSecretRecords(options.dataDir, (owners) => {
@@ -586,8 +603,24 @@ export function storedSecretNamesOfFile(dataDir: string, path: string): string[]
   let entries: string[];
   try {
     entries = readdirSync(dir);
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    // The folder can't be listed: a path that resolves inside it is still that secret, never "not a stored secret".
+    const real = (() => {
+      try {
+        return realpathSync(path);
+      } catch {
+        return resolve(path);
+      }
+    })();
+    const folder = (() => {
+      try {
+        return realpathSync(dir);
+      } catch {
+        return resolve(dir);
+      }
+    })();
+    return dirname(real) === folder ? [basename(real)] : [];
   }
   const names: string[] = [];
   for (const name of entries) {
@@ -822,7 +855,7 @@ export function findCrossOwnerSecretCopies(
       if (!NOT_A_COPY.has(text)) unchecked.push(where);
       continue;
     }
-    const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? [], { address: providerSendAddresses(where.dir, where.providerId) });
+    const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? [], { address: where.signIn ? normalizeSecretAddress(`sign-in:${where.providerId}`) : providerSendAddresses(where.dir, where.providerId) });
     if (!copy) continue;
     if ("error" in copy) {
       unchecked.push(where);

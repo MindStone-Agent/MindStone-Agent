@@ -10,6 +10,7 @@ import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText,
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { sinkRefusalFor } from "./egress-guard.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -1459,7 +1460,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     const refused = refusedKeySourceProviders(this.#agentDir);
     return providers.map((provider) => {
       const ownerRefusal = refused.has(provider) ? crossOwnerSecretRefusal(this.#agentDir, provider) : undefined;
-      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : undefined;
+      // A refusal at the network (the outbound guard) shows here too, so the list agrees with what is sent.
+      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : sinkRefusalFor(`provider:${provider}`);
       return {
         id: provider,
         name: registry.getProviderDisplayName(provider),

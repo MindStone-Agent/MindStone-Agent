@@ -62,6 +62,8 @@
     "smoke:local-provider-keys-mutation": "./scripts/smoke-local-provider-keys-mutation.sh",
     "smoke:stored-secret-owner": "./scripts/smoke-stored-secret-owner.sh",
     "smoke:stored-secret-owner-mutation": "./scripts/smoke-stored-secret-owner-mutation.sh",
+    "smoke:egress-guard": "./scripts/smoke-egress-guard.sh",
+    "smoke:egress-guard-mutation": "./scripts/smoke-egress-guard-mutation.sh",
     "check:local-provider-key-fix-docs": "node scripts/check-local-provider-key-fix-docs.mjs --selftest",
     "smoke:ollama-cloud-vision": "./scripts/smoke-ollama-cloud-vision.sh",
     "smoke:ollama-cloud-vision-mutation": "./scripts/smoke-ollama-cloud-vision-mutation.sh",

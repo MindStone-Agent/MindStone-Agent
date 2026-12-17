@@ -49,6 +49,7 @@ import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
+import { installEgressGuard } from "./egress-guard.js";
 import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
 import { keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
@@ -7725,7 +7726,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     // The stored secret is bound to this address before anything is sent, the model listing included.
-    const preBound = parsed.secret ? await bindBeforeSending(paths.dataDir, [parsed.secret], { kind: "provider", id: preset.providerId }, parsed.baseUrl) : { bound: [] as string[] };
+    const preBound = parsed.secret ? await bindBeforeSending(paths.dataDir, [parsed.secret], { kind: "provider", id: preset.providerId }, parsed.baseUrl) : { bound: [] as Array<{ name: string; boundAt: string }> };
     if ("refusal" in preBound) {
       refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: false });
       return;
@@ -8932,27 +8933,29 @@ const TEAMS_TEST_WINDOW_MS = 60_000;
  * the second is refused before it sends anything. Gives the refusal and the secret it names, or the names this call
  * bound, which unbindRegistration takes back when the registration doesn't complete.
  */
-async function bindBeforeSending(dataDir: string, names: readonly string[], user: SecretOwner, address: string): Promise<{ refusal: string; name: string } | { bound: string[] }> {
+async function bindBeforeSending(dataDir: string, names: readonly string[], user: SecretOwner, address: string): Promise<{ refusal: string; name: string } | { bound: Array<{ name: string; boundAt: string }> }> {
   return withAdminWriteLock(() => {
     const before = readSecretRecords(dataDir).records;
-    const bound: string[] = [];
+    const bound: Array<{ name: string; boundAt: string }> = [];
     for (const name of names) {
       const refusal = bindForRegistration(dataDir, name, user, address);
       if (refusal) {
         unbindRegistration(dataDir, bound, address);
         return { refusal, name };
       }
-      if (!before.get(name)?.address) bound.push(name);
+      // Only a binding this call made is taken back, and only while it carries this call's stamp.
+      const boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt;
+      if (!before.get(name)?.address && boundAt) bound.push({ name, boundAt });
     }
     return { bound };
   });
 }
 
 /** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */
-function unbindRegistration(dataDir: string, names: readonly string[], address: string): void {
-  for (const name of names) {
+function unbindRegistration(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): void {
+  for (const { name, boundAt } of bound) {
     try {
-      unbindSecretAddress(dataDir, name, address);
+      unbindSecretAddress(dataDir, name, address, boundAt);
     } catch {
       // The records can't be read: the binding stays, and the next registration's answer says why.
     }
@@ -12843,6 +12846,8 @@ async function recordOllamaCapabilitiesAtStart(): Promise<void> {
 export async function startGateway(options: GatewayOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const host = options.host ?? process.env.MINDSTONE_AGENT_GATEWAY_HOST ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT ?? "19789");
+  // Every request this process sends goes through the outbound guard (the stored secret ownership rule's sink).
+  installEgressGuard();
   // Enterprise endpoints never follow a redirect with their key (#126).
   {
     const paths = runtimePathsFromEnv();

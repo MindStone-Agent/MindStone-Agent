@@ -30,7 +30,7 @@ export const CONNECTOR_ENDPOINTS: Readonly<Record<string, Readonly<Record<string
 };
 
 /** Other URLs the service itself documents for a setting: GovSlack's API (docs.slack.dev/govslack). */
-const CONNECTOR_ALTERNATE_ENDPOINTS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+export const CONNECTOR_ALTERNATE_ENDPOINTS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
   slack: { apiBaseUrl: ["https://slack-gov.com/api"] },
 };
 
