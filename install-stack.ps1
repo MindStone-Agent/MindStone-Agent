@@ -111,7 +111,7 @@ function Install-MindStoneStack {
     if ($OnWindows) { $PathComparison = [StringComparison]::OrdinalIgnoreCase }
     # The Console's clone is made with no user or system git config and none of git's location
     # variables (see Invoke-Git): these are removed from its environment.
-    $GitEnvPattern = '^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CEILING_DIRECTORIES|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_.*|GIT_CONFIG_VALUE_.*)$'
+    $GitEnvPattern = '^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CEILING_DIRECTORIES|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_.*|GIT_CONFIG_VALUE_.*|GIT_SSH_COMMAND)$'
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
@@ -277,6 +277,9 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             $info.EnvironmentVariables['GIT_CONFIG_GLOBAL'] = $NullDevice
             $info.EnvironmentVariables['GIT_CONFIG_NOSYSTEM'] = '1'
             $info.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+            $info.EnvironmentVariables['GIT_TEMPLATE_DIR'] = ''
+            $info.EnvironmentVariables['GIT_ASKPASS'] = ''
+            $info.EnvironmentVariables['GIT_PAGER'] = 'cat'
         }
         if (-not $Capture) {
             $process = [System.Diagnostics.Process]::Start($info)
@@ -888,14 +891,15 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         }
     }
 
-    # git for the Console's clone, with no user or system git config and none of
-    # git's location variables: a hook, a template, a URL rewrite or a GIT_DIR from
-    # this session can't change what is fetched or run anything. No password prompt
-    # and no credential helper: the Console's repository is public. (Proxies set in
-    # the environment, HTTPS_PROXY and the like, still apply.) Files keep the line
-    # endings the repository gives them, and Windows allows long paths.
+    # The one way this installer runs git (#613; scripts/check-git-sink.mjs fails on
+    # any other), sealed as install-stack.sh's sgit is: no user or system git config
+    # and none of git's location variables; no template, hooks, fsmonitor,
+    # credential helper, SSH command, password program, pager or ext:: transport:
+    # a setting can't make it run anything. (Proxies set in the environment,
+    # HTTPS_PROXY and the like, still apply.) Files keep the line endings the
+    # repository gives them, and Windows allows long paths.
     function Invoke-Git([string[]]$ArgumentList) {
-        $all = @('-c', "core.hooksPath=$NullDevice", '-c', 'credential.helper=', '-c', 'core.autocrlf=false')
+        $all = @('-c', "core.hooksPath=$NullDevice", '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'core.sshCommand=', '-c', 'protocol.ext.allow=never', '-c', 'core.autocrlf=false')
         if ($OnWindows) { $all += @('-c', 'core.longpaths=true') }
         return Invoke-Native -FilePath $S.Git -ArgumentList ($all + $ArgumentList) -Capture -SafeGit
     }
@@ -995,12 +999,27 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         if ($OnWindows) { $Dir = $Dir.Replace('/', '\') }
         $commit = ''
         if ($S.Git) {
-            $result = Invoke-Native -FilePath $S.Git -ArgumentList @('-C', $Dir, 'rev-parse', '--short', 'HEAD') -Capture
+            $result = Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'rev-parse', '--short', 'HEAD')
             if ($result.ExitCode -eq 0) { $commit = $result.Output.Trim() }
         }
         if (-not $commit) { return "$Dir (local folder, not a git checkout)" }
-        $status = Invoke-Native -FilePath $S.Git -ArgumentList @('-C', $Dir, 'status', '--porcelain') -Capture
-        if ($status.ExitCode -eq 0 -and $status.Output.Trim()) { return "$Dir (local checkout at $commit, with uncommitted changes)" }
+        # A file that differs from the commit (git diff-index), or one git doesn't
+        # track or ignore. To compare a file's contents git runs its clean filter, a
+        # program a setting names, so every filter driver in the repository's own
+        # configuration (all sealed git reads) is turned off by name for it.
+        $off = @()
+        $names = Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'config', '--name-only', '--get-regexp', '^filter\..*\.(clean|smudge|process)$')
+        if ($names.ExitCode -eq 0) {
+            foreach ($key in $names.Output.Split("`n")) {
+                $key = $key.Trim()
+                if ($key.Length -le 7) { continue }
+                $name = $key.Substring(7, $key.LastIndexOf('.') - 7)
+                $off += @('-c', "filter.$name.clean=", '-c', "filter.$name.smudge=", '-c', "filter.$name.process=")
+            }
+        }
+        $changed = (Invoke-Git (@('-C', $Dir, '-c', "safe.directory=$Dir") + $off + @('diff-index', '--quiet', '--ignore-submodules', 'HEAD', '--'))).ExitCode -ne 0
+        $untracked = Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'ls-files', '--others', '--exclude-standard')
+        if ($changed -or ($untracked.ExitCode -eq 0 -and $untracked.Output.Trim())) { return "$Dir (local checkout at $commit, with uncommitted changes)" }
         return "$Dir (local checkout at $commit)"
     }
 
@@ -1595,7 +1614,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($null -ne $gitCommand) {
             $S.Git = $gitCommand.Path
             try {
-                if ((Invoke-Native -FilePath $S.Git -ArgumentList @('--version') -Capture).ExitCode -ne 0) { $S.Git = '' }
+                if ((Invoke-Git @('--version')).ExitCode -ne 0) { $S.Git = '' }
             } catch {
                 $S.Git = ''
             }

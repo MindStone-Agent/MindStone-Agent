@@ -492,14 +492,20 @@ valid_clone_ref() {
   [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != */ && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != *.lock && "${ref}" != *@\{* ]] || return 1
   # A pull request's ref is whoever opened it, not a version of the Console.
   [[ "${ref}" != pull/* && "${ref}" != refs/pull/* ]] || return 1
-  [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || git check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
+  [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || sgit check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
 }
 
-# git with no user or system git config and none of git's location variables: a hook, a template,
-# a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched or run anything.
-# (Proxies set in the environment, HTTPS_PROXY and the like, still apply.) No prompt for a password,
-# no credential helper: both repositories are public.
-sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
+# sgit: the one way this installer runs git (#613; scripts/check-git-sink.mjs fails on any other). Sealed, so nothing
+# it runs executes a program a git setting names, whatever the configuration says: no system or user configuration
+# (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
+# GIT_CONFIG_COUNT) and none of git's location variables; no template folder (GIT_TEMPLATE_DIR empty); no hooks, no
+# fsmonitor, no credential helper and no SSH command (core.sshCommand empty: git can't start it; GIT_SSH_COMMAND
+# unset); no password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and SSH_ASKPASS;
+# GIT_TERMINAL_PROMPT=0); never the ext:: transport, which runs a command (protocol.ext.allow=never); no pager (GIT_PAGER=cat, which git takes as none). It runs from /, so a command that names no repository reads none from the caller's
+# folder: every path given to it is absolute. A setting a command needs (safe.directory for a repository found from
+# a folder) is given with -c at the call site, never one of the above. (Proxies set in the environment, HTTPS_PROXY
+# and the like, still apply.) The proof: scripts/smoke-git-seal.sh.
+sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
 
 # The commit a tag or branch of a repository is at (#461), asked of the repository itself (git
 # ls-remote, no API rate limit). A tag is preferred to a branch of the same name, as git does; an
@@ -546,13 +552,30 @@ clone_console() {
 # How a pinned ref is shown: its commit, or that it isn't pinned (no git).
 shown_commit() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then printf 'commit %s' "$1"; else printf 'not pinned to a commit'; fi; }
 
-# How a local checkout is shown: its path, commit and whether it has local changes.
+# filters_off DIR: the -c settings that turn off every filter driver git could use in DIR (each filter.<name>.clean,
+# smudge and process set empty, which git takes as none). Sealed, git reads only the repository's own configuration
+# (and its includes), so these are all the drivers there are. To compare a file's contents git runs its clean filter,
+# a program a setting names: a command that compares contents (git diff-index, for a file changed in the same second
+# as the index) is given these.
+filters_off() {
+  local name
+  while IFS= read -r name; do
+    name="${name#filter.}"; name="${name%.*}"
+    [[ -z "${name}" ]] || printf '%s\n' -c "filter.${name}.clean=" -c "filter.${name}.smudge=" -c "filter.${name}.process="
+  done <<<"$(sgit -C "$1" -c safe.directory="$1" config --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null)"
+  return 0
+}
+
+# How a local checkout is shown: its path, commit and whether it has local changes: a file that differs from the
+# commit (git diff-index, with no filter: filters_off), or one git doesn't track and doesn't ignore. The checkout is
+# found from its folder, so it is named safe to git (an absolute path, from check_source).
 describe_source() {
-  local commit
-  commit="$(git -C "$1" rev-parse --short HEAD 2>/dev/null || true)"
+  local commit a off=()
+  commit="$(sgit -C "$1" -c safe.directory="$1" rev-parse --short HEAD 2>/dev/null || true)"
+  if [[ -n "${commit}" ]]; then while IFS= read -r a; do [[ -z "${a}" ]] || off+=("${a}"); done <<<"$(filters_off "$1")"; fi
   if [[ -z "${commit}" ]]; then
     printf '%s (local folder, not a git checkout)' "$1"
-  elif [[ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]]; then
+  elif ! sgit -C "$1" -c safe.directory="$1" ${off[@]+"${off[@]}"} diff-index --quiet --ignore-submodules HEAD -- >/dev/null 2>&1 || [[ -n "$(sgit -C "$1" -c safe.directory="$1" ls-files --others --exclude-standard 2>/dev/null | head -n 1)" ]]; then
     printf '%s (local checkout at %s, with uncommitted changes)' "$1" "${commit}"
   else
     printf '%s (local checkout at %s)' "$1" "${commit}"
@@ -984,15 +1007,14 @@ fs_refusal() {
 
 # submodules DIR: 0 when the repository in DIR has a submodule (a .gitmodules with an entry, a [submodule] section in
 # .git/config, a .git/modules folder, or a submodule, a gitlink, in the index), 1 when it has none, 2 when its index
-# can't be read. git reads the index with the folder's hooks and fsmonitor off and no user or system config.
+# can't be read. git reads the index sealed (sgit), the repository named safe (the folder may be another user's).
 submodules() {
   local dir="$1" staged
   if [[ -f "${dir}/.gitmodules" ]] && grep -qiE '^[[:space:]]*\[submodule' "${dir}/.gitmodules"; then return 0; fi
   if [[ -f "${dir}/.git/config" ]] && grep -qiE '^[[:space:]]*\[submodule' "${dir}/.git/config"; then return 0; fi
   [[ ! -e "${dir}/.git/modules" ]] || return 0
   [[ -f "${dir}/.git/index" ]] || return 1
-  staged="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    git -C "${dir}" -c safe.directory="${dir}" -c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage 2>/dev/null)" || return 2
+  staged="$(sgit -C "${dir}" -c safe.directory="${dir}" ls-files --stage 2>/dev/null)" || return 2
   if grep -q '^160000 ' <<<"${staged}"; then return 0; fi
   return 1
 }
@@ -1100,7 +1122,7 @@ path_word() {
 on_path_in() {
   local dir="$1" name="$2" rest e
   rest="${PATH}"
-  e="$(git --exec-path 2>/dev/null)" && [[ -n "${e}" ]] && rest="${e}:${rest}"
+  e="$(sgit --exec-path 2>/dev/null)" && [[ -n "${e}" ]] && rest="${e}:${rest}"
   while :; do
     e="${rest%%:*}"
     case "${e}" in "") e="${dir}" ;; /*) ;; *) e="${dir}/${e}" ;; esac
@@ -1171,22 +1193,63 @@ shell_syntax() {
 #   refused when a word names a file in DIR or the command can't be checked; a pipeline is read a part at a time, each
 #   held to those rules. Your aliases run only when you type them.
 # config_files DIR: "scope<TAB>path" for each configuration file git would read in DIR whether or not it is there now (a
-# link whose target isn't made yet is one the agent could make): yours (git var GIT_CONFIG_GLOBAL, git 2.42 and later;
-# else GIT_CONFIG_GLOBAL, or XDG git/config and ~/.gitconfig), the system's (git var GIT_CONFIG_SYSTEM; else
-# GIT_CONFIG_SYSTEM or /etc/gitconfig; none with GIT_CONFIG_NOSYSTEM), and the repository's own .git/config and
-# .git/config.worktree. git var reads no repository here.
+# link whose target isn't made yet is one the agent could make): yours (GIT_CONFIG_GLOBAL, or XDG git/config and
+# ~/.gitconfig, as git finds them), the system's (the file git config --system names: GIT_CONFIG_SYSTEM or git's own;
+# else /etc/gitconfig; none with GIT_CONFIG_NOSYSTEM), and the repository's own .git/config and .git/config.worktree.
+# git is asked sealed (sgit), and git config --system reads that one file as text, whatever GIT_CONFIG_NOSYSTEM says.
 config_files() {
   local dir="$1" out f
-  if out="$(cd / && env -u GIT_DIR -u GIT_WORK_TREE git var GIT_CONFIG_GLOBAL 2>/dev/null)" && [[ -n "${out}" ]]; then :
-  elif [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then out="${GIT_CONFIG_GLOBAL}"
+  if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then out="${GIT_CONFIG_GLOBAL}"
   else out="${XDG_CONFIG_HOME:-${HOME}/.config}/git/config"$'\n'"${HOME}/.gitconfig"
   fi
   while IFS= read -r f; do [[ -z "${f}" ]] || printf 'global\t%s\n' "${f}"; done <<<"${out}"
   if [[ -z "${GIT_CONFIG_NOSYSTEM:-}" ]]; then
-    out="$(cd / && env -u GIT_DIR -u GIT_WORK_TREE git var GIT_CONFIG_SYSTEM 2>/dev/null)" && [[ -n "${out}" ]] || out="${GIT_CONFIG_SYSTEM:-/etc/gitconfig}"
+    # The file's name: from its first setting's origin, or from git's words when it can't be read.
+    out="$(LC_ALL=C sgit config --system --list --show-origin 2>&1 | sed -nE "1{s/^file:([^	]*)	.*/\1/p;s/^fatal: unable to read config file '(.*)': .*/\1/p;}")" || out=""
+    [[ "${out}" == /* ]] || out="${GIT_CONFIG_SYSTEM:-/etc/gitconfig}"
     printf 'system\t%s\n' "${out}"
   fi
   printf 'local\t%s\nworktree\t%s\n' "${dir}/.git/config" "${dir}/.git/config.worktree"
+}
+
+# config_list DIR: every setting git uses in DIR, as git config --list --show-scope --show-origin --includes -z lists
+# them, each "scope\037origin\037key<newline>value\037", in git's order (the system's, yours, the repository's, its
+# worktree's when extensions.worktreeConfig is on). git can't read those scopes sealed (sgit), so each file config_files
+# names is read on its own as text (git config --file, which follows its includes and their conditions in DIR as the
+# scope would) and given its scope. A file that isn't there is skipped, as git skips it. 2 when one can't be read.
+config_list() {
+  local dir="$1" scope file out fields=() i sys="" glob="" own="" files
+  files="$(config_files "${dir}")"
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" ]] || continue
+    case "${scope}" in
+      system) sys+="${scope}"$'\t'"${file}"$'\n' ;;
+      global) glob+="${scope}"$'\t'"${file}"$'\n' ;;
+      worktree) [[ "$(sgit --git-dir="${dir}/.git" config --file "${dir}/.git/config" --bool --get extensions.worktreeConfig 2>/dev/null)" == true ]] || continue
+        own+="${scope}"$'\t'"${file}"$'\n' ;;
+      *) own+="${scope}"$'\t'"${file}"$'\n' ;;
+    esac
+  done <<<"${files}"
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" && -e "${file}" ]] || continue
+    out="$(sgit --git-dir="${dir}/.git" config --file "${file}" --includes --list --show-origin -z | tr '\0' '\037')" || return 2
+    fields=()
+    IFS=$'\037' read -r -d '' -a fields <<<"${out}" || true
+    for (( i = 0; i + 1 < ${#fields[@]}; i += 2 )); do printf '%s\037%s\037%s\037' "${scope}" "${fields[i]}" "${fields[i + 1]}"; done
+  done <<<"${sys}${glob}${own}"
+}
+
+# config_hooks_path DIR: core.hooksPath as git uses it in DIR (the last one set, with git's own ~ expansion), from the
+# same files config_list reads; nothing when none is set. 2 when a file can't be read.
+config_hooks_path() {
+  local dir="$1" scope file out last=""
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" && -e "${file}" ]] || continue
+    [[ "${scope}" != worktree ]] || [[ "$(sgit --git-dir="${dir}/.git" config --file "${dir}/.git/config" --bool --get extensions.worktreeConfig 2>/dev/null)" == true ]] || continue
+    out="" ; out="$(sgit --git-dir="${dir}/.git" config --file "${file}" --includes --path --get-all core.hooksPath)" || [[ $? == 1 ]] || return 2
+    [[ -z "${out}" ]] || last="${out##*$'\n'}"
+  done <<<"$(config_files "${dir}" | awk -F'\t' '$1 == "system"' ; config_files "${dir}" | awk -F'\t' '$1 != "system"')"
+  printf '%s' "${last}"
 }
 
 # command_why: sets why and fix (git_config_points_in's) for a command words_point_in found leading into the folder: by
@@ -1212,10 +1275,9 @@ git_config_points_in() {
     [[ -n "${file}" ]] || continue
     if in_folder "${dir}" "${file}" "${dir}"; then printf '%s\037%s' "git reads its ${scope} configuration from a file in the folder ($(leads_shown "${dir}" "${file}"))" "move that file out of the folder"; return 0; fi
   done <<<"$(config_files "${dir}")"
-  # -z: each setting is its scope, its origin and then "key<newline>value", each ended by a NUL, with paths as they are
-  # (without it git quotes a path with an accented letter in it, which would read as a relative one). The NULs become
-  # \037, which the shell can hold.
-  list="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" -c core.fsmonitor=false config --list --show-scope --show-origin --includes -z 2>/dev/null | tr '\0' '\037')" || return 2
+  # Each setting is its scope, its origin and then "key<newline>value" (config_list), with paths as they are (-z: without
+  # it git quotes a path with an accented letter in it, which would read as a relative one), ended by \037.
+  list="$(config_list "${dir}" 2>/dev/null)" || return 2
   IFS=$'\037' read -r -d '' -a fields <<<"${list}" || true
   for (( i = 0; i + 2 < ${#fields[@]}; i += 3 )); do
     scope="${fields[i]}"; origin="${fields[i + 1]}"; kv="${fields[i + 2]}"
@@ -1425,12 +1487,13 @@ hook_notices() {
   return 0
 }
 
-# hooks_folder DIR: the hooks folder git uses in DIR (core.hooksPath, from any scope, else .git/hooks), as git names it
-# (git rev-parse --git-path hooks, fsmonitor off; nothing runs), a relative one taken at DIR's top. 1 when git can't say.
+# hooks_folder DIR: the hooks folder git uses in DIR (core.hooksPath, from any scope, else .git/hooks: config_hooks_path,
+# read as text; sealed git would only name its own /dev/null), a relative one taken at DIR's top. 1 when it can't be
+# read.
 hooks_folder() {
   local dir="$1" h
-  h="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" --work-tree="${dir}" -c core.fsmonitor=false rev-parse --git-path hooks 2>/dev/null)" || return 1
-  [[ -n "${h}" ]] || return 1
+  h="$(config_hooks_path "${dir}" 2>/dev/null)" || return 1
+  [[ -n "${h}" ]] || h="${dir}/.git/hooks"
   [[ "${h}" == /* ]] || h="${dir}/${h}"
   printf '%s' "${h}"
 }
@@ -1601,7 +1664,7 @@ check_project_dir() {
     0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); ${fix}" ;;
     2)
       # git before 2.26 can't say where each setting comes from (git config --show-scope).
-      a="$(git --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+      a="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
       if [[ -n "${a}" ]] && (( ${a% *} < 2 || ( ${a% *} == 2 && ${a#* } < 26 ) )); then
         project_refuse "its git configuration can't be checked: git ${a% *}.${a#* } is older than 2.26, which can't say where each setting comes from (git config --show-scope); update git"
       fi
@@ -1609,7 +1672,7 @@ check_project_dir() {
   esac
   # 14b. The hooks folder git uses (hooks_folder), and each hook in it, followed as a path (in_folder): one that leads
   # into the folder (the hooks folder, or a hook, a link to a place there) is a hook the agent could write.
-  hooks="$(hooks_folder "${dir}")" || project_refuse "the hooks folder git uses here can't be read (git rev-parse --git-path hooks failed); install git, or fix the configuration so git can read it"
+  hooks="$(hooks_folder "${dir}")" || project_refuse "the hooks folder git uses here can't be read (git config failed); install git, or fix the configuration so git can read it"
   shown="${hooks#"${dir}/"}"
   for a in "" ${GIT_HOOK_NAMES}; do
     if in_folder "${dir}" "${hooks}${a:+/${a}}" "${dir}"; then
@@ -1832,7 +1895,7 @@ MSG
   [[ -n "${CONSOLE_SOURCE}" || -n "${console_other_context}" ]] || console_clone=1
   if [[ "${console_clone}" == "1" ]]; then
     # `command -v` isn't enough: on a Mac without the Command Line Tools, /usr/bin/git is a stub that fails.
-    git --version >/dev/null 2>&1 || fail "git is required: the Console is cloned at its ref and built locally. Install git (on macOS: xcode-select --install), or give a Console checkout with --console-source."
+    sgit --version >/dev/null 2>&1 || fail "git is required: the Console is cloned at its ref and built locally. Install git (on macOS: xcode-select --install), or give a Console checkout with --console-source."
     valid_clone_ref "${CONSOLE_REF}" || fail "Not a git ref the Console can be cloned at: ${CONSOLE_REF}"
     # Compose reads the build context from .env: a path with characters it treats specially would be misread.
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
@@ -1947,7 +2010,7 @@ MSG
   pin_ref() { # pin_ref WHAT GIT_URL REPO REF EXAMPLE
     local sha rc=0
     if [[ "$4" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$4"; return; fi
-    if ! git --version >/dev/null 2>&1; then
+    if ! sgit --version >/dev/null 2>&1; then
       warn "git isn't installed, so $1's ref $4 isn't pinned to a commit in .env. Install git and run this again for the Console's Update button to work, or give a full commit as the ref."
       printf '%s' "$4"; return
     fi

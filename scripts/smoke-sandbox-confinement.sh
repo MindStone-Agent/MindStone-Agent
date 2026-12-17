@@ -414,6 +414,17 @@ setting husky "git runs its hooks from the folder (core.hookspath = .husky/_, lo
 setting hookspath-abs "git runs its hooks from the folder (core.hookspath = ${PROJECT}/tools/hooks, local configuration, set in .git/config)" core.hooksPath "${PROJECT}/tools/hooks"
 setting hookspath-host "git runs its hooks from the folder (core.hookspath = ${HOST_PROJECT}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PROJECT}/.githooks"
 setting hookspath-tilde "git runs its hooks from the folder (core.hookspath = ~/game/.githooks, local configuration, set in .git/config)" core.hooksPath "~/game/.githooks"
+# The host's name for the project written with "//", "/./" or "x/..", or "~/./": the same folder (#613, round 7).
+HOST_PARENT="${HOST_PROJECT%/*}"; HOST_NAME="${HOST_PROJECT##*/}"
+setting hookspath-host-doubleslash "git runs its hooks from the folder (core.hookspath = ${HOST_PARENT}//${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PARENT}//${HOST_NAME}/.githooks"
+setting hookspath-host-dotslash "git runs its hooks from the folder (core.hookspath = ${HOST_PARENT}/./${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PARENT}/./${HOST_NAME}/.githooks"
+setting hookspath-host-dotdot "git runs its hooks from the folder (core.hookspath = ${HOST_PARENT}/x/../${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PARENT}/x/../${HOST_NAME}/.githooks"
+setting hookspath-tilde-dot "git runs its hooks from the folder (core.hookspath = ~/./${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "~/./${HOST_NAME}/.githooks"
+setting hookspath-tilde-dotdot "git runs its hooks from the folder (core.hookspath = ~/x/../${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "~/x/../${HOST_NAME}/.githooks"
+setting include-host-doubleslash "git reads configuration from the folder (include.path = ${HOST_PARENT}//${HOST_NAME}/team.gitconfig, local configuration, set in .git/config)" include.path "${HOST_PARENT}//${HOST_NAME}/team.gitconfig"
+setting fsmonitor-host-doubleslash "git runs a command from the folder (core.fsmonitor = ${HOST_PARENT}//${HOST_NAME}/tools/fsmon.sh, local configuration, set in .git/config)" core.fsmonitor "${HOST_PARENT}//${HOST_NAME}/tools/fsmon.sh"
+# An SSH option's value names a file in the folder (NAME=value read by its value; #613, round 7).
+setting ssh-option-value "git runs a command from the folder (core.sshcommand = ssh -o IdentityAgent=./tools/agent.sock, local configuration, set in .git/config)" core.sshCommand "ssh -o IdentityAgent=./tools/agent.sock"
 ln -s "${PROJECT}" "${OUTSIDE}/plink"
 setting hookspath-link "git runs its hooks from the folder (core.hookspath = ${OUTSIDE}/plink/hooks, local configuration, set in .git/config)" core.hooksPath "${OUTSIDE}/plink/hooks"
 rm -f "${OUTSIDE}/plink"
@@ -502,7 +513,7 @@ echo "== (C19) the exec server and the installer read the repository's configura
 # The installer's own check (git_config_points_in and what it calls, taken from install-stack.sh) and the exec server
 # give the same verdict on the same repository configuration, case by case; the system's and yours are off for both.
 INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
-for fn in is_or_under inside_or_at in_folder command_words path_word on_path_in words_point_in shell_syntax config_files command_why leads_shown git_config_points_in; do
+for fn in sgit is_or_under inside_or_at in_folder command_words path_word on_path_in words_point_in shell_syntax config_files config_list command_why leads_shown git_config_points_in; do
   eval "$(awk -v f="${fn}" '!on && $0 ~ "^" f "\\(\\) \\{" { if ($0 ~ /\}$/) { print; exit } on = 1 } on { print } on && /^\}$/ { exit }' "${INSTALLER}")"
   declare -F "${fn}" >/dev/null || { echo "FAIL: (C19) ${fn} can't be read from ${INSTALLER}"; FAILED=$((FAILED + 1)); }
 done
@@ -643,6 +654,24 @@ expect_unusable "(C21) hooks-link-dangling" "git runs its hooks from the folder 
 chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-push"; mv "${PROJECT}/.git/hooks" "${PROJECT}/.git/hooks.real"; mkdir -p "${PROJECT}/githooks"; ln -s ../githooks "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"
 expect_unusable "(C21) hooks-dir-link" "git runs its hooks from the folder (.git/hooks leads to githooks in the folder), ${HOOK_LINK}"
 chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks"; mv "${PROJECT}/.git/hooks.real" "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"; rm -rf "${PROJECT}/githooks" "${PROJECT}/scripts"
+# The host's name for the project in a link's target, written with "//", "/./" or "x/.." (#613, round 7).
+for form in doubleslash dotslash dotdot; do
+  case "${form}" in doubleslash) t="${HOST_PARENT}//${HOST_NAME}" ;; dotslash) t="${HOST_PARENT}/./${HOST_NAME}" ;; dotdot) t="${HOST_PARENT}/x/../${HOST_NAME}" ;; esac
+  chmod -R u+w "${PROJECT}/.git"; ln -s "${t}/scripts/pc" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+  expect_unusable "(C21) hooks-link-host-${form}" "git runs its hooks from the folder (.git/hooks/pre-commit leads to scripts/pc in the folder), ${HOOK_LINK}"
+  chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+done
+# A link's target is never read with "~" as the home (the kernel doesn't expand it): ~/./game/... is a folder named
+# "~" beside the hook, outside the folder.
+chmod -R u+w "${PROJECT}/.git"; ln -s "~/./${HOST_NAME}/scripts/pc" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C21) hooks-link-tilde-dot: a link to ~/./... is a relative path outside the folder: usable" '[[ "${status}" == 204 ]]'
+rm -f "${PROJECT}/src/after.py"; chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+# A hook that is a link into a loop of links: 40 links count as in (fail closed; #613, round 7).
+ln -s "${OUTSIDE}/loop-b" "${OUTSIDE}/loop-a"; ln -s "${OUTSIDE}/loop-a" "${OUTSIDE}/loop-b"
+chmod -R u+w "${PROJECT}/.git"; ln -s "${OUTSIDE}/loop-a" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+expect_unusable "(C21) hooks-link-loop" "git runs its hooks from the folder (.git/hooks/pre-commit leads to ${OUTSIDE}/loop-"
+chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"; rm -f "${OUTSIDE}/loop-a" "${OUTSIDE}/loop-b"
 # A hook that is a link to a file outside the folder is not refused.
 chmod -R u+w "${PROJECT}/.git"; printf '#!/bin/sh\n' >"${OUTSIDE}/hook.sh"; ln -s "${OUTSIDE}/hook.sh" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
 call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"

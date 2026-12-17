@@ -160,11 +160,12 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
-# The installer reads a project folder's index for submodules, lists the git configuration used in it, and asks for
-# the hooks folder it uses (rev-parse --git-path hooks), where your configuration files are (git var) and git's own
-# folder (--exec-path): the real git does that.
-case " $* " in *" ls-files --stage "* | *" config --list "* | *" rev-parse --git-path hooks "* | " var GIT_CONFIG_"* | " --exec-path ") exec "${REAL_GIT}" "$@" ;; esac
-case "$1" in --version) echo "git version ${STUB_GIT_VERSION:-2.40.0}"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# The installer runs git sealed (sgit: -c settings first). It reads a project folder's index for submodules, reads each
+# git configuration file used in it (git config --file, and --system for the system file's name) and git's own folder
+# (--exec-path): the real git does that.
+a=("$@"); while [[ "${a[0]:-}" == -c && ${#a[@]} -ge 2 ]]; do a=("${a[@]:2}"); done
+case " ${a[*]} " in *" ls-files --stage "* | *" config --file "* | *" config --system "* | " --exec-path ") exec "${REAL_GIT}" "$@" ;; esac
+case "${a[0]:-}" in --version) echo "git version ${STUB_GIT_VERSION:-2.40.0}"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
 cat >"${STUB}/uname" <<'EOF'
@@ -265,7 +266,16 @@ if [[ -n "${CASELESS}" ]]; then
 else
   check "(P1) a case-sensitive folder: no caseless key and no compose.project-caseless.yml" '[[ -z "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" && ! -e "${A}/compose.project-caseless.yml" ]]'
 fi
-check "(P2) nothing in the folder was created, changed or run (git only reads its index, lists its configuration and names its hooks folder, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -e "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage" -e "-c core.fsmonitor=false config --list --show-scope --show-origin --includes" -e "-c core.fsmonitor=false rev-parse --git-path hooks"'
+# git_reads_only: every git call naming the folder is sealed (sgit's settings first, fsmonitor and hooks off) and only
+# reads: the index (ls-files --stage) or a configuration file as text (config --file).
+SEAL_ARGS="git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "
+git_reads_only() {
+  grep "^git " "${CALLS}" | grep -F "${GAME}" | awk -v seal="${SEAL_ARGS}" -v g="${GAME}" '
+    $0 == seal "-C " g " -c safe.directory=" g " ls-files --stage" { next }
+    index($0, seal "--git-dir=" g "/.git config --file ") == 1 { next }
+    { bad = 1 } END { exit bad }'
+}
+check "(P2) nothing in the folder was created, changed or run (git, sealed, only reads its index and its configuration files, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && grep -q "^git .*${GAME}" "${CALLS}" && git_reads_only'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
@@ -714,6 +724,12 @@ for cl in "credential-args|credential.helper|!aws codecommit credential-helper \
 done
 # Each part of a pipeline of yours is held to the shell-syntax rule (a substitution in the second part).
 global_setting cfg-global-pager-pipe-unchecked "${SHELLCMD} (core.pager = diff-so-fancy | less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-pipe-unchecked))" core.pager 'diff-so-fancy | less $(cat tools/x)'
+# An option's value naming a file in the folder is read as a path (NAME=value; #613, round 7).
+global_setting cfg-global-ssh-option-value "git runs a command from the folder (core.sshcommand = ssh -o IdentityAgent=./tools/agent.sock, $(GLOBAL_AT cfg-global-ssh-option-value))" core.sshCommand 'ssh -o IdentityAgent=./tools/agent.sock'
+# Your configuration file a link into a loop of links: 40 links count as in (fail closed; #613, round 7).
+mkrepo "${P}/cfg-global-file-loop"; ln -s "${TMP_DIR}/loop-b.gitconfig" "${TMP_DIR}/loop-a.gitconfig"; ln -s "${TMP_DIR}/loop-a.gitconfig" "${TMP_DIR}/loop-b.gitconfig"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/loop-a.gitconfig" refused cfg-global-file-loop "): git reads its global configuration from a file in the folder (${TMP_DIR}/loop-a.gitconfig, which leads to ${TMP_DIR}/loop-" --project "${P}/cfg-global-file-loop"
+rm -f "${TMP_DIR}/loop-a.gitconfig" "${TMP_DIR}/loop-b.gitconfig"
 # The worktree's own configuration is the repository's: a "!" alias there is refused, naming that scope.
 mkrepo "${P}/cfg-worktree-alias"; "${REAL_GIT}" -C "${P}/cfg-worktree-alias" config extensions.worktreeConfig true; "${REAL_GIT}" -C "${P}/cfg-worktree-alias" config --worktree alias.x '!sh p'
 setting_refused cfg-worktree-alias "git runs an alias through the shell at the top of the folder (alias.x = !sh p, worktree configuration, set in .git/config.worktree)"

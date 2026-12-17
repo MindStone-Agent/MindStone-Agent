@@ -28,13 +28,14 @@
 // layout (read-only root, the project the only host-visible writable path, .git read-only); this check makes
 // the file tools refuse clearly. A command can race a tool call, but gains nothing bash couldn't already do.
 import { spawn } from "node:child_process";
+import { sealedGit } from "./git-sealed.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import { access, lstat, mkdir, open, readdir, readFile, readlink, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, posix } from "node:path";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
@@ -262,43 +263,15 @@ async function readIfThere(file) {
   }
 }
 
-const GIT_TIMEOUT_MS = 10_000;
-const GIT_MAX_BYTES = 256 * 1024 * 1024;
 /**
- * Runs git read-only against the project's own .git (named explicitly, so no other repository is found), with the
- * hooks and fsmonitor off and no user config: {ok, out} or {ok: false, why}. Whatever git runs, it runs here in the
- * sandbox, as the agent's own commands do; what matters is that a failure is never taken for "nothing there".
+ * Runs git read-only against the project's own .git (named explicitly, so no other repository is found), sealed
+ * (git-sealed.mjs: no hooks, fsmonitor, credential helper, SSH command, template or user and system config): {ok, out}
+ * or {ok: false, why}. A failure is never taken for "nothing there".
  */
-function gitRead(args, extraEnv = {}) {
-  return new Promise((resolveGit) => {
-    let child;
-    try {
-      child = spawn("git", ["--git-dir", join(PROJECT_DIR, ".git"), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
-        cwd: PROJECT_DIR,
-        env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: SCRATCH_DIR, GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LANG: "C", ...extraEnv },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (error) {
-      resolveGit({ ok: false, why: `git can't be started (${error?.code ?? error?.message ?? "error"})` });
-      return;
-    }
-    const out = [];
-    let size = 0;
-    let err = "";
-    let settled = false;
-    const settle = (result) => { if (!settled) { settled = true; clearTimeout(timer); resolveGit(result); } };
-    const timer = setTimeout(() => { child.kill("SIGKILL"); settle({ ok: false, why: "git didn't answer in time" }); }, GIT_TIMEOUT_MS);
-    child.stdout.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > GIT_MAX_BYTES) { child.kill("SIGKILL"); settle({ ok: false, why: "git's answer is too large" }); return; }
-      out.push(chunk);
-    });
-    child.stderr.on("data", (chunk) => { if (err.length < 2000) err += chunk.toString("utf8"); });
-    child.on("error", (error) => settle({ ok: false, why: `git can't be started (${error?.code ?? error?.message ?? "error"})` }));
-    child.on("close", (code) => {
-      if (code === 0) settle({ ok: true, out: Buffer.concat(out) });
-      else settle({ ok: false, why: `git exited ${code}${err.trim() ? `: ${err.trim().split("\n")[0]}` : ""}` });
-    });
+function gitRead(args) {
+  return sealedGit(["--git-dir", join(PROJECT_DIR, ".git"), ...args], {
+    cwd: PROJECT_DIR,
+    env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: SCRATCH_DIR, GIT_OPTIONAL_LOCKS: "0", LANG: "C" },
   });
 }
 
@@ -393,6 +366,17 @@ function inMount(path) {
   return path;
 }
 
+/**
+ * A path as the walk reads it: under the host's name for the project once "//", "/./" and "x/.." are folded (the
+ * text compare in inMount would miss them otherwise), in the mount; else as written, where the walk itself follows
+ * links before it folds "..". Only ever adds a mapping, never takes one away.
+ */
+function toMount(path) {
+  const folded = posix.normalize(path);
+  const mapped = inMount(folded);
+  return mapped !== folded ? mapped : inMount(path);
+}
+
 const statOrNone = (path) => stat(path).catch(() => undefined);
 const sameFile = (a, b) => a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
 
@@ -427,7 +411,8 @@ async function leadsIntoProject(path) {
       const target = await readlink(at).catch(() => undefined);
       if (target === undefined) return false;
       if (target.startsWith("/")) out = "";
-      rest = [...inMount(target).split("/"), ...rest];
+      // An absolute target under the host's name for the project is mapped into the mount (toMount).
+      rest = [...(target.startsWith("/") ? toMount(target) : target).split("/"), ...rest];
     } else {
       out = at;
     }
@@ -444,7 +429,10 @@ async function leadsIntoProject(path) {
 async function pointsIntoProject(path, base) {
   if (path === "~" || path.startsWith("~/")) {
     if (!PROJECT_HOST_DIR) return false;
-    const rest = path.slice(2).split("/").filter(Boolean);
+    // "." and ".." folded as the kernel reads them; a ".." above the home can't be placed (the home isn't visible
+    // here), so it counts as in.
+    const rest = posix.normalize(path.slice(2) || ".").split("/").filter((part) => part && part !== ".");
+    if (rest[0] === "..") return path;
     const host = PROJECT_HOST_DIR.split("/").filter(Boolean);
     for (let k = 1; k <= host.length && k <= rest.length; k++) {
       const tail = host.slice(host.length - k);
@@ -454,7 +442,7 @@ async function pointsIntoProject(path, base) {
     }
     return false;
   }
-  return leadsIntoProject(inMount(isAbsolute(path) ? path : `${base}/${path}`));
+  return leadsIntoProject(toMount(isAbsolute(path) ? path : `${base}/${path}`));
 }
 
 /**
@@ -530,7 +518,7 @@ async function configProblem() {
     const hit = await pointsIntoProject(`.git/${name}`, PROJECT_DIR);
     if (hit) return { why: `git reads its ${scope} configuration from a file in the folder (.git/${name}, which leads to ${hit} in the folder)`, fix: "move that file out of the folder" };
   }
-  const answer = await gitRead(["config", "--includes", "--list", "--show-scope", "--show-origin", "-z"], { GIT_CONFIG_NOSYSTEM: "1" });
+  const answer = await gitRead(["config", "--includes", "--list", "--show-scope", "--show-origin", "-z"]);
   if (!answer.ok) return { why: `its git configuration can't be read (${answer.why})`, fix: "fix the configuration so git can read it" };
   const fields = answer.out.toString("utf8").split("\0");
   for (let i = 0; i + 2 < fields.length; i += 3) {

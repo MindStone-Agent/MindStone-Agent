@@ -8,6 +8,8 @@
 #   smoke-sandbox-confinement.sh  the exec server's confinement and project mode, the gateway's tools (S*, G*)
 #   smoke-docker-stack.sh         the entrypoint's token modes (E*), with a docker that never runs (no engine here)
 #   smoke-doctor.sh               the doctor's project lines (D*)
+#   smoke-git-seal.sh             the sealed git sink, each setting of the seal (IS* in install-stack.sh, SS* in
+#                                 sandbox/git-sealed.mjs)
 # Not a kill, and an error here: a mutant that doesn't parse (bash -n, node --check, a TypeScript build), a mutant that
 # doesn't reach the built files, a smoke that stops before its end (a crash, not a failed check), or a failed check
 # named for another case. Each smoke a mutant uses must first pass whole on the real files, or the run is refused.
@@ -96,6 +98,7 @@ run_smoke() { # run_smoke KIND [ENV=VALUE...]: sets out and mrc (142: stopped at
     confinement) smoke=(env "$@" bash scripts/smoke-sandbox-confinement.sh) ;;
     stack) smoke=(env PATH="${T}/nodocker:${PATH}" "$@" bash scripts/smoke-docker-stack.sh) ;;
     doctor) smoke=(env "$@" bash scripts/smoke-doctor.sh) ;;
+    seal) smoke=(env "$@" bash scripts/smoke-git-seal.sh) ;;
   esac
   # The watchdog ends with this run, however it ends.
   ( while kill -0 "$$" 2>/dev/null; do sleep 5; stop_fsmonitors; done ) >/dev/null 2>&1 &
@@ -109,6 +112,7 @@ FINAL_LINE_installer="Project folder smoke passed."
 FINAL_LINE_confinement="Sandbox confinement smoke passed."
 FINAL_LINE_stack="Docker stack smoke passed."
 FINAL_LINE_doctor="doctor smoke passed"
+FINAL_LINE_seal="Git seal smoke passed."
 based=" "
 base() { # base KIND: the smoke passes whole on the real files, once per run, or the run is refused
   local kind="$1" final extra=()
@@ -133,7 +137,7 @@ judge() {
   local id="$1" kind="$2" tag="$3"
   if [[ "${mrc}" == 0 ]]; then echo "SURVIVED: ${id}" >&2; exit 1; fi
   case "${kind}" in
-    installer | confinement)
+    installer | confinement | seal)
       if [[ "${mrc}" == 142 ]]; then echo "NOT A KILL: ${id} ran past the smoke's time limit (${LIMIT} s)" >&2; exit 1; fi
       if [[ "${out}" != *"check(s) failed."* ]]; then printf '%s\n' "${out}" | tail -n 5 >&2; echo "NOT A KILL: ${id} stopped the smoke before its end (exit ${mrc})" >&2; exit 1; fi
       grep -qF -- "FAIL: ${tag}" <<<"${out}" || { echo "WRONG KILL: ${id} should fail a check named '${tag}'; it failed: $(grep -m1 '^FAIL' <<<"${out}" || echo 'nothing named')" >&2; exit 1; } ;;
@@ -185,8 +189,29 @@ server_mutant() { # server_mutant ID TAG OLD NEW [OLD NEW...]
   total=$((total + 1))
   mkdir -p "$(dirname "${file}")"
   python3 "${T}/mutate.py" sandbox/server.mjs "${file}" "$@"
+  cp sandbox/git-sealed.mjs "$(dirname "${file}")/git-sealed.mjs"
   node --check "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   judge_or_queue "${id}" confinement "${tag}" SERVER="${file}"
+}
+seal_installer_mutant() { # seal_installer_mutant ID TAG OLD NEW [OLD NEW...]: install-stack.sh, judged by the seal smoke
+  local id="$1" tag="$2" file="${T}/install-stack-$1.sh"; shift 2
+  selected "${id}" || return 0
+  base seal
+  total=$((total + 1))
+  python3 "${T}/mutate.py" install-stack.sh "${file}" "$@"
+  bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
+  judge_or_queue "${id}" seal "${tag}" INSTALLER="${file}"
+}
+seal_server_mutant() { # seal_server_mutant ID TAG OLD NEW [OLD NEW...]: sandbox/git-sealed.mjs, judged by the seal smoke
+  local id="$1" tag="$2" dir="${T}/seal-$1"; shift 2
+  selected "${id}" || return 0
+  base seal
+  total=$((total + 1))
+  mkdir -p "${dir}"
+  cp sandbox/server.mjs "${dir}/server.mjs"
+  python3 "${T}/mutate.py" sandbox/git-sealed.mjs "${dir}/git-sealed.mjs" "$@"
+  node --check "${dir}/git-sealed.mjs" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
+  judge_or_queue "${id}" seal "${tag}" SERVER="${dir}/server.mjs"
 }
 source_mutant() { # source_mutant ID KIND TAG FILE OLD NEW: written into FILE, built when TypeScript, put back
   local id="$1" kind="$2" tag="$3" file="$4" built_before="" i; shift 4
@@ -299,7 +324,8 @@ installer_mutant I75 "(P6) sub-config: refused" '  if [[ -f "${dir}/.git/config"
 installer_mutant I76 "(P6) sub-modules: refused" '  [[ ! -e "${dir}/.git/modules" ]] || return 0' '  :'
 installer_mutant I77 "(P6) sub-gitlink: refused" $'  if grep -q \'^160000 \' <<<"${staged}"; then return 0; fi' '  :'
 installer_mutant I78 "(P6) sub-index-unreadable: refused" $'    2) project_refuse "its git index can\'t be read' $'    2) : "its git index can\'t be read'
-installer_mutant I79 "(P2) nothing in the folder" '-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage' 'ls-files --stage'
+# fsmonitor off in the sealed helper (sgit), which every git call that reads the folder goes through (#613, round 7).
+installer_mutant I79 "(P2) nothing in the folder" ' -c core.fsmonitor=false -c credential.helper= -c core.sshCommand=' ' -c credential.helper= -c core.sshCommand='
 installer_mutant I80 "(P6) wsl: refused" '  elif in_wsl && [[' '  elif false && [['
 installer_mutant I81 "(P6) wsl: a stored folder" '[[ -n "${arg_project}" || -n "$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)" ]]; then
     fail "${wsl_hold}"' '[[ -n "${arg_project}" ]]; then
@@ -341,7 +367,7 @@ installer_mutant I106 "(P6) fs-casefold-parent: refused" '    a="$(dirname "${a}
     here=' '    return 1
     here='
 installer_mutant I107 "(P6) fs-casefold-unreadable: refused" '        2) printf "this folder is on ext4, and whether' '        2) : "this folder is on ext4, and whether'
-installer_mutant I108 "(P2) nothing in the folder" '-c core.fsmonitor=false config --list' 'config --list'
+# (I108, fsmonitor off on the configuration listing, is now the helper's: I79 and IS5.)
 # A folder git would use as a repository without a .git (security review of #618, round 3).
 installer_mutant I109 "(P6) nested-bare-refs: refused" ' && printf "%s/HEAD//" "$d"' ''
 # Aliases with "!", shell syntax beyond one simple command, and quotes taken out as the shell does (round 3).
@@ -425,6 +451,47 @@ installer_mutant I48 "(P1) .env holds the resolved folder" '  dir="$(cd -P "${gi
 installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail' '  [[ -n "${arg_project}" || "${no_project}" == 1 ]] || arg_project="${MINDSTONE_PROJECT_DIR:-}"
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail'
 
+# The loop of links (40 hops fail closed) and an option's NAME=value read by its value (security review of #618, round 6).
+installer_mutant I148 "(P6) cfg-global-file-loop: refused" '      if (( hops > 40 )); then IN_FOLDER_HIT="${out}/${part}"; return 0; fi' '      if (( hops > 40 )); then return 1; fi'
+installer_mutant I149 "(P6) cfg-global-ssh-option-value: refused" '        [[ "${word}" == *=* ]] || break' '        break'
+
+# === The sealed git sink: each setting of the seal (#613, round 7) ===================================================
+seal_installer_mutant IS1 "(Z) installer: confighook in system" ' GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR=' ' GIT_TEMPLATE_DIR='
+seal_installer_mutant IS2 "(Z) installer: confighook in global" ' GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1' ' GIT_CONFIG_NOSYSTEM=1'
+seal_installer_mutant IS3 "(Z) installer: envtemplate in env" ' GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0' ' GIT_TERMINAL_PROMPT=0'
+seal_installer_mutant IS4 "(Z) installer: hooklink in hooks" ' git -c core.hooksPath=/dev/null -c core.fsmonitor=false' ' git -c core.fsmonitor=false'
+seal_installer_mutant IS5 "(Z) installer: fsmonitor in local" ' -c core.fsmonitor=false -c credential.helper= -c core.sshCommand=' ' -c credential.helper= -c core.sshCommand='
+seal_installer_mutant IS6 "(Z) installer: credhelper in local" ' -c credential.helper= -c core.sshCommand=' ' -c core.sshCommand='
+seal_installer_mutant IS7 "(Z) installer: sshF in local" ' -c core.sshCommand= -c protocol.ext.allow=never' ' -c protocol.ext.allow=never'
+seal_installer_mutant IS8 "(Z) installer: envssh in env" ' -u GIT_SSH_COMMAND GIT_CONFIG_GLOBAL=/dev/null' ' GIT_CONFIG_GLOBAL=/dev/null'
+seal_installer_mutant IS9 "(Z) installer: envconfig in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_SSH_COMMAND'
+seal_installer_mutant IS10 "(Z) installer: askpass in local" ' GIT_ASKPASS= GIT_PAGER=cat' ' GIT_PAGER=cat'
+seal_installer_mutant IS11 "(Z) installer: pager in local" ' GIT_PAGER=cat git -c' ' git -c'
+seal_installer_mutant IS12 "(Z) installer: ext in local" ' -c protocol.ext.allow=never "$@" ); }' ' "$@" ); }'
+seal_installer_mutant IS13 "(Z) installer: gitproxy in local" 'sgit() { ( cd / && exec env' 'sgit() { ( exec env'
+seal_installer_mutant IS14 "(F) submodules: found on a repository another user owns" 'staged="$(sgit -C "${dir}" -c safe.directory="${dir}" ls-files --stage' 'staged="$(sgit -C "${dir}" ls-files --stage'
+seal_installer_mutant IS15 "(F) describe_source: shown on a repository another user owns" 'commit="$(sgit -C "$1" -c safe.directory="$1" rev-parse' 'commit="$(sgit -C "$1" rev-parse'
+# describe_source back to git status, which runs a clean filter to compare contents: the reason it reads file details.
+seal_installer_mutant IS16 "(Z) installer: filter in local" '  elif ! sgit -C "$1" -c safe.directory="$1" ${off[@]+"${off[@]}"} diff-index --quiet --ignore-submodules HEAD -- >/dev/null 2>&1 ||' '  elif [[ -n "$(sgit -C "$1" -c safe.directory="$1" status --porcelain 2>/dev/null)" ]] ||'
+# The filter drivers left on where git compares contents.
+seal_installer_mutant IS17 "(Z) installer: filter in local" '    [[ -z "${name}" ]] || printf' '    [[ -n "${name}" ]] || printf'
+seal_server_mutant SS1 "(Z) server: confighook in system" '  GIT_CONFIG_NOSYSTEM: "1",
+' ''
+seal_server_mutant SS2 "(Z) server: confighook in global" '  GIT_CONFIG_GLOBAL: "/dev/null",
+' ''
+seal_server_mutant SS3 "(Z) server: envtemplate in env" '  GIT_TEMPLATE_DIR: "",
+' ''
+seal_server_mutant SS4 "(Z) server: hooklink in hooks" '"-c", "core.hooksPath=/dev/null", ' ''
+seal_server_mutant SS5 "(Z) server: fsmonitor in local" '"-c", "core.fsmonitor=false", ' ''
+seal_server_mutant SS6 "(Z) server: credhelper in local" '"-c", "credential.helper=", ' ''
+seal_server_mutant SS7 "(Z) server: sshF in local" '"-c", "core.sshCommand=", ' ''
+seal_server_mutant SS8 "(Z) server: envssh in env" '  delete env.GIT_SSH_COMMAND;
+' ''
+seal_server_mutant SS9 "(Z) server: envconfig in env" '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]' '"GIT_CONFIG"]'
+seal_server_mutant SS10 "(Z) server: askpass in local" '  GIT_ASKPASS: "",
+' ''
+seal_server_mutant SS11 "(Z) server: ext in local" ', "-c", "protocol.ext.allow=never"]' ']'
+
 # === sandbox/server.mjs: the confinement and project mode ============================================================
 server_mutant S1 "(C2) write" 'async function confineWrite(path) {
   if (!PROJECT_DIR) {' 'async function confineWrite(path) {
@@ -481,8 +548,8 @@ server_mutant S46 "(C17) filter: a write" '|filter\..+\.(clean|smudge|process)|'
 server_mutant S47 "(C17) merge: a write" '|merge\..+\.driver|' '|'
 server_mutant S48 "(C17) hookspath-host: a write" '  if (lower === host || lower.startsWith(`${host}/`)) return' '  if (false) return'
 server_mutant S49 "(C17) hookspath-tilde: a write" '    if (!PROJECT_HOST_DIR) return false;
-    const rest' '    return false;
-    const rest'
+    // "." and ".." folded' '    return false;
+    // "." and ".." folded'
 # The one rule (#613, round 6): a link followed where the server can see it; S50 named the old parent walk's link case.
 server_mutant S50 "(C17) fsmonitor-git-link: a write" '    if (info?.isSymbolicLink()) {' '    if (false) {'
 server_mutant S51 "(C17) config-fails: git that can't list" '  if (!answer.ok) return { why:' '  if (!answer.ok) return undefined; if (false) return { why:'
@@ -533,6 +600,12 @@ server_mutant S80 "(C19) parity editor-quoted" '      if (c === quote) quote = "
       else word += c;' '      if (c === quote) quote = "";
       else if (/\s/.test(c)) { words.push(word); word = ""; }
       else word += c;'
+# Host paths with "//", "/./" or "x/..", and "~/./", mapped into the mount (security review of #618, round 6, S2-B).
+server_mutant S81 "(C17) hookspath-host-doubleslash: a write" '  const folded = posix.normalize(path);' '  const folded = path;'
+server_mutant S83 "(C17) hookspath-tilde-dot: a write" '    const rest = posix.normalize(path.slice(2) || ".").split("/").filter((part) => part && part !== ".");' '    const rest = path.slice(2).split("/").filter(Boolean);'
+# The loop of links (40 hops fail closed) and an option's NAME=value read by its value (round 6, N7).
+server_mutant S82 "(C21) hooks-link-loop: a write" '      if (++hops > 40) return at;' '      if (++hops > 40) return false;'
+server_mutant S84 "(C17) ssh-option-value: a write" '        const candidates = word.includes("=") ? [word, word.slice(word.indexOf("=") + 1)] : [word];' '        const candidates = [word];'
 # The reviewer's surviving hand mutant on the server's $"..." test (security review of #618, round 5).
 server_mutant S73 "(C17) shell-locale-quote: a write" $'  /\\$[\'"]/.test(value) ||' $'  /\\$[\']/.test(value) ||'
 
@@ -562,9 +635,9 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 226 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 259 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
-all=226
+all=259
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
