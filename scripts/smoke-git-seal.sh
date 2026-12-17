@@ -20,7 +20,9 @@
 # INSTALLER and SERVER (default: this checkout's) run other copies (the mutation check does). Ports: base+90, base+91.
 # Minimum git for every form to run: 2.54.0, the first that runs hooks set in configuration (hook.<name>.command). On an
 # older git the confighook, envconfig and envparams forms can't fire even through plain git, so each is skipped with a
-# line naming it ("not applicable on git <version>"), never run and never counted as passed.
+# line naming it ("not applicable on git <version>"), never run and never counted as passed. An ssh client on PATH: the
+# sshF form's control runs ssh (its core.sshCommand is "ssh -F ..."), so without one it is skipped the same way ("not
+# applicable (no ssh client on PATH)").
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -76,6 +78,10 @@ config_hooks_run() {
 }
 CONFIG_HOOKS=""
 if config_hooks_run; then CONFIG_HOOKS=1; fi
+# Whether an ssh client is on PATH: the sshF form's control needs one (envssh's GIT_SSH_COMMAND is its marker itself).
+SSH_FORMS="sshF"
+SSH_CLIENT=""
+if command -v ssh >/dev/null 2>&1; then SSH_CLIENT=1; fi
 SKIPPED=""
 
 # --- A remote that asks for a password, a port nothing answers on, and a Console to clone ----------------------------
@@ -430,6 +436,10 @@ for f in ${FORMS}; do
     echo "SKIP: (K) (Z) ${f}: not applicable on git ${GIT_VERSION} (it doesn't run hooks set in configuration); not run, not counted as passed"
     SKIPPED+="${f} "; continue
   fi
+  if [[ -z "${SSH_CLIENT}" && " ${SSH_FORMS} " == *" ${f} "* ]]; then
+    echo "SKIP: (K) ${f}: not applicable (no ssh client on PATH); not run, not counted as passed"
+    SKIPPED+="${f} "; continue
+  fi
   control_total=0; control_shown=""
   for place in $(places_of "${f}"); do
     for mode in control sealed; do
@@ -509,6 +519,6 @@ check "(N) scripts/check-git-sink.mjs passes on this tree" 'node "${ROOT}/script
 check "(N) scripts/check-git-sink.mjs fires on each planted raw git spawn (its self-test)" 'node "${ROOT}/scripts/check-git-sink.mjs" --selftest >/dev/null 2>&1'
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
-[[ -z "${SKIPPED}" ]] || echo "SKIP: not run on git ${GIT_VERSION}, and not counted as passed: ${SKIPPED% }"
+[[ -z "${SKIPPED}" ]] || echo "SKIP: not run here (git ${GIT_VERSION}), and not counted as passed: ${SKIPPED% }"
 echo "Git seal smoke passed."
 completed=1

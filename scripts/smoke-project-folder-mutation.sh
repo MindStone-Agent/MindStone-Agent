@@ -214,13 +214,22 @@ config_hooks_run() {
 }
 CONFIG_HOOKS=""
 if anchors_only || config_hooks_run; then CONFIG_HOOKS=1; fi
+# The sshF form's control runs ssh, so the seal smoke skips it without an ssh client on PATH, and its mutants with it.
+SSH_FORMS="sshF"
+SSH_CLIENT=""
+if anchors_only || command -v ssh >/dev/null 2>&1; then SSH_CLIENT=1; fi
 not_applicable=0
-# not_applicable_here ID TAG: 0, saying so, when TAG is a (Z) check of a form this git can't run.
+# not_applicable_here ID TAG: 0, saying so, when TAG is a (Z) check of a form this host can't run.
 not_applicable_here() {
-  [[ -z "${CONFIG_HOOKS}" && "$2" == "(Z) "* ]] || return 1
+  [[ "$2" == "(Z) "* ]] || return 1
   local f="${2#*: }"; f="${f%% in *}"
-  [[ " ${CONFIG_HOOK_FORMS} " == *" ${f} "* ]] || return 1
-  echo "${1} not applicable on git ${GIT_V} (config-set hooks need 2.54.0)"
+  if [[ -z "${CONFIG_HOOKS}" && " ${CONFIG_HOOK_FORMS} " == *" ${f} "* ]]; then
+    echo "${1} not applicable on git ${GIT_V} (config-set hooks need 2.54.0)"
+  elif [[ -z "${SSH_CLIENT}" && " ${SSH_FORMS} " == *" ${f} "* ]]; then
+    echo "${1} not applicable (no ssh client on PATH)"
+  else
+    return 1
+  fi
   not_applicable=$((not_applicable + 1))
 }
 # seal_forms TAG: with MUTATION_SEAL_FORMS_FROM_TAG=1, SEAL_FORMS=<the form TAG names> (none for an (A) or (F) check),
@@ -732,11 +741,11 @@ if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 all=$((all - not_applicable))
 [[ -z "${MUTATION_EXPECT:-}" ]] || expect=$((expect - not_applicable))
 if [[ "${total}" -eq 0 && "${not_applicable}" -gt 0 ]]; then
-  echo "Project folder mutation check: none of the ${not_applicable} mutants selected applies on git ${GIT_V}; none ran, none counted."; completed=1; exit 0
+  echo "Project folder mutation check: none of the ${not_applicable} mutants selected applies here (git ${GIT_V}); none ran, none counted."; completed=1; exit 0
 fi
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -z "${ONLY:-}" && "${total}" -ne "${all}" ]]; then echo "ERROR: ${total} mutants ran, ${all} expected on this machine" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Project folder mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
-[[ "${not_applicable}" == 0 ]] || echo "Not applicable on git ${GIT_V}, not run and not counted: ${not_applicable} (config-set hooks need 2.54.0)."
+[[ "${not_applicable}" == 0 ]] || echo "Not applicable here (git ${GIT_V}), not run and not counted: ${not_applicable} (each named above)."
 completed=1
