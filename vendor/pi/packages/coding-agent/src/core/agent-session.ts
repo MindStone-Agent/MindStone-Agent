@@ -2440,8 +2440,9 @@ export class AgentSession {
 			this.settingsManager.getRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
-			// MindStone patch (overflow recovery): size summary requests by the provider's own count.
-			{ providerScale: this._providerTokenScale() },
+			// MindStone patch (overflow recovery): size summary requests by the provider's own count, for the
+			// model the summary is requested from.
+			{ providerScale: this._providerTokenScale(undefined, undefined, requestModel) },
 		);
 	}
 
@@ -2684,13 +2685,14 @@ export class AgentSession {
 		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
 		let assistantIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
-		// MindStone patch (overflow recovery): a reply written after a fallback compaction is not stale.
-		// A no-model fallback compaction is followed at once by its retry, and a provider that refuses
-		// quickly can answer within the same millisecond, so the timestamps alone would read the retry's
-		// overflow as older than the fallback and end recovery without a word. Other compactions keep
-		// the timestamp rule.
+		// MindStone patch (overflow recovery): a reply written after a recovery compaction is not stale.
+		// A reply's timestamp is set when its request starts, and a recovery compaction (a model summary
+		// or a no-model fallback) is followed at once by its retry, so the retry can start in the same
+		// millisecond the compaction entry was written. The timestamps alone would read the retry's
+		// overflow as older than the compaction and end recovery without a word. While a recovery is in
+		// progress, or after a fallback, branch order decides; other compactions keep the timestamp rule.
 		const latestIsFallback = Boolean((compactionEntry?.details as { fallback?: unknown } | undefined)?.fallback);
-		if (assistantIsFromBeforeCompaction && compactionEntry && latestIsFallback) {
+		if (assistantIsFromBeforeCompaction && compactionEntry && (latestIsFallback || this._overflowRecoveryAttempted)) {
 			const branchEntries = this.sessionManager.getBranch();
 			const compactionIndex = branchEntries.findIndex((entry) => entry.id === compactionEntry.id);
 			const replyIndex = branchEntries.findIndex(
@@ -2761,9 +2763,15 @@ export class AgentSession {
 						// Fall through to the failure event below; the fallback itself could not be applied.
 					}
 				}
+				// The wording names only the cuts without a model call this recovery actually applied.
+				const cuts = this._overflowFallbackAttempts;
+				const attempts =
+					cuts > 0
+						? `compacting and retrying, including ${cuts} ${cuts === 1 ? "cut" : "cuts"} without a model call`
+						: "compacting and retrying";
 				const errorMessage = contextOverflow
-					? "Context overflow recovery failed after compacting and retrying, including cuts without a model call. Try reducing context or switching to a larger-context model."
-					: "Truncated response recovery failed after compacting and retrying, including cuts without a model call.";
+					? `Context overflow recovery failed after ${attempts}. Try reducing context or switching to a larger-context model.`
+					: `Truncated response recovery failed after ${attempts}.`;
 				this._emit({
 					type: "compaction_end",
 					reason: "overflow",
@@ -2842,16 +2850,17 @@ export class AgentSession {
 	}
 
 	/**
-	 * The provider's prompt tokens over the characters/4 estimate, for the current model (at least 1):
-	 * the larger of the branch's own estimate and the ratio a context extension reported for the
-	 * request it actually sent. The branch estimate pairs each reply with the whole stored
-	 * conversation, so it reads low once an extension (the gateway's sliding window) trims requests.
+	 * The provider's prompt tokens over the characters/4 estimate, for the model the request goes to
+	 * (the current model unless given; at least 1): the larger of the branch's own estimate and the
+	 * ratio a context extension reported for the request it actually sent. Both are kept per model.
+	 * The branch estimate pairs each reply with the whole stored conversation, so it reads low once
+	 * an extension (the gateway's sliding window) trims requests.
 	 */
 	private _providerTokenScale(
 		pathEntries: SessionEntry[] = this.sessionManager.getBranch(),
 		overheadTokens: number = this._requestOverheadTokens(),
+		model: { provider: string; id: string } | undefined = this.model,
 	): number {
-		const model = this.model;
 		if (!model) return 1;
 		const branchScale = providerTokenScale(pathEntries, model, overheadTokens);
 		const reportedScale = this._extensionRunner?.getReportedProviderScale?.(model) ?? 1;

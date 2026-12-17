@@ -149,6 +149,8 @@ const cases = {
       const details = fallback.details.fallback;
       if (!(details.droppedCurrentTurnMessages > 0)) fail(`${label}: the fallback left out none of the current turn's messages: ${JSON.stringify(details)}`);
       if (fallback.estimatedTokensAfter > details.targetTokens) fail(`${label}: the fallback kept ${fallback.estimatedTokensAfter} tokens for a target of ${details.targetTokens}`);
+      // Step 4 leaves out only as many of the oldest rounds as it needs: what is kept stays near the target.
+      if (fallback.estimatedTokensAfter < details.targetTokens * 0.8) fail(`${label}: the fallback cut too deep, keeping ${fallback.estimatedTokensAfter} tokens for a target of ${details.targetTokens}`);
       if (!fallback.summary.includes(request)) fail(`${label}: the summary does not keep the current turn's request`);
       session.appendCompaction(fallback.summary, fallback.firstKeptEntryId, fallback.tokensBefore, fallback.details, false, undefined);
       for (const edit of fallback.edits) session.appendContextEdit(edit.targetId, edit.replacement);

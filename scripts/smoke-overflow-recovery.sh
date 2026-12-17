@@ -15,7 +15,8 @@
 # Direct checks (scripts/check-overflow-recovery.mjs) cover the near-zero length rule and the output cap, summary
 # requests sized by the provider's count and split when one still overflows, tool call arguments shortened by the
 # fallback with the system prompt and tools counted, the current turn's oldest rounds left out at a reply, and the
-# window's provider ratio. Last, no stub or gateway process may be left running.
+# window's provider ratio. Two vendored Pi tests cover a model switch on Pi's side. Last, no stub or gateway process
+# may be left running.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -462,7 +463,7 @@ const log = fs.readFileSync(process.argv[2], "utf8");
 const lines = log.split("\n").filter((line) => /context overflow recovery failed: .*no-model fallback/.test(line));
 const targets = lines.map((line) => Number((line.match(/for a target of (\d+)/) ?? [])[1] ?? NaN));
 if (JSON.stringify(targets) !== JSON.stringify([76800, 38400, 19200])) { console.error("capped: expected three fallbacks with targets 76800, 38400 and 19200, got " + JSON.stringify(targets)); process.exit(1); }
-if (!/context overflow recovery failed: Context overflow recovery failed after compacting and retrying, including cuts without a model call/.test(log)) { console.error("capped: the gateway did not log that recovery stopped"); process.exit(1); }
+if (!/context overflow recovery failed: Context overflow recovery failed after compacting and retrying, including 3 cuts without a model call/.test(log)) { console.error("capped: the gateway did not log that recovery stopped"); process.exit(1); }
 const rows = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const refused = rows.filter((r) => r.kind === "overflow-error" && r.marker === "TURN-80").length;
 if (refused !== 4) { console.error("capped: expected the turn and three retries to be refused, got " + refused + " refusals"); process.exit(1); }
@@ -471,6 +472,16 @@ if (refused !== 4) { console.error("capped: expected the turn and three retries 
 # 7. The window's count: the provider's own ratio is a floor under the margin, and is never taken from a stale reply.
 check "window: the provider's own ratio is a floor under the window count, and a reply kept across a compaction and a retry does not inflate it" \
   node scripts/check-overflow-recovery.mjs window-ratio
+
+# 7b. Pi's side of a model switch: the scale an extension reported for the old model, and the old model's replies on
+# the branch, size neither a summary nor a fallback for the new one. Two vendored Pi tests (faux provider, no network)
+# drive a session through the switch; both must run and pass.
+model_switch_scale() {
+  local log="${TEMP_RUNTIME}/model-switch-vitest.log"
+  (cd vendor/pi/packages/coding-agent && npx vitest --run test/suite/agent-session-boundaries.test.ts -t "after a model switch by the new model's count" >"${log}" 2>&1) || { tail -30 "${log}" >&2; return 1; }
+  grep -qE "Tests +2 passed" "${log}" || { echo "model-switch: expected 2 vendored tests to pass" >&2; tail -10 "${log}" >&2; return 1; }
+}
+check "model-switch: a provider scale learned on one model sizes neither a summary nor a fallback for another" model_switch_scale
 
 # 8. Nothing this run started is left running: every stub and the gateway are stopped.
 stop_processes

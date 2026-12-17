@@ -183,7 +183,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 			type: "compaction_end",
 			reason: "overflow",
 			errorMessage:
-				"Context overflow recovery failed after compacting and retrying, including cuts without a model call. Try reducing context or switching to a larger-context model.",
+				"Context overflow recovery failed after compacting and retrying. Try reducing context or switching to a larger-context model.",
 		});
 	});
 
