@@ -53,7 +53,7 @@ const DISCORD = "egress-discord-token-4407";
 // Every character the gateway's and Pi's own encoders change (URLSearchParams, encodeURIComponent, JSON.stringify):
 // ~ ! ' ( ) *, a space, + / = %, a quote, a backslash and a non-ASCII letter.
 const XV = 'egress-x~!\'()* +/=%"\\ü-4410';
-const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD, XV];
+const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD, XV, "egress-moved-kept-4412", "egress-rot-kept-4413"];
 const A = `http://127.0.0.1:${ports.httpA}`;
 const B = `http://127.0.0.1:${ports.httpB}`;
 const SA = `https://127.0.0.1:${ports.httpsA}`;
@@ -197,10 +197,19 @@ function percentDecoded(text, plus) {
   }
   return Buffer.from(out).toString("utf-8");
 }
+// Every base64 or base64url run of 8 or more characters, decoded from each of its four starting offsets.
+function base64RunsHold(text, value) {
+  const needle = Buffer.from(value, "utf-8");
+  for (const [run] of text.matchAll(/[A-Za-z0-9+/_-]{8,}/g)) {
+    const normal = run.replace(/-/g, "+").replace(/_/g, "/");
+    for (let offset = 0; offset < 4; offset += 1) if (Buffer.from(normal.slice(offset), "base64").includes(needle)) return true;
+  }
+  return false;
+}
 const holds = (text, value) => {
   const forms = [value, JSON.stringify(value).slice(1, -1), b64(value), b64(`${value}:`), b64url(value)];
   const texts = [text, percentDecoded(text, false), percentDecoded(text, true)];
-  return texts.some((each) => forms.some((form) => each.includes(form))) || [...text.matchAll(/basic ([A-Za-z0-9+/=]+)/gi)].some((match) => Buffer.from(match[1], "base64").toString("utf-8").includes(value));
+  return texts.some((each) => forms.some((form) => each.includes(form))) || base64RunsHold(text, value) || [...text.matchAll(/basic ([A-Za-z0-9+/=]+)/gi)].some((match) => Buffer.from(match[1], "base64").toString("utf-8").includes(value));
 };
 const seenAt = (side, value) => got[side].filter((record) => holds(JSON.stringify(record) + (record.body ?? ""), value) || holds(decodeURIComponentSafe(record.path ?? ""), value));
 function decodeURIComponentSafe(text) {
@@ -344,7 +353,69 @@ await pair("encoders: FormData body", XV, "provider-x.key", (base) => {
   return fetchText(`${base}/e-multipart`, { method: "POST", body: form });
 }, undefined, { rawBytes: true });
 await pair("encoders: a raw header", XV, "provider-x.key", (base) => fetchText(`${base}/e-raw`, { headers: { "x-api-key": XV } }), undefined, { rawBytes: true });
-ok("encoders: URLSearchParams (body, the Teams shape, query), encodeURIComponent (path, header), JSON.stringify, FormData and a raw header each reach their own address and send nothing to another");
+// The Gmail reply: a whole MIME message, the value in its text, base64url-encoded (connectors/email.ts), and the same in
+// standard base64; the subject is padded so the value starts at each of the three byte alignments.
+const mime = (pad) => ["To: someone@example.test", `Subject: Re: hello${"x".repeat(pad)}`, 'Content-Type: text/plain; charset="UTF-8"', "MIME-Version: 1.0", "", `Here it is: ${XV}`].join("\r\n");
+for (const pad of [0, 1, 2]) {
+  await pair(`encoders: Gmail reply, base64url of the message (alignment ${pad})`, XV, "provider-x.key", (base) => fetchText(`${base}/e-gmail-${pad}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw: Buffer.from(mime(pad)).toString("base64url"), threadId: "t1" }) }), undefined, { rawBytes: true });
+  await pair(`encoders: base64 of a message (alignment ${pad})`, XV, "provider-x.key", (base) => fetchText(`${base}/e-b64msg-${pad}`, { method: "POST", body: Buffer.from(mime(pad)).toString("base64") }), undefined, { rawBytes: true });
+}
+// The AWS SDK's query protocol (its STS calls): encodeURIComponent with ! ' ( ) * also encoded.
+const awsQuery = (text) => encodeURIComponent(text).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+await pair("encoders: AWS query form (STS)", XV, "provider-x.key", (base) => fetchText(`${base}/e-sts`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: `Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn&RoleSessionName=s&WebIdentityToken=${awsQuery(XV)}` }), undefined, { rawBytes: true });
+ok("encoders: URLSearchParams (body, the Teams shape, query), encodeURIComponent (path, header), JSON.stringify, FormData, a raw header, the Gmail reply's base64url and a message's base64 at each alignment, and the AWS query form each reach their own address and send nothing to another");
+
+// Values kept by value: where a kept value may go follows its last read, the current owner wins, and nothing is
+// allowed while the owner records can't be read.
+const ownersFile = join(dataDir, "admin", "secret-owners.json");
+const records = (change) => {
+  const data = JSON.parse(fs.readFileSync(ownersFile, "utf8"));
+  change(data.owners);
+  fs.writeFileSync(ownersFile, JSON.stringify(data, null, 2), { mode: 0o600 });
+};
+const sendTo = async (base, path, value) => {
+  reset();
+  const error = await fetchText(`${base}${path}`, { headers: { authorization: `Bearer ${value}` } }).then(() => undefined, (failure) => failure);
+  await sleep(60);
+  return { refused: String(error?.cause?.message ?? error?.message ?? "").includes(RULE), arrivedA: got.A.length, arrivedB: got.B.length };
+};
+const MOVED = VALUES[8];
+fs.writeFileSync(join(dataDir, "secrets", "provider-moved.key"), `${MOVED}\n`, { mode: 0o600 });
+records((owners) => { owners["provider-moved.key"] = { owner: "provider:moved", storedAt: "2026-01-01T00:00:00.000Z", address: A, boundAt: "2026-01-01T00:00:00.000Z#00000000", boundBy: "registration" }; });
+const movedFirst = await sendTo(A, "/kept-first", MOVED);
+check(!movedFirst.refused && movedFirst.arrivedA === 1, "kept: matched first", `the value bound to A didn't reach A: ${JSON.stringify(movedFirst)}`);
+// Deleted, then stored again under another owner, bound to B: the current owner wins.
+fs.rmSync(join(dataDir, "secrets", "provider-moved.key"));
+records((owners) => { delete owners["provider-moved.key"]; });
+fs.writeFileSync(join(dataDir, "secrets", "provider-other.key"), `${MOVED}\n`, { mode: 0o600 });
+records((owners) => { owners["provider-other.key"] = { owner: "provider:other", storedAt: "2026-01-01T00:00:00.000Z", address: B, boundAt: "2026-01-01T00:00:00.000Z#00000001", boundBy: "registration" }; });
+const otherAtB = await sendTo(B, "/kept-owner-b", MOVED);
+const otherAtA = await sendTo(A, "/kept-owner-a", MOVED);
+check(!otherAtB.refused && otherAtB.arrivedB === 1 && otherAtA.refused && otherAtA.arrivedA === 0, "kept: the current owner wins", `a value stored again under another owner, bound to B: at B ${JSON.stringify(otherAtB)}, at A ${JSON.stringify(otherAtA)}`);
+// Its address taken off, then deleted: kept with its last addresses (none), so it goes nowhere.
+records((owners) => { delete owners["provider-other.key"].address; delete owners["provider-other.key"].boundAt; delete owners["provider-other.key"].boundBy; });
+await sendTo(A, "/kept-unbound-read", "nothing-stored-here");
+fs.rmSync(join(dataDir, "secrets", "provider-other.key"));
+records((owners) => { delete owners["provider-other.key"]; });
+const lastAtA = await sendTo(A, "/kept-last-a", MOVED);
+const lastAtB = await sendTo(B, "/kept-last-b", MOVED);
+check(lastAtA.refused && lastAtA.arrivedA === 0 && lastAtB.refused && lastAtB.arrivedB === 0, "kept: last addresses", `a kept value went where it could go when first read, not last: at A ${JSON.stringify(lastAtA)}, at B ${JSON.stringify(lastAtB)}`);
+// A kept value whose last address is A (its file deleted, its record kept): allowed at A; while the owner records
+// can't be read, refused there too, and a request carrying nothing still goes.
+const ROT = VALUES[9];
+fs.writeFileSync(join(dataDir, "secrets", "provider-rot.key"), `${ROT}\n`, { mode: 0o600 });
+records((owners) => { owners["provider-rot.key"] = { owner: "provider:rot", storedAt: "2026-01-01T00:00:00.000Z", address: A, boundAt: "2026-01-01T00:00:00.000Z#00000002", boundBy: "registration" }; });
+await sendTo(A, "/kept-rot-read", ROT);
+fs.rmSync(join(dataDir, "secrets", "provider-rot.key"));
+const rotKept = await sendTo(A, "/kept-rot-a", ROT);
+fs.chmodSync(ownersFile, 0o000);
+const rotRecords = await sendTo(A, "/kept-rot-records", ROT);
+const rotPlain = await sendTo(A, "/kept-rot-plain", "nothing-stored-here");
+fs.chmodSync(ownersFile, 0o600);
+records((owners) => { delete owners["provider-rot.key"]; });
+check(!rotKept.refused && rotKept.arrivedA === 1, "kept: allowed at its last address", `a kept value didn't reach its last address: ${JSON.stringify(rotKept)}`);
+check(rotRecords.refused && rotRecords.arrivedA === 0 && !rotPlain.refused && rotPlain.arrivedA === 1, "kept: records unreadable", `while the owner records couldn't be read: the kept value ${JSON.stringify(rotRecords)}, a plain request ${JSON.stringify(rotPlain)}`);
+ok("values kept by value: the current owner wins, the last addresses apply, and none while the owner records can't be read");
 
 // 2. fetch with a dispatcher of its own, which may send anywhere (a proxy): a request with a stored value in it isn't
 // sent, even to its own address; one with none is. The undici package's own fetch is checked too.

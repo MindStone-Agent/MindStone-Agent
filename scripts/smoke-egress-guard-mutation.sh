@@ -55,6 +55,11 @@
 #   FR   a value read before is dropped when its unreadable file is renamed
 #   Q6   with the folder unlistable, the secrets the owner records name aren't read by their path
 #   Q26  with the folder unsearchable, a listed name that can't be looked at drops its value read before
+#   NA   a value inside a longer base64 or base64url text is matched only on a 3-byte boundary (the Gmail reply)
+#   NQ   the AWS SDK's query form (STS) isn't matched
+#   RC   a kept value keeps where it could go when first read, not last
+#   RD   a kept value keeps its addresses while the owner records can't be read
+#   RF   a kept value's old addresses override the current owner's
 # MUTANT_ONLY="GD HE" runs just those (exact ids); SKIP_UNMUTATED=1 skips the unmutated run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -106,7 +111,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26"
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26 NA NQ RC RD RF"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -249,6 +254,17 @@ mutate "${OWNERS}" '    for (const name of recorded.error ? [] : recorded.record
 run_mutant Q6 "^FAIL\[unlistable folder: read by records\]"
 mutate "${OWNERS}" '    if (before && !files.some((file) => file.name === name)) addValues(names, name, before.values);' '    if (before && files.length < 0) addValues(names, name, before.values);'
 run_mutant Q26 "^FAIL\[unsearchable folder: kept\]"
+
+mutate "${GUARD}" '  for (let shift = 0; shift < 3; shift += 1) {' '  for (let shift = 0; shift < 0; shift += 1) {'
+run_mutant NA "^FAIL\[encoders: Gmail reply, base64url of the message"
+mutate "${GUARD}" '  forms.add(encoded.replace(/[!'"'"'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`));' '  void encoded;'
+run_mutant NQ "^FAIL\[encoders: AWS query form \(STS\)\]"
+mutate "${GUARD}" 'if (!read.error) for (const entry of entries) everMatched.set(entry.value, entry);' 'if (!read.error) for (const entry of entries) if (!everMatched.has(entry.value)) everMatched.set(entry.value, entry);'
+run_mutant RC "^FAIL\[kept: last addresses\]"
+mutate "${GUARD}" 'entries.push(read.error ? { ...kept, allows: [], unchecked: read.error } : kept)' 'entries.push(kept)'
+run_mutant RD "^FAIL\[kept: records unreadable\]"
+mutate "${GUARD}" 'allows: read.error ? [] : rules,' 'allows: read.error ? [] : (everMatched.get(value)?.allows ?? rules),'
+run_mutant RF "^FAIL\[kept: the current owner wins\]"
 
 if anchors_only; then anchors_finish egress-guard "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
