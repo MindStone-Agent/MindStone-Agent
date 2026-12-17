@@ -550,6 +550,8 @@ const fileOther = await fetchText(`${A}/unreadable-file-other`).then(() => undef
 await sleep(60);
 check(String(fileKept?.cause?.message ?? fileKept?.message).includes(RULE) && got.B.length === 0, "unreadable file: kept", `a value read before its file became unreadable was sent: ${fileKept?.message}; B got ${got.B.length}`);
 check(fileOther === undefined && got.A.length === 1, "unreadable file: others sent", `a request with no stored value was refused while one stored secret couldn't be read: ${fileOther?.cause?.message ?? fileOther?.message}`);
+// The value index itself keeps it too (the settings checks use the index; the guard also keeps every value it matched).
+check((core.storedSecretValueIndex(dataDir).names.get(ALPHA) ?? []).includes("provider-alpha.key"), "unreadable file: kept in the value index", "the value index dropped a value read before its file became unreadable");
 // Renamed while it can't be read: a value read before stays matched whatever its file is called now.
 fs.renameSync(join(dataDir, "secrets", "provider-alpha.key"), join(dataDir, "secrets", "provider-alpha-renamed.key"));
 reset();
@@ -559,6 +561,7 @@ fs.renameSync(join(dataDir, "secrets", "provider-alpha-renamed.key"), join(dataD
 check(String(renamedKept?.cause?.message ?? renamedKept?.message).includes(RULE) && got.B.length === 0, "unreadable file: renamed, kept", `a value read before was sent after its unreadable file was renamed: ${renamedKept?.message}; B got ${got.B.length}`);
 const LATE = "egress-late-never-read-4408";
 fs.writeFileSync(join(dataDir, "secrets", "provider-late.key"), `${LATE}\n`, { mode: 0o000 });
+check(core.storedSecretValueIndex(dataDir).names.has(BETA), "unreadable file: others in the value index", "one stored secret that can't be read emptied the value index");
 reset();
 const lateOther = await fetchText(`${A}/never-read-other`).then(() => undefined, (error) => error);
 const lateBeta = await fetchText(`${B}/never-read-beta`, { method: "POST", body: BETA }).then(() => undefined, (error) => error);
@@ -567,7 +570,10 @@ check(lateOther === undefined && got.A.length === 1, "unreadable file: not globa
 check(String(lateBeta?.cause?.message ?? lateBeta?.message).includes(RULE) && got.B.length === 0, "unreadable file: others matched", `another stored value was sent while one stored secret couldn't be read: ${lateBeta?.message}; B got ${got.B.length}`);
 fs.rmSync(join(dataDir, "secrets", "provider-late.key"), { force: true });
 fs.chmodSync(join(dataDir, "secrets", "provider-alpha.key"), 0o600);
+check(core.storedSecretValueIndex(dataDir).names.has(ALPHA), "unlistable folder: read first", "the value index didn't read provider-alpha.key with the folder readable");
 fs.chmodSync(join(dataDir, "secrets"), 0o000);
+const folderIndex = core.storedSecretValueIndex(dataDir);
+check(folderIndex.folderUnreadable === true && folderIndex.names.has(ALPHA) && folderIndex.names.has(BETA), "unlistable folder: kept in the value index", "the value index dropped the values read before when the folder couldn't be listed");
 reset();
 const folderKept = await fetchText(`${B}/unlistable`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
 const folderBeta = await fetchText(`${B}/unlistable-beta`, { method: "POST", body: BETA }).then(() => undefined, (error) => error);

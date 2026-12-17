@@ -206,11 +206,11 @@ mutate "${OWNERS}" '      unreadableNames.push(file.name);
       addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);
       continue;' '      unreadableNames.push(file.name);
       return { names: new Map(), unreadable: [file.name] };'
-run_mutant FO "^FAIL\[unreadable file: others matched\]"
+run_mutant FO "^FAIL\[unreadable file: others in the value index\]"
 mutate "${OWNERS}" '      addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);' '      addValues(names, file.name, []);'
-run_mutant FU "^FAIL\[unreadable file: kept\]"
+run_mutant FU "^FAIL\[unreadable file: kept in the value index\]"
 mutate "${OWNERS}" '        else addValues(names, entry.name, entry.values);' '        else void entry;'
-run_mutant FD "^FAIL\[unlistable folder: kept\]"
+run_mutant FD "^FAIL\[unlistable folder: kept in the value index\]"
 mutate "${GUARD}" '  if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES) return' '  if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES * 4) return'
 run_mutant FB "^FAIL\[fail closed: dispatched body\]"
 mutate "${GUARD}" '        if (size > EGRESS_MAX_BODY_BYTES) return failHandler' '        if (size < 0) return failHandler'
