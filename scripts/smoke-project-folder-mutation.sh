@@ -488,12 +488,12 @@ installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_
 
 # The loop of links (40 hops fail closed) and an option's NAME=value read by its value (security review of #618, round 6).
 # The warning that git before 2.44 ignores GIT_NO_LAZY_FETCH (round 8, a warning, never a refusal).
-installer_mutant IW1 "(P11) git-2.40.0:" '  [[ -z "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]] || git_lazy_fetch_warning' '  :'
+installer_mutant IW1 "(P14) git-2.40.0:" '  [[ -z "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]] || git_lazy_fetch_warning' '  :'
 # Its version rule, from git's source: each boundary (security review of #618, round 8, N-a).
-installer_mutant IW2 "(P11) git-2.44.0:" '  (( ma < 2 || ( ma == 2 && mi < 45 ) )) || return 0' '  (( ma < 2 || ( ma == 2 && mi < 44 ) )) || return 0'
-installer_mutant IW3 "(P11) git-2.44.1:" ' 2.44) min=1 ;;' ' 2.44) min=2 ;;'
-installer_mutant IW4 "(P11) git-2.40.2:" ' 2.40) min=2 ;;' ' 2.40) min=3 ;;'
-installer_mutant IW5 "(P11) git-2.40.0-windows:" '([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p' '([0-9]+)\.([0-9]+)\.([0-9]+)$/\1 \2 \3/p'
+installer_mutant IW2 "(P14) git-2.44.0:" '  (( ma < 2 || ( ma == 2 && mi < 45 ) )) || return 0' '  (( ma < 2 || ( ma == 2 && mi < 44 ) )) || return 0'
+installer_mutant IW3 "(P14) git-2.44.1:" ' 2.44) min=1 ;;' ' 2.44) min=2 ;;'
+installer_mutant IW4 "(P14) git-2.40.2:" ' 2.40) min=2 ;;' ' 2.40) min=3 ;;'
+installer_mutant IW5 "(P14) git-2.40.0-windows:" '([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p' '([0-9]+)\.([0-9]+)\.([0-9]+)$/\1 \2 \3/p'
 installer_mutant I148 "(P6) cfg-global-file-loop: refused" '      if (( hops > 40 )); then IN_FOLDER_HIT="${out}/${part}"; return 0; fi' '      if (( hops > 40 )); then return 1; fi'
 installer_mutant I149 "(P6) cfg-global-ssh-option-value: refused" '        [[ "${word}" == *=* ]] || break' '        break'
 
