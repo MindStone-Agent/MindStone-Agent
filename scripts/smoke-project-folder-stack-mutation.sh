@@ -9,21 +9,25 @@
 #   SM4 the sandbox's ids ignored (always 1000:1000)      -> (S5) the agent's file isn't the folder owner's
 # Refuses to run unless the stack smoke passes whole on this checkout first. ONLY=<regex of ids> runs just those; a run
 # of none fails. Each mutant builds the stack's images again: expect several minutes each.
+# MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): builds nothing and runs no smoke; each mutant's texts are
+# checked against this checkout's files, exactly once each, in order (scripts/lib/mutation-anchors.sh).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
-T="$(mktemp -d "${HOME}/mindstone-project-stack-mutation.XXXXXX")"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
+if anchors_only; then T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-stack-mutation.XXXXXX")"
+else T="$(mktemp -d "${HOME}/mindstone-project-stack-mutation.XXXXXX")"; fi
 completed=""
 cleanup() { local status=$?; rm -rf "${T}"; if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the stack mutation check stopped before its end" >&2; status=1; fi; exit "${status}"; }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${T}"' EXIT; else trap cleanup EXIT; fi
 rc=0
-base_out="$(bash scripts/smoke-project-folder-stack.sh </dev/null 2>&1)" || rc=$?
-if [[ "${rc}" != 0 || "${base_out}" != *"Project folder stack smoke passed."* ]]; then
+anchors_only || base_out="$(bash scripts/smoke-project-folder-stack.sh </dev/null 2>&1)" || rc=$?
+if ! anchors_only && [[ "${rc}" != 0 || "${base_out}" != *"Project folder stack smoke passed."* ]]; then
   printf '%s\n' "${base_out}" | tail -n 8 >&2
   echo "REFUSED: the stack smoke does not pass whole on this checkout (exit ${rc}), so a killed mutant would prove nothing." >&2
   exit 1
 fi
-echo "base: the stack smoke passes whole on this checkout"
+anchors_only || echo "base: the stack smoke passes whole on this checkout"
 cat >"${T}/mutate.py" <<'PY'
 import sys
 path, *pairs = sys.argv[1:]
@@ -56,6 +60,10 @@ mutant() { # mutant ID TAG FILE OLD NEW [FILE OLD NEW...]
   echo "killed: ${id}  by  $(grep -m1 -F -- "FAIL: ${tag}" <<<"${out}" | cut -c1-140)"
   killed=$((killed + 1))
 }
+if anchors_only; then
+  # Each mutant's FILE OLD NEW triples, in order, on this checkout's files (its real run copies them).
+  mutant() { local id="$1"; [[ -z "${ONLY:-}" || "${id}" =~ ^(${ONLY})$ ]] || return 0; shift 2; while (( $# >= 3 )); do anchors_edit "$1" "$2" "$3"; shift 3; done; anchors_mutant "${id}"; }
+fi
 mutant SM1 "(S5) /v1/write /workspace/project/../x" sandbox/server.mjs 'async function confineWrite(path) {
   if (!PROJECT_DIR) {' 'async function confineWrite(path) {
   return;
@@ -69,6 +77,7 @@ mutant SM3 "(S4) a command's write to .git fails" deploy/docker/compose.project.
           create_host_path: false
 ' '' sandbox/server.mjs '  state.mounted = mounts.has(PROJECT_DIR);' '  state.mounted = true; state.roots = [await realpath(PROJECT_DIR), await realpath(SCRATCH_DIR), await realpath(TMP_DIR)]; return state;'
 mutant SM4 "(S5) a write lands on the host, owned by" deploy/docker/compose.yml '    user: "${MINDSTONE_SANDBOX_UID:-1000}:${MINDSTONE_SANDBOX_GID:-1000}"' '    user: "1000:1000"'
+if anchors_only; then anchors_finish project-folder-stack "exactly once"; fi
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 [[ -n "${ONLY:-}" || "${killed}" -eq 4 ]] || { echo "ERROR: ${killed} of 4 mutants killed" >&2; exit 1; }
 echo "Project folder stack mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

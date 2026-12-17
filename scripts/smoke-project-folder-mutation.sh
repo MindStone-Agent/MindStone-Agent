@@ -18,12 +18,16 @@
 # MUTATION_SMOKE_LIMIT=<seconds> (default 900): a smoke still running then is stopped, which is not a kill. After each
 # smoke, and every few seconds while one runs, git's fsmonitor daemons holding a file in this run's folders are stopped:
 # a mutant that lets git read the smoke's core.fsmonitor = true starts one, and git can wait on it without end.
+# MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): builds nothing and runs no smoke; each mutant's texts are
+# checked against the file its run copies from, exactly once each, in order (scripts/lib/mutation-anchors.sh).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder-mutation.XXXXXX")" && pwd -P)"
 # The installer smoke's folders, in a folder of this run's own (in the home, which the installer accepts as a parent).
-MUT_PARENT="$(cd -P "$(mktemp -d "${SMOKE_PROJECT_PARENT:-${HOME}}/mindstone-project-mutation.XXXXXX")" && pwd -P)"
+if anchors_only; then MUT_PARENT="${T}/parent"; mkdir -p "${MUT_PARENT}"
+else MUT_PARENT="$(cd -P "$(mktemp -d "${SMOKE_PROJECT_PARENT:-${HOME}}/mindstone-project-mutation.XXXXXX")" && pwd -P)"; fi
 export SMOKE_PROJECT_PARENT="${MUT_PARENT}"
 # stop_fsmonitors: stops each git fsmonitor daemon that holds a file in this run's folders (never another's).
 stop_fsmonitors() {
@@ -40,10 +44,10 @@ BUILT=(packages/mindstone-gateway/dist/sandbox-tools.js packages/mindstone-gatew
 mkdir -p "${T}/orig"
 for f in "${SOURCES[@]}"; do cp -p "${f}" "${T}/orig/$(basename "${f}")"; done
 build() { npx tsc -b packages/mindstone-core packages/mindstone-gateway >/dev/null; }
-build
+anchors_only || build
 declare -a SOURCE_SUMS=() BUILT_SUMS=()
 for f in "${SOURCES[@]}"; do SOURCE_SUMS+=("$(sum "${f}")"); done
-for f in "${BUILT[@]}"; do BUILT_SUMS+=("$(sum "${f}")"); done
+anchors_only || for f in "${BUILT[@]}"; do BUILT_SUMS+=("$(sum "${f}")"); done
 completed=""
 # A fresh mtime (no cp -p): tsc -b rebuilds only sources newer than their outputs, and a put-back source with its old
 # time would leave the mutant's build in place.
@@ -69,9 +73,9 @@ cleanup() {
   if [[ -z "${completed}" ]]; then echo "ERROR: the mutation check stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
   exit "${status}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${T}"' EXIT; else trap cleanup EXIT; fi
 # MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
-if [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
+if ! anchors_only && [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 # A docker that never runs: the docker-stack smoke checks `docker compose config` only where an engine may be used.
 mkdir -p "${T}/nodocker"
@@ -237,6 +241,15 @@ source_mutant() { # source_mutant ID KIND TAG FILE OLD NEW: written into FILE, b
   [[ "${file}" != *.ts ]] || build
   judge "${id}" "${kind}" "${tag}"
 }
+if anchors_only; then
+  # Each kind's OLD NEW pairs, in order, on the file its real run copies from (a source mutant's saved copy is that file).
+  anchors_pairs() { local file="$1" id="$2"; shift 3; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
+  installer_mutant() { selected "$1" || return 0; anchors_pairs install-stack.sh "$@"; }
+  seal_installer_mutant() { selected "$1" || return 0; anchors_pairs install-stack.sh "$@"; }
+  server_mutant() { selected "$1" || return 0; anchors_pairs sandbox/server.mjs "$@"; }
+  seal_server_mutant() { selected "$1" || return 0; anchors_pairs sandbox/git-sealed.mjs "$@"; }
+  source_mutant() { local id="$1" file="$4"; selected "${id}" || return 0; shift 4; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
+fi
 
 # === install-stack.sh: one mutant per refusal, then classification, ids, files and flags =============================
 installer_mutant I1 "(P6) missing: refused" $'  [[ -e "${given}" ]] || project_refuse "it doesn\'t exist"' '  :'
@@ -632,6 +645,7 @@ source_mutant D4 doctor "(D8) another folder at the approved path" packages/mind
 source_mutant D5 doctor "(D9) a hook manager in .git/hooks" packages/mindstone-core/src/doctor/doctor.ts '      for (const [i, hooks] of (result.hookManagers ?? []).entries()) {' '      for (const [i, hooks] of (result.hookManagers ?? []).slice(0, 0).entries()) {'
 source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-core/src/doctor/doctor.ts '        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can'"'"'t be checked`, result.error);' '        check(checks, "pass", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can'"'"'t be checked`, result.error);'
 
+if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
