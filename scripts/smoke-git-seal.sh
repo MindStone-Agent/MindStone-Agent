@@ -4,6 +4,8 @@
 # says. Each form below plants a marker program in the agent's folder that leaves a file when it runs, and is put in
 # each place git reads settings from: the system's file (a stand-in GIT_CONFIG_SYSTEM), yours (a stand-in HOME), an
 # includeIf in yours, the repository's own .git/config, a file it includes, its hooks folder, and your environment.
+# install.sh's commands run in a clone of their own: its update of an existing checkout reads that checkout's own
+# configuration, and is outside the seal (docs/operations/SANDBOX.md).
 #   (A)  the command set is every git command MindStone runs: each installer function that calls sgit, sgit in main
 #        (--version only), and each git call of the exec server
 #   (K)  the control: the same commands through plain git (sgit replaced by git; the server's module with its seal
@@ -77,12 +79,6 @@ rgit clone -q --bare "${CON_SRC}" "${CON}"
 rgit -C "${CON}" config uploadpack.allowFilter true
 FILE_URL="file://${CON}"
 CON_MAIN="$(rgit -C "${CON}" rev-parse main)"
-# The native installer's upstream: two commits, the second adding b.txt, so a checkout one behind has a fetch, a
-# checkout and a fast-forward to make (and a file to smudge).
-NUP_SRC="${TMP}/native-up-src"; NUP="${TMP}/native-up.git"
-rgit init -q -b main "${NUP_SRC}"; printf 'one\n' >"${NUP_SRC}/a.txt"; rgit -C "${NUP_SRC}" add -A; rgit -C "${NUP_SRC}" commit -q -m one
-printf 'b\n' >"${NUP_SRC}/b.txt"; rgit -C "${NUP_SRC}" add -A; rgit -C "${NUP_SRC}" commit -q -m two
-rgit clone -q --bare "${NUP_SRC}" "${NUP}"
 
 # --- The installer's functions, read from INSTALLER (main not run) ----------------------------------------------------
 INST_FNS="${TMP}/installer-functions.sh"
@@ -99,11 +95,11 @@ check "(A) installer: every function that runs git is in the command set${uncove
 # functions, run below as it runs them.
 NATIVE_FNS="${TMP}/native-functions.sh"
 : >"${NATIVE_FNS}"
-for fn in log sgit checkout_config_plain restore_generated update_checkout clone_checkout; do
+for fn in sgit restore_generated update_checkout clone_checkout; do
   awk -v f="${fn}" '!on && $0 ~ "^" f "\\(\\) \\{" { if ($0 ~ /\}$/) { print; exit } on = 1 } on { print } on && /^\}$/ { exit }' "${NATIVE_INSTALLER}" >>"${NATIVE_FNS}"
 done
 native_calls="$(awk '/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) } /^\}/ { fn = "" } /(^|[^A-Za-z0-9_-])sgit / && !/^sgit\(\)/ && !/^[[:space:]]*#/ { print (fn == "" ? "main" : fn) }' "${NATIVE_INSTALLER}" | sort -u | tr '\n' ' ')"
-check "(A) install.sh runs git through the same sealed sgit as install-stack.sh, in checkout_config_plain, restore_generated, update_checkout and clone_checkout only (${native_calls})" '[[ "$(grep "^sgit() {" "${NATIVE_INSTALLER}")" == "$(grep "^sgit() {" "${INSTALLER}")" && -n "$(grep "^sgit() {" "${INSTALLER}")" && "${native_calls}" == "checkout_config_plain clone_checkout restore_generated update_checkout " ]]'
+check "(A) install.sh runs git through the same sealed sgit as install-stack.sh, in restore_generated, update_checkout and clone_checkout only (${native_calls})" '[[ "$(grep "^sgit() {" "${NATIVE_INSTALLER}")" == "$(grep "^sgit() {" "${INSTALLER}")" && -n "$(grep "^sgit() {" "${INSTALLER}")" && "${native_calls}" == "clone_checkout restore_generated update_checkout " ]]'
 # The exec server's git calls: each gitRead([...]) in SERVER, run below as the server runs them.
 SERVER_CALLS="$(grep -oE 'gitRead\(\[[^]]*\]' "${SERVER}" | sed 's/^gitRead(//' || true)"
 check "(A) server: its git calls are found (gitRead), and gitRead runs the sealed module as this smoke does" '[[ -n "${SERVER_CALLS}" && -f "${SEALED_MODULE}" ]] && grep -qF "return sealedGit([\"--git-dir\", join(PROJECT_DIR, \".git\"), ...args], {" "${SERVER}" && grep -qF "env: { PATH: process.env.PATH || \"/usr/local/bin:/usr/bin:/bin\", HOME: SCRATCH_DIR, GIT_OPTIONAL_LOCKS: \"0\", LANG: \"C\" }," "${SERVER}" && ! grep -qE "spawn\\(\"git\"" "${SERVER}"'
@@ -153,10 +149,8 @@ JS
 # in your environment.
 CONFIG_PLACES="system global includeif local localinclude"
 CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter filtereq filterprocess filterfuture textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
-# The native forms go in install.sh's own checkout (its .git/config), the place it updates.
-NATIVE_FORMS="nhook ninclude nfilter nuploadpack nvcs"
-FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envproxy envaskpass envexecpath userproto partialclone ${NATIVE_FORMS}"
-places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env* | userproto) echo env ;; partialclone) echo local ;; n*) echo native ;; *) echo "${CONFIG_PLACES}" ;; esac; }
+FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envproxy envaskpass envexecpath userproto partialclone"
+places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env* | userproto) echo env ;; partialclone) echo local ;; *) echo "${CONFIG_PLACES}" ;; esac; }
 # S probes, per form (the seal must hold them back); R probes (control only; a path no MindStone command takes).
 s_probes() {
   case "$1" in
@@ -271,7 +265,6 @@ setup() {
   if [[ "${f}" == filterfuture ]]; then printf 'one\n' >"${P}/a.txt"; touch -t 210001010000 "${P}/a.txt"; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true; fi
   DEV_ENV=()
   PC=""
-  NATIVE=""
   case "${place}" in
     hooks)
       case "${f}" in
@@ -296,24 +289,6 @@ setup() {
         envexecpath) marker "${m}/exec/git-remote-http" "${f}.env"; DEV_ENV=(GIT_EXEC_PATH="${m}/exec") ;;
       esac ;;
     *)
-      if [[ "${place}" == native ]]; then
-        # install.sh's checkout, one commit behind its upstream, with the form in its own configuration.
-        local nm="${P}/m/native" t="${f}.native"
-        NATIVE="${SCRATCH}/native"; rm -rf "${NATIVE}"
-        rgit clone -q "file://${NUP}" "${NATIVE}"; rgit -C "${NATIVE}" reset -q --hard HEAD~1
-        case "${f}" in
-          nhook) marker "${nm}/hook" "${t}"
-            printf '[hook "seal"]\n\tcommand = %s\n\tevent = post-checkout\n\tevent = post-merge\n\tevent = reference-transaction\n' "${nm}/hook" >>"${NATIVE}/.git/config" ;;
-          ninclude) marker "${nm}/hook" "${t}"
-            printf '[hook "seal"]\n\tcommand = %s\n\tevent = post-checkout\n\tevent = post-merge\n\tevent = reference-transaction\n' "${nm}/hook" >"${nm}/inc.gitconfig"
-            printf '[include]\n\tpath = %s\n' "${nm}/inc.gitconfig" >>"${NATIVE}/.git/config" ;;
-          nfilter) marker "${nm}/filter" "${t}" cat; printf '* filter=seal\n' >"${nm}/attributes"
-            printf '[filter "seal"]\n\tclean = %s\n\tsmudge = %s\n[core]\n\tattributesFile = %s\n' "${nm}/filter" "${nm}/filter" "${nm}/attributes" >>"${NATIVE}/.git/config" ;;
-          nuploadpack) marker "${nm}/uploadpack" "${t}"; rgit -C "${NATIVE}" config remote.origin.uploadpack "${nm}/uploadpack" ;;
-          nvcs) marker "${P}/bin/git-remote-sealzz" "${t}"; rgit -C "${NATIVE}" config remote.origin.vcs sealzz; DEV_ENV=(PATH="${P}/bin:${PATH}") ;;
-        esac
-        return 0
-      fi
       if [[ "${f}" == partialclone ]]; then
         # A --source checkout that is a partial clone missing its trees, whose configuration names the program that
         # fetches them (the agent's).
@@ -359,8 +334,7 @@ installer_run() {
     # shellcheck disable=SC1090
     source "${INST_FNS}" >/dev/null 2>&1
     set +e +u +o pipefail
-    # The control: plain git, and install.sh's guard (checkout_config_plain) not asked.
-    if [[ "${mode}" == control ]]; then sgit() { git "$@"; }; checkout_config_plain() { return 0; }; fi
+    if [[ "${mode}" == control ]]; then sgit() { git "$@"; }; fi
     INSTALL_DIR="${INSTALL}"; CONSOLE_GIT_URL="${FILE_URL}"
     {
       # M: what the installer runs.
@@ -370,8 +344,7 @@ installer_run() {
       (clone_console v1)
       (describe_source "${P}"); [[ -z "${PC}" ]] || (describe_source "${PC}")
       # install.sh's: a clone, the generated files restored, an update.
-      if [[ -n "${NATIVE}" ]]; then (restore_generated "${NATIVE}" main); (update_checkout "${NATIVE}" main)
-      else rm -rf "${SCRATCH}/native"; (clone_checkout "${FILE_URL}" main "${SCRATCH}/native"); (restore_generated "${SCRATCH}/native" main); (update_checkout "${SCRATCH}/native" main); fi
+      rm -rf "${SCRATCH}/native"; (clone_checkout "${FILE_URL}" main "${SCRATCH}/native"); (restore_generated "${SCRATCH}/native"); (update_checkout "${SCRATCH}/native" main)
       (submodules "${P}")
       (on_path_in "${P}" no-such-program)
       (config_files "${P}"); (config_list "${P}"); (config_hooks_path "${P}")
@@ -492,16 +465,15 @@ check "(F) install.sh update_checkout: fetched and fast-forwarded to the branch'
 mkdir -p "${NAT}/vendor/pi/packages/ai/src"
 for f in package-lock.json vendor/pi/package-lock.json vendor/pi/packages/ai/src/models.generated.ts vendor/pi/packages/ai/src/image-models.generated.ts; do printf '{}\n' >"${NAT}/${f}"; done
 rgit -C "${NAT}" add -A; rgit -C "${NAT}" commit -q -m generated; printf 'changed\n' >"${NAT}/package-lock.json"
-n_run "restore_generated ${NAT} main"
+n_run "restore_generated ${NAT}"
 check "(F) install.sh restore_generated: the committed package-lock.json is back" '[[ "$(cat "${NAT}/package-lock.json")" == "{}" ]]'
-# install.sh's guard: a checkout whose own configuration holds a key a clone doesn't write is left as it is, saying
-# which key and how to update it; an include and the worktree's own configuration are keys too.
-for k in "pull.rebase=true" "include.path=/nowhere.gitconfig" "extensions.worktreeConfig=true"; do
-  NG="${TMP}/native-g"; rm -rf "${NG}"; rgit clone -q "file://${NUP}" "${NG}"; rgit -C "${NG}" reset -q --hard HEAD~1
-  rgit -C "${NG}" config "${k%%=*}" "${k#*=}"; before="$(rgit -C "${NG}" rev-parse HEAD)"; lk="$(printf '%s' "${k%%=*}" | tr '[:upper:]' '[:lower:]')"
-  g_out="$( ( set +e +u; cd / || exit 1; log() { printf '%s\n' "$*"; }; source "${NATIVE_FNS}" >/dev/null 2>&1; set +e +u +o pipefail; restore_generated "${NG}" main; update_checkout "${NG}" main; echo "rc=$?" ) 2>&1 </dev/null)"
-  check "(F) install.sh with ${k%%=*} set: not updated, the install goes on, saying which key and how to update by hand" '[[ "$(rgit -C "${NG}" rev-parse HEAD)" == "${before}" && "${g_out}" == *"rc=0"* && "${g_out}" == *"Not updating ${NG}: its git configuration sets ${lk}, which a fresh clone doesn"* && "${g_out}" == *"git -C ${NG} pull --ff-only origin main"* && "$(grep -c "Not updating" <<<"${g_out}")" == 1 ]]'
-done
+# --branch on an existing checkout cloned at another branch: install.sh switches it to that branch, at its commit.
+rgit -C "${CON_SRC}" checkout -q -b dev; rgit -C "${CON_SRC}" commit -q --allow-empty -m dev; rgit -C "${CON_SRC}" push -q "${CON}" dev 2>/dev/null
+rgit -C "${CON_SRC}" checkout -q main; CON_DEV="$(rgit -C "${CON}" rev-parse dev)"
+NB="${TMP}/native-b"
+n_run "clone_checkout ${FILE_URL} main ${NB}"
+n_run "restore_generated ${NB}; update_checkout ${NB} dev" >/dev/null
+check "(F) install.sh --branch dev on a checkout cloned at main: switched to dev, at its commit" '[[ -n "${CON_DEV}" && "$(rgit -C "${NB}" rev-parse HEAD 2>/dev/null)" == "${CON_DEV}" && "$(rgit -C "${NB}" symbolic-ref --short HEAD 2>/dev/null)" == dev ]]'
 check "(F) server: its git calls answer sealed (the index lists a.txt; the configuration lists the repository's own setting)" '[[ "${srv_out}" == *"a.txt"* && "${srv_out}" == *"sealtest.key"* && "${srv_out}" != *"ERR "* ]]'
 
 echo "== (N) the one-sink check =="

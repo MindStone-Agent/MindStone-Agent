@@ -525,11 +525,6 @@ seal_installer_mutant IS18 "(Z) installer: partialclone in local" ' GIT_NO_LAZY_
 seal_installer_mutant IS19 "(Z) installer: envexecpath in env" ' -u GIT_EXEC_PATH -u GIT_CONFIG ' ' -u GIT_CONFIG '
 seal_installer_mutant IS20 "(Z) installer: envparams in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND'
 # install.sh's copy of sgit, which must be install-stack.sh's (security review of #618, round 7, S2-3).
-# install.sh's guard: git runs in its checkout only when that checkout's own configuration is a clone's (security review
-# of #618, round 8, S2-B): the guard off, a key let through, an include let through.
-seal_native_mutant IN2 "(Z) installer: nhook in native" '  [[ -n "${extra}" ]] || return 0' '  return 0'
-seal_native_mutant IN3 "(Z) installer: nhook in native" '"branch.${branch}.remote" | "branch.${branch}.merge") ;;' '"branch.${branch}.remote" | "branch.${branch}.merge" | hook.*) ;;'
-seal_native_mutant IN4 "(Z) installer: ninclude in native" '"branch.${branch}.remote" | "branch.${branch}.merge") ;;' '"branch.${branch}.remote" | "branch.${branch}.merge" | include.* | includeif.*) ;;'
 seal_native_mutant IN1 "(A) install.sh runs git through the same sealed sgit" ' git -c core.hooksPath=/dev/null -c core.fsmonitor=false' ' git -c core.fsmonitor=false'
 seal_server_mutant SS1 "(Z) server: confighook in system" '  GIT_CONFIG_NOSYSTEM: "1",
 ' ''
@@ -700,9 +695,9 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 277 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 274 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
-all=277
+all=274
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
