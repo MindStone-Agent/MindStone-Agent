@@ -48,8 +48,8 @@ $allowed = @(
 )
 foreach ($path in $allowed) { $why = Refusal $path; Check "allowed: $path" ($why -eq '') $why }
 $refused = @(
-    @('\\server\share\game', 'it is a network folder (a UNC path)'),
-    @('//server/share/game', 'it is a network folder (a UNC path)'),
+    @('\\server\share\game', 'it is a network folder (a UNC path), which Docker Desktop shares unreliably'),
+    @('//server/share/game', 'it is a network folder (a UNC path), which Docker Desktop shares unreliably'),
     @('C:game', 'it is not a path on a drive of this computer'),
     @('C:\', "it is a drive's root"),
     @('D:/', "it is a drive's root"),
@@ -61,7 +61,10 @@ $refused = @(
     @('C:\Windows', 'it is a system folder (C:\Windows), or inside one'),
     @('c:\windows\system32\x', 'it is a system folder (C:\Windows), or inside one'),
     @('C:\Program Files\Game', 'it is a system folder (C:\Program Files), or inside one'),
-    @('C:\PROGRAM FILES (X86)\Game', 'it is a system folder (C:\Program Files (x86)), or inside one'),
+    # Parentheses aren't in the character rule, which is checked first: a folder under Program Files (x86) is refused
+    # for them before the system-folder rule is reached.
+    @('C:\PROGRAM FILES (X86)\Game', 'the path may hold only letters, digits, spaces and . _ / @ + -'),
+    @('C:\PROGRAM FILES\Game', 'it is a system folder (C:\Program Files), or inside one'),
     @('C:\ProgramData\Game', 'it is a system folder (C:\ProgramData), or inside one'),
     @('C:\Users\Dev', 'it is a home folder (C:\Users\Dev), or contains one; use a folder of its own, such as C:\Users\Dev\projects\my-game'),
     @('c:\users\dev\', 'it is a home folder (C:\Users\Dev), or contains one; use a folder of its own, such as C:\Users\Dev\projects\my-game'),
@@ -133,8 +136,8 @@ foreach ($marker in @('gitmodules', 'config', 'modules', 'none')) {
 $probe = Join-Path ([IO.Path]::GetTempPath()) ("msa-project-rules-" + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory((Join-Path $probe '.git'))
 $sensitive = -not [IO.Directory]::Exists((Join-Path $probe '.GIT'))
-Check 'caseless: on a folder where .GIT is not .git, no' (-not (Test-ProjectCaseless $probe))
 if ($sensitive) {
+    Check 'caseless: on a folder where .GIT is not .git, no' (-not (Test-ProjectCaseless $probe))
     [void][IO.Directory]::CreateDirectory((Join-Path $probe '.GIT'))
     Check 'caseless: a folder with its own .git and a separate .GIT (case-sensitive) is not caseless' (-not (Test-ProjectCaseless $probe))
 } else {
@@ -144,9 +147,12 @@ if ($sensitive) {
 
 # --- -Project refused on every host, for now --------------------------------------------------------------------------
 # The installer prints its error on the host (the information stream) and then stops with a general one: both are read.
+# It writes "[MindStone install error] " and the message with two Write-Host calls (install-stack.ps1, Install-MindStoneStack's
+# catch), which come back as two records, each on a line of its own, and a long message wraps at the session's width: the
+# output is read wide and its whitespace collapsed to single spaces, so the checks read it as one line.
 function Invoke-Installer([hashtable]$Arguments) {
-    $printed = & { try { Install-MindStoneStack @Arguments -EndOfScript 'yes'; 'NOT STOPPED' } catch { "STOPPED: $($_.Exception.Message)" } } 6>&1 2>&1 | Out-String
-    return $printed
+    $printed = & { try { Install-MindStoneStack @Arguments -EndOfScript 'yes'; 'NOT STOPPED' } catch { "STOPPED: $($_.Exception.Message)" } } 6>&1 2>&1 | Out-String -Width 4096
+    return ($printed -replace '\s+', ' ')
 }
 $notYet = "A project folder isn't supported on Windows yet; it needs its Windows test first."
 foreach ($run in @(
