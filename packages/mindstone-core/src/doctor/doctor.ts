@@ -122,8 +122,9 @@ function projectMoved(recorded: string | undefined, result: { dev?: string; ino?
 }
 
 /**
- * A hook manager in the project folder's .git/hooks (#613): its hooks (HOOKS, the names in .git/hooks) run the commands
- * listed in FILE, which the agent can edit. NOTICE says so in a sentence.
+ * A hook in the project folder's .git/hooks that runs files the agent can edit (#613): MANAGER names what runs them (a
+ * hook manager, npm or make, or "hook"), HOOKS the names in .git/hooks, FILE what they run (the file listing the commands,
+ * a file in the folder, or the hook itself). NOTICE says so in a sentence.
  */
 export type SandboxHookManager = { manager: string; hooks: string[]; file: string; notice: string };
 
@@ -862,13 +863,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     } else {
       check(checks, "info", "sandbox.project", "No project folder (install-stack.sh --project <path> sets one)", "the sandbox's working folders are in memory, per conversation");
     }
-    // Hook managers in the folder's .git/hooks run commands listed in files the agent can edit: named, never refused.
+    // Hooks in the folder's .git/hooks that run files the agent can edit (hook managers among them): named, never refused.
     if (projectDir && result?.ok && result.project !== null) {
       if (result.hookManagers === null) {
         check(checks, "warn", "sandbox.project.hooks", "Whether a git hook in the project folder's .git/hooks runs commands from files the agent can edit can't be checked", "the sandbox can't read .git/hooks; read the agent's changes before you commit there");
       }
       for (const [i, hooks] of (result.hookManagers ?? []).entries()) {
-        check(checks, "warn", i === 0 ? "sandbox.project.hooks" : `sandbox.project.hooks (${i + 1})`, `In the project folder, ${hooks.notice}`, `Read the agent's changes to ${hooks.file} before you commit there`);
+        check(checks, "warn", i === 0 ? "sandbox.project.hooks" : `sandbox.project.hooks (${i + 1})`, `${hooks.notice.charAt(0).toUpperCase()}${hooks.notice.slice(1)}`, "Read the agent's changes there before you run that git command");
       }
     }
     const godot = (env.MINDSTONE_GODOT_VERSION || "").trim();

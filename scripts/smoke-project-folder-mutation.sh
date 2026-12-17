@@ -324,9 +324,13 @@ installer_mutant I93 "(P6) cfg-sshcommand: refused" '      core.fsmonitor | core
 installer_mutant I94 "(P6) cfg-diff-external: refused" 'sequence.editor | diff.external | gpg.program' 'sequence.editor | gpg.program'
 installer_mutant I95 "(P6) cfg-filter: refused" 'filter.*.clean | filter.*.smudge | filter.*.process | ' ''
 installer_mutant I96 "(P6) cfg-merge: refused" 'diff.*.textconv | merge.*.driver | ' 'diff.*.textconv | '
-installer_mutant I97 "(P6) cfg-hookspath-link: refused" '        [[ "${real}/$(basename "${a}")" -ef "${dir}" ]] || return 0' '        :'
-installer_mutant I98 "(P6) cfg-global-file: refused" '      if in_folder "${dir}" "${file}" "${dir}"; then why=' '      if false; then why='
-installer_mutant I99 "(P6) cfg-unreadable: refused" $'    2) project_refuse "its git configuration can\'t be read' $'    2) : "its git configuration can\'t be read'
+# The one rule (#613, round 6): a link at the last part followed; I97 named the old parent walk's link case.
+installer_mutant I97 "(P6) cfg-global-file-link: refused" '    if [[ -L "${out}/${part}" ]]; then' '    if false; then'
+# A configuration file is checked twice (#613, round 6): each file git would read, before the list, and each file as git
+# lists it. Either alone refuses a file in the folder, so I98 takes out both; I130 takes out the first alone (a file not
+# made yet, which git doesn't list).
+installer_mutant I98 "(P6) cfg-global-file: refused" '      if in_folder "${dir}" "${file}" "${dir}"; then why=' '      if false; then why=' '  done <<<"$(config_files "${dir}")"' '  done <<<""'
+installer_mutant I99 "(P6) cfg-unreadable: refused" $'      project_refuse "its git configuration can\'t be read (git config' $'      : "its git configuration can\'t be read (git config'
 installer_mutant I100 "(P6) cfg-global-hooks: refused" 'in_folder "${dir}" "${value%/}/pre-commit" "${dir}"' 'in_folder "${dir}" "${value%/}/pre-commit" "$(dirname "${file}")"'
 installer_mutant I101 "(P6c) settings that point outside" '    "~/"*) p="${HOME}/${p#"~/"}" ;;' '    "~/"*) p="${base}/${p#"~/"}" ;;'
 installer_mutant I102 "(P6) home-link: refused" '    if [[ -n "${real}" && "${real}" != "${h}" ]]; then homes+=("${real}"); fi' '    :'
@@ -343,7 +347,7 @@ installer_mutant I109 "(P6) nested-bare-refs: refused" ' && printf "%s/HEAD//" "
 # Aliases with "!", shell syntax beyond one simple command, and quotes taken out as the shell does (round 3).
 installer_mutant I110 "(P6) cfg-alias-plain: refused" '        case "${key}" in alias.*) why="git runs an alias' '        case "${key}" in alias-never.*) why="git runs an alias'
 installer_mutant I111 "(P6) cfg-shell-list: refused" '        if shell_syntax "${value}"; then why=' '        if false; then why='
-installer_mutant I112 "(P6) cfg-quote-join: refused" $'| tr -d "\\"\'")"' $'| tr "\\"\'" \'  \')"'
+installer_mutant I112 "(P6) cfg-quote-join: refused" '      q="${c}"; have=1' '      if [[ -n "${have}" ]]; then word="${w#!}"; [[ -z "${word}" ]] || WORDS+=("${word}"); fi; w=""; have=""'
 # The scope split: yours and the system's read for what git runs on its own (security review of #618, round 4).
 installer_mutant I113 "(P6c) cfg-global-alias-ok" '        case "${key}" in alias.*) [[ -n "${strict}" ]] || continue ;; esac' '        :'
 installer_mutant I114 "(P6) cfg-global-hookspath-abs: refused" '    case "${scope}" in system | global) strict="" ;; *) strict=1 ;; esac' '    case "${scope}" in system | global) continue ;; *) strict=1 ;; esac'
@@ -358,13 +362,34 @@ installer_mutant I119 "(P6) cfg-trailer-cmd: refused" 'trailer.*.cmd | trailer.*
 installer_mutant I120 "(P6) cfg-shell-ifs: refused" '    [[ "${word}" != *'"'"'$'"'"'* || "${word}" =~ ${PLAIN_PARAM_RE} ]] || return 0' '    :'
 installer_mutant I121 "(P6) cfg-shell-ansi-c-plain: refused" $'  [[ "$1" != *\'$\'[\\\'\\"]* ]] || return 0' '  :'
 installer_mutant I122 "(P6) cfg-shell-subshell: refused" ';&|<>()' ';&|<>'
-installer_mutant I123 "(P6) cfg-quote-join-single: refused" $'| tr -d "\\"\'")"' $'| tr -d \'"\')"'
+installer_mutant I123 "(P6) cfg-quote-join-single: refused" $'    elif [[ "${c}" == "\'" || "${c}" == \'"\' ]]; then' $'    elif [[ "${c}" == \'"\' ]]; then'
 installer_mutant I124 "(P6) cfg-shell-newline: refused" $'  [[ "$1" != *$\'\\n\'* && "$1" != *$\'\\r\'* ]] || return 0' '  :'
 installer_mutant I125 "(P6) cfg-shell-param-default: refused" "SHELL_PARAM_BRACED='[\$][{][A-Za-z_][A-Za-z0-9_]*[}]'" "SHELL_PARAM_BRACED='[\$][{][^}]*[}]'"
 # A pipeline in yours or the system's, read a part at a time (security review of #618, round 4).
 installer_mutant I127 "(P6) cfg-global-pager-pipe-in: refused" '            [[ "${rest}" == *"|"* ]] || break' '            break'
 # Hook managers in .git/hooks named at approval, never refused (security review of #618, round 4).
 installer_mutant I126 "(P6h) hooks-pre-commit" '    [[ "${GIT_HOOK_NAMES}" == *" ${name} "* && -f "${f}" && -x "${f}" ]] || continue' '    continue'
+# The one rule for every path the installer trusts (#613, round 6), and what it reads.
+installer_mutant I129 "(P6) cfg-global-path-program: refused" '    if in_folder "${dir}" "${e}/${name}" "${dir}"; then PATH_ENTRY=' '    if false; then PATH_ENTRY='
+installer_mutant I130 "(P6) cfg-global-file-dangling: refused" '  done <<<"$(config_files "${dir}")"' '  done <<<""'
+installer_mutant I131 "(P6) cfg-diff-external: refused" '  [[ "$2" == */* && "${2%%/*}" != *=* ]]' '  false'
+installer_mutant I132 "(P6c) cfg-global-ssh-controlpath" '  [[ "$2" == */* && "${2%%/*}" != *=* ]]' '  [[ "$2" == */* ]]'
+installer_mutant I133 "(P6c) cfg-global-editor-quoted" '      if [[ "${c}" == "${q}" ]]; then q=""; else w+="${c}"; fi' '      if [[ "${c}" == "${q}" ]]; then q=""; elif [[ "${c}" == [[:space:]] ]]; then WORDS+=("${w}"); w=""; else w+="${c}"; fi'
+installer_mutant I134 "(P6c) cfg-global-credential-args" 'PLAIN_PARAM_RE="^(${SHELL_PARAM_BRACED}|[$][A-Za-z_][A-Za-z0-9_]*|${SHELL_PARAM_SPECIAL})' 'PLAIN_PARAM_RE="^(${SHELL_PARAM_BRACED}|[$][A-Za-z_][A-Za-z0-9_]*'
+installer_mutant I135 "(P6c) cfg-global-credential-helper" '|| prefix="git-credential-" ;;' '|| prefix="" ;;'
+installer_mutant I136 "(P6) hooks-link: refused" '    if in_folder "${dir}" "${hooks}${a:+/${a}}" "${dir}"; then' '    if false; then'
+installer_mutant I137 "(P6h) hooks-global-hookspath" '  rc=0; notices="$(hook_notices "${dir}" "${hooks}")" || rc=$?' '  rc=0; notices="$(hook_notices "${dir}")" || rc=$?'
+installer_mutant I138 "(P6h) hooks-npm-pre-commit" '    for manager in pre-commit lefthook husky lint-staged pre-commit-npm yorkie captainhook hk; do' '    for manager in pre-commit lefthook husky lint-staged; do'
+installer_mutant I139 "(P6h) hooks-exec-script" '    done <<<"$(hook_runs "${dir}" "${content}")"' '    done <<<""'
+installer_mutant I140 "(P6h) hooks-lfs-only" 'then echo lfs; return 0; fi' 'then :; fi'
+installer_mutant I141 "(P6h) hooks-plain" '    [[ -n "${found}" ]] || lines+="14"' '    [[ -n "x" ]] || lines+="14"'
+installer_mutant I147 "(P6) cfg-worktree-file-link: refused" $'printf \'local\\t%s\\nworktree\\t%s\\n\' "${dir}/.git/config" "${dir}/.git/config.worktree"' $'printf \'local\\t%s\\n\' "${dir}/.git/config"'
+# The reviewer's surviving hand mutants on round-5 and round-3 code (security review of #618, round 5).
+installer_mutant I142 "(P6) cfg-global-pager-pipe-unchecked: refused" '            if [[ -z "${part//[[:space:]]/}" ]] || shell_syntax "${part}"; then why=' '            if [[ -z "${part//[[:space:]]/}" ]]; then why='
+installer_mutant I143 "(P6) cfg-worktree-alias: refused" '    case "${scope}" in system | global) strict="" ;; *) strict=1 ;; esac' '    case "${scope}" in system | global | worktree) strict="" ;; *) strict=1 ;; esac'
+installer_mutant I144 "(P6h) hooks-pre-commit-config" '          file="${file#--config=}"; file="${file:-.pre-commit-config.yaml}" ;;' '          file=.pre-commit-config.yaml ;;'
+installer_mutant I145 "(P6) cfg-shell-locale-quote: refused" $'  [[ "$1" != *\'$\'[\\\'\\"]* ]] || return 0' $'  [[ "$1" != *\'$\'[\\\']* ]] || return 0'
+installer_mutant I146 "(P6) nested-bare-head-link: refused" '{ [ -e "$d/HEAD" ] || [ -L "$d/HEAD" ]; }' '[ -e "$d/HEAD" ]'
 # The case-insensitive probe: on such a folder (the macOS default) taking it out must fail; on a case-sensitive one,
 # forcing it on must.
 PROBE="${T}/probe"; mkdir -p "${PROBE}/.git"
@@ -389,6 +414,9 @@ if [[ -n "${CASELESS_HERE}" ]]; then
   installer_mutant I64 "(P6) home-other-path-library: refused" 'is_or_under "${dir}" "${home}/Library"; then' 'inside_or_at "${dir}" "${home}/Library"; then'
   # Names looked up as git looks them up (security review of #618, round 4): matched by name instead (ASCII case only),
   # objectſ is missed.
+  # The one rule's identity test (#613, round 6): the folder named in another case is the folder.
+  installer_mutant I128 "(P6) cfg-hookspath-case: refused" '    if [[ "${out:-/}" -ef "${dir}" && "${part}" != .git' '    if [[ "${out:-/}" == "${dir}" && "${part}" != .git'
+  server_mutant S72 "(C17) hookspath-case: a write" '    if (part !== ".git" && sameFile(await statOrNone(out || "/"), project)' '    if (part !== ".git" && (out || "/") === PROJECT_DIR'
   installer_mutant I115 "(P6) nested-bare-long-s: refused" '{ [ -e "$d/refs" ] || [ -e "$d/objects" ] || [ -e "$d/commondir" ]; }' '[ -n "$(find "$d" -mindepth 1 -maxdepth 1 \( -iname refs -o -iname objects -o -iname commondir \) -print)" ]'
 fi
 installer_mutant I47 "(P9) a folder another account owns" '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"' '    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"1000"'
@@ -451,15 +479,14 @@ server_mutant S44 "(C17) sshcommand: a write" 'core\.(fsmonitor|sshcommand|' 'co
 server_mutant S45 "(C17) diff-external: a write" '|diff\.external|' '|'
 server_mutant S46 "(C17) filter: a write" '|filter\..+\.(clean|smudge|process)|' '|'
 server_mutant S47 "(C17) merge: a write" '|merge\..+\.driver|' '|'
-server_mutant S48 "(C17) hookspath-host: a write" '  if (PROJECT_HOST_DIR) {
-    const lower' '  if (false) {
-    const lower'
+server_mutant S48 "(C17) hookspath-host: a write" '  if (lower === host || lower.startsWith(`${host}/`)) return' '  if (false) return'
 server_mutant S49 "(C17) hookspath-tilde: a write" '    if (!PROJECT_HOST_DIR) return false;
     const rest' '    return false;
     const rest'
-server_mutant S50 "(C17) hookspath-link: a write" '    if (inside(at, project) && outsideGit(at.slice(project.length + 1))) return true;' '    void at;'
+# The one rule (#613, round 6): a link followed where the server can see it; S50 named the old parent walk's link case.
+server_mutant S50 "(C17) fsmonitor-git-link: a write" '    if (info?.isSymbolicLink()) {' '    if (false) {'
 server_mutant S51 "(C17) config-fails: git that can't list" '  if (!answer.ok) return { why:' '  if (!answer.ok) return undefined; if (false) return { why:'
-server_mutant S52 "(C17) outside: settings that point outside" '        const named = word.includes("/") || word.startsWith("~") ||' '        const named = true ||'
+server_mutant S52 "(C17) outside: settings that point outside" '  return word.includes("/") && !first.includes("=");' '  return true;'
 server_mutant S53 "(C18) a running command is stopped" '        if (problem) for (const child of running) child.stopFor?.(problem);' '        void problem;'
 # A folder git would use as a repository without a .git (security review of #618, round 3).
 server_mutant S54 "(C16) nested-bare-refs: a write" '        if (head && parts && dir !== PROJECT_DIR) return' '        if (false) return'
@@ -471,7 +498,10 @@ server_mutant S56 "(C17) worktree-config: a write" '  const answer = await gitRe
 # #618, round 3).
 server_mutant S57 "(C17) alias-plain: a write" '        return { why: `git runs an alias through the shell' '        if (false) return { why: `git runs an alias through the shell'
 server_mutant S58 "(C17) shell-list: a write" '      if (shellSyntax(value)) return' '      if (false) return'
-server_mutant S59 "(C17) quote-join: a write" $'.replace(/["\']/g, "").split' $'.replace(/["\']/g, " ").split'
+server_mutant S59 "(C17) quote-join: a write" '      quote = c;
+      have = true;' '      if (have) words.push(word);
+      word = "";
+      have = false;'
 # Names folded as APFS folds them (security review of #618, round 4).
 server_mutant S60 "(C16) nested-bare-long-s: a write" '          const folded = entry.name.normalize("NFKC").toLowerCase();' '          const folded = entry.name.toLowerCase();'
 # Hooks set in configuration, the SSH signing key command, the interactive diff filter and trailer commands (security
@@ -485,13 +515,26 @@ server_mutant S64 "(C17) trailer-cmd: a write" '|trailer\..+\.(cmd|command)|' '|
 server_mutant S65 "(C17) shell-ifs: a write" '  commandWords(value).some((word) => word.includes("$") && !PLAIN_PARAM.test(word));' '  false;'
 server_mutant S66 "(C17) shell-ansi-c-plain: a write" $'  /\\$[\'"]/.test(value) ||' '  false ||'
 server_mutant S67 "(C17) shell-subshell: a write" '<>()`' '<>'
-server_mutant S68 "(C17) quote-join-single: a write" $'.replace(/["\']/g, "").split' '.replace(/["]/g, "").split'
+server_mutant S68 "(C17) quote-join-single: a write" $'    } else if (c === "\'" || c === \'"\') {' $'    } else if (c === \'"\') {'
 server_mutant S69 "(C17) shell-param-default: a write" 'const PARAM_BRACED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;' 'const PARAM_BRACED = /\$\{[^}]*\}/;'
 # An alias is a shell command only when "!" is its first character, as git and the installer read it (security review of
 # #618, round 4).
 server_mutant S70 "(C19) parity alias-leading-space" '        if (!value.startsWith("!")) continue;' '        if (!value.trimStart().startsWith("!")) continue;'
 # Hook managers in .git/hooks named in /v1/project, never refused (security review of #618, round 4).
-server_mutant S71 "(C20) hooks-pre-commit" '    for (const manager of HOOK_MANAGERS) {' '    for (const manager of []) {'
+server_mutant S71 "(C20) hooks-pre-commit" '    const managers = await hookManagersOf(content, name);' '    const managers = [];'
+# The one rule where the server can see the path, its hook refusal and notices (#613, round 6).
+server_mutant S74 "(C17) worktree-file-link: a write" '  for (const [scope, name] of [["local", "config"], ["worktree", "config.worktree"]]) {' '  for (const [scope, name] of []) {'
+server_mutant S75 "(C21) hooks-link: a write" '    if (hit) return `git runs its hooks from the folder' '    if (false) return `git runs its hooks from the folder'
+server_mutant S76 "(C20) hooks-npm-pre-commit" $'  if (content.includes("require.resolve(\'pre-commit\')")' '  if (false'
+server_mutant S77 "(C20) hooks-exec-script" '    const runs = await hookRuns(content);' '    const runs = [];'
+server_mutant S78 "(C19) parity credential-args" '|\\$[@*#?0-9]|\\$\\{[@*#?0-9]\\})$`);' ')$`);'
+server_mutant S79 "(C19) parity ssh-controlpath" '  return word.includes("/") && !first.includes("=");' '  return word.includes("/");'
+server_mutant S80 "(C19) parity editor-quoted" '      if (c === quote) quote = "";
+      else word += c;' '      if (c === quote) quote = "";
+      else if (/\s/.test(c)) { words.push(word); word = ""; }
+      else word += c;'
+# The reviewer's surviving hand mutant on the server's $"..." test (security review of #618, round 5).
+server_mutant S73 "(C17) shell-locale-quote: a write" $'  /\\$[\'"]/.test(value) ||' $'  /\\$[\']/.test(value) ||'
 
 # === The gateway's sandbox tools: working folder, home, and where project mode comes from ============================
 source_mutant G1 confinement "(G2) every session key" packages/mindstone-gateway/src/sandbox-tools.ts '  const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);' '  const cwd = sandboxWorkdirForSession(input.sessionKey);'
@@ -519,10 +562,10 @@ source_mutant D3 doctor "(D6) a sandbox that doesn't answer" packages/mindstone-
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 199 everywhere; on a case-insensitive disk the 7 that only it can
-# tell apart (I56-I58, I62-I64, I115), on a case-sensitive one S31; and E2 where this user has a second group.
-all=199
-if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 7)); else all=$((all + 1)); fi
+# Every mutant written above that this machine runs: 226 everywhere; on a case-insensitive disk the 9 that only it can
+# tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
+all=226
+if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -z "${ONLY:-}" && "${total}" -ne "${all}" ]]; then echo "ERROR: ${total} mutants ran, ${all} expected on this machine" >&2; exit 1; fi

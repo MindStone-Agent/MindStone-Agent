@@ -317,7 +317,7 @@ dcheck "(D8) on a VM-backed engine the numbers aren't compared" '\[pass\] sandbo
 # warning when the sandbox can't read .git/hooks.
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500,"hookManagers":[{"manager":"pre-commit","hooks":["pre-commit"],"file":".pre-commit-config.yaml","notice":"git commit in this folder runs the commands listed in .pre-commit-config.yaml, which the agent can edit (pre-commit, from .git/hooks: pre-commit)"}]}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
-dcheck "(D9) a hook manager in .git/hooks: a warning naming it and the file it runs commands from" '\[warn\] sandbox\.project\.hooks: In the project folder, git commit in this folder runs the commands listed in \.pre-commit-config\.yaml, which the agent can edit \(pre-commit, from \.git/hooks: pre-commit\)'
+dcheck "(D9) a hook manager in .git/hooks: a warning naming it and the file it runs commands from" '\[warn\] sandbox\.project\.hooks: Git commit in this folder runs the commands listed in \.pre-commit-config\.yaml, which the agent can edit \(pre-commit, from \.git/hooks: pre-commit\)'
 dcheck "(D9) the folder still passes" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted'
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500,"hookManagers":null}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"

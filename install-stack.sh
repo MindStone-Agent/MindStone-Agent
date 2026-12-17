@@ -1020,67 +1020,113 @@ nested_git() {
   return 1
 }
 
-# lexical PATH: PATH (absolute) with ".", ".." and repeated slashes folded, as text.
-lexical() {
-  local IFS=/ part parts=() out=() n
-  read -r -a parts <<<"$1"
-  for part in ${parts[@]+"${parts[@]}"}; do
-    case "${part}" in
-      "" | .) ;;
-      ..) n=${#out[@]}; if (( n > 0 )); then unset "out[$((n - 1))]"; out=(${out[@]+"${out[@]}"}); fi ;;
-      *) out+=("${part}") ;;
-    esac
-  done
-  printf '/%s' "${out[*]-}"
-}
-
-# in_folder DIR PATH BASE: PATH, as git reads it ("~/" the home folder, a relative path from BASE), names something in DIR
-# the agent could write or replace: inside DIR and not in DIR's own .git, by name, or because a folder it passes through
-# is in DIR. DIR itself and its .git are mounts, never replaced.
+# in_folder DIR PATH BASE: the one rule for every path the installer trusts (a configuration file, an include, a hooks
+# folder and each hook in it, a command's words and the program the shell finds on PATH). 0 when PATH, as git or the
+# shell it starts would use it ("~" the home folder, a relative path from BASE), leads into DIR where the agent can
+# write. PATH is followed a part at a time as the kernel follows it: every link followed, the last part's included, and
+# a part that doesn't exist yet kept as written (the agent could make it). It leads in when, at any step, a part's
+# folder is DIR by identity (-ef: another case, another path or a link to DIR is DIR) and the part isn't DIR's own .git.
+# For a path that exists this is "its real path is inside DIR's real path"; it also holds for a path that only passes
+# through DIR (the agent could swap that part for a link) and for a link whose target isn't made yet. DIR itself and its
+# .git are mounts, never replaced. IN_FOLDER_HIT is then the rest of the path from DIR. 40 links (a loop) count as in.
 in_folder() {
-  local dir="$1" p="$2" base="$3" a parent real
+  local dir="$1" p="$2" base="$3" out="" rest part target hops=0
+  IN_FOLDER_HIT=""
   case "${p}" in
     "~") p="${HOME}" ;;
     "~/"*) p="${HOME}/${p#"~/"}" ;;
     /*) ;;
     *) p="${base}/${p}" ;;
   esac
-  p="$(lexical "${p}")"
-  if [[ "${p}" == "${dir}/"* && "${p}" != "${dir}/.git" && "${p}" != "${dir}/.git/"* ]]; then return 0; fi
-  a="${p}"
-  while [[ "${a}" != "/" && -n "${a}" ]]; do
-    parent="$(dirname "${a}")"
-    if [[ -d "${parent}" ]] && real="$(cd -P "${parent}" 2>/dev/null && pwd -P)"; then
-      if is_or_under "${real}" "${dir}" && ! is_or_under "${real}" "${dir}/.git" && [[ ! "${real}/$(basename "${a}")" -ef "${dir}/.git" ]]; then
-        [[ "${real}/$(basename "${a}")" -ef "${dir}" ]] || return 0
-      fi
+  rest="${p}"
+  while :; do
+    while [[ "${rest}" == /* ]]; do rest="${rest#/}"; done
+    [[ -n "${rest}" ]] || return 1
+    part="${rest%%/*}"
+    if [[ "${rest}" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "${part}" in
+      .) continue ;;
+      ..) out="${out%/*}"; continue ;;
+    esac
+    if [[ "${out:-/}" -ef "${dir}" && "${part}" != .git && ! "${out}/${part}" -ef "${dir}/.git" ]]; then
+      IN_FOLDER_HIT="${part}${rest:+/${rest}}"; return 0
     fi
-    a="${parent}"
+    if [[ -L "${out}/${part}" ]]; then
+      hops=$((hops + 1))
+      if (( hops > 40 )); then IN_FOLDER_HIT="${out}/${part}"; return 0; fi
+      target="$(readlink "${out}/${part}")" || return 1
+      [[ "${target}" != /* ]] || out=""
+      rest="${target}${rest:+/${rest}}"
+    else
+      out="${out}/${part}"
+    fi
   done
-  return 1
 }
 
-# command_words VALUE: sets WORDS to the words of VALUE as the shell would split one simple command, roughly: quotes
-# taken out (the shell joins p"".sh into p.sh), and a leading "!" dropped from each.
+# command_words VALUE: sets WORDS to the words of VALUE as the shell splits one simple command: a quoted run is part of
+# its word ('/Applications/Sublime Text.app/x' is one word; p"".sh is p.sh), the quotes taken out, an unclosed quote
+# running to the end; a leading "!" dropped from each.
 command_words() {
-  local word split=()
+  local s="$1" i c q="" w="" have="" word
   WORDS=()
-  read -r -a split <<<"$(printf '%s' "$1" | tr -d "\"'")"
-  for word in ${split[@]+"${split[@]}"}; do
-    word="${word#!}"
-    [[ -z "${word}" ]] || WORDS+=("${word}")
+  for (( i = 0; i < ${#s}; i++ )); do
+    c="${s:i:1}"
+    if [[ -n "${q}" ]]; then
+      if [[ "${c}" == "${q}" ]]; then q=""; else w+="${c}"; fi
+    elif [[ "${c}" == "'" || "${c}" == '"' ]]; then
+      q="${c}"; have=1
+    elif [[ "${c}" == [[:space:]] ]]; then
+      if [[ -n "${have}" ]]; then word="${w#!}"; [[ -z "${word}" ]] || WORDS+=("${word}"); fi
+      w=""; have=""
+    else
+      w+="${c}"; have=1
+    fi
+  done
+  if [[ -n "${have}" ]]; then word="${w#!}"; [[ -z "${word}" ]] || WORDS+=("${word}"); fi
+}
+
+# path_word DIR WORD: 0 when WORD is read as a path: it starts with /, ~, ./ or ../; its first part names something at
+# DIR's top; or it holds a / with no = before it (a relative path whose folder isn't made yet, which the agent could
+# make). Not one: an option such as ControlPath=~/.ssh/cm (its value is read on its own).
+path_word() {
+  case "$2" in /* | "~"* | ./* | ../*) return 0 ;; esac
+  [[ ! -e "$1/${2%%/*}" && ! -L "$1/${2%%/*}" ]] || return 0
+  [[ "$2" == */* && "${2%%/*}" != *=* ]]
+}
+
+# on_path_in DIR NAME: 0 when the shell git starts would look for the program NAME in a folder that leads into DIR before
+# it finds it: git's own folder first (git puts it at the front of PATH), then each PATH entry, an empty or relative one
+# taken at DIR's top, where git runs commands. PATH_ENTRY is then that entry.
+on_path_in() {
+  local dir="$1" name="$2" rest e
+  rest="${PATH}"
+  e="$(git --exec-path 2>/dev/null)" && [[ -n "${e}" ]] && rest="${e}:${rest}"
+  while :; do
+    e="${rest%%:*}"
+    case "${e}" in "") e="${dir}" ;; /*) ;; *) e="${dir}/${e}" ;; esac
+    if in_folder "${dir}" "${e}/${name}" "${dir}"; then PATH_ENTRY="${rest%%:*}"; PATH_ENTRY="${PATH_ENTRY:-.}"; return 0; fi
+    [[ ! -f "${e}/${name}" || ! -x "${e}/${name}" ]] || return 1
+    [[ "${rest}" == *:* ]] || return 1
+    rest="${rest#*:}"
   done
 }
 
-# words_point_in DIR VALUE: 0 when a word of the simple command VALUE is a path (it holds a / or starts with ~) into
-# DIR, or a word after the first (an argument, not the program, which the shell finds on PATH) names a file at DIR's
-# top: git runs these commands there.
+# words_point_in DIR VALUE [PREFIX]: 0 when the simple command VALUE leads into DIR (in_folder): a word that is a path
+# (path_word), or the value of a word NAME=value that is one, taken at DIR's top, where git runs it; or the program (the
+# first word, without a /; PREFIX before it: a credential helper "x" is the program git-credential-x) found on PATH in a
+# folder that leads there (on_path_in; PATH_ENTRY set, else empty).
 words_point_in() {
-  local dir="$1" word first=1
+  local dir="$1" word first=1 cand prefix="${3:-}"
+  PATH_ENTRY=""
   command_words "$2"
   for word in ${WORDS[@]+"${WORDS[@]}"}; do
-    if [[ "${word}" == */* || "${word}" == "~"* ]] || [[ -z "${first}" && ( -f "${dir}/${word}" || -L "${dir}/${word}" ) ]]; then
-      if in_folder "${dir}" "${word}" "${dir}"; then return 0; fi
+    if [[ -n "${first}" && ( -n "${prefix}" || ( "${word}" != */* && "${word}" != "~"* ) ) ]]; then
+      if on_path_in "${dir}" "${prefix}${word}"; then return 0; fi
+    else
+      for cand in "${word}" "${word#*=}"; do
+        if path_word "${dir}" "${cand}" && in_folder "${dir}" "${cand}" "${dir}"; then return 0; fi
+        [[ "${word}" == *=* ]] || break
+      done
     fi
     first=""
   done
@@ -1090,15 +1136,17 @@ words_point_in() {
 # shell_syntax VALUE: 0 when a command git runs through the shell is more than one simple command with plain words:
 # operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), a
 # leading NAME=value, a $'...' or $"..." quote, or a word the shell would build by expansion: one that holds a $ without
-# being a single parameter ($NAME or ${NAME}), such as sh${IFS}p.sh. Parameters such as "$LOCAL" and git's %f
-# placeholders are plain words. One pattern names a parameter in braces, for the brace rule and the word rule alike.
+# being a single parameter ($NAME, ${NAME}, or a special one such as $@ or ${1}), such as sh${IFS}p.sh. Parameters such
+# as "$LOCAL" and $@ (git's own arguments, as in AWS CodeCommit's credential helper) and git's %f placeholders are plain
+# words. The same patterns name a parameter for the syntax rule (a brace or * of one is not syntax) and the word rule.
 SHELL_SYNTAX_RE=$'[][;&|<>()`\\\\*?{}]'
 SHELL_PARAM_BRACED='[$][{][A-Za-z_][A-Za-z0-9_]*[}]'
-PLAIN_PARAM_RE="^(${SHELL_PARAM_BRACED}|[$][A-Za-z_][A-Za-z0-9_]*)\$"
+SHELL_PARAM_SPECIAL='[$][@*#?0-9]|[$][{][@*#?0-9][}]'
+PLAIN_PARAM_RE="^(${SHELL_PARAM_BRACED}|[$][A-Za-z_][A-Za-z0-9_]*|${SHELL_PARAM_SPECIAL})\$"
 shell_syntax() {
   local stripped word
   [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]] || return 0
-  stripped="$(printf '%s' "$1" | sed -E "s/${SHELL_PARAM_BRACED}//g")"
+  stripped="$(printf '%s' "$1" | sed -E -e "s/${SHELL_PARAM_BRACED}//g" -e "s/${SHELL_PARAM_SPECIAL}//g")"
   [[ ! "${stripped}" =~ ${SHELL_SYNTAX_RE} ]] || return 0
   [[ ! "$1" =~ ^[[:space:]]*!?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*= ]] || return 0
   [[ "$1" != *'$'[\'\"]* ]] || return 0
@@ -1122,8 +1170,48 @@ shell_syntax() {
 #   runs on its own (core.fsmonitor, core.sshCommand, diff.external, diff, merge and filter drivers, and the like),
 #   refused when a word names a file in DIR or the command can't be checked; a pipeline is read a part at a time, each
 #   held to those rules. Your aliases run only when you type them.
+# config_files DIR: "scope<TAB>path" for each configuration file git would read in DIR whether or not it is there now (a
+# link whose target isn't made yet is one the agent could make): yours (git var GIT_CONFIG_GLOBAL, git 2.42 and later;
+# else GIT_CONFIG_GLOBAL, or XDG git/config and ~/.gitconfig), the system's (git var GIT_CONFIG_SYSTEM; else
+# GIT_CONFIG_SYSTEM or /etc/gitconfig; none with GIT_CONFIG_NOSYSTEM), and the repository's own .git/config and
+# .git/config.worktree. git var reads no repository here.
+config_files() {
+  local dir="$1" out f
+  if out="$(cd / && env -u GIT_DIR -u GIT_WORK_TREE git var GIT_CONFIG_GLOBAL 2>/dev/null)" && [[ -n "${out}" ]]; then :
+  elif [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then out="${GIT_CONFIG_GLOBAL}"
+  else out="${XDG_CONFIG_HOME:-${HOME}/.config}/git/config"$'\n'"${HOME}/.gitconfig"
+  fi
+  while IFS= read -r f; do [[ -z "${f}" ]] || printf 'global\t%s\n' "${f}"; done <<<"${out}"
+  if [[ -z "${GIT_CONFIG_NOSYSTEM:-}" ]]; then
+    out="$(cd / && env -u GIT_DIR -u GIT_WORK_TREE git var GIT_CONFIG_SYSTEM 2>/dev/null)" && [[ -n "${out}" ]] || out="${GIT_CONFIG_SYSTEM:-/etc/gitconfig}"
+    printf 'system\t%s\n' "${out}"
+  fi
+  printf 'local\t%s\nworktree\t%s\n' "${dir}/.git/config" "${dir}/.git/config.worktree"
+}
+
+# command_why: sets why and fix (git_config_points_in's) for a command words_point_in found leading into the folder: by
+# a word, or by the program the shell would find on PATH there (PATH_ENTRY).
+command_why() {
+  if [[ -n "${PATH_ENTRY}" ]]; then
+    why="git runs a command the shell would look for in the folder (${key} = ${value}, ${where}; your PATH holds ${PATH_ENTRY}, which leads to ${IN_FOLDER_HIT} in the folder)"
+    fix="take ${PATH_ENTRY} off PATH, or give ${key} the program's full path"
+  else
+    why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"
+  fi
+}
+
+# leads_shown DIR PATH: PATH for a message, and where in DIR it leads when that isn't PATH itself (IN_FOLDER_HIT).
+leads_shown() {
+  if [[ "$2" == "$1/${IN_FOLDER_HIT}" ]]; then printf '%s' "$2"; else printf '%s, which leads to %s in the folder' "$2" "${IN_FOLDER_HIT}"; fi
+}
+
 git_config_points_in() {
-  local dir="$1" list scope origin kv key value file shown where strict rest part why="" fix="" checked="" fields=() i
+  local dir="$1" list scope origin kv key value file shown where strict rest part prefix why="" fix="" checked="" fields=() i
+  # Each file git would read, followed as a path (in_folder), whether it is there now or not.
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" ]] || continue
+    if in_folder "${dir}" "${file}" "${dir}"; then printf '%s\037%s' "git reads its ${scope} configuration from a file in the folder ($(leads_shown "${dir}" "${file}"))" "move that file out of the folder"; return 0; fi
+  done <<<"$(config_files "${dir}")"
   # -z: each setting is its scope, its origin and then "key<newline>value", each ended by a NUL, with paths as they are
   # (without it git quotes a path with an accented letter in it, which would read as a relative one). The NULs become
   # \037, which the shell can hold.
@@ -1140,7 +1228,7 @@ git_config_points_in() {
     where="${scope} configuration, set in ${shown}"
     if [[ "${file}" != "${checked}" ]]; then
       checked="${file}"
-      if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its ${scope} configuration from a file in the folder ($(lexical "${file}"))"; fix="move that file out of the folder"; break; fi
+      if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its ${scope} configuration from a file in the folder ($(leads_shown "${dir}" "${file}"))"; fix="move that file out of the folder"; break; fi
     fi
     case "${key}" in
       core.hookspath)
@@ -1160,6 +1248,10 @@ git_config_points_in() {
         # An alias with "!" in the repository's configuration is a shell command git runs at the top of the folder (one
         # without runs git itself).
         case "${key}" in alias.*) why="git runs an alias through the shell at the top of the folder (${key} = ${value}, ${where})"; fix="move ${key} to your own configuration (git config --global), or remove it from ${shown}"; break ;; esac
+        # A credential helper that doesn't start with "!" or "/" is git's own command git credential-<it>: the program
+        # git looks for is git-credential-<its first word> (git's folder first, then PATH).
+        prefix=""
+        case "${key}" in credential.helper | credential.*.helper) [[ "${value}" == '!'* || "${value}" == /* ]] || prefix="git-credential-" ;; esac
         # Yours and the system's: a pipeline (diff-so-fancy | less) is read a part at a time, each part held to the rules
         # for one simple command; an empty part (||, or a pipe at either end) can't be checked.
         if [[ -z "${strict}" && "${value}" == *"|"* ]]; then
@@ -1167,7 +1259,7 @@ git_config_points_in() {
           while :; do
             part="${rest%%|*}"
             if [[ -z "${part//[[:space:]]/}" ]] || shell_syntax "${part}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break 2; fi
-            if words_point_in "${dir}" "${part}"; then why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break 2; fi
+            if words_point_in "${dir}" "${part}" "${prefix}"; then command_why; break 2; fi
             [[ "${rest}" == *"|"* ]] || break
             rest="${rest#*|}"
           done
@@ -1175,21 +1267,27 @@ git_config_points_in() {
         fi
         # Shell syntax beyond one simple command with plain words (shell_syntax), whose words can't be checked.
         if shell_syntax "${value}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break; fi
-        if words_point_in "${dir}" "${value}"; then why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break; fi ;;
+        if words_point_in "${dir}" "${value}" "${prefix}"; then command_why; break; fi ;;
     esac
   done
   [[ -n "${why}" ]] || return 1
   printf '%s\037%s' "${why}" "${fix}"
 }
 
-# Hook managers (#613): a hook in .git/hooks that runs the commands listed in a file in the folder, which the agent can
-# edit (pre-commit's .pre-commit-config.yaml, lefthook.yml, husky's, lint-staged's). Not refused: named at approval, so
-# the developer reads the agent's changes to that file before committing. The exec server reports the same notices.
-# Git's hook names (githooks(5)): an executable file of one of these names in .git/hooks runs; *.sample files don't.
+# Hooks (#613). A hook that is itself in the folder (the hooks folder, or a hook in it, leading there: in_folder) is
+# refused, as core.hooksPath there is (check_project_dir, step 14b). Any other hook that runs files the agent can edit is
+# not refused: named at approval, so the developer reads the agent's changes before running that git command. Hook
+# managers run the commands listed in a file in the folder (pre-commit's .pre-commit-config.yaml, lefthook.yml, husky's,
+# lint-staged's, npm's pre-commit package and yorkie from package.json, CaptainHook's captainhook.json, hk's hk.pkl);
+# other hooks are named by what they run (hook_runs). The exec server reports the same notices for .git/hooks.
+# Git's hook names (githooks(5)): an executable file of one of these names in the hooks folder runs; *.sample don't.
 GIT_HOOK_NAMES=" applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit post-index-change "
 LEFTHOOK_FILES="lefthook.yml .lefthook.yml lefthook.yaml .lefthook.yaml lefthook.toml .lefthook.toml lefthook.json .lefthook.json"
 HUSKY_FILES=".huskyrc .huskyrc.json .huskyrc.yaml .huskyrc.yml .huskyrc.js .huskyrc.cjs husky.config.js husky.config.cjs"
 LINT_STAGED_FILES=".lintstagedrc .lintstagedrc.json .lintstagedrc.yaml .lintstagedrc.yml .lintstagedrc.mjs .lintstagedrc.cjs .lintstagedrc.js lint-staged.config.js lint-staged.config.mjs lint-staged.config.cjs"
+MAKE_FILES="GNUmakefile Makefile makefile"
+# What names each kind in a notice, in notice order (its number is its place here).
+HOOK_KINDS=(pre-commit lefthook husky lint-staged "pre-commit (npm)" yorkie CaptainHook hk npm yarn pnpm bun make hook hook)
 
 # first_present DIR NAME...: the first NAME there is at DIR's top (anything of that name), or nothing.
 first_present() {
@@ -1199,11 +1297,40 @@ first_present() {
   done
 }
 
-# hook_notices DIR: one line per hook manager installed in DIR's .git/hooks and the file it reads (each hook's first
-# 64 KiB read, never run), and 0; 2 when .git/hooks or a hook in it can't be read.
+# hook_runs DIR TEXT: what a hook no manager matched runs that the agent can edit, from its TEXT (comment lines left
+# out), one per line, in order, once each: "path<TAB>FILE" for a word naming something at DIR's top (a word holding a /
+# or starting ./; a leading /. part, as in "$(dirname "$0")/../../scripts/x", and leading ./ and ../ parts dropped; a
+# word starting with any other / is a path outside), and "npm", "yarn", "pnpm", "bun" or "make" for those programs
+# (package.json or a Makefile lists what they run). Words split at spaces, tabs, quotes, ( ) ; & | < > = and `. "lfs"
+# alone when every line is git-lfs's own (command -v git-lfs, git lfs ...): git-lfs reads no command from the folder.
+hook_runs() {
+  local dir="$1" body w first seen=" " lfs='^[[:space:]]*(command -v git-lfs |git lfs )'
+  body="$(printf '%s\n' "$2" | grep -vE '^[[:space:]]*#' || true)"
+  if grep -qE "${lfs}" <<<"${body}" && ! grep -vE '^[[:space:]]*$' <<<"${body}" | grep -qvE "${lfs}"; then echo lfs; return 0; fi
+  while IFS= read -r w; do
+    case "${w}" in
+      npm | yarn | pnpm | bun | make)
+        if [[ "${seen}" != *" ${w} "* ]]; then seen+="${w} "; printf '%s\n' "${w}"; fi
+        continue ;;
+    esac
+    [[ "${w}" == */* ]] || continue
+    if [[ "${w}" == /* ]]; then [[ "${w}" == /.* ]] || continue; w="${w#/}"; fi
+    while [[ "${w}" == ./* || "${w}" == ../* ]]; do w="${w#*/}"; done
+    first="${w%%/*}"
+    [[ -n "${first}" && "${first}" != . && "${first}" != .. ]] || continue
+    [[ -e "${dir}/${first}" || -L "${dir}/${first}" ]] || continue
+    [[ ! "${dir}/${first}" -ef "${dir}/.git" ]] || continue
+    if [[ "${seen}" != *" path:${w} "* ]]; then seen+="path:${w} "; printf 'path\t%s\n' "${w}"; fi
+  done <<<"$(printf '%s\n' "${body}" | tr " \t\"'();&|<>=\`" '\n')"
+}
+
+# hook_notices DIR [HOOKS]: one line per hook (or group of hooks) in the hooks folder HOOKS (default DIR/.git/hooks) that
+# runs files the agent can edit in DIR, naming the hooks and what they run (each hook's first 64 KiB read, never run),
+# and 0; 2 when HOOKS or a hook in it can't be read.
 hook_notices() {
-  local dir="$1" hooks="$1/.git/hooks" f name content manager i file section lines="" line key="" prev="" group=() g
-  local cmds=() c n verb where
+  local dir="$1" hooks="${2:-$1/.git/hooks}" from f name content manager i file section lines="" line key="" prev="" group=() g
+  local cmds=() c n verb where found run kind
+  from="${hooks#"${dir}/"}"
   [[ -e "${hooks}" || -L "${hooks}" ]] || return 0
   [[ -d "${hooks}" && -r "${hooks}" && -x "${hooks}" ]] || return 2
   for f in "${hooks}"/*; do
@@ -1211,8 +1338,8 @@ hook_notices() {
     [[ "${GIT_HOOK_NAMES}" == *" ${name} "* && -f "${f}" && -x "${f}" ]] || continue
     [[ -r "${f}" ]] || return 2
     content="$(head -c 65536 "${f}" 2>/dev/null | LC_ALL=C tr -d '\000')" || return 2
-    i=0
-    for manager in pre-commit lefthook husky lint-staged; do
+    i=0; found=""
+    for manager in pre-commit lefthook husky lint-staged pre-commit-npm yorkie captainhook hk; do
       i=$((i + 1)); file=""; section=""
       case "${manager}" in
         pre-commit)
@@ -1233,18 +1360,47 @@ hook_notices() {
           # shellcheck disable=SC2086
           file="$(first_present "${dir}" ${LINT_STAGED_FILES})"
           [[ -n "${file}" ]] || { file=package.json; section=lint-staged; } ;;
+        pre-commit-npm)
+          [[ "${content}" == *"require.resolve('pre-commit')"* || "${content}" == *node_modules/pre-commit/* ]] || continue
+          file=package.json; section=pre-commit ;;
+        yorkie)
+          [[ "${content}" == *yorkie* ]] || continue
+          file=package.json; section=gitHooks ;;
+        captainhook)
+          [[ "${content}" == *captainhook* ]] || continue
+          file="$(printf '%s' "${content}" | LC_ALL=C grep -oE -- '--configuration=[^ '$'\t\r\f\v''"'"'"')]+' | head -n 1)"
+          file="${file#--configuration=}"; file="${file:-captainhook.json}" ;;
+        hk)
+          [[ "${content}" == *"hk run"* ]] || continue
+          file=hk.pkl ;;
       esac
-      lines+="$((i - 1))"$'\t'"${file}"$'\t'"${section}"$'\t'"${name}"$'\n'
+      found=1
+      lines+="$(printf '%02d' "$((i - 1))")"$'\t'"${file}"$'\t'"${section}"$'\t'"${name}"$'\n'
     done
+    [[ -z "${found}" ]] || continue
+    # No manager: what the hook runs, by its words; a hook whose words name nothing is named itself.
+    found=""
+    while IFS=$'\t' read -r run file; do
+      case "${run}" in
+        "") continue ;;
+        lfs) found=1; break ;;
+        path) kind=13; section="" ;;
+        make) kind=12; file="$(first_present "${dir}" ${MAKE_FILES})"; file="${file:-Makefile}"; section="" ;;
+        *) case "${run}" in npm) kind=8 ;; yarn) kind=9 ;; pnpm) kind=10 ;; *) kind=11 ;; esac; file=package.json; section=scripts ;;
+      esac
+      found=1
+      lines+="$(printf '%02d' "${kind}")"$'\t'"${file}"$'\t'"${section}"$'\t'"${name}"$'\n'
+    done <<<"$(hook_runs "${dir}" "${content}")"
+    [[ -n "${found}" ]] || lines+="14"$'\t'"${from}/${name}"$'\t'$'\t'"${name}"$'\n'
   done
-  # One notice per manager and file, the hooks that read it together, in a set order.
+  # One notice per kind and file, the hooks that run it together, in a set order.
   lines="$(printf '%s' "${lines}" | LC_ALL=C sort)"
   while :; do
     IFS= read -r line || line=""
     key="${line%$'\t'*}"
     if [[ -n "${prev}" && "${key}" != "${prev}" ]]; then
       IFS=$'\t' read -r i file section <<<"${prev}"
-      case "${i}" in 0) manager=pre-commit ;; 1) manager=lefthook ;; 2) manager=husky ;; *) manager=lint-staged ;; esac
+      i=$((10#${i})); manager="${HOOK_KINDS[i]}"
       cmds=()
       for g in "${group[@]}"; do case "${g}" in pre-commit | prepare-commit-msg | commit-msg | post-commit) cmds+=("git commit"); break ;; esac; done
       for g in "${group[@]}"; do case "${g}" in pre-push) cmds+=("git push"); break ;; esac; done
@@ -1255,13 +1411,28 @@ hook_notices() {
       n=${#cmds[@]}; c="${cmds[n - 1]}"; verb=runs
       if (( n > 1 )); then verb=run; c="$(printf '%s, ' "${cmds[@]:0:n-1}")"; c="${c%, } and ${cmds[n - 1]}"; fi
       where="${file}"; [[ -z "${section}" ]] || where="${file} (its \"${section}\" section)"
-      printf '%s in this folder %s the commands listed in %s, which the agent can edit (%s, from .git/hooks: %s)\n' "${c}" "${verb}" "${where}" "${manager}" "$(printf '%s, ' "${group[@]}" | sed 's/, $//')"
+      g="$(printf '%s, ' "${group[@]}" | sed 's/, $//')"
+      case "${i}" in
+        13) printf '%s in this folder %s %s, which the agent can edit (from %s: %s)\n' "${c}" "${verb}" "${file}" "${from}" "${g}" ;;
+        14) printf '%s in this folder %s %s, which can run files the agent can edit (from %s: %s)\n' "${c}" "${verb}" "${file}" "${from}" "${g}" ;;
+        *) printf '%s in this folder %s the commands listed in %s, which the agent can edit (%s, from %s: %s)\n' "${c}" "${verb}" "${where}" "${manager}" "${from}" "${g}" ;;
+      esac
       group=()
     fi
     [[ -n "${line}" ]] || break
     prev="${key}"; group+=("${line##*$'\t'}")
   done <<<"${lines}"
   return 0
+}
+
+# hooks_folder DIR: the hooks folder git uses in DIR (core.hooksPath, from any scope, else .git/hooks), as git names it
+# (git rev-parse --git-path hooks, fsmonitor off; nothing runs), a relative one taken at DIR's top. 1 when git can't say.
+hooks_folder() {
+  local dir="$1" h
+  h="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git --git-dir="${dir}/.git" --work-tree="${dir}" -c core.fsmonitor=false rev-parse --git-path hooks 2>/dev/null)" || return 1
+  [[ -n "${h}" ]] || return 1
+  [[ "${h}" == /* ]] || h="${dir}/${h}"
+  printf '%s' "${h}"
 }
 
 # Whether this runs in WSL (Windows): a project folder there waits for its Windows test, as install-stack.ps1's does.
@@ -1322,7 +1493,7 @@ engine_class() {
 # Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
 # in the folder.
 check_project_dir() {
-  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested fix notices
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested fix notices hooks
   user="$(id -un 2>/dev/null || id -u)"
   PROJECT_RESOLVED=""
   # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
@@ -1428,15 +1599,30 @@ check_project_dir() {
   fix="${why#*$'\037'}"; why="${why%%$'\037'*}"
   case "${rc}" in
     0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); ${fix}" ;;
-    2) project_refuse "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" ;;
+    2)
+      # git before 2.26 can't say where each setting comes from (git config --show-scope).
+      a="$(git --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+      if [[ -n "${a}" ]] && (( ${a% *} < 2 || ( ${a% *} == 2 && ${a#* } < 26 ) )); then
+        project_refuse "its git configuration can't be checked: git ${a% *}.${a#* } is older than 2.26, which can't say where each setting comes from (git config --show-scope); update git"
+      fi
+      project_refuse "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" ;;
   esac
-  # 15. Hook managers in .git/hooks run commands listed in files the agent can edit: not refused, named (hook_notices).
-  rc=0; notices="$(hook_notices "${dir}")" || rc=$?
+  # 14b. The hooks folder git uses (hooks_folder), and each hook in it, followed as a path (in_folder): one that leads
+  # into the folder (the hooks folder, or a hook, a link to a place there) is a hook the agent could write.
+  hooks="$(hooks_folder "${dir}")" || project_refuse "the hooks folder git uses here can't be read (git rev-parse --git-path hooks failed); install git, or fix the configuration so git can read it"
+  shown="${hooks#"${dir}/"}"
+  for a in "" ${GIT_HOOK_NAMES}; do
+    if in_folder "${dir}" "${hooks}${a:+/${a}}" "${dir}"; then
+      project_refuse "git runs its hooks from the folder (${shown}${a:+/${a}} leads to ${IN_FOLDER_HIT} in the folder), which a project folder doesn't support yet (the agent could put code there that your git would run); replace the link with a copy of what it points to, or remove it"
+    fi
+  done
+  # 15. Hooks that run files the agent can edit (hook managers, scripts in the folder): not refused, named (hook_notices).
+  rc=0; notices="$(hook_notices "${dir}" "${hooks}")" || rc=$?
   if [[ "${rc}" != 0 ]]; then
-    warn "Project folder ${dir}: whether a git hook in .git/hooks runs commands from files the agent can edit can't be checked (.git/hooks or a hook in it can't be read). Read the agent's changes before you commit there."
+    warn "Project folder ${dir}: whether a git hook in ${shown} runs commands from files the agent can edit can't be checked (${shown} or a hook in it can't be read). Read the agent's changes before you commit there."
   fi
   while IFS= read -r a; do
-    [[ -z "${a}" ]] || warn "Project folder ${dir}: ${a}. Read the agent's changes to that file before you run that git command there."
+    [[ -z "${a}" ]] || warn "Project folder ${dir}: ${a}. Read the agent's changes before you run that git command there."
   done <<<"${notices}"
   # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.
   PROJECT_CASELESS=""

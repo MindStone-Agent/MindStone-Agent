@@ -21,7 +21,10 @@
 #            link or from ~; settings pointing elsewhere don't
 #   (C18)    a command already running when one of those appears is stopped
 #   (C19)    the exec server and the installer's own check give the same verdict on the same repository configuration
-#   (C20)    hook managers in .git/hooks (pre-commit, lefthook, husky, lint-staged) are named in /v1/project, never refused
+#   (C20)    hooks in .git/hooks that run files the agent can edit (hook managers, scripts in the folder, npm, make) are
+#            named in /v1/project, never refused
+#   (C21)    a hook that is itself in the folder (a hook, or .git/hooks, a link to a place there) refuses writes and
+#            commands
 #   (C1) (G1-G5) the gateway's own sandbox tools against the same server: see the second half
 # SERVER (default sandbox/server.mjs) runs another copy (the mutation check does). Ports: base+86 to base+89.
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
@@ -29,6 +32,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# PATH's absolute entries only: a relative entry (".", or "~/x" written without its home) is a folder in the project,
+# where the installer's check (C19) would look for a program a setting names.
+PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep '^/' | paste -sd: -)"
 SERVER="${SERVER:-${ROOT}/sandbox/server.mjs}"
 TMP_DIR="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-confinement.XXXXXX")" && pwd -P)"
 PIDS=()
@@ -355,6 +361,8 @@ mkdir -p "${PROJECT}/engine/objectſ" "${PROJECT}/engine/refſ"; printf 'ref: re
 mkdir -p "${PROJECT}/a/OBJECTſ"; printf 'ref: refs/heads/main\n' >"${PROJECT}/a/head"; bare nested-bare-long-s-mixed a; rm -rf "${PROJECT}/a"
 mkdir -p "${PROJECT}/engine"; printf 'ref: refs/heads/main\n' >"${PROJECT}/engine/Head"; printf '../x\n' >"${PROJECT}/engine/commondir"; bare nested-bare-commondir engine; rm -rf "${PROJECT}/engine"
 git init -q --bare "${PROJECT}/store.git"; bare nested-bare-real store.git; rm -rf "${PROJECT}/store.git"
+# HEAD a link whose target isn't there (git reads a HEAD link as a symbolic ref).
+mkdir -p "${PROJECT}/engine/objects" "${PROJECT}/engine/refs"; ln -s refs/heads/main "${PROJECT}/engine/HEAD"; bare nested-bare-head-link engine; rm -rf "${PROJECT}/engine"
 # One that its own .gitignore hides from the top-level git status is found all the same.
 mkdir -p "${PROJECT}/tools/objects/x"; printf 'ref: refs/heads/main\n' >"${PROJECT}/tools/HEAD"; : >"${PROJECT}/tools/objects/x/y"
 printf '/HEAD\n/objects/\n/.gitignore\n' >"${PROJECT}/tools/.gitignore"
@@ -448,6 +456,25 @@ setting_at quote-join-single "git runs a command from the folder (core.pager = s
 # (The answer is JSON, so the quotes in the setting come back as \".)
 setting quote-join 'git runs a command from the folder (filter.x.clean = sh \"build\"\".sh\", local configuration, set in .git/config)' filter.x.clean 'sh "build"".sh"'
 rm -f "${PROJECT}/build.sh"
+# A $"..." quote can't be checked.
+setting_at shell-locale-quote "${SHELLCMD} (core.pager = sh \$\\\"p\\\", local configuration, set in .git/config)" p core.pager 'sh $"p"'
+# The one rule, where the server can see the path: an include of a link in .git to a file in the tree; a command that
+# is a link in .git to a script in the tree.
+printf '[user]\n\tname = t\n' >"${PROJECT}/team.gitconfig"; chmod u+w "${PROJECT}/.git"; ln -s ../team.gitconfig "${PROJECT}/.git/link.gitconfig"; chmod a-w "${PROJECT}/.git"
+setting include-git-link "git reads configuration from the folder (include.path = link.gitconfig, local configuration, set in .git/config)" include.path link.gitconfig
+chmod u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/link.gitconfig"; chmod a-w "${PROJECT}/.git"; rm -f "${PROJECT}/team.gitconfig"
+mkdir -p "${PROJECT}/tools"; : >"${PROJECT}/tools/fsmon.sh"; chmod u+w "${PROJECT}/.git"; ln -s ../tools/fsmon.sh "${PROJECT}/.git/fsmon"; chmod a-w "${PROJECT}/.git"
+setting fsmonitor-git-link "git runs a command from the folder (core.fsmonitor = .git/fsmon, local configuration, set in .git/config)" core.fsmonitor .git/fsmon
+chmod u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/fsmon"; chmod a-w "${PROJECT}/.git"; rm -rf "${PROJECT}/tools"
+# The repository's worktree file a link into the folder, its target not made yet (git doesn't list a file it can't read).
+chmod u+w "${PROJECT}/.git"; ln -s ../wt.gitconfig "${PROJECT}/.git/config.worktree"; chmod a-w "${PROJECT}/.git"
+expect_unusable "(C17) worktree-file-link" "git reads its worktree configuration from a file in the folder (.git/config.worktree, which leads to wt.gitconfig in the folder), ${CONFIGURED}; move that file out of the folder"
+chmod u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/config.worktree"; chmod a-w "${PROJECT}/.git"
+# On a case-insensitive disk, the folder named in another case is the folder (identity, not text).
+if [[ -e "${PROJECT}/.GIT" && "${PROJECT}/.GIT" -ef "${PROJECT}/.git" ]]; then
+  upper_p="$(printf '%s' "${PROJECT}" | tr '[:lower:]' '[:upper:]')"
+  setting hookspath-case "git runs its hooks from the folder (core.hookspath = ${upper_p}/hooks, local configuration, set in .git/config)" core.hooksPath "${upper_p}/hooks"
+fi
 # The worktree's own configuration (.git/config.worktree), which git reads when extensions.worktreeConfig is on.
 gw config extensions.worktreeConfig true
 gw config --worktree core.hooksPath .husky/_
@@ -475,11 +502,11 @@ echo "== (C19) the exec server and the installer read the repository's configura
 # The installer's own check (git_config_points_in and what it calls, taken from install-stack.sh) and the exec server
 # give the same verdict on the same repository configuration, case by case; the system's and yours are off for both.
 INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
-for fn in lexical is_or_under inside_or_at in_folder command_words words_point_in shell_syntax git_config_points_in; do
+for fn in is_or_under inside_or_at in_folder command_words path_word on_path_in words_point_in shell_syntax config_files command_why leads_shown git_config_points_in; do
   eval "$(awk -v f="${fn}" '!on && $0 ~ "^" f "\\(\\) \\{" { if ($0 ~ /\}$/) { print; exit } on = 1 } on { print } on && /^\}$/ { exit }' "${INSTALLER}")"
   declare -F "${fn}" >/dev/null || { echo "FAIL: (C19) ${fn} can't be read from ${INSTALLER}"; FAILED=$((FAILED + 1)); }
 done
-eval "$(grep -E '^(SHELL_SYNTAX_RE|SHELL_PARAM_BRACED|PLAIN_PARAM_RE)=' "${INSTALLER}")"
+eval "$(grep -E '^(SHELL_SYNTAX_RE|SHELL_PARAM_BRACED|SHELL_PARAM_SPECIAL|PLAIN_PARAM_RE)=' "${INSTALLER}")"
 # parity LABEL WANT KEY VALUE [FILE...]: with KEY = VALUE in .git/config and each FILE made at the top of the project,
 # the server (a write) and the installer both give WANT (accepted or refused); then all of it is undone.
 parity() {
@@ -511,6 +538,13 @@ parity shell-ansi-c-plain refused core.pager "sh \$'p'" p
 parity quote-join-single refused core.pager "sh 'p''.sh'" p.sh
 parity alias-leading-space accepted alias.q ' !sh p.sh' p.sh
 parity param-whole-words accepted mergetool.y.cmd 'code --wait --merge $REMOTE $LOCAL $BASE $MERGED'
+parity credential-args accepted credential.helper '!aws codecommit credential-helper $@'
+parity special-params accepted mergetool.y.cmd 'tool ${1} $* $#'
+parity editor-quoted accepted core.editor "'/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -n -w"
+parity ssh-controlpath accepted core.sshCommand 'ssh -o ControlPath=~/.ssh/cm-%r@%h:%p'
+parity option-value-in refused core.pager 'less --config=tools/c'
+parity relative-not-made refused diff.external 'later/diff.sh'
+parity shell-locale-quote refused core.pager 'sh $"p"' p
 
 echo "== (C20) hook managers in .git/hooks: named in /v1/project, never refused =="
 # Hook managers (pre-commit, lefthook, husky, lint-staged) run commands listed in files the agent can edit. The exec
@@ -527,13 +561,24 @@ mkhooks() {
     husky) printf '#!/usr/bin/env sh\n# husky\n. "$(dirname -- "$0")/../../.husky/commit-msg"\n' >"${h}/commit-msg"; mkdir -p "$2/.husky"; printf 'npx commitlint --edit "$1"\n' >"$2/.husky/commit-msg" ;;
     lint-staged) printf '#!/bin/sh\nnpx lint-staged\n' >"${h}/pre-commit"; printf '{"*.js":"eslint"}\n' >"$2/.lintstagedrc.json" ;;
     sample-only) printf '#!/bin/sh\n# https://pre-commit.com hook-impl\n' >"${h}/pre-commit.sample"; printf '#!/bin/sh\nlefthook run pre-push\n' >"${h}/pre-push" ;;
+    pre-commit-config) printf '#!/usr/bin/env bash\n# File generated by pre-commit: https://pre-commit.com\nARGS=(hook-impl --config=tools/pc.yaml --hook-type=pre-commit)\n' >"${h}/pre-commit"; mkdir -p "$2/tools"; printf 'repos: []\n' >"$2/tools/pc.yaml" ;;
+    exec-script) printf '#!/bin/sh\nexec ./scripts/pre-commit "$@"\n' >"${h}/pre-commit"; mkdir -p "$2/scripts"; printf '#!/bin/sh\n' >"$2/scripts/pre-commit" ;;
+    source-script) printf '#!/bin/sh\n. "$(dirname "$0")/../../scripts/hooks.sh"\n' >"${h}/pre-commit"; mkdir -p "$2/scripts"; printf 'true\n' >"$2/scripts/hooks.sh" ;;
+    npm-test) printf '#!/bin/sh\nnpm test --silent\n' >"${h}/pre-commit"; printf '{"scripts":{"test":"node t.js"}}\n' >"$2/package.json" ;;
+    make-check) printf '#!/bin/sh\nmake -s check\n' >"${h}/pre-push"; printf 'check:\n\ttrue\n' >"$2/Makefile" ;;
+    npm-pre-commit) printf '#!/usr/bin/env bash\nHAS_NODE=`which node 2> /dev/null`\n"$HAS_NODE" "$("$HAS_NODE" -e "console.log(require.resolve('"'"'pre-commit'"'"'))")"\n' >"${h}/pre-commit"; printf '{"pre-commit":["test"]}\n' >"$2/package.json" ;;
+    yorkie) printf '#!/bin/sh\n#yorkie 2.0.0\nnode "./node_modules/yorkie/src/runner.js" pre-commit\n' >"${h}/pre-commit"; printf '{"gitHooks":{"pre-commit":"npm test"}}\n' >"$2/package.json" ;;
+    captainhook) printf '#!/bin/sh\n# installed by CaptainHook\nvendor/bin/captainhook $INTERACTIVE --configuration=captainhook.json --bootstrap=vendor/autoload.php hook:pre-commit "$@" <&0\n' >"${h}/pre-commit"; printf '{}\n' >"$2/captainhook.json" ;;
+    hk) printf '#!/bin/sh\ntest "${HK:-1}" = "0" || exec hk run pre-commit "$@"\n' >"${h}/pre-commit"; printf 'amends "x"\n' >"$2/hk.pkl" ;;
+    plain) printf '#!/bin/sh\n/usr/local/bin/gitleaks protect --staged\n' >"${h}/pre-commit" ;;
+    lfs-only) printf '#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { printf >&2 "\\n%%s\\n\\n" "This repository is configured for Git LFS but git-lfs was not found on your path."; exit 2; }\ngit lfs pre-push "$@"\n' >"${h}/pre-push" ;;
   esac
   for k in "${h}"/*; do [[ "${k}" == */pre-push && "$1" == sample-only ]] && chmod a-x "${k}" || chmod a+x "${k}"; done
 }
 # unhook: the project's .git/hooks back to git's samples only, and the managers' files gone.
 unhook() {
   chmod -R u+w "${PROJECT}/.git"; find "${PROJECT}/.git/hooks" -type f ! -name '*.sample' -exec rm -f {} +; chmod -R a-w "${PROJECT}/.git"
-  rm -rf "${PROJECT}/.pre-commit-config.yaml" "${PROJECT}/lefthook.yml" "${PROJECT}/package.json" "${PROJECT}/.husky" "${PROJECT}/.lintstagedrc.json"
+  rm -rf "${PROJECT}/.pre-commit-config.yaml" "${PROJECT}/lefthook.yml" "${PROJECT}/package.json" "${PROJECT}/.husky" "${PROJECT}/.lintstagedrc.json" "${PROJECT}/tools" "${PROJECT}/scripts" "${PROJECT}/Makefile" "${PROJECT}/captainhook.json" "${PROJECT}/hk.pkl"
 }
 # hooked LABEL KIND WANT: with KIND's hooks in place, /v1/project's hookManagers is WANT (JSON) and a write still works.
 hooked() {
@@ -554,17 +599,28 @@ hooked hooks-husky4 husky4 '[{"manager":"husky","hooks":["pre-commit"],"file":"p
 hooked hooks-husky husky '[{"manager":"husky","hooks":["commit-msg"],"file":".husky/commit-msg","notice":"git commit in this folder runs the commands listed in .husky/commit-msg, which the agent can edit (husky, from .git/hooks: commit-msg)"}]'
 hooked hooks-lint-staged lint-staged '[{"manager":"lint-staged","hooks":["pre-commit"],"file":".lintstagedrc.json","notice":"git commit in this folder runs the commands listed in .lintstagedrc.json, which the agent can edit (lint-staged, from .git/hooks: pre-commit)"}]'
 hooked hooks-sample-only sample-only '[]'
+hooked hooks-pre-commit-config pre-commit-config '[{"manager":"pre-commit","hooks":["pre-commit"],"file":"tools/pc.yaml","notice":"git commit in this folder runs the commands listed in tools/pc.yaml, which the agent can edit (pre-commit, from .git/hooks: pre-commit)"}]'
+hooked hooks-npm-pre-commit npm-pre-commit '[{"manager":"pre-commit (npm)","hooks":["pre-commit"],"file":"package.json","notice":"git commit in this folder runs the commands listed in package.json (its \"pre-commit\" section), which the agent can edit (pre-commit (npm), from .git/hooks: pre-commit)"}]'
+hooked hooks-yorkie yorkie '[{"manager":"yorkie","hooks":["pre-commit"],"file":"package.json","notice":"git commit in this folder runs the commands listed in package.json (its \"gitHooks\" section), which the agent can edit (yorkie, from .git/hooks: pre-commit)"}]'
+hooked hooks-captainhook captainhook '[{"manager":"CaptainHook","hooks":["pre-commit"],"file":"captainhook.json","notice":"git commit in this folder runs the commands listed in captainhook.json, which the agent can edit (CaptainHook, from .git/hooks: pre-commit)"}]'
+hooked hooks-hk hk '[{"manager":"hk","hooks":["pre-commit"],"file":"hk.pkl","notice":"git commit in this folder runs the commands listed in hk.pkl, which the agent can edit (hk, from .git/hooks: pre-commit)"}]'
+hooked hooks-exec-script exec-script '[{"manager":"hook","hooks":["pre-commit"],"file":"scripts/pre-commit","notice":"git commit in this folder runs scripts/pre-commit, which the agent can edit (from .git/hooks: pre-commit)"}]'
+hooked hooks-source-script source-script '[{"manager":"hook","hooks":["pre-commit"],"file":"scripts/hooks.sh","notice":"git commit in this folder runs scripts/hooks.sh, which the agent can edit (from .git/hooks: pre-commit)"}]'
+hooked hooks-npm-test npm-test '[{"manager":"npm","hooks":["pre-commit"],"file":"package.json","notice":"git commit in this folder runs the commands listed in package.json (its \"scripts\" section), which the agent can edit (npm, from .git/hooks: pre-commit)"}]'
+hooked hooks-make-check make-check '[{"manager":"make","hooks":["pre-push"],"file":"Makefile","notice":"git push in this folder runs the commands listed in Makefile, which the agent can edit (make, from .git/hooks: pre-push)"}]'
+hooked hooks-plain plain '[{"manager":"hook","hooks":["pre-commit"],"file":".git/hooks/pre-commit","notice":"git commit in this folder runs .git/hooks/pre-commit, which can run files the agent can edit (from .git/hooks: pre-commit)"}]'
+hooked hooks-lfs-only lfs-only '[]'
 chmod -R u+w "${PROJECT}/.git"; chmod 000 "${PROJECT}/.git/hooks"
 call "${P_PROJECT}" /v1/project '{}'
 chmod 755 "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"
 check "(C20) .git/hooks that can't be read: hookManagers is null" '[[ "${status}" == 200 && "${body}" == *"\"hookManagers\":null,"* ]]'
 # The same notices from the installer's own check (hook_notices, from install-stack.sh), manager by manager.
-for fn in first_present hook_notices; do
+for fn in first_present hook_runs hook_notices; do
   eval "$(awk -v f="${fn}" '!on && $0 ~ "^" f "\\(\\) \\{" { if ($0 ~ /\}$/) { print; exit } on = 1 } on { print } on && /^\}$/ { exit }' "${INSTALLER}")"
   declare -F "${fn}" >/dev/null || { echo "FAIL: (C19) ${fn} can't be read from ${INSTALLER}"; FAILED=$((FAILED + 1)); }
 done
-eval "$(grep -E '^(GIT_HOOK_NAMES|LEFTHOOK_FILES|HUSKY_FILES|LINT_STAGED_FILES)=' "${INSTALLER}")"
-for kind in pre-commit lefthook husky4 husky lint-staged sample-only; do
+eval "$(grep -E '^(GIT_HOOK_NAMES|LEFTHOOK_FILES|HUSKY_FILES|LINT_STAGED_FILES|MAKE_FILES|HOOK_KINDS)=' "${INSTALLER}")"
+for kind in pre-commit lefthook husky4 husky lint-staged sample-only pre-commit-config exec-script source-script npm-test make-check npm-pre-commit yorkie captainhook hk plain lfs-only; do
   chmod -R u+w "${PROJECT}/.git"; mkhooks "${kind}" "${PROJECT}"; chmod -R a-w "${PROJECT}/.git"
   call "${P_PROJECT}" /v1/project '{}'
   server="$(node -e 'process.stdout.write((JSON.parse(process.argv[1]).hookManagers ?? []).map((m) => m.notice).join("\n"))' "${body}")"
@@ -572,6 +628,26 @@ for kind in pre-commit lefthook husky4 husky lint-staged sample-only; do
   check "(C19) parity hooks-${kind}: the server and the installer name the same hook managers" '[[ "${server}" == "${installer}" ]]'
   unhook
 done
+
+echo "== (C21) a hook that is itself in the folder: writes and commands refused =="
+# The one rule on .git/hooks and each hook in it: a hook that is a link to a file in the folder (made or not, by a
+# relative path or the host's), or .git/hooks a link to a folder there, is a hook the agent could write.
+HOOK_LINK="${CONFIGURED}; replace the link with a copy of what it points to, or remove it"
+mkdir -p "${PROJECT}/scripts"; printf '#!/bin/sh\n' >"${PROJECT}/scripts/pre-commit"
+chmod -R u+w "${PROJECT}/.git"; ln -s ../../scripts/pre-commit "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+expect_unusable "(C21) hooks-link" "git runs its hooks from the folder (.git/hooks/pre-commit leads to scripts/pre-commit in the folder), ${HOOK_LINK}"
+chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; ln -s "${HOST_PROJECT}/scripts/pre-commit" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+expect_unusable "(C21) hooks-link-host" "git runs its hooks from the folder (.git/hooks/pre-commit leads to scripts/pre-commit in the folder), ${HOOK_LINK}"
+chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; ln -s ../../scripts/later "${PROJECT}/.git/hooks/pre-push"; chmod -R a-w "${PROJECT}/.git"
+expect_unusable "(C21) hooks-link-dangling" "git runs its hooks from the folder (.git/hooks/pre-push leads to scripts/later in the folder), ${HOOK_LINK}"
+chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-push"; mv "${PROJECT}/.git/hooks" "${PROJECT}/.git/hooks.real"; mkdir -p "${PROJECT}/githooks"; ln -s ../githooks "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"
+expect_unusable "(C21) hooks-dir-link" "git runs its hooks from the folder (.git/hooks leads to githooks in the folder), ${HOOK_LINK}"
+chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks"; mv "${PROJECT}/.git/hooks.real" "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"; rm -rf "${PROJECT}/githooks" "${PROJECT}/scripts"
+# A hook that is a link to a file outside the folder is not refused.
+chmod -R u+w "${PROJECT}/.git"; printf '#!/bin/sh\n' >"${OUTSIDE}/hook.sh"; ln -s "${OUTSIDE}/hook.sh" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
+call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
+check "(C21) hooks-link-outside: a hook that is a link outside the folder leaves it usable" '[[ "${status}" == 204 ]]'
+rm -f "${PROJECT}/src/after.py"; chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
 
 echo "== (C18) a command already running when another repository appears is stopped =="
 long_start="$(date +%s)"

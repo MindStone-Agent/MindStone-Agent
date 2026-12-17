@@ -30,6 +30,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
 REAL_HOME="${HOME}"
 REAL_GIT="$(command -v git)"
+# PATH's absolute entries only: a relative entry (".", or "~/x" written without its home) is a folder in each project,
+# where a program a leg's setting names would be looked for; one leg puts a relative entry back on purpose.
+PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep '^/' | paste -sd: -)"
 TMP_DIR="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder.XXXXXX")" && pwd -P)"
 PARENT="$(cd -P "$(mktemp -d "${SMOKE_PROJECT_PARENT:-${REAL_HOME}}/mindstone-project-smoke.XXXXXX")" && pwd -P)"
 completed=""
@@ -157,10 +160,11 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
-# The installer reads a project folder's index for submodules, and lists the git configuration used in it: the real
-# git does that.
-case " $* " in *" ls-files --stage "* | *" config --list "*) exec "${REAL_GIT}" "$@" ;; esac
-case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# The installer reads a project folder's index for submodules, lists the git configuration used in it, and asks for
+# the hooks folder it uses (rev-parse --git-path hooks), where your configuration files are (git var) and git's own
+# folder (--exec-path): the real git does that.
+case " $* " in *" ls-files --stage "* | *" config --list "* | *" rev-parse --git-path hooks "* | " var GIT_CONFIG_"* | " --exec-path ") exec "${REAL_GIT}" "$@" ;; esac
+case "$1" in --version) echo "git version ${STUB_GIT_VERSION:-2.40.0}"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
 cat >"${STUB}/uname" <<'EOF'
@@ -261,7 +265,7 @@ if [[ -n "${CASELESS}" ]]; then
 else
   check "(P1) a case-sensitive folder: no caseless key and no compose.project-caseless.yml" '[[ -z "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" && ! -e "${A}/compose.project-caseless.yml" ]]'
 fi
-check "(P2) nothing in the folder was created, changed or run (git only reads its index and lists its configuration, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -e "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage" -e "-c core.fsmonitor=false config --list --show-scope --show-origin --includes"'
+check "(P2) nothing in the folder was created, changed or run (git only reads its index, lists its configuration and names its hooks folder, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && ! grep "^git " "${CALLS}" | grep -F "${GAME}" | grep -vqF -e "-c core.fsmonitor= -c core.hooksPath=/dev/null ls-files --stage" -e "-c core.fsmonitor=false config --list --show-scope --show-origin --includes" -e "-c core.fsmonitor=false rev-parse --git-path hooks"'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
@@ -513,6 +517,8 @@ mkrepo "${P}/nested-bare-commondir"; mkdir -p "${P}/nested-bare-commondir/engine
 mkrepo "${P}/nested-bare-long-s"; mkdir -p "${P}/nested-bare-long-s/engine/objectſ" "${P}/nested-bare-long-s/engine/refſ"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-long-s/engine/HEAD"; bare_fs nested-bare-long-s engine
 mkrepo "${P}/nested-bare-long-s-mixed"; mkdir -p "${P}/nested-bare-long-s-mixed/a/OBJECTſ"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-long-s-mixed/a/head"; bare_fs nested-bare-long-s-mixed a
 mkrepo "${P}/nested-bare-real"; "${REAL_GIT}" init -q --bare "${P}/nested-bare-real/store.git"; bare nested-bare-real store.git
+# HEAD a link whose target isn't there (git reads a HEAD link as a symbolic ref): found as git finds it.
+mkrepo "${P}/nested-bare-head-link"; mkdir -p "${P}/nested-bare-head-link/engine/objects" "${P}/nested-bare-head-link/engine/refs"; ln -s refs/heads/main "${P}/nested-bare-head-link/engine/HEAD"; bare nested-bare-head-link engine
 # One that its own .gitignore hides from the top-level git status is found all the same.
 mkrepo "${P}/nested-bare-hidden"; mkdir -p "${P}/nested-bare-hidden/tools/objects/x"; : >"${P}/nested-bare-hidden/tools/objects/x/y"
 printf 'ref: refs/heads/main\n' >"${P}/nested-bare-hidden/tools/HEAD"; printf '/HEAD\n/objects/\n/.gitignore\n' >"${P}/nested-bare-hidden/tools/.gitignore"
@@ -641,6 +647,90 @@ for kv in "core.hooksPath=/usr/local/share/git-hooks" "core.fsmonitor=true" "cor
 done
 run "${S}/cfg-outside" --project "${P}/cfg-outside"
 check "(P6c) settings that point outside the folder, or name no file in it, are accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-outside" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-outside" ]]'
+# One rule for every path git trusts: followed a part at a time, every link followed, the last part's included, a part
+# not made yet kept as written; it is in the folder when any step of it is. These are its cases.
+FILE_WHY="${SETTING_WHY}; move that file out of the folder"
+# Your configuration file a link into the folder: GIT_CONFIG_GLOBAL, a stowed ~/.gitconfig, a linked XDG git/config,
+# and a link whose target isn't made yet (the agent could make it).
+mkrepo "${P}/cfg-global-file-link"; printf '[user]\n\tname = t\n' >"${P}/cfg-global-file-link/team.gitconfig"; ln -s "${P}/cfg-global-file-link/team.gitconfig" "${TMP_DIR}/stow.gitconfig"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/stow.gitconfig" refused_exact cfg-global-file-link "git reads its global configuration from a file in the folder (${TMP_DIR}/stow.gitconfig, which leads to team.gitconfig in the folder), ${FILE_WHY}" --project "${P}/cfg-global-file-link"
+mkrepo "${P}/cfg-global-stow"; printf '[user]\n\tname = t\n' >"${P}/cfg-global-stow/team.gitconfig"; ln -s ../projects/cfg-global-stow/team.gitconfig "${HOME}/.gitconfig"
+refused_exact cfg-global-stow "git reads its global configuration from a file in the folder (${HOME}/.gitconfig, which leads to team.gitconfig in the folder), ${FILE_WHY}" --project "${P}/cfg-global-stow"
+rm -f "${HOME}/.gitconfig"
+mkrepo "${P}/cfg-global-xdg-link"; mkdir -p "${HOME}/.config/git"; ln -s "${P}/cfg-global-xdg-link/git.config" "${HOME}/.config/git/config"; printf '[user]\n\tname = t\n' >"${P}/cfg-global-xdg-link/git.config"
+refused_exact cfg-global-xdg-link "git reads its global configuration from a file in the folder (${HOME}/.config/git/config, which leads to git.config in the folder), ${FILE_WHY}" --project "${P}/cfg-global-xdg-link"
+rm -rf "${HOME}/.config/git"
+mkrepo "${P}/cfg-global-file-dangling"; ln -s "${P}/cfg-global-file-dangling/later.gitconfig" "${TMP_DIR}/dangling.gitconfig"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/dangling.gitconfig" refused_exact cfg-global-file-dangling "git reads its global configuration from a file in the folder (${TMP_DIR}/dangling.gitconfig, which leads to later.gitconfig in the folder), ${FILE_WHY}" --project "${P}/cfg-global-file-dangling"
+# An include of yours, a link into the folder; a command of yours, ~/bin/fsmon, a link to a script in it.
+mkdir -p "${P}/cfg-global-include-link"; printf '[user]\n\tname = t\n' >"${P}/cfg-global-include-link/x.gitconfig"; ln -s "${P}/cfg-global-include-link/x.gitconfig" "${TMP_DIR}/inc-link.gitconfig"
+global_setting cfg-global-include-link "git reads configuration from the folder (include.path = ${TMP_DIR}/inc-link.gitconfig, $(GLOBAL_AT cfg-global-include-link))" include.path "${TMP_DIR}/inc-link.gitconfig"
+mkrepo "${P}/cfg-global-fsmonitor-link"; mkdir -p "${P}/cfg-global-fsmonitor-link/tools" "${HOME}/bin"; : >"${P}/cfg-global-fsmonitor-link/tools/fsmon.sh"; ln -s "${P}/cfg-global-fsmonitor-link/tools/fsmon.sh" "${HOME}/bin/fsmon"
+global_cfg cfg-global-fsmonitor-link core.fsmonitor '~/bin/fsmon'
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-fsmonitor-link.gitconfig" setting_refused cfg-global-fsmonitor-link "git runs a command from the folder (core.fsmonitor = ~/bin/fsmon, $(GLOBAL_AT cfg-global-fsmonitor-link))"
+rm -f "${HOME}/bin/fsmon"
+# A program git runs, found on PATH: refused when the shell would look in a folder of the project before it finds it
+# (even before the agent puts it there); accepted when it is found first elsewhere.
+mkrepo "${P}/cfg-global-path-program"; mkdir -p "${P}/cfg-global-path-program/bin"; global_cfg cfg-global-path-program core.pager 'mypager -R'
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-program.gitconfig" PATH="${P}/cfg-global-path-program/bin:${PATH}" refused_exact cfg-global-path-program "git runs a command the shell would look for in the folder (core.pager = mypager -R, $(GLOBAL_AT cfg-global-path-program); your PATH holds ${P}/cfg-global-path-program/bin, which leads to bin/mypager in the folder), ${SETTING_WHY}; take ${P}/cfg-global-path-program/bin off PATH, or give core.pager the program's full path" --project "${P}/cfg-global-path-program"
+# A relative PATH entry is a folder in the project wherever git runs the program: refused.
+mkrepo "${P}/cfg-global-path-relative"; global_cfg cfg-global-path-relative core.pager 'mypager -R'
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-relative.gitconfig" PATH="relbin:${PATH}" refused_exact cfg-global-path-relative "git runs a command the shell would look for in the folder (core.pager = mypager -R, $(GLOBAL_AT cfg-global-path-relative); your PATH holds relbin, which leads to relbin/mypager in the folder), ${SETTING_WHY}; take relbin off PATH, or give core.pager the program's full path" --project "${P}/cfg-global-path-relative"
+mkrepo "${P}/cfg-global-path-after"; mkdir -p "${P}/cfg-global-path-after/bin"; global_cfg cfg-global-path-after core.pager 'less -R'
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-after.gitconfig" PATH="${PATH}:${P}/cfg-global-path-after/bin" run "${S}/cfg-global-path-after" --project "${P}/cfg-global-path-after"
+check "(P6c) cfg-global-path-after: a program found on PATH before a folder of the project is accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-global-path-after" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-global-path-after" ]]'
+# The repository's own: an include of a link in .git to a file in the tree; a command that is a link in .git to a
+# script in the tree; a hooks folder that is a link, outside, whose target in the folder isn't made yet.
+mkrepo "${P}/cfg-include-git-link"; printf '[user]\n\tname = t\n' >"${P}/cfg-include-git-link/team.gitconfig"; ln -s ../team.gitconfig "${P}/cfg-include-git-link/.git/link.gitconfig"; "${REAL_GIT}" -C "${P}/cfg-include-git-link" config include.path link.gitconfig
+setting_refused cfg-include-git-link "git reads configuration from the folder (include.path = link.gitconfig, local configuration, set in .git/config)"
+mkrepo "${P}/cfg-fsmonitor-git-link"; mkdir -p "${P}/cfg-fsmonitor-git-link/tools"; : >"${P}/cfg-fsmonitor-git-link/tools/fsmon.sh"; ln -s ../tools/fsmon.sh "${P}/cfg-fsmonitor-git-link/.git/fsmon"; "${REAL_GIT}" -C "${P}/cfg-fsmonitor-git-link" config core.fsmonitor .git/fsmon
+setting_refused cfg-fsmonitor-git-link "git runs a command from the folder (core.fsmonitor = .git/fsmon, local configuration, set in .git/config)"
+ln -s "${P}/cfg-hookspath-dangling/later-hooks" "${PARENT}/hl-dangling"
+setting cfg-hookspath-dangling "git runs its hooks from the folder (core.hooksPath = ${PARENT}/hl-dangling, local configuration, set in .git/config)" core.hooksPath "${PARENT}/hl-dangling"
+# The repository's worktree file a link into the folder, its target not made yet (git doesn't list a file it can't read).
+mkrepo "${P}/cfg-worktree-file-link"; ln -s ../wt.gitconfig "${P}/cfg-worktree-file-link/.git/config.worktree"
+refused_exact cfg-worktree-file-link "git reads its worktree configuration from a file in the folder (${P}/cfg-worktree-file-link/.git/config.worktree, which leads to wt.gitconfig in the folder), ${FILE_WHY}" --project "${P}/cfg-worktree-file-link"
+# A credential helper "store" is git's own git-credential-store, found in git's folder before PATH's: accepted with a
+# folder of the project on PATH.
+mkrepo "${P}/cfg-global-credential-helper"; mkdir -p "${P}/cfg-global-credential-helper/bin"; global_cfg cfg-global-credential-helper credential.helper store
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-credential-helper.gitconfig" PATH="${P}/cfg-global-credential-helper/bin:${PATH}" run "${S}/cfg-global-credential-helper" --project "${P}/cfg-global-credential-helper"
+check "(P6c) cfg-global-credential-helper: credential.helper = store, git's own, is accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-global-credential-helper" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-global-credential-helper" ]]'
+# On a case-insensitive disk, the folder named in another case is the folder (identity, not text).
+if [[ -n "${CASELESS}" ]]; then
+  upper_p="$(printf '%s' "${P}/cfg-hookspath-case" | tr '[:lower:]' '[:upper:]')"
+  setting cfg-hookspath-case "git runs its hooks from the folder (core.hooksPath = ${upper_p}/hooks, local configuration, set in .git/config)" core.hooksPath "${upper_p}/hooks"
+fi
+# A link outside the folder to a file outside it: accepted.
+mkrepo "${P}/cfg-link-outside"; printf '[user]\n\tname = t\n' >"${TMP_DIR}/real-outside.gitconfig"; ln -s "${TMP_DIR}/real-outside.gitconfig" "${TMP_DIR}/link-outside.gitconfig"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/link-outside.gitconfig" run "${S}/cfg-link-outside" --project "${P}/cfg-link-outside"
+check "(P6c) cfg-link-outside: your configuration a link to a file outside the folder is accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-link-outside" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-link-outside" ]]'
+# $@ and the other special parameters are plain words (AWS CodeCommit's documented credential helper); a quoted path
+# with a space is one word (Sublime Text's); an option's value is read on its own (ssh's ControlPath).
+for cl in "credential-args|credential.helper|!aws codecommit credential-helper \$@" "editor-quoted|core.editor|'/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl' -n -w" "ssh-controlpath|core.sshCommand|ssh -o ControlPath=~/.ssh/cm-%r@%h:%p"; do
+  IFS='|' read -r cl_label cl_key cl_value <<<"${cl}"
+  mkrepo "${P}/cfg-global-${cl_label}"; global_cfg "cfg-global-${cl_label}" "${cl_key}" "${cl_value}"
+  GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-${cl_label}.gitconfig" run "${S}/cfg-global-${cl_label}" --project "${P}/cfg-global-${cl_label}"
+  check "(P6c) cfg-global-${cl_label}: ${cl_key} = ${cl_value} is accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-global-${cl_label}" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-global-${cl_label}" ]]'
+done
+# Each part of a pipeline of yours is held to the shell-syntax rule (a substitution in the second part).
+global_setting cfg-global-pager-pipe-unchecked "${SHELLCMD} (core.pager = diff-so-fancy | less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-pipe-unchecked))" core.pager 'diff-so-fancy | less $(cat tools/x)'
+# The worktree's own configuration is the repository's: a "!" alias there is refused, naming that scope.
+mkrepo "${P}/cfg-worktree-alias"; "${REAL_GIT}" -C "${P}/cfg-worktree-alias" config extensions.worktreeConfig true; "${REAL_GIT}" -C "${P}/cfg-worktree-alias" config --worktree alias.x '!sh p'
+setting_refused cfg-worktree-alias "git runs an alias through the shell at the top of the folder (alias.x = !sh p, worktree configuration, set in .git/config.worktree)"
+# A $"..." quote can't be checked.
+setting_at cfg-shell-locale-quote "${SHELLCMD} (core.pager = sh \$\"p\", local configuration, set in .git/config)" p core.pager 'sh $"p"'
+# git older than 2.26 can't say where each setting comes from: the refusal says so.
+mkrepo "${P}/cfg-old-git"
+STUB_GIT_VERSION=2.25.1 GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-old-git "its git configuration can't be checked: git 2.25 is older than 2.26, which can't say where each setting comes from (git config --show-scope); update git" --project "${P}/cfg-old-git"
+# A hook that is itself in the folder: a hook that is a link to a file there (made or not), or the hooks folder a link
+# to a folder there. Refused, as core.hooksPath there is.
+HOOK_LINK_FIX="replace the link with a copy of what it points to, or remove it"
+mkrepo "${P}/hooks-link"; mkdir -p "${P}/hooks-link/scripts"; printf '#!/bin/sh\n' >"${P}/hooks-link/scripts/pre-commit"; ln -s ../../scripts/pre-commit "${P}/hooks-link/.git/hooks/pre-commit"
+refused_exact hooks-link "git runs its hooks from the folder (.git/hooks/pre-commit leads to scripts/pre-commit in the folder), ${SETTING_WHY}; ${HOOK_LINK_FIX}" --project "${P}/hooks-link"
+mkrepo "${P}/hooks-link-dangling"; ln -s ../../scripts/later "${P}/hooks-link-dangling/.git/hooks/pre-push"
+refused_exact hooks-link-dangling "git runs its hooks from the folder (.git/hooks/pre-push leads to scripts/later in the folder), ${SETTING_WHY}; ${HOOK_LINK_FIX}" --project "${P}/hooks-link-dangling"
+mkrepo "${P}/hooks-dir-link"; mkdir -p "${P}/hooks-dir-link/githooks"; rm -rf "${P}/hooks-dir-link/.git/hooks"; ln -s ../githooks "${P}/hooks-dir-link/.git/hooks"
+refused_exact hooks-dir-link "git runs its hooks from the folder (.git/hooks leads to githooks in the folder), ${SETTING_WHY}; ${HOOK_LINK_FIX}" --project "${P}/hooks-dir-link"
 # Hook managers in .git/hooks (pre-commit, lefthook, husky, lint-staged) run commands listed in files the agent can edit:
 # not refused, each named at approval with the file it reads. A *.sample hook, or one git can't run, is not named.
 # mkhooks KIND DIR: puts a hook manager's hooks in DIR/.git/hooks, as its installer writes them (the lines that name it),
@@ -655,6 +745,17 @@ mkhooks() {
     husky) printf '#!/usr/bin/env sh\n# husky\n. "$(dirname -- "$0")/../../.husky/commit-msg"\n' >"${h}/commit-msg"; mkdir -p "$2/.husky"; printf 'npx commitlint --edit "$1"\n' >"$2/.husky/commit-msg" ;;
     lint-staged) printf '#!/bin/sh\nnpx lint-staged\n' >"${h}/pre-commit"; printf '{"*.js":"eslint"}\n' >"$2/.lintstagedrc.json" ;;
     sample-only) printf '#!/bin/sh\n# https://pre-commit.com hook-impl\n' >"${h}/pre-commit.sample"; printf '#!/bin/sh\nlefthook run pre-push\n' >"${h}/pre-push" ;;
+    pre-commit-config) printf '#!/usr/bin/env bash\n# File generated by pre-commit: https://pre-commit.com\nARGS=(hook-impl --config=tools/pc.yaml --hook-type=pre-commit)\n' >"${h}/pre-commit"; mkdir -p "$2/tools"; printf 'repos: []\n' >"$2/tools/pc.yaml" ;;
+    exec-script) printf '#!/bin/sh\nexec ./scripts/pre-commit "$@"\n' >"${h}/pre-commit"; mkdir -p "$2/scripts"; printf '#!/bin/sh\n' >"$2/scripts/pre-commit" ;;
+    source-script) printf '#!/bin/sh\n. "$(dirname "$0")/../../scripts/hooks.sh"\n' >"${h}/pre-commit"; mkdir -p "$2/scripts"; printf 'true\n' >"$2/scripts/hooks.sh" ;;
+    npm-test) printf '#!/bin/sh\nnpm test --silent\n' >"${h}/pre-commit"; printf '{"scripts":{"test":"node t.js"}}\n' >"$2/package.json" ;;
+    make-check) printf '#!/bin/sh\nmake -s check\n' >"${h}/pre-push"; printf 'check:\n\ttrue\n' >"$2/Makefile" ;;
+    npm-pre-commit) printf '#!/usr/bin/env bash\nHAS_NODE=`which node 2> /dev/null`\n"$HAS_NODE" "$("$HAS_NODE" -e "console.log(require.resolve('"'"'pre-commit'"'"'))")"\n' >"${h}/pre-commit"; printf '{"pre-commit":["test"]}\n' >"$2/package.json" ;;
+    yorkie) printf '#!/bin/sh\n#yorkie 2.0.0\nnode "./node_modules/yorkie/src/runner.js" pre-commit\n' >"${h}/pre-commit"; printf '{"gitHooks":{"pre-commit":"npm test"}}\n' >"$2/package.json" ;;
+    captainhook) printf '#!/bin/sh\n# installed by CaptainHook\nvendor/bin/captainhook $INTERACTIVE --configuration=captainhook.json --bootstrap=vendor/autoload.php hook:pre-commit "$@" <&0\n' >"${h}/pre-commit"; printf '{}\n' >"$2/captainhook.json" ;;
+    hk) printf '#!/bin/sh\ntest "${HK:-1}" = "0" || exec hk run pre-commit "$@"\n' >"${h}/pre-commit"; printf 'amends "x"\n' >"$2/hk.pkl" ;;
+    plain) printf '#!/bin/sh\n/usr/local/bin/gitleaks protect --staged\n' >"${h}/pre-commit" ;;
+    lfs-only) printf '#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { printf >&2 "\\n%%s\\n\\n" "This repository is configured for Git LFS but git-lfs was not found on your path."; exit 2; }\ngit lfs pre-push "$@"\n' >"${h}/pre-push" ;;
   esac
   for k in "${h}"/*; do [[ "${k}" == */pre-push && "$1" == sample-only ]] && chmod a-x "${k}" || chmod a+x "${k}"; done
 }
@@ -665,7 +766,7 @@ hooks_leg() { # hooks_leg LABEL KIND [WANT]: the repo P/LABEL with KIND's hooks 
   if [[ -n "${hl_want}" ]]; then
     check "(P6h) ${hl_label}: accepted, warning: ${hl_want}" '[[ "${rc}" == 0 && "$(value "${S}/${hl_label}" MINDSTONE_PROJECT_DIR)" == "${P}/${hl_label}" && "${out}" == *"Project folder ${P}/${hl_label}: ${hl_want}. Read the agent"* ]]'
   else
-    check "(P6h) ${hl_label}: accepted, with no hook warning" '[[ "${rc}" == 0 && "$(value "${S}/${hl_label}" MINDSTONE_PROJECT_DIR)" == "${P}/${hl_label}" && "${out}" != *"which the agent can edit"* && "${out}" != *"can'"'"'t be checked (.git/hooks"* ]]'
+    check "(P6h) ${hl_label}: accepted, with no hook warning" '[[ "${rc}" == 0 && "$(value "${S}/${hl_label}" MINDSTONE_PROJECT_DIR)" == "${P}/${hl_label}" && "${out}" != *"the agent can edit"* && "${out}" != *"can'"'"'t be checked (.git/hooks"* ]]'
   fi
 }
 hooks_leg hooks-pre-commit pre-commit "git commit in this folder runs the commands listed in .pre-commit-config.yaml, which the agent can edit (pre-commit, from .git/hooks: pre-commit)"
@@ -674,6 +775,23 @@ hooks_leg hooks-husky4 husky4 "git commit in this folder runs the commands liste
 hooks_leg hooks-husky husky "git commit in this folder runs the commands listed in .husky/commit-msg, which the agent can edit (husky, from .git/hooks: commit-msg)"
 hooks_leg hooks-lint-staged lint-staged "git commit in this folder runs the commands listed in .lintstagedrc.json, which the agent can edit (lint-staged, from .git/hooks: pre-commit)"
 hooks_leg hooks-sample-only sample-only
+hooks_leg hooks-pre-commit-config pre-commit-config "git commit in this folder runs the commands listed in tools/pc.yaml, which the agent can edit (pre-commit, from .git/hooks: pre-commit)"
+# Other hook managers, and hooks that run files in the folder themselves: named by what they run.
+hooks_leg hooks-npm-pre-commit npm-pre-commit "git commit in this folder runs the commands listed in package.json (its \"pre-commit\" section), which the agent can edit (pre-commit (npm), from .git/hooks: pre-commit)"
+hooks_leg hooks-yorkie yorkie "git commit in this folder runs the commands listed in package.json (its \"gitHooks\" section), which the agent can edit (yorkie, from .git/hooks: pre-commit)"
+hooks_leg hooks-captainhook captainhook "git commit in this folder runs the commands listed in captainhook.json, which the agent can edit (CaptainHook, from .git/hooks: pre-commit)"
+hooks_leg hooks-hk hk "git commit in this folder runs the commands listed in hk.pkl, which the agent can edit (hk, from .git/hooks: pre-commit)"
+hooks_leg hooks-exec-script exec-script "git commit in this folder runs scripts/pre-commit, which the agent can edit (from .git/hooks: pre-commit)"
+hooks_leg hooks-source-script source-script "git commit in this folder runs scripts/hooks.sh, which the agent can edit (from .git/hooks: pre-commit)"
+hooks_leg hooks-npm-test npm-test "git commit in this folder runs the commands listed in package.json (its \"scripts\" section), which the agent can edit (npm, from .git/hooks: pre-commit)"
+hooks_leg hooks-make-check make-check "git push in this folder runs the commands listed in Makefile, which the agent can edit (make, from .git/hooks: pre-push)"
+hooks_leg hooks-plain plain "git commit in this folder runs .git/hooks/pre-commit, which can run files the agent can edit (from .git/hooks: pre-commit)"
+hooks_leg hooks-lfs-only lfs-only
+# The hooks folder git uses: your core.hooksPath (outside the folder) is read, not .git/hooks.
+mkrepo "${P}/hooks-global-hookspath"; mkhooks lefthook "${TMP_DIR}/ghp"; rm -rf "${TMP_DIR}/ghp/.git/hooks/pre-push" "${TMP_DIR}/ghp/lefthook.yml"; printf 'pre-commit: {}\n' >"${P}/hooks-global-hookspath/lefthook.yml"
+global_cfg hooks-global-hookspath core.hooksPath "${TMP_DIR}/ghp/.git/hooks"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/hooks-global-hookspath.gitconfig" run "${S}/hooks-global-hookspath" --project "${P}/hooks-global-hookspath"
+check "(P6h) hooks-global-hookspath: your core.hooksPath's hooks are named, from that folder" '[[ "${rc}" == 0 && "${out}" == *"Project folder ${P}/hooks-global-hookspath: git commit in this folder runs the commands listed in lefthook.yml, which the agent can edit (lefthook, from ${TMP_DIR}/ghp/.git/hooks: pre-commit). Read the agent"* ]]'
 mkrepo "${P}/hooks-unreadable"; mkhooks pre-commit "${P}/hooks-unreadable"; chmod 000 "${P}/hooks-unreadable/.git/hooks"
 run "${S}/hooks-unreadable" --project "${P}/hooks-unreadable"
 chmod 755 "${P}/hooks-unreadable/.git/hooks"
