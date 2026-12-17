@@ -95,6 +95,21 @@ export function isPendingMindStoneIdentity(markdown: string): boolean {
     );
 }
 
+/**
+ * The titles setup gives an agent before it has a name of its own: "MindStone Agent" and "MindStone Agent Identity
+ * Pending", in any case.
+ */
+const SETUP_TITLE = /^mindstone agent(?: identity pending)?$/i;
+
+/**
+ * Whether an agent's IDENTITY.md still names no agent of its own: its first title is one of setup's titles, or the file
+ * is any of the scaffolds isPendingMindStoneIdentity knows (the installer's "Default MindStone Agent" template
+ * included). The one rule the Agents API reads a name by; the identity's state reads isPendingMindStoneIdentity itself.
+ */
+export function isPlaceholderAgentName(markdown: string, title: string | undefined): boolean {
+  return (title !== undefined && SETUP_TITLE.test(title)) || isPendingMindStoneIdentity(markdown);
+}
+
 function isPendingIdentity(markdown: string): boolean {
   return isPendingMindStoneIdentity(markdown);
 }
