@@ -245,7 +245,8 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # Runs a program. With -Capture, returns ExitCode, Output and Errors, and
     # writes InputText (if any) to its stdin; without, it shares this console and
-    # the exit code is returned. -ComposeEnv removes the variables compose.yml reads;
+    # the exit code is returned. -ComposeEnv removes the variables compose.yml reads and turns off buildx's git
+    # (BUILDX_GIT_INFO and BUILDX_GIT_LABELS 0);
     # -SafeGit removes git's location and config variables and turns off its user and
     # system config and its password prompt.
     function Invoke-Native {
@@ -265,6 +266,10 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             foreach ($name in @($info.EnvironmentVariables.Keys)) {
                 if ($name -match $ComposeEnvPattern) { $info.EnvironmentVariables.Remove($name) }
             }
+            # Docker's build runs no git: buildx otherwise asks the host's git which commit each local build context
+            # is at, to label the image, and that git reads the context's own configuration (#613).
+            $info.EnvironmentVariables['BUILDX_GIT_INFO'] = '0'
+            $info.EnvironmentVariables['BUILDX_GIT_LABELS'] = '0'
         }
         if ($SafeGit) {
             foreach ($name in @($info.EnvironmentVariables.Keys)) {

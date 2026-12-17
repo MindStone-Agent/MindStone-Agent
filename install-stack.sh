@@ -426,7 +426,9 @@ dc() {
         MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID) unset+=(-u "${name}") ;;
     esac
   done
-  env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
+  # Docker's build runs no git: buildx otherwise asks the host's git which commit each local build context is at, to
+  # label the image, and that git reads the context's own configuration (#613).
+  env ${unset[@]+"${unset[@]}"} BUILDX_GIT_INFO=0 BUILDX_GIT_LABELS=0 docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
 }
 
 have_tty() {

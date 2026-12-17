@@ -329,6 +329,8 @@ installer_mutant I41 "(P3) with compose.override.yml" '  [[ -f "${INSTALL_DIR}/c
   [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")' '  [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")
   [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")'
 installer_mutant I42 "(P3) the new keys exported" 'MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID |' 'MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_GID |'
+# Docker's build asking the host's git for each context's commit (claim check of #618, ruling 1).
+installer_mutant IB1 "(P15) and no git runs during the build" ' BUILDX_GIT_INFO=0 BUILDX_GIT_LABELS=0 docker compose' ' docker compose'
 installer_mutant I45 "(P7) --uninstall removes compose.project.yml" '    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR' '    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR'
 # The hidden folder itself, the system list's entries, the spaces rule and comparing without case (review of #618).
@@ -696,9 +698,9 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 274 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 275 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
-all=274
+all=275
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

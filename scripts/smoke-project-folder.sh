@@ -17,6 +17,8 @@
 #   (P10) the compose files, read as text (docker compose config runs on a Docker host: smoke-project-folder-stack)
 #   (P12) a stored folder that stopped being usable refuses the re-run, naming .env and --no-project
 #   (P14) a git that ignores GIT_NO_LAZY_FETCH (from its version): a warning when a checkout is described, never a refusal
+#   (P15) docker compose build runs no git: buildx's git info and labels off (a stand-in docker that runs git as buildx
+#         does unless both are 0; the real buildx is a Docker host's check)
 #   (P13) no shell variable sets the folder
 # SMOKE_REAL_HFS and SMOKE_REAL_EXFAT name git repos on real HFS+ and exFAT volumes, refused by real detection.
 # The folders it makes are under SMOKE_PROJECT_PARENT (default: your home folder), in a new folder whose name starts
@@ -132,6 +134,13 @@ if [[ "$1" == compose ]]; then
   echo "docker $* | shell: PD=${MINDSTONE_PROJECT_DIR--} SU=${MINDSTONE_SANDBOX_UID--} SG=${MINDSTONE_SANDBOX_GID--} CL=${MINDSTONE_PROJECT_CASELESS--} SS=${MINDSTONE_SANDBOX_SCRATCH_SIZE--}" >>"${CALLS}"
 else
   echo "docker $*" >>"${CALLS}"
+fi
+# docker compose build as buildx runs it: unless BUILDX_GIT_INFO and BUILDX_GIT_LABELS are both 0, buildx asks git which
+# commit the build context is at (the git on PATH, this smoke's stand-in, which records every call).
+if [[ "$1" == compose && "${!#}" == build ]]; then
+  echo "build: BUILDX_GIT_INFO=${BUILDX_GIT_INFO--} BUILDX_GIT_LABELS=${BUILDX_GIT_LABELS--}" >>"${CALLS}"
+  [[ "${BUILDX_GIT_INFO:-}" == 0 && "${BUILDX_GIT_LABELS:-}" == 0 ]] || git -C "${PWD}" rev-parse HEAD >/dev/null 2>&1 || true
+  echo "build: end" >>"${CALLS}"
 fi
 arg() { printf '%s' "$*" | sed -n "s/.*$1: '\([^']*\)'.*/\1/p"; }
 case "$*" in
@@ -278,6 +287,11 @@ git_reads_only() {
 check "(P2) nothing in the folder was created, changed or run (git, sealed, only reads its index and its configuration files, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && grep -q "^git .*${GAME}" "${CALLS}" && git_reads_only'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
+echo "== (P15) docker compose build runs no git (buildx's git info and labels off) =="
+# The git calls between the stand-in docker's build start and end lines (the stand-in git records each one).
+build_git_calls() { awk '/^build: BUILDX_/ { on = 1; next } /^build: end$/ { on = 0 } on && /^git / { n++ } END { print n + 0 }' "${CALLS}"; }
+check "(P15) the build is run with BUILDX_GIT_INFO=0 and BUILDX_GIT_LABELS=0" 'grep -qxF "build: BUILDX_GIT_INFO=0 BUILDX_GIT_LABELS=0" "${CALLS}" && ! grep "^build: BUILDX_" "${CALLS}" | grep -qvxF "build: BUILDX_GIT_INFO=0 BUILDX_GIT_LABELS=0"'
+check "(P15) and no git runs during the build" '[[ "$(grep -c "^build: end$" "${CALLS}")" -ge 1 && "$(build_git_calls)" == 0 ]]'
 
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
 files_order() { grep "^docker compose --project-directory " "${CALLS}" | sed 's/ | shell:.*//' | while IFS= read -r line; do
