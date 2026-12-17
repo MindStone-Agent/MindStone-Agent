@@ -104,6 +104,7 @@ import {
   userAgentSessionKey,
   type TurnCaller,
 } from "./user-agents.js";
+import { handleAdminAgentsRequest, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -5289,6 +5290,57 @@ async function handleShellToolsRequest(
   });
 }
 
+/**
+ * Pi's models and providers as the admin routes show them (#38 P2): `GET /admin/models`, and the agents API's models
+ * (#534). Each model with what it takes (#297) and whether `routing.availableModels` allows it (#538); each provider with
+ * whether it is configured (has its key). When Pi can't list them, both lists are empty and `error` says so.
+ */
+async function adminModelListing(config: MindStoneConfig | undefined, agentDir: string): Promise<AdminModelListing> {
+  // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
+  const allowlist = modelAllowlist(config);
+  try {
+    const pi = new PiMindStoneProvider({ agentDir });
+    const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
+    // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
+    // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
+    // nothing), so a model registered without `input` is left out as unknown.
+    // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
+    // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
+    const isolated = readIsolatedModelsConfig(agentDir).config.providers;
+    const models = piModels.map((model) => {
+      const listed: unknown = isolated[model.provider]?.models;
+      const stored = Array.isArray(listed)
+        ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
+          Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
+        : undefined;
+      const raw: unknown = stored ? stored.input : model.input;
+      const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
+      return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
+    });
+    const providers = piProviders.map((provider) => ({
+      id: provider.id,
+      name: provider.name,
+      configured: provider.authStatus?.configured === true,
+      modelCount: provider.modelCount,
+      availableModelCount: provider.availableModelCount,
+    }));
+    return { models, providers };
+  } catch {
+    return { models: [], providers: [], error: "could not list Pi's models" };
+  }
+}
+
+/** What the agents API (agents-api.ts) takes from the gateway, so that module never imports this one. */
+function adminAgentsDeps(): AdminAgentsDeps {
+  return {
+    sendJson,
+    modelListing: (config, agentDir) => adminModelListing(config, agentDir),
+    // Best effort, as a removal is: a turn of this agent, or a delegated child of it, running now.
+    running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
+    configUnreadableText: CONFIG_UNREADABLE,
+  };
+}
+
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
@@ -5384,6 +5436,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (url.pathname === "/admin/tools/shell") {
     await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
+    return;
+  }
+  // The Agents page's routes (#534): every agent the config defines, and what the form offers. Admins only (the gate
+  // above); Users' own agents are never here (design §4.4).
+  if (url.pathname === "/admin/agents" || url.pathname.startsWith("/admin/agents/")) {
+    await handleAdminAgentsRequest(req, res, url, { config: gateConfig.config, configError: Boolean(gateConfig.error), configPath, paths }, adminAgentsDeps());
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
@@ -5617,40 +5675,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // (auth summarised, never a key), and Pi's providers and models (#38, P2).
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const registered = registeredProviders(agentDir);
-    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image">; allowed: boolean }> = [];
-    // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
-    const allowlist = modelAllowlist(gateConfig.config);
-    let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
-    let listError: string | undefined;
-    try {
-      const pi = new PiMindStoneProvider({ agentDir });
-      const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
-      // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
-      // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
-      // nothing), so a model registered without `input` is left out as unknown.
-      // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
-      // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
-      const isolated = readIsolatedModelsConfig(agentDir).config.providers;
-      models = piModels.map((model) => {
-        const listed: unknown = isolated[model.provider]?.models;
-        const stored = Array.isArray(listed)
-          ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
-            Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
-          : undefined;
-        const raw: unknown = stored ? stored.input : model.input;
-        const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
-        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
-      });
-      providers = piProviders.map((provider) => ({
-        id: provider.id,
-        name: provider.name,
-        configured: provider.authStatus?.configured === true,
-        modelCount: provider.modelCount,
-        availableModelCount: provider.availableModelCount,
-      }));
-    } catch {
-      listError = "could not list Pi's models";
-    }
+    const { models, providers, error: listError } = await adminModelListing(gateConfig.config, agentDir);
     sendJson(res, 200, {
       ok: true,
       presets: Object.values(LOCAL_PROVIDER_PRESETS).map((preset) => ({
