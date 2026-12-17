@@ -347,7 +347,7 @@ c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["clint", "dana
 c["classification"] = {
   "enabled": True,
   "models": {"clearance": [{"match": "stub/m2", "level": "restricted"}, {"match": "stub/m3", "level": "restricted"}, {"match": "stub/m9", "level": "restricted"}, {"match": "*", "level": "internal"}]},
-  # stub/m9 is not in Pi's registry: Pi would answer it on the default model, so it is never chosen.
+  # stub/m9 is not in Pi's registry, so a route never chooses it.
   "outcomes": {"confidential": {"uncleared": "route", "routeTo": ["stub/m9", "stub/m3", "stub/m2"]}, "restricted": {"uncleared": "refuse"}},
 }
 p.write_text(json.dumps(c, indent=2) + "\n")
@@ -595,18 +595,33 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   check(events().filter((event) => event.outcome === "refuse").at(-1).ruleId !== "model_check", "no-move: stopped by the required rewind, before the model check");
 }
 
-// A model id Pi doesn't know: preflight clears it by its rule, Pi would answer on the default model,
-// which isn't cleared: the last check stops it.
+// An agent model Pi doesn't know: preflight clears it by its rule, Pi falls back to the default model,
+// which isn't cleared: the last check stops it. (A model the owner names that Pi doesn't know is refused
+// before anything runs, #638, so the fallback is reached through the agent's own model setting.)
+const setAgentModel = (model) => {
+  const file = `${paths.dataDir}/config.json`;
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  config.agents.default.defaultModel = model;
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+};
 {
   const before = stubCalls().length;
-  const a = await turn("c-unknown", [U(`with ${TOKEN}`)], { body: { model: "stub/m9" } });
-  same(stubCalls().length, before, "unknown model: nothing was sent to the default model");
-  same((core.readConversationSidecar(sessionOf("c-unknown")).sidecar?.raises ?? []).length, 0, "unknown model: the raise made before the run is dropped (nothing was sent)");
-  check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1 isn't cleared for Restricted"), `unknown model: refused naming the model it would have reached: ${a.reply}`);
-  // Streamed too: nothing was shown before the refusal, so its notice is the reply, not a stopped line.
-  const s = await turn("c-unknown-stream", [U(`with ${TOKEN}`)], { stream: true, body: { model: "stub/m9", stream: true } });
-  const text = s.raw.split("\n\n").filter((f) => f.startsWith("data: {")).map((f) => JSON.parse(f.slice(6)).choices[0].delta?.content ?? "").join("");
-  check(text.startsWith("Not sent.") && !text.includes("The reply stopped here"), `unknown model, streamed: the notice is the reply: ${JSON.stringify(text)}`);
+  const named = await turn("c-unknown-named", [U(`with ${TOKEN}`)], { body: { model: "stub/m9" } });
+  same(stubCalls().length, before, "unknown model the owner names: nothing was sent");
+  check(named.reply.startsWith("The model stub/m9 isn't available"), `unknown model the owner names: refused as unknown (#638): ${named.reply}`);
+  setAgentModel("stub/m9");
+  try {
+    const a = await turn("c-unknown", [U(`with ${TOKEN}`)]);
+    same(stubCalls().length, before, "unknown agent model: nothing was sent to the default model");
+    same((core.readConversationSidecar(sessionOf("c-unknown")).sidecar?.raises ?? []).length, 0, "unknown agent model: the raise made before the run is dropped (nothing was sent)");
+    check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1 isn't cleared for Restricted"), `unknown agent model: refused naming the model it would have reached: ${a.reply}`);
+    // Streamed too: nothing was shown before the refusal, so its notice is the reply, not a stopped line.
+    const s = await turn("c-unknown-stream", [U(`with ${TOKEN}`)], { stream: true, body: { stream: true } });
+    const text = s.raw.split("\n\n").filter((f) => f.startsWith("data: {")).map((f) => JSON.parse(f.slice(6)).choices[0].delta?.content ?? "").join("");
+    check(text.startsWith("Not sent.") && !text.includes("The reply stopped here"), `unknown agent model, streamed: the notice is the reply: ${JSON.stringify(text)}`);
+  } finally {
+    setAgentModel("stub/m1");
+  }
 }
 
 // The REST surface: the refusal's way out is a new session; the response carries the field.
@@ -685,8 +700,10 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
     const before = stubCalls().length;
     let a = await turn("c-pi-route", [U("plain on the pi route")]);
     same(stubCalls().at(-1)?.model, "m1", "pi route: a plain turn is allowed");
-    a = await turn("c-pi-unknown", [U(`pi route ${TOKEN}`)], { body: { model: "stub/m9" } });
-    same(stubCalls().length, before + 1, "pi route: an unknown model's fallback to the default gets nothing");
+    config.agents.default.defaultModel = "stub/m9";
+    fs.writeFileSync(file, JSON.stringify(config, null, 2));
+    a = await turn("c-pi-unknown", [U(`pi route ${TOKEN}`)]);
+    same(stubCalls().length, before + 1, "pi route: an unknown agent model's fallback to the default gets nothing");
     check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1"), `pi route: refused naming the model it would have reached: ${a.reply}`);
     same(events().filter((event) => event.outcome === "refuse").at(-1).ruleId, "model_check", "pi route: stopped by the provider's last check (the runtime's guard is the next line)");
   } finally {
