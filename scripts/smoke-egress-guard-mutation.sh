@@ -190,15 +190,16 @@ run_mutant MB "^FAIL\[fetch: Basic user:value, a short value\] to another addres
 mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
 run_mutant NR "^FAIL\[fetch: as is in the body\] to another address"
 mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([value, value, '
-run_mutant NP "^FAIL\[fetch: percent-encoded in a header\] to another address"
+# BETA has none of ! ' ( ) *, so its encodeURIComponent form equals the AWS query form: NP is killed by XV's case.
+run_mutant NP "^FAIL\[encoders: encodeURIComponent in a header\]"
 mutate "${GUARD}" 'JSON.stringify(value).slice(1, -1), base64' 'value, base64'
 run_mutant NJ "^FAIL\[fetch: JSON-escaped in the body\] to another address"
 mutate "${GUARD}" ', base64(value), base64(`' ', value, base64(`'
-run_mutant N6 "^FAIL\[fetch: base64 in the body\] to another address"
+run_mutant N6 "^FAIL\[fetch: base64 in the body, a short value\] to another address"
 mutate "${GUARD}" 'base64(`${value}:`), ' 'value, '
-run_mutant NC "^FAIL\[fetch: base64 of value: in the query\] to another address"
+run_mutant NC "^FAIL\[fetch: base64 of value: in the query, a short value\] to another address"
 mutate "${GUARD}" ', base64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")])' ', value])'
-run_mutant NU "^FAIL\[fetch: base64url in the body\] to another address"
+run_mutant NU "^FAIL\[fetch: base64url in the body, a short value\] to another address"
 mutate "${GUARD}" '    const proxyAllowed = request.proxy === undefined || (' '    const proxyAllowed = request.proxy !== null || ('
 run_mutant PX "^FAIL\[http.request: through a proxy agent\] to another address"
 mutate "${GUARD}" '  const read = readSecretRecords(dataDir);' '  const read = readSecretRecords(dataDir);

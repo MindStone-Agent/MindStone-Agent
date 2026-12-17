@@ -53,9 +53,9 @@ const DISCORD = "egress-discord-token-4407";
 // Every character the gateway's and Pi's own encoders change (URLSearchParams, encodeURIComponent, JSON.stringify):
 // ~ ! ' ( ) *, a space, + / = %, a quote, a backslash and a non-ASCII letter.
 const XV = 'egress-x~!\'()* +/=%"\\ü-4410';
-// A short value (10 characters): too short for the forms matched inside a longer base64 text, so only the Basic
-// token's own decoding finds it after "user:".
-const SHORT = "egress-sh9";
+// A short value (8 characters, its base64 holding a "+"): too short for the forms matched inside a longer base64 text at any alignment, so only
+// the whole-value base64 forms and the Basic token's own decoding find it.
+const SHORT = "egr~~~s8";
 const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD, XV, "egress-moved-kept-4412", "egress-rot-kept-4413", SHORT];
 const A = `http://127.0.0.1:${ports.httpA}`;
 const B = `http://127.0.0.1:${ports.httpB}`;
@@ -330,6 +330,9 @@ await pair("fetch: base64 of value: in the query", ALPHA, "provider-alpha.key", 
 await pair("fetch: base64url in the body", ALPHA, "provider-alpha.key", (base) => fetchText(`${base}/f-b64u`, { method: "POST", body: `t=${b64url(ALPHA)}` }), undefined, { rawBytes: true });
 await pair("fetch: Basic user:value", ALPHA, "provider-alpha.key", (base) => fetchText(`${base}/f-basic`, { headers: { authorization: `Basic ${b64(`bob:${ALPHA}`)}` } }), undefined, { rawBytes: true });
 await pair("fetch: Basic user:value, a short value", SHORT, "provider-short.key", (base) => fetchText(`${base}/f-basic-short`, { headers: { authorization: `Basic ${b64(`bob:${SHORT}`)}` } }), undefined, { rawBytes: true });
+await pair("fetch: base64 in the body, a short value", SHORT, "provider-short.key", (base) => fetchText(`${base}/f-b64-short`, { method: "POST", body: `token=${b64(SHORT)}` }), undefined, { rawBytes: true });
+await pair("fetch: base64 of value: in the query, a short value", SHORT, "provider-short.key", (base) => fetchText(`${base}/f-b64c-short?auth=${b64(`${SHORT}:`)}`), undefined, { rawBytes: true });
+await pair("fetch: base64url in the body, a short value", SHORT, "provider-short.key", (base) => fetchText(`${base}/f-b64u-short`, { method: "POST", body: `t=${b64url(SHORT)}` }), undefined, { rawBytes: true });
 await pair("fetch: Basic value:", ALPHA, "provider-alpha.key", (base) => fetchText(`${base}/f-basic2`, { headers: { authorization: `Basic ${b64(`${ALPHA}:`)}` } }), undefined, { rawBytes: true });
 await pair("fetch: as is in the body", BETA, "provider-beta.key", (base) => fetchText(`${base}/f-raw-body`, { method: "POST", body: `key: ${BETA}` }), undefined, { rawBytes: true });
 await pair("fetch: JSON-escaped in the body", BETA, "provider-beta.key", (base) => fetchText(`${base}/f-json`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: BETA }) }), undefined, { rawBytes: true });
