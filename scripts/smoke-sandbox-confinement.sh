@@ -423,6 +423,11 @@ setting hookspath-tilde-dot "git runs its hooks from the folder (core.hookspath 
 setting hookspath-tilde-dotdot "git runs its hooks from the folder (core.hookspath = ~/x/../${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "~/x/../${HOST_NAME}/.githooks"
 setting include-host-doubleslash "git reads configuration from the folder (include.path = ${HOST_PARENT}//${HOST_NAME}/team.gitconfig, local configuration, set in .git/config)" include.path "${HOST_PARENT}//${HOST_NAME}/team.gitconfig"
 setting fsmonitor-host-doubleslash "git runs a command from the folder (core.fsmonitor = ${HOST_PARENT}//${HOST_NAME}/tools/fsmon.sh, local configuration, set in .git/config)" core.fsmonitor "${HOST_PARENT}//${HOST_NAME}/tools/fsmon.sh"
+# A host path whose ".." follows a link the agent made: the walk's reading (the link, then "..") is in the folder even
+# where the folded text names the folder itself; the stricter reading wins (#613, round 8).
+mkdir -p "${PROJECT}/sub/dir"; ln -s sub/dir "${PROJECT}/L"
+setting include-host-link-dotdot "git reads configuration from the folder (include.path = ${HOST_PROJECT}/L/.., local configuration, set in .git/config)" include.path "${HOST_PROJECT}/L/.."
+rm -f "${PROJECT}/L"; rm -rf "${PROJECT}/sub"
 # An SSH option's value names a file in the folder (NAME=value read by its value; #613, round 7).
 setting ssh-option-value "git runs a command from the folder (core.sshcommand = ssh -o IdentityAgent=./tools/agent.sock, local configuration, set in .git/config)" core.sshCommand "ssh -o IdentityAgent=./tools/agent.sock"
 ln -s "${PROJECT}" "${OUTSIDE}/plink"

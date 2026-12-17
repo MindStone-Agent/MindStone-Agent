@@ -9,7 +9,7 @@
 #   smoke-docker-stack.sh         the entrypoint's token modes (E*), with a docker that never runs (no engine here)
 #   smoke-doctor.sh               the doctor's project lines (D*)
 #   smoke-git-seal.sh             the sealed git sink, each setting of the seal (IS* in install-stack.sh, SS* in
-#                                 sandbox/git-sealed.mjs)
+#                                 sandbox/git-sealed.mjs, IN* in install.sh)
 # Not a kill, and an error here: a mutant that doesn't parse (bash -n, node --check, a TypeScript build), a mutant that
 # doesn't reach the built files, a smoke that stops before its end (a crash, not a failed check), or a failed check
 # named for another case. Each smoke a mutant uses must first pass whole on the real files, or the run is refused.
@@ -217,6 +217,15 @@ seal_server_mutant() { # seal_server_mutant ID TAG OLD NEW [OLD NEW...]: sandbox
   node --check "${dir}/git-sealed.mjs" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   judge_or_queue "${id}" seal "${tag}" SERVER="${dir}/server.mjs"
 }
+seal_native_mutant() { # seal_native_mutant ID TAG OLD NEW [OLD NEW...]: install.sh, judged by the seal smoke
+  local id="$1" tag="$2" file="${T}/install-$1.sh"; shift 2
+  selected "${id}" || return 0
+  base seal
+  total=$((total + 1))
+  python3 "${T}/mutate.py" install.sh "${file}" "$@"
+  bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
+  judge_or_queue "${id}" seal "${tag}" NATIVE_INSTALLER="${file}"
+}
 source_mutant() { # source_mutant ID KIND TAG FILE OLD NEW: written into FILE, built when TypeScript, put back
   local id="$1" kind="$2" tag="$3" file="$4" built_before="" i; shift 4
   selected "${id}" || return 0
@@ -246,6 +255,7 @@ if anchors_only; then
   anchors_pairs() { local file="$1" id="$2"; shift 3; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
   installer_mutant() { selected "$1" || return 0; anchors_pairs install-stack.sh "$@"; }
   seal_installer_mutant() { selected "$1" || return 0; anchors_pairs install-stack.sh "$@"; }
+  seal_native_mutant() { selected "$1" || return 0; anchors_pairs install.sh "$@"; }
   server_mutant() { selected "$1" || return 0; anchors_pairs sandbox/server.mjs "$@"; }
   seal_server_mutant() { selected "$1" || return 0; anchors_pairs sandbox/git-sealed.mjs "$@"; }
   source_mutant() { local id="$1" file="$4"; selected "${id}" || return 0; shift 4; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
@@ -465,6 +475,8 @@ installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail'
 
 # The loop of links (40 hops fail closed) and an option's NAME=value read by its value (security review of #618, round 6).
+# The warning that git before 2.44 ignores GIT_NO_LAZY_FETCH (round 8, a warning, never a refusal).
+installer_mutant IW1 "(P11) git-old-lazy-fetch" '  [[ -z "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]] || git_lazy_fetch_warning' '  :'
 installer_mutant I148 "(P6) cfg-global-file-loop: refused" '      if (( hops > 40 )); then IN_FOLDER_HIT="${out}/${part}"; return 0; fi' '      if (( hops > 40 )); then return 1; fi'
 installer_mutant I149 "(P6) cfg-global-ssh-option-value: refused" '        [[ "${word}" == *=* ]] || break' '        break'
 
@@ -476,18 +488,26 @@ seal_installer_mutant IS4 "(Z) installer: hooklink in hooks" ' git -c core.hooks
 seal_installer_mutant IS5 "(Z) installer: fsmonitor in local" ' -c core.fsmonitor=false -c credential.helper= -c core.sshCommand=' ' -c credential.helper= -c core.sshCommand='
 seal_installer_mutant IS6 "(Z) installer: credhelper in local" ' -c credential.helper= -c core.sshCommand=' ' -c core.sshCommand='
 seal_installer_mutant IS7 "(Z) installer: sshF in local" ' -c core.sshCommand= -c protocol.ext.allow=never' ' -c protocol.ext.allow=never'
-seal_installer_mutant IS8 "(Z) installer: envssh in env" ' -u GIT_SSH_COMMAND GIT_CONFIG_GLOBAL=/dev/null' ' GIT_CONFIG_GLOBAL=/dev/null'
-seal_installer_mutant IS9 "(Z) installer: envconfig in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_SSH_COMMAND'
-seal_installer_mutant IS10 "(Z) installer: askpass in local" ' GIT_ASKPASS= GIT_PAGER=cat' ' GIT_PAGER=cat'
+seal_installer_mutant IS8 "(Z) installer: envssh in env" ' -u GIT_SSH_COMMAND ${SGIT_INDEX_FILE' ' ${SGIT_INDEX_FILE'
+seal_installer_mutant IS9 "(Z) installer: envconfig in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_CONFIG_PARAMETERS -u GIT_SSH_COMMAND'
+seal_installer_mutant IS10 "(Z) installer: askpass in local" ' GIT_ASKPASS= GIT_NO_LAZY_FETCH=1' ' GIT_NO_LAZY_FETCH=1'
 seal_installer_mutant IS11 "(Z) installer: pager in local" ' GIT_PAGER=cat git -c' ' git -c'
 seal_installer_mutant IS12 "(Z) installer: ext in local" ' -c protocol.ext.allow=never "$@" ); }' ' "$@" ); }'
 seal_installer_mutant IS13 "(Z) installer: gitproxy in local" 'sgit() { ( cd / && exec env' 'sgit() { ( exec env'
 seal_installer_mutant IS14 "(F) submodules: found on a repository another user owns" 'staged="$(sgit -C "${dir}" -c safe.directory="${dir}" ls-files --stage' 'staged="$(sgit -C "${dir}" ls-files --stage'
 seal_installer_mutant IS15 "(F) describe_source: shown on a repository another user owns" 'commit="$(sgit -C "$1" -c safe.directory="$1" rev-parse' 'commit="$(sgit -C "$1" rev-parse'
 # describe_source back to git status, which runs a clean filter to compare contents: the reason it reads file details.
-seal_installer_mutant IS16 "(Z) installer: filter in local" '  elif ! sgit -C "$1" -c safe.directory="$1" ${off[@]+"${off[@]}"} diff-index --quiet --ignore-submodules HEAD -- >/dev/null 2>&1 ||' '  elif [[ -n "$(sgit -C "$1" -c safe.directory="$1" status --porcelain 2>/dev/null)" ]] ||'
-# The filter drivers left on where git compares contents.
-seal_installer_mutant IS17 "(Z) installer: filter in local" '    [[ -z "${name}" ]] || printf' '    [[ -n "${name}" ]] || printf'
+# describe_source back to git status, which compares contents (through a clean filter); and its diff-index reading
+# the real index, where a racily clean file is compared by contents (security review of #618, round 7, S2-1).
+seal_installer_mutant IS16 "(Z) installer: filter in local" '    SGIT_INDEX_FILE="${idx}" sgit -C "$1" -c safe.directory="$1" diff-index --quiet --ignore-submodules HEAD -- >/dev/null 2>&1 || changed=1' '    [[ -z "$(sgit -C "$1" -c safe.directory="$1" status --porcelain 2>/dev/null)" ]] || changed=1'
+seal_installer_mutant IS17 "(Z) installer: filtereq in local" '    SGIT_INDEX_FILE="${idx}" sgit -C "$1" -c safe.directory="$1" diff-index' '    sgit -C "$1" -c safe.directory="$1" diff-index'
+# A partial clone's missing objects fetched (S2-2), git's own folder from the environment (N2), and settings given in
+# GIT_CONFIG_PARAMETERS alone (N3).
+seal_installer_mutant IS18 "(Z) installer: partialclone in local" ' GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat' ' GIT_PAGER=cat'
+seal_installer_mutant IS19 "(Z) installer: envexecpath in env" ' -u GIT_EXEC_PATH -u GIT_CONFIG ' ' -u GIT_CONFIG '
+seal_installer_mutant IS20 "(Z) installer: envparams in env" ' -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND' ' -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND'
+# install.sh's copy of sgit, which must be install-stack.sh's (security review of #618, round 7, S2-3).
+seal_native_mutant IN1 "(A) install.sh runs git through the same sealed sgit" ' git -c core.hooksPath=/dev/null -c core.fsmonitor=false' ' git -c core.fsmonitor=false'
 seal_server_mutant SS1 "(Z) server: confighook in system" '  GIT_CONFIG_NOSYSTEM: "1",
 ' ''
 seal_server_mutant SS2 "(Z) server: confighook in global" '  GIT_CONFIG_GLOBAL: "/dev/null",
@@ -500,7 +520,11 @@ seal_server_mutant SS6 "(Z) server: credhelper in local" '"-c", "credential.help
 seal_server_mutant SS7 "(Z) server: sshF in local" '"-c", "core.sshCommand=", ' ''
 seal_server_mutant SS8 "(Z) server: envssh in env" '  delete env.GIT_SSH_COMMAND;
 ' ''
-seal_server_mutant SS9 "(Z) server: envconfig in env" '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]' '"GIT_CONFIG"]'
+seal_server_mutant SS9 "(Z) server: envconfig in env" '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]' '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS"]'
+seal_server_mutant SS14 "(Z) server: envparams in env" '"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]' '"GIT_CONFIG", "GIT_CONFIG_COUNT"]'
+seal_server_mutant SS12 "(Z) server: partialclone in local" '  GIT_NO_LAZY_FETCH: "1",
+' ''
+seal_server_mutant SS13 "(Z) server: envexecpath in env" '"GIT_NAMESPACE", "GIT_EXEC_PATH", ' '"GIT_NAMESPACE", '
 seal_server_mutant SS10 "(Z) server: askpass in local" '  GIT_ASKPASS: "",
 ' ''
 seal_server_mutant SS11 "(Z) server: ext in local" ', "-c", "protocol.ext.allow=never"]' ']'
@@ -617,7 +641,9 @@ server_mutant S80 "(C19) parity editor-quoted" '      if (c === quote) quote = "
 server_mutant S81 "(C17) hookspath-host-doubleslash: a write" '  const folded = posix.normalize(path);' '  const folded = path;'
 server_mutant S83 "(C17) hookspath-tilde-dot: a write" '    const rest = posix.normalize(path.slice(2) || ".").split("/").filter((part) => part && part !== ".");' '    const rest = path.slice(2).split("/").filter(Boolean);'
 # The loop of links (40 hops fail closed) and an option's NAME=value read by its value (round 6, N7).
-server_mutant S82 "(C21) hooks-link-loop: a write" '      if (++hops > 40) return at;' '      if (++hops > 40) return false;'
+server_mutant S82 "(C21) hooks-link-loop: a write" '      if (++links.hops > 40) return at;' '      if (++links.hops > 40) return false;'
+# The stricter of a host path's two readings wins (security review of #618, round 7, N4).
+server_mutant S85 "(C17) include-host-link-dotdot: a write" '  return mapped !== folded && mapped !== raw ? [raw, mapped] : [raw];' '  return mapped !== folded ? [mapped] : [raw];'
 server_mutant S84 "(C17) ssh-option-value: a write" '        const candidates = word.includes("=") ? [word, word.slice(word.indexOf("=") + 1)] : [word];' '        const candidates = [word];'
 # The reviewer's surviving hand mutant on the server's $"..." test (security review of #618, round 5).
 server_mutant S73 "(C17) shell-locale-quote: a write" $'  /\\$[\'"]/.test(value) ||' $'  /\\$[\']/.test(value) ||'
@@ -649,9 +675,9 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 259 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 268 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
-all=259
+all=268
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

@@ -1,7 +1,8 @@
-// The one way the exec server runs git (#613; scripts/check-git-sink.mjs fails on any other spawn of git). Sealed, so
-// nothing it runs executes a program a git setting names, whatever the configuration says: no system or user
-// configuration (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment
-// (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT) and none of git's location variables; no template folder (GIT_TEMPLATE_DIR
+// The one way the exec server runs git (#613; scripts/check-git-sink.mjs fails on the other spawn forms it knows,
+// listed there). Sealed against the git settings that run programs: no system or user configuration
+// (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
+// GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a
+// partial clone's missing objects (GIT_NO_LAZY_FETCH, git 2.44 and later); no template folder (GIT_TEMPLATE_DIR
 // empty); no hooks, no fsmonitor, no credential helper and no SSH command (core.sshCommand empty: git can't start it;
 // GIT_SSH_COMMAND removed); no password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and
 // SSH_ASKPASS; GIT_TERMINAL_PROMPT=0); never the ext:: transport, which runs a command (protocol.ext.allow=never). Its
@@ -10,13 +11,14 @@
 // ARGS with -c, never one of these. The proof: scripts/smoke-git-seal.sh.
 import { spawn } from "node:child_process";
 
-const UNSET = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+const UNSET = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_EXEC_PATH", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
 const SEAL_ENV = {
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_TEMPLATE_DIR: "",
   GIT_TERMINAL_PROMPT: "0",
   GIT_ASKPASS: "",
+  GIT_NO_LAZY_FETCH: "1",
 };
 const SEAL_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "credential.helper=", "-c", "core.sshCommand=", "-c", "protocol.ext.allow=never"];
 

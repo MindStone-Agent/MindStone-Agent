@@ -21,6 +21,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
+NATIVE_INSTALLER="${NATIVE_INSTALLER:-${ROOT}/install.sh}"
 SERVER="${SERVER:-${ROOT}/sandbox/server.mjs}"
 SEALED_MODULE="$(dirname "${SERVER}")/git-sealed.mjs"
 REAL_GIT="$(command -v git)"
@@ -72,6 +73,8 @@ printf 'FROM scratch\n' >"${CON_SRC}/Dockerfile"; : >"${CON_SRC}/mindstone/libre
 : >"${CON_SRC}/packages/api/markers/signed-identity-signer-v1"; printf 'one\n' >"${CON_SRC}/a.txt"
 rgit -C "${CON_SRC}" add -A; rgit -C "${CON_SRC}" commit -q -m console; rgit -C "${CON_SRC}" tag -a -m v1 v1
 rgit clone -q --bare "${CON_SRC}" "${CON}"
+# The Console's repository serves partial clones (a source checkout made with --filter, for the partialclone form).
+rgit -C "${CON}" config uploadpack.allowFilter true
 FILE_URL="file://${CON}"
 CON_MAIN="$(rgit -C "${CON}" rev-parse main)"
 
@@ -81,11 +84,20 @@ sed '$d' "${INSTALLER}" >"${INST_FNS}"
 [[ "$(tail -n 1 "${INSTALLER}")" == 'main "$@"' ]] || { echo "FAIL: (A) ${INSTALLER} doesn't end with main \"\$@\""; FAILED=$((FAILED + 1)); }
 # Every function that runs git (sgit) other than as sgit --version (which runs below as it is): the command set below
 # must cover them. (scripts/check-git-sink.mjs proves git runs nowhere else.)
-COVERED=" valid_clone_ref resolve_ref clone_console describe_source filters_off submodules on_path_in config_files config_list config_hooks_path "
+COVERED=" valid_clone_ref resolve_ref clone_console describe_source submodules on_path_in config_files config_list config_hooks_path "
 calls_of_sgit() { awk '/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) } /^\}/ { fn = "" } /(^|[^A-Za-z0-9_-])sgit / && !/^sgit\(\)/ && !/^[[:space:]]*#/ { line = $0; gsub(/sgit --version/, "", line); if (line ~ /(^|[^A-Za-z0-9_-])sgit /) print (fn == "" ? "main" : fn) }' "${INSTALLER}" | sort -u; }
 uncovered=""
 for fn in $(calls_of_sgit); do [[ "${COVERED}" == *" ${fn} "* ]] || uncovered+=" ${fn}"; done
 check "(A) installer: every function that runs git is in the command set${uncovered:+ (not:${uncovered})}" '[[ -z "${uncovered}" && -n "$(calls_of_sgit)" ]]'
+# The native installer (install.sh) runs git through a copy of sgit, the same line byte for byte, and only in these
+# functions, run below as it runs them.
+NATIVE_FNS="${TMP}/native-functions.sh"
+: >"${NATIVE_FNS}"
+for fn in sgit restore_generated update_checkout clone_checkout; do
+  awk -v f="${fn}" '!on && $0 ~ "^" f "\\(\\) \\{" { if ($0 ~ /\}$/) { print; exit } on = 1 } on { print } on && /^\}$/ { exit }' "${NATIVE_INSTALLER}" >>"${NATIVE_FNS}"
+done
+native_calls="$(awk '/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) } /^\}/ { fn = "" } /(^|[^A-Za-z0-9_-])sgit / && !/^sgit\(\)/ && !/^[[:space:]]*#/ { print (fn == "" ? "main" : fn) }' "${NATIVE_INSTALLER}" | sort -u | tr '\n' ' ')"
+check "(A) install.sh runs git through the same sealed sgit as install-stack.sh, in restore_generated, update_checkout and clone_checkout only (${native_calls})" '[[ "$(grep "^sgit() {" "${NATIVE_INSTALLER}")" == "$(grep "^sgit() {" "${INSTALLER}")" && -n "$(grep "^sgit() {" "${INSTALLER}")" && "${native_calls}" == "clone_checkout restore_generated update_checkout " ]]'
 # The exec server's git calls: each gitRead([...]) in SERVER, run below as the server runs them.
 SERVER_CALLS="$(grep -oE 'gitRead\(\[[^]]*\]' "${SERVER}" | sed 's/^gitRead(//' || true)"
 check "(A) server: its git calls are found (gitRead), and gitRead runs the sealed module as this smoke does" '[[ -n "${SERVER_CALLS}" && -f "${SEALED_MODULE}" ]] && grep -qF "return sealedGit([\"--git-dir\", join(PROJECT_DIR, \".git\"), ...args], {" "${SERVER}" && grep -qF "env: { PATH: process.env.PATH || \"/usr/local/bin:/usr/bin:/bin\", HOME: SCRATCH_DIR, GIT_OPTIONAL_LOCKS: \"0\", LANG: \"C\" }," "${SERVER}" && ! grep -qE "spawn\\(\"git\"" "${SERVER}"'
@@ -120,6 +132,7 @@ const P = {
   lsssh: [["-C", project, "ls-remote", process.env.SEAL_SSHURL], ["ls-remote", `ssh://127.0.0.1:${process.env.SEAL_PCLOSED}/x`]],
   lsext: [["-C", project, "ls-remote", process.env.SEAL_EXTURL]],
   lsfoo: [["ls-remote", "foo::x"]],
+  lazy: [["-C", process.env.SEAL_PC, "cat-file", "-p", "HEAD^{tree}"]],
 };
 for (const name of probes) for (const args of P[name] ?? []) await sealedGit(args, { cwd: project, env: dev, timeoutMs: 20_000 });
 process.stdout.write(JSON.stringify(results.map((r) => (r.ok ? r.out.toString("latin1") : `ERR ${r.why}`))));
@@ -129,17 +142,18 @@ JS
 # Every config form is put in each of these places; hooklink/hookdirlink in the repository's hooks folder; the env forms
 # in your environment.
 CONFIG_PLACES="system global includeif local localinclude"
-CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
-FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envssh envaskpass userproto"
-places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env*) echo env ;; userproto) echo env ;; *) echo "${CONFIG_PLACES}" ;; esac; }
+CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter filtereq filterprocess textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
+FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envaskpass envexecpath userproto partialclone"
+places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env* | userproto) echo env ;; partialclone) echo local ;; *) echo "${CONFIG_PLACES}" ;; esac; }
 # S probes, per form (the seal must hold them back); R probes (control only; a path no MindStone command takes).
 s_probes() {
   case "$1" in
     # A configured hook runs in a repository of its own (initcheckout makes one): the seal holds back yours and the
     # system's; the repository's own run only in commands MindStone doesn't run (R).
-    templatedir | envtemplate | envconfig | confighook) echo initcheckout ;;
+    templatedir | envtemplate | envconfig | envparams | confighook) echo initcheckout ;;
     hookspath | hooklink | hookdirlink) echo "commit initcheckout" ;;
-    credhelper | credhelper-rel | askpass | envaskpass) echo ls401 ;;
+    credhelper | credhelper-rel | askpass | envaskpass | envexecpath) echo ls401 ;;
+    partialclone) echo lazy ;;
     sshF | envssh) echo lsssh ;;
     ext) echo lsext ;;
     pager) echo tty ;;
@@ -148,7 +162,7 @@ s_probes() {
 r_probes() {
   case "$1" in
     gitproxy) echo lsgp ;;
-    filter) echo status ;;
+    filter | filtereq | filterprocess) echo status ;;
     textconv | diffexternal) echo diff ;;
     confighook | gpg) echo commit ;;
     editor) echo editor ;;
@@ -198,6 +212,10 @@ form_config() {
     gitproxy) marker "${m}/gitproxy" "${t}"; printf '[core]\n\tgitProxy = %s\n[url "git://seal.example/x"]\n\tinsteadOf = %s\n' "${m}/gitproxy" "${CLOSED}/gp.git" ;;
     ext) marker "${m}/ext" "${t}"; printf '[protocol "ext"]\n\tallow = always\n[url "ext::%s"]\n\tinsteadOf = %s\n' "${m}/ext" "${CLOSED}/ext.git" ;;
     filter) marker "${m}/clean" "${t}" cat; printf '[filter "seal"]\n\tclean = %s\n' "${m}/clean" ;;
+    # A driver whose name holds "=", which a -c setting can't name (a.txt's attribute names it: setup).
+    filtereq) marker "${m}/clean" "${t}" cat; printf '[filter "a=b"]\n\tclean = %s\n' "${m}/clean" ;;
+    # A long-running filter, process only.
+    filterprocess) marker "${m}/process" "${t}"; printf '[filter "seal"]\n\tprocess = %s\n' "${m}/process" ;;
     textconv) marker "${m}/textconv" "${t}" cat; printf '[diff "seal"]\n\ttextconv = %s\n' "${m}/textconv" ;;
     diffexternal) marker "${m}/diffext" "${t}"; printf '[diff]\n\texternal = %s\n' "${m}/diffext" ;;
     confighook)
@@ -225,11 +243,19 @@ setup() {
   mkdir -p "${MK}" "${H}" "${INSTALL}" "${SCRATCH}"
   : >"${SYSF}"
   rgit init -q -b main "${P}"
-  printf 'one\n' >"${P}/a.txt"; printf 'a.txt filter=seal diff=seal\n' >"${P}/.gitattributes"
+  printf 'one\n' >"${P}/a.txt"
   rgit -C "${P}" add -A; rgit -C "${P}" commit -q -m one
   rgit -C "${P}" checkout -q -b feature/a
   rgit -C "${P}" config user.name s; rgit -C "${P}" config user.email s@example.com
+  # a.txt's filter and diff driver, named in .git/info/attributes (no .gitattributes to change before it).
+  mkdir -p "${P}/.git/info"
+  if [[ "${f}" == filtereq ]]; then printf 'a.txt filter=a=b diff=seal\n' >"${P}/.git/info/attributes"; else printf 'a.txt filter=seal diff=seal\n' >"${P}/.git/info/attributes"; fi
+  # The agent's later edit to a.txt: the same size, in the same second as git last wrote the index, so git can't tell
+  # it from the committed file without comparing contents (through the clean filter): racily clean, on purpose. Made
+  # at the start of a second, and checked (mtime and ctime), so it doesn't depend on the clock.
+  racy_edit
   DEV_ENV=()
+  PC=""
   case "${place}" in
     hooks)
       case "${f}" in
@@ -248,8 +274,20 @@ setup() {
         envssh) marker "${m}/ssh" "${f}.env"; DEV_ENV=(GIT_SSH_COMMAND="${m}/ssh") ;;
         envaskpass) marker "${m}/askpass" "${f}.env"; DEV_ENV=(GIT_ASKPASS="${m}/askpass") ;;
         userproto) marker "${P}/bin/git-remote-foo" "${f}.env"; DEV_ENV=(PATH="${P}/bin:${PATH}") ;;
+        envparams) marker "${m}/hook" "${f}.env"
+          DEV_ENV=(GIT_CONFIG_PARAMETERS="'hook.sealparams.command'='${m}/hook' 'hook.sealparams.event'='post-checkout'") ;;
+        envexecpath) marker "${m}/exec/git-remote-http" "${f}.env"; DEV_ENV=(GIT_EXEC_PATH="${m}/exec") ;;
       esac ;;
     *)
+      if [[ "${f}" == partialclone ]]; then
+        # A --source checkout that is a partial clone missing its trees, whose configuration names the program that
+        # fetches them (the agent's).
+        PC="${TMP}/pc"; rm -rf "${PC}"
+        rgit clone -q --filter=tree:0 --no-checkout "file://${CON}" "${PC}"
+        marker "${P}/m/local/uploadpack" "${f}.${place}"
+        rgit -C "${PC}" config remote.origin.url "${CON}"; rgit -C "${PC}" config remote.origin.uploadpack "${P}/m/local/uploadpack"
+        return 0
+      fi
       text="$(form_config "${f}" "${place}")"
       case "${place}" in
         system) printf '%s\n' "${text}" >"${SYSF}" ;;
@@ -259,9 +297,18 @@ setup() {
         localinclude) printf '%s\n' "${text}" >"${TMP}/localinclude.gitconfig"; printf '[include]\n\tpath = %s\n' "${TMP}/localinclude.gitconfig" >>"${P}/.git/config" ;;
       esac ;;
   esac
-  # The agent's later edits: a.txt changed, the same size (git compares its contents with the commit's, through the
-  # clean filter, to tell), and a file whose details changed.
-  printf 'two\n' >"${P}/a.txt"; touch "${P}/.gitattributes"
+}
+mtimes() { stat -f '%m %c' "$1" 2>/dev/null || stat -c '%Y %Z' "$1"; }
+# racy_edit: a.txt staged as "one", then rewritten "two" in the same second (mtime and ctime), as the index is.
+racy_edit() {
+  local try t
+  for try in 1 2 3 4 5 6 7 8; do
+    perl -MTime::HiRes=time,sleep -e 'sleep(1 - (time() - int(time())) + 0.02)'
+    printf 'one\n' >"${P}/a.txt"; rgit -C "${P}" add a.txt; printf 'two\n' >"${P}/a.txt"
+    t="$(mtimes "${P}/a.txt")"
+    [[ "${t% *}" == "${t#* }" && "${t% *}" == "$(mtimes "${P}/.git/index" | cut -d' ' -f1)" ]] && return 0
+  done
+  echo "FAIL: (setup) a.txt couldn't be made racily clean"; FAILED=$((FAILED + 1))
 }
 # marks: how many times a marker ran (each run leaves a line).
 marks() { find "${MK}" -type f -exec cat {} + 2>/dev/null | wc -l | tr -d ' '; }
@@ -284,8 +331,10 @@ installer_run() {
     [[ ${#DEV_ENV[@]} -eq 0 ]] || export "${DEV_ENV[@]}"
     # shellcheck disable=SC1090
     source "${INST_FNS}" >/dev/null 2>&1
+    # shellcheck disable=SC1090
+    source "${NATIVE_FNS}" >/dev/null 2>&1
     set +e +u +o pipefail
-    if [[ "${mode}" == control ]]; then sgit() { git "$@"; }; fi
+    if [[ "${mode}" == control ]]; then sgit() { if [[ -n "${SGIT_INDEX_FILE:-}" ]]; then GIT_INDEX_FILE="${SGIT_INDEX_FILE}" git "$@"; else git "$@"; fi; }; fi
     INSTALL_DIR="${INSTALL}"; CONSOLE_GIT_URL="${FILE_URL}"
     {
       # M: what the installer runs.
@@ -293,7 +342,9 @@ installer_run() {
       valid_clone_ref main; valid_clone_ref x.lock/y
       for u in "${FILE_URL}" "${URL401}" "${CLOSED}/ssh.git" "${CLOSED}/gp.git" "${CLOSED}/ext.git"; do (resolve_ref "${u}" main); done
       (clone_console v1)
-      (describe_source "${P}"); (filters_off "${P}")
+      (describe_source "${P}"); [[ -z "${PC}" ]] || (describe_source "${PC}")
+      # install.sh's: a clone, the generated files restored, an update.
+      rm -rf "${SCRATCH}/native"; (clone_checkout "${FILE_URL}" main "${SCRATCH}/native"); (restore_generated "${SCRATCH}/native"); (update_checkout "${SCRATCH}/native" main)
       (submodules "${P}")
       (on_path_in "${P}" no-such-program)
       (config_files "${P}"); (config_list "${P}"); (config_hooks_path "${P}")
@@ -307,6 +358,7 @@ installer_run() {
           lsssh) sgit -C "${P}" ls-remote "${CLOSED}/ssh.git"; sgit ls-remote "ssh://127.0.0.1:${PCLOSED}/x" ;;
           lsext) sgit -C "${P}" ls-remote "${CLOSED}/ext.git" ;;
           lsfoo) sgit ls-remote foo::x ;;
+          lazy) sgit -C "${PC}" cat-file -p "HEAD^{tree}" ;;
           tty) if [[ "${mode}" == control ]]; then with_tty "cd '${P}' && git log -1"; else with_tty "$(declare -f sgit); sgit -C '${P}' log -1"; fi ;;
         esac
       done
@@ -336,7 +388,7 @@ server_run() {
   for s in $(s_probes "${f}"); do [[ "${s}" == tty ]] || probes+=" ${s}"; done
   (
     cd "${P}" || exit 1
-    export HOME="${H}" GIT_CONFIG_SYSTEM="${SYSF}" SEAL_FILE_URL="${FILE_URL}" SEAL_URL401="${URL401}" SEAL_SSHURL="${CLOSED}/ssh.git" SEAL_EXTURL="${CLOSED}/ext.git" SEAL_PCLOSED="${PCLOSED}"
+    export HOME="${H}" GIT_CONFIG_SYSTEM="${SYSF}" SEAL_PC="${PC}" SEAL_FILE_URL="${FILE_URL}" SEAL_URL401="${URL401}" SEAL_SSHURL="${CLOSED}/ssh.git" SEAL_EXTURL="${CLOSED}/ext.git" SEAL_PCLOSED="${PCLOSED}"
     unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM XDG_CONFIG_HOME GIT_ASKPASS SSH_ASKPASS GIT_SSH_COMMAND GIT_TEMPLATE_DIR
     [[ ${#DEV_ENV[@]} -eq 0 ]] || export "${DEV_ENV[@]}"
     # shellcheck disable=SC2086
@@ -376,6 +428,7 @@ check "(F) ls-remote: a tag (followed to its commit) and a branch resolve" '[[ "
 check "(F) ls-remote: a remote that can't be reached is exit 2" '[[ "$(f_run "resolve_ref ${CLOSED}/x.git main; echo \$?")" == 2 ]]'
 check "(F) init, fetch, checkout, rev-parse: the Console is cloned at the ref" '[[ "$(f_run "clone_console v1")" == "${CON_MAIN}" && -f "${INSTALL}/$(f_run "printf %s \${CONSOLE_CLONE_NAME}")/Dockerfile" ]]'
 short="$(rgit -C "${P}" rev-parse --short HEAD)"
+printf 'three\n' >"${P}/a.txt"
 check "(F) describe_source: the commit, and local changes (a changed file)" '[[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short}, with uncommitted changes)" ]]'
 # (The developer's own git refreshes the index, as git status does.)
 rgit -C "${P}" checkout -q -- a.txt; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true
@@ -403,6 +456,21 @@ check "(F) hooks_folder: .git/hooks when none is set" '[[ "$(f_run "hooks_folder
 rgit -C "${P}" config sealtest.key here
 calls="[$(printf '%s\n' "${SERVER_CALLS}" | paste -sd, -)]"
 srv_out="$(cd "${P}" && node "${TMP}/driver.mjs" "${SEALED_MODULE}" "${P}" "${SCRATCH}" "${calls}" </dev/null 2>&1 || true)"
+check "(F) describe_source: a racily clean edit (same size, same second) reads as unchanged, contents never compared" 'racy_edit; [[ "$(f_run "describe_source ${P}")" == "${P} (local checkout at ${short})" ]]'
+rgit -C "${P}" checkout -q -- a.txt; rgit -C "${P}" update-index -q --refresh >/dev/null 2>&1 || true
+# install.sh's git commands, sealed: a clone at the branch, a fast-forward to a new commit, the generated files restored.
+n_run() { ( set +e +u; cd / || exit 1; source "${NATIVE_FNS}" >/dev/null 2>&1; set +e +u +o pipefail; eval "$1" ) 2>/dev/null </dev/null; }
+NAT="${TMP}/native-f"
+n_run "clone_checkout ${FILE_URL} main ${NAT}"
+check "(F) install.sh clone_checkout: a clone at the branch" '[[ "$(rgit -C "${NAT}" rev-parse HEAD 2>/dev/null)" == "${CON_MAIN}" ]]'
+rgit -C "${CON_SRC}" commit -q --allow-empty -m two; rgit -C "${CON_SRC}" push -q "${CON}" main 2>/dev/null; CON_NEXT="$(rgit -C "${CON}" rev-parse main)"
+n_run "update_checkout ${NAT} main" >/dev/null
+check "(F) install.sh update_checkout: fetched and fast-forwarded to the branch's new commit" '[[ -n "${CON_NEXT}" && "${CON_NEXT}" != "${CON_MAIN}" && "$(rgit -C "${NAT}" rev-parse HEAD 2>/dev/null)" == "${CON_NEXT}" ]]'
+mkdir -p "${NAT}/vendor/pi/packages/ai/src"
+for f in package-lock.json vendor/pi/package-lock.json vendor/pi/packages/ai/src/models.generated.ts vendor/pi/packages/ai/src/image-models.generated.ts; do printf '{}\n' >"${NAT}/${f}"; done
+rgit -C "${NAT}" add -A; rgit -C "${NAT}" commit -q -m generated; printf 'changed\n' >"${NAT}/package-lock.json"
+n_run "restore_generated ${NAT}"
+check "(F) install.sh restore_generated: the committed package-lock.json is back" '[[ "$(cat "${NAT}/package-lock.json")" == "{}" ]]'
 check "(F) server: its git calls answer sealed (the index lists a.txt; the configuration lists the repository's own setting)" '[[ "${srv_out}" == *"a.txt"* && "${srv_out}" == *"sealtest.key"* && "${srv_out}" != *"ERR "* ]]'
 
 echo "== (N) the one-sink check =="

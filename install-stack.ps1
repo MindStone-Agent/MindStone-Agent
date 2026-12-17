@@ -111,7 +111,7 @@ function Install-MindStoneStack {
     if ($OnWindows) { $PathComparison = [StringComparison]::OrdinalIgnoreCase }
     # The Console's clone is made with no user or system git config and none of git's location
     # variables (see Invoke-Git): these are removed from its environment.
-    $GitEnvPattern = '^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CEILING_DIRECTORIES|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_.*|GIT_CONFIG_VALUE_.*|GIT_SSH_COMMAND)$'
+    $GitEnvPattern = '^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CEILING_DIRECTORIES|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_.*|GIT_CONFIG_VALUE_.*|GIT_SSH_COMMAND|GIT_COMMON_DIR|GIT_NAMESPACE|GIT_EXEC_PATH)$'
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
@@ -259,7 +259,8 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             [switch]$Capture,
             [string]$InputText,
             [switch]$ComposeEnv,
-            [switch]$SafeGit
+            [switch]$SafeGit,
+            [string]$GitIndexFile
         )
         $info = New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName = $FilePath
@@ -280,6 +281,11 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             $info.EnvironmentVariables['GIT_TEMPLATE_DIR'] = ''
             $info.EnvironmentVariables['GIT_ASKPASS'] = ''
             $info.EnvironmentVariables['GIT_PAGER'] = 'cat'
+            $info.EnvironmentVariables['GIT_NO_LAZY_FETCH'] = '1'
+            if ($GitIndexFile) { $info.EnvironmentVariables['GIT_INDEX_FILE'] = $GitIndexFile }
+            # git starts outside any repository (as install-stack.sh's sgit runs from /): a command that names none
+            # reads none from the folder the installer was started in. Every path given to it is absolute.
+            $info.WorkingDirectory = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath())
         }
         if (-not $Capture) {
             $process = [System.Diagnostics.Process]::Start($info)
@@ -898,10 +904,10 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     # a setting can't make it run anything. (Proxies set in the environment,
     # HTTPS_PROXY and the like, still apply.) Files keep the line endings the
     # repository gives them, and Windows allows long paths.
-    function Invoke-Git([string[]]$ArgumentList) {
+    function Invoke-Git([string[]]$ArgumentList, [string]$IndexFile) {
         $all = @('-c', "core.hooksPath=$NullDevice", '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'core.sshCommand=', '-c', 'protocol.ext.allow=never', '-c', 'core.autocrlf=false')
         if ($OnWindows) { $all += @('-c', 'core.longpaths=true') }
-        return Invoke-Native -FilePath $S.Git -ArgumentList ($all + $ArgumentList) -Capture -SafeGit
+        return Invoke-Native -FilePath $S.Git -ArgumentList ($all + $ArgumentList) -Capture -SafeGit -GitIndexFile $IndexFile
     }
 
     # A git ref the installer accepts. The refs go into download URLs and into git:
@@ -995,6 +1001,19 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     }
 
     # How a local checkout is shown: its path, commit and whether it has local changes.
+    # git before 2.44 ignores GIT_NO_LAZY_FETCH: describing a -Source checkout that is
+    # a partial clone can then make git fetch the objects it lacks, running the
+    # program the checkout's configuration names for that. A warning, never a refusal.
+    function Show-GitLazyFetchWarning {
+        $version = (Invoke-Git @('--version')).Output
+        if ($version -match 'git version (\d+)\.(\d+)') {
+            $major = [int]$Matches[1]; $minor = [int]$Matches[2]
+            if ($major -lt 2 -or ($major -eq 2 -and $minor -lt 44)) {
+                Write-InstallWarning "git $major.$minor is older than 2.44, which ignores GIT_NO_LAZY_FETCH: describing a -Source checkout that is a partial clone can make git fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
+            }
+        }
+    }
+
     function Get-SourceDescription([string]$Dir) {
         if ($OnWindows) { $Dir = $Dir.Replace('/', '\') }
         $commit = ''
@@ -1003,21 +1022,21 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             if ($result.ExitCode -eq 0) { $commit = $result.Output.Trim() }
         }
         if (-not $commit) { return "$Dir (local folder, not a git checkout)" }
-        # A file that differs from the commit (git diff-index), or one git doesn't
-        # track or ignore. To compare a file's contents git runs its clean filter, a
-        # program a setting names, so every filter driver in the repository's own
-        # configuration (all sealed git reads) is turned off by name for it.
-        $off = @()
-        $names = Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'config', '--name-only', '--get-regexp', '^filter\..*\.(clean|smudge|process)$')
-        if ($names.ExitCode -eq 0) {
-            foreach ($key in $names.Output.Split("`n")) {
-                $key = $key.Trim()
-                if ($key.Length -le 7) { continue }
-                $name = $key.Substring(7, $key.LastIndexOf('.') - 7)
-                $off += @('-c', "filter.$name.clean=", '-c', "filter.$name.smudge=", '-c', "filter.$name.process=")
-            }
+        # A file git sees as changed from the commit, read without git reading a file's
+        # contents (which runs the clean filter a setting names): git diff-index reads
+        # a copy of the index dated far ahead, which leaves it nothing to compare by
+        # contents (as install-stack.sh's describe_source does).
+        $changed = $true
+        $indexPath = (Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'rev-parse', '--git-path', 'index')).Output.Trim()
+        if ($indexPath -and -not [IO.Path]::IsPathRooted($indexPath)) { $indexPath = [IO.Path]::Combine($Dir, $indexPath) }
+        if ($indexPath -and [IO.File]::Exists($indexPath)) {
+            $copy = [IO.Path]::GetTempFileName()
+            try {
+                [IO.File]::Copy($indexPath, $copy, $true)
+                [IO.File]::SetLastWriteTimeUtc($copy, [DateTime]::new(2099, 12, 31, 0, 0, 0, [DateTimeKind]::Utc))
+                $changed = (Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'diff-index', '--quiet', '--ignore-submodules', 'HEAD', '--') -IndexFile $copy).ExitCode -ne 0
+            } catch { $changed = $true } finally { [IO.File]::Delete($copy) }
         }
-        $changed = (Invoke-Git (@('-C', $Dir, '-c', "safe.directory=$Dir") + $off + @('diff-index', '--quiet', '--ignore-submodules', 'HEAD', '--'))).ExitCode -ne 0
         $untracked = Invoke-Git @('-C', $Dir, '-c', "safe.directory=$Dir", 'ls-files', '--others', '--exclude-standard')
         if ($changed -or ($untracked.ExitCode -eq 0 -and $untracked.Output.Trim())) { return "$Dir (local checkout at $commit, with uncommitted changes)" }
         return "$Dir (local checkout at $commit)"
@@ -1957,6 +1976,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # ---------------------------------------------------------------------
         # The install folder and its settings
         Write-InstallLog "Install dir:        $($S.InstallDir)"
+        if (($msaCheckout -or $consoleCheckout) -and $S.Git) { Show-GitLazyFetchWarning }
         if ($msaCheckout) {
             Write-InstallLog "MindStone-Agent:    $(Get-SourceDescription $msaCheckout)"
         } elseif ($msaOtherContext) {

@@ -165,7 +165,7 @@ echo "git $*" >>"${CALLS}"
 # (--exec-path): the real git does that.
 a=("$@"); while [[ "${a[0]:-}" == -c && ${#a[@]} -ge 2 ]]; do a=("${a[@]:2}"); done
 case " ${a[*]} " in *" ls-files --stage "* | *" config --file "* | *" config --system "* | " --exec-path ") exec "${REAL_GIT}" "$@" ;; esac
-case "${a[0]:-}" in --version) echo "git version ${STUB_GIT_VERSION:-2.40.0}"; exit 0 ;; check-ref-format) exit 0 ;; esac
+case "${a[0]:-}" in --version) echo "git version ${STUB_GIT_VERSION:-2.50.0}"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
 cat >"${STUB}/uname" <<'EOF'
@@ -946,6 +946,12 @@ check "(P10) the overlay adds /scratch and the exec server's three variables (th
 check "(P10) the caseless file binds the seven other spellings of .git, each read-only, never creating them" '[[ "$(grep -cE "^ +read_only: true$" "${CL}")" == 7 && "$(grep -cE "^ +create_host_path: false$" "${CL}")" == 7 && "$(grep -oE "target: /workspace/project/\.[gG][iI][tT]$" "${CL}" | sort -u | wc -l | tr -d " ")" == 7 ]] && ! grep -q "target: /workspace/project/.git$" "${CL}"'
 check "(P10) no compose file mounts the Docker socket" '! grep -q "docker.sock" "${CY}" "${PY_}" "${CL}"'
 check "(P10) sandbox/Dockerfile trusts /workspace/project for git and has a /scratch mount point" 'grep -qxF "RUN git config --system --add safe.directory /workspace/project" "${ROOT}/sandbox/Dockerfile" && grep -qE "mkdir -p .* /scratch( |$)" "${ROOT}/sandbox/Dockerfile"'
+
+echo "== (P11) git older than 2.44 ignores GIT_NO_LAZY_FETCH: a warning when a checkout is described, never a refusal =="
+STUB_GIT_VERSION=2.40.0 run "${S}/lazy-old"
+check "(P11) git-old-lazy-fetch: git 2.40, a --source checkout described: the install goes ahead, warning why" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" == *"git 2.40 is older than 2.44, which ignores GIT_NO_LAZY_FETCH: describing a --source checkout that is a partial clone can make git fetch the objects it lacks"* ]]'
+STUB_GIT_VERSION=2.44.0 run "${S}/lazy-new"
+check "(P11) git-new-lazy-fetch: git 2.44, no such warning" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" != *"GIT_NO_LAZY_FETCH"* ]]'
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
 echo "Project folder smoke passed."

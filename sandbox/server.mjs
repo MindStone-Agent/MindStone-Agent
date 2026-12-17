@@ -367,14 +367,16 @@ function inMount(path) {
 }
 
 /**
- * A path as the walk reads it: under the host's name for the project once "//", "/./" and "x/.." are folded (the
- * text compare in inMount would miss them otherwise), in the mount; else as written, where the walk itself follows
- * links before it folds "..". Only ever adds a mapping, never takes one away.
+ * The readings of a host path the walk follows, the stricter verdict winning: as written (mapped when it starts with
+ * the host's name for the project; the walk follows links before it folds ".."), and, when that differs, once "//",
+ * "/./" and "x/.." are folded (the text compare in inMount would miss them otherwise). A path leads in when any
+ * reading does.
  */
-function toMount(path) {
+function mountReadings(path) {
+  const raw = inMount(path);
   const folded = posix.normalize(path);
   const mapped = inMount(folded);
-  return mapped !== folded ? mapped : inMount(path);
+  return mapped !== folded && mapped !== raw ? [raw, mapped] : [raw];
 }
 
 const statOrNone = (path) => stat(path).catch(() => undefined);
@@ -389,13 +391,12 @@ const sameFile = (a, b) => a !== undefined && b !== undefined && a.dev === b.dev
  * project is read in the mount. Outside the mount the files are the container's, not the host's: what the server can't
  * see there, the installer checked at approval.
  */
-async function leadsIntoProject(path) {
+async function leadsIntoProject(path, links = { hops: 0 }) {
   const project = await statOrNone(PROJECT_DIR);
   if (!project) return false;
   const git = await statOrNone(join(PROJECT_DIR, ".git"));
   let out = "";
   let rest = path.split("/");
-  let hops = 0;
   while (rest.length > 0) {
     const part = rest.shift();
     if (part === "" || part === ".") continue;
@@ -407,12 +408,19 @@ async function leadsIntoProject(path) {
     if (part !== ".git" && sameFile(await statOrNone(out || "/"), project) && !sameFile(await statOrNone(at), git)) return [part, ...rest].join("/");
     const info = await lstat(at).catch(() => undefined);
     if (info?.isSymbolicLink()) {
-      if (++hops > 40) return at;
+      // 40 links in all, across every reading (a loop counts as in).
+      if (++links.hops > 40) return at;
       const target = await readlink(at).catch(() => undefined);
       if (target === undefined) return false;
-      if (target.startsWith("/")) out = "";
-      // An absolute target under the host's name for the project is mapped into the mount (toMount).
-      rest = [...(target.startsWith("/") ? toMount(target) : target).split("/"), ...rest];
+      if (target.startsWith("/")) {
+        // An absolute target under the host's name for the project is read in the mount, each reading (mountReadings).
+        for (const reading of mountReadings(target)) {
+          const hit = await leadsIntoProject([reading, ...rest].join("/"), links);
+          if (hit) return hit;
+        }
+        return false;
+      }
+      rest = [...target.split("/"), ...rest];
     } else {
       out = at;
     }
@@ -442,7 +450,12 @@ async function pointsIntoProject(path, base) {
     }
     return false;
   }
-  return leadsIntoProject(toMount(isAbsolute(path) ? path : `${base}/${path}`));
+  const links = { hops: 0 };
+  for (const reading of mountReadings(isAbsolute(path) ? path : `${base}/${path}`)) {
+    const hit = await leadsIntoProject(reading, links);
+    if (hit) return hit;
+  }
+  return false;
 }
 
 /**
