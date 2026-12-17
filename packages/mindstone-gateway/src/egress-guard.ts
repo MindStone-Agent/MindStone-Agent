@@ -17,9 +17,10 @@
  * built-in addresses for that provider), a connector's pinned service, or Synapse's bound address. Through a proxy,
  * the proxy must be allowed too. Anything else is refused before any of the request is written, with the rule and
  * the fix, and the gateway logs the secret's name, never its value. A request the guard can't check (its URL doesn't
- * parse, its body is too large or of a kind it can't read, or the recorded owners can't be read) is refused. A stored
- * secret whose file can't be read, or a secrets folder that can't be listed, refuses nothing by itself: every value
- * that can be read is matched, and a value read before stays matched (in memory) for the life of the process.
+ * parse, its body is too large or of a kind it can't read) is refused. A stored secret whose file can't be read, or a
+ * secrets folder that can't be listed, refuses nothing by itself: every value that can be read is matched, and a value
+ * read before stays matched (in memory) for the life of the process. While the owner records can't be read, a request
+ * that carries a stored value is refused (where it may go isn't known) and a request that carries none still goes.
  *
  * What it doesn't see: a child process (it is bound at spawn: its command and arguments); a raw socket opened with
  * `net`/`tls` outside these clients; frames on a `ws` WebSocket after its handshake; a global dispatcher installed
@@ -43,6 +44,7 @@ import {
   runtimePathsFromEnv,
   secretOwnerFix,
   secretOwnerFromName,
+  secretOwnerRecordsPath,
   secretOwnerText,
   shownInMessage,
   storedSecretValueIndex,
@@ -72,7 +74,7 @@ export class EgressRefusedError extends Error {
 }
 
 type Allow = { origin: string } | { hostSuffix: string; protocol: string } | { loopback: true };
-type Entry = { names: string[]; owners: SecretOwner[]; value: string; needles: string[]; allows: Allow[] };
+type Entry = { names: string[]; owners: SecretOwner[]; value: string; needles: string[]; allows: Allow[]; unchecked?: string };
 export type EgressRequest = { url: URL; headers: Array<[string, string]>; body?: Buffer; proxy?: URL | "unknown"; via: string };
 
 /** The origin a URL's request goes to, as stored addresses are written: scheme (ws as http, wss as https), lower-cased host, port. */
@@ -209,10 +211,11 @@ function entriesNow(): Entry[] | { error: string } {
   // Per secret: a stored secret whose file can't be read, or a folder that can't be listed, leaves every other value
   // matched (and the values read before, kept in memory); only the settings that use it are held back, elsewhere.
   const index = storedSecretValueIndex(dataDir, skippedFiles());
+  // Per value too when the owner records can't be read: a request that carries a stored value is refused (where it
+  // may go isn't known), and a request that carries none still goes.
   const read = readSecretRecords(dataDir);
-  if (read.error) return { error: read.error };
   // The value index is a new object whenever a stored secret changes; the records and the connector settings are compared as text.
-  const key = JSON.stringify([[...read.records], process.env[CONNECTOR_STUB_ENV] ?? "", process.env[TEAMS_STUB_ENV] ?? "", process.env.MINDSTONE_CONNECTOR_EXTRA_HOSTS ?? ""]);
+  const key = JSON.stringify([read.error ?? "", [...read.records], process.env[CONNECTOR_STUB_ENV] ?? "", process.env[TEAMS_STUB_ENV] ?? "", process.env.MINDSTONE_CONNECTOR_EXTRA_HOSTS ?? ""]);
   if (built && built.index === index && built.key === key) return built.entries;
   const entries: Entry[] = [];
   for (const [value, names] of index.names) {
@@ -225,7 +228,7 @@ function entriesNow(): Entry[] | { error: string } {
       if (owner) owners.push(owner);
       rules.push(...allowsFor(owner, record?.address));
     }
-    entries.push({ names, owners, value, needles: egressNeedles(value), allows: rules });
+    entries.push({ names, owners, value, needles: egressNeedles(value), allows: read.error ? [] : rules, ...(read.error ? { unchecked: read.error } : {}) });
   }
   if (built) sinkRefusals.clear();
   built = { index, key, entries };
@@ -271,8 +274,9 @@ export function egressRefusal(request: EgressRequest): string | undefined {
     const owner = entry.owners[0];
     const through = request.proxy === undefined ? "" : request.proxy === "unknown" ? " through a proxy the gateway can't check" : ` through ${shownInMessage(requestOrigin(request.proxy))}`;
     const where = targetAllowed && !proxyAllowed ? `the proxy${through.replace(" through", "")}` : `${shownInMessage(origin)}${through}`;
-    const fix = owner ? secretOwnerFix(owner) : "store it again with its owner, and register its user at the address it is for";
-    const message = `the gateway refused to send the stored secret ${name}${owner ? ` (${describeSecretOwner(owner)}'s)` : " (it has no owner)"} to ${where}: ${STORED_SECRET_OWNER_RULE}. Fix: ${fix}`;
+    const fix = entry.unchecked ? `make ${secretOwnerRecordsPath(runtimePathsFromEnv().dataDir)} readable by the gateway` : owner ? secretOwnerFix(owner) : "store it again with its owner, and register its user at the address it is for";
+    const why = entry.unchecked ? `, because ${entry.unchecked}, so where it may go can't be checked` : "";
+    const message = `the gateway refused to send the stored secret ${name}${owner ? ` (${describeSecretOwner(owner)}'s)` : " (it has no owner)"} to ${where}${why}: ${STORED_SECRET_OWNER_RULE}. Fix: ${fix}`;
     for (const each of entry.owners) sinkRefusals.set(secretOwnerText(each), message);
     console.warn(`[mindstone] outbound request refused (${request.via}): the stored secret ${entry.names.map((each) => shownInMessage(each, 64)).join(", ")} to ${shownInMessage(origin)}${through}`);
     return message;

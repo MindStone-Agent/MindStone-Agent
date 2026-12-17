@@ -864,6 +864,14 @@ export function storedSecretReadProblems(dataDir: string, index: ValueIndex): st
 }
 
 /**
+ * Why `user`'s values are held back while a stored secret it owns can't be read: all of them, since none can be tied to
+ * a file the gateway can't read. Names the secret and the owner, never a value.
+ */
+function unreadableOwnText(name: string, user: SecretOwner): string {
+  return `the stored secret ${shownInMessage(name, 64)} can't be read; it is ${describeSecretOwner(user)}'s, so ${describeSecretOwner(user)}'s stored values are held back until it can`;
+}
+
+/**
  * The stored secrets `user` owns whose file can't be read (by name, sorted): the settings that use them are refused,
  * and nothing else is. `{ error }` when the recorded owners can't be read.
  */
@@ -901,7 +909,7 @@ export function crossOwnerSecretCopy(
   if (holders.size === 0) {
     const mine = unreadableSecretsOwnedBy(dataDir, index, user);
     if (!Array.isArray(mine)) return mine;
-    return mine.length ? { error: `the stored secret ${shownInMessage(mine[0]!, 64)} can't be read` } : undefined;
+    return mine.length ? { error: unreadableOwnText(mine[0]!, user) } : undefined;
   }
   const read = readSecretRecords(dataDir);
   if (read.error) return { error: read.error };
@@ -910,7 +918,7 @@ export function crossOwnerSecretCopy(
   const owned = sorted.filter((name) => sameSecretOwner(storedSecretOwner(dataDir, name, owners), user));
   // A value only an unreadable secret of the user's holds (its value from before): that secret's setting isn't used.
   const unreadable = new Set(index.unreadable);
-  if (owned.length && owned.every((name) => unreadable.has(name))) return { error: `the stored secret ${shownInMessage(owned[0]!, 64)} can't be read` };
+  if (owned.length && owned.every((name) => unreadable.has(name))) return { error: unreadableOwnText(owned[0]!, user) };
   if (owned.length) {
     // The provider owns a copy: it is sent only to the address that copy was entered for.
     if (!binding) return undefined;
