@@ -5,7 +5,9 @@
 #      setup, not the first available provider;
 #   2. an agent's own defaultModel beats the install's routing.defaultModel;
 #   3. a non-owner can't choose the model; the owner can;
-#   4. an unknown model falls back to the configured default, and says so.
+#   4. a model the owner names that Pi doesn't have is refused (#638); an
+#      agent's own model that Pi doesn't have falls back to the configured
+#      default, and says so.
 # Binds gateway port base+33; stubs pick free ports. The gateway runs with a
 # clean environment so no shell API key adds a provider. Synthetic keys only.
 set -euo pipefail
@@ -93,10 +95,14 @@ expect "$(chat admin mindstone/default c2)" ALPHA-ANSWERED "the agent's own defa
 # 3. A non-owner can't choose the model; the owner can (#118).
 expect "$(chat user beta/stub-model c3)" ALPHA-ANSWERED "a non-owner's requested model should be ignored"
 expect "$(chat admin beta/stub-model c4)" BETA-ANSWERED "the owner's requested model should be used"
-# 4. An unknown model falls back to the configured default, and the gateway says so.
+# 4. A model the owner names that Pi doesn't have is refused, never run on another model (#638).
 config "beta/stub-model"
-expect "$(chat admin nope/no-such-model c5)" BETA-ANSWERED "an unknown model should fall back to the configured default"
+expect "$(chat admin nope/no-such-model c5)" "The model nope/no-such-model isn't available" "an unknown model the owner names should be refused"
+# An agent's own model that Pi doesn't have falls back to the configured default, and the gateway says so.
+config "beta/stub-model" "nope/no-such-model"
+expect "$(chat admin mindstone/default c5b)" BETA-ANSWERED "an unknown agent model should fall back to the configured default"
 grep -q 'Pi has no model "nope/no-such-model"' "${TEMP_RUNTIME}/gateway.log" || { echo "the fallback to the default model should be logged" >&2; exit 1; }
+config "beta/stub-model"
 # 4b. A non-owner can't set the prompt budget either; the owner can (#137). A window of 4 tokens, or
 # ten million tokens held back, makes any turn overflow its window, which the transcript records.
 pruned() { cat "${DATA}"/transcripts/*.jsonl 2>/dev/null | grep -c 'Context window pruned' || true; }
@@ -184,12 +190,14 @@ allow unset
 # 6. Routing mode "pi" (the Pi provider) follows the same rules.
 config "beta/stub-model" "" pi
 expect "$(chat admin mindstone/default c7)" BETA-ANSWERED "pi mode: a Console chat should use the model chosen in setup"
+expect "$(chat admin nope/other-model c8)" "The model nope/other-model isn't available" "pi mode: an unknown model the owner names should be refused"
+config "beta/stub-model" "nope/other-model" pi
 before="$(wc -l < "${TEMP_RUNTIME}/gateway.log")"
-expect "$(chat admin nope/other-model c8)" BETA-ANSWERED "pi mode: an unknown model should fall back to the configured default"
+expect "$(chat admin mindstone/default c8b)" BETA-ANSWERED "pi mode: an unknown agent model should fall back to the configured default"
 tail -n +"$((before + 1))" "${TEMP_RUNTIME}/gateway.log" | grep -q 'Pi has no model "nope/other-model"' || { echo "pi mode: the fallback should be logged" >&2; exit 1; }
-# 7. With no configured default, an unknown model goes to the first available one, and that is logged.
-config none
+# 7. With no configured default, an unknown agent model goes to the first available one, and that is logged.
+config none "nope/third-model"
 before="$(wc -l < "${TEMP_RUNTIME}/gateway.log")"
-expect "$(chat admin nope/third-model c9)" ALPHA-ANSWERED "with no default, the first available model answers"
+expect "$(chat admin mindstone/default c9)" ALPHA-ANSWERED "with no default, the first available model answers"
 tail -n +"$((before + 1))" "${TEMP_RUNTIME}/gateway.log" | grep -q 'using the first available one' || { echo "the first-available fallback should be logged" >&2; exit 1; }
 echo "Model selection smoke test passed."

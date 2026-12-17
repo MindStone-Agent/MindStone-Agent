@@ -47,4 +47,8 @@ export class PiSessionMindStoneProvider implements MindStoneModelProvider {
   completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
     return this.#executor.completeChat(request);
   }
+
+  knowsModel(modelId: string): Promise<boolean> {
+    return this.#executor.knowsModel(modelId);
+  }
 }

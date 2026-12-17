@@ -38,6 +38,8 @@ set -euo pipefail
 #        owner (not "not set up"); an agent with no model, or one the install lacks, gets the setup line, not a model 409,
 #        called directly and over HTTP (the entry points' model check is skipped there too)
 #       on Pi's default
+#   GU14 a User agent's own alias (mindstone/<ua-id>) with no routing.defaultModel still runs on the agent's model: the
+#        alias resolves to itself there, and it isn't refused as a model no provider has (#638)
 #   Binds gateway port base+120 (serialize per smoke protocol); starts a local model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -895,6 +897,34 @@ if (existsSync(join(process.env.DATA, "agents", "ua-n1", "transcripts"))) F("an 
 console.log("GU9 ok");
 JS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || continue_fail "FAIL GU9: (see above)"; else node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"; fi
+
+# --- GU14: a User agent's own alias with no routing.defaultModel (#638) ---
+# The alias then resolves to itself (mindstone/<ua-id>), which no provider has: it still names the agent, whose own model
+# answers. Still no routing.defaultModel (GU9's config); the agent has a model of its own.
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
+python3 - <<'PY2'
+import json, os
+d = os.environ["DATA"]
+json.dump({"version": 2, "agents": [{"id": "ua-n2", "ownerKey": "console:user-one", "name": "Ownmodel", "description": "", "model": "stub/chat", "rankedRecall": True, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": "2026-12-11T00:00:00Z", "updatedAt": "2026-12-11T00:00:00Z"}]}, open(d + "/agents/index.json", "w"))
+os.makedirs(d + "/agents/ua-n2", exist_ok=True)
+PY2
+start_gateway GU14
+cat >"${UNIT_DIR}/ownalias.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+import { signFor } from "./identity.mjs";
+const F = (what) => { console.error(`FAIL GU14: ${what}`); process.exit(1); };
+// (GU14 is one group: SMOKE_CONTINUE needs nothing more here.)
+const headers = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": "n2-c1" };
+const chats = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).filter((l) => JSON.parse(l).role === "chat").length;
+const before = chats();
+const body = JSON.stringify({ model: "mindstone/ua-n2", messages: [{ role: "user", content: "LEARN-NONE hello" }] });
+const res = await fetch(process.env.BASE + "/v1/chat/completions", { method: "POST", headers: signFor("POST", "/v1/chat/completions", body, headers), body });
+const text = await res.text();
+if (res.status !== 200 || text.includes("isn't available")) F(`expected the agent's answer, got ${res.status} ${text.replace(/\s*\n\s*/g, " ").slice(0, 300)}`);
+if (chats() !== before + 1) F(`expected one model request, got ${chats() - before}`);
+console.log("GU14 ok");
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/ownalias.mjs" || continue_fail "FAIL GU14: (see above)"; else node "${UNIT_DIR}/ownalias.mjs" || fail GU14 "a User agent's own alias (see above)"; fi
 
 # --- GU13: an unconfigured install (no routing mode, #561), Users' agents on ---
 # The order in the turn: the ownership 404s, then setup-incomplete, then the model lock. Someone who doesn't own the agent
