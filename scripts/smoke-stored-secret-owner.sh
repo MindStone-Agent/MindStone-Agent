@@ -622,7 +622,7 @@ const line = doctor.find((check) => check.id === "secrets.ownership");
 if (!line || line.severity !== "fail" || !/couldn't be checked/.test(line.title) || !line.detail.includes("the stored secret unreadable.secret can't be read")) fail(`unreadable (d): doctor: the ownership line doesn't say what it couldn't check: ${line ? `${line.severity} ${line.title} / ${line.detail}` : "(none)"}`);
 done("(a) a stored secret never read and unreadable holds back only the provider that owns it, by name; another provider and Telegram still send; the doctor names it");
 JS
-chmod 000 "${SECRETS_DIR}/mcp-docs.token"
+chmod 000 "${SECRETS_DIR}/mcp-docs.token" 2>/dev/null || fail "unreadable (b): mcp-docs.token isn't stored, so it can't be made unreadable"
 node --input-type=module <<'JS' || fail "unreadable after it was read (see above)"
 const { fail, done } = await import(process.env.LIB);
 const { doctorLines, show, otherSends, copyRefused } = await import(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/unreadable-lib.mjs`);
@@ -634,7 +634,7 @@ const named = doctor.find((check) => check.id === "secrets.unreadable.mcp-docs.t
 if (!named || named.severity !== "fail" || !named.title.includes("MCP server docs's settings that use it aren't used") || !named.detail.includes("read before stays matched")) fail(`unreadable (d): doctor: no failing line names mcp-docs.token, its owner and the value kept: ${named ? `${named.severity} ${named.title} / ${named.detail}` : "(none)"}`);
 done("(b) a stored secret read, then made unreadable: a copy of its value is still recognized and not sent; another provider still sends; the doctor names it");
 JS
-chmod 600 "${SECRETS_DIR}/mcp-docs.token"
+chmod 600 "${SECRETS_DIR}/mcp-docs.token" 2>/dev/null || true
 chmod 000 "${SECRETS_DIR}"
 node --input-type=module <<'JS' || fail "unlistable folder (see above)"
 const { fail, done } = await import(process.env.LIB);
