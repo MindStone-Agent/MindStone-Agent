@@ -28,10 +28,13 @@
 #   M21 the session route's lookup ignores letter case
 #   M22 the pi route's lookup ignores letter case
 # MUTANT_ONLY="M1 M4" runs just those (exact ids), and SKIP_UNMUTATED=1 skips the unmutated run.
+# MUTATION_ANCHORS_ONLY=1 builds nothing and runs no smoke: it checks that every anchor is still in its file exactly once
+# (scripts/lib/mutation-anchors.sh; npm run check:mutation-anchors runs it for every suite).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-unknown-model-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -57,7 +60,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -73,9 +76,9 @@ PY
 }
 
 echo "== Unknown model mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   echo "-- unmutated: the smoke passes"
   out="$(SMOKE_SKIP_BUILD=1 ./scripts/smoke-unknown-model.sh 2>&1)" || { echo "the smoke fails without a mutant:" >&2; grep -E '^FAIL' <<<"${out}" >&2; exit 1; }
   grep -q '^Unknown model smoke test passed' <<<"${out}" || { echo "the smoke did not report a pass" >&2; exit 1; }
@@ -105,6 +108,11 @@ run_mutant() {
   killed=$((killed + 1))
   restore
 }
+if anchors_only; then
+  # The edits go to a scratch copy; each mutant's anchor must be in its file exactly once, as the real mutate wants.
+  mutate() { anchors_edit "$1" "$2" "$3"; }
+  run_mutant() { anchors_mutant "$1"; }
+fi
 
 selected M1 && mutate "${GATEWAY_INDEX}" '  if (known) return undefined;' '  if (known || !known) return undefined;'
 run_mutant M1 'U1\['
@@ -151,4 +159,5 @@ run_mutant M21 'U1\[pi-session\]'
 selected M22 && mutate "${PI_PROVIDER}" '    return Boolean(await this.#explicitPiModel(modelId));' '    return Boolean(await this.#explicitPiModel(modelId)) || Boolean(await this.#explicitPiModel(modelId.toLowerCase()));'
 run_mutant M22 'U1\[pi\]'
 
+if anchors_only; then anchors_finish unknown-model "exactly once"; fi
 echo "Unknown model mutation check passed: ${killed} of ${TOTAL} mutants killed."

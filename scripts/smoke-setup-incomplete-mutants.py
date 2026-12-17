@@ -51,7 +51,7 @@ MUTANTS = {
     "rest-runs-no-retry-header": (GATEWAY, "entries: [userEntry, runEventEntry],", "}, SETUP_INCOMPLETE_HEADERS);", "});", HTTP, "E_RUNS_RETRY"),
     # what the Console's 200 answer leaves behind
     "console-answer-not-recorded": (GATEWAY, "body: { ok: true, setupIncomplete: true", 'entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } })', 'entry: { role: "event", sessionKey, agentId, text: setupIncompleteText(audience === "owner" ? "owner" : "non_owner") }', HTTP, "E_CONSOLE_EVENT"),
-    "turn-not-asked-ignores-setup": (GATEWAY, "function turnNotAsked(body)", "return classificationRefused(body) || setupIncompleteAnswered(body);", "return classificationRefused(body);", HTTP, "E_CONSOLE_PATH"),
+    "turn-not-asked-ignores-setup": (GATEWAY, "function turnNotAsked(body)", "return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);", "return classificationRefused(body) || unknownModelAnswered(body);", HTTP, "E_CONSOLE_PATH"),
     # memory: the event is never recalled
     "bookkeeping-forgets-setup-event": (CORE_MEMORY, "const BOOKKEEPING_EVENTS = new Set", '    "setup_incomplete",\n', "", HTTP, "M_BOOKKEEPING"),
     # the gateway's own WebChat
