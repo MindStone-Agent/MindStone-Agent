@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
-import { literalConfigValueText, providerKeyEnvNames, providerKeyFix, providerKeyRule } from "./local-models.js";
+import { configValueEnvNames, literalConfigValueText, providerKeyEnvNames, providerKeyFix, providerKeyRule } from "./local-models.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
 export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
@@ -56,47 +56,8 @@ export function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): 
     .map((name) => name.trim());
 }
 
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const ENV_NAME_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*/;
-
-/**
- * The environment variable names a Pi config value reads, parsed as Pi's
- * resolve-config-value.ts does: "$$" and "$!" are escapes, "${NAME}" and
- * "$NAME" are references. A value refused for its form names none.
- */
-export function configValueEnvNames(value: string): string[] {
-  if (value.startsWith("!")) return [];
-  const names: string[] = [];
-  let index = 0;
-  while (index < value.length) {
-    const dollar = value.indexOf("$", index);
-    if (dollar < 0) break;
-    const next = value[dollar + 1];
-    if (next === "$" || next === "!") {
-      index = dollar + 2;
-      continue;
-    }
-    if (next === "{") {
-      const end = value.indexOf("}", dollar + 2);
-      if (end < 0) {
-        index = dollar + 1;
-        continue;
-      }
-      const name = value.slice(dollar + 2, end);
-      if (ENV_NAME.test(name) && !names.includes(name)) names.push(name);
-      index = end + 1;
-      continue;
-    }
-    const match = value.slice(dollar + 1).match(ENV_NAME_PREFIX);
-    if (match) {
-      if (!names.includes(match[0])) names.push(match[0]);
-      index = dollar + 1 + match[0].length;
-      continue;
-    }
-    index = dollar + 1;
-  }
-  return names;
-}
+/** The environment variable names a Pi config value reads, parsed in local-models.ts as Pi's resolver does. */
+export { configValueEnvNames };
 
 /** Whether the value is refused for its form. */
 export function isBangKeySource(value: string): boolean {
