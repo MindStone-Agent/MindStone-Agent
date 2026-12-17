@@ -85,6 +85,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-secret-owner-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -105,6 +106,7 @@ REDIRECT_GUARD="packages/mindstone-gateway/src/enterprise-redirect-guard.ts"
 EGRESS_GUARD="packages/mindstone-gateway/src/egress-guard.ts"
 FILES=("${EGRESS_GUARD}" "${REDIRECT_GUARD}" "${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SHOWN}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}" "${KEY_SOURCES}")
 
+if anchors_only; then anchors_need_built stored-secret-owner "${PI_RESOLVER}"; fi
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -121,7 +123,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 trap 'exit 130' INT TERM ALRM
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
@@ -138,9 +140,9 @@ PY
 }
 
 echo "== Stored secret ownership mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   echo "-- unmutated: the smoke passes"
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
@@ -184,6 +186,8 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${GATEWAY_INDEX}" '  if (ownerRefusal) return { status: 422, error: ownerRefusal, reason: "secret_owner" };' '  if (ownerRefusal && user.kind === "web-search") return { status: 422, error: ownerRefusal, reason: "secret_owner" };'
 run_mutant S1 "registration: local-openai with provider-openai.key \(models\) was not refused with 422"
@@ -373,9 +377,9 @@ run_mutant MB4 "sink: \\[a Bedrock proxy in the provider's env\\] enterprise-bed
 mutate "${EGRESS_GUARD}" '  const index = storedSecretValueIndex(dataDir, skippedFiles());' '  const index = storedSecretValueIndex(dataDir, skippedFiles());
   if (index.unreadable.length || index.folderUnreadable) return { error: "the stored secrets can'"'"'t all be read" };'
 run_mutant UG "unreadable \\(a\\): another provider's Test failed"
-mutate "${CORE_OWNERS}" '    return mine.length ? { error: `the stored secret ${shownInMessage(mine[0]!, 64)} can'"'"'t be read` } : undefined;' '    return index.unreadable.length ? { error: `the stored secret ${shownInMessage(index.unreadable[0]!, 64)} can'"'"'t be read` } : undefined;'
+mutate "${CORE_OWNERS}" '    return mine.length ? { error: unreadableOwnText(mine[0]!, user) } : undefined;' '    return index.unreadable.length ? { error: unreadableOwnText(index.unreadable[0]!, user) } : undefined;'
 run_mutant UC "unreadable \\(a\\): another provider's Test failed"
-mutate "${CORE_OWNERS}" '    return mine.length ? { error: `the stored secret ${shownInMessage(mine[0]!, 64)} can'"'"'t be read` } : undefined;' '    return undefined;'
+mutate "${CORE_OWNERS}" '    return mine.length ? { error: unreadableOwnText(mine[0]!, user) } : undefined;' '    return undefined;'
 run_mutant UN "unreadable \\(a\\): Test: the provider that uses unreadable.secret was not refused with its name"
 mutate "${CORE_OWNERS}" '      addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);' '      addValues(names, file.name, []);'
 run_mutant UK "unreadable \\(b\\): a copy of mcp-docs.token's value was not refused by that secret's name"
@@ -386,5 +390,6 @@ run_mutant UD "unreadable \\(d\\): doctor: no failing line names unreadable.secr
 mutate "${DOCTOR}" '      if (index.folderUnreadable) {' '      if (index.folderUnreadable && paths.dataDir === "-") {'
 run_mutant UL "unlistable \\(d\\): doctor: no failing line names the folder"
 
+if anchors_only; then anchors_finish stored-secret-owner "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

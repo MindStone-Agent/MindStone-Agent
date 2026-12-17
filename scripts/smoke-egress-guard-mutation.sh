@@ -32,7 +32,7 @@
 #   NC   the base64 of `value:` isn't matched
 #   NU   its base64url isn't matched
 #   PX   a proxy that isn't allowed is let through
-#   FI   recorded owners that can't be read are taken as none
+#   FI   owner records that can't be read refuse every request again (not per value)
 #   FG   one stored secret that can't be read refuses every request again (the whole store fails closed)
 #   FO   one stored secret that can't be read stops every other value being matched
 #   FU   a value read before its file became unreadable is dropped
@@ -50,6 +50,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-egress-guard-mutation.XXXXXX")"
 GUARD="packages/mindstone-gateway/src/egress-guard.ts"
 OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
@@ -71,7 +72,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sums)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built guard differs from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 trap 'exit 130' INT TERM ALRM
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
@@ -88,9 +89,9 @@ PY
 }
 
 echo "== Outbound guard mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sums)"
-if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sums)"
+if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   echo "-- unmutated: the smoke passes"
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
@@ -122,6 +123,8 @@ run_mutant() {
   killed=$((killed + 1))
   restore
 }
+
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${GUARD}" '    if (current && !(current as { [GUARDED]?: boolean })[GUARDED]) holder[symbol] = guardDispatcher(current, undefined);' '    if (current && String(symbol) === "-") holder[symbol] = guardDispatcher(current, undefined);'
 run_mutant GD "^FAIL\[fetch: Bearer \(as is\)\] to another address"
@@ -185,8 +188,9 @@ mutate "${GUARD}" ', base64(value).replace(/\+/g, "-").replace(/\//g, "_").repla
 run_mutant NU "^FAIL\[fetch: base64url in the body\] to another address"
 mutate "${GUARD}" '    const proxyAllowed = request.proxy === undefined || (' '    const proxyAllowed = request.proxy !== null || ('
 run_mutant PX "^FAIL\[http.request: through a proxy agent\] to another address"
-mutate "${GUARD}" '  if (read.error) return { error: read.error };' '  if (read.error && dataDir === "-") return { error: read.error };'
-run_mutant FI "^FAIL\[fail closed: records\]"
+mutate "${GUARD}" '  const read = readSecretRecords(dataDir);' '  const read = readSecretRecords(dataDir);
+  if (read.error) return { error: read.error };'
+run_mutant FI "^FAIL\[unreadable records: not global\]"
 mutate "${GUARD}" '  const index = storedSecretValueIndex(dataDir, skippedFiles());' '  const index = storedSecretValueIndex(dataDir, skippedFiles());
   if (index.unreadable.length || index.folderUnreadable) return { error: "the stored secrets can'"'"'t all be read" };'
 run_mutant FG "^FAIL\[unreadable file: not global\]"
@@ -216,5 +220,6 @@ run_mutant AS "^FAIL\[connector\] Discord's token is allowed at a lookalike doma
 mutate "${GUARD}" '    for (const each of entry.owners) sinkRefusals.set(secretOwnerText(each), message);' '    for (const each of entry.owners.filter(() => false)) sinkRefusals.set(secretOwnerText(each), message);'
 run_mutant AR "^FAIL\[shown\]"
 
+if anchors_only; then anchors_finish egress-guard "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Outbound guard mutation check passed: ${killed} of ${TOTAL} mutants killed =="

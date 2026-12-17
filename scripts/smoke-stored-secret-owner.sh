@@ -613,6 +613,11 @@ const lmListed = listed.find((provider) => provider.id === "lmstudio");
 const loListed = listed.find((provider) => provider.id === "local-openai");
 if (!lmListed || lmListed.availableModelCount !== 0 || !String(lmListed.refused ?? "").includes("unreadable.secret")) fail(`unreadable (a): /admin/models offers the provider that uses unreadable.secret, or doesn't name it: ${JSON.stringify(lmListed)}`);
 if (!loListed || loListed.refused || !(loListed.availableModelCount > 0)) fail(`unreadable (a): /admin/models doesn't offer another provider: ${JSON.stringify(loListed)}`);
+if (!String(lm.json?.error).includes("provider lmstudio's stored values are held back")) fail(`unreadable (a): Test: the refusal doesn't say the owner's values are held back: ${String(lm.json?.error).slice(0, 300)}`);
+// The Agents page's model list (the agents read API) takes the same listing: the held-back provider's models aren't offered.
+const options = (await call("GET", "/admin/agents/options")).json ?? {};
+const offered = (options.models ?? []).map((model) => model.id);
+if (offered.some((id) => id.startsWith("lmstudio/")) || !offered.includes("local-openai/m1")) fail(`unreadable (a): /admin/agents/options offers the held-back provider's models, or not another's: ${JSON.stringify(offered)}`);
 await copyRefused("unreadable (a)");
 const doctor = await doctorLines();
 show("a", doctor);

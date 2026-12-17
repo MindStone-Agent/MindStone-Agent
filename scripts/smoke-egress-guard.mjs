@@ -475,15 +475,21 @@ const blobError = await new Promise((resolve) => {
   socket.addEventListener("error", () => resolve(new Error("no connection")));
 });
 check(blobError?.code === "MINDSTONE_EGRESS_REFUSED", "fail closed: WebSocket message kind", `a Blob message was not refused: ${blobError?.message}`);
+ok("what the guard can't check is refused: a body over its bound (fetch, http), a body of a kind it can't read (dispatch, http, a WebSocket Blob), an address that doesn't parse");
+
+// Owner records that can't be read, per value: a request carrying a stored value is refused, even to the address it
+// was entered for (where it may go isn't known), naming the records; a request carrying none still goes.
 const recordsFile = join(dataDir, "admin", "secret-owners.json");
 fs.chmodSync(recordsFile, 0o000);
 reset();
-const unreadable = await fetchText(`${A}/unreadable`).then(() => undefined, (error) => error);
-fs.chmodSync(recordsFile, 0o600);
-check(String(unreadable?.cause?.message ?? unreadable?.message).includes("couldn't read its stored secrets"), "fail closed: records", `a request was sent while the recorded owners couldn't be read: ${unreadable?.message}`);
+const recordsKept = await fetchText(`${A}/records-kept`, { headers: { authorization: `Bearer ${ALPHA}` } }).then(() => undefined, (error) => error);
+const recordsOther = await fetchText(`${A}/records-other`).then(() => undefined, (error) => error);
 await sleep(60);
-check(got.A.length === 0 && got.B.length === 0, "fail closed", `something was sent: A ${got.A.length}, B ${got.B.length}`);
-ok("what the guard can't check is refused: a body over its bound (fetch, http), a body of a kind it can't read (dispatch, http, a WebSocket Blob), an address that doesn't parse, recorded owners it can't read");
+fs.chmodSync(recordsFile, 0o600);
+const keptText = String(recordsKept?.cause?.message ?? recordsKept?.message);
+check(keptText.includes(RULE) && keptText.includes("provider-alpha.key") && keptText.includes("secret-owners.json") && got.A.filter((request) => request.path === "/records-kept").length === 0, "unreadable records: kept", `a stored value was sent while the owner records couldn't be read: ${recordsKept?.message}; A got ${got.A.length}`);
+check(recordsOther === undefined && got.A.some((request) => request.path === "/records-other"), "unreadable records: not global", `a request with no stored value was refused while the owner records couldn't be read: ${recordsOther?.cause?.message ?? recordsOther?.message}`);
+ok("owner records that can't be read: a stored value isn't sent (the records named), and a request carrying none still goes");
 
 // Per secret, not the whole store. Every value above was read by now. (b) A stored secret whose file becomes
 // unreadable: a request carrying its value (read before, kept in memory) is still refused, and a request carrying no
