@@ -56,6 +56,22 @@
 #   RV6 a refusal followed by other text is shown with that text
 #   RV7 names in a message are not bounded
 #   RX a registration binds its key only after its model listing (not before anything is sent)
+#   RX2 a registration whose listing fails takes back a binding another registration has used since
+#   RM3 the local preset route keeps its binding after a failed listing
+#   RM4 the enterprise route keeps its binding after a failed listing
+#   RM1 a connector's file is checked by one of its names only (an alias of the hosted key's file is read)
+#   RM5 an Azure resource name in the provider's env isn't where it sends
+#   RM6 Bedrock sends to its baseUrl's region, never to a region set in the env
+#   RM8 a hosted provider sending to more than one address may have its key set
+#   RM11 the doctor checks a connector's tokenFile only, not its other file settings
+#   RN1 a secrets folder that can't be listed makes a path inside it "not a stored secret"
+#   RN2 an alias of a file with an owner is adopted when the rule arrives
+#   EG the gateway doesn't install the outbound guard (neither at its start nor where Pi is first run)
+#   SR /admin/models doesn't show a refusal at the network
+#   MO1 a sign-in (OAuth) entry's tokens aren't checked before sending (the outbound guard must still hold)
+#   MB4 a Bedrock proxy in the provider's env isn't an address (the outbound guard must still hold)
+# A mutant with a fourth argument must also not fail that check: for MO1 and MB4, nothing reaches the other address
+# or the proxy, which shows the outbound guard alone holds when the check before sending is gone.
 # MUTANT_ONLY="S1 S4" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -77,7 +93,9 @@ SHOWN="packages/mindstone-core/src/security/shown.ts"
 SYNAPSE="packages/mindstone-gateway/src/connectors/synapse.ts"
 SMOKE="scripts/smoke-stored-secret-owner.sh"
 PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
-FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SHOWN}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}")
+KEY_SOURCES="packages/mindstone-core/src/provider/key-sources.ts"
+REDIRECT_GUARD="packages/mindstone-gateway/src/enterprise-redirect-guard.ts"
+FILES=("${REDIRECT_GUARD}" "${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${PI_PROVIDER}" "${CORE_PROBE}" "${CORE_OWNERS}" "${DOCTOR}" "${EMBEDDING}" "${CREDENTIALS}" "${SHOWN}" "${SYNAPSE}" "${SMOKE}" "${PI_RESOLVER}" "${KEY_SOURCES}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -119,7 +137,7 @@ if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -127,7 +145,7 @@ selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
 killed=0
 # $3 "smoke": the mutant is in the smoke itself; "pi": in the built Pi base (nothing built from source changes).
 run_mutant() {
-  local id="$1" expected="$2" where="${3:-source}"
+  local id="$1" expected="$2" where="${3:-source}" forbidden="${4:-}"
   if ! selected "${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   node --check "${PI_RESOLVER}" || { echo "ERROR ${id}: ${PI_RESOLVER} does not parse" >&2; exit 1; }
@@ -145,6 +163,11 @@ run_mutant() {
   if ! grep -Eq "${expected}" <<<"${out}"; then
     echo "SURVIVED ${id}: the smoke failed, but not with the expected check /${expected}/" >&2
     grep -E "^FAIL" <<<"${out}" | head -20 >&2
+    exit 1
+  fi
+  if [[ -n "${forbidden}" ]] && grep -Eq "${forbidden}" <<<"${out}"; then
+    echo "SURVIVED-BEHIND ${id}: killed by its check, but /${forbidden}/ failed too: the outbound guard didn't hold" >&2
+    grep -Em3 "${forbidden}" <<<"${out}" >&2
     exit 1
   fi
   echo "killed ${id}: $(grep -Em1 "${expected}" <<<"${out}" | cut -c1-200)"
@@ -197,7 +220,8 @@ mutate "${SMOKE}" '  if (direct.has(name)) continue;' '  if (direct.has(name) ||
 run_mutant G1 "own local-openai \(local-openai.key\): registration refused" smoke
 
 mutate "${EMBEDDING}" '    const unavailable = "error" in endpoint ? endpoint.error : ownerRefusal;' '    const unavailable = "error" in endpoint ? endpoint.error : (ownerRefusal ?? undefined) && undefined;'
-run_mutant X1 "enterprise-openai: embedding: the endpoint was asked"
+# The outbound guard holds when this check is gone: the doctor's sample request is refused at the network instead.
+run_mutant X1 "enterprise-openai: embedding: the doctor's sample request doesn't give the rule and the secret" source "enterprise-openai: embedding: the endpoint was asked"
 
 mutate "${GATEWAY_INDEX}" '    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile())' '    if ((storedSecretNameExact(paths.dataDir, name) || name.length > 0) && lstatSync(secretPath).isFile())'
 run_mutant Y1 "case: MCP server evil with mcp-evil.token beside MCP-Evil.token was not refused with 400"
@@ -239,20 +263,20 @@ mutate "${GATEWAY_POLICY}" ', hostCredentialFiles(config, configPath), { address
 run_mutant BS "bind: sink: local-openai's own literal at another address: the resolver resolved it"
 
 mutate "${EMBEDDING}" '  if (copy) return crossOwnerCopyMessage(' '  if (copy && !copy.copy.addressMismatch) return crossOwnerCopyMessage('
-run_mutant BE "bind: enterprise-openai: embedding: the endpoint was asked at another address"
+run_mutant BE "bind: enterprise-openai: embedding: the doctor's sample request doesn't say the key was entered for another address" source "bind: enterprise-openai: embedding: the endpoint was asked at another address"
 
 mutate "${DOCTOR}" '    for (const entry of found.entries) {' '    for (const entry of found.entries.filter((item) => !item.copy.addressMismatch)) {'
 run_mutant BD "bind: \[a key bound to another address\] local-openai: doctor: no line names the entry"
 
 mutate "${CORE_OWNERS}" '    if (binding.allowUnbound && owned.some((name) => !read.records.get(name)?.address)) return undefined;' '    if (owned.some((name) => !read.records.get(name)?.address)) return undefined;'
-run_mutant BU "bind: \[a key stored after the upgrade and never registered\] ollama-cloud: Test: it was not refused"
+run_mutant BU "bind: \[a key stored after the upgrade and never registered\] ollama-cloud: sink: the provider is offered as available" source "ollama-cloud: (the other address got|the stub got)"
 
 mutate "${GATEWAY_INDEX}" 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });' 'readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId });'
 mutate "${GATEWAY_INDEX}" '          const bindRefusal = typeof body.secret === "string" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;' '          const bindRefusal = typeof body.secret === "string" && serverId === "-" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;'
 run_mutant BMS "bind: MCP server docs re-pointed to another address was not refused with 422"
 
 mutate "${GATEWAY_INDEX}" 'readProviderSecret(server.secret, loaded.config, configPath, paths, { kind: "mcp", id: server.id }, { address: server.url, requireBound: true });' 'readProviderSecret(server.secret, loaded.config, configPath, paths, { kind: "mcp", id: server.id });'
-run_mutant BMD "bind: discover: MCP server docs at another address was asked"
+run_mutant BMD "bind: discover: the refusal doesn't say the token was entered for another address" source "bind: discover: MCP server docs at another address was asked"
 
 mutate "${GATEWAY_INDEX}" '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: url, requireBound: true });' '    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId });'
 run_mutant BMC "bind: MCP call: docs's token read for another address"
@@ -272,25 +296,27 @@ mutate "${CORE_OWNERS}" '    if (serviceAccount && serviceAccount !== value) nam
 run_mutant V1 "\[a Vertex service account key copy\] enterprise-vertex: doctor: no line names the entry"
 
 mutate "${CREDENTIALS}" '    if (refusal) return { present: false, error: refusal };' '    if (refusal && path === "-") return { present: false, error: refusal };'
-run_mutant CR "connectors: Telegram on provider-openai.key: the stub got"
+# CR, CI and BU: the outbound guard holds when the check is gone (nothing reaches the stub); the check's own text is gone.
+run_mutant CR "connectors: Telegram's status doesn't say whose secret it named" source "connectors: Telegram on provider-openai.key: the stub got"
 mutate "${CORE_OWNERS}" '      if (entry.dev === target.dev && entry.ino === target.ino) names.push(name);' '      if (join(dir, name) === path) names.push(name);'
-run_mutant CI "connectors: Telegram through a link to provider-openai.key: the stub got"
+run_mutant CI "doctor: no connector.secretOwner.telegram.tokenFile line for the link to the hosted key" source "connectors: Telegram through a link to provider-openai.key: the stub got"
 mutate "${SYNAPSE}" '  if (refusal) return { ok: false, error: refusal };' '  if (refusal && tokenFile === "-") return { ok: false, error: refusal };'
-run_mutant CS "connectors: Synapse (at another address|on mcp-docs.token): the stub got"
+run_mutant CS "connectors: Synapse's status doesn't say its token was entered for another address" source "connectors: Synapse at another address: the stub got"
 mutate "${SYNAPSE}" 'baseUrl === undefined ? {} : { address: baseUrl }' '{}'
-run_mutant CA "connectors: Synapse at another address: the stub got"
+# The outbound guard holds when this check is gone: nothing reaches the other address.
+run_mutant CA "connectors: Synapse's status doesn't say its token was entered for another address" source "connectors: Synapse at another address: the stub got"
 mutate "${GATEWAY_INDEX}" '    for (const name of names) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");' '    for (const name of names.filter(() => false)) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");'
 run_mutant CB "connectors: Synapse's token entered again was not sent to its new address"
-mutate "${CORE_OWNERS}" '        if (owner === undefined && !bound.some((entry) => entry.name === name)) {' '        if (owner === undefined && name === "-" && !bound.some((entry) => entry.name === name)) {'
+mutate "${CORE_OWNERS}" '        if (owner === undefined && !ownedElsewhere && !bound.some((entry) => entry.name === name)) {' '        if (owner === undefined && !ownedElsewhere && name === "-" && !bound.some((entry) => entry.name === name)) {'
 run_mutant CU "adoption: synapse.token wasn't adopted by connector synapse"
 mutate "${DOCTOR}" '        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.' '        if (refusal && connectorId === "-") check(checks, "fail", lineId(`connector.secretOwner.'
 run_mutant CD "doctor: no connector.secretOwner.telegram.tokenFile line"
 mutate "${CORE_OWNERS}" '  for (const model of Array.isArray(provider?.models) ? provider!.models : []) {' '  for (const model of [] as NonNullable<ProviderEntryForAddress["models"]>) {'
-run_mutant MB1 "bind: \\[a model-level baseUrl at another address\\] enterprise-openai: Test: it was not refused"
+run_mutant MB1 "bind: \\[a model-level baseUrl at another address\\] enterprise-openai: the provider is offered as available" source "bind: \\[a model-level baseUrl at another address\\] enterprise-openai: the other address got"
 mutate "${CORE_OWNERS}" '  if (api === "azure-openai-responses") {' '  if (api === "azure-openai-responses" || typeof env?.AZURE_OPENAI_BASE_URL === "string") {'
-run_mutant MB2 "bind: \\[an Azure base URL on a provider whose API is not Azure\\] local-openai: Test: it was not refused"
+run_mutant MB2 "bind: \\[an Azure base URL on a provider whose API is not Azure\\] local-openai: the provider is offered as available" source "bind: \\[an Azure base URL on a provider whose API is not Azure\\] local-openai: the other address got"
 mutate "${CORE_OWNERS}" '  } else if (api === "google-vertex") {' '  } else if (api === "google-vertex" || (typeof baseUrl === "string" && baseUrl.includes("{location}"))) {'
-run_mutant MB3 "bind: \\[a \\{location\\} template on another API\\] enterprise-vertex: Test: it was not refused"
+run_mutant MB3 "bind: \\[a \\{location\\} template on another API\\] enterprise-vertex: the provider is offered as available" source "bind: \\[a \\{location\\} template on another API\\] enterprise-vertex: the other address got"
 mutate "${CORE_OWNERS}" '      return `${url.protocol}//${host}:${port}`.slice(0, 300);' '      return `${url.protocol}//${host}`.slice(0, 300);'
 run_mutant RV1 "bind: local-openai at another port on the same host was not refused with 422"
 mutate "${CORE_OWNERS}" '    owners[name] = { ...(kept ? { owner: kept } : {}), storedAt: new Date().toISOString() };' '    owners[name] = { ...owners[name], ...(kept ? { owner: kept } : {}), storedAt: new Date().toISOString() };'
@@ -302,6 +328,39 @@ run_mutant RV6 "FAIL\\[refusal alone\\]"
 mutate "${SHOWN}" '  return printable.length > max ? `${printable.slice(0, max)}...` : printable;' '  return printable;'
 run_mutant RV7 "error text: lmstudio: the Test's refusal doesn't end with the whole fix"
 mutate "${GATEWAY_INDEX}" '    const preBound = parsed.secret ? await bindBeforeSending(' '    const preBound = parsed.secret && parsed.secret === "-" ? await bindBeforeSending('
-run_mutant RX "race: the losing registration's address got"
+# With the outbound guard, a listing sent before its key is bound is refused at the network, so the registration fails.
+run_mutant RX "own local-openai \(local-openai.key\): registration refused"
+mutate "${CORE_OWNERS}" '    if (current.boundAt !== boundAt) return;' '    if (current.boundAt !== boundAt && name === "-") return;'
+run_mutant RX2 "race: a registration that failed took back the binding a completed one uses"
+mutate "${GATEWAY_INDEX}" '        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));' '        await withAdminWriteLock(() => boundHere.length < 0 && unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));'
+run_mutant RM3 "race: a failed registration left its binding \\(lmstudio\\)"
+mutate "${GATEWAY_INDEX}" '        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));' '        await withAdminWriteLock(() => boundHere.length < 0 && unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));'
+run_mutant RM4 "race: a failed registration left its binding \\(enterprise-openai\\)"
+mutate "${CORE_OWNERS}" '  for (const name of names) {
+    const owner = storedSecretOwner(dataDir, name, owners);' '  for (const name of names.slice(-1)) {
+    const owner = storedSecretOwner(dataDir, name, owners);'
+run_mutant RM1 "Telegram's own check didn't refuse a file whose other name is the hosted key"
+mutate "${CORE_OWNERS}" '    if (resource) return normalizeSecretAddress(' '    if (resource && resource.length < 0) return normalizeSecretAddress('
+run_mutant RM5 "bind: \\[an Azure resource name in the env\\] local-openai: the provider is offered as available"
+mutate "${CORE_OWNERS}" '    if (base && !endpointRegion) return normalizeSecretAddress(base);' '    if (base) return normalizeSecretAddress(base);'
+run_mutant RM6 "bind: \\[a Bedrock region in the env other than the host\\] enterprise-bedrock: the provider is offered as available"
+mutate "${GATEWAY_INDEX}" '      if (sendAddresses.length !== 1) {' '      if (sendAddresses.length < 0) {'
+run_mutant RM8 "bind: a hosted provider sending to more than one address: setting its key answered"
+mutate "${DOCTOR}" '        if (!/File$/.test(setting) || typeof value' '        if (setting !== "tokenFile" || typeof value'
+run_mutant RM11 "doctor: no connector.secretOwner.slack.appTokenFile line"
+mutate "${CORE_OWNERS}" '    return dirname(real) === folder ? [basename(real)] : [];' '    return real === folder ? [basename(real)] : [];'
+run_mutant RN1 "with the folder unlistable, Telegram's own check didn't refuse the hosted key"
+mutate "${CORE_OWNERS}" '        if (owner === undefined && !ownedElsewhere && !bound.some((entry) => entry.name === name)) {' '        if (owner === undefined && (ownedElsewhere || !ownedElsewhere) && !bound.some((entry) => entry.name === name)) {'
+run_mutant RN2 "adoption: an alias of a file with an owner was adopted"
+mutate "${GATEWAY_INDEX}" '  installEgressGuard();' '  void installEgressGuard;'
+mutate "${REDIRECT_GUARD}" '  installEgressGuard();' '  void installEgressGuard;'
+run_mutant EG "sink: \\[Pi sends elsewhere\\] local-openai: (the turn didn't fail|the other address got)"
+mutate "${PI_PROVIDER}" ' : sinkRefusalFor(`provider:${provider}`);' ' : sinkRefusalFor(`provider:${provider}`) && undefined;'
+run_mutant SR "sink: \\[Pi sends elsewhere\\] local-openai: /admin/models doesn't show the guard's refusal after the turn"
+mutate "${KEY_SOURCES}" '      if (credential?.type !== "oauth") continue;' '      if (credential?.type !== "oauth" || providerId.length > 0) continue;'
+run_mutant MO1 "sink: \\[a Radius sign-in\\] radius: the provider is offered as available" source "the other address got|network guard refused"
+mutate "${CORE_OWNERS}" '  if (usesBedrock && proxyInEnv) addresses.add(' '  if (usesBedrock && proxyInEnv && providerId === "-") addresses.add('
+run_mutant MB4 "sink: \\[a Bedrock proxy in the provider's env\\] enterprise-bedrock: the provider is offered as available" source "the other address got|network guard refused"
+
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="

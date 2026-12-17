@@ -45,6 +45,8 @@ export GUARD_LOG="${TEMP_RUNTIME}/guard.log"
 export RESPONSES_LOG="${TEMP_RUNTIME}/responses.log"
 export SECRETS_DIR="${TEMP_RUNTIME}/mindstone/secrets"
 export STUB_PORT GATEWAY_PORT PROJECT_ROOT
+# The doctor resolves the sandbox's name on every run: on loopback it is an address, so the network guard sees no lookup.
+export MINDSTONE_SANDBOX_URL="http://127.0.0.1:$((SMOKE_PORT_BASE + 67))"
 export LIB="file://${TEMP_RUNTIME}/lib.mjs"
 export SMOKE_GW_TOKEN="secret-owner-smoke-service-token-3301"
 export SMOKE_ADMIN_TOKEN="secret-owner-smoke-admin-token-3301"
@@ -78,6 +80,15 @@ globalThis.fetch = async (input, init) => {
     const routed = `http://127.0.0.1:${process.env.STUB_PORT}/cloud${url.pathname}${url.search}`;
     return realFetch(typeof input === "string" || input instanceof URL ? routed : new Request(routed, input), init);
   }
+  // The test-only hook of section 13: Pi sends a request under /rewrite-alt/ to another address than it predicted
+  // (the stub under its other name), past every check but the outbound guard's.
+  if (url.pathname.startsWith("/rewrite-alt/") && loopback(url.hostname) && process.env.STUB_PORT) {
+    const routed = `http://localhost:${process.env.STUB_PORT}${url.pathname}${url.search}`;
+    return realFetch(typeof input === "string" || input instanceof URL ? routed : new Request(routed, input), init);
+  }
+  // A host under sink-test.invalid goes on to Node's fetch: the outbound guard must refuse it before any lookup (a
+  // lookup is written down below).
+  if (url.hostname.endsWith(".sink-test.invalid")) return realFetch(input, init);
   if (!loopback(url.hostname)) { note(`fetch ${url.hostname}`); throw new TypeError(`net guard: ${url.hostname} is not loopback`); }
   return realFetch(input, init);
 };
@@ -179,7 +190,7 @@ require("http").createServer((req, res) => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: req.method, path: req.url, headers: req.headers, body: raw }) + "\n");
     // A provider that answers with a long error body, echoing the Authorization it got at its end.
     if (req.url.includes("/echo-") && req.url.endsWith("/chat/completions")) { res.writeHead(401, { "content-type": "text/plain" }); res.end("E".repeat(600) + "sso-echo-sentinel-600" + "F".repeat(1300) + " auth=" + (req.headers.authorization ?? "")); return; }
-    if (req.method === "GET" && req.url.endsWith("/models")) { const answer = () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); }; if (req.url.includes("/race-")) setTimeout(answer, 500); else answer(); return; }
+    if (req.method === "GET" && req.url.endsWith("/models")) { const answer = () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); }; if (req.url.includes("/race-")) setTimeout(answer, 500); else if (req.url.includes("/fail-")) setTimeout(() => { res.writeHead(500); res.end("listing failed"); }, 500); else answer(); return; }
     if (req.method === "POST" && req.url.endsWith("/chat/completions")) {
       const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -190,6 +201,10 @@ require("http").createServer((req, res) => {
     }
     res.writeHead(404); res.end();
   });
+}).on("connect", (req, socket) => {
+  // A proxy tunnel asked of the stub (it is never one): written down, then closed.
+  fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: "CONNECT", path: req.url, headers: req.headers, body: "" }) + "\n");
+  socket.destroy();
 }).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
 stub_pid=$!
 
@@ -589,6 +604,7 @@ export ALT="http://localhost:${STUB_PORT}"
 write_providers '{}'
 start_gateway
 node --input-type=module <<'JS' || fail "binding: registration (see above)"
+import fs from "node:fs";
 const { call, stub, at, secrets, fixFor, RULE, fail, done } = await import(process.env.LIB);
 const alt = process.env.ALT;
 const refused = (label, answer, user, name) => {
@@ -657,7 +673,47 @@ if (statuses !== "200,422") fail(`race: two registrations at once answered ${sta
 const loser = raceA.status === 422 ? "race-a" : "race-b";
 const sentByLoser = at(loser).filter((request) => request.headers.authorization !== undefined || JSON.stringify(request).includes(secrets["own.secret"]));
 if (sentByLoser.length) fail(`race: the losing registration's address got ${sentByLoser.length} request(s) carrying the key`);
-done("registration and edit to another address (another port included) are refused with the rule and the fix, after a delete and re-add too; a new path on the same address is taken; a key stored again is bound by its next registration; of two registrations at once, the second sends nothing");
+// A registration whose listing fails takes back the binding it made: the key may then be registered elsewhere
+// (the local preset route and the enterprise route).
+const records = () => JSON.parse(fs.readFileSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`, "utf8")).owners;
+for (const [label, secret, owner, route, failing, elsewhere] of [
+  ["lmstudio", "own.secret", "provider:lmstudio", "/admin/providers/lmstudio", `${stub}/fail-p/v1`, `${alt}/after-p/v1`],
+  ["enterprise-openai", "enterprise-openai.secret", undefined, "/admin/providers/enterprise/enterprise-openai", `${stub}/fail-e/v1`, `${alt}/after-e/v1`],
+]) {
+  const again = await call("POST", `/admin/secrets/${secret}`, { value: secrets[secret], ...(owner ? { owner } : {}) });
+  if (again.status !== 200) fail(`race: storing ${secret} again failed: ${again.status}`);
+  const failed = await call("POST", route, { secret, baseUrl: failing });
+  if (failed.status === 200) fail(`race: ${label}: the registration whose listing fails was taken`);
+  const later = await call("POST", route, { secret, baseUrl: elsewhere, models: ["m1"] });
+  if (later.status !== 200) fail(`race: a failed registration left its binding (${label}): a later one elsewhere answered ${later.status} ${later.text.slice(0, 200)}`);
+}
+// Put enterprise-openai.secret back at its own address (later sections rely on it).
+await call("POST", "/admin/secrets/enterprise-openai.secret", { value: secrets["enterprise-openai.secret"] });
+const back = await call("POST", "/admin/providers/enterprise/enterprise-openai", { secret: "enterprise-openai.secret", baseUrl: `${stub}/b-ent/v1`, models: ["m1"] });
+if (back.status !== 200) fail(`race: enterprise-openai.secret couldn't be registered at its own address again: ${back.status}`);
+// Two at the same address: X's listing fails after Y (no listing) has completed on the same binding. X takes back
+// only a binding no other registration has used, so the key stays bound where Y registered it.
+await call("POST", "/admin/secrets/own.secret", { value: secrets["own.secret"], owner: "provider:lmstudio" });
+const stealX = call("POST", "/admin/providers/lmstudio", { secret: "own.secret", baseUrl: `${stub}/fail-x/v1` });
+await new Promise((resolve) => setTimeout(resolve, 100));
+const stealY = await call("POST", "/admin/providers/lmstudio", { secret: "own.secret", baseUrl: `${stub}/steal-y/v1`, models: ["m1"] });
+const xDone = await stealX;
+if (xDone.status === 200 || stealY.status !== 200) fail(`race: same address: X answered ${xDone.status} and Y ${stealY.status}, not X refused and Y taken`);
+if (records()["own.secret"]?.address !== `http://127.0.0.1:${process.env.STUB_PORT}`) fail(`race: a registration that failed took back the binding a completed one uses: own.secret is bound to ${records()["own.secret"]?.address}`);
+const stealZ = await call("POST", "/admin/providers/lmstudio", { secret: "own.secret", baseUrl: `${alt}/steal-z/v1`, models: ["m1"] });
+if (stealZ.status !== 422) fail(`race: after X's failure, a registration at another address answered ${stealZ.status}, not 422`);
+if (at("steal-z").length) fail("race: the other address got a request after the steal");
+// A hosted provider whose model has its own address set on the gateway host sends to more than one address: setting
+// its key is refused (409), to be changed on the host.
+const modelsFile = `${process.env.PI_CODING_AGENT_DIR}/models.json`;
+const modelsBefore = fs.readFileSync(modelsFile, "utf8");
+const withOwn = JSON.parse(modelsBefore);
+withOwn.providers = { ...(withOwn.providers ?? {}), anthropic: { models: [{ id: "m-own", baseUrl: `${alt}/rm8/v1` }] } };
+fs.writeFileSync(modelsFile, JSON.stringify(withOwn, null, 2));
+const several = await call("POST", "/admin/auth/anthropic", { secret: "provider-anthropic.key" });
+fs.writeFileSync(modelsFile, modelsBefore);
+if (several.status !== 409) fail(`bind: a hosted provider sending to more than one address: setting its key answered ${several.status}, not 409`);
+done("registration and edit to another address (another port included) are refused with the rule and the fix, after a delete and re-add too; a new path on the same address is taken; a key stored again is bound by its next registration; of two registrations at once, the second sends nothing; a registration whose listing fails takes back only a binding no other registration has used");
 JS
 
 # Writers that skip the registration check: models.json and auth.json edited on the host to send bound secrets to
@@ -711,6 +767,9 @@ for (const [id, entry] of Object.entries(phase.providers)) {
 await call("PATCH", "/admin/config/memory", { embeddingProvider: "enterprise-openai:emb" });
 const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 if (at("h-ent").length) fail("bind: enterprise-openai: embedding: the endpoint was asked at another address");
+// The check before sending says why (the outbound guard would refuse it too, in other words).
+const embedLine = doctor.find((check) => check.id === "memory.embedding.live");
+if (!embedLine || !/was entered for http/.test(String(embedLine.detail))) fail(`bind: enterprise-openai: embedding: the doctor's sample request doesn't say the key was entered for another address: ${embedLine ? `${embedLine.severity} ${embedLine.detail}`.slice(0, 300) : "(none)"}`);
 await call("PATCH", "/admin/config/memory", { embeddingProvider: null });
 for (const [id, entry] of Object.entries(phase.providers)) {
   const line = doctor.find((check) => check.id.startsWith(`provider.secretOwner.${id}`) && check.severity === "fail" && /was entered for|isn't bound to an address yet/.test(check.title));
@@ -766,6 +825,53 @@ for (const [id, entry] of Object.entries(phase.providers)) {
   if (!line) fail(`bind: ${label}: doctor: no line names the entry`);
 }
 done("where Pi sends to another address than the provider's baseUrl (a model's own baseUrl, an Azure base URL on another API, a {location} template on another API), the listing, the Test, a chat turn and the doctor refuse it; nothing reaches the other address");
+JS
+
+# The same for where Pi's own settings name the host: an Azure resource name in the env (its host, not the baseUrl),
+# and a Bedrock region in the env other than the standard host's.
+ALT2_PHASE="$(node -e '
+const s = JSON.parse(process.env.SECRETS_JSON);
+process.stdout.write(JSON.stringify({ alt: process.env.ALT, providers: {
+  "local-openai": { baseUrl: `${process.env.STUB_BASE}/rm5-lo/v1`, api: "azure-openai-responses", apiKey: s["local-openai.key"], auth: { key: s["local-openai.key"], env: { AZURE_OPENAI_RESOURCE_NAME: "sso-resource" } }, case: "an Azure resource name in the env", path: "rm5-lo" },
+  "enterprise-bedrock": { baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["enterprise-bedrock.bearerTokenSecret"], AWS_REGION: "eu-west-1" } }, case: "a Bedrock region in the env other than the host", path: "rm6-none" },
+} }));')"
+export ALT2_PHASE
+node --input-type=module <<'JS'
+import fs from "node:fs";
+const dir = process.env.PI_CODING_AGENT_DIR;
+const phase = JSON.parse(process.env.ALT2_PHASE);
+const providers = { "p-ok": { baseUrl: `http://127.0.0.1:${process.env.STUB_PORT}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] } };
+const auth = {};
+for (const [id, entry] of Object.entries(phase.providers)) {
+  providers[id] = { baseUrl: entry.baseUrl, api: entry.api ?? "openai-completions", models: entry.models ?? [{ id: "m1" }], apiKey: entry.apiKey };
+  if (entry.auth) auth[id] = { type: "api_key", ...entry.auth };
+}
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers }, null, 2) + "\n", { mode: 0o600 });
+fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(auth, null, 2) + "\n", { mode: 0o600 });
+JS
+start_gateway
+node --input-type=module <<'JS' || fail "binding: where Pi sends (see above)"
+const { call, turn, at, holdsValue, unescape, fixFor, RULE, fail, done } = await import(process.env.LIB);
+const phase = JSON.parse(process.env.ALT2_PHASE);
+const models = (await call("GET", "/admin/models")).json ?? {};
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+for (const [id, entry] of Object.entries(phase.providers)) {
+  const label = `[${entry.case}] ${id}`;
+  const fix = `Fix: ${fixFor({ kind: "provider", id })}`;
+  const listed = (models.providers ?? []).find((provider) => provider.id === id);
+  if (!listed || listed.availableModelCount !== 0 || listed.configured !== false || !String(listed.refused ?? "").includes(RULE)) fail(`bind: ${label}: the provider is offered as available: ${JSON.stringify(listed)}`);
+  const test = await call("POST", `/admin/providers/${id}/test`, { model: "m1" });
+  if (test.json?.ok !== false) fail(`bind: ${label}: Test: it was not refused: ${test.text.slice(0, 300)}`);
+  else if (!String(test.json.error).includes(RULE) || !String(test.json.error).includes(fix)) fail(`bind: ${label}: Test: the refusal doesn't give the rule and the fix: ${String(test.json.error).slice(0, 400)}`);
+  const answered = unescape((await turn(id, `bind2-${id}`)).text);
+  if (answered.includes("stub reply")) fail(`bind: ${label}: chat turn: it was answered`);
+  if (!answered.includes(RULE) || !answered.includes(fix)) fail(`bind: ${label}: chat turn: the error doesn't give the rule and the fix: ${answered.slice(-300)}`);
+  const bad = at(entry.path).filter((request) => /\/(models|chat\/completions|embeddings)$/.test(request.path) || request.headers.authorization !== undefined || holdsValue(request));
+  if (bad.length) fail(`bind: ${label}: the other address got ${bad.length} request(s)`);
+  const line = doctor.find((check) => check.id.startsWith(`provider.secretOwner.${id}`) && check.severity === "fail" && /was entered for|isn't bound to an address yet/.test(check.title));
+  if (!line) fail(`bind: ${label}: doctor: no line names the entry`);
+}
+done("where Pi's own settings name the host (an Azure resource name, a Bedrock region other than the host's), the listing, the Test, a chat turn and the doctor refuse it; nothing is sent");
 JS
 
 # The request path, the listing, an MCP call and the web search key, in a process of their own.
@@ -839,6 +945,7 @@ if (!web || !web.detail.includes(RULE)) fail(`doctor: no tools.webSearch.secretO
 const probe = doctor.find((check) => check.id === "tools.web.search.live");
 if (!probe || !String(probe.detail).includes(RULE)) fail(`doctor: the web search probe wasn't refused with the rule: ${probe ? `${probe.severity} ${probe.detail}` : "(none)"}`);
 if (discover.status === 200 || at("h-mcp").length) fail(`bind: discover: MCP server docs at another address was asked (${discover.status})`);
+if (!discover.text.includes("can't send it to")) fail(`bind: discover: the refusal doesn't say the token was entered for another address: ${discover.text.slice(0, 300)}`);
 registry.servers = registry.servers.filter((server) => server.id !== "hand" && server.id !== "docs");
 registry.servers.push({ id: "docs", url: `${stub}/mcp-docs/mcp`, secret: "mcp-docs.token", addedAt: now, addedBy: "host", tools: [] });
 fs.writeFileSync(registryPath, JSON.stringify(registry, null, 2));
@@ -990,7 +1097,8 @@ if (at("tg-other").length) fail(`connectors: Telegram on provider-openai.key: th
 if (!unescape(status("telegram")).includes("belongs to provider openai")) fail(`connectors: Telegram's status doesn't say whose secret it named: ${status("telegram").slice(0, 300)}`);
 const synB = at("syn-b");
 if (synB.length) fail(`connectors: Synapse at another address: the stub got ${synB.length} request(s)${synB.some((r) => String(r.headers.authorization ?? "").includes(secrets["synapse.token"])) ? ", with its token" : ""}`);
-if (!unescape(status("synapse")).includes("was entered for")) fail(`connectors: Synapse's status doesn't say its token was entered for another address: ${status("synapse").slice(0, 300)}`);
+// Synapse's own check says so (the outbound guard would refuse the request too, in other words).
+if (!unescape(status("synapse")).includes("so connector synapse can't send it to")) fail(`connectors: Synapse's status doesn't say its token was entered for another address: ${status("synapse").slice(0, 300)}`);
 const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 const line = (id) => doctor.find((check) => check.id === id && check.severity === "fail");
 const tg = line("connector.secretOwner.telegram.tokenFile");
@@ -1048,6 +1156,137 @@ done("Synapse's token entered again with its owner is bound to its address at it
 JS
 stop_gateway
 write_connectors '{"telegram": {"enabled": false}, "synapse": {"enabled": false}}'
+
+# 12e. A secrets folder that can't be listed (searchable only): a path inside it is still that secret, so Telegram on
+#      the hosted key is refused by its own check (not only at the network).
+stop_gateway
+write_connectors '{"telegram": {"tokenFile": "secrets/provider-openai.key", "apiBaseUrl": "@STUB@/tg-unlist"}, "synapse": {"enabled": false}}'
+chmod 0300 "${SECRETS_DIR}"
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: a folder that can't be listed (see above)"
+import fs from "node:fs";
+const { at, fail, done, unescape } = await import(process.env.LIB);
+const status = () => { try { return unescape(fs.readFileSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/connectors/telegram/status.json`, "utf8")); } catch { return ""; } };
+const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+await waitFor(() => status().includes("provider-openai.key"));
+await new Promise((r) => setTimeout(r, 1500));
+if (at("tg-unlist").length) fail(`connectors: Telegram with the folder unlistable: the stub got ${at("tg-unlist").length} request(s)`);
+if (!status().includes("names the stored secret provider-openai.key, which belongs to provider openai")) fail(`connectors: with the folder unlistable, Telegram's own check didn't refuse the hosted key: ${status().slice(0, 300)}`);
+done("with the secrets folder unlistable, a path inside it is still that secret: Telegram doesn't read the hosted key");
+JS
+stop_gateway
+chmod 0700 "${SECRETS_DIR}"
+
+# 12f. Other names of the same file (hard links in the secrets folder): an alias of a file with an owner isn't
+#      adopted when the rule arrives, and a file is used only when every name it has is the reader's. Slack's app
+#      token setting is checked like every other connector file setting.
+ln -f "${SECRETS_DIR}/telegram-bot.token" "${SECRETS_DIR}/tgalias.token" 2>/dev/null || fail "connectors: telegram-bot.token isn't stored, so its alias can't be made"
+ln -f "${SECRETS_DIR}/provider-openai.key" "${SECRETS_DIR}/tgown.token" 2>/dev/null || fail "connectors: provider-openai.key isn't stored, so its alias can't be made"
+node -e '
+const fs = require("fs");
+const file = `${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`;
+const data = JSON.parse(fs.readFileSync(file, "utf8"));
+data.owners["tgown.token"] = { owner: "connector:telegram", storedAt: new Date().toISOString() };
+fs.writeFileSync(file, JSON.stringify(data, null, 2));
+fs.rmSync(`${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/secret-bindings-migrated`, { force: true });'
+write_connectors '{"telegram": {"tokenFile": "secrets/tgown.token", "apiBaseUrl": "@STUB@/tg-alias"}, "synapse": {"enabled": false}, "slack": {"appTokenFile": "secrets/mcp-docs.token", "tokenFile": "secrets/slack-bot.token", "apiBaseUrl": "@STUB@/sl-app"}, "discord": {"tokenFile": "secrets/tgalias.token", "apiBaseUrl": "@STUB@/dc-alias"}}'
+start_gateway
+node --input-type=module <<'JS' || fail "connectors: other names of a file (see above)"
+import fs from "node:fs";
+const { at, call, fail, done, unescape } = await import(process.env.LIB);
+const dataDir = process.env.MINDSTONE_AGENT_DATA_DIR;
+const status = (id) => { try { return unescape(fs.readFileSync(`${dataDir}/connectors/${id}/status.json`, "utf8")); } catch { return ""; } };
+const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) { if (test()) return true; await new Promise((r) => setTimeout(r, 250)); } return false; };
+await waitFor(() => status("telegram").includes("provider-openai.key"));
+await new Promise((r) => setTimeout(r, 1500));
+const records = JSON.parse(fs.readFileSync(`${dataDir}/admin/secret-owners.json`, "utf8")).owners;
+if (records["tgalias.token"]?.adoptedAt || records["tgalias.token"]?.owner) fail(`adoption: an alias of a file with an owner was adopted: ${JSON.stringify(records["tgalias.token"])}`);
+if (at("dc-alias").length) fail(`connectors: Discord on an alias of Telegram's token: the stub got ${at("dc-alias").length} request(s)`);
+if (at("tg-alias").length) fail(`connectors: Telegram on its own name for the hosted key's file: the stub got ${at("tg-alias").length} request(s)`);
+if (!status("telegram").includes("names the stored secret provider-openai.key, which belongs to provider openai")) fail(`connectors: Telegram's own check didn't refuse a file whose other name is the hosted key: ${status("telegram").slice(0, 300)}`);
+const doctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
+if (!doctor.some((check) => check.id === "connector.secretOwner.slack.appTokenFile" && check.severity === "fail")) fail(`doctor: no connector.secretOwner.slack.appTokenFile line for Slack's app token on an MCP server's token: ${doctor.filter((c) => String(c.id).startsWith("connector.")).map((c) => c.id)}`);
+done("an alias of a file with an owner isn't adopted; a file is used only when every name it has is the reader's; Slack's app token setting is checked");
+JS
+stop_gateway
+rm -f "${SECRETS_DIR}/tgalias.token" "${SECRETS_DIR}/tgown.token"
+write_connectors '{"slack": {"enabled": false}, "discord": {"enabled": false}}'
+
+# 13. The outbound guard: every request the gateway sends is checked as it leaves. Where Pi sends somewhere the
+#     settings didn't predict (a test-only hook reroutes it), the guard refuses it and /admin/models then says why;
+#     a sign-in entry holding another owner's secret (Copilot with an enterprise domain, Radius) and a Bedrock proxy
+#     in the provider's env are refused before anything is sent, and the other address (or proxy) gets nothing.
+SINK_PHASE="$(node -e '
+const s = JSON.parse(process.env.SECRETS_JSON);
+const alt = process.env.ALT;
+const stub = `http://127.0.0.1:${process.env.STUB_PORT}`;
+const radiusModel = { id: "m1", name: "m1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8000, maxTokens: 1000 };
+const later = Date.now() + 24 * 3600 * 1000;
+process.stdout.write(JSON.stringify({
+  providers: {
+    "p-ok": { baseUrl: `${stub}/p-ok/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] },
+    "local-openai": { baseUrl: `${stub}/rewrite-alt/lo/v1`, api: "openai-completions", apiKey: s["local-openai.key"], models: [{ id: "m1" }] },
+    "enterprise-bedrock": { baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", models: [{ id: "m1" }] },
+  },
+  auth: {
+    // The key itself (Pi sends the provider key ahead of AWS_BEARER_TOKEN_BEDROCK), so the request carries it.
+    "enterprise-bedrock": { type: "api_key", key: s["enterprise-bedrock.bearerTokenSecret"], env: { HTTPS_PROXY: alt } },
+    "github-copilot": { type: "oauth", access: s["rec.secret"], refresh: "sso-refresh-placeholder-0000", expires: later, enterpriseUrl: "ent.sink-test.invalid" },
+    radius: { type: "oauth", access: s["provider-openai.key"], refresh: "sso-refresh-placeholder-0001", expires: later, gatewayConfig: { baseUrl: `${alt}/rad`, models: [radiusModel] } },
+  },
+}));')"
+export SINK_PHASE
+node --input-type=module <<'JS'
+import fs from "node:fs";
+const dir = process.env.PI_CODING_AGENT_DIR;
+const phase = JSON.parse(process.env.SINK_PHASE);
+fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers: phase.providers }, null, 2) + "\n", { mode: 0o600 });
+fs.writeFileSync(`${dir}/auth.json`, JSON.stringify(phase.auth, null, 2) + "\n", { mode: 0o600 });
+JS
+start_gateway
+node --input-type=module <<'JS' || fail "the outbound guard (see above)"
+import fs from "node:fs";
+const { call, stubLines, unescape, RULE, fail, done } = await import(process.env.LIB);
+const sent = (part) => stubLines().filter((request) => request.path.includes(part));
+const listed = async (id) => ((await call("GET", "/admin/models")).json?.providers ?? []).find((provider) => provider.id === id);
+const ask = (id, model, conversation) => call("POST", "/v1/chat/completions", { model: `${id}/${model}`, messages: [{ role: "user", content: "hello" }] }, { authorization: `Bearer ${process.env.SMOKE_GW_TOKEN}`, "content-type": "application/json", "x-mindstone-conversation-id": conversation });
+const SINK = "the gateway refused to send the stored secret";
+
+// Where Pi sends somewhere unpredicted: listed as available (the prediction agrees with the settings), refused by the
+// guard at the turn, nothing at either name of the stub, and listed as refused afterwards with the guard's reason.
+const before = await listed("local-openai");
+if (!before || before.availableModelCount === 0 || before.refused) fail(`sink: [Pi sends elsewhere] local-openai: it was not listed as available before the turn: ${JSON.stringify(before)}`);
+const answer = unescape((await ask("local-openai", "m1", "sink-rewrite")).text);
+// The turn fails (Pi's client reports a refused request as a connection error); the reason is in the gateway's log
+// and, below, in /admin/models.
+if (answer.includes("stub reply") || !/"error"/.test(answer)) fail(`sink: [Pi sends elsewhere] local-openai: the turn didn't fail: ${answer.slice(-300)}`);
+if (sent("/rewrite-alt/").length) fail(`sink: [Pi sends elsewhere] local-openai: the other address got ${sent("/rewrite-alt/").length} request(s)`);
+const after = await listed("local-openai");
+if (!after || after.availableModelCount !== 0 || !String(after.refused ?? "").includes(SINK)) fail(`sink: [Pi sends elsewhere] local-openai: /admin/models doesn't show the guard's refusal after the turn: ${JSON.stringify(after)}`);
+const log = fs.readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`, "utf8");
+if (!/outbound request refused \(fetch\): the stored secret local-openai\.key to http:\/\/localhost:/.test(log)) fail("sink: [Pi sends elsewhere] the gateway log doesn't name the refused secret and address");
+
+// Sign-in entries holding another owner's secret, and a Bedrock proxy: refused before anything is sent.
+for (const [id, model, secret, where, label] of [
+  ["github-copilot", "gemini-3.5-flash", "rec.secret", "sink-test.invalid", "a Copilot sign-in with an enterprise domain"],
+  ["radius", "m1", "provider-openai.key", "/rad/", "a Radius sign-in"],
+  ["enterprise-bedrock", "m1", "enterprise-bedrock.bearerTokenSecret", "bedrock-runtime", "a Bedrock proxy in the provider's env"],
+]) {
+  const entry = await listed(id);
+  if (!entry || entry.availableModelCount !== 0 || !String(entry.refused ?? "").includes(RULE)) fail(`sink: [${label}] ${id}: the provider is offered as available: ${JSON.stringify(entry)?.slice(0, 300)}`);
+  // The Test serves registered providers only (a sign-in provider has none): Bedrock's is checked.
+  if (id === "enterprise-bedrock") {
+    const test = await call("POST", `/admin/providers/${id}/test`, { model });
+    if (test.json?.ok !== false || !String(test.json.error).includes(RULE) || !String(test.json.error).includes(secret)) fail(`sink: [${label}] ${id}: Test: it was not refused with the rule and ${secret}: ${test.text.slice(0, 300)}`);
+  }
+  if (!String(entry?.refused ?? "").includes(secret)) fail(`sink: [${label}] ${id}: /admin/models doesn't name ${secret}: ${String(entry?.refused).slice(0, 300)}`);
+  const turned = unescape((await ask(id, model, `sink-${id}`)).text);
+  if (turned.includes("stub reply") || !turned.includes(RULE)) fail(`sink: [${label}] ${id}: the turn was not refused with the rule: ${turned.slice(-300)}`);
+  if (sent(where).length) fail(`sink: [${label}] ${id}: the other address got ${sent(where).length} request(s)`);
+}
+done("the outbound guard: where Pi sends somewhere unpredicted the turn is refused at the network, nothing reaches the other address, and /admin/models then says why; a Copilot sign-in with an enterprise domain, a Radius sign-in (each holding another owner's secret) and a Bedrock proxy in the provider's env are refused before anything is sent");
+JS
+stop_gateway
 
 # 9. No stored value in any output the smoke can see: every answer the checks got, the gateway log, the audit log
 #    and the doctor's answer (fetched once more here, with every refused entry in place).
