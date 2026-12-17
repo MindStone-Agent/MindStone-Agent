@@ -10,6 +10,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-admin-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Teams admin mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -34,9 +35,9 @@ run_smoke() {
   grep -q "^Teams client secret references smoke test passed.$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
@@ -57,6 +58,9 @@ a loopback stand-in without the stub flag (#415 review)|packages/mindstone-gatew
 Test reads a gateway credential or another connector's token (#415 review)|packages/mindstone-gateway/src/index.ts|    if (credentialProblem) {|    if (credentialProblem && false) {
 the connector starts on a gateway credential (#415 review)|packages/mindstone-gateway/src/index.ts|    if (problem) throw new ConnectorConfigError(`credential refused|    if (problem && false) throw new ConnectorConfigError(`credential refused
 an app id from a ref not checked as a GUID (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  if (!GUID.test(appId)) throw new ConnectorConfigError("Teams app id must|  if (false) throw new ConnectorConfigError("Teams app id must
+an app id from a file ref not checked as a GUID (#620 review)|packages/mindstone-gateway/src/connectors/teams.ts|  if (!GUID.test(appId)) throw new ConnectorConfigError("Teams app id must|  if (!GUID.test(appId) && !ctx.channelConfig.appIdFile) throw new ConnectorConfigError("Teams app id must
+a GUID with text after it accepted (#620 review)|packages/mindstone-gateway/src/connectors/teams.ts|const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;|const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+tenantIdFile not host-only from the admin API (#620 review)|packages/mindstone-gateway/src/connectors/teams.ts|"appIdFile", "tenantIdEnv", "tenantIdFile"]|"appIdFile", "tenantIdEnv"]
 the app id used as saved, not in lower case (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|"appIdFile", "app id").toLowerCase();|"appIdFile", "app id");
 Test answers from the cached token (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|      botTokens.delete(botTokenKey(settings));\n      await requestBotToken(ctx, settings, undefined);|      await botToken(ctx, settings);
 Test not rate-limited (#415 review)|packages/mindstone-gateway/src/index.ts|    if (teamsTestTimes.length >= TEAMS_TEST_LIMIT) {|    if (teamsTestTimes.length >= 9999) {
@@ -90,7 +94,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -114,6 +119,7 @@ PY
     echo "killed: ${name} [$(grep -oE '^FAIL [UGR][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish teams-admin "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi

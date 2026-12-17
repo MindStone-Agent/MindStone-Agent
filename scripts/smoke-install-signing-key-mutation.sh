@@ -55,6 +55,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
@@ -62,8 +63,8 @@ DOCTOR_JS="packages/mindstone-core/dist/doctor/doctor.js"
 cp -p "${DOCTOR}" "${T}/doctor.ts.orig"
 DOCTOR_SUM="$(shasum -a 256 "${DOCTOR}" | cut -d' ' -f1)"
 build_core() { npx tsc -b packages/mindstone-core >/dev/null; }
-build_core
-CLEAN_JS_SUM="$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)"
+anchors_only || build_core
+anchors_only || CLEAN_JS_SUM="$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)"
 completed=""
 cleanup() {
   local status=$?
@@ -75,18 +76,18 @@ cleanup() {
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
   exit "${status}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${T}"' EXIT; else trap cleanup EXIT; fi
 # MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
-if [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
+if ! anchors_only && [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 rc=0
-base_out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || rc=$?
-if [[ "${rc}" != 0 || "${base_out}" != *"Install signing key smoke passed."* ]]; then
+anchors_only || base_out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || rc=$?
+if ! anchors_only && [[ "${rc}" != 0 || "${base_out}" != *"Install signing key smoke passed."* ]]; then
   printf '%s\n' "${base_out}" | tail -n 8 >&2
   echo "REFUSED: the smoke does not pass whole on the real files (exit ${rc}), so a killed mutant would prove nothing." >&2
   exit 1
 fi
-echo "base: the smoke passes whole on the real files"
+anchors_only || echo "base: the smoke passes whole on the real files"
 
 cat >"${T}/mutate.py" <<'PY'
 import sys
@@ -154,6 +155,14 @@ doctor_mutant() { # doctor_mutant ID TAG OLD NEW: written into the source, built
   build_core
   judge "${id}" "${tag}" "${out}" "${mrc}"
 }
+if anchors_only; then
+  # Each kind's OLD NEW pairs, in order, on the file its real run copies from (the doctor's real run copies doctor.ts too).
+  anchors_pairs() { local file="$1" id="$2"; shift 3; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
+  installer_mutant() { anchors_pairs install-stack.sh "$@"; }
+  entrypoint_mutant() { anchors_pairs scripts/docker-gateway-entrypoint.sh "$@"; }
+  readme_mutant() { anchors_pairs README.md "$@"; }
+  doctor_mutant() { anchors_pairs "${DOCTOR}" "$@"; }
+fi
 
 installer_mutant K1 rerun '    if [[ -z "$(env_get "$1" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]; then
       seed=' '    if true; then
@@ -314,6 +323,7 @@ readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gate
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 
+if anchors_only; then anchors_finish install-signing-key "exactly once"; fi
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=68
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi

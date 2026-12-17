@@ -2,14 +2,17 @@
 # Mutation check for the memory embedding address and failure text (#411): each rule is broken in a copy of
 # the core sources, and scripts/smoke-memory-embed-address.sh must fail on the check named for it. A mutant
 # that leaves the smoke green, or fails it only some other way (a crash, another check), fails this check.
-# The working tree is never changed: the copy is core's package.json and src in a temporary folder (core
-# imports only Node's own modules, so the copy needs no node_modules). No gateway, no model.
+# The working tree is never changed: the copy is core's package.json and src in a temporary folder. Core has
+# dependencies (micromark since #421), so the copy resolves them as core does in the repo: core's own
+# node_modules if it has one, then the workspace root's, both linked, never copied (#575). A copy that can't load
+# fails the unmutated run, and this check fails with it. No gateway, no model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-embed-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Memory embedding address mutation check (#411) =="
 FILE="packages/mindstone-core/src/memory/embedding.ts"
 copy() {
@@ -17,13 +20,16 @@ copy() {
   mkdir -p "${WORK}/core"
   cp packages/mindstone-core/package.json "${WORK}/core/"
   cp -R packages/mindstone-core/src "${WORK}/core/src"
+  # Node looks up from the importing file: ${WORK}/core/node_modules, then ${WORK}/node_modules, as in the repo.
+  if [[ -d packages/mindstone-core/node_modules ]]; then ln -s "${PROJECT_ROOT}/packages/mindstone-core/node_modules" "${WORK}/core/node_modules"; fi
+  [[ -e "${WORK}/node_modules" ]] || ln -s "${PROJECT_ROOT}/node_modules" "${WORK}/node_modules"
 }
 run_smoke() { MEMORY_EMBED_CORE="${WORK}/core/src/index.ts" ./scripts/smoke-memory-embed-address.sh >"${WORK}/smoke.log" 2>&1; }
 
 copy
-run_smoke || { echo "the unmutated copy fails the smoke:"; tail -20 "${WORK}/smoke.log"; exit 1; }
-grep -q '^Memory embedding address smoke test passed.$' "${WORK}/smoke.log" || { echo "the unmutated copy didn't report a pass"; exit 1; }
-echo "unmutated copy: smoke passes"
+anchors_only || run_smoke || { echo "the unmutated copy fails the smoke:"; tail -20 "${WORK}/smoke.log"; exit 1; }
+anchors_only || grep -q '^Memory embedding address smoke test passed.$' "${WORK}/smoke.log" || { echo "the unmutated copy didn't report a pass"; exit 1; }
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name @@ text to find in embedding.ts (exactly once; \n is a line break) @@ replacement @@ a check that must fail (the start of its name)
 MUTANTS=""
@@ -83,8 +89,9 @@ while IFS= read -r line; do
     const count = text.split(find).length - 1;
     if (count !== 1) { console.error(`found ${count} times`); process.exit(1); }
     fs.writeFileSync(process.env.TARGET, text.replace(find, () => replace));'; then
-    echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
+    anchors_only && anchors_stale "${name}" "anchor not found once"; echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
   fi
+  if anchors_only; then anchors_ok; continue; fi
   if run_smoke; then
     echo "SURVIVED: ${name}"; survivors+=("${name}")
   elif grep -qF "FAIL ${expected}" "${WORK}/smoke.log"; then
@@ -94,6 +101,7 @@ while IFS= read -r line; do
     survivors+=("${name} (not killed by its check)")
   fi
 done <<< "${MUTANTS}"
+if anchors_only; then anchors_finish memory-embed-address "exactly once"; fi
 
 if (( ${#survivors[@]} )); then
   echo "Memory embedding address mutation check failed: ${#survivors[@]} of ${total}: ${survivors[*]}"
