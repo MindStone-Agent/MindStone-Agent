@@ -56,7 +56,9 @@ const XV = 'egress-x~!\'()* +/=%"\\ü-4410';
 // A short value (8 characters, its base64 holding a "+"): too short for the forms matched inside a longer base64 text at any alignment, so only
 // the whole-value base64 forms and the Basic token's own decoding find it.
 const SHORT = "egr~~~s8";
-const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD, XV, "egress-moved-kept-4412", "egress-rot-kept-4413", SHORT];
+// The Gmail legs' second value: its base64 differs from its base64url at every alignment (a "+" in each).
+const GM = "egress-gm~~~~~~??>>-4414";
+const VALUES = [ALPHA, BETA, GAMMA, DELTA, STRAY, HOSTED, DISCORD, XV, "egress-moved-kept-4412", "egress-rot-kept-4413", SHORT, GM];
 const A = `http://127.0.0.1:${ports.httpA}`;
 const B = `http://127.0.0.1:${ports.httpB}`;
 const SA = `https://127.0.0.1:${ports.httpsA}`;
@@ -76,6 +78,7 @@ const stored = {
   "discord-bot.token": [DISCORD, "connector:discord", undefined],
   "provider-x.key": [XV, "provider:x", A],
   "provider-short.key": [SHORT, "provider:short", A],
+  "provider-gm.key": [GM, "provider:gm", A],
 };
 const owners = {};
 for (const [name, [value, owner, address]] of Object.entries(stored)) {
@@ -367,6 +370,13 @@ const mime = (pad) => ["To: someone@example.test", `Subject: Re: hello${"x".repe
 for (const pad of [0, 1, 2]) {
   await pair(`encoders: Gmail reply, base64url of the message (alignment ${pad})`, XV, "provider-x.key", (base) => fetchText(`${base}/e-gmail-${pad}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw: Buffer.from(mime(pad)).toString("base64url"), threadId: "t1" }) }), undefined, { rawBytes: true });
   await pair(`encoders: base64 of a message (alignment ${pad})`, XV, "provider-x.key", (base) => fetchText(`${base}/e-b64msg-${pad}`, { method: "POST", body: Buffer.from(mime(pad)).toString("base64") }), undefined, { rawBytes: true });
+}
+// The value between other text: the bytes before and after it are brackets, whose low and high bits aren't a space's
+// or a line break's, so only the characters the value alone determines can match, at each alignment, in base64url and base64.
+const mimeMid = (pad) => ["To: someone@example.test", `Subject: Re: hello${"x".repeat(pad)}`, 'Content-Type: text/plain; charset="UTF-8"', "MIME-Version: 1.0", "", `Here it is: [${GM}] and the rest of the reply.`].join("\r\n");
+for (const pad of [0, 1, 2]) {
+  await pair(`encoders: Gmail reply, the value mid-text (alignment ${pad})`, GM, "provider-gm.key", (base) => fetchText(`${base}/e-gmail-mid-${pad}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw: Buffer.from(mimeMid(pad)).toString("base64url"), threadId: "t1" }) }), undefined, { rawBytes: true });
+  await pair(`encoders: base64 of a message, the value mid-text (alignment ${pad})`, GM, "provider-gm.key", (base) => fetchText(`${base}/e-b64msg-mid-${pad}`, { method: "POST", body: Buffer.from(mimeMid(pad)).toString("base64") }), undefined, { rawBytes: true });
 }
 // The AWS SDK's query protocol (its STS calls): encodeURIComponent with ! ' ( ) * also encoded.
 const awsQuery = (text) => encodeURIComponent(text).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);

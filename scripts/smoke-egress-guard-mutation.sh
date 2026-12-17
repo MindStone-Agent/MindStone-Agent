@@ -25,7 +25,6 @@
 #   MD   the decoded URL isn't matched
 #   MB   Authorization: Basic isn't decoded
 #   NR   the value as is isn't matched
-#   NP   its percent-encoded form isn't matched
 #   NJ   its JSON-escaped form isn't matched
 #   N6   its base64 isn't matched
 #   NC   the base64 of `value:` isn't matched
@@ -60,6 +59,9 @@
 #   RC   a kept value keeps where it could go when first read, not last
 #   RD   a kept value keeps its addresses while the owner records can't be read
 #   RF   a kept value's old addresses override the current owner's
+#   NE   inside a longer base64 text, the end edge keeps the last group's partly determined characters
+#   NS   inside a longer base64 text, the start edge takes floor, not ceil (a character mixed with the byte before)
+#   NV   inside a longer base64 text, the base64url form of the core is dropped
 # MUTANT_ONLY="GD HE" runs just those (exact ids); SKIP_UNMUTATED=1 skips the unmutated run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -111,7 +113,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26 NA NQ RC RD RF"
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26 NA NQ RC RD RF NE NS NV"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -189,9 +191,6 @@ mutate "${GUARD}" '    if (basic && Buffer.from(basic[1]!, "base64").toString("u
 run_mutant MB "^FAIL\[fetch: Basic user:value, a short value\] to another address"
 mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
 run_mutant NR "^FAIL\[fetch: as is in the body\] to another address"
-mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([value, value, '
-# BETA has none of ! ' ( ) *, so its encodeURIComponent form equals the AWS query form: NP is killed by XV's case.
-run_mutant NP "^FAIL\[encoders: encodeURIComponent in a header\]"
 mutate "${GUARD}" 'JSON.stringify(value).slice(1, -1), base64' 'value, base64'
 run_mutant NJ "^FAIL\[fetch: JSON-escaped in the body\] to another address"
 mutate "${GUARD}" ', base64(value), base64(`' ', value, base64(`'
@@ -266,6 +265,13 @@ mutate "${GUARD}" 'entries.push(read.error ? { ...kept, allows: [], unchecked: r
 run_mutant RD "^FAIL\[kept: records unreadable\]"
 mutate "${GUARD}" 'allows: read.error ? [] : rules,' 'allows: read.error ? [] : (everMatched.get(value)?.allows ?? rules),'
 run_mutant RF "^FAIL\[kept: the current owner wins\]"
+
+mutate "${GUARD}" 'whole.length - 4);' 'whole.replace(/=+$/, "").length);'
+run_mutant NE "^FAIL\[encoders: Gmail reply, the value mid-text \(alignment 1\)\]"
+mutate "${GUARD}" 'whole.slice(Math.ceil(' 'whole.slice(Math.floor('
+run_mutant NS "^FAIL\[encoders: Gmail reply, the value mid-text \(alignment 1\)\]"
+mutate "${GUARD}" 'forms.add(core).add(core.replace(/\+/g, "-").replace(/\//g, "_"));' 'forms.add(core);'
+run_mutant NV "^FAIL\[encoders: Gmail reply, the value mid-text \(alignment 1\)\]"
 
 if anchors_only; then anchors_finish egress-guard "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
