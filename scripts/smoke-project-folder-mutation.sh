@@ -385,7 +385,9 @@ installer_mutant I68 "(P6) fs-zfs: refused" $'    *) printf "this folder is on %
 installer_mutant I69 "(P6) fs-UNREADABLE: refused" $'    "") printf "this folder\'s file system' $'    "") return 0; printf "this folder\'s file system'
 installer_mutant I70 "(P6) fs-nfs: refused" '    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs)' '    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs) return 0 ;;
     __never)'
-installer_mutant I71 "(P1) the install goes ahead" '  [[ -n "${mp}" ]] || return 0' '  return 0'
+# fs_type's mount-table reading never gives a type. P6m drives that reading with findmnt stubbed out, on every host; a
+# real install reaches it only where there's no findmnt (macOS), so P1 sees the mutant there and not on Linux.
+installer_mutant I71 "(P6m) a mount whose path starts with this one's" '  [[ -n "${mp}" ]] || return 0' '  return 0'
 installer_mutant I72 "(P6) fs-linux-exfat: refused" '  if [[ "$(uname -s)" == "Darwin" ]]; then use="use a folder on an APFS volume"; else' '  if true; then use="use a folder on an APFS volume"; else'
 installer_mutant I73 "(P6) sub-real: refused" '  rc=0; submodules "${dir}" || rc=$?' '  rc=1'
 installer_mutant I74 "(P6) sub-gitmodules: refused" '  if [[ -f "${dir}/.gitmodules" ]] && grep' '  if false && [[ -f "${dir}/.gitmodules" ]] && grep'
