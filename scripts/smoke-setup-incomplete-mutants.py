@@ -94,6 +94,16 @@ def locate_rpc():
 
 MUTANTS["rpc-not-implemented-code"] = locate_rpc()
 
+# MUTATION_ANCHORS_ONLY=1 (#610): how many times a mutant's OLD is within 3000 characters after its ANCHOR, where that
+# isn't 1 (the apply changes the first). Anchors-only mode wants exactly this count.
+# The two connector-audience mutants: the provider quota answer (#582) added a second, identical audience line
+# (quotaAudience) within the window; the apply changes the first, which is the setup line's (setupAudience).
+ANCHORS_WINDOW_COUNTS = {
+    "doctor-invalid-mode-no-fix": 2,
+    "connector-channel-gets-admin-text": 2,
+    "connector-email-owner-gets-user-text": 2,
+}
+
 
 def restore(originals):
     for rel in FILES:
@@ -111,18 +121,45 @@ def main():
     elif cmd == "apply":
         name, originals = sys.argv[2], sys.argv[3]
         rel, anchor, old, new, _, _ = MUTANTS[name]
-        restore(originals)
+        # MUTATION_ANCHORS_ONLY=1 (#610): find the text in the build as below, but restore, write and parse-check nothing.
+        anchors_only = os.environ.get("MUTATION_ANCHORS_ONLY", "0") == "1"
+
+        # Exit 3: a stale anchor, which the suite reports as STALE ANCHOR. Any other exit is a crash, which the suite
+        # reports as a helper crash.
+        def stale(msg):
+            print(msg, file=sys.stderr)
+            sys.exit(3)
+
+        def stop(msg):  # a stale anchor in anchors-only mode, an error in a real run
+            if anchors_only:
+                stale(msg)
+            sys.exit(msg)
+
+        if not anchors_only: restore(originals)
         path = os.path.join(ROOT, rel)
         text = open(path).read()
+        if anchors_only:
+            # Exact counts, so a new copy of either text that would move what the real apply changes is stale: ANCHOR
+            # exactly once in the file, and OLD exactly once (or its recorded count) where the apply below looks for it,
+            # from ANCHOR to 3000 characters after it.
+            anchors = text.count(anchor)
+            if anchors != 1:
+                stale(f"mutant {name}: its anchor is in the build {anchors} times, wanted exactly 1: {anchor!r}")
+            start = text.find(anchor)
+            olds, wanted = text[start:start + 3000 + len(old)].count(old), ANCHORS_WINDOW_COUNTS.get(name, 1)
+            if olds != wanted:
+                stale(f"mutant {name}: its text is in the build {olds} times within 3000 characters after the anchor, wanted exactly {wanted}: {old!r}")
         at = text.find(anchor)
         if at < 0:
-            sys.exit(f"mutant {name}: its anchor is not in the build: {anchor!r}")
+            stop(f"mutant {name}: its anchor is not in the build: {anchor!r}")
         at_old = text.find(old, at)
         if at_old < 0 or (len(old) > 0 and at_old - at > 3000):
-            sys.exit(f"mutant {name}: its text is not in the build near the anchor: {old!r}")
+            stop(f"mutant {name}: its text is not in the build near the anchor: {old!r}")
         mutated = text[:at_old] + new + text[at_old + len(old):]
         if mutated == text:
-            sys.exit(f"mutant {name}: the change is a no-op")
+            stop(f"mutant {name}: the change is a no-op")
+        if anchors_only:
+            return
         open(path, "w").write(mutated)
         # Parse-sweep: a mutant that no longer parses dies by crash, which is not a kill.
         check = subprocess.run(["node", "--check", path], capture_output=True, text=True)

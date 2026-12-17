@@ -32,6 +32,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-local-keys-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -46,6 +47,7 @@ PI_COMPOSER="vendor/pi/packages/coding-agent/dist/core/provider-composer.js"
 PI_AUTH="vendor/pi/packages/coding-agent/dist/core/auth-storage.js"
 FILES=("${GATEWAY_INDEX}" "${GATEWAY_POLICY}" "${CORE_PROBE}" "${DOCTOR}" "${WIZARD}" "${CORE_KEY_SOURCES}" "${SMOKE}" "${PI_COMPOSER}" "${PI_AUTH}")
 
+if anchors_only; then anchors_need_built local-provider-keys "${PI_COMPOSER}" "${PI_AUTH}"; fi
 if [[ ! -f "${PI_COMPOSER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -63,7 +65,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -79,9 +81,9 @@ PY
 }
 
 echo "== Local provider keys mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-if [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   echo "-- unmutated: the smoke passes"
   SKIP_BUILD=1 ./scripts/smoke-local-provider-keys.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
@@ -121,6 +123,7 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${GATEWAY_INDEX}" "  const keyEnvNames = providerKeyEnvNames(providerId);" "  const keyEnvNames = providerId === \"ollama-cloud\" ? providerKeyEnvNames(providerId) : undefined;"
 run_mutant L1 "registration: env 1 \(ANTHROPIC_API_KEY\) was not refused with 400"
@@ -182,5 +185,6 @@ run_mutant R4 "FAIL \[a mixed template\] ollama-cloud: doctor: no line names the
 mutate "${CORE_PROBE}" "  if (allowed && !allowed.includes(key.env)) return" "  if (allowed && !allowed.includes(key.env.toUpperCase())) return"
 run_mutant R7 "FAIL probe: ollama-cloud ollama_api_key: the listing sent"
 
+if anchors_only; then anchors_finish local-provider-keys "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
 echo "== Local provider keys mutation check passed: ${killed} of ${TOTAL} mutants killed =="

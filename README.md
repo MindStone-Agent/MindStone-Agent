@@ -1278,6 +1278,30 @@ Build MindStone packages:
 npm run build:mindstone
 ```
 
+### Before merge
+
+Run this before every merge:
+
+```bash
+npm ci && npm run build:pi && npm run build:mindstone && CI=1 npm run check:mutation-anchors
+```
+
+`check:mutation-anchors` (#610) runs every `scripts/smoke-*-mutation.sh` with `MUTATION_ANCHORS_ONLY=1`: each suite builds
+nothing and runs no smoke, applies each mutant's edits to a scratch copy through its own parsing, and names every
+mutant whose text it can no longer find by its own rule. Every rule wants an exact count, so a new copy of an anchor
+elsewhere in the file fails too (the suite's own run might still pass, on a different line). For setup-incomplete that
+is its ANCHOR anywhere in the file, and its OLD in the window after it. It takes about a minute and a half. A change
+that moves code a mutant anchors on fails here, in its own PR, rather than in a later PR's mutation run. Fix the anchor
+in the same PR, so the mutant still removes the same rule. Some suites anchor on built output, so the build comes
+first: without one, those suites say they skipped, and with `CI=1` they fail instead.
+`npm run smoke:mutation-anchors-check` shows the check fails on a stale anchor, on a duplicated one, on a file variable
+it can't resolve, on a suite without the mode, on a missing build, on a timeout, on a helper crash (the shared helper's
+and setup-incomplete's), on an anchor whose matches overlap or an Nth past its recorded total, and on a suite that
+changes the working tree (a tracked file, an untracked file, or a built file in any `dist` folder, which git ignores).
+It also shows a failing suite's temp folder is removed. A new mutation suite sources `scripts/lib/mutation-anchors.sh` and
+supports the mode, or the check fails it without running it. Not covered: a mutation harness whose name doesn't match
+`scripts/smoke-*-mutation.sh` is not found, so it isn't checked unless it is named on the command line.
+
 Common smoke tests:
 
 ```bash
