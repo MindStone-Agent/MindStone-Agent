@@ -366,13 +366,25 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     return registry.getAll().filter((model) => model.provider === provider).map(toModelInfo);
   }
 
-  async #resolvePiModel(requestModelId?: string): Promise<PiModel> {
+  /** The model an id names in Pi's registry, without any fallback: undefined when the registry doesn't have it. */
+  async #explicitPiModel(requestModelId?: string): Promise<PiModel | undefined> {
     const { registry } = await this.#load();
     const settings = readPiSettings(this.#agentDir);
     const parsed = splitProviderModel(requestModelId ?? this.#defaultModel ?? settings.defaultModel);
     const provider = parsed.provider ?? this.#defaultProvider ?? settings.defaultProvider;
     const modelId = parsed.modelId ?? this.#defaultModel ?? settings.defaultModel;
-    const explicit = provider && modelId ? registry.find(provider, modelId) : undefined;
+    return provider && modelId ? registry.find(provider, modelId) : undefined;
+  }
+
+  /** Whether a turn naming this id runs on exactly that model (#638): the lookup a turn makes before any fallback. */
+  async knowsModel(modelId: string): Promise<boolean> {
+    return Boolean(await this.#explicitPiModel(modelId));
+  }
+
+  async #resolvePiModel(requestModelId?: string): Promise<PiModel> {
+    const { registry } = await this.#load();
+    const settings = readPiSettings(this.#agentDir);
+    const explicit = await this.#explicitPiModel(requestModelId);
     if (explicit) return explicit;
     // As in the session executor: the configured default before "first available", logged (#126 J11).
     if (requestModelId !== undefined && (this.#defaultModel ?? settings.defaultModel) && requestModelId !== (this.#defaultModel ?? settings.defaultModel)) {

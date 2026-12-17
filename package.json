@@ -162,6 +162,8 @@
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
     "smoke:model-allowlist": "./scripts/smoke-model-allowlist.sh",
     "smoke:model-allowlist-mutation": "./scripts/smoke-model-allowlist-mutation.sh",
+    "smoke:unknown-model": "./scripts/smoke-unknown-model.sh",
+    "smoke:unknown-model-mutation": "./scripts/smoke-unknown-model-mutation.sh",
     "smoke:agents-read-api": "./scripts/smoke-agents-read-api.sh",
     "smoke:agents-read-api-mutation": "./scripts/smoke-agents-read-api-mutation.sh",
     "smoke:stack-mcp-urls": "./scripts/smoke-stack-mcp-urls.sh",
