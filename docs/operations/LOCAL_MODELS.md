@@ -132,8 +132,8 @@ The web search key is bound to Brave Search (`https://api.search.brave.com:443`)
   anything.
 
 **At the network.** The gateway refuses to send a stored secret, as is or in the encodings its own clients produce (listed here), anywhere except the address it was entered for.
-The checks above predict where a provider sends; the outbound guard checks every request the gateway's process
-sends as it leaves, wherever its client took the address from: `fetch` and its redirects, a WebSocket's handshake
+The checks above predict where a provider sends; the outbound guard checks every request the gateway's HTTP
+clients send as it leaves, wherever its client took the address from: `fetch` and its redirects, a WebSocket's handshake
 and messages, `http`/`https` requests (with the proxy an agent names, and a request through a forward proxy), and
 `http2`. A request whose URL, headers (an `Authorization: Basic` token decoded) or body (up to 64 MiB) holds a
 stored value, as is, percent-encoded (`encodeURIComponent`), form-encoded (as `URLSearchParams` writes it, and as the
@@ -141,7 +141,7 @@ AWS SDK's query protocol writes it), JSON-escaped or base64 (alone, as `value:`,
 or base64url text, as the Gmail reply's whole message is sent); the URL is
 also matched decoded (those are the encodings the gateway's and Pi's own clients use): such a request goes only to that
 secret's address (a hosted key: Pi's built-in addresses for its provider; a connector's token: its pinned service);
-through a proxy, the proxy must be that address too. Anything else is refused before it connects, and the gateway
+through a proxy, the proxy must be that address too. Anything else is refused before any of it is sent, and the gateway
 logs the secret's name and the address, never the value. A request it can't check (a larger body, a body of a kind
 it can't read, an address that doesn't parse) is refused. A provider refused there
 lists as unavailable in `/admin/models`, with the reason, until the stored secrets or their records change.
@@ -152,8 +152,9 @@ values is that file's (refused at the Test, in a chat turn and in `/admin/models
 and a connector, MCP server or web search key that reads the file can't read it. Every other
 provider, connector and tool keeps sending, and the guard keeps matching every value it can read. A value the
 gateway read before stays matched by the outbound guard for the life of the process, in memory only, whatever its
-file is called since (renamed, re-linked or removed), with where it could go when it was last read. Restart the
-gateway after deleting a secret to release its old address. A
+file is called since (renamed, re-linked or removed), with where it could go when it was last read. A deleted
+secret's value stays limited to the address it was last bound to until the gateway restarts: restart the gateway
+after deleting a secret. A
 secrets folder that can't be listed works the same way: the values read before (and each secret the owner records
 name, where the folder can still be searched) stay matched, and nothing else is held back. The doctor fails each
 by name: `secrets.unreadable.<name>` for a secret (with its owner) and `secrets.folder` for the folder. A stored
