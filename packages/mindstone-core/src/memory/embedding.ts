@@ -564,7 +564,7 @@ export async function probeMemoryEmbeddingProvider(
 
 /**
  * Why an enterprise endpoint's key, headers or stored env values aren't sent for embedding, or undefined: one is a
- * copy of a stored secret the endpoint doesn't own, or the stored secrets can't be read (the stored secret ownership
+ * copy of a stored secret the endpoint doesn't own, or a stored secret it owns can't be read (the stored secret ownership
  * rule, the same check the gateway makes before a chat call). Names secrets, never values.
  */
 export function enterpriseEmbeddingOwnerRefusal(agentDir: string, dataDir: string, providerId: string): string | undefined {
@@ -573,6 +573,6 @@ export function enterpriseEmbeddingOwnerRefusal(agentDir: string, dataDir: strin
   const copy = found.entries[0];
   if (copy) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(copy)), user, copy.copy);
   const unchecked = found.unchecked[0];
-  if (unchecked && found.storeError) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(unchecked)), user, { error: found.storeError });
+  if (unchecked) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(unchecked)), user, { error: unchecked.error });
   return undefined;
 }

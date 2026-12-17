@@ -473,7 +473,8 @@ export function bindStoredSecretsAtUpgrade(options: {
     bound.push({ name, address: normalizeSecretAddress(address) });
   };
   const index = storedSecretValueIndex(options.dataDir, options.skip ?? []);
-  if (index.error) return bound;
+  // Runs once, so only over a store it can read whole: tried again at the next start until then.
+  if (index.folderUnreadable || index.unreadable.length) return bound;
   for (const { text, dir, providerId } of literalProviderValues(options.agentDirs).values) {
     const user: SecretOwner = { kind: "provider", id: providerId };
     const holders = new Set<string>();
@@ -712,34 +713,97 @@ const NOT_A_COPY = new Set<string>([
 /** The largest file read as a stored secret here (a service account key is a few KiB). */
 const MAX_SECRET_BYTES = 256 * 1024;
 
-type ValueIndex = { names: Map<string, string[]>; error?: string };
+/**
+ * The stored secrets as matched by value. `names`: each value (and a service account key's sanitized copy) mapped to
+ * the names that hold it. `unreadable`: secrets whose file is listed but can't be read now. `folderUnreadable`: the
+ * secrets folder can't be listed. Either way the values this process read before stay in `names` (see below).
+ */
+export type ValueIndex = { names: Map<string, string[]>; unreadable: string[]; folderUnreadable?: true };
 let cachedIndex: { key: string; index: ValueIndex } | undefined;
+
+/**
+ * The values each stored secret file held when this process last read it, by path: kept in memory only (never
+ * written anywhere) for the life of the process, so a file that can't be read any more, or a folder that can't be
+ * listed any more, still has its values matched. A file that is gone, or that is read again, replaces its entry.
+ */
+const valuesRead = new Map<string, { dir: string; name: string; values: string[] }>();
+
+/** The value a stored secret file holds, and its sanitized service account copy when it is one (both are matched). */
+function fileValues(path: string): string[] | undefined {
+  if (statSync(path).size > MAX_SECRET_BYTES) return undefined;
+  const value = readFileSync(path, "utf-8").trim();
+  if (!value) return [];
+  // A Vertex service account key is kept as the gateway's sanitized copy (sanitizeServiceAccountKey is
+  // deterministic), so that copy is indexed too: an entry saved before the rule is matched by value.
+  const serviceAccount = value.includes("service_account") ? sanitizeServiceAccountKey(value)?.trim() : undefined;
+  return serviceAccount && serviceAccount !== value ? [value, serviceAccount] : [value];
+}
+
+function addValues(names: Map<string, string[]>, name: string, values: readonly string[]): void {
+  for (const value of values) names.set(value, [...(names.get(value) ?? []), name]);
+}
 
 /**
  * The stored secrets' values (trimmed) mapped to their names, kept in this process only. Regular files only
  * (a link is not followed); `skip` leaves out files by path (the gateway's own credential files, refused
- * everywhere already). `error` when the folder or a file in it can't be read: then nothing can be matched.
- * Cached on the folder's and each file's identity, size and times.
+ * everywhere already). Read per secret: a file that can't be read is named in `unreadable` and the others are still
+ * matched; a folder that can't be listed sets `folderUnreadable`. In both cases the values this process read
+ * before are kept (valuesRead). Cached on the folder's and each file's identity, size and times.
  */
 export function storedSecretValueIndex(dataDir: string, skip: readonly string[] = []): ValueIndex {
   const dir = join(dataDir, "secrets");
+  const skipped = new Set(skip.map((path) => resolve(path)));
   let entries: string[];
   try {
     entries = readdirSync(dir).sort();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { names: new Map() };
-    return { names: new Map(), error: "the stored secrets folder can't be read" };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      for (const [path, entry] of valuesRead) if (entry.dir === dir) valuesRead.delete(path);
+      return { names: new Map(), unreadable: [] };
+    }
+    // The folder can't be listed: each secret read before, and each one the recorded owners name, is read by its path
+    // where it can be (a folder that is searchable but not listable), and a value read before is kept where it can't.
+    // Not cached: nothing here has a stamp.
+    const names = new Map<string, string[]>();
+    const recorded = readSecretRecords(dataDir);
+    for (const name of recorded.error ? [] : recorded.records.keys()) {
+      const path = join(dir, name);
+      if (name.includes("/") || name.startsWith(".") || valuesRead.has(path)) continue;
+      valuesRead.set(path, { dir, name, values: [] });
+    }
+    for (const [path, entry] of [...valuesRead]) {
+      if (entry.dir !== dir || skipped.has(resolve(path))) continue;
+      try {
+        if (!lstatSync(path).isFile()) {
+          valuesRead.delete(path);
+          continue;
+        }
+        const values = fileValues(path);
+        if (values === undefined) {
+          valuesRead.delete(path);
+          continue;
+        }
+        valuesRead.set(path, { dir, name: entry.name, values });
+        addValues(names, entry.name, values);
+      } catch (readError) {
+        if ((readError as NodeJS.ErrnoException).code === "ENOENT") valuesRead.delete(path);
+        else addValues(names, entry.name, entry.values);
+      }
+    }
+    return { names, unreadable: [], folderUnreadable: true };
   }
-  const skipped = new Set(skip.map((path) => resolve(path)));
   const files: Array<{ name: string; path: string; stamp: string }> = [];
+  const unreadableNames: string[] = [];
   for (const name of entries) {
     const path = join(dir, name);
     if (skipped.has(resolve(path))) continue;
     let stat: ReturnType<typeof lstatSync>;
     try {
       stat = lstatSync(path);
-    } catch {
-      return { names: new Map(), error: `the stored secret ${name} can't be read` };
+    } catch (error) {
+      // Gone since the listing: not a stored secret any more.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") unreadableNames.push(name);
+      continue;
     }
     if (!stat.isFile()) continue;
     files.push({ name, path, stamp: `${name}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` });
@@ -751,27 +815,64 @@ export function storedSecretValueIndex(dataDir: string, skip: readonly string[] 
   } catch {
     // Gone meanwhile: the files listed decide.
   }
-  const key = `${dir}|${dirStamp}|${files.map((file) => file.stamp).join("|")}`;
+  const key = `${dir}|${dirStamp}|${files.map((file) => file.stamp).join("|")}|${unreadableNames.join("|")}`;
   if (cachedIndex?.key === key) return cachedIndex.index;
+  // A file no longer listed is gone: its value from before isn't kept.
+  const listed = new Set(entries.map((name) => join(dir, name)));
+  for (const [path, entry] of valuesRead) if (entry.dir === dir && !listed.has(path)) valuesRead.delete(path);
   const names = new Map<string, string[]>();
   for (const file of files) {
-    let value: string;
+    let values: string[] | undefined;
     try {
-      if (statSync(file.path).size > MAX_SECRET_BYTES) continue;
-      value = readFileSync(file.path, "utf-8").trim();
-    } catch {
-      return { names: new Map(), error: `the stored secret ${file.name} can't be read` };
+      values = fileValues(file.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        valuesRead.delete(file.path);
+        continue;
+      }
+      // This one secret can't be read: named, and its value from before (if this process read it) still matched.
+      unreadableNames.push(file.name);
+      addValues(names, file.name, valuesRead.get(file.path)?.values ?? []);
+      continue;
     }
-    if (!value) continue;
-    names.set(value, [...(names.get(value) ?? []), file.name]);
-    // A Vertex service account key is kept as the gateway's sanitized copy (sanitizeServiceAccountKey is
-    // deterministic), so that copy is indexed too: an entry saved before the rule is matched by value.
-    const serviceAccount = value.includes("service_account") ? sanitizeServiceAccountKey(value)?.trim() : undefined;
-    if (serviceAccount && serviceAccount !== value) names.set(serviceAccount, [...(names.get(serviceAccount) ?? []), file.name]);
+    if (values === undefined) {
+      valuesRead.delete(file.path);
+      continue;
+    }
+    valuesRead.set(file.path, { dir, name: file.name, values });
+    addValues(names, file.name, values);
   }
-  const index = { names };
+  // A listed name that couldn't even be looked at keeps its value from before too.
+  for (const name of unreadableNames) {
+    const before = valuesRead.get(join(dir, name));
+    if (before && !files.some((file) => file.name === name)) addValues(names, name, before.values);
+  }
+  const index: ValueIndex = { names, unreadable: [...new Set(unreadableNames)].sort() };
   cachedIndex = { key, index };
   return index;
+}
+
+/**
+ * What the value index couldn't read, said by name for the doctor and the refusals: each stored secret that can't be
+ * read, and a secrets folder that can't be listed. Empty when everything was read.
+ */
+export function storedSecretReadProblems(dataDir: string, index: ValueIndex): string[] {
+  return [
+    ...(index.folderUnreadable ? [`the stored secrets folder ${join(dataDir, "secrets")} can't be listed, so only the values read before are matched`] : []),
+    ...index.unreadable.map((name) => `the stored secret ${shownInMessage(name, 64)} can't be read`),
+  ];
+}
+
+/**
+ * The stored secrets `user` owns whose file can't be read (by name, sorted): the settings that use them are refused,
+ * and nothing else is. `{ error }` when the recorded owners can't be read.
+ */
+export function unreadableSecretsOwnedBy(dataDir: string, index: ValueIndex, user: SecretOwner): string[] | { error: string } {
+  if (index.unreadable.length === 0) return [];
+  const read = readSecretRecords(dataDir);
+  if (read.error) return { error: read.error };
+  const owners = ownersOf(read.records);
+  return index.unreadable.filter((name) => sameSecretOwner(storedSecretOwner(dataDir, name, owners), user));
 }
 
 /**
@@ -782,8 +883,9 @@ export type CrossOwnerCopy = { name: string; owner?: SecretOwner; addressMismatc
 
 /**
  * The stored secret `value` is a copy of (the whole value, or a word of it of 8 or more characters), which `user`
- * doesn't own, or undefined: no stored secret holds it, or one `user` owns does. `{ error }` when the stored
- * secrets can't be read, so the value can't be checked.
+ * doesn't own, or undefined: no stored secret holds it, or one `user` owns does. `{ error }` when it can't be
+ * checked: the recorded owners can't be read, or `user` owns a stored secret whose file can't be read (named), so
+ * the value may be that secret's. Another owner's secret that can't be read doesn't stop `user`'s values.
  */
 export function crossOwnerSecretCopy(
   dataDir: string,
@@ -794,15 +896,21 @@ export function crossOwnerSecretCopy(
 ): CrossOwnerCopy | { error: string } | undefined {
   if (NOT_A_COPY.has(value.trim())) return undefined;
   const index = storedSecretValueIndex(dataDir, skip);
-  if (index.error) return { error: index.error };
   const holders = new Set<string>();
   for (const part of credentialCandidates(value)) for (const name of index.names.get(part) ?? []) holders.add(name);
-  if (holders.size === 0) return undefined;
+  if (holders.size === 0) {
+    const mine = unreadableSecretsOwnedBy(dataDir, index, user);
+    if (!Array.isArray(mine)) return mine;
+    return mine.length ? { error: `the stored secret ${shownInMessage(mine[0]!, 64)} can't be read` } : undefined;
+  }
   const read = readSecretRecords(dataDir);
   if (read.error) return { error: read.error };
   const owners = ownersOf(read.records);
   const sorted = [...holders].sort();
   const owned = sorted.filter((name) => sameSecretOwner(storedSecretOwner(dataDir, name, owners), user));
+  // A value only an unreadable secret of the user's holds (its value from before): that secret's setting isn't used.
+  const unreadable = new Set(index.unreadable);
+  if (owned.length && owned.every((name) => unreadable.has(name))) return { error: `the stored secret ${shownInMessage(owned[0]!, 64)} can't be read` };
   if (owned.length) {
     // The provider owns a copy: it is sent only to the address that copy was entered for.
     if (!binding) return undefined;
@@ -835,33 +943,31 @@ export type CrossOwnerSecretEntry = Omit<LiteralProviderValue, "text"> & { copy:
 
 /**
  * The provider key, header and stored env values in these Pi agent directories that are copies of a stored
- * secret the provider doesn't own (crossOwnerSecretCopy). `storeError`: the stored secrets can't be read, so no
- * value could be checked (`unchecked` lists the values' places). `unreadableFiles`: a models.json or auth.json
- * that can't be read, so its values couldn't be listed. With `providerId`, only that provider's.
+ * secret the provider doesn't own (crossOwnerSecretCopy). `unchecked`: the values that couldn't be checked, each
+ * with why (a stored secret its provider owns can't be read, or the recorded owners can't be read); only those are
+ * held back. `readProblems`: what the store couldn't read, by name (storedSecretReadProblems). `unreadableFiles`: a
+ * models.json or auth.json that can't be read, so its values couldn't be listed. With `providerId`, only that
+ * provider's.
  */
 export function findCrossOwnerSecretCopies(
   agentDirs: string[],
   dataDir: string,
   options: { providerId?: string; skip?: readonly string[] } = {},
-): { entries: CrossOwnerSecretEntry[]; storeError?: string; unchecked: Array<Omit<LiteralProviderValue, "text">>; unreadableFiles: string[] } {
+): { entries: CrossOwnerSecretEntry[]; readProblems: string[]; unchecked: Array<Omit<LiteralProviderValue, "text"> & { error: string }>; unreadableFiles: string[] } {
   const listed = literalProviderValues(agentDirs, options.providerId === undefined ? {} : { providerId: options.providerId });
   const unreadableFiles = listed.unreadable.map((entry) => `${entry.file} in ${entry.dir}`);
-  // The store is read first, whether or not there is a value to look up: one that can't be read is said so.
+  // The store is read first, whether or not there is a value to look up: what can't be read is said so.
   const store = storedSecretValueIndex(dataDir, options.skip ?? []);
   const entries: CrossOwnerSecretEntry[] = [];
-  const unchecked: Array<Omit<LiteralProviderValue, "text">> = [];
+  const unchecked: Array<Omit<LiteralProviderValue, "text"> & { error: string }> = [];
   for (const { text, ...where } of listed.values) {
-    if (store.error) {
-      if (!NOT_A_COPY.has(text)) unchecked.push(where);
-      continue;
-    }
     const copy = crossOwnerSecretCopy(dataDir, { kind: "provider", id: where.providerId }, text, options.skip ?? [], { address: where.signIn ? normalizeSecretAddress(`sign-in:${where.providerId}`) : providerSendAddresses(where.dir, where.providerId) });
     if (!copy) continue;
     if ("error" in copy) {
-      unchecked.push(where);
+      unchecked.push({ ...where, error: copy.error });
       continue;
     }
     entries.push({ ...where, copy });
   }
-  return { entries, ...(store.error ? { storeError: store.error } : {}), unchecked, unreadableFiles };
+  return { entries, readProblems: storedSecretReadProblems(dataDir, store), unchecked, unreadableFiles };
 }

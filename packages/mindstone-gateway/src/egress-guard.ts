@@ -17,7 +17,9 @@
  * built-in addresses for that provider), a connector's pinned service, or Synapse's bound address. Through a proxy,
  * the proxy must be allowed too. Anything else is refused before any of the request is written, with the rule and
  * the fix, and the gateway logs the secret's name, never its value. A request the guard can't check (its URL doesn't
- * parse, its body is too large or of a kind it can't read, or the stored secrets can't be read) is refused.
+ * parse, its body is too large or of a kind it can't read, or the recorded owners can't be read) is refused. A stored
+ * secret whose file can't be read, or a secrets folder that can't be listed, refuses nothing by itself: every value
+ * that can be read is matched, and a value read before stays matched (in memory) for the life of the process.
  *
  * What it doesn't see: a child process (it is bound at spawn: its command and arguments); a raw socket opened with
  * `net`/`tls` outside these clients; frames on a `ws` WebSocket after its handshake; a global dispatcher installed
@@ -204,8 +206,9 @@ function skippedFiles(): string[] {
 /** The stored secrets as the guard matches them: each value, its names and owners, its forms and where it may go. */
 function entriesNow(): Entry[] | { error: string } {
   const dataDir = runtimePathsFromEnv().dataDir;
+  // Per secret: a stored secret whose file can't be read, or a folder that can't be listed, leaves every other value
+  // matched (and the values read before, kept in memory); only the settings that use it are held back, elsewhere.
   const index = storedSecretValueIndex(dataDir, skippedFiles());
-  if (index.error) return { error: index.error };
   const read = readSecretRecords(dataDir);
   if (read.error) return { error: read.error };
   // The value index is a new object whenever a stored secret changes; the records and the connector settings are compared as text.
@@ -253,7 +256,7 @@ function carries(entry: Entry, urlText: string, urlDecoded: string, headers: Arr
  */
 export function egressRefusal(request: EgressRequest): string | undefined {
   const entries = entriesNow();
-  if (!Array.isArray(entries)) return `the gateway couldn't read its stored secrets (${entries.error}), so it sends nothing until it can: ${STORED_SECRET_OWNER_RULE}. Fix: make the stored secrets and their owner records readable by the gateway`;
+  if (!Array.isArray(entries)) return `the gateway couldn't read its stored secrets (${entries.error}), so it sends nothing until it can: ${STORED_SECRET_OWNER_RULE}. Fix: make the stored secrets' owner records readable by the gateway`;
   if (request.body && request.body.length > EGRESS_MAX_BODY_BYTES) return `a request body over ${EGRESS_MAX_BODY_BYTES} bytes can't be checked for stored secrets, so it isn't sent: ${STORED_SECRET_OWNER_RULE}`;
   const urlText = `${request.url.username}:${request.url.password}@${request.url.pathname}${request.url.search}`;
   const urlDecoded = decoded(urlText);

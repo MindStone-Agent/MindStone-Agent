@@ -125,7 +125,8 @@ export function keyRefusalText(text: string, max: number): string | undefined {
 
 /**
  * The stored secret a provider's literal key or header value is a copy of, which the provider doesn't own (the
- * stored secret ownership rule), or `{ error }` when the stored secrets can't be read. Looked up in memory; the
+ * stored secret ownership rule), or `{ error }` when it can't be checked (a stored secret the provider owns can't be
+ * read, or the recorded owners can't be). Looked up in memory; the
  * gateway's own credential files are left out (refused by their own rule).
  */
 function literalCopyRefusal(providerId: string, value: string) {
@@ -223,7 +224,7 @@ function crossOwnerCopies(agentDir: string, providerId?: string) {
 /**
  * Why a provider's key, header or stored env value isn't used under the stored secret ownership rule, or
  * undefined: one of them is a copy of a stored secret the provider doesn't own (named, with its owner, the rule
- * and the fix), or the stored secrets can't be read, so its values can't be checked. Never a value.
+ * and the fix), or a stored secret the provider owns can't be read (named), so its values can't be checked. Never a value.
  */
 export function crossOwnerSecretRefusal(agentDir: string, providerId: string): string | undefined {
   return produced(crossOwnerSecretRefusalText(agentDir, providerId));
@@ -234,15 +235,17 @@ function crossOwnerSecretRefusalText(agentDir: string, providerId: string): stri
   const user = { kind: "provider" as const, id: providerId };
   const entry = found.entries[0];
   if (entry) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(entry)), user, entry.copy);
+  // Held back only when it can't be checked: a stored secret this provider owns can't be read (named), or the
+  // recorded owners can't be. Another owner's secret that can't be read doesn't stop it.
   const unchecked = found.unchecked[0];
-  if (unchecked && found.storeError) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(unchecked)), user, { error: found.storeError });
+  if (unchecked) return crossOwnerCopyMessage(printableKeySourceText(refusedKeySourceDescription(unchecked)), user, { error: unchecked.error });
   return undefined;
 }
 
 /** The providers in this Pi agent directory refused for their key sources: by a pinned provider's rule, by the stored secret ownership rule, and (without the flag) the others. */
 export function refusedKeySourceProviders(agentDir: string): Set<string> {
   const owned = crossOwnerCopies(agentDir);
-  return new Set([...findPinnedKeySourceRefusals([agentDir]), ...owned.entries, ...(owned.storeError ? owned.unchecked : []), ...refusedSources(agentDir)].map((source) => source.providerId));
+  return new Set([...findPinnedKeySourceRefusals([agentDir]), ...owned.entries, ...owned.unchecked, ...refusedSources(agentDir)].map((source) => source.providerId));
 }
 
 /** What a Pi base without the policy hook means: every model call fails until it is rebuilt. */

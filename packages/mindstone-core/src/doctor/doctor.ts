@@ -3,7 +3,7 @@ import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
-import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, storedSecretUseRefusal } from "../security/secret-owners.js";
+import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, storedSecretOwner, storedSecretUseRefusal, storedSecretValueIndex } from "../security/secret-owners.js";
 import { readMcpRegistry } from "../mcp/registry.js";
 import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
@@ -1069,10 +1069,35 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const found = findCrossOwnerSecretCopies(keySourceDirs, paths.dataDir, { skip });
     const records = readSecretOwnerRecords(paths.dataDir);
     const couldNot = [
-      ...(found.storeError ? [`${found.storeError}${found.unchecked.length ? ` (${found.unchecked.length} provider value${found.unchecked.length === 1 ? "" : "s"} not checked)` : ""}`] : []),
+      ...found.readProblems,
+      ...(found.unchecked.length ? [`${found.unchecked.length} provider value${found.unchecked.length === 1 ? "" : "s"} not checked and not used (${[...new Set(found.unchecked.map((entry) => entry.error))].join("; ")})`] : []),
       ...found.unreadableFiles.map((file) => `${file} can't be read`),
       ...(records.error ? [records.error] : []),
     ];
+    // Each stored secret that can't be read, by name with its owner: only the settings that use it are held back.
+    {
+      const index = storedSecretValueIndex(paths.dataDir, skip);
+      const owners = records.error ? undefined : records.records;
+      for (const name of index.unreadable) {
+        const owner = owners ? storedSecretOwner(paths.dataDir, name, owners) : undefined;
+        check(
+          checks,
+          "fail",
+          `secrets.unreadable.${printableKeySourceText(name)}`,
+          `The stored secret ${shownInMessage(name, 64)} can't be read; ${owner ? `${describeSecretOwner(owner)}'s settings that use it aren't used` : "nothing that uses it is used"}`,
+          `${join(paths.dataDir, "secrets", name)}; a value of it read before stays matched by the outbound guard until the gateway restarts. Fix: make the file readable by the gateway (or remove it), then run the doctor again`,
+        );
+      }
+      if (index.folderUnreadable) {
+        check(
+          checks,
+          "fail",
+          "secrets.folder",
+          `The stored secrets folder ${join(paths.dataDir, "secrets")} can't be listed`,
+          "only the stored values read before are matched by the outbound guard, until the gateway restarts; settings that read a stored secret from it fail to read it. Fix: make the folder readable by the gateway, then run the doctor again",
+        );
+      }
+    }
     const usedIds = new Set<string>();
     const lineId = (base: string) => {
       let id = base;
