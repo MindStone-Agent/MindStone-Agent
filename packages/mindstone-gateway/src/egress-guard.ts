@@ -12,20 +12,23 @@
  * - a message sent on the global WebSocket (Discord's identify, for one).
  *
  * A request whose URL (path and query), headers (an `Authorization: Basic` token decoded) or body holds a stored
- * secret's value (as is, percent-encoded, form-encoded, JSON-escaped or base64) may go only to the address that
+ * secret's value (as is, percent-encoded, form-encoded as encodeURIComponent or URLSearchParams writes it, JSON-escaped
+ * or base64; the URL is also matched decoded) may go only to the address that
  * secret was entered for: a provider's, an MCP server's or the web search key's bound address (`default:<id>`: Pi's
  * built-in addresses for that provider), a connector's pinned service, or Synapse's bound address. Through a proxy,
  * the proxy must be allowed too. Anything else is refused before any of the request is written, with the rule and
  * the fix, and the gateway logs the secret's name, never its value. A request the guard can't check (its URL doesn't
  * parse, its body is too large or of a kind it can't read) is refused. A stored secret whose file can't be read, or a
  * secrets folder that can't be listed, refuses nothing by itself: every value that can be read is matched, and a value
- * read before stays matched (in memory) for the life of the process. While the owner records can't be read, a request
+ * read before stays matched (in memory) for the life of the process, whatever its file is called since. While the owner records can't be read, a request
  * that carries a stored value is refused (where it may go isn't known) and a request that carries none still goes.
  *
  * What it doesn't see: a child process (it is bound at spawn: its command and arguments); a raw socket opened with
  * `net`/`tls` outside these clients; frames on a `ws` WebSocket after its handshake; a global dispatcher installed
  * after this guard (only Pi's own entry points install one, not the gateway); a value derived from a secret rather
- * than the secret (a request signature); and a stored value shorter than 8 characters.
+ * than the secret (a request signature); a stored value shorter than 8 characters; and, used by no gateway or Pi code
+ * today, a method called on the global dispatcher itself, undici's `query` dispatch option, HTTP/2 trailers, and a
+ * `createConnection` given to a request or set on an agent instance.
  */
 
 import http from "node:http";
@@ -169,14 +172,24 @@ function base64(text: string): string {
   return Buffer.from(text, "utf-8").toString("base64");
 }
 
-/** The forms a value travels in: as is, percent-encoded, form-encoded, JSON-escaped, base64 (alone, and as `value:`). */
+/**
+ * The forms a value travels in: as is, percent-encoded (encodeURIComponent), form-encoded both ways (encodeURIComponent
+ * with `+` for a space, and application/x-www-form-urlencoded as URLSearchParams writes it, which also encodes
+ * `~ ! ' ( )`), JSON-escaped, base64 (alone, and as `value:`) and base64url.
+ */
 export function egressNeedles(value: string): string[] {
   const encoded = encodeURIComponent(value);
   const forms = new Set([value, encoded, encoded.replace(/%20/g, "+"), JSON.stringify(value).slice(1, -1), base64(value), base64(`${value}:`), base64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")]);
+  forms.add(new URLSearchParams([["k", value]]).toString().slice(2));
   return [...forms].filter((form) => form.length >= EGRESS_MIN_VALUE_LENGTH);
 }
 
 let built: { index: object; key: string; entries: Entry[] } | undefined;
+/**
+ * Every value this process has matched, by value: kept for the life of the process, in memory only (never written
+ * anywhere), whatever its file is called now or whether it can still be read, with where it could go when last read.
+ */
+const everMatched = new Map<string, Entry>();
 const sinkRefusals = new Map<string, string>();
 
 let skipCache: { stamp: string; files: string[] } | undefined;
@@ -230,6 +243,10 @@ function entriesNow(): Entry[] | { error: string } {
     }
     entries.push({ names, owners, value, needles: egressNeedles(value), allows: read.error ? [] : rules, ...(read.error ? { unchecked: read.error } : {}) });
   }
+  // A value read before stays matched even when its file was renamed, re-linked or removed since: with where it could
+  // go when it was last read (nowhere while the owner records can't be read).
+  if (!read.error) for (const entry of entries) everMatched.set(entry.value, entry);
+  for (const [value, kept] of everMatched) if (!index.names.has(value)) entries.push(read.error ? { ...kept, allows: [], unchecked: read.error } : kept);
   if (built) sinkRefusals.clear();
   built = { index, key, entries };
   return entries;
