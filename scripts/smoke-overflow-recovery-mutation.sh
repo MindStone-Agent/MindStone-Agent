@@ -5,9 +5,12 @@
 # kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and copies
 # the Pi packages (keeping their own package links) so Pi source mutants rebuild in the copy. Binds the smoke's
 # gateway port (base+145), one mutant at a time.
+# MUTATION_ANCHORS_ONLY=1 copies, builds and runs nothing: it checks that each mutant's text is still in its file exactly
+# once (scripts/lib/mutation-anchors.sh; npm run check:mutation-anchors runs it for every suite).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 WORK_PARENT="${TMPDIR:-/tmp}"
 probe="$(mktemp -d "${WORK_PARENT}/mindstone-agent-overflow-recovery-probe.XXXXXX")"
 printf '#!/bin/sh\nexit 0\n' > "${probe}/probe.sh"
@@ -25,6 +28,8 @@ WORK="$(mktemp -d "${WORK_PARENT}/mindstone-agent-overflow-recovery-mutation.XXX
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
 echo "== Overflow recovery mutation check (#642) =="
+
+if ! anchors_only; then
 
 mkdir -p "${WORK}/tree"
 tar -C "${PROJECT_ROOT}" --exclude=./node_modules --exclude=./vendor --exclude=./.git --exclude=./.runtime -cf - . | tar -C "${WORK}/tree" -xf -
@@ -90,6 +95,7 @@ CHECKS="$(grep -cE "^(ok|FAIL) " "${WORK}/smoke.log")"
 mkdir -p "${WORK}/built"
 tar -C "${WORK}/tree" --exclude='*/node_modules' --exclude='*/node_modules/*' -cf - packages vendor/pi/packages | tar -C "${WORK}/built" -xf -
 echo "unmutated copy: smoke passes (${CHECKS} checks)"
+fi
 
 # name ~ file ~ text to find (exactly once) ~ replacement ~ a check that must fail (the start of its name)
 # No field may hold a "~" (the separator).
@@ -118,11 +124,17 @@ while IFS= read -r line; do
   total=$((total + 1))
   IFS='~' read -r name file find replace expected <<<"${line}"
   # MUTANT_ONLY=<text>[;<text>...]: run only the mutants whose name contains one of them.
-  if [[ -n "${MUTANT_ONLY:-}" ]]; then
+  if ! anchors_only && [[ -n "${MUTANT_ONLY:-}" ]]; then
     wanted=0
     IFS=';' read -r -a parts <<<"${MUTANT_ONLY}"
     for part in "${parts[@]}"; do [[ "${name}" == *"${part}"* ]] && wanted=1; done
     if [[ "${wanted}" -eq 0 ]]; then total=$((total - 1)); continue; fi
+  fi
+  if anchors_only; then
+    # The same \n and \t escapes the real edit below turns into a newline and a tab.
+    find="${find//\\n/$'\n'}"; find="${find//\\t/$'\t'}"
+    replace="${replace//\\n/$'\n'}"; replace="${replace//\\t/$'\t'}"
+    anchors_edit "${file}" "${find}" "${replace}"; anchors_mutant "${name}"; continue
   fi
   restore_tree
   if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/tree/${file}" node -e '
@@ -148,6 +160,7 @@ while IFS= read -r line; do
   fi
 done <<<"${MUTANTS}"
 
+if anchors_only; then anchors_finish overflow-recovery "exactly once"; fi
 if [[ ${#survivors[@]} -gt 0 ]]; then
   echo "${#survivors[@]} of ${total} mutants not killed by their check:"; printf ' - %s\n' "${survivors[@]}"; exit 1
 fi
