@@ -1462,12 +1462,23 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     }));
   }
 
-  async #resolvePiModel(requestModelId?: string): Promise<PiModel> {
+  /** The model an id names in Pi's registry, without any fallback: undefined when the registry doesn't have it. */
+  async #explicitPiModel(requestModelId?: string): Promise<PiModel | undefined> {
     const { registry } = await this.#load();
     const parsed = splitProviderModel(requestModelId ?? this.#defaultModel);
     const provider = parsed.provider ?? this.#defaultProvider;
     const modelId = parsed.modelId ?? this.#defaultModel;
-    const explicit = provider && modelId ? registry.find(provider, modelId) : undefined;
+    return provider && modelId ? registry.find(provider, modelId) : undefined;
+  }
+
+  /** Whether a turn naming this id runs on exactly that model (#638): the lookup a turn makes before any fallback. */
+  async knowsModel(modelId: string): Promise<boolean> {
+    return Boolean(await this.#explicitPiModel(modelId));
+  }
+
+  async #resolvePiModel(requestModelId?: string): Promise<PiModel> {
+    const { registry } = await this.#load();
+    const explicit = await this.#explicitPiModel(requestModelId);
     if (explicit) {
       // Provider key sources (GHSA-95v5-rhf2-g45c): a provider with a refused key or header value is not used, and says
       // so, naming the provider and the field, never the value.
