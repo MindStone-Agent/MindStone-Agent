@@ -14,12 +14,13 @@
 // A client that goes away (the turn was stopped) kills the command's whole process group.
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
+import { constants, createWriteStream, readFileSync } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { groupAlive, parseStat, selectStrays } from "./reap.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
@@ -183,26 +184,50 @@ function imageMimeType(b) {
 
 const running = new Set();
 
+/** Every process in /proc, parsed (sandbox/reap.mjs). A process that is gone by the time it is read is left out. */
+async function readProc() {
+  let names;
+  try { names = await readdir("/proc"); } catch { return null; }
+  const entries = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let text;
+    try { text = await readFile(`/proc/${name}/stat`, "utf8"); } catch { continue; }
+    const entry = parseStat(text);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+/** A command's start time in clock ticks since boot (/proc/<pid>/stat field 22), or undefined without /proc. */
+function startTicks(pid) {
+  try { return parseStat(readFileSync(`/proc/${pid}/stat`, "utf8"))?.start; } catch { return undefined; }
+}
+
+// How long the reaper waits for the finished command's group to die before it selects: up to 1 s, every 20 ms.
+// The group was just sent SIGKILL, and a stray whose parent is still dying in it shows that parent, not PID 1,
+// until the parent has exited. If the cap is reached, it selects with what /proc shows then.
+const REAP_WAIT_MS = 1000;
+const REAP_POLL_MS = 20;
+
 /**
- * Kills every process outside a running command's process group, other than PID 1 (init) and this
- * server: what a command left behind in a session of its own (setsid) after its group was killed.
+ * Kills what the command that just ended left behind (#659): processes whose parent is PID 1, that started at or
+ * after that command (commandStart), that aren't this server and aren't in a running command's group (selectStrays
+ * in sandbox/reap.mjs). Nothing else is touched: not `docker exec` processes or the health check (their parent is
+ * 0), not processes outside the server, not init's older children. Without /proc (macOS) or a start time it does
+ * nothing. Nothing waits for it: the command's response is sent while it runs.
  */
-async function reapStrays() {
-  const live = new Set([...running].map((child) => child.pid).filter(Boolean));
-  let entries;
-  try { entries = await readdir("/proc"); } catch { return; }
-  for (const entry of entries) {
-    const pid = Number(entry);
-    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
-    let stat;
-    try { stat = await readFile(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    const ppid = Number(fields[1]);
-    const pgrp = Number(fields[2]);
-    if (live.has(pgrp)) continue;
-    // The server's own children that aren't commands (none today) and init's other children stay.
-    if (pid === process.ppid) continue;
-    void ppid;
+async function reapStrays(finishedGroup, commandStart) {
+  if (!Number.isFinite(commandStart)) return;
+  let entries = await readProc();
+  if (!entries) return;
+  const deadline = Date.now() + REAP_WAIT_MS;
+  while (groupAlive(entries, finishedGroup) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, REAP_POLL_MS));
+    entries = (await readProc()) ?? [];
+  }
+  const runningGroups = new Set([...running].map((child) => child.pid).filter(Boolean));
+  for (const pid of selectStrays(entries, { commandStart, serverPid: process.pid, runningGroups })) {
     try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ }
   }
 }
@@ -262,6 +287,9 @@ async function exec(req, res, body) {
   let child;
   try {
     child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    // Read before anything yields to the event loop: the child can't be reaped until then, so its /proc entry is
+    // there even if it has already exited. Every process it starts starts at or after this.
+    child.startTicks = child.pid ? startTicks(child.pid) : undefined;
   } catch (error) {
     clearInterval(heartbeat);
     line({ error: `could not start the command: ${error.message}` });
@@ -298,7 +326,7 @@ async function exec(req, res, body) {
     const rest = decoder.end();
     if (rest) capped.push(Buffer.from(rest, "utf8"));
     if (log) { capped.finish(logPath); log.end(); }
-    reapStrays();
+    reapStrays(child.pid, child.startTicks).catch(() => undefined);
     void pruneOutputLogs(logDir);
     line(result);
     res.end();
