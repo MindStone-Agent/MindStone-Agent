@@ -1,7 +1,7 @@
 // Static check that install-stack.ps1 handles the project folder (#613) as install-stack.sh does, for machines without
 // PowerShell (scripts/test-install-project-rules.ps1 runs the ps1's rules where pwsh is): the refusal reasons word for
 // word, the Windows-only rules, the refusal of -Project for now before anything else, the keys Compose must read from
-// .env only, the rollback and created-file lists, the compose file order, the .env keys, uninstall, and Godot.
+// .env only, the rollback and created-file lists, the compose file order, the .env keys and uninstall.
 //   node scripts/check-install-project-parity.mjs            checks the two installers
 //   node scripts/check-install-project-parity.mjs --selftest also shows each check failing on a broken copy
 // Prints one line per check; exit 1 when one fails. Ends with "parity check passed." only when it reached its end.
@@ -33,7 +33,6 @@ const SHARED_REASONS = [
   "its .git is a file (a worktree checkout or a submodule): use a full clone",
   "(the read-only mount would follow it out of the folder): use a full clone",
   ". Nothing was changed.",
-  ": not a Godot version; give it as 4.8 or 4.8.1. Nothing was changed.",
   "a part of the path starts or ends with a space, which .env can't keep; rename that folder without the space",
   "), or contains one; use a folder of its own, such as ",
   " (one whose name starts with .); use a folder that isn't hidden, such as ",
@@ -46,11 +45,10 @@ const SHARED_REASONS = [
   "Docker's endpoint couldn't be read (docker context inspect failed)",
   "Docker's engine couldn't be described (docker info --format failed), so the folder's ownership can't be set safely",
   "), where this path isn't this folder",
-  ": not a Godot version, as 4.8 or 4.8.1. Nothing was changed.",
   "the project folder's approval",
   "needs --project again".replace("--project", "%FLAG%"),
 ];
-const KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_GODOT_VERSION", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_SANDBOX_SCRATCH_SIZE", "MINDSTONE_PROJECT_ID"];
+const KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_SANDBOX_SCRATCH_SIZE", "MINDSTONE_PROJECT_ID"];
 const APPROVAL_KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_PROJECT_ID"];
 const FILES = ["compose.project.yml", "compose.project-caseless.yml"];
 
@@ -79,11 +77,8 @@ function checks(sh, ps, readme = README) {
     add(`both say: ${forSh.slice(0, 70)}`, sh.includes(forSh) && ps.includes(forPs));
   }
   add("both say where a stored folder came from, each naming its own way out", sh.includes("(from an earlier run; --no-project removes it)") && ps.includes("(from an earlier run; -NoProject removes it)"));
-  add("both refuse combining the flags, each with its own names", sh.includes("--project and --no-project can't be combined.") && ps.includes("-Project and -NoProject can't be combined.") && sh.includes("--with-godot and --without-godot can't be combined.") && ps.includes("-WithGodot and -WithoutGodot can't be combined."));
-  add("both refuse --uninstall with the project and Godot flags", sh.includes("--uninstall can't be combined with --project, --no-project, --with-godot or --without-godot") && ps.includes("-Uninstall can't be combined with -Project, -NoProject, -WithGodot or -WithoutGodot"));
-  const shGodot = /GODOT_VERSION_RE='\^\[0-9\]\+\\\.\[0-9\]\+\(\\\.\[0-9\]\+\)\?\$'/.test(sh);
-  const psGodot = ps.includes("return ($Version -cmatch '\\A[0-9]+\\.[0-9]+(\\.[0-9]+)?\\z')");
-  add("both take a Godot version as 4.8 or 4.8.1, nothing else (the same pattern)", shGodot && psGodot);
+  add("both refuse combining the flags, each with its own names", sh.includes("--project and --no-project can't be combined.") && ps.includes("-Project and -NoProject can't be combined."));
+  add("both refuse --uninstall with the project flags", sh.includes("--uninstall can't be combined with --project or --no-project") && ps.includes("-Uninstall can't be combined with -Project or -NoProject"));
   // The Windows-only rules.
   const rules = block(ps, "function Get-ProjectPathRefusal(", "\n    }\n");
   add("ps1: UNC paths are refused", rules.includes("if ($p.StartsWith('\\\\')) { return 'it is a network folder (a UNC path)"));
@@ -108,12 +103,12 @@ function checks(sh, ps, readme = README) {
   add("both keep every new key from the calling shell out of Compose", KEYS.every((key) => dcUnset.includes(key)) && KEYS.every((key) => new RegExp(`[|(]${key}[|)]`).test(ps.split("$ComposeEnvPattern = ")[1]?.split("\n")[0] ?? "")));
   add("both put the project files last, after compose.override.yml", order(dcUnset, ['local files=(-f "${INSTALL_DIR}/compose.yml")', 'compose.override.yml" ]] && files+=', 'compose.project.yml" ]] && files+=', 'compose.project-caseless.yml" ]] && files+=', 'docker compose --project-directory "${INSTALL_DIR}" "${files[@]}"']) && order(block(ps, "function Invoke-Compose {", "\n    }\n"), ["'-f', [IO.Path]::Combine($S.InstallDir, 'compose.yml')", "$all += @('-f', $override)", "@('compose.project.yml', 'compose.project-caseless.yml')", "$all += @('-f', $projectPath)", "$all += $ArgumentList"]));
   add("both roll back and list the project files", FILES.every((file) => /ROLLBACK_FILES=\([^)]*\)/.exec(sh)?.[0].includes(file) && /CREATED_FILES=\([^)]*\)/.exec(sh)?.[0].includes(file)) && ps.includes("$RollbackFiles += @('compose.project.yml', 'compose.project-caseless.yml')") && FILES.every((file) => /\$CreatedFiles = @\([^)]*\)/.exec(ps)?.[0].includes(`'${file}'`)));
-  add("both write and clear the four approval keys and the Godot version in .env", APPROVAL_KEYS.every((key) => sh.includes(`env_set "\${ENV_FILE}" ${key}`) && sh.includes(`env_unset "\${ENV_FILE}" ${key}`) && ps.includes(`'${key}'`)) && sh.includes('env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION') && ps.includes("Write-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' $godotVersion"));
+  add("both write and clear the approval keys in .env", APPROVAL_KEYS.every((key) => sh.includes(`env_set "\${ENV_FILE}" ${key}`) && sh.includes(`env_unset "\${ENV_FILE}" ${key}`) && ps.includes(`'${key}'`)));
   add("both download the project files from the ref's deploy/docker", sh.includes('download "${msa_files}/deploy/docker/compose.project.yml"') && sh.includes('download "${msa_files}/deploy/docker/compose.project-caseless.yml"') && ps.includes('Save-Download "$msaFiles/deploy/docker/$projectFile" $projectPath'));
   const shUninstall = block(sh, 'if [[ "${uninstall}" == "1" ]]; then', "    exit 0\n");
   const psUninstall = block(ps, "if ($uninstallMode) {", "            return\n");
   add("both uninstalls remove the project files and the four keys, never the folder", FILES.every((file) => shUninstall.includes(file) && psUninstall.includes(file)) && APPROVAL_KEYS.every((key) => shUninstall.includes(`env_unset "\${ENV_FILE}" ${key}`) && psUninstall.includes(`'${key}'`)) && !/rm -rf[^\n]*PROJECT/.test(shUninstall));
-  add("both settle the folder and Godot before anything is written", order(sh, ['check_project_dir "${arg_project}"', "make_install_dir\n", 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR']) && order(ps, ["Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir", "Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR' $S.ProjectDir"]));
+  add("both settle the folder before anything is written", order(sh, ['check_project_dir "${arg_project}"', "make_install_dir\n", 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR']) && order(ps, ["Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir", "Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR' $S.ProjectDir"]));
   add("neither reads a shell variable for the folder", !/\$\{?MINDSTONE_PROJECT_DIR:-/.test(sh.split("main() {")[1] ?? "") && !ps.includes("$env:MINDSTONE_PROJECT_DIR"));
   add("both tell the Compose project name from the folder in their help", sh.includes("with MINDSTONE_PROJECT below, the Docker Compose project name") && sh.includes("It isn't the project folder: only --project sets that") && ps.includes("to be confused with MINDSTONE_PROJECT below, the Compose project name") && ps.includes("It isn't the project folder: only -Project sets that"));
   return results;
@@ -150,7 +145,6 @@ if (process.argv.includes("--selftest")) {
     ["sh", "uninstall leaves the keys", (s) => s.replace('    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS\n    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID\n    cat <<MSG', '    cat <<MSG'), "both uninstalls remove"],
     ["ps", "the folder settled after the install folder is made", (s) => s.replace("            Resolve-ProjectDir \"-Project $Project\" $Project\n", "            $deferred = $true\n").replace("        Initialize-InstallDir\n", "        Initialize-InstallDir\n        if ($Project) { Resolve-ProjectDir \"-Project $Project\" $Project }\n"), "both settle the folder"],
     ["ps", "a session variable read for the folder", (s) => s.replace("        if ($NoProject) {\n", "        if (-not $Project) { $Project = $env:MINDSTONE_PROJECT_DIR }\n        if ($NoProject) {\n"), "neither reads a shell variable"],
-    ["ps", "the Godot pattern loosened", (s) => s.replace("return ($Version -cmatch '\\A[0-9]+\\.[0-9]+(\\.[0-9]+)?\\z')", "return ($Version -cmatch '\\A[0-9]+\\.[0-9]+')"), "both take a Godot version"],
     ["ps", "a stored folder not refused", (s) => s.replace("        if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {", "        if ($false) {"), "ps1: a MINDSTONE_PROJECT_DIR already in .env"],
     ["ps", "a stored folder refused only after the requirements", (s) => s.replace("        if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {\n            Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it.\"\n        }\n", "").replace("        # Settings: a parameter, else", "        if (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR') { Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it.\" }\n        # Settings: a parameter, else"), "ps1: a MINDSTONE_PROJECT_DIR already in .env"],
     ["ps", "spaces at a part's ends accepted", (s) => s.replace("foreach ($part in $p.Split('\\')) { if ($part -ne $part.Trim(' ')) {", "foreach ($part in @()) { if ($part -ne $part.Trim(' ')) {"), "both refuse a part of the path that starts or ends"],

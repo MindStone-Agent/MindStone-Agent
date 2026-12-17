@@ -3,7 +3,7 @@
 # checkout, real images. Not for a laptop: it builds and starts a whole stack.
 #   (S1)  install with --project: the stack starts; .env holds the folder and its owner's ids
 #   (S2)  docker compose config over the installer's file set: one tmpfs per target, exactly the two binds (the folder
-#         read-write, its .git read-only), the sandbox's user and group, the Godot build argument, no Docker socket
+#         read-write, its .git read-only), the sandbox's user and group, no Docker socket
 #   (S3)  the sandbox, running as the folder's owner, reads its token through the gateway's group; a token left at 600
 #         in a 700 folder (an install from before #613) is put right by a gateway restart
 #   (S4)  git status and git diff in the sandbox over the read-only .git; a command's write to .git fails
@@ -104,11 +104,10 @@ const want = [[process.env.GAME, "/workspace/project", false], [process.env.GAME
 out.push(binds.length === 2 && want.every(([src, dst, ro]) => binds.some((b) => b.source === src && b.target === dst && Boolean(b.read_only) === ro && b.bind && b.bind.create_host_path === false)) ? "binds-ok" : "binds-bad " + JSON.stringify(binds));
 out.push(s.user === process.env.EXPECT_USER ? "user-ok" : "user-bad " + s.user);
 out.push(JSON.stringify(s.group_add) === JSON.stringify(["1000"]) ? "group-ok" : "group-bad " + JSON.stringify(s.group_add));
-out.push(s.build && s.build.args && s.build.args.GODOT_VERSION === "" ? "godot-ok" : "godot-bad " + JSON.stringify(s.build && s.build.args));
 out.push(s.read_only === true && JSON.stringify(s.cap_drop) === "[\"ALL\"]" ? "limits-ok" : "limits-bad");
 out.push(JSON.stringify(c).includes("docker.sock") ? "socket-bad" : "socket-ok");
 console.log(out.join(" "));' <<<"${cfg}" 2>&1 || true)"
-for part in tmpfs binds user group godot limits socket; do check "(S2) ${part}: ${s2}" '[[ " ${s2} " == *" ${part}-ok "* ]]'; done
+for part in tmpfs binds user group limits socket; do check "(S2) ${part}: ${s2}" '[[ " ${s2} " == *" ${part}-ok "* ]]'; done
 
 echo "== (S3) the token through the gateway's group =="
 check "(S3) the sandbox, as ${UID_U}:${GID_U}, reads its token (it answers an authorized call)" '[[ "$(sbx /v1/project "{}")" == "200 "*"\"uid\":${UID_U},\"gid\":${GID_U}"* ]]'

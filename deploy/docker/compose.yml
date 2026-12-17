@@ -77,8 +77,6 @@ services:
       MINDSTONE_PROJECT_DIR: ${MINDSTONE_PROJECT_DIR:-}
       # What the approved folder was (engine class, device, inode), for doctor to tell when another folder is mounted.
       MINDSTONE_PROJECT_ID: ${MINDSTONE_PROJECT_ID:-}
-      # Godot in the sandbox image (install-stack.sh --with-godot), for doctor to show.
-      MINDSTONE_GODOT_VERSION: ${MINDSTONE_GODOT_VERSION:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # The DNS search domain is pinned: the host's search domain is never added to the stack's
@@ -124,9 +122,6 @@ services:
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
       dockerfile: sandbox/Dockerfile
-      args:
-        # Godot in the image (install-stack.sh --with-godot <version>, #613); empty: no Godot, the image as before.
-        GODOT_VERSION: ${MINDSTONE_GODOT_VERSION:-}
     init: true
     hostname: mindstone-sandbox
     restart: unless-stopped

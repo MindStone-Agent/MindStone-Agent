@@ -87,8 +87,6 @@ Options:
                         with MINDSTONE_PROJECT below, the Docker Compose project name
   --no-project          Remove the approval: the sandbox no longer mounts the folder (the folder
                         itself is never touched)
-  --with-godot VERSION  Build the sandbox image with Godot VERSION (as 4.8 or 4.8.1). Kept in .env
-  --without-godot       Build the sandbox image without Godot again
   --uninstall           Stop and remove the stack's containers. Data is kept; a project folder's
                         approval is removed (the folder itself is never touched)
   --help                Show this help
@@ -425,7 +423,7 @@ dc() {
     case "${name}" in
       COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
         MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID | \
-        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_GODOT_VERSION | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID) unset+=(-u "${name}") ;;
+        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID) unset+=(-u "${name}") ;;
     esac
   done
   env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
@@ -875,8 +873,6 @@ PROJECT_GID=""
 PROJECT_CASELESS=""
 PROJECT_ID=""
 ENGINE_CLASS=""
-# The Godot version a sandbox image is built with (--with-godot, P4 builds it): kept in .env as given, 4.8 or 4.8.1.
-GODOT_VERSION_RE='^[0-9]+\.[0-9]+(\.[0-9]+)?$'
 
 # (The resolved path, or "not resolved": a quote inside ${...:-} trips bash 3.2.)
 project_refuse() { fail "Refusing ${PROJECT_LABEL} (${PROJECT_RESOLVED:-not resolved}): $1. Nothing was changed."; }
@@ -1702,7 +1698,7 @@ main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
   local arg_console_port="" arg_gateway_port=""
-  local arg_project="" no_project=0 arg_godot="" without_godot=0
+  local arg_project="" no_project=0
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -1724,8 +1720,6 @@ main() {
       --without-updater) updater_mode="off"; updater_flag=1; shift ;;
       --project) [[ $# -ge 2 && -n "$2" ]] || fail "--project needs the path of a folder"; arg_project="$2"; shift 2 ;;
       --no-project) no_project=1; shift ;;
-      --with-godot) [[ $# -ge 2 && -n "$2" ]] || fail "--with-godot needs a version, as in 4.8"; arg_godot="$2"; shift 2 ;;
-      --without-godot) without_godot=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
@@ -1733,11 +1727,9 @@ main() {
   done
 
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail "--project and --no-project can't be combined."
-  [[ -z "${arg_godot}" || "${without_godot}" == 0 ]] || fail "--with-godot and --without-godot can't be combined."
-  if [[ "${uninstall}" == "1" && ( -n "${arg_project}${arg_godot}" || "${no_project}${without_godot}" != "00" ) ]]; then
-    fail "--uninstall can't be combined with --project, --no-project, --with-godot or --without-godot (it removes the project folder's approval itself)."
+  if [[ "${uninstall}" == "1" && ( -n "${arg_project}" || "${no_project}" == "1" ) ]]; then
+    fail "--uninstall can't be combined with --project or --no-project (it removes the project folder's approval itself)."
   fi
-  [[ -z "${arg_godot}" || "${arg_godot}" =~ ${GODOT_VERSION_RE} ]] || fail "--with-godot ${arg_godot}: not a Godot version; give it as 4.8 or 4.8.1. Nothing was changed."
   # A literal ~ (from a quoted --dir or --project) means the home folder.
   # shellcheck disable=SC2088
   case "${INSTALL_DIR}" in
@@ -1813,7 +1805,7 @@ MSG
   fi
 
   # -------------------------------------------------------------------------
-  # The project folder (#613) and Godot, settled before anything is downloaded, cloned, built or written: a refusal
+  # The project folder (#613), settled before anything is downloaded, cloned, built or written: a refusal
   # leaves a new install folder without .env, compose.yml or compose.project.yml, and an existing one as it was. The
   # folder comes from --project, else from .env (an earlier run), and is checked again either way.
   local wsl_hold="A project folder isn't supported on Windows yet; it needs its Windows test first. This is Windows (WSL): run the installer without --project for now, or with --no-project to remove one. Nothing was changed."
@@ -1832,14 +1824,6 @@ MSG
       PROJECT_LABEL="MINDSTONE_PROJECT_DIR in ${ENV_FILE} (from an earlier run; --no-project removes it): ${stored_project}"
       [[ "${stored_project}" == /* ]] || project_refuse "it isn't an absolute path"
       check_project_dir "${stored_project}"
-    fi
-  fi
-  local godot_version=""
-  if [[ "${without_godot}" != "1" ]]; then
-    godot_version="${arg_godot}"
-    if [[ -z "${godot_version}" ]]; then
-      godot_version="$(env_get "${ENV_FILE}" MINDSTONE_GODOT_VERSION)"
-      [[ -z "${godot_version}" || "${godot_version}" =~ ${GODOT_VERSION_RE} ]] || fail "MINDSTONE_GODOT_VERSION in ${ENV_FILE} (from an earlier run; --without-godot removes it) is ${godot_version}: not a Godot version, as 4.8 or 4.8.1. Nothing was changed."
     fi
   fi
 
@@ -2154,13 +2138,12 @@ MSG
   fi
   log "Console port:       127.0.0.1:${CONSOLE_PORT}   gateway port: 127.0.0.1:${MINDSTONE_GATEWAY_PORT}"
   log "Compose project:    ${COMPOSE_PROJECT_NAME}"
-  local project_line="" godot_line=""
+  local project_line=""
   if [[ -n "${PROJECT_DIR}" ]]; then
     project_line="Project folder: ${PROJECT_DIR}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${PROJECT_UID}:${PROJECT_GID} (${ENGINE_CLASS} engine)"
     [[ -z "${PROJECT_CASELESS}" ]] || project_line+="; the folder is case-insensitive, so every spelling of .git is mounted read-only"
     log "${project_line}"
   fi
-  [[ -z "${godot_version}" ]] || { godot_line="Godot in the sandbox: ${godot_version}"; log "${godot_line}"; }
 
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
@@ -2250,7 +2233,6 @@ MSG
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
   fi
-  if [[ -n "${godot_version}" ]]; then env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION <<<"${godot_version}"; else env_unset "${ENV_FILE}" MINDSTONE_GODOT_VERSION; fi
 
   # -------------------------------------------------------------------------
   # Files, pinned to the refs, or from the local checkouts
@@ -2628,7 +2610,6 @@ MSG
   local note_index
   for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
   [[ -z "${project_line}" ]] || printf '  %s\n' "${project_line}"
-  [[ -z "${godot_line}" ]] || printf '  %s\n' "${godot_line}"
   [[ -z "${identity_note}" ]] || printf '  %s\n' "${identity_note}"
   case "${admin_status}" in
     generated)

@@ -836,8 +836,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     configuredAgentDir: env.PI_CODING_AGENT_DIR,
     inContainer: options.inContainer ?? existsSync(options.containerMarkerPath ?? "/.dockerenv"),
   });
-  // The project folder (#613) and Godot, on a stack (the sandbox's token file is set): what the installer set
-  // (MINDSTONE_PROJECT_DIR, MINDSTONE_GODOT_VERSION) against what the sandbox has mounted.
+  // The project folder (#613), on a stack (the sandbox's token file is set): what the installer set
+  // (MINDSTONE_PROJECT_DIR) against what the sandbox has mounted.
   if (env.MINDSTONE_SANDBOX_TOKEN_FILE) {
     const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
     const result = options.sandboxProjectResult;
@@ -872,8 +872,6 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         check(checks, "warn", i === 0 ? "sandbox.project.hooks" : `sandbox.project.hooks (${i + 1})`, `${hooks.notice.charAt(0).toUpperCase()}${hooks.notice.slice(1)}`, "Read the agent's changes there before you run that git command");
       }
     }
-    const godot = (env.MINDSTONE_GODOT_VERSION || "").trim();
-    check(checks, "info", "sandbox.godot", godot ? `Godot in the sandbox: ${godot}` : "Godot isn't in the sandbox image (install-stack.sh --with-godot <version> adds it)", godot || "not installed");
   }
   if (routingMode === "pi-session") {
     // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the

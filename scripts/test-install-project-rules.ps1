@@ -1,5 +1,5 @@
 # install-stack.ps1's project folder rules (#613), run with Windows-shaped paths on any PowerShell (pwsh on Linux or
-# macOS included): the path rules, the owner rule, the Godot version, the refusal of -Project on every host for now,
+# macOS included): the path rules, the owner rule, the refusal of -Project on every host for now,
 # and -Project's refusal off Windows once that is lifted. The functions are read out of install-stack.ps1 with
 # PowerShell's own parser (which also shows the whole file parses), so what runs here is the installer's code.
 #   pwsh -NoProfile -File scripts/test-install-project-rules.ps1
@@ -19,7 +19,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($ps1, [ref]$tokens, [ref]$errors)
 Check 'install-stack.ps1 parses with no errors' ($errors.Count -eq 0) (($errors | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; ')
 $defs = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
-foreach ($name in @('ConvertTo-ProjectRulePath', 'Test-ProjectRuleInside', 'Get-ProjectPathRefusal', 'Get-ProjectOwnerRefusal', 'Get-ProjectEngineRefusal', 'Test-ProjectCaseless', 'Test-ProjectSubmodules', 'Test-GodotVersion', 'Resolve-ProjectDir', 'Exit-Install', 'Install-MindStoneStack')) {
+foreach ($name in @('ConvertTo-ProjectRulePath', 'Test-ProjectRuleInside', 'Get-ProjectPathRefusal', 'Get-ProjectOwnerRefusal', 'Get-ProjectEngineRefusal', 'Test-ProjectCaseless', 'Test-ProjectSubmodules', 'Resolve-ProjectDir', 'Exit-Install', 'Install-MindStoneStack')) {
     $def = $defs | Where-Object { $_.Name -eq $name } | Select-Object -First 1
     if ($null -eq $def) { Check "install-stack.ps1 defines $name" $false; continue }
     . ([scriptblock]::Create($def.Extent.Text))
@@ -142,10 +142,6 @@ if ($sensitive) {
 }
 [IO.Directory]::Delete($probe, $true)
 
-# --- The Godot version ------------------------------------------------------------------------------------------------
-foreach ($good in @('4.8', '4.8.1', '10.0', '4.10.12')) { Check "Godot: $good is a version" (Test-GodotVersion $good) }
-foreach ($bad in @('4.8-stable', 'v4.8', '4', '4.8.1.2', "4.8`n", ' 4.8', '4.x', '4.8;id', '')) { Check "Godot: '$($bad.Replace("`n", '\n'))' is not" (-not (Test-GodotVersion $bad)) }
-
 # --- -Project refused on every host, for now --------------------------------------------------------------------------
 # The installer prints its error on the host (the information stream) and then stops with a general one: both are read.
 function Invoke-Installer([hashtable]$Arguments) {
@@ -157,8 +153,7 @@ foreach ($run in @(
     @{ Project = 'C:\Users\Dev\game' },
     @{ Project = '/home/dev/game' },
     @{ Project = 'C:\Users\Dev\game'; NoProject = $true },
-    @{ Project = 'C:\Users\Dev\game'; Uninstall = $true },
-    @{ Project = 'C:\Users\Dev\game'; WithGodot = '4.8' }
+    @{ Project = 'C:\Users\Dev\game'; Uninstall = $true }
 )) {
     $printed = Invoke-Installer $run
     Check "-Project ($(($run.Keys | Sort-Object) -join ', ')) is refused with the not-yet message, and stops" ($printed.Contains("[MindStone install error] $notYet") -and $printed.Contains('STOPPED: The MindStone install stopped')) $printed
@@ -173,10 +168,6 @@ $printed = Invoke-Installer @{ Dir = $stored }
 Check 'a stored MINDSTONE_PROJECT_DIR is refused with the not-yet message, naming -NoProject, and stops' ($printed.Contains("[MindStone install error] $notYet MINDSTONE_PROJECT_DIR is set in") -and $printed.Contains('run with -NoProject to remove it.') -and $printed.Contains('STOPPED: The MindStone install stopped')) $printed
 Check 'and .env is left as it was' ([IO.File]::ReadAllText((Join-Path $stored '.env')) -eq $before)
 [IO.Directory]::Delete($stored, $true)
-$printed = Invoke-Installer @{ WithGodot = 'v4.8' }
-Check '-WithGodot v4.8 is refused before anything else' ($printed.Contains('-WithGodot v4.8: not a Godot version; give it as 4.8 or 4.8.1. Nothing was changed.') -and $printed.Contains('STOPPED:')) $printed
-$printed = Invoke-Installer @{ WithGodot = '4.8'; WithoutGodot = $true }
-Check '-WithGodot with -WithoutGodot is refused' ($printed.Contains("-WithGodot and -WithoutGodot can't be combined.") -and $printed.Contains('STOPPED:')) $printed
 
 # --- Once that refusal is lifted: off Windows, -Project points to install-stack.sh -------------------------------
 $S = @{ RollbackArmed = $false }

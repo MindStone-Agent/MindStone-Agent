@@ -15,7 +15,6 @@
 #   (P7)  --no-project removes the files and keys; --uninstall does too, and never touches the folder
 #   (P8)  the engine's class from docker info, per engine     (P9) the sandbox's ids per class
 #   (P10) the compose files, read as text (docker compose config runs on a Docker host: smoke-project-folder-stack)
-#   (P11) --with-godot: the version checked, stored as given, kept, removed by --without-godot
 #   (P12) a stored folder that stopped being usable refuses the re-run, naming .env and --no-project
 #   (P14) a git that ignores GIT_NO_LAZY_FETCH (from its version): a warning when a checkout is described, never a refusal
 #   (P13) no shell variable sets the folder
@@ -130,7 +129,7 @@ case "$1 $2" in
 esac
 if [[ "$1" == compose ]]; then
   # What Compose would read from the calling shell: each new key, or "-" when it isn't set there.
-  echo "docker $* | shell: PD=${MINDSTONE_PROJECT_DIR--} SU=${MINDSTONE_SANDBOX_UID--} SG=${MINDSTONE_SANDBOX_GID--} GV=${MINDSTONE_GODOT_VERSION--} CL=${MINDSTONE_PROJECT_CASELESS--} SS=${MINDSTONE_SANDBOX_SCRATCH_SIZE--}" >>"${CALLS}"
+  echo "docker $* | shell: PD=${MINDSTONE_PROJECT_DIR--} SU=${MINDSTONE_SANDBOX_UID--} SG=${MINDSTONE_SANDBOX_GID--} CL=${MINDSTONE_PROJECT_CASELESS--} SS=${MINDSTONE_SANDBOX_SCRATCH_SIZE--}" >>"${CALLS}"
 else
   echo "docker $*" >>"${CALLS}"
 fi
@@ -231,7 +230,7 @@ REALHOME="${PARENT}/realhome"; mkdir -p "${REALHOME}"
 ME="$(id -u)"; MYGID="$(id -g)"
 printf '%s\t%s\n' "${ME}" "${REALHOME}" 1500 /home/projtest 999 /var/lib/svc 1000 /home/first 65534 /nonexistent >"${ACCOUNTS}"
 unset XDG_CONFIG_HOME CONSOLE_PORT MINDSTONE_GATEWAY_PORT MINDSTONE_DIR MINDSTONE_REF CONSOLE_REF MINDSTONE_PROJECT DOCKER_HOST
-unset MINDSTONE_PROJECT_DIR MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_GODOT_VERSION MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_SCRATCH_SIZE
+unset MINDSTONE_PROJECT_DIR MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_SCRATCH_SIZE
 P="${PARENT}/projects"; mkdir -p "${P}"
 mkrepo() { mkdir -p "$1"; "${REAL_GIT}" -C "$1" -c init.defaultBranch=main init -q; printf 'extends Node\n' >"$1/main.gd"; "${REAL_GIT}" -C "$1" add main.gd; "${REAL_GIT}" -C "$1" -c user.name=t -c user.email=t@example.com commit -qm init; }
 GAME="${P}/game"; mkrepo "${GAME}"
@@ -279,6 +278,7 @@ git_reads_only() {
 check "(P2) nothing in the folder was created, changed or run (git, sealed, only reads its index and its configuration files, fsmonitor off)" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]] && grep -q "^git .*${GAME}" "${CALLS}" && git_reads_only'
 check "(P4) the summary names the folder, the mount, .git read-only, the ids and the engine" '[[ "${out##*MindStone is running.}" == *"Project folder: ${GAME}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${ME}:${MYGID} (vm engine)"* ]]'
 
+
 echo "== (P3) every compose call carries the file set, and no key from the shell =="
 files_order() { grep "^docker compose --project-directory " "${CALLS}" | sed 's/ | shell:.*//' | while IFS= read -r line; do
   printf '%s\n' "$(grep -o -- "-f [^ ]*" <<<"${line}" | sed 's/^-f //' | xargs -n1 basename | tr '\n' ' ')"; done | sort -u; }
@@ -286,10 +286,10 @@ want_files="compose.yml compose.project.yml ${CASELESS:+compose.project-caseless
 check "(P3) every docker compose call has -f compose.yml then the project files (${want_files})" '[[ "$(files_order)" == "${want_files}" && "$(grep -c "^docker compose " "${CALLS}")" -ge 3 ]]'
 # (Setup steps that need an earlier install to have worked don't stop the smoke when it didn't: its checks fail.)
 printf 'services: {}\n' >"${A}/compose.override.yml" 2>/dev/null || true
-MINDSTONE_PROJECT_DIR=/evil MINDSTONE_SANDBOX_UID=0 MINDSTONE_SANDBOX_GID=0 MINDSTONE_GODOT_VERSION=9.9 MINDSTONE_PROJECT_CASELESS=0 MINDSTONE_SANDBOX_SCRATCH_SIZE=64g run "${A}"
+MINDSTONE_PROJECT_DIR=/evil MINDSTONE_SANDBOX_UID=0 MINDSTONE_SANDBOX_GID=0 MINDSTONE_PROJECT_CASELESS=0 MINDSTONE_SANDBOX_SCRATCH_SIZE=64g run "${A}"
 check "(P3) with compose.override.yml: compose.yml, the override, then the project files" '[[ "$(files_order)" == "compose.yml compose.override.yml compose.project.yml ${CASELESS:+compose.project-caseless.yml }" ]]'
-check "(P3) the new keys exported in the shell never reach Compose (it reads them from .env)" '[[ "${rc}" == 0 ]] && grep -q "^docker compose --project-directory " "${CALLS}" && ! grep "^docker compose --project-directory " "${CALLS}" | grep -vq "shell: PD=- SU=- SG=- GV=- CL=- SS=-$"'
-check "(P13) and the folder in the shell isn't taken for one: .env keeps the approved folder" '[[ "$(value "${A}" MINDSTONE_PROJECT_DIR)" == "${GAME}" && "$(value "${A}" MINDSTONE_SANDBOX_UID)" == "${ME}" && -z "$(value "${A}" MINDSTONE_GODOT_VERSION)" ]]'
+check "(P3) the new keys exported in the shell never reach Compose (it reads them from .env)" '[[ "${rc}" == 0 ]] && grep -q "^docker compose --project-directory " "${CALLS}" && ! grep "^docker compose --project-directory " "${CALLS}" | grep -vq "shell: PD=- SU=- SG=- CL=- SS=-$"'
+check "(P13) and the folder in the shell isn't taken for one: .env keeps the approved folder" '[[ "$(value "${A}" MINDSTONE_PROJECT_DIR)" == "${GAME}" && "$(value "${A}" MINDSTONE_SANDBOX_UID)" == "${ME}" ]]'
 rm -f "${A}/compose.override.yml"
 
 echo "== (P5) a bare re-run keeps everything =="
@@ -911,26 +911,6 @@ check "(P7) --uninstall stops the stack with the project's files, so the sandbox
 check "(P7) --uninstall removes compose.project.yml and the four keys, and says a reinstall needs --project" '[[ ! -e "${A}/compose.project.yml" && ! -e "${A}/compose.project-caseless.yml" && -z "$(value "${A}" MINDSTONE_PROJECT_DIR)$(value "${A}" MINDSTONE_SANDBOX_UID)$(value "${A}" MINDSTONE_SANDBOX_GID)$(value "${A}" MINDSTONE_PROJECT_CASELESS)$(value "${A}" MINDSTONE_PROJECT_ID)" && "${out}" == *"a reinstall"*"needs --project again"* ]]'
 check "(P7) --uninstall never touches the folder" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]]'
 
-echo "== (P11) --with-godot =="
-G="${S}/godot"
-for bad in 4.8-stable v4.8 4 4.8.1.2 "4.8 " 4.x "4.8;id" ""; do
-  run "${S}/godot-bad" --with-godot "${bad}"
-  check "(P11) --with-godot '${bad}' is refused before anything is made" '[[ "${rc}" != 0 && ! -e "${S}/godot-bad" ]]'
-done
-run "${G}" --with-godot 4.8
-check "(P11) --with-godot 4.8 is stored exactly as given" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"Godot in the sandbox: 4.8"* ]]'
-run "${G}"
-check "(P11) a bare re-run keeps it" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 ]]'
-run "${G}" --with-godot 4.8.1
-check "(P11) another version replaces it" '[[ "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8.1 ]]'
-run "${G}" --with-godot 4.8 --without-godot
-check "(P11) --with-godot with --without-godot is refused" '[[ "${rc}" != 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8.1 ]]'
-{ sed -i.bak 's/^MINDSTONE_GODOT_VERSION=.*/MINDSTONE_GODOT_VERSION=4.8;id/' "${G}/.env" && rm -f "${G}/.env.bak"; } 2>/dev/null || true
-run "${G}"
-check "(P11) a stored version that isn't one refuses the re-run, naming .env and --without-godot" '[[ "${rc}" != 0 && "${out}" == *"MINDSTONE_GODOT_VERSION in ${G}/.env (from an earlier run; --without-godot removes it)"* ]]'
-run "${G}" --without-godot
-check "(P11) --without-godot removes it" '[[ "${rc}" == 0 && -z "$(value "${G}" MINDSTONE_GODOT_VERSION)" && "${out}" != *"Godot in the sandbox"* ]]'
-
 echo "== (P10) the compose files, read as text =="
 CY="${ROOT}/deploy/docker/compose.yml"; PY_="${ROOT}/deploy/docker/compose.project.yml"; CL="${ROOT}/deploy/docker/compose.project-caseless.yml"
 sandbox_block="$(awk '/^  sandbox:$/{on=1; next} on && /^  [a-z]/{exit} on' "${CY}")"
@@ -939,8 +919,8 @@ check "(P10) the sandbox runs as MINDSTONE_SANDBOX_UID:GID, 1000 by default" 'gr
 check "(P10) it joins the gateway's group 1000" 'grep -qxF "    group_add: [\"1000\"]" <<<"${sandbox_block}"'
 check "(P10) its /workspace tmpfs belongs to the same ids" 'grep -qF "/workspace:size=\${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=\${MINDSTONE_SANDBOX_UID:-1000},gid=\${MINDSTONE_SANDBOX_GID:-1000}," <<<"${sandbox_block}"'
 check "(P10) its limits are unchanged: read-only root, no capabilities, no new privileges, the sandbox network only" 'grep -qxF "    read_only: true" <<<"${sandbox_block}" && grep -qxF "    cap_drop: [ALL]" <<<"${sandbox_block}" && grep -qxF "      - no-new-privileges:true" <<<"${sandbox_block}" && grep -qxF "    networks: [sandbox]" <<<"${sandbox_block}"'
-check "(P10) the build takes GODOT_VERSION from MINDSTONE_GODOT_VERSION, empty by default" 'grep -qxF "        GODOT_VERSION: \${MINDSTONE_GODOT_VERSION:-}" <<<"${sandbox_block}"'
-check "(P10) the gateway is told the folder and the Godot version" 'grep -qxF "      MINDSTONE_PROJECT_DIR: \${MINDSTONE_PROJECT_DIR:-}" <<<"${gateway_block}" && grep -qxF "      MINDSTONE_GODOT_VERSION: \${MINDSTONE_GODOT_VERSION:-}" <<<"${gateway_block}"'
+check "(P10) the sandbox's build takes no build argument" '! grep -qE "^      args:" <<<"${sandbox_block}"'
+check "(P10) the gateway is told the folder" 'grep -qxF "      MINDSTONE_PROJECT_DIR: \${MINDSTONE_PROJECT_DIR:-}" <<<"${gateway_block}"'
 check "(P10) the overlay binds the folder in long syntax at /workspace/project, never creating it" '[[ "$(grep -cE "^ +- type: bind$" "${PY_}")" == 2 && "$(grep -cE "^ +create_host_path: false$" "${PY_}")" == 2 ]] && grep -qxF "        target: /workspace/project" "${PY_}" && grep -qF "source: \${MINDSTONE_PROJECT_DIR:?" "${PY_}"'
 check "(P10) and its .git read-only over it" 'awk "/target: \\/workspace\\/project\\/.git\$/{t=1} t && /read_only: true/{print; exit}" "${PY_}" | grep -q read_only && grep -qF "source: \${MINDSTONE_PROJECT_DIR:?no project folder in .env}/.git" "${PY_}"'
 check "(P10) the overlay adds /scratch and the exec server's three variables (the folder, scratch, the folder's host path), nothing else" '[[ "$(grep -cE "^      - /scratch:" "${PY_}")" == 1 && "$(grep -cE "^    [a-z_]+:" "${PY_}")" == 3 && "$(grep -cE "^      SANDBOX_[A-Z_]+:" "${PY_}")" == 3 ]] && grep -qxF "      SANDBOX_PROJECT_DIR: /workspace/project" "${PY_}" && grep -qxF "      SANDBOX_SCRATCH_DIR: /scratch" "${PY_}" && grep -qxF "      SANDBOX_PROJECT_HOST_DIR: \${MINDSTONE_PROJECT_DIR:?no project folder in .env}" "${PY_}" && ! grep -qE "^  [a-z]" <(sed -n "/^services:/,\$p" "${PY_}" | tail -n +2 | grep -v "^  sandbox:")'

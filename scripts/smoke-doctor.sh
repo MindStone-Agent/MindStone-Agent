@@ -281,7 +281,7 @@ set_decision ""
 # The project folder (#613): the doctor asks the sandbox (POST /v1/project, a stand-in here) and compares it with what
 # the installer set (MINDSTONE_PROJECT_DIR). D1 mounted as the installer mounts it; D2 set but not mounted (a stack
 # started without compose.project.yml); D3 mounted with a problem (.git writable); D4 mounted but unknown to the
-# gateway; D5 no folder; D9 and D10 hook managers in .git/hooks; and Godot's line.
+# gateway; D5 no folder; D9 and D10 hook managers in .git/hooks.
 SANDBOX_STUB_PORT="$(( ${MINDSTONE_SMOKE_PORT_BASE:-19800} + 92 ))"
 PROJECT_STATE="$TMP_DIR/project-state.json"
 printf '%s\n' "$(openssl rand -hex 32)" >"$TMP_DIR/sandbox-token"
@@ -297,14 +297,13 @@ sandbox_stub=$!
 # Both stand-ins go with the smoke, the decision model's included (its trap is replaced here).
 trap 'kill "$sandbox_stub" "$systemone_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$SANDBOX_STUB_PORT") 2>/dev/null && break; sleep 0.1; done
-project_doctor() { MINDSTONE_SANDBOX_TOKEN_FILE="$TMP_DIR/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:$SANDBOX_STUB_PORT" "$@" ./scripts/mindstone doctor 2>&1 | grep -E -A1 "sandbox\.(project|godot)" || true; }
+project_doctor() { MINDSTONE_SANDBOX_TOKEN_FILE="$TMP_DIR/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:$SANDBOX_STUB_PORT" "$@" ./scripts/mindstone doctor 2>&1 | grep -E -A1 "sandbox\.project" || true; }
 # dcheck NAME PATTERN: the doctor's project lines hold PATTERN (a grep -E pattern), or the smoke stops naming NAME.
 dcheck() { if grep -Eq -- "$2" <<<"$line"; then echo "ok: $1"; else echo "FAIL: $1"; exit 1; fi; }
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500}' >"$PROJECT_STATE"
-line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_GODOT_VERSION=4.8)"; printf '%s\n' "$line"
+line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
 dcheck "(D1) mounted as the installer mounts it: a pass naming the folder, .git read-only and the ids" '\[pass\] sandbox\.project: Project folder /home/dev/game is mounted read-write at /workspace/project; \.git is read-only; the sandbox runs as 1500:1500'
 dcheck "(D1) mounted, but the sandbox is off: a warning" "\\[warn\\] sandbox\\.project\\.tools: .*shell tools don't run in the sandbox \\(sandbox\\.enabled is off\\)"
-dcheck "(D1) Godot's version" '\[info\] sandbox\.godot: Godot in the sandbox: 4\.8'
 # The folder mounted against the one approved (its device and inode, recorded by the installer), on native Linux.
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500,"dev":"2049","ino":"131074"}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_PROJECT_ID=native-linux:2049:131074)"; printf '%s\n' "$line"
@@ -326,7 +325,6 @@ printf '{"project":null,"mounted":false,"gitReadOnly":false,"uid":1000,"gid":100
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
 dcheck "(D2) set but not mounted: a fail saying the stack was started without the installer's files" "\\[fail\\] sandbox\\.project: .*A project folder is set \\(/home/dev/game\\) but the sandbox doesn't have it mounted: the stack was started without the installer's files"
 dcheck "(D2) and how to start it with the project files, the caseless one included" 'compose\.project\.yml \[-f compose\.project-caseless\.yml\] up -d'
-dcheck "(D2) no Godot: says how to add it" "Godot isn't in the sandbox image \\(install-stack\\.sh --with-godot <version> adds it\\)"
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":false,"uid":1500,"gid":1500,"problem":"/workspace/project/.git is mounted read-write"}' >"$PROJECT_STATE"
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
 dcheck "(D3) mounted with a problem: a fail naming it" "\\[fail\\] sandbox\\.project: .*isn't mounted as the installer mounts it"
@@ -342,7 +340,7 @@ kill "$sandbox_stub" 2>/dev/null || true
 line="$(project_doctor env MINDSTONE_PROJECT_DIR=/home/dev/game)"; printf '%s\n' "$line"
 dcheck "(D6) a sandbox that doesn't answer: a warning, not a pass" "\\[warn\\] sandbox\\.project: A project folder is set \\(/home/dev/game\\), but whether the sandbox has it mounted can't be checked"
 # Without a sandbox (a native install) there is no project line at all.
-line="$(MINDSTONE_PROJECT_DIR=/home/dev/game ./scripts/mindstone doctor 2>&1 | grep -E "sandbox\.(project|godot)" || true)"
+line="$(MINDSTONE_PROJECT_DIR=/home/dev/game ./scripts/mindstone doctor 2>&1 | grep -E "sandbox\.project" || true)"
 if [[ -n "$line" ]]; then echo "FAIL: (D7) a native install has no project line"; exit 1; fi
 echo "ok: (D7) a native install has no project line"
 

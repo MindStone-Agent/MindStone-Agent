@@ -246,8 +246,6 @@ The list is a denylist. The Admin's approval is the control: approve a folder ma
 
 **Resetting and re-cloning.** Reset the folder in place, as its owner: `git checkout -- . && git clean -fdx`. Never delete and re-create the folder or its `.git` while the stack runs: the mounts hold the old ones, and the agent would go on working in a folder that is gone. To re-clone, stop the stack (`docker compose stop`, or `--uninstall`), re-clone, then run the installer again.
 
-**Godot.** `--with-godot <version>` (as `4.8`) builds the sandbox image with that Godot version; `.env` keeps it (`MINDSTONE_GODOT_VERSION`) and `--without-godot` removes it. `mindstone doctor` shows it (`sandbox.godot`).
-
 **Checking it.** `docker compose exec gateway ./scripts/mindstone doctor`:
 - `sandbox.project` passes when the folder is mounted with a read-only `.git`, and names the ids the sandbox runs as;
 - it fails when a folder is set but not mounted, or mounted otherwise than the installer mounts it (a submodule in it, another repository inside it or a git setting that points into it included, each named), and on native Linux when the folder mounted isn't the one approved ("The project folder changed since it was approved");
