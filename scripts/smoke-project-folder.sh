@@ -268,7 +268,7 @@ run "${A}" --project "${P}/game-link"
 check "(P1) the install goes ahead" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* ]]'
 check "(P1) .env holds the resolved folder, not the link" '[[ "$(value "${A}" MINDSTONE_PROJECT_DIR)" == "${GAME}" ]]'
 check "(P1) .env holds the folder owner's uid and gid" '[[ "$(value "${A}" MINDSTONE_SANDBOX_UID)" == "${ME}" && "$(value "${A}" MINDSTONE_SANDBOX_GID)" == "${MYGID}" ]]'
-check "(P1) .env records what the folder was: the engine's class, the folder's device and inode" '[[ "$(value "${A}" MINDSTONE_PROJECT_ID)" == "vm:$(stat -f "%d:%i" "${GAME}" 2>/dev/null || stat -c "%d:%i" "${GAME}")" ]]'
+check "(P1) .env records what the folder was: the engine's class, the folder's device and inode" '[[ "$(value "${A}" MINDSTONE_PROJECT_ID)" == "vm:$(stat -c "%d:%i" "${GAME}" 2>/dev/null || stat -f "%d:%i" "${GAME}")" ]]'
 check "(P1) compose.project.yml is this checkout's" 'cmp -s "${A}/compose.project.yml" "${ROOT}/deploy/docker/compose.project.yml"'
 if [[ -n "${CASELESS}" ]]; then
   check "(P1) a case-insensitive folder: MINDSTONE_PROJECT_CASELESS=1 and compose.project-caseless.yml" '[[ "$(value "${A}" MINDSTONE_PROJECT_CASELESS)" == 1 ]] && cmp -s "${A}/compose.project-caseless.yml" "${ROOT}/deploy/docker/compose.project-caseless.yml"'
@@ -531,9 +531,11 @@ bare() { # bare LABEL REL: the repo P/LABEL holds the folder REL git would use a
 # objectſ with a long s, U+017F): refused there, as git uses the folder; accepted on a case-sensitive disk, where it
 # doesn't.
 bare_fs() {
+  # The label in a variable of its own: check evaluates its expression in its own function, where $1 is the title.
+  local bare_label="$1"
   if [[ -n "${CASELESS}" ]]; then bare "$1" "$2"; return 0; fi
-  run "${S}/$1" --project "${P}/$1"
-  check "(P6) $1: on a case-sensitive disk git doesn't use that folder: accepted" '[[ "${rc}" == 0 && "$(value "${S}/$1" MINDSTONE_PROJECT_DIR)" == "${P}/$1" ]]'
+  run "${S}/${bare_label}" --project "${P}/${bare_label}"
+  check "(P6) ${bare_label}: on a case-sensitive disk git doesn't use that folder: accepted" '[[ "${rc}" == 0 && "$(value "${S}/${bare_label}" MINDSTONE_PROJECT_DIR)" == "${P}/${bare_label}" ]]'
 }
 mkrepo "${P}/nested-bare-refs"; mkdir -p "${P}/nested-bare-refs/engine/refs"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-refs/engine/HEAD"; bare nested-bare-refs engine
 mkrepo "${P}/nested-bare-objects"; mkdir -p "${P}/nested-bare-objects/engine/objects"; printf 'ref: refs/heads/main\n' >"${P}/nested-bare-objects/engine/HEAD"; bare nested-bare-objects engine
@@ -701,8 +703,10 @@ GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-program.gitconfig" PATH="${P}/cfg-
 # A relative PATH entry is a folder in the project wherever git runs the program: refused.
 mkrepo "${P}/cfg-global-path-relative"; global_cfg cfg-global-path-relative core.pager 'mypager -R'
 GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-relative.gitconfig" PATH="relbin:${PATH}" refused_exact cfg-global-path-relative "git runs a command the shell would look for in the folder (core.pager = mypager -R, $(GLOBAL_AT cfg-global-path-relative); your PATH holds relbin, which leads to relbin/mypager in the folder), ${SETTING_WHY}; take relbin off PATH, or give core.pager the program's full path" --project "${P}/cfg-global-path-relative"
-mkrepo "${P}/cfg-global-path-after"; mkdir -p "${P}/cfg-global-path-after/bin"; global_cfg cfg-global-path-after core.pager 'less -R'
-GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-after.gitconfig" PATH="${PATH}:${P}/cfg-global-path-after/bin" run "${S}/cfg-global-path-after" --project "${P}/cfg-global-path-after"
+# The program is this smoke's own stand-in, in a folder of its own ahead of the project's on PATH (no host program).
+mkrepo "${P}/cfg-global-path-after"; mkdir -p "${P}/cfg-global-path-after/bin" "${TMP_DIR}/path-after"; global_cfg cfg-global-path-after core.pager 'sealpager -R'
+printf '#!/bin/sh\ncat\n' >"${TMP_DIR}/path-after/sealpager"; chmod +x "${TMP_DIR}/path-after/sealpager"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/cfg-global-path-after.gitconfig" PATH="${TMP_DIR}/path-after:${PATH}:${P}/cfg-global-path-after/bin" run "${S}/cfg-global-path-after" --project "${P}/cfg-global-path-after"
 check "(P6c) cfg-global-path-after: a program found on PATH before a folder of the project is accepted" '[[ "${rc}" == 0 && "$(value "${S}/cfg-global-path-after" MINDSTONE_PROJECT_DIR)" == "${P}/cfg-global-path-after" ]]'
 # The repository's own: an include of a link in .git to a file in the tree; a command that is a link in .git to a
 # script in the tree; a hooks folder that is a link, outside, whose target in the folder isn't made yet.

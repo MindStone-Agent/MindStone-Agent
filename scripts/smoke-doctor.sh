@@ -297,7 +297,20 @@ sandbox_stub=$!
 # Both stand-ins go with the smoke, the decision model's included (its trap is replaced here).
 trap 'kill "$sandbox_stub" "$systemone_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$SANDBOX_STUB_PORT") 2>/dev/null && break; sleep 0.1; done
-project_doctor() { MINDSTONE_SANDBOX_TOKEN_FILE="$TMP_DIR/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:$SANDBOX_STUB_PORT" "$@" ./scripts/mindstone doctor 2>&1 | grep -E -A1 "sandbox\.project" || true; }
+# The doctor's project lines, as `mindstone doctor` builds and prints them (getMindStoneDoctorReport, the sandbox asked
+# with sandboxProjectDoctorResult), but asking the stand-in sandbox with plain fetch: the CLI's own fetch keeps to the
+# stack network and refuses a loopback sandbox when this smoke runs in a container (/.dockerenv), as a CI runner may.
+# The doctor's code is the product's; only the transport to the stand-in is the test's. D7 runs the CLI itself.
+cat >"$TMP_DIR/project-doctor.mjs" <<'JS'
+import { pathToFileURL } from "node:url";
+const core = await import(pathToFileURL(`${process.cwd()}/packages/mindstone-core/dist/index.js`).href);
+const sandboxProjectResult = await core.sandboxProjectDoctorResult(process.env, { fetchImpl: fetch });
+const report = core.getMindStoneDoctorReport({ ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
+for (const check of report.checks) {
+  process.stdout.write(`[${check.severity}] ${check.id}: ${check.title}${check.detail ? `\n    ${check.detail}` : ""}\n`);
+}
+JS
+project_doctor() { MINDSTONE_SANDBOX_TOKEN_FILE="$TMP_DIR/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:$SANDBOX_STUB_PORT" "$@" node "$TMP_DIR/project-doctor.mjs" 2>&1 | grep -E -A1 "sandbox\.project" || true; }
 # dcheck NAME PATTERN: the doctor's project lines hold PATTERN (a grep -E pattern), or the smoke stops naming NAME.
 dcheck() { if grep -Eq -- "$2" <<<"$line"; then echo "ok: $1"; else echo "FAIL: $1"; exit 1; fi; }
 printf '{"project":"/workspace/project","mounted":true,"gitReadOnly":true,"uid":1500,"gid":1500}' >"$PROJECT_STATE"

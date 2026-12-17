@@ -174,7 +174,7 @@ run
 want_like "${S}/updater.json" lastSeen "20*Z" "heartbeat"
 want "${S}/updater.json" repo MindStone-Agent/MindStone-Agent "the heartbeat names the updater's own repo"
 [[ ! -f "${S}/status.json" ]] || { echo "no request should write no status" >&2; exit 1; }
-[[ "$(stat -f '%Lp' "${S}" 2>/dev/null || stat -c '%a' "${S}")" == 755 ]] || { echo "the status folder should be 755" >&2; exit 1; }
+[[ "$(stat -c '%a' "${S}" 2>/dev/null || stat -f '%Lp' "${S}")" == 755 ]] || { echo "the status folder should be 755" >&2; exit 1; }
 
 # --- 2. A held lock: the request is left alone.
 request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:00:00Z"}'
@@ -215,12 +215,12 @@ BK="$(field "${S}/status.json" backup)"
 # U1 (#613): the installer got no project flag (the exact arguments are checked above), and the folder is still in .env.
 grep -q -- "--project\|--no-project" "${T}/installs.log" && { echo "U1: the updater should never pass a project flag: $(cat "${T}/installs.log")" >&2; exit 1; }
 grep -qx "MINDSTONE_PROJECT_DIR=/home/dev/game" "${DIR}/.env" || { echo "U1: the project folder should still be in .env" >&2; exit 1; }
-[[ "$(stat -f '%Lp' "${BK}" 2>/dev/null || stat -c '%a' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
+[[ "$(stat -c '%a' "${BK}" 2>/dev/null || stat -f '%Lp' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
 grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }
 # The Console's database is in the backup (#453), private, and the status names the version updated from.
 [[ "$(cat "${BK}/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || { echo "the backup should hold the Console's database dump" >&2; exit 1; }
-[[ "$(stat -f '%Lp' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -c '%a' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
+[[ "$(stat -c '%a' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -f '%Lp' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
 want "${S}/status.json" fromVersion 0.2.0-beta "the version updated from (#453)"
 # macOS (this machine, or the stub's default): the heartbeat carries no linger field.
 node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
