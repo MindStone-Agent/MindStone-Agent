@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -1183,7 +1183,8 @@ export function piSessionFinalModelError(capture: Pick<PiSessionEventCapture, "e
     if (event.stopReason !== "error") return undefined;
     // Cut generously here: the caller masks credentials and then cuts to what it shows, in that order,
     // so a credential is never cut in half before it is masked.
-    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? event.errorMessage.trim().slice(0, 4_000) : "no detail was given";
+    // A key command that failed is said without its text (Pi's words end with the command).
+    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? withoutKeyCommandText(event.errorMessage.trim()).slice(0, 4_000) : "no detail was given";
   }
   return undefined;
 }

@@ -12,6 +12,11 @@
 #     "first available model" fallback never picks that provider
 #   - auth.json key ($VAR) unset; and the same key with its value in the credential's own env (reaches the stub)
 #   - a header's unset variable keeps Pi's own error, naming that variable, in both routing modes
+#   - a local provider's key reading another provider's variable ($OPENAI_API_KEY), which its pinned rule refuses:
+#     both routing modes say the refusal, naming both variables, never as a missing key
+#   - a key command that fails (allowed only with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1): both routing modes say
+#     Pi's error without the command's text
+#   - no answer or log line of a turn that doesn't reach the provider carries a seeded value or the command's text
 #   - the variable set and the gateway restarted: the stub gets the turn with Authorization: Bearer <value>
 # Each check fails with "FAIL <case>: <what>", the names the mutation harness looks for. SMOKE_KEEP_GOING=1 runs
 # every check before failing.
@@ -31,6 +36,8 @@ STUB_PORT="$((SMOKE_PORT_BASE + 151))"
 KEY_VAR="MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"
 KEY_VALUE="missing-key-smoke-local-openai-7731"
 STORED_ENV_VALUE="missing-key-smoke-stored-env-7731"
+# Part of the failing key command's text: Pi's error ends with the command, and the gateway cuts it.
+COMMAND_TEXT="missing-key-smoke-command-text-7731"
 stop_gateway() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
   local pid
@@ -42,13 +49,13 @@ cleanup() {
   rm -rf "${TEMP_RUNTIME}" "${SCRATCH}"
 }
 trap cleanup EXIT
-unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES MSA_ALLOW_HOST_PROVIDER_ENV SMOKE_HEADER_VALUE_MISSING
+unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES MSA_ALLOW_HOST_PROVIDER_ENV SMOKE_HEADER_VALUE_MISSING OPENAI_API_KEY
 unset "${KEY_VAR}"
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
 export STUB_LOG="${TEMP_RUNTIME}/stub.log"
-export STUB_PORT GATEWAY_PORT PROJECT_ROOT KEY_VAR KEY_VALUE STORED_ENV_VALUE
+export STUB_PORT GATEWAY_PORT PROJECT_ROOT KEY_VAR KEY_VALUE STORED_ENV_VALUE COMMAND_TEXT
 export SMOKE_GW_TOKEN="missing-key-smoke-service-token-7731"
 export SMOKE_ADMIN_TOKEN="missing-key-smoke-admin-token-7731"
 mkdir -p "${PI_CODING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
@@ -109,11 +116,13 @@ else:
 PY
 }
 
-# $1: "unset" starts the gateway without the key variable, "blank" with it set to spaces, "set" with its value.
+# $1: "unset" starts the gateway without the key variable, "blank" with it set to spaces, "set" with its value,
+# "commands" with its value and MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1, so a key command runs.
 start_gateway() {
   stop_gateway
   case "$1" in
     set) env -u SMOKE_HEADER_VALUE_MISSING "${KEY_VAR}=${KEY_VALUE}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 & ;;
+    commands) env -u SMOKE_HEADER_VALUE_MISSING "${KEY_VAR}=${KEY_VALUE}" MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1 ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 & ;;
     blank) env -u SMOKE_HEADER_VALUE_MISSING "${KEY_VAR}=   " ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 & ;;
     *) env -u SMOKE_HEADER_VALUE_MISSING -u "${KEY_VAR}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 & ;;
   esac
@@ -148,12 +157,15 @@ node "${SCRATCH}/stub.cjs" &
 stub_pid=$!
 
 # One owner turn, checked. TURN_EXPECT: "missing" (the answer names the provider and each of TURN_VARS, the stub
-# gets nothing, a route log line names the model and the variables), "header" (the answer is Pi's own error naming
-# TURN_VARS, the stub gets nothing), "nothing-sent" (only that the stub gets nothing), or "reach" (the stub gets the
-# turn with Authorization: Bearer TURN_BEARER and the reply is the stub's).
+# gets nothing, a route log line names the model and the variables), "refused" (the same, but the answer is the key
+# source refusal, never a missing key), "header" (the answer is Pi's own error naming TURN_VARS, the stub gets
+# nothing), "command" (the answer is Pi's error for a key command that failed, without the command's text),
+# "nothing-sent" (only that the stub gets nothing), or "reach" (the stub gets the turn with Authorization: Bearer
+# TURN_BEARER and the reply is the stub's). On every case but "reach", neither the answer nor the gateway log since
+# the turn carries KEY_VALUE, STORED_ENV_VALUE or COMMAND_TEXT.
 cat >"${SCRATCH}/turn.mjs" <<'JS'
 import fs from "node:fs";
-const { GATEWAY_PORT, SMOKE_GW_TOKEN, STUB_LOG, MINDSTONE_AGENT_RUNTIME_DIR, TURN_LABEL, TURN_MODEL, TURN_EXPECT, TURN_VARS = "", TURN_BEARER = "" } = process.env;
+const { GATEWAY_PORT, SMOKE_GW_TOKEN, STUB_LOG, MINDSTONE_AGENT_RUNTIME_DIR, TURN_LABEL, TURN_MODEL, TURN_EXPECT, TURN_VARS = "", TURN_BEARER = "", KEY_VALUE, STORED_ENV_VALUE, COMMAND_TEXT } = process.env;
 const gatewayLog = `${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`;
 const logOffset = fs.existsSync(gatewayLog) ? fs.statSync(gatewayLog).size : 0;
 const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -174,6 +186,8 @@ await new Promise((resolve) => setTimeout(resolve, 300));
 const log = fs.readFileSync(gatewayLog).subarray(logOffset).toString("utf8");
 const sent = stubLines().slice(stubBefore);
 const vars = TURN_VARS.split(",").filter(Boolean);
+// A variable is named as a whole name: OPENAI_API_KEY is not named by MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY.
+const names = (said, name) => new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`).test(said);
 const provider = TURN_MODEL.split("/")[0];
 const problems = [];
 if (TURN_EXPECT === "reach") {
@@ -184,17 +198,29 @@ if (TURN_EXPECT === "reach") {
   else if (chat.headers.authorization !== `Bearer ${TURN_BEARER}`) problems.push(`the provider request carried ${JSON.stringify(chat.headers.authorization ?? null)}, not the key's value as its bearer token`);
 } else {
   if (sent.length !== 0) problems.push(`the provider endpoint got ${sent.length} request(s): ${JSON.stringify(sent[0])}`);
-  if (TURN_EXPECT === "missing" || TURN_EXPECT === "header") {
+  for (const [name, value] of [["KEY_VALUE", KEY_VALUE], ["STORED_ENV_VALUE", STORED_ENV_VALUE], ["COMMAND_TEXT", COMMAND_TEXT]]) {
+    if (!value) problems.push(`${name} is not set for the check`);
+    else {
+      if (text.includes(value)) problems.push(`the answer carries ${name}`);
+      if (log.includes(value)) problems.push(`the gateway log carries ${name}`);
+    }
+  }
+  if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused" || TURN_EXPECT === "header" || TURN_EXPECT === "command") {
     if (response.status !== 500) problems.push(`the turn answered ${response.status}, not 500: ${shown}`);
     if (message.includes("MindStone routing failed")) problems.push(`the answer is the generic routing failure: ${shown}`);
     if (!message.includes(`"${provider}"`)) problems.push(`the answer doesn't name the provider: ${shown}`);
-    for (const name of vars) if (!message.includes(name)) problems.push(`the answer doesn't name ${name}: ${shown}`);
+    for (const name of vars) if (!names(message, name)) problems.push(`the answer doesn't name ${name}: ${shown}`);
   }
-  if (TURN_EXPECT === "missing") {
-    if (!message.includes("has no API key")) problems.push(`the answer doesn't say the provider has no API key: ${shown}`);
-    const line = log.split("\n").find((entry) => entry.includes("[route]") && entry.includes(TURN_MODEL) && vars.every((name) => entry.includes(name)));
+  if (TURN_EXPECT === "missing" && !message.includes("has no API key")) problems.push(`the answer doesn't say the provider has no API key: ${shown}`);
+  if (TURN_EXPECT === "refused") {
+    if (!message.includes("isn't used")) problems.push(`the answer isn't the key source refusal: ${shown}`);
+    if (message.includes("has no API key")) problems.push(`the refused variable was said as a missing API key: ${shown}`);
+  }
+  if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused") {
+    const line = log.split("\n").find((entry) => entry.includes("[route]") && entry.includes(TURN_MODEL) && vars.every((name) => names(entry, name)));
     if (!line) problems.push("no route log line names the model and the variable");
   }
+  if (TURN_EXPECT === "command" && !message.includes("from shell command")) problems.push(`the answer isn't Pi's error for a key command that failed: ${shown}`);
   if (TURN_EXPECT === "header" && message.includes("has no API key")) problems.push(`the header variable's error was said as a missing API key: ${shown}`);
 }
 for (const problem of problems) console.error(`FAIL ${TURN_LABEL}: ${problem}`);
@@ -257,8 +283,17 @@ check("a stored key Pi takes as configured but resolves to whitespace is named",
 const storedUnset = providerMissingKeyMessage(agent({ auth: { openai: { type: "api_key", key: "$RULES_FIRST_KEY" } } }), "openai", "m1", true);
 check("a stored key with an unset variable leaves Pi's fallback alone when Pi says configured", storedUnset === undefined, storedUnset);
 
+// The stored credential's own env gives the variable only spaces, while the gateway's environment has a value: the
+// message says where the blank came from, and doesn't ask to set a variable that is already set.
 const storedEnvBlank = providerMissingKeyMessage(agent({ auth: { custom: { type: "api_key", key: "$RULES_SET_KEY", env: { RULES_SET_KEY: "  " } } } }), "custom", "m1", true) ?? "";
-check("the stored credential's own value is read first, as Pi reads it", storedEnvBlank.includes("RULES_SET_KEY is unset or empty"), storedEnvBlank || "(no message)");
+check("the stored credential's own value is read first, as Pi reads it", storedEnvBlank.includes("RULES_SET_KEY"), storedEnvBlank || "(no message)");
+check("a blank value from the stored key's own env is said as the stored key's", storedEnvBlank.includes("its stored key in auth.json gives RULES_SET_KEY an empty value") && storedEnvBlank.includes("Fix or remove that stored key") && !storedEnvBlank.includes("gateway's environment") && !storedEnvBlank.includes("Set it"), storedEnvBlank || "(no message)");
+
+const mixed = providerMissingKeyMessage(agent({ auth: { custom: { type: "api_key", key: "$RULES_FIRST_KEY-$RULES_SET_KEY", env: { RULES_SET_KEY: " " } } } }), "custom", "m1", false) ?? "";
+check("a host variable and a stored blank are each said where they come from", mixed.includes("RULES_FIRST_KEY is unset or empty in the gateway's environment") && mixed.includes("its stored key in auth.json gives RULES_SET_KEY an empty value"), mixed || "(no message)");
+
+const withValue = providerMissingKeyMessage(agent({ models: { custom: provider("$RULES_SET_KEY-$RULES_FIRST_KEY") } }), "custom", "m1", false) ?? "";
+check("a template with one variable set names only the unset one", withValue.includes("RULES_FIRST_KEY is unset") && !withValue.includes("RULES_SET_KEY"), withValue);
 
 const configured = providerMissingKeyMessage(agent({ models: { custom: provider("$RULES_SET_KEY") } }), "custom", "m1", true);
 check("a usable key has no message", configured === undefined, configured);
@@ -274,6 +309,10 @@ for (const id of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
   let said = "";
   try { said = providerMissingKeyMessage(odd, id, "m1", false) ?? ""; } catch (error) { said = `threw ${error}`; }
   check(`provider id ${id} is read as a plain name`, said.includes(`provider "${id}"`) && (id === "constructor" ? said.includes("RULES_FIRST_KEY") : said.includes("has no credentials")), said);
+}
+// No message carries a value: the gateway's ("rules-set-value") or a stored credential's own ("stored-value").
+for (const [name, said] of Object.entries({ both, partial, blank, storedBlankMessage, storedEnvBlank, mixed, withValue, oauth, command })) {
+  for (const value of ["rules-set-value", "stored-value"]) check(`no message carries a seeded value (${name})`, !said.includes(value), said);
 }
 for (const problem of problems) console.error(`FAIL message rules: ${problem}`);
 if (problems.length) process.exit(1);
@@ -346,6 +385,40 @@ turn "pi header variable" smoke-header/m1 header SMOKE_HEADER_VALUE_MISSING
 set_routing pi-session smoke-header/m1
 start_gateway set
 turn "pi-session header variable" smoke-header/m1 header SMOKE_HEADER_VALUE_MISSING
+
+# $1 provider id; $2 a JSON object merged into its models.json entry (a new entry when it has none).
+edit_provider() {
+  PROVIDER_ID="$1" PROVIDER_EDIT="$2" python3 - <<'PY'
+import json, os, pathlib
+mp = pathlib.Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json"
+m = json.loads(mp.read_text())
+m.setdefault("providers", {}).setdefault(os.environ["PROVIDER_ID"], {}).update(json.loads(os.environ["PROVIDER_EDIT"]))
+mp.write_text(json.dumps(m, indent=2) + "\n")
+PY
+}
+cp -p "${PI_CODING_AGENT_DIR}/models.json" "${SCRATCH}/models.before-7b.json"
+
+# 7b. The local provider's key reads another provider's variable ($OPENAI_API_KEY, unset here), which its pinned
+# rule refuses: both routing modes say the refusal, naming that variable and the provider's own, never as a missing
+# key, nothing is sent, and the route logs it. The refusal is checked before the missing key.
+edit_provider local-openai '{"apiKey": "$OPENAI_API_KEY"}'
+set_routing pi local-openai/m1
+start_gateway set
+turn "pi refused key variable" local-openai/m1 refused "OPENAI_API_KEY,${KEY_VAR}"
+set_routing pi-session local-openai/m1
+start_gateway set
+turn "pi-session refused key variable" local-openai/m1 refused "OPENAI_API_KEY,${KEY_VAR}"
+
+# 7c. A key command that fails (run only with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1): both routing modes say Pi's
+# error without the command's text, in the answer and in the log.
+edit_provider smoke-command "{\"baseUrl\": \"http://127.0.0.1:${STUB_PORT}/command/v1\", \"api\": \"openai-completions\", \"apiKey\": \"!false ${COMMAND_TEXT}\", \"models\": [{\"id\": \"m1\"}]}"
+set_routing pi smoke-command/m1
+start_gateway commands
+turn "pi command key" smoke-command/m1 command
+set_routing pi-session smoke-command/m1
+start_gateway commands
+turn "pi-session command key" smoke-command/m1 command
+cp -p "${SCRATCH}/models.before-7b.json" "${PI_CODING_AGENT_DIR}/models.json"
 
 # 8. The variable set, the gateway restarted: the same registration carries the turn, with the value as the bearer.
 set_routing pi-session local-openai/m1

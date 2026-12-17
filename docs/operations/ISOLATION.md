@@ -82,11 +82,17 @@ export ANTHROPIC_API_KEY="..."
 
 `.runtime/` is gitignored.
 
-A provider whose key reads a variable the gateway's process doesn't have (one `scripts/env.sh` removed, or one
-set in a container's environment but not passed to the gateway process) is answered as such: a turn on it
-sends nothing to the provider, the owner is told the provider and the variable to set, and the gateway log has
-a line for it. Set the variable in `.runtime/env.local` (or, for a hosted provider key, with
-`MSA_ALLOW_HOST_PROVIDER_ENV=1`) and restart the gateway.
+A turn on a provider whose key the gateway's process can't read sends nothing to the provider, and the gateway
+log has a line for it. What the owner is told depends on where the key is read from:
+
+- A key in `models.json` or `auth.json` that reads `$NAME`, where the gateway's process lacks `NAME` or has only
+  whitespace in it (a variable `scripts/env.sh` removed, or one set in a container's environment but not passed
+  to the gateway process), gets the provider and the variable named.
+- A built-in provider that reads its key straight from the environment (`anthropic` from `ANTHROPIC_API_KEY`,
+  `openai` from `OPENAI_API_KEY`) is told only that it has no credentials the gateway can use.
+
+Either way, set the variable in `.runtime/env.local`, or for a hosted provider key use
+`MSA_ALLOW_HOST_PROVIDER_ENV=1`, then restart the gateway.
 
 ## Provider key sources (`MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`)
 

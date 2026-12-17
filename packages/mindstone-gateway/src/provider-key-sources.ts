@@ -175,6 +175,20 @@ function templateEnvValue(name: string, credentialEnv: Record<string, unknown> |
   return typeof host === "string" && host !== "" ? host : undefined;
 }
 
+/** Whether the credential's own `env` gives the variable a value: Pi reads that before the process's. */
+function credentialEnvGives(name: string, credentialEnv: Record<string, unknown> | undefined): boolean {
+  const own = credentialEnv && Object.hasOwn(credentialEnv, name) ? credentialEnv[name] : undefined;
+  return typeof own === "string" && own !== "";
+}
+
+/**
+ * Pi's error for a key it couldn't get, without the text of a key command that failed: Pi's words end with
+ * the command, which can carry a path or a secret. The rest of the error is kept as Pi wrote it.
+ */
+export function withoutKeyCommandText(error: string): string {
+  return error.replace(/( from shell command):[\s\S]*$/, "$1");
+}
+
 function namesText(names: string[]): string {
   return names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
@@ -199,8 +213,20 @@ export function providerMissingKeyMessage(agentDir: string, providerId: string, 
   if (configured && (unusable.length === 0 || values.includes(undefined))) return undefined;
   const model = `${providerId}/${modelId}`;
   if (unusable.length > 0) {
-    const plural = unusable.length > 1;
-    return `provider "${providerId}" has no API key because ${namesText(unusable)} ${plural ? "are" : "is"} unset or empty in the gateway's environment. Set ${plural ? "them" : "it"} and restart the gateway (${model} is not available in isolated runtime auth).`;
+    // Where each blank value came from: the stored key's own env, or the gateway's environment. Never the value.
+    const stored = unusable.filter((name) => credentialEnvGives(name, key?.credentialEnv));
+    const host = unusable.filter((name) => !stored.includes(name));
+    const reasons: string[] = [];
+    const fixes: string[] = [];
+    if (host.length > 0) {
+      reasons.push(`${namesText(host)} ${host.length > 1 ? "are" : "is"} unset or empty in the gateway's environment`);
+      fixes.push(`Set ${host.length > 1 ? "them" : "it"} and restart the gateway`);
+    }
+    if (stored.length > 0) {
+      reasons.push(`its stored key in auth.json gives ${namesText(stored)} an empty value`);
+      fixes.push(`${fixes.length > 0 ? "fix" : "Fix"} or remove that stored key, or re-enter the key in setup or the Console`);
+    }
+    return `provider "${providerId}" has no API key because ${reasons.join(", and ")}. ${fixes.join("; ")} (${model} is not available in isolated runtime auth).`;
   }
   return `provider "${providerId}" has no credentials the gateway can use (${model} is not available in isolated runtime auth). Add its key or sign in again in setup or the Console; a key read from an environment variable needs that variable set in the gateway's environment and a restart.`;
 }

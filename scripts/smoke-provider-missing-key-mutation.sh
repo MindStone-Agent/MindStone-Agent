@@ -16,6 +16,11 @@
 #   K11 the pi route's other auth errors are plain errors again
 #   K12 the session route's "first available" fallback may pick a provider whose stored key is blank
 #   K13 registration takes a whitespace-only variable as set
+#   K14 the pi route's key source refusal is a plain error again (the owner sees "MindStone routing failed")
+#   K15 a key command that fails is said with the command's text
+#   K16 a blank value from a stored key's own env is said as the gateway's variable to set
+#   R4 the missing-key message carries the variables' values
+#   R6 the pi route checks for a missing key before the key source refusal (it asks for the refused variable)
 # MUTANT_ONLY="K1 K6" runs just those (exact ids; an id that matches no mutant is an error), and
 # SKIP_UNMUTATED=1 skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -133,13 +138,35 @@ mutant K10 "FAIL pi unset: the answer doesn't say the provider has no API key" \
   "${PROVIDER}" '    const missingKey = providerMissingKeyMessage(this.#agentDir, piModel.provider, piModel.id, configured);' '    const missingKey = providerMissingKeyMessage(this.#agentDir, piModel.provider, piModel.id, configured || true);'
 
 mutant K11 "FAIL pi header variable: the answer is the generic routing failure" \
-  "${PROVIDER}" '    if (!auth.ok) throw new PiSessionModelCallFailedError(auth.error);' '    if (!auth.ok) throw new Error(auth.error);'
+  "${PROVIDER}" '    if (!auth.ok) throw new PiSessionModelCallFailedError(withoutKeyCommandText(auth.error));' '    if (!auth.ok) throw new Error(auth.error);'
 
 mutant K12 "FAIL pi-session fallback stored whitespace: the provider endpoint got" \
   "${SESSION}" ' && !providerMissingKeyMessage(this.#agentDir, model.provider, model.id, true));' ');'
 
 mutant K13 "FAIL registration whitespace: registration logged no warning" \
   "${GATEWAY_INDEX}" 'if (parsed.env && !(process.env[parsed.env] ?? "").trim()) {' 'if (parsed.env && !(process.env[parsed.env] ?? "")) {'
+
+mutant K14 "FAIL pi refused key variable: the answer is the generic routing failure" \
+  "${PROVIDER}" '    if (refusal) throw new PiSessionModelCallFailedError(refusal);' '    if (refusal) throw new Error(refusal);'
+
+mutant K15 "FAIL pi(-session)? command key: the answer carries COMMAND_TEXT" \
+  "${GATEWAY_POLICY}" '  return error.replace(/( from shell command):[\s\S]*$/, "$1");' '  return error;'
+
+mutant K16 "FAIL message rules: a blank value from the stored key's own env is said as the stored key's" \
+  "${GATEWAY_POLICY}" '    const stored = unusable.filter((name) => credentialEnvGives(name, key?.credentialEnv));' '    const stored: string[] = [];'
+
+mutant R4 "FAIL message rules: no message carries a seeded value" \
+  "${GATEWAY_POLICY}" '  const model = `${providerId}/${modelId}`;' '  const model = `${providerId}/${modelId} ${values.join(" ")}`;'
+
+mutant R6 "FAIL pi refused key variable: the refused variable was said as a missing API key" \
+  "${PROVIDER}" '    const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+    if (refusal) throw new PiSessionModelCallFailedError(refusal);
+' '' \
+  "${PROVIDER}" '    if (missingKey) throw new PiSessionModelCallFailedError(missingKey);
+' '    if (missingKey) throw new PiSessionModelCallFailedError(missingKey);
+    const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+    if (refusal) throw new PiSessionModelCallFailedError(refusal);
+'
 
 if [[ -n "${MUTANT_ONLY:-}" ]]; then
   for id in ${MUTANT_ONLY}; do [[ " ${ran} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
