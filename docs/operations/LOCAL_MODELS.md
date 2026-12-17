@@ -101,7 +101,11 @@ same address. A provider's address is where Pi sends its requests, worked out as
   key or with `GOOGLE_CLOUD_LOCATION` unset or `global`, else the location's (a `{location}` template on another API
   is sent as written);
 - Bedrock's API: the `baseUrl`, unless it is a standard Bedrock runtime host and a region is set (the model id's
-  ARN, `AWS_REGION` or `AWS_DEFAULT_REGION`), then that region's runtime host;
+  ARN, `AWS_REGION` or `AWS_DEFAULT_REGION`), then that region's runtime host; a proxy named in the provider's own
+  env (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, either case) is one more address (`proxy:<id>`), so a key bound to
+  the endpoint alone isn't sent through it;
+- a sign-in (OAuth) entry in `auth.json` (GitHub Copilot, Radius): its tokens go to an address the sign-in carries
+  (an enterprise domain, a gateway URL), written `sign-in:<id>`, so a stored secret copied into one is refused;
 - a hosted provider at Pi's built-in address: `default:<id>`;
 - for an enterprise endpoint, where memory embedding sends as well.
 
@@ -110,10 +114,12 @@ The web search key is bound to Brave Search (`https://api.search.brave.com:443`)
 
 - A registration or edit binds the secret it names under the admin write lock, before anything is sent (the model
   listing included) or written: a local provider, an enterprise endpoint, a hosted provider's key, an MCP server,
-  the web search settings. Of two registrations at once naming a key not yet bound, the second is refused before
-  its listing. One that would send a bound secret to another address is refused with `422` (`"reason":
-  "secret_address"` in the audit log, with the address and whether a listing ran) and the fix. A registration that
-  doesn't complete takes back the binding it made. A hosted provider whose requests go to more than one address,
+  the web search settings. Of two registrations at once naming a key not yet bound, the one to another address is
+  refused before its listing; one to the same address goes ahead. One that would send a bound secret to another
+  address is refused with `422` (`"reason": "secret_address"` in the audit log, with the address and whether a
+  listing ran) and the fix. A registration that doesn't complete takes back only a binding no other registration
+  has used since (each registration stamps the binding it relies on). A hosted provider whose requests go to more
+  than one address,
   or a re-registration over a model's own address set on the gateway host, is refused with `409`.
 - Storing a secret again clears its address: entering the key again and registering again binds it to the new
   address. Deleting a provider or MCP server and adding it again under the same id at another address is refused
@@ -121,18 +127,42 @@ The web search key is bound to Brave Search (`https://api.search.brave.com:443`)
   the owner rule.
 - Every use checks it: the provider Test, chat turns (and Pi's key resolver), `/admin/models` (a provider refused
   under the rule lists as unavailable), memory embedding with an enterprise endpoint, an MCP server's discover and
-  tool calls, web search and the doctor's web search probe, and Synapse. Outside a registration, a secret with no
-  address isn't sent; a `models.json` or `auth.json` edited by hand doesn't bind anything.
+  tool calls, web search and the doctor's web search probe, and Synapse (at the `baseUrl` it started with). Outside a
+  registration, a secret with no address isn't sent; a `models.json` or `auth.json` edited by hand doesn't bind
+  anything.
+
+**At the network.** The gateway refuses to send a stored secret anywhere except the address it was entered for.
+The checks above predict where a provider sends; the outbound guard checks every request the gateway's process
+sends as it leaves, wherever its client took the address from: `fetch` and its redirects, a WebSocket's handshake
+and messages, `http`/`https` requests (with the proxy an agent names, and a request through a forward proxy), and
+`http2`. A request whose URL, headers (an `Authorization: Basic` token decoded) or body (up to 64 MiB) holds a
+stored value, as is, percent-encoded, form-encoded, JSON-escaped or base64 (alone or as `value:`), goes only to that
+secret's address (a hosted key: Pi's built-in addresses for its provider; a connector's token: its pinned service);
+through a proxy, the proxy must be that address too. Anything else is refused before it connects, and the gateway
+logs the secret's name and the address, never the value. A request it can't check (a larger body, a body of a kind
+it can't read, an address that doesn't parse, stored secrets it can't read) is refused. A provider refused there
+lists as unavailable in `/admin/models`, with the reason, until the stored secrets or their records change.
+
+What it doesn't see: a child process (an MCP server run over stdio, a shell tool, a Pi subprocess) is bound when it
+starts, by its command and arguments, not watched at the network; a raw `net`/`tls` socket opened outside these
+clients; messages on a WebSocket made with the `ws` library after its handshake; the `undici` package's own
+request functions given a dispatcher of their own; a value derived from a secret rather than the secret (a request
+signature, as Bedrock's AWS signing makes); a stored value shorter than 8 characters; and where a host name
+resolves (DNS). A global dispatcher set after the guard is guarded the next time `fetch` or a WebSocket goes
+through it. Whoever can write the gateway host's files (its config, `models.json`, `auth.json`, the records) can
+change where things are sent.
 
 **Connectors.** A connector reads a credential file (any `…File` setting) that is a stored secret, a file in
 `<dataDir>/secrets`, matched by file identity so a link or another path to it counts, only when it belongs to that
 connector: its own name (the Console's cards store `telegram-bot.token`, `slack-bot.token`, `slack-app.token`,
 `discord-bot.token`, `teams-app.secret`), or a secret recorded with `"owner": "connector:<id>"`. Gmail and Google
 Calendar may share one. Otherwise the connector doesn't start, with the rule and the fix. A file outside the secrets
-folder isn't a stored secret and is read as before. Synapse, the one connector whose address isn't pinned, binds
-its token to its `baseUrl` at its start and reads it only there; storing the token again clears that. At the first
-start with this rule, a token file with no owner that a connector's settings name is given to that connector, once
-(`secrets.adoptedAtUpgrade.<name>` in the doctor).
+folder isn't a stored secret and is read as before. A file stored under several names (hard links) is used only
+when every name it has is the connector's; when the secrets folder can't be listed, a path inside it is still that
+secret. Synapse, the one connector whose address isn't pinned, binds its token to its `baseUrl` at its start and
+reads it only there; storing the token again clears that. At the first start with this rule, a token file with no
+owner that a connector's settings name is given to that connector, once (`secrets.adoptedAtUpgrade.<name>` in the
+doctor), unless another name of the same file has an owner.
 
 **When you upgrade.** At its first start with this rule, the gateway binds each stored secret its owner is using
 then to the address it is sent to then (`boundBy: "upgrade"` in `<dataDir>/admin/secret-owners.json`), once: the
