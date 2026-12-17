@@ -12,8 +12,8 @@
  * - a message sent on the global WebSocket (Discord's identify, for one).
  *
  * A request whose URL (path and query), headers (an `Authorization: Basic` token decoded) or body holds a stored
- * secret's value (as is, percent-encoded, form-encoded as encodeURIComponent or URLSearchParams writes it, JSON-escaped
- * or base64; the URL is also matched decoded) may go only to the address that
+ * secret's value (as is, percent-encoded, form-encoded as URLSearchParams writes it, JSON-escaped or base64; the URL
+ * is also matched decoded) may go only to the address that
  * secret was entered for: a provider's, an MCP server's or the web search key's bound address (`default:<id>`: Pi's
  * built-in addresses for that provider), a connector's pinned service, or Synapse's bound address. Through a proxy,
  * the proxy must be allowed too. Anything else is refused before any of the request is written, with the rule and
@@ -173,13 +173,14 @@ function base64(text: string): string {
 }
 
 /**
- * The forms a value travels in: as is, percent-encoded (encodeURIComponent), form-encoded both ways (encodeURIComponent
- * with `+` for a space, and application/x-www-form-urlencoded as URLSearchParams writes it, which also encodes
- * `~ ! ' ( )`), JSON-escaped, base64 (alone, and as `value:`) and base64url.
+ * The forms a value travels in, one for each encoder the gateway and Pi use: as is (raw headers, FormData parts),
+ * percent-encoded (encodeURIComponent), form-encoded as URLSearchParams writes it (application/x-www-form-urlencoded,
+ * which also encodes `~ ! ' ( )` and writes a space as `+`), JSON-escaped (JSON.stringify), and base64 (alone, as
+ * `value:`) and base64url.
  */
 export function egressNeedles(value: string): string[] {
   const encoded = encodeURIComponent(value);
-  const forms = new Set([value, encoded, encoded.replace(/%20/g, "+"), JSON.stringify(value).slice(1, -1), base64(value), base64(`${value}:`), base64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")]);
+  const forms = new Set([value, encoded, JSON.stringify(value).slice(1, -1), base64(value), base64(`${value}:`), base64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")]);
   forms.add(new URLSearchParams([["k", value]]).toString().slice(2));
   return [...forms].filter((form) => form.length >= EGRESS_MIN_VALUE_LENGTH);
 }

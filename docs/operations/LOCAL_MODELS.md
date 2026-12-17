@@ -136,8 +136,7 @@ The checks above predict where a provider sends; the outbound guard checks every
 sends as it leaves, wherever its client took the address from: `fetch` and its redirects, a WebSocket's handshake
 and messages, `http`/`https` requests (with the proxy an agent names, and a request through a forward proxy), and
 `http2`. A request whose URL, headers (an `Authorization: Basic` token decoded) or body (up to 64 MiB) holds a
-stored value, as is, percent-encoded (`encodeURIComponent`), form-encoded (as `URLSearchParams` writes it, and as
-`encodeURIComponent` with `+` for a space), JSON-escaped or base64 (alone or as `value:`, and base64url); the URL is
+stored value, as is, percent-encoded (`encodeURIComponent`), form-encoded (as `URLSearchParams` writes it), JSON-escaped or base64 (alone or as `value:`, and base64url); the URL is
 also matched decoded (those are the encodings the gateway's and Pi's own clients use): such a request goes only to that
 secret's address (a hosted key: Pi's built-in addresses for its provider; a connector's token: its pinned service);
 through a proxy, the proxy must be that address too. Anything else is refused before it connects, and the gateway
@@ -164,8 +163,8 @@ starts, by its command and arguments, not watched at the network; a raw `net`/`t
 clients; messages on a WebSocket made with the `ws` library after its handshake; the `undici` package's own
 request functions given a dispatcher of their own; a value derived from a secret rather than the secret (a request
 signature, as Bedrock's AWS signing makes); a stored value shorter than 8 characters; where a host name
-resolves (DNS); an encoding the gateway's and Pi's clients don't use (a value encoded twice, a compressed body, a
-value enciphered by the sender); and, used by no gateway or Pi code today, a method called on the global dispatcher
+resolves (DNS); an encoding the gateway's and Pi's clients don't use (a value encoded twice, `encodeURIComponent`
+output with `+` for a space, a compressed body, a value enciphered by the sender); and, used by no gateway or Pi code today, a method called on the global dispatcher
 itself, undici's `query` dispatch option, HTTP/2 trailers, and a `createConnection` given to a request or set on an
 agent instance. A global dispatcher set after the guard is guarded the next time `fetch` or a WebSocket goes
 through it. Whoever can write the gateway host's files (its config, `models.json`, `auth.json`, the records) can

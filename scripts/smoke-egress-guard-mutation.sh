@@ -26,7 +26,6 @@
 #   MB   Authorization: Basic isn't decoded
 #   NR   the value as is isn't matched
 #   NP   its percent-encoded form isn't matched
-#   NF   its form-encoded form isn't matched
 #   NJ   its JSON-escaped form isn't matched
 #   N6   its base64 isn't matched
 #   NC   the base64 of `value:` isn't matched
@@ -107,7 +106,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NF NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26"
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NP NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -187,8 +186,6 @@ mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([encoded, encoded, '
 run_mutant NR "^FAIL\[fetch: as is in the body\] to another address"
 mutate "${GUARD}" 'new Set([value, encoded, ' 'new Set([value, value, '
 run_mutant NP "^FAIL\[fetch: percent-encoded in a header\] to another address"
-mutate "${GUARD}" 'encoded.replace(/%20/g, "+"), JSON' 'value, JSON'
-run_mutant NF "^FAIL\[fetch: form-encoded in the body\] to another address"
 mutate "${GUARD}" 'JSON.stringify(value).slice(1, -1), base64' 'value, base64'
 run_mutant NJ "^FAIL\[fetch: JSON-escaped in the body\] to another address"
 mutate "${GUARD}" ', base64(value), base64(`' ', value, base64(`'
