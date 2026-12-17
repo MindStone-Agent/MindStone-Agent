@@ -138,6 +138,7 @@ const P = {
   lsext: [["-C", project, "ls-remote", process.env.SEAL_EXTURL]],
   lsfoo: [["ls-remote", "foo::x"]],
   lsgitproxy: [["ls-remote", `git://127.0.0.1:${process.env.SEAL_PCLOSED}/x`]],
+  lsextenv: [["ls-remote", `ext::${project}/m/env/ext`]],
   lazy: [["-C", process.env.SEAL_PC, "cat-file", "-p", "HEAD^{tree}"]],
 };
 for (const name of probes) for (const args of P[name] ?? []) await sealedGit(args, { cwd: project, env: dev, timeoutMs: 20_000 });
@@ -149,7 +150,7 @@ JS
 # in your environment.
 CONFIG_PLACES="system global includeif local localinclude"
 CONFIG_FORMS="templatedir hookspath fsmonitor credhelper credhelper-rel sshF folderword onbranch askpass gitproxy ext filter filtereq filterprocess filterfuture textconv diffexternal confighook gpg editor seqeditor pager packobjectshook includelocal"
-FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envproxy envaskpass envexecpath userproto partialclone"
+FORMS="${CONFIG_FORMS} hooklink hookdirlink envtemplate envconfig envparams envssh envproxy envallowproto envaskpass envexecpath userproto partialclone"
 places_of() { case "$1" in hooklink | hookdirlink) echo hooks ;; env* | userproto) echo env ;; partialclone) echo local ;; *) echo "${CONFIG_PLACES}" ;; esac; }
 # S probes, per form (the seal must hold them back); R probes (control only; a path no MindStone command takes).
 s_probes() {
@@ -162,6 +163,7 @@ s_probes() {
     partialclone) echo lazy ;;
     sshF | envssh) echo lsssh ;;
     envproxy) echo lsgitproxy ;;
+    envallowproto) echo lsextenv ;;
     ext) echo lsext ;;
     pager) echo tty ;;
   esac
@@ -282,6 +284,8 @@ setup() {
           DEV_ENV=(GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=hook.sealenv.command GIT_CONFIG_VALUE_0="${m}/hook" GIT_CONFIG_KEY_1=hook.sealenv.event GIT_CONFIG_VALUE_1=post-checkout) ;;
         envssh) marker "${m}/ssh" "${f}.env"; DEV_ENV=(GIT_SSH_COMMAND="${m}/ssh") ;;
         envproxy) marker "${m}/proxy" "${f}.env"; DEV_ENV=(GIT_PROXY_COMMAND="${m}/proxy") ;;
+        # GIT_ALLOW_PROTOCOL, which git takes before any protocol.<name>.allow setting, letting ext:: through.
+        envallowproto) marker "${m}/ext" "${f}.env"; DEV_ENV=(GIT_ALLOW_PROTOCOL=ext) ;;
         envaskpass) marker "${m}/askpass" "${f}.env"; DEV_ENV=(GIT_ASKPASS="${m}/askpass") ;;
         userproto) marker "${P}/bin/git-remote-foo" "${f}.env"; DEV_ENV=(PATH="${P}/bin:${PATH}") ;;
         envparams) marker "${m}/hook" "${f}.env"
@@ -359,6 +363,7 @@ installer_run() {
           lsext) sgit -C "${P}" ls-remote "${CLOSED}/ext.git" ;;
           lsfoo) sgit ls-remote foo::x ;;
           lsgitproxy) sgit ls-remote "git://127.0.0.1:${PCLOSED}/x" ;;
+          lsextenv) sgit ls-remote "ext::${P}/m/env/ext" ;;
           lazy) sgit -C "${PC}" cat-file -p "HEAD^{tree}" ;;
           tty) if [[ "${mode}" == control ]]; then with_tty "cd '${P}' && git log -1"; else with_tty "$(declare -f sgit); sgit -C '${P}' log -1"; fi ;;
         esac

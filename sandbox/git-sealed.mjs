@@ -2,16 +2,18 @@
 // listed there). Sealed against the git settings that run programs: no system or user configuration
 // (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
 // GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a
-// partial clone's missing objects (GIT_NO_LAZY_FETCH, git 2.44 and later); no template folder (GIT_TEMPLATE_DIR
-// empty); no hooks, no fsmonitor, no credential helper and no SSH command (core.sshCommand empty: git can't start it;
-// GIT_SSH_COMMAND removed); no password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and
-// SSH_ASKPASS; GIT_TERMINAL_PROMPT=0); never the ext:: transport, which runs a command (protocol.ext.allow=never). Its
-// output is a pipe, never a terminal, so git starts no pager. The caller gives the base environment (PATH, HOME) and
+// partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honour, and 2.39.4, 2.40.2, 2.41.1,
+// 2.42.2, 2.43.4 and 2.44.1 and later in their series); no template folder (GIT_TEMPLATE_DIR empty); no hooks, no
+// fsmonitor, no credential helper and no SSH command (core.sshCommand empty: git can't start it; GIT_SSH_COMMAND
+// removed); no password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and SSH_ASKPASS;
+// GIT_TERMINAL_PROMPT=0); never the ext:: transport, which runs a command (protocol.ext.allow=never, and
+// GIT_ALLOW_PROTOCOL removed, which git would take first). Its output is a pipe, never a terminal, so git starts no
+// pager. The caller gives the base environment (PATH, HOME) and
 // the working folder; the seal is applied over them and can't be undone by them. A setting a command needs is given in
 // ARGS with -c, never one of these. The proof: scripts/smoke-git-seal.sh.
 import { spawn } from "node:child_process";
 
-const UNSET = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_EXEC_PATH", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+const UNSET = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_ALLOW_PROTOCOL", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_EXEC_PATH", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
 const SEAL_ENV = {
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
