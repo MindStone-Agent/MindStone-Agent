@@ -140,8 +140,17 @@ stored value, as is, percent-encoded, form-encoded, JSON-escaped or base64 (alon
 secret's address (a hosted key: Pi's built-in addresses for its provider; a connector's token: its pinned service);
 through a proxy, the proxy must be that address too. Anything else is refused before it connects, and the gateway
 logs the secret's name and the address, never the value. A request it can't check (a larger body, a body of a kind
-it can't read, an address that doesn't parse, stored secrets it can't read) is refused. A provider refused there
+it can't read, an address that doesn't parse, owner records it can't read) is refused. A provider refused there
 lists as unavailable in `/admin/models`, with the reason, until the stored secrets or their records change.
+
+What can't be read is handled per secret. A stored secret whose file the gateway can't read holds back only the
+settings that use it: its owner's provider values (refused at the Test, in a chat turn and in `/admin/models`,
+naming the secret), and a connector, MCP server or web search key that reads the file can't read it. Every other
+provider, connector and tool keeps sending, and the guard keeps matching every value it can read. A value the
+gateway read before its file became unreadable stays matched for the life of the process, in memory only. A
+secrets folder that can't be listed works the same way: the values read before (and each secret the owner records
+name, where the folder can still be searched) stay matched, and nothing else is held back. The doctor fails each
+by name: `secrets.unreadable.<name>` for a secret (with its owner) and `secrets.folder` for the folder.
 
 What it doesn't see: a child process (an MCP server run over stdio, a shell tool, a Pi subprocess) is bound when it
 starts, by its command and arguments, not watched at the network; a raw `net`/`tls` socket opened outside these
@@ -334,8 +343,10 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   setting it refuses (`connector.secretOwner.<id>.<setting>`). A secret the upgrade step bound, or gave to a
   connector, is a warning (`secrets.boundAtUpgrade.<name>`, `secrets.adoptedAtUpgrade.<name>`), and so is a stored
   secret whose name differs from its owner's only in case (`secrets.caseVariant.<name>`): it isn't used. The `secrets.ownership` line fails when the
-  doctor couldn't check (a stored secret, `models.json`, `auth.json` or the owner records it can't read, or records
-  of the wrong shape) and never reports that as clean.
+  doctor couldn't check (a stored secret, `models.json`, `auth.json` or the owner records it can't read, a secrets
+  folder it can't list, or records of the wrong shape) and never reports that as clean; each stored secret it
+  can't read is also its own failed line (`secrets.unreadable.<name>`), and so is a folder it can't list
+  (`secrets.folder`).
 
 ### Provider registrations in the audit log
 
