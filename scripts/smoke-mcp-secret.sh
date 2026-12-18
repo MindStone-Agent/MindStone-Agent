@@ -5,12 +5,17 @@
 #     on discover all still name it
 #   - "secret": null removes it: GET /admin/mcp names none and the stub receives no Authorization
 #   - a new secret name replaces the saved one, and the stub receives the new token
-#   - a saved secret is kept only at its address: a new address without "secret" is refused, and nothing changes
+#   - a saved secret is kept only at its address: a new address without "secret" is refused, and nothing changes;
+#     a new address with a name saves that name, with null removes the secret, and without "secret" when none is
+#     saved is accepted
 #   - a secret that is neither a name nor null (a number, true, an object, an empty string) is refused as before,
 #     and the saved secret stays
+#   - a kept secret is checked again: one deleted since, or one that now holds the gateway's admin token, is refused
+#     with the same answer as naming it, and nothing changes
 #   - every save is audited, with the secret it leaves and, when one was removed, its name; a refused save is not
 #   - no token value in GET /admin/mcp, servers.json or the audit log
-# Every check that fails prints "FAIL [<tag>] ..."; scripts/smoke-mcp-secret-mutation.sh reads the tag.
+# Every check that fails prints "FAIL [<tag>] ..."; scripts/smoke-mcp-secret-mutation.sh reads the tag. A request
+# that gets no answer at all prints "FAIL [no-answer] ..." instead, whichever check it was for.
 # The stub records a sha256 of each Authorization header, never the header, and the smoke compares hashes.
 # Binds gateway port base+146 and a stub on base+147. Serialize per smoke protocol. Synthetic secrets only;
 # stub providers only (mock routing); no outside network.
@@ -94,7 +99,13 @@ curl -s -o /dev/null "${STUB}/" || { echo "FAIL [setup] the stub MCP server did 
 ADMIN=(-H "Authorization: Bearer ${MCP_SECRET_SMOKE_TOKEN}" -H "x-mindstone-admin-token: ${MCP_SECRET_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
 post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
 get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
-expect() { local got="$1" want="$2" label="$3"; [[ "${got}" == "${want}" ]] || { echo "FAIL ${label}: expected ${want}, got ${got}: $(head -c 600 "${BODY}")" >&2; exit 1; }; }
+# No answer at all (curl's 000: the gateway died or dropped the connection) is never the check's own failure: it is
+# reported as [no-answer], whatever the check, so the mutation suite can't count a crash as a kill.
+expect() {
+  local got="$1" want="$2" label="$3"
+  if [[ "${got}" == "000" ]]; then echo "FAIL [no-answer] the gateway gave no answer during: ${label}" >&2; exit 1; fi
+  [[ "${got}" == "${want}" ]] || { echo "FAIL ${label}: expected ${want}, got ${got}: $(head -c 600 "${BODY}")" >&2; exit 1; }
+}
 # field PATH prints the JSON value at a dotted path of the last body ("undefined" when there is none).
 field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=process.argv[2].split(".").reduce((o,k)=>o==null?o:o[k],b); process.stdout.write(typeof v==="string"?v:JSON.stringify(v)??"undefined")' "${BODY}" "$1"; }
 is() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "FAIL $3: ${1} is ${got}, expected $2: $(head -c 600 "${BODY}")" >&2; exit 1; }; }
@@ -181,16 +192,56 @@ expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'"}')" 200 "[keep] an 
 stored "${URL}" undefined "[keep] an address-only save with no secret saved adds none"
 audited 5 mcp_server_changed - - "[audit] an address-only save with no secret is audited without one"
 
-# A secret that isn't a name or null is refused, as before, and the saved secret stays.
+# Changing the address the ways the refusal above names.
+OTHER="${STUB}/other"
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry.token"}')" 200 "[setup] saving the first secret again"
 audited 6 mcp_server_changed mcp-carry.token - "[audit] saving the first secret again is audited"
+# (b) A new address with a name, while one is saved: the name is saved.
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${OTHER}"'","secret":"mcp-carry2.token"}')" 200 "[address-name] a new address with a secret name, while one is saved"
+stored "${OTHER}" mcp-carry2.token "[address-name] a new address with a secret name saves that secret"
+audited 7 mcp_server_changed mcp-carry2.token - "[audit] a new address with a secret name is audited with it"
+# (a) A new address with null, while one is saved: the secret is removed.
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":null}')" 200 "[address-null] a new address with secret null, while one is saved"
+stored "${URL}" undefined "[address-null] a new address with secret null removes the saved secret"
+audited 8 mcp_server_changed - mcp-carry2.token "[address-null] a new address with secret null is audited with the name removed"
+# (c) A new address without "secret", while none is saved: nothing to keep, so it is saved without one.
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${OTHER}"'"}')" 200 "[address-none] a new address without secret, while none is saved"
+stored "${OTHER}" undefined "[address-none] a new address without secret, while none is saved, has none"
+audited 9 mcp_server_changed - - "[audit] a new address without secret, while none is saved, is audited without one"
+
+# A secret that isn't a name or null is refused, as before, and the saved secret stays.
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry.token"}')" 200 "[setup] saving the first secret at the first address"
+audited 10 mcp_server_changed mcp-carry.token - "[audit] saving the first secret at the first address is audited"
 for bad in '42' 'true' '{}' '[]' '""' '"../etc/passwd"'; do
   expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":'"${bad}"'}')" 400 "[refuse-type] a secret of ${bad} is refused"
   grep -q 'secret must be the name of a stored secret' "${BODY}" || { echo "FAIL [refuse-type] the refusal of ${bad} should say what a secret is: $(head -c 400 "${BODY}")" >&2; exit 1; }
 done
 stored "${URL}" mcp-carry.token "[refuse-type] refused secrets leave the saved secret"
-audited 6 mcp_server_changed mcp-carry.token - "[audit] refused secrets are not audited as saves"
+audited 10 mcp_server_changed mcp-carry.token - "[audit] refused secrets are not audited as saves"
 discover_sends "${HASH_A}" "[refuse-type] after refused secrets, discover still sends the saved token"
+
+# A kept secret is checked again, with the refusal naming it would get: one deleted since it was saved...
+expect "$(post /admin/secrets/mcp-carry3.token '{"value":"carry-smoke-third-0643"}')" 200 "[setup] storing a third token"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry3.token"}')" 200 "[setup] saving the third secret"
+audited 11 mcp_server_changed mcp-carry3.token - "[audit] saving the third secret is audited"
+expect "$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/secrets/mcp-carry3.token")" 200 "[setup] deleting the third secret"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry3.token"}')" 400 "[setup] naming a deleted secret"
+cp "${BODY}" "${TEMP_RUNTIME}/named.json"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'"}')" 400 "[keep-check] keeping a secret deleted since it was saved"
+cmp -s "${BODY}" "${TEMP_RUNTIME}/named.json" || { echo "FAIL [keep-check] keeping a deleted secret is not refused as naming it is: $(head -c 300 "${BODY}") vs $(head -c 300 "${TEMP_RUNTIME}/named.json")" >&2; exit 1; }
+tail -1 "${AUDIT}" | grep -q '"action":"refused".*"reason":"no_secret".*"secret":"mcp-carry3.token"' || { echo "FAIL [keep-check] the refusal is not audited with its reason and secret: $(tail -1 "${AUDIT}" | head -c 300)" >&2; exit 1; }
+stored "${URL}" mcp-carry3.token "[keep-check] a refused keep leaves the server as it was"
+audited 11 mcp_server_changed mcp-carry3.token - "[audit] a refused keep is not audited as a save"
+# ...and one that holds the gateway's admin token by now.
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry.token"}')" 200 "[setup] saving the first secret once more"
+audited 12 mcp_server_changed mcp-carry.token - "[audit] saving the first secret once more is audited"
+printf '%s' "${MCP_SECRET_SMOKE_ADMIN_TOKEN}" >"${DATA}/secrets/mcp-carry.token"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry.token"}')" 422 "[setup] naming a secret that holds the gateway's admin token"
+cp "${BODY}" "${TEMP_RUNTIME}/named.json"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'"}')" 422 "[keep-check] keeping a secret that now holds the gateway's admin token"
+cmp -s "${BODY}" "${TEMP_RUNTIME}/named.json" || { echo "FAIL [keep-check] keeping a gateway credential is not refused as naming it is: $(head -c 300 "${BODY}")" >&2; exit 1; }
+audited 12 mcp_server_changed mcp-carry.token - "[audit] a refused keep of a gateway credential is not audited as a save"
+printf '%s' "${TOKEN_A}" >"${DATA}/secrets/mcp-carry.token"
 
 # No token value anywhere the Console, the file or the audit can show it.
 expect "$(get /admin/mcp)" 200 "[leak] the MCP list"
@@ -200,4 +251,4 @@ for token in "${TOKEN_A}" "${TOKEN_B}"; do
   if grep -q "${token}" "${AUDIT}"; then echo "FAIL [leak] the audit log holds a token" >&2; exit 1; fi
 done
 
-echo "PASS: MCP server secret (#643): an omitted secret keeps the saved one (answer, list, token on discover), null removes it (no Authorization), a name replaces it, a new address without secret is refused, a non-name is refused and the secret stays, every save audited, no token in the list, file or audit"
+echo "PASS: MCP server secret (#643): an omitted secret keeps the saved one (answer, list, token on discover), null removes it (no Authorization), a name replaces it, a new address without secret is refused while one is saved (with a name, null, or none saved it is not), a non-name is refused and the secret stays, a kept secret is checked again (deleted, gateway credential), every save audited, no token in the list, file or audit"

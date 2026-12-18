@@ -7318,6 +7318,16 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
             throw new McpRegistryError(`${serverId} has the stored secret ${existing.secret}, which is sent to its current address only; to change the address, send "secret" again: the stored secret's name, or null for none`, "secret_address_changed");
           }
           const secret = typeof body.secret === "string" ? body.secret : body.secret === null ? undefined : existing?.secret;
+          // A kept secret gets the checks a named one gets, and the same refusal: it may have been deleted
+          // since, or now hold a gateway credential.
+          const kept = body.secret === undefined ? secret : undefined;
+          if (kept) {
+            const read = readProviderSecret(kept, loaded.config, configPath, paths);
+            if ("error" in read) {
+              refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: kept });
+              return;
+            }
+          }
           const entry: McpServerEntry = {
             id: serverId,
             url: address.toString(),

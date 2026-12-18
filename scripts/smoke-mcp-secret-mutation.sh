@@ -2,8 +2,9 @@
 # Mutation check for an MCP server's saved secret (#643): each rule is turned off in a copy of the tree, the copy is
 # built, and scripts/smoke-mcp-secret.sh must fail at the named check the mutant is listed with (its "FAIL [<tag>]"
 # line, the first FAIL the smoke prints). A mutant that leaves the smoke green survives; one that fails it some other
-# way (a crash, another check first) is not a kill; one that doesn't build or isn't in the build is broken. Any of the
-# three fails this check. The working tree is never changed: mutants are built in a temporary copy that links
+# way (another check first, a crash: the smoke's "FAIL [no-answer]", or a setup fault) is not a kill; one that doesn't
+# build or isn't in the build is broken. Any of the three fails this check. A row tagged {crash} checks this harness:
+# its mutant makes the gateway die, and the smoke must report that as [no-answer], which is then not counted as a kill. The working tree is never changed: mutants are built in a temporary copy that links
 # node_modules and vendor. Binds the smoke's ports (base+146..147), one mutant at a time. Takes a few minutes.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,9 +54,15 @@ a secret that isn't a string accepted|packages/mindstone-gateway/src/index.ts|(t
 a saved token follows a new address|packages/mindstone-gateway/src/index.ts|          if (body.secret === undefined && existing?.secret && !sameAddress) {|          if (body.secret === undefined && existing?.secret && !sameAddress && sameAddress) {|[address]
 a change to a server not audited|packages/mindstone-gateway/src/index.ts|          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed"|          (existing ? (..._: unknown[]) => undefined : appendAdminAudit)(paths.dataDir, { userId, action: existing ? "mcp_server_changed"|[audit]
 the removed secret's name not audited|packages/mindstone-gateway/src/index.ts|...(existing?.secret && !entry.secret ? { secretRemoved: existing.secret } : {}), ||[audit]
+null taken as left out in the address check|packages/mindstone-gateway/src/index.ts|          if (body.secret === undefined && existing?.secret && !sameAddress) {|          if (body.secret == undefined && existing?.secret && !sameAddress) {|[address-null]
+a new address refused even with a name|packages/mindstone-gateway/src/index.ts|          if (body.secret === undefined && existing?.secret && !sameAddress) {|          if ((body.secret === undefined {PIPE}{PIPE} typeof body.secret === "string") && existing?.secret && !sameAddress) {|[address-name]
+a new address refused when no secret is saved|packages/mindstone-gateway/src/index.ts|          if (body.secret === undefined && existing?.secret && !sameAddress) {|          if (body.secret === undefined && existing && !sameAddress) {|[address-none]
+a kept secret not checked again|packages/mindstone-gateway/src/index.ts|          if (kept) {|          if (kept && kept.length < 0) {|[keep-check]
+harness check: the gateway dies on the keep path|packages/mindstone-gateway/src/index.ts|: body.secret === null ? undefined : existing?.secret;|: body.secret === null ? undefined : existing?.secret ? process.exit(1) : undefined;|{crash}
 EOT
 
 killed=0
+crashes=0
 survived=()
 unnamed=()
 broken=()
@@ -100,7 +107,21 @@ PY
     continue
   fi
   first_fail="$(grep -m1 -E '^FAIL' "${WORK}/smoke.log" || true)"
-  if [[ "${first_fail}" == "FAIL ${tag} "* ]]; then
+  if [[ "${tag}" == "{crash}" ]]; then
+    # A check of this harness, not of the product: the gateway dies, and the smoke must say so as [no-answer], which
+    # is never a kill. Seen that way, the crash is caught; any other outcome fails this check.
+    if [[ "${first_fail}" == "FAIL [no-answer] "* ]]; then
+      crashes=$((crashes + 1))
+      echo "crash caught, not counted as a kill: ${name} by $(printf '%s' "${first_fail}" | cut -c1-160)"
+    else
+      unnamed+=("${name} (a crash, wanted FAIL [no-answer]; got: $(printf '%s' "${first_fail:-no FAIL line}" | cut -c1-120))")
+      echo "CRASH NOT CAUGHT: ${name}"
+    fi
+  elif [[ "${first_fail}" == "FAIL [no-answer] "* || "${first_fail}" == "FAIL [setup] "* ]]; then
+    # The gateway gave no answer, or the smoke couldn't set up: a crash or an environment fault, never a kill.
+    unnamed+=("${name} (wanted ${tag}; ${first_fail:0:120})")
+    echo "NOT KILLED BY ITS CHECK (crash or setup): ${name}"
+  elif [[ "${first_fail}" == "FAIL ${tag} "* ]]; then
     killed=$((killed + 1))
     echo "killed: ${name} by $(printf '%s' "${first_fail}" | cut -c1-160)"
   else
@@ -116,4 +137,4 @@ if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#unnamed[@]} -gt 0 ]]; t
   echo "MCP server secret mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#unnamed[@]} not killed by their check, ${#broken[@]} broken."
   exit 1
 fi
-echo "MCP server secret mutation check passed: all ${killed} mutants killed, each by its named check."
+echo "MCP server secret mutation check passed: all ${killed} mutants killed, each by its named check; ${crashes} crash check(s) reported as no answer, not as a kill."
