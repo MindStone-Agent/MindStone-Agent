@@ -6,7 +6,10 @@ set -euo pipefail
 #       entries carried forward and still read; an entry the reader leaves out kept; a file in an unknown version, one
 #       that isn't JSON, an index.json link and an agents folder link refused with nothing written
 #   UR2 new ids: ua- and 12 letters and digits; never a config agent id, an index id or anything already in the agents
-#       folder (a folder, a dangling link, another case); the doctor's list of folders with no record
+#       folder (a folder, a dangling link, another case); the doctor's list of folders with no record; an agent's
+#       folder found by its exact name (agentFolder): a listing with the name in another case refused, with or without
+#       the exact one (the rule alone, so it holds on every disk); removing an agent's folder never takes a folder or a
+#       link of another case
 #   UR3 the models a User may choose: routing.defaultModel alone with no list; a list's members the install can run;
 #       none (readably) with neither, or with a list that can't be read; never every model
 #   UR4 fields: names, etags, the cap setting and its validation
@@ -166,6 +169,13 @@ console.log("UR1 ok");
 
 // UR2: new ids.
 {
+  // The folder lookup's rule on a listing alone (what a Linux casefold folder lists, or a case-sensitive disk holding both).
+  const rule = (names: string[], id: string) => JSON.stringify(core.matchAgentFolderName(names, id));
+  const refusedTwin = JSON.stringify({ ok: false, reason: "case_twin" });
+  for (const names of [["ua-cased1", "UA-CASED1"], ["UA-CASED1", "ua-cased1"], ["UA-CASED1"], ["other", "Ua-Cased1"]]) {
+    if (rule(names, "ua-cased1") !== refusedTwin) F("UR2", `the folder lookup did not refuse a listing with the name in another case: ${JSON.stringify(names)} gave ${rule(names, "ua-cased1")}`);
+  }
+  if (rule(["ua-cased1", "ua-other1"], "ua-cased1") !== JSON.stringify({ ok: true }) || rule(["ua-other1"], "ua-cased1") !== JSON.stringify({ ok: false, reason: "missing" }) || rule(["ua-cased1"], "../ua-cased1") !== JSON.stringify({ ok: false, reason: "missing" })) F("UR2", "the folder lookup refused an exact name, or found one that isn't listed");
   const seen = new Set<string>();
   for (let i = 0; i < 200; i += 1) seen.add(core.randomUserAgentId());
   if (seen.size !== 200 || [...seen].some((id) => !/^ua-[a-z0-9]{12}$/.test(id))) F("UR2", "a new id is not ua- and 12 lower-case letters and digits");
@@ -200,18 +210,26 @@ console.log("UR1 ok");
   if (!unlisted.includes("ua-folder1") || unlisted.includes("ua-fresh1")) F("UR2", `the doctor's folders with no record: ${unlisted.join(",")}`);
   core.writeUserAgentIdentity(join(D, "agents", "ua-fresh1"), "Renamed", "New purpose");
   // An id that isn't a User agent's never names a folder to remove (no "../", no other folder).
+  // A folder in the agents folder under a name that isn't a User agent id (a configured agent's, say) is never taken either.
   mkdirSync(join(D, "victim"), { recursive: true });
   writeFileSync(join(D, "victim", "keep.txt"), "keep");
-  if (core.removeUserAgentFolder(join(D, "agents", "x"), "../victim") || core.removeUserAgentFolder(D, "../victim") || !existsSync(join(D, "victim", "keep.txt"))) F("UR2", "removing an agent folder took a folder that isn't a User agent's");
+  mkdirSync(join(D, "agents", "helper"));
+  writeFileSync(join(D, "agents", "helper", "keep.txt"), "keep");
+  if (core.removeUserAgentFolder(join(D, "agents", "x"), "../victim") || core.removeUserAgentFolder(D, "../victim") || core.removeUserAgentFolder(D, "helper") || !existsSync(join(D, "victim", "keep.txt")) || !existsSync(join(D, "agents", "helper", "keep.txt"))) F("UR2", "removing an agent folder took a folder that isn't a User agent's");
   // Removing a folder: a link in its place goes as a link (its target stays); a folder in another case is never taken for it.
   mkdirSync(join(process.env.OUTSIDE!, "rm-target"));
   writeFileSync(join(process.env.OUTSIDE!, "rm-target", "keep.txt"), "keep");
   symlinkSync(join(process.env.OUTSIDE!, "rm-target"), join(D, "agents", "ua-rmlink1"));
   writeFileSync(join(D, "agents", "UA-CASED1", "keep.txt"), "keep");
+  // A link of another case: on a disk where case doesn't matter, ua-casedlink1 opens it (lstat finds the link).
+  symlinkSync(join(process.env.OUTSIDE!, "rm-target"), join(D, "agents", "UA-CASEDLINK1"));
   const linkGone = core.removeUserAgentFolder(D, "ua-rmlink1");
   const casedKept = !core.removeUserAgentFolder(D, "ua-cased1");
+  const casedLinkKept = !core.removeUserAgentFolder(D, "ua-casedlink1");
   if (!linkGone || existsSync(join(D, "agents", "ua-rmlink1")) || readFileSync(join(process.env.OUTSIDE!, "rm-target", "keep.txt"), "utf8") !== "keep") F("UR2", "removing an agent folder that is a link did not remove just the link");
-  if (!casedKept || !existsSync(join(D, "agents", "UA-CASED1", "keep.txt"))) F("UR2", "removing an agent folder removed a folder of another case");
+  const casedLinkThere = (() => { try { return lstatSync(join(D, "agents", "UA-CASEDLINK1")).isSymbolicLink(); } catch { return false; } })();
+  const casedFolderThere = existsSync(join(D, "agents", "UA-CASED1", "keep.txt"));
+  if (!casedKept || !casedFolderThere || !casedLinkKept || !casedLinkThere) F("UR2", `removing an agent folder removed a folder or a link of another case (folder: ${casedKept && casedFolderThere ? "kept" : "taken"}, link: ${casedLinkKept && casedLinkThere ? "kept" : "taken"})`);
   if (readFileSync(join(D, "agents", "ua-fresh1", "IDENTITY.md"), "utf8") !== "# Renamed\n\nNew purpose\n") F("UR2", "IDENTITY.md was not written whole from the name and purpose");
 }
 console.log("UR2 ok");

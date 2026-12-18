@@ -1,7 +1,8 @@
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { withFileLock } from "../channels/file-lock.js";
+import { agentFolder } from "./agent-folder.js";
 import { USER_AGENT_ID, USER_AGENT_ID_PREFIX, USER_AGENT_INDEX_VERSION, userAgentIndexEntries, userAgentIndexPath, type UserAgentRecord } from "./agent.js";
 
 /**
@@ -20,6 +21,8 @@ import { USER_AGENT_ID, USER_AGENT_ID_PREFIX, USER_AGENT_INDEX_VERSION, userAgen
  *   that isn't JSON, is refused, never replaced.
  * - A new agent's folder is made with `mkdir` (no `recursive`, so it fails if anything is in its place), then checked
  *   to be `<real agents folder>/<id>`, and its IDENTITY.md and USER.md are created with O_EXCL and O_NOFOLLOW.
+ * - An agent's folder is found by its exact name in the agents folder (agentFolder, agent-folder.ts) before it is
+ *   used, written into or removed: an entry that differs only in case is never taken for it, on any disk.
  */
 
 /** Why a write to the agents folder was refused. The message names no path. */
@@ -223,8 +226,9 @@ function indexIds(entries: readonly unknown[]): Set<string> {
 function idIsFree(id: string, agentsDir: string, configAgentIds: readonly string[], inIndex: ReadonlySet<string>): boolean {
   if (configAgentIds.some((key) => key.toLowerCase() === id)) return false;
   if (inIndex.has(id)) return false;
-  // Every entry of the folder, of any kind (a dangling link too), compared in lower case.
-  return !readdirSync(agentsDir).some((name) => name.toLowerCase() === id);
+  // Every entry of the folder, of any kind (a dangling link too), in any case: only "missing" is free.
+  const found = agentFolder(agentsDir, id);
+  return !found.ok && found.reason === "missing";
 }
 
 function writeNewFile(path: string, text: string): void {
@@ -295,7 +299,7 @@ export function createUserAgent(dataDir: string, input: CreateUserAgentInput): C
     const agentRoot = join(agentsDir, id);
     mkdirSync(agentRoot, { mode: 0o700 });
     try {
-      if (realpathSync.native(agentRoot) !== join(realpathSync.native(agentsDir), id)) throw new UserAgentStoreError("folder_unsafe");
+      if (!agentFolder(agentsDir, id).ok || realpathSync.native(agentRoot) !== join(realpathSync.native(agentsDir), id)) throw new UserAgentStoreError("folder_unsafe");
       writeNewFile(join(agentRoot, "IDENTITY.md"), userAgentIdentityText(input.name, input.description));
       writeNewFile(join(agentRoot, "USER.md"), "");
       const at = input.now ?? new Date().toISOString();
@@ -310,14 +314,17 @@ export function createUserAgent(dataDir: string, input: CreateUserAgentInput): C
 }
 
 /**
- * Remove a User agent's folder, `<dataDir>/agents/<id>`, and nothing else: a link in its place is removed as a link
- * (never followed); a folder only when it is `<real agents folder>/<id>` once links are followed. Returns whether
- * anything was removed. The id must be a User agent id.
+ * Remove a User agent's folder, `<dataDir>/agents/<id>`, and nothing else. It is found by its exact name first
+ * (agentFolder): nothing is removed when the agents folder has an entry of that name in another case, so neither a
+ * folder nor a link of another case is ever taken for it, whatever realpath returns on this disk. Then a link in its
+ * place is removed as a link (never followed); a folder only when it is `<real agents folder>/<id>` once links are
+ * followed. Returns whether anything was removed. The id must be a User agent id.
  */
 export function removeUserAgentFolder(dataDir: string, id: string): boolean {
   if (!USER_AGENT_ID.test(id)) return false;
   const agentsDir = join(dataDir, "agents");
   const agentRoot = join(agentsDir, id);
+  if (!agentFolder(agentsDir, id).ok) return false; // remove: before the lstat and the link branch
   let stat;
   try {
     stat = lstatSync(agentRoot);
@@ -339,10 +346,13 @@ export function removeUserAgentFolder(dataDir: string, id: string): boolean {
 
 /**
  * Write a User agent's IDENTITY.md whole from its name and purpose (userAgentIdentityText), to a new temp file in the
- * agent's folder (O_EXCL, O_NOFOLLOW) renamed over it, so a link in its place is replaced, never followed. A User
- * agent's identity is its name and purpose (identity formation is off for it), so a change to either rewrites it.
+ * agent's folder (found by its exact name first, agentFolder; O_EXCL, O_NOFOLLOW) renamed over it, so a link in its
+ * place is replaced, never followed. A User agent's identity is its name and purpose (identity formation is off for
+ * it), so a change to either rewrites it.
  */
 export function writeUserAgentIdentity(agentRoot: string, name: string, description: string): void {
+  // The agent's folder by its exact name (agentFolder): never a folder of another case.
+  if (!agentFolder(dirname(agentRoot), basename(agentRoot)).ok) throw new UserAgentStoreError("folder_unsafe");
   const temp = join(agentRoot, `.IDENTITY.md.tmp-${randomBytes(6).toString("hex")}`);
   writeNewFile(temp, userAgentIdentityText(name, description));
   try {

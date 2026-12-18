@@ -17,7 +17,6 @@
  * - The model is chosen at creation from the models Users may use, then fixed: a change is refused readably.
  */
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
@@ -25,6 +24,7 @@ import {
   ApprovalStore,
   UserAgentStoreError,
   agentDescriptionProblem,
+  agentFolder,
   appendTranscriptEntry,
   approveProposedAction,
   checkApprovable,
@@ -540,15 +540,6 @@ function approvalView(action: ProposedAction): Record<string, unknown> {
 /** How long a removal waits for the background work already running in the agent's store (a decision model's answer). */
 const REMOVAL_DRAIN_MS = 30_000;
 
-function lstatQuiet(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const REMOVAL_UNFINISHED_TEXT = "The agent is removed, but its files couldn't all be removed yet. Send the removal again to finish it.";
 
 /** The removals running in this process, by agent id: a second request for one waits for it (whether it finished). */
@@ -571,8 +562,9 @@ async function withdrawProposals(agentId: string, ownerKey: string, withWriteLoc
 }
 
 /**
- * The agent's own folder removed (a link in its place as a link; a folder that isn't where its id says is left), then,
- * once nothing is left in its place, its entry. Whether the removal finished. Throws only for the index's own errors.
+ * The agent's own folder removed (a link in its place as a link; a folder that isn't where its id says, or an entry of
+ * another case, is left), then, once nothing of that name is left in the agents folder in any case (agentFolder), its
+ * entry. Whether the removal finished. Throws only for the index's own errors.
  */
 function removeFolderAndEntry(dataDir: string, agentId: string): boolean {
   try {
@@ -580,8 +572,8 @@ function removeFolderAndEntry(dataDir: string, agentId: string): boolean {
   } catch {
     // Left for the retry (and the doctor names it).
   }
-  const place = join(dataDir, "agents", agentId);
-  if (existsSync(place) || lstatQuiet(place)) return false;
+  const left = agentFolder(join(dataDir, "agents"), agentId);
+  if (left.ok || left.reason !== "missing") return false;
   updateUserAgentIndex(dataDir, (draft) => {
     draft.entries = draft.entries.filter((entry) => (entry as { id?: unknown } | null)?.id !== agentId);
     return { result: undefined, write: true };

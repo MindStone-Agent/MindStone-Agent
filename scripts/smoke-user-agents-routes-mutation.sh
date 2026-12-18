@@ -43,9 +43,18 @@ run_smoke() {
 # Not here, with reasons (each is defense in depth behind a check that is mutated here, and stays):
 # - the agents folder's realpath check alone: an agents folder that is a link is refused by its lstat first; the
 #   realpath check catches a folder of another case on a case-insensitive disk. U13 turns both off at once.
-# - a new agent's folder made without `recursive` and checked by realpath after mkdir, and its IDENTITY.md and USER.md
-#   opened with O_EXCL and O_NOFOLLOW: the id is only used when nothing of that name is in the agents folder (U12c), so
-#   these only matter in a race with another writer to the host's data folder.
+# - a new agent's folder made without `recursive` and checked after mkdir (found by its exact name, agentFolder, and by
+#   realpath), and its IDENTITY.md and USER.md opened with O_EXCL and O_NOFOLLOW: the id is only used when nothing of
+#   that name is in the agents folder in any case (U12c), so these only matter in a race with another writer to the
+#   host's data folder.
+# - the realpath check in removeUserAgentFolder (the old U33c): a folder of another case is now refused by the exact-name
+#   lookup before it (U33f, U33g, U33h), whatever realpath returns, so with the lookup in place the realpath check alone
+#   is defense in depth (a folder swapped in between two system calls). Turned off alone it survives on a
+#   case-insensitive disk, which is the point: the removal no longer depends on realpath returning the stored case.
+# - the exact-name lookup in writeUserAgentIdentity: its folder is the one the store resolution already found by its
+#   exact name (storeStaysInPlace, mutated in smoke-agent-paths-mutation.sh), so it only matters in a race.
+# - removeFolderAndEntry finishing only when nothing of that name is left in any case: the folder removal before it never
+#   takes an entry of another case (U33f, U33g, U33h), and no removal here leaves one behind.
 # - the index read with O_NOFOLLOW: the lstat before it refuses a link first. U29 turns both off at once.
 # - the `gone` results under the index lock (PATCH and DELETE): a mutant that drops one can't compile, since the record
 #   is used right after. With Users' agents on, signed identity is always enforced (#394), and the identity check reads
@@ -134,10 +143,12 @@ U31 IDENTITY.md not rewritten on a purpose change|packages/mindstone-gateway/src
 U32 the entry kept once the removal finished|packages/mindstone-gateway/src/user-api.ts|    return { result: undefined, write: true };|    return { result: undefined, write: false };|FAIL GR1: Writer's folder or record
 U33 the folder kept on removal|packages/mindstone-gateway/src/user-api.ts|    removeUserAgentFolder(dataDir, agentId);\n  } catch {|    void agentId;\n  } catch {|FAIL GR1: removing Writer
 U33b a removal follows a link in the agent's place|packages/mindstone-core/src/paths/user-agent-index.ts|  if (!stat.isDirectory()) {\n    unlinkSync(agentRoot);\n    return true;\n  }|  if (!stat.isDirectory()) return false;|FAIL UR2: removing an agent folder that is a link
-U33c a removal takes a folder of another case|packages/mindstone-core/src/paths/user-agent-index.ts|    if (realpathSync.native(agentRoot) !== join(realpathSync.native(agentsDir), id)) return false;\n  } catch {\n    return false;\n  }\n  rmSync|    if (process.env.NEVER_MUT === "1") return false;\n  } catch {\n    return false;\n  }\n  rmSync|FAIL UR2: removing an agent folder removed a folder of another case
+U33f the folder lookup takes a name of another case for the agent's|packages/mindstone-core/src/paths/agent-folder.ts|  const exact = names.find((name) => name === id);|  const exact = names.find((name) => foldedName(name) === foldedName(id));|FAIL UR2: the folder lookup did not refuse a listing with the name in another case
+U33g the folder lookup's refusal of another case dropped|packages/mindstone-core/src/paths/agent-folder.ts|  if (names.some((name) => name !== exact && foldedName(name) === key)) return|  if (process.env.NEVER_MUT === "1" && names.some((name) => name !== exact && foldedName(name) === key)) return|FAIL UR2: the folder lookup did not refuse a listing with the name in another case
+U33h a removal looks its folder up only after the link branch|packages/mindstone-core/src/paths/user-agent-index.ts|  if (!agentFolder(agentsDir, id).ok) return false; // remove: before the lstat and the link branch\n  let stat;\n  try {\n    stat = lstatSync(agentRoot);\n  } catch {\n    return false;\n  }\n  if (!stat.isDirectory()) {\n    unlinkSync(agentRoot);\n    return true;\n  }|  let stat;\n  try {\n    stat = lstatSync(agentRoot);\n  } catch {\n    return false;\n  }\n  if (!stat.isDirectory()) {\n    unlinkSync(agentRoot);\n    return true;\n  }\n  if (!agentFolder(agentsDir, id).ok) return false; // remove: after the link branch|FAIL UR2: removing an agent folder removed a folder or a link of another case
 U12 a new id may be a config agent id|packages/mindstone-core/src/paths/user-agent-index.ts|  if (configAgentIds.some((key) => key.toLowerCase() === id)) return false;|  if (false) return false;|FAIL UR2: a new id took one already in use
 U12b a new id may be in the index|packages/mindstone-core/src/paths/user-agent-index.ts|  if (inIndex.has(id)) return false;|  if (false) return false;|FAIL UR2: a new id took one already in use
-U12c a new id may be in the agents folder|packages/mindstone-core/src/paths/user-agent-index.ts|  return !readdirSync(agentsDir).some((name) => name.toLowerCase() === id);|  return true;|FAIL UR2: a new id took one already in use
+U12c a new id may be in the agents folder|packages/mindstone-core/src/paths/user-agent-index.ts|  return !found.ok && found.reason === "missing";|  return true;|FAIL UR2: a new id took one already in use
 U12d a new id not ua- and lower-case letters and digits|packages/mindstone-core/src/paths/user-agent-index.ts|      if (USER_AGENT_ID.test(candidate) && idIsFree(|      if (idIsFree(|FAIL UR2: a new id that isn't ua-
 U13 the agents folder taken through a link|packages/mindstone-core/src/paths/user-agent-index.ts|    if (!lstatSync(agentsDir).isDirectory()) throw new UserAgentStoreError("agents_folder_unsafe");\n    real = realpathSync.native(agentsDir);\n  } catch (error) {\n    if (error instanceof UserAgentStoreError) throw error;\n    throw new UserAgentStoreError("agents_folder_unsafe");\n  }\n  if (real !== join(realpathSync.native(dataDir), "agents")) throw new UserAgentStoreError("agents_folder_unsafe");|    real = realpathSync.native(agentsDir);\n  } catch (error) {\n    if (error instanceof UserAgentStoreError) throw error;\n    throw new UserAgentStoreError("agents_folder_unsafe");\n  }\n  void real;|FAIL UR1: an agents folder that is a link was used
 U14 version 1 entries dropped on write|packages/mindstone-core/src/paths/user-agent-index.ts|    const entries = file.version === 1 ? file.agents.map((raw) => carriedFromVersion1(raw, accepted)) : [...file.agents];|    const entries = file.version === 1 ? [] : [...file.agents];|FAIL UR1: a version 1 file was not carried forward
@@ -255,14 +266,17 @@ anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "
 if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 anchors_only || echo "unmutated copy: smoke passes"
 
-# U33c (a removal takes a folder of another case) is only observable where a folder name's case doesn't matter: on a
-# case-sensitive filesystem `ua-cased1` and `UA-CASED1` are different folders, so UR2's case can't reach the check
-# (links are U33b and U13). There it is reported not applicable, left out of the count and never counted as killed;
-# on a case-insensitive filesystem it must be killed by name. The smoke's folders are under TMPDIR, as this probe is.
-mkdir "${WORK}/CaseProbe"
+# CASE_ONLY mutants (U33h: a removal that looks its folder up only after the link branch) are only observable where a
+# folder name's case doesn't matter: on a case-sensitive filesystem `ua-casedlink1` and `UA-CASEDLINK1` are different
+# entries, so UR2's case can't reach the check. There each is reported not applicable, left out of the count and never
+# counted as killed; on a case-insensitive filesystem each must be killed by name. U33f and U33g are killed on every
+# disk, by UR2's check of the lookup's rule on a listing alone. The smoke's folders are under TMPDIR, as this probe is:
+# `ua-x` is made, and the disk is case-insensitive when `UA-X` then exists (a Linux casefold folder included).
+CASE_ONLY=" U33h "
+mkdir "${WORK}/ua-x"
 CASE_INSENSITIVE=0
-[[ -d "${WORK}/caseprobe" ]] && CASE_INSENSITIVE=1
-rmdir "${WORK}/CaseProbe"
+[[ -e "${WORK}/UA-X" ]] && CASE_INSENSITIVE=1
+rmdir "${WORK}/ua-x"
 not_applicable=()
 killed=0
 ran=0
@@ -273,7 +287,7 @@ while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
   if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
-  if ! anchors_only && [[ "${name}" == U33c\ * && "${CASE_INSENSITIVE}" -eq 0 ]]; then
+  if ! anchors_only && [[ "${CASE_ONLY}" == *" ${name%% *} "* && "${CASE_INSENSITIVE}" -eq 0 ]]; then
     not_applicable+=("${name%% *}")
     echo "NOT APPLICABLE: ${name%% *} on a case-sensitive filesystem (folder names that differ only in case are different folders here)"
     continue

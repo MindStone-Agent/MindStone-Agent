@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "./runtime.js";
 import { isInsideFolder } from "../security/config-ids.js";
+import { agentFolder } from "./agent-folder.js";
 
 /**
  * Where an agent's own data lives (#391, MULTI_USER_AGENTS_DESIGN.md §4.3).
@@ -156,21 +157,20 @@ const USER_AGENT_STORE_ENTRIES = [
 
 /**
  * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
- * yet counts by the nearest one that is) and, when it exists, exactly `<agentsDir>/<id>` there in the case it has on
- * disk (realpathSync.native), so a link to another agent's folder, or a configured agent's folder that differs only in
- * case on a case-insensitive disk, is refused. Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must
- * be that entry itself, not a link; anything below them isn't checked. Checked when the store is resolved: a link
- * someone with write access to the host's data folder plants below the top level, or afterwards, isn't caught (the
- * host's data folder is the trust boundary). The files the gateway reads by name in a User agent's folder (IDENTITY.md
- * and USER.md) are opened without following links.
+ * yet counts by the nearest one that is); found in the agents folder by its exact name (agentFolder), so an entry that
+ * differs only in case refuses it on every disk, whatever realpath returns there; and, when it exists, exactly
+ * `<agentsDir>/<id>` once links are followed (realpathSync.native), so a link to another agent's folder is refused.
+ * Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must be that entry itself, not a link; anything
+ * below them isn't checked. Checked when the store is resolved: a link someone with write access to the host's data
+ * folder plants below the top level, or afterwards, isn't caught (the host's data folder is the trust boundary). The
+ * files the gateway reads by name in a User agent's folder (IDENTITY.md and USER.md) are opened without following links.
  */
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;
-  try {
-    lstatSync(agentRoot);
-  } catch {
-    return true; // Nothing in its place yet (not even a link).
-  }
+  const found = agentFolder(agentsDir, id);
+  // "missing": nothing of that name yet, in any case (not even a link). Another case in its place, or an agents
+  // folder that can't be listed, is refused.
+  if (!found.ok) return found.reason === "missing";
   let root: string;
   try {
     root = realpathSync.native(agentRoot);

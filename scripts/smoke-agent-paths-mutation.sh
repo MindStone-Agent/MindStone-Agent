@@ -48,6 +48,10 @@ anchors_only || echo "unmutated copy: smoke passes"
 # - "S2-A delegation re-allowed for a User agent turn": the turn's capabilities are now the one gate; its mutant ("T5
 #   delegation for a User agent turn") is killed in smoke-user-agents-mutation.sh, on a host whose settings would offer
 #   delegation to a User agent.
+# - "P2 a folder in another case taken as the store" as realpathSync.native swapped for realpathSync (which returns the
+#   name as given, as Linux's realpath does): the store is now found by its exact name in the agents folder first
+#   (agentFolder), so that swap alone survives by design; the case rule is mutated at the lookup instead (the P2 of that
+#   name below), and the lookup's own rule in smoke-user-agents-routes-mutation.sh (U33f, U33g).
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
 # kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
 MUTANTS=""
@@ -86,7 +90,7 @@ R3 learning queued without the turn store|packages/mindstone-gateway/src/index.t
 R4 the recall index queued on the default store|packages/mindstone-gateway/src/index.ts|    queueRecallIndex(input.config, agentPaths, input.sessionKey);|    queueRecallIndex(input.config, defaultAgentPaths(), input.sessionKey);|FAIL G3: the User agent store has no turnIndexed
 S2-B the web tools read the default store level|packages/mindstone-gateway/src/web-tools.ts|    const now = sidecarLevel(policy, readConversationSidecar(sessionKey, paths ? { paths } : {}));|    const now = sidecarLevel(policy, readConversationSidecar(sessionKey));|FAIL U6: a User agent turn made the default store conversation key
 P2 a link inside the agent folder followed|packages/mindstone-core/src/paths/agent.ts|  for (const entry of USER_AGENT_STORE_ENTRIES) {|  for (const entry of USER_AGENT_STORE_ENTRIES.slice(0, 0)) {|FAIL U2: ua-deep1: a store folder that is a link was not refused
-P2 a folder in another case taken as the store|packages/mindstone-core/src/paths/agent.ts|    root = realpathSync.native(agentRoot);|    root = realpathSync(agentRoot);|FAIL U2: ua-case1: a folder named in another case was taken as its store
+P2 a folder in another case taken as the store|packages/mindstone-core/src/paths/agent.ts|  if (!found.ok) return found.reason === "missing";|  if (!found.ok) return found.reason !== "unreadable";|FAIL U2: ua-case1: a folder named in another case was taken as its store
 F3 the reserved prefix case-sensitive|packages/mindstone-core/src/paths/agent.ts|  return id.toLowerCase().startsWith(USER_AGENT_ID_PREFIX);|  return id.startsWith(USER_AGENT_ID_PREFIX);|FAIL U2: UA-abc1 with multiUser on was not refused
 C1 a connector skips the refusal|packages/mindstone-gateway/src/index.ts|  const store = turnAgentStore(agentId, ctx.config, INSTALL_CALLER);\n  if (!store.ok) {\n    console.warn(|  const store = turnAgentStore("default", ctx.config, INSTALL_CALLER);\n  if (!store.ok) {\n    console.warn(|FAIL G4: the connector did not refuse its unlisted default agent
 PW the prompt window reads the default store|packages/mindstone-gateway/src/index.ts|  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: input.paths });|  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: defaultAgentPaths() });|FAIL G4: the prompt window was read from another store
