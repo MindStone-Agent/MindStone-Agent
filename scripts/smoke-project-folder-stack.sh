@@ -13,7 +13,7 @@
 #   (S7)  a folder renamed while the stack is stopped: up fails, naming the path; nothing is created in its place
 #   (S8)  another folder approved: the sandbox is recreated with it
 #   (S9)  a bare docker compose up -d (without compose.project.yml): writes are refused ENOPROJECT, doctor fails
-#   (S10) installed skills' files at /skills are readable as the folder's owner
+#   (S10) an installed skill's files at /skills/<id>/ are readable as the folder's owner (the gateway's marker stays private)
 #   (S11) MINDSTONE_SANDBOX_UID=0 written into .env by hand: the sandbox refuses to start
 #   (S12) a submodule the developer adds after approval: writes and commands are refused until it is gone
 # The folders must be on ext4, xfs or btrfs: the installer refuses other file systems.
@@ -148,7 +148,19 @@ porcelain="$(hostgit "${GAME}" status --porcelain --ignored | tr '\n' ' ')"
 check "(S6) the host's git status lists only the agent's own file (${porcelain})" '[[ "${porcelain}" == "?? src/agent.py " ]]'
 
 echo "== (S10) skills' files readable as the folder's owner =="
-check "(S10) /skills can be listed and read" '[[ "$(sbx /v1/exec "{\"command\":\"ls -a /skills >/dev/null && find /skills -maxdepth 1 -type f -exec cat {} + >/dev/null\",\"cwd\":\"/workspace/project\"}")" == *"[exit 0]"* ]]'
+# A skill with a file of its own, built from a folder and installed with the CLI in the gateway's container (as
+# smoke-sandbox.sh's D3 does on the host); the gateway publishes it to /skills within a tick. The gateway's own marker
+# at the top of /skills stays private to it (600): what the sandbox reads is the skill's folder.
+dc exec -T gateway sh -c 'd="$(mktemp -d)" && mkdir -p "$d/files/references" \
+  && printf "# Project skill\nRead references/x.md.\n" >"$d/SKILL.md" \
+  && printf "{\"id\":\"proj-skill\",\"label\":\"Project skill\",\"description\":\"A skill with a file, for the project folder stack smoke\"}\n" >"$d/skill.json" \
+  && printf "SKILL-FILE-MARK\n" >"$d/files/references/x.md" \
+  && ./scripts/mindstone skill build --from-dir "$d" >/dev/null && ./scripts/mindstone skill install proj-skill >/dev/null' >/dev/null 2>&1 || true
+for _ in $(seq 1 20); do
+  [[ "$(sbx /v1/exec '{"command":"test -e /skills/proj-skill/references/x.md && echo PUBLISHED","cwd":"/workspace/project"}')" == *PUBLISHED* ]] && break
+  sleep 0.5
+done
+check "(S10) /skills can be listed and read" '[[ "$(sbx /v1/exec "{\"command\":\"ls -a /skills >/dev/null && cat /skills/proj-skill/SKILL.md /skills/proj-skill/references/x.md\",\"cwd\":\"/workspace/project\"}")" == *"SKILL-FILE-MARK"*"[exit 0]"* ]]'
 
 echo "== (S7) a renamed folder makes up fail loudly =="
 dc stop >/dev/null 2>&1 || true

@@ -7,6 +7,8 @@
 #   SM3 the read-only .git bind taken out of the overlay, and the exec server's mount check off (else it refuses
 #       every command, and the write is never tried)   -> (S4) a command's write to .git lands
 #   SM4 the sandbox's ids ignored (always 1000:1000)      -> (S5) the agent's file isn't the folder owner's
+#   SM5 skills' files written owner-only (600) where the gateway writes them, not readable by everyone (644)
+#                                                       -> (S10) the sandbox, as the folder's owner, can't read them
 # Refuses to run unless the stack smoke passes whole on this checkout first. ONLY=<regex of ids> runs just those; a run
 # of none fails. Each mutant builds the stack's images again: expect several minutes each.
 # MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): builds nothing and runs no smoke; each mutant's texts are
@@ -77,6 +79,9 @@ mutant SM3 "(S4) a command's write to .git fails" deploy/docker/compose.project.
           create_host_path: false
 ' '' sandbox/server.mjs '  state.mounted = mounts.has(PROJECT_DIR);' '  state.mounted = true; state.roots = [await realpath(PROJECT_DIR), await realpath(SCRATCH_DIR), await realpath(TMP_DIR)]; return state;'
 mutant SM4 "(S5) a write lands on the host, owned by" deploy/docker/compose.yml '    user: "${MINDSTONE_SANDBOX_UID:-1000}:${MINDSTONE_SANDBOX_GID:-1000}"' '    user: "1000:1000"'
+# The gateway writes every skill file readable by everyone (writeSkillFileEntriesInto, which also writes the copy for
+# /skills): that, not the gateway's group, is what lets the sandbox read them as the folder's owner.
+mutant SM5 "(S10) /skills can be listed and read" packages/mindstone-core/src/skills/code.ts '    const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o644);' '    const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);' packages/mindstone-core/src/skills/code.ts '      fchmodSync(fd, 0o644);' '      fchmodSync(fd, 0o600);'
 if anchors_only; then anchors_finish project-folder-stack "exactly once"; fi
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 [[ -n "${ONLY:-}" || "${killed}" -eq 4 ]] || { echo "ERROR: ${killed} of 4 mutants killed" >&2; exit 1; }
