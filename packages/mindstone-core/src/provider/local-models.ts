@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isModelsFileBusy, MODELS_JSON_BUSY, MODELS_JSON_LINK, withModelsFileLock } from "./models-file-lock.js";
 
 /**
  * Isolated Pi models.json management for local (Ollama / LM Studio / OpenAI-compatible)
@@ -288,9 +289,38 @@ export type UpsertIsolatedProviderResult = {
 };
 
 /**
+ * Runs a models.json writer's read, merge and write under the models.json lock
+ * (withModelsFileLock). When another process holds the lock past the wait, the
+ * writer answers `busy` instead (MODELS_JSON_BUSY) and writes nothing.
+ */
+function underModelsFileLock<T>(agentDir: string, busy: (path: string) => T, body: () => T): T {
+  try {
+    return withModelsFileLock(agentDir, body);
+  } catch (error) {
+    if (isModelsFileBusy(error)) return busy(isolatedModelsPath(agentDir));
+    throw error;
+  }
+}
+
+/**
+ * Why models.json at `path` can't be written over, when it is a link (a dangling
+ * one included): the write renames a new file over the path, which would replace
+ * the link unasked (#500, Q9). Undefined for a file, or for no file yet.
+ */
+function modelsJsonLinkRefusal(path: string): string | undefined {
+  try {
+    return lstatSync(path).isSymbolicLink() ? MODELS_JSON_LINK : undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "models.json can't be read";
+  }
+}
+
+/**
  * Merge a provider definition into the isolated models.json. Existing providers and
  * models are preserved; incoming fields win on conflict. Refuses to write over a
- * models.json that exists but cannot be parsed, so a hand-edited file is never lost.
+ * models.json that exists but cannot be parsed, so a hand-edited file is never lost,
+ * or one that is a link. The read, merge and write hold the models.json lock, so a
+ * write by another process in the meantime is never lost; a dry run reads only.
  */
 export function upsertIsolatedProvider(
   agentDir: string,
@@ -298,6 +328,22 @@ export function upsertIsolatedProvider(
   provider: IsolatedProviderConfig,
   options: { dryRun?: boolean; replace?: boolean; removeModelIds?: string[] } = {},
 ): UpsertIsolatedProviderResult {
+  if (options.dryRun) return upsertIsolatedProviderNow(agentDir, providerId, provider, options);
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, wrote: false, providerId, modelCount: 0, error: MODELS_JSON_BUSY }),
+    () => upsertIsolatedProviderNow(agentDir, providerId, provider, options),
+  );
+}
+
+function upsertIsolatedProviderNow(
+  agentDir: string,
+  providerId: string,
+  provider: IsolatedProviderConfig,
+  options: { dryRun?: boolean; replace?: boolean; removeModelIds?: string[] },
+): UpsertIsolatedProviderResult {
+  const linkRefusal = modelsJsonLinkRefusal(isolatedModelsPath(agentDir));
+  if (linkRefusal) return { path: isolatedModelsPath(agentDir), wrote: false, providerId, modelCount: 0, error: linkRefusal };
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) {
     return { path: current.path, wrote: false, providerId, modelCount: 0, error: current.error };
@@ -325,8 +371,21 @@ export function upsertIsolatedProvider(
   return { path: current.path, wrote: true, providerId, modelCount };
 }
 
-/** Removes a provider from the isolated models.json; refuses to rewrite a file that can't be parsed. */
+/**
+ * Removes a provider from the isolated models.json; refuses to rewrite a file that can't be parsed, or one that is a
+ * link. The read and write hold the models.json lock.
+ */
 export function removeIsolatedProvider(agentDir: string, providerId: string): { path: string; removed: boolean; error?: string } {
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, removed: false, error: MODELS_JSON_BUSY }),
+    () => removeIsolatedProviderNow(agentDir, providerId),
+  );
+}
+
+function removeIsolatedProviderNow(agentDir: string, providerId: string): { path: string; removed: boolean; error?: string } {
+  const linkRefusal = modelsJsonLinkRefusal(isolatedModelsPath(agentDir));
+  if (linkRefusal) return { path: isolatedModelsPath(agentDir), removed: false, error: linkRefusal };
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) return { path: current.path, removed: false, error: current.error };
   if (!Object.hasOwn(current.config.providers, providerId)) return { path: current.path, removed: false };
@@ -344,8 +403,21 @@ export function removeIsolatedProvider(agentDir: string, providerId: string): { 
  * model with an `input` keeps it. Writes nothing when nothing changes, and
  * refuses to rewrite a file that can't be parsed, or one that is a link (the
  * write renames a new file over it, which would replace the link unasked).
+ * The read and write hold the models.json lock.
  */
 export function recordIsolatedModelInputs(
+  agentDir: string,
+  providerId: string,
+  inputs: ReadonlyMap<string, Array<"text" | "image">>,
+): { path: string; recorded: string[]; error?: string } {
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, recorded: [], error: MODELS_JSON_BUSY }),
+    () => recordIsolatedModelInputsNow(agentDir, providerId, inputs),
+  );
+}
+
+function recordIsolatedModelInputsNow(
   agentDir: string,
   providerId: string,
   inputs: ReadonlyMap<string, Array<"text" | "image">>,
@@ -353,7 +425,7 @@ export function recordIsolatedModelInputs(
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) return { path: current.path, recorded: [], error: current.error };
   try {
-    if (lstatSync(current.path).isSymbolicLink()) return { path: current.path, recorded: [], error: "models.json is a link" };
+    if (lstatSync(current.path).isSymbolicLink()) return { path: current.path, recorded: [], error: MODELS_JSON_LINK };
   } catch {
     return { path: current.path, recorded: [], error: "models.json can't be read" };
   }
@@ -371,13 +443,35 @@ export function recordIsolatedModelInputs(
   return { path: current.path, recorded };
 }
 
+/**
+ * Puts back a models.json that `mindstone reset --keep-pi-auth` kept, byte for byte, under the models.json lock and
+ * with the same 0600 write as every other writer. Refuses a path that is a link.
+ */
+export function restoreIsolatedModelsFile(agentDir: string, content: Buffer): { path: string; restored: boolean; error?: string } {
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, restored: false, error: MODELS_JSON_BUSY }),
+    () => {
+      const path = isolatedModelsPath(agentDir);
+      const linkRefusal = modelsJsonLinkRefusal(path);
+      if (linkRefusal) return { path, restored: false, error: linkRefusal };
+      writeIsolatedModelsBytes(agentDir, path, content);
+      return { path, restored: true };
+    },
+  );
+}
+
 function writeIsolatedModelsConfig(agentDir: string, path: string, nextConfig: IsolatedModelsConfig): void {
+  writeIsolatedModelsBytes(agentDir, path, `${JSON.stringify(nextConfig, null, 2)}\n`);
+}
+
+function writeIsolatedModelsBytes(agentDir: string, path: string, content: string | Buffer): void {
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   // Written to a new 0600 file and renamed over the old one, so a crash can't
   // leave a truncated models.json and the key is never in a wider-mode file.
   const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
   try {
-    writeFileSync(temp, `${JSON.stringify(nextConfig, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(temp, content, { mode: 0o600 });
     chmodSync(temp, 0o600);
     renameSync(temp, path);
   } catch (error) {

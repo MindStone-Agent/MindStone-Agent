@@ -60,6 +60,8 @@
     "smoke:provider-key-sources-mutation": "./scripts/smoke-provider-key-sources-mutation.sh",
     "smoke:local-provider-keys": "./scripts/smoke-local-provider-keys.sh",
     "smoke:local-provider-keys-mutation": "./scripts/smoke-local-provider-keys-mutation.sh",
+    "smoke:models-json-lock": "./scripts/smoke-models-json-lock.sh",
+    "smoke:models-json-lock-mutation": "./scripts/smoke-models-json-lock-mutation.sh",
     "smoke:ollama-cloud-vision": "./scripts/smoke-ollama-cloud-vision.sh",
     "smoke:ollama-cloud-vision-mutation": "./scripts/smoke-ollama-cloud-vision-mutation.sh",
     "smoke:signed-identity": "./scripts/smoke-signed-identity.sh",

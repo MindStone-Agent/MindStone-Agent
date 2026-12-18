@@ -109,6 +109,7 @@ import {
   ANTHROPIC_SIGN_IN_WARNING,
   anthropicSignInStored,
   anthropicSignInTokenStoredAsKey,
+  restoreIsolatedModelsFile,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -590,6 +591,12 @@ function preserveRuntimeFiles(runtimeDir: string, relativePaths: string[]): Pres
 function restoreRuntimeFiles(runtimeDir: string, files: PreservedRuntimeFile[]): void {
   for (const file of files) {
     const path = join(runtimeDir, file.relativePath);
+    if (file.relativePath === "pi-agent/models.json") {
+      // models.json goes back under its cross-process lock, at 0600, as every models.json writer writes it (#500).
+      const restored = restoreIsolatedModelsFile(dirname(path), file.body);
+      if (restored.error) throw new Error(`Could not put back ${path}: ${restored.error}`);
+      continue;
+    }
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, file.body);
   }

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# models.json lock smoke (#500, slice 1): one cross-process lock for Pi's isolated models.json, the link refusal in
+# every writer, the provider model list state file, and the plain-value rules R1 to R3 and R10.
+#
+#   T-1.1  two Node processes, each importing core's writer from the built dist, add 50 distinct ids each; all 100
+#          are kept, in every one of 20 runs (MODELS_LOCK_RACE_RUNS)
+#   T-1.2  a stale lock (a crashed writer's, or a killed holder's) is broken; a live holder is waited for, not broken;
+#          a lock that can't be had in 5 s gives "models.json is busy; try again" in core and a 409 at the gateway;
+#          /health latency is measured while the gateway waits on a lock a CLI process holds
+#   T-1.3  a linked models.json (and a dangling link) is refused by every writer, in core and at the gateway
+#   T-1.4  a models.json that doesn't parse is never rewritten (regression guard)
+#   T-1.5  with no agent directory, the first locked write creates it at 0700
+#   reset  mindstone reset --keep-pi-auth puts models.json back byte for byte, at 0600
+#   S-1..7 the state file: path, round trip, modes, a file that doesn't parse, nothing but its own fields, no "running"
+#   R1..R3, R10  the plain-value rules
+#
+# A real gateway (base+150) in a temporary runtime, with a network guard that refuses every address but loopback.
+# No model or provider is called. Every check prints PASS or FAIL with its name, and a failing check never stops the
+# others, so a run on a base without the lock names each check it fails; the run exits non-zero on any FAIL.
+# SKIP_BUILD=1 skips the build (the mutation suite builds first).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-models-lock-smoke.XXXXXX")"
+TEMP_RUNTIME="$(cd "${TEMP_RUNTIME}" && pwd -P)"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 150))"
+CHECKS="${SCRIPT_DIR}/smoke-models-json-lock-checks.mjs"
+# T-1.5 and S-3 check modes; a umask of 077 would hide a directory made without its mode.
+umask 022
+
+stop_gateway() {
+  if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
+  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+}
+cleanup() {
+  stop_gateway
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+export GUARD_LOG="${TEMP_RUNTIME}/guard.log"
+export GATEWAY_PORT
+export SMOKE_GW_TOKEN="models-lock-smoke-service-token-5001"
+export SMOKE_ADMIN_TOKEN="models-lock-smoke-admin-token-5001"
+mkdir -p "${PI_CODING_AGENT_DIR}" "${TEMP_RUNTIME}/scratch"
+: >"${GUARD_LOG}"
+cd "${PROJECT_ROOT}"
+
+echo "== models.json lock smoke test =="
+if [[ "${SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+
+failures=0
+# The core checks: T-1.1 to T-1.5, the reset, the state file and the rules.
+node "${CHECKS}" unit "${TEMP_RUNTIME}/scratch" || failures=$((failures + 1))
+
+# The network guard: only loopback is reached; any other address is refused and written down.
+cat >"${TEMP_RUNTIME}/net-guard.mjs" <<'MJS'
+import { appendFileSync } from "node:fs";
+import dns from "node:dns";
+const loopback = (host) => host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+const note = (what) => appendFileSync(process.env.GUARD_LOG, `${what}\n`);
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+  if (!loopback(url.hostname)) { note(`fetch ${url.hostname}`); throw new TypeError(`net guard: ${url.hostname} is not loopback`); }
+  return realFetch(input, init);
+};
+const realLookup = dns.lookup;
+dns.lookup = function (host, ...rest) {
+  if (!loopback(host)) { note(`dns ${host}`); const callback = rest[rest.length - 1]; const error = Object.assign(new Error(`net guard: ${host}`), { code: "ENOTFOUND" }); if (typeof callback === "function") { process.nextTick(callback, error); return; } throw error; }
+  return realLookup.call(this, host, ...rest);
+};
+MJS
+
+python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+gw = c.setdefault("gateway", {})
+gw["auth"] = {"mode": "token", "tokenEnv": "SMOKE_GW_TOKEN"}
+gw["admin"] = {"tokenEnv": "SMOKE_ADMIN_TOKEN"}
+c.setdefault("memory", {})["autoRecall"] = False
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+
+# The gateway checks: T-1.2's /health latency and 409s, T-1.3 at the gateway.
+NODE_OPTIONS="--import=file://${TEMP_RUNTIME}/net-guard.mjs" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+up=0
+for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
+if [[ "${up}" == "1" ]]; then
+  node "${CHECKS}" gateway "${TEMP_RUNTIME}/scratch" || failures=$((failures + 1))
+else
+  echo "FAIL gateway: the gateway did not start"
+  tail -n 20 "${TEMP_RUNTIME}/gateway.log" || true
+  failures=$((failures + 1))
+fi
+stop_gateway
+if grep -q "models-lock-smoke-service-token-5001\|models-lock-smoke-admin-token-5001" "${TEMP_RUNTIME}/gateway.log"; then
+  echo "FAIL gateway log: it holds a token"
+  failures=$((failures + 1))
+fi
+
+if [[ "${failures}" -gt 0 ]]; then
+  echo "== models.json lock smoke FAILED (${failures} part(s) with a FAIL above) =="
+  exit 1
+fi
+echo "== models.json lock smoke passed =="

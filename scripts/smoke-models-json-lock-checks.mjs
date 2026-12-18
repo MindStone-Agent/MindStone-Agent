@@ -1,0 +1,633 @@
+// The checks of scripts/smoke-models-json-lock.sh (#500, slice 1). Run by that script; every check is named, prints
+// "PASS <name>" or "FAIL <name>: <why>", and a failing check never stops the others, so a run on a base without the
+// lock names each check it fails. Measurements print as "MEASURE <what>: <value>".
+//
+//   node smoke-models-json-lock-checks.mjs unit <scratch dir>      the core checks (T-1.1 to T-1.5, the state file,
+//                                                                  R1 to R3 and R10, the reset's restore)
+//   node smoke-models-json-lock-checks.mjs gateway <scratch dir>   the gateway checks (T-1.2's /health latency, the
+//                                                                  409s); GATEWAY_PORT, SMOKE_GW_TOKEN,
+//                                                                  SMOKE_ADMIN_TOKEN and PI_CODING_AGENT_DIR set
+//   node ... writer <agent dir> <prefix> <count>                   a child: adds <count> ids, one call each
+//   node ... holder <agent dir> <hold ms>                          a child: holds the models.json lock
+//
+// Core is imported from the built dist (packages/mindstone-core/dist), as the gateway and the CLI run it.
+import { spawn, spawnSync } from "node:child_process";
+import {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+
+const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const core = await import(join(PROJECT_ROOT, "packages/mindstone-core/dist/index.js"));
+const [role, ...args] = process.argv.slice(2);
+
+const RACE_RUNS = Number(process.env.MODELS_LOCK_RACE_RUNS ?? 20);
+const RACE_IDS = 50;
+// The documented limit on how long a wait for the lock can hold the gateway's event loop: the lock's wait
+// (LOCK_WAIT_MS, 5 s) plus 500 ms for the request itself and scheduling.
+const HEALTH_LIMIT_MS = 5_500;
+const BUSY = "models.json is busy; try again";
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+// fs.writeSync, not process.stdout.write: a pipe is written asynchronously on macOS, and a holder blocks its loop.
+function say(line) {
+  writeSync(1, `${line}\n`);
+}
+
+// ---- children --------------------------------------------------------------------------------------------------
+if (role === "writer") {
+  const [agentDir, prefix, count] = args;
+  say("ready");
+  // Wait for "go" so both writers start together.
+  await new Promise((done) => process.stdin.once("data", done));
+  for (let i = 0; i < Number(count); i += 1) {
+    const result = core.upsertIsolatedProvider(agentDir, "race", { name: "race", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "race-key", models: [{ id: `${prefix}-${i}` }] });
+    if (result.error) { say(`error ${result.error}`); process.exit(2); }
+  }
+  process.exit(0);
+}
+if (role === "holder") {
+  const [agentDir, holdMs] = args;
+  if (typeof core.withModelsFileLock !== "function") { say("nolock"); process.exit(3); }
+  const lockPath = join(agentDir, "models.json.lock");
+  core.withModelsFileLock(agentDir, () => {
+    say(`held ${Date.now()}`);
+    sleepSync(Number(holdMs));
+    let owned = false;
+    try { owned = readFileSync(lockPath, "utf-8").startsWith(`${process.pid}:`); } catch { owned = false; }
+    say(`released ${Date.now()} owned=${owned}`);
+  });
+  process.exit(0);
+}
+
+// ---- the check harness -----------------------------------------------------------------------------------------
+let passed = 0;
+const failed = [];
+async function check(name, body) {
+  try {
+    const why = await body();
+    if (why) { failed.push(name); console.log(`FAIL ${name}: ${why}`); } else { passed += 1; console.log(`PASS ${name}`); }
+  } catch (error) {
+    failed.push(name);
+    console.log(`FAIL ${name}: threw ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+  }
+}
+function finish() {
+  console.log(`CHECKS ${role}: ${passed} passed, ${failed.length} failed`);
+  process.exit(failed.length ? 1 : 0);
+}
+function needs(...names) {
+  const missing = names.filter((name) => typeof core[name] !== "function");
+  return missing.length ? `core has no ${missing.join(", ")}` : undefined;
+}
+const scratch = args[0];
+let dirCount = 0;
+function freshDir(label) {
+  dirCount += 1;
+  const dir = join(scratch, `${String(dirCount).padStart(3, "0")}-${label}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+const mode = (path) => statSync(path).mode & 0o777;
+const bytes = (path) => readFileSync(path);
+const same = (a, b) => Buffer.compare(a, b) === 0;
+function leftovers(dir) {
+  return existsSync(dir) ? readdirSync(dir).filter((name) => name.includes(".lock") || name.includes(".tmp-")) : [];
+}
+
+// Starts a child; resolves with { child, lines, line(prefix) }.
+function child(argsList) {
+  const proc = spawn(process.execPath, [fileURLToPath(import.meta.url), ...argsList], { stdio: ["pipe", "pipe", "pipe"] });
+  const lines = [];
+  const waiters = [];
+  let buffer = "";
+  proc.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      const text = buffer.slice(0, at);
+      buffer = buffer.slice(at + 1);
+      lines.push(text);
+      for (const waiter of [...waiters]) if (text.startsWith(waiter.prefix)) { waiters.splice(waiters.indexOf(waiter), 1); waiter.done(text); }
+    }
+  });
+  let stderr = "";
+  proc.stderr.on("data", (chunk) => { stderr += chunk; });
+  const exited = new Promise((done) => proc.on("exit", (code, signal) => done({ code, signal })));
+  // The first line starting with any of `prefixes` (a string or a list).
+  const line = (prefixes, timeoutMs = 20_000) => {
+    const list = [prefixes].flat();
+    const found = lines.find((text) => list.some((prefix) => text.startsWith(prefix)));
+    if (found) return Promise.resolve(found);
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => fail(new Error(`no "${list.join('" or "')}" line from the child in ${timeoutMs} ms (stderr: ${stderr.slice(0, 200)})`)), timeoutMs);
+      for (const prefix of list) waiters.push({ prefix, done: (text) => { clearTimeout(timer); for (const waiter of [...waiters]) if (list.includes(waiter.prefix)) waiters.splice(waiters.indexOf(waiter), 1); done(text); } });
+    });
+  };
+  return { proc, lines, line, exited, stderr: () => stderr };
+}
+
+// A holder whose lock is held: { holder, heldAt } or a reason it isn't.
+async function startHolder(agentDir, holdMs) {
+  const holder = child(["holder", agentDir, String(holdMs)]);
+  const first = await holder.line(["held", "nolock"]);
+  if (first === "nolock") return { why: "core has no withModelsFileLock" };
+  return { holder, heldAt: Number(first.split(" ")[1]) };
+}
+
+const provider = (models) => ({ name: "p", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "p-key", models });
+
+// ---- unit ------------------------------------------------------------------------------------------------------
+if (role === "unit") {
+  // T-1.1: two processes, each adding 50 distinct ids one call at a time, keep all 100 in every run.
+  await check(`T-1.1 two processes adding ${RACE_IDS} ids each keep all ${RACE_IDS * 2} in ${RACE_RUNS} of ${RACE_RUNS} runs`, async () => {
+    const counts = [];
+    for (let run = 1; run <= RACE_RUNS; run += 1) {
+      const agentDir = freshDir(`race-${run}`);
+      const writers = [child(["writer", agentDir, "a", String(RACE_IDS)]), child(["writer", agentDir, "b", String(RACE_IDS)])];
+      await Promise.all(writers.map((writer) => writer.line("ready")));
+      for (const writer of writers) writer.proc.stdin.write("go\n");
+      const exits = await Promise.all(writers.map((writer) => writer.exited));
+      const bad = exits.findIndex((exit) => exit.code !== 0);
+      if (bad >= 0) return `run ${run}: writer ${bad + 1} exited ${exits[bad].code} (${writers[bad].lines.join(" | ").slice(0, 200)})`;
+      const ids = new Set((JSON.parse(readFileSync(join(agentDir, "models.json"), "utf-8")).providers.race?.models ?? []).map((model) => model.id));
+      counts.push(ids.size);
+      if (ids.size !== RACE_IDS * 2) {
+        console.log(`MEASURE T-1.1 ids kept per run: ${counts.join(", ")}`);
+        return `run ${run}: ${ids.size} of ${RACE_IDS * 2} ids kept (a write by the other process was lost)`;
+      }
+      if (leftovers(agentDir).length) return `run ${run}: left ${leftovers(agentDir).join(", ")} behind`;
+    }
+    console.log(`MEASURE T-1.1 ids kept per run: ${counts.join(", ")}`);
+    return undefined;
+  });
+
+  // T-1.2: a stale lock (a crashed writer's, 10 s old) is broken at once.
+  await check("T-1.2 a stale lock (a crashed writer's, 10 s old) is broken and the write succeeds", () => {
+    const agentDir = freshDir("stale");
+    const lockPath = join(agentDir, "models.json.lock");
+    writeFileSync(lockPath, "999999:crashed-writer");
+    const old = (Date.now() - 10_000) / 1000;
+    utimesSync(lockPath, old, old);
+    const started = Date.now();
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    const took = Date.now() - started;
+    console.log(`MEASURE T-1.2 write after a 10 s old lock: ${took} ms`);
+    if (result.error || !result.wrote) return `the write was refused: ${result.error}`;
+    if (took > 1_500) return `the write took ${took} ms; a stale lock is broken at once`;
+    if (existsSync(lockPath)) return "the lock file is still there";
+    if (leftovers(agentDir).length) return `left ${leftovers(agentDir).join(", ")} behind`;
+    return undefined;
+  });
+
+  // T-1.2: a holder killed while it holds the lock leaves it behind; the next writer breaks it past the threshold.
+  await check("T-1.2 a lock left by a killed holder is broken once it is past the stale threshold", async () => {
+    const missing = needs("withModelsFileLock");
+    if (missing) return missing;
+    const agentDir = freshDir("killed");
+    const held = await startHolder(agentDir, 60_000);
+    if (held.why) return held.why;
+    held.holder.proc.kill("SIGKILL");
+    await held.holder.exited;
+    if (!existsSync(join(agentDir, "models.json.lock"))) return "the killed holder left no lock behind (nothing to test)";
+    const started = Date.now();
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    const took = Date.now() - started;
+    console.log(`MEASURE T-1.2 write after a killed holder: ${took} ms`);
+    if (result.error || !result.wrote) return `the write was refused: ${result.error}`;
+    if (took < 1_000) return `the write took ${took} ms: a lock under 2 s old was broken`;
+    if (took >= 5_000) return `the write took ${took} ms, past the lock's wait`;
+    return undefined;
+  });
+
+  // T-1.2: a live holder (under the threshold) is waited for, not broken.
+  await check("T-1.2 a live holder is not broken: the waiter writes only after the holder releases", async () => {
+    const missing = needs("withModelsFileLock");
+    if (missing) return missing;
+    const agentDir = freshDir("live");
+    const held = await startHolder(agentDir, 1_200);
+    if (held.why) return held.why;
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    const doneAt = Date.now();
+    const released = await held.holder.line("released");
+    await held.holder.exited;
+    const releasedAt = Number(released.split(" ")[1]);
+    console.log(`MEASURE T-1.2 waiter finished ${doneAt - releasedAt} ms after the live holder released`);
+    if (result.error || !result.wrote) return `the write was refused: ${result.error}`;
+    if (!released.endsWith("owned=true")) return "the holder's lock was taken from it while it held it";
+    if (doneAt < releasedAt) return `the waiter wrote ${releasedAt - doneAt} ms before the holder released`;
+    return undefined;
+  });
+
+  // T-1.2 (3.5): a lock that can't be had within the wait gives the busy answer, and nothing is written.
+  await check(`T-1.2 a lock that can't be had in 5 s gives "${BUSY}" and writes nothing`, () => {
+    const agentDir = freshDir("busy");
+    core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    const before = bytes(join(agentDir, "models.json"));
+    // A folder where the lock file goes can never be taken or judged stale.
+    mkdirSync(join(agentDir, "models.json.lock"));
+    const started = Date.now();
+    let result;
+    try {
+      result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m2" }]));
+    } catch (error) {
+      rmSync(join(agentDir, "models.json.lock"), { recursive: true, force: true });
+      return `the writer threw (${error instanceof Error ? error.message : String(error)}) instead of answering busy`;
+    }
+    const took = Date.now() - started;
+    rmSync(join(agentDir, "models.json.lock"), { recursive: true, force: true });
+    console.log(`MEASURE T-1.2 busy answer after: ${took} ms`);
+    if (result.error !== BUSY) return `the answer was ${JSON.stringify(result.error)} (wrote ${result.wrote})`;
+    if (!same(before, bytes(join(agentDir, "models.json")))) return "models.json changed";
+    if (took < 4_500) return `it gave up after ${took} ms, before the 5 s wait`;
+    return undefined;
+  });
+
+  // T-1.3: a linked models.json is refused by every writer; the link and its target stay as they were.
+  const linked = (label, content) => {
+    const agentDir = freshDir(label);
+    const target = join(agentDir, "target.json");
+    writeFileSync(target, content);
+    symlinkSync(target, join(agentDir, "models.json"));
+    return { agentDir, target, before: bytes(target) };
+  };
+  const linkKept = ({ agentDir, target, before }) => {
+    if (!lstatSync(join(agentDir, "models.json")).isSymbolicLink()) return "models.json is no longer a link";
+    if (!same(before, bytes(target))) return "the link's target changed";
+    return undefined;
+  };
+  const withProvider = `${JSON.stringify({ providers: { p: provider([{ id: "m1" }]) } }, null, 2)}\n`;
+  await check("T-1.3 upsertIsolatedProvider refuses a linked models.json", () => {
+    const fixture = linked("link-upsert", withProvider);
+    const result = core.upsertIsolatedProvider(fixture.agentDir, "p", provider([{ id: "m2" }]));
+    if (result.error !== "models.json is a link" || result.wrote) return `the answer was ${JSON.stringify(result.error)} (wrote ${result.wrote})`;
+    return linkKept(fixture);
+  });
+  await check("T-1.3 upsertIsolatedProvider refuses a dangling link", () => {
+    const agentDir = freshDir("link-dangling");
+    symlinkSync(join(agentDir, "nowhere.json"), join(agentDir, "models.json"));
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    if (result.error !== "models.json is a link" || result.wrote) return `the answer was ${JSON.stringify(result.error)} (wrote ${result.wrote})`;
+    if (!lstatSync(join(agentDir, "models.json")).isSymbolicLink()) return "models.json is no longer a link";
+    return existsSync(join(agentDir, "nowhere.json")) ? "the link's target was created" : undefined;
+  });
+  await check("T-1.3 removeIsolatedProvider refuses a linked models.json", () => {
+    const fixture = linked("link-remove", withProvider);
+    const result = core.removeIsolatedProvider(fixture.agentDir, "p");
+    if (result.error !== "models.json is a link" || result.removed) return `the answer was ${JSON.stringify(result.error)} (removed ${result.removed})`;
+    return linkKept(fixture);
+  });
+  await check("T-1.3 recordIsolatedModelInputs refuses a linked models.json (regression guard)", () => {
+    const fixture = linked("link-record", withProvider);
+    const result = core.recordIsolatedModelInputs(fixture.agentDir, "p", new Map([["m1", ["text", "image"]]]));
+    if (result.error !== "models.json is a link" || result.recorded.length) return `the answer was ${JSON.stringify(result.error)} (recorded ${result.recorded.length})`;
+    return linkKept(fixture);
+  });
+  await check("T-1.3 restoreIsolatedModelsFile refuses a linked models.json", () => {
+    const missing = needs("restoreIsolatedModelsFile");
+    if (missing) return missing;
+    const fixture = linked("link-restore", withProvider);
+    const result = core.restoreIsolatedModelsFile(fixture.agentDir, Buffer.from("{}\n"));
+    if (result.error !== "models.json is a link" || result.restored) return `the answer was ${JSON.stringify(result.error)} (restored ${result.restored})`;
+    return linkKept(fixture);
+  });
+
+  // T-1.4: a models.json that doesn't parse is never rewritten, by any writer.
+  const unparseable = (label) => {
+    const agentDir = freshDir(label);
+    writeFileSync(join(agentDir, "models.json"), "{ not json");
+    return agentDir;
+  };
+  await check("T-1.4 upsertIsolatedProvider never rewrites a models.json that doesn't parse (regression guard)", () => {
+    const agentDir = unparseable("bad-upsert");
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    if (!result.error || result.wrote) return `it wrote (error ${JSON.stringify(result.error)})`;
+    return readFileSync(join(agentDir, "models.json"), "utf-8") === "{ not json" ? undefined : "models.json changed";
+  });
+  await check("T-1.4 removeIsolatedProvider never rewrites a models.json that doesn't parse (regression guard)", () => {
+    const agentDir = unparseable("bad-remove");
+    const result = core.removeIsolatedProvider(agentDir, "p");
+    if (!result.error || result.removed) return `it removed (error ${JSON.stringify(result.error)})`;
+    return readFileSync(join(agentDir, "models.json"), "utf-8") === "{ not json" ? undefined : "models.json changed";
+  });
+  await check("T-1.4 recordIsolatedModelInputs never rewrites a models.json that doesn't parse (regression guard)", () => {
+    const agentDir = unparseable("bad-record");
+    const result = core.recordIsolatedModelInputs(agentDir, "p", new Map([["m1", ["text"]]]));
+    if (!result.error || result.recorded.length) return `it recorded (error ${JSON.stringify(result.error)})`;
+    return readFileSync(join(agentDir, "models.json"), "utf-8") === "{ not json" ? undefined : "models.json changed";
+  });
+
+  // T-1.5: with no agent directory, the first locked write creates it at 0700 (umask 022 is set by the script).
+  await check("T-1.5 withModelsFileLock creates a missing agent directory at 0700 before it takes the lock", () => {
+    const missing = needs("withModelsFileLock");
+    if (missing) return missing;
+    const agentDir = join(freshDir("mode-lock"), "nested", "pi-agent");
+    let ran = false;
+    core.withModelsFileLock(agentDir, () => { ran = true; });
+    if (!ran) return "the body didn't run";
+    if (mode(agentDir) !== 0o700) return `the agent directory is ${mode(agentDir).toString(8)}`;
+    return leftovers(agentDir).length ? `left ${leftovers(agentDir).join(", ")} behind` : undefined;
+  });
+  await check("T-1.5 the first upsert into a missing agent directory makes it 0700 and models.json 0600, with no lock left", () => {
+    const agentDir = join(freshDir("mode-upsert"), "pi-agent");
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
+    if (result.error || !result.wrote) return `the write was refused: ${result.error}`;
+    if (mode(agentDir) !== 0o700) return `the agent directory is ${mode(agentDir).toString(8)}`;
+    if (mode(join(agentDir, "models.json")) !== 0o600) return `models.json is ${mode(join(agentDir, "models.json")).toString(8)}`;
+    return leftovers(agentDir).length ? `left ${leftovers(agentDir).join(", ")} behind` : undefined;
+  });
+  await check("T-1.5 a dry run reads only: it creates no agent directory", () => {
+    const agentDir = join(freshDir("dry-run"), "pi-agent");
+    const result = core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]), { dryRun: true });
+    if (result.error || result.wrote) return `the dry run answered ${JSON.stringify(result)}`;
+    return existsSync(agentDir) ? "the dry run created the agent directory" : undefined;
+  });
+
+  // The reset's restore of models.json: byte for byte, under the lock, at 0600 like every other writer.
+  await check("reset --keep-pi-auth puts models.json back byte for byte at 0600", () => {
+    const root = freshDir("reset-root");
+    const piAgent = join(root, ".runtime", "pi-agent");
+    mkdirSync(piAgent, { recursive: true });
+    mkdirSync(join(root, ".runtime", "mindstone"), { recursive: true });
+    writeFileSync(join(root, ".runtime", "mindstone", "config.json"), '{"ok":true}\n');
+    // Kept as it is, even where it isn't a valid models.json (the reset isn't a parser).
+    const content = Buffer.from('{"models":"sentinel", "x": "é"}');
+    writeFileSync(join(piAgent, "models.json"), content, { mode: 0o644 });
+    writeFileSync(join(piAgent, "auth.json"), '{"auth":"sentinel"}\n');
+    const env = { ...process.env, MINDSTONE_AGENT_ROOT: root };
+    for (const name of ["MINDSTONE_AGENT_RUNTIME_DIR", "PI_CODING_AGENT_DIR", "MINDSTONE_AGENT_DATA_DIR", "MINDSTONE_CONFIG_PATH"]) delete env[name];
+    const run = spawnSync(process.execPath, [join(PROJECT_ROOT, "packages/mindstone-cli/dist/index.js"), "reset", "--keep-pi-auth", "--confirm", "RESET MINDSTONE"], { env, encoding: "utf-8" });
+    if (run.status !== 0) return `the reset exited ${run.status}: ${(run.stderr || run.stdout).slice(0, 200)}`;
+    if (existsSync(join(root, ".runtime", "mindstone", "config.json"))) return "the reset didn't run (config.json is still there)";
+    const path = join(piAgent, "models.json");
+    if (!existsSync(path)) return "models.json wasn't put back";
+    if (!same(content, bytes(path))) return "models.json changed";
+    if (mode(path) !== 0o600) return `models.json was put back at ${mode(path).toString(8)}`;
+    return leftovers(piAgent).length ? `left ${leftovers(piAgent).join(", ")} behind` : undefined;
+  });
+
+  // The state file (3.3).
+  const sample = () => ({
+    version: 1,
+    install: { version: "0.3.13-beta", run: "20261216T100211Z-3f9a1c2e" },
+    providers: { "ollama-cloud": { lastAttemptAt: "2026-12-16T10:05:00.000Z", lastReadAt: "2026-12-16T10:05:01.000Z", lastError: null, lastAdded: ["deepseek-v4.1-flash:1214"], lastAddedAt: "2026-12-16T10:05:01.000Z", lastAddedFor: "20261216T100211Z-3f9a1c2e", lastTrigger: "update", notListed: [] } },
+    added: { openai: [{ id: "gpt-6.2-sol", addedAt: "2026-12-16T09:00:00.000Z", addedBy: "admin-1" }] },
+    takenOver: [{ providerId: "openai", id: "gpt-6.1", at: "2026-12-16T10:05:02.000Z" }],
+    overrides: [{ providerId: "openai", id: "gpt-6" }],
+    modelRefresh: { install: "20261216T100211Z-3f9a1c2e", state: "done", at: "2026-12-16T10:05:03.000Z", added: [{ providerId: "ollama-cloud", ids: ["deepseek-v4.1-flash:1214"] }], failed: [{ providerId: "lmstudio", error: "could not connect" }] },
+  });
+  const statePath = (dataDir) => join(dataDir, "gateway", "provider-models.json");
+  await check("S-1 state file: a missing file reads as an empty state with no error", () => {
+    const missing = needs("readProviderModelsState");
+    if (missing) return missing;
+    const read = core.readProviderModelsState(freshDir("state-missing"));
+    if (read.exists || read.error) return `read ${JSON.stringify({ exists: read.exists, error: read.error })}`;
+    const s = read.state;
+    return s.version === 1 && Object.keys(s.providers).length === 0 && Object.keys(s.added).length === 0 && s.takenOver.length === 0 && s.overrides.length === 0 && s.modelRefresh === undefined ? undefined : `the state is ${JSON.stringify(s)}`;
+  });
+  await check("S-2 state file: the plan's shape is written and read back exactly", () => {
+    const missing = needs("readProviderModelsState", "writeProviderModelsState");
+    if (missing) return missing;
+    const dataDir = freshDir("state-round-trip");
+    core.writeProviderModelsState(dataDir, sample());
+    const read = core.readProviderModelsState(dataDir);
+    if (read.error) return `read gave ${read.error}`;
+    return isDeepStrictEqual(read.state, sample()) ? undefined : `read back ${JSON.stringify(read.state).slice(0, 300)}`;
+  });
+  await check("S-3 state file: written at 0600 in a 0700 gateway folder, with no temporary file left", () => {
+    const missing = needs("writeProviderModelsState");
+    if (missing) return missing;
+    const dataDir = freshDir("state-mode");
+    core.writeProviderModelsState(dataDir, sample());
+    const path = statePath(dataDir);
+    if (path !== core.providerModelsStatePath(dataDir)) return `the path is ${core.providerModelsStatePath(dataDir)}`;
+    if (mode(path) !== 0o600) return `the file is ${mode(path).toString(8)}`;
+    if (mode(dirname(path)) !== 0o700) return `the folder is ${mode(dirname(path)).toString(8)}`;
+    const temps = readdirSync(dirname(path)).filter((name) => name !== "provider-models.json");
+    return temps.length ? `left ${temps.join(", ")} behind` : undefined;
+  });
+  await check("S-4 state file: a file that doesn't parse reads as empty with the error, and the next write replaces it", () => {
+    const missing = needs("readProviderModelsState", "writeProviderModelsState");
+    if (missing) return missing;
+    const dataDir = freshDir("state-bad");
+    mkdirSync(join(dataDir, "gateway"), { recursive: true });
+    writeFileSync(statePath(dataDir), "{ not json");
+    const read = core.readProviderModelsState(dataDir);
+    if (!read.exists || !read.error) return `read gave ${JSON.stringify({ exists: read.exists, error: read.error })}`;
+    if (Object.keys(read.state.providers).length) return "the state isn't empty";
+    core.writeProviderModelsState(dataDir, read.state);
+    const again = core.readProviderModelsState(dataDir);
+    return again.error ? `after a write the file still reads as ${again.error}` : undefined;
+  });
+  await check("S-5 state file: keys, addresses and replies are never written", () => {
+    const missing = needs("writeProviderModelsState");
+    if (missing) return missing;
+    const dataDir = freshDir("state-strip");
+    const state = sample();
+    state.apiKey = "SECRET-sentinel-top";
+    state.providers["ollama-cloud"].apiKey = "SECRET-sentinel-provider";
+    state.providers["ollama-cloud"].baseUrl = "http://SECRET-sentinel-address/v1";
+    state.providers["ollama-cloud"].lastReply = "SECRET-sentinel-reply";
+    state.providers["ollama-cloud"].lastError = "a reply\nSECRET-sentinel-multiline";
+    state.added.openai[0].headers = { authorization: "SECRET-sentinel-header" };
+    state.providers["Bad Id"] = { lastError: null, lastAdded: [], notListed: [] };
+    core.writeProviderModelsState(dataDir, state);
+    const text = readFileSync(statePath(dataDir), "utf-8");
+    if (text.includes("SECRET-sentinel")) return `the file holds ${text.match(/SECRET-sentinel-[a-z]+/)[0]}`;
+    return text.includes("Bad Id") ? "a provider id that isn't one was written" : undefined;
+  });
+  await check('S-6 state file: an update pass "running" is never written', () => {
+    const missing = needs("writeProviderModelsState");
+    if (missing) return missing;
+    const dataDir = freshDir("state-running");
+    const state = sample();
+    state.modelRefresh = { install: "20261216T100211Z-3f9a1c2e", state: "running", added: [], failed: [] };
+    core.writeProviderModelsState(dataDir, state);
+    const stored = JSON.parse(readFileSync(statePath(dataDir), "utf-8"));
+    return stored.modelRefresh === undefined ? undefined : `stored modelRefresh ${JSON.stringify(stored.modelRefresh)}`;
+  });
+  await check("S-7 state file: another version reads as empty with the error", () => {
+    const missing = needs("readProviderModelsState");
+    if (missing) return missing;
+    const dataDir = freshDir("state-version");
+    mkdirSync(join(dataDir, "gateway"), { recursive: true });
+    writeFileSync(statePath(dataDir), JSON.stringify({ ...sample(), version: 2 }));
+    const read = core.readProviderModelsState(dataDir);
+    return read.error && Object.keys(read.state.providers).length === 0 ? undefined : `read gave ${JSON.stringify({ error: read.error, providers: Object.keys(read.state.providers) })}`;
+  });
+
+  // The plain-value rules (3.6): R1, R2, R3 and R10.
+  const refusal = (body) => core.checkConsoleModelValues(body);
+  const refusedFor = (body, field) => {
+    const answer = refusal(body);
+    if (answer.ok) return `${JSON.stringify(body)} was accepted`;
+    if (answer.field !== field) return `${JSON.stringify(body)} was refused for ${JSON.stringify(answer.field)}, not ${field} (${answer.error})`;
+    for (const value of Object.values(body)) {
+      if (typeof value === "string" && value.length > 1 && answer.error.includes(value)) return `the refusal repeats the value ${JSON.stringify(value)}`;
+    }
+    if (!answer.error.includes(field)) return `the refusal doesn't name ${field}: ${answer.error}`;
+    return undefined;
+  };
+  await check('R1 an id or name starting with "!" is refused, naming the field', () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    return refusedFor({ id: "!x" }, "id") ?? refusedFor({ id: "!echo-hi" }, "id") ?? refusedFor({ id: "m1", name: "!x" }, "name") ?? refusedFor({ id: "m1", name: "!rm -rf" }, "name");
+  });
+  await check('R2 an id or name holding "$" anywhere is refused, naming the field', () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    for (const value of ["$OPENAI_API_KEY", "${HOME}", "a$$b", "$!x", "m$1"]) {
+      const why = refusedFor({ id: value }, "id") ?? refusedFor({ id: "m1", name: value }, "name");
+      if (why) return why;
+    }
+    return undefined;
+  });
+  await check("R3 a field outside id, name, contextWindow and readsImages is refused by name", () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    for (const field of ["baseUrl", "headers", "apiKey", "api", "compat", "authHeader", "cost", "maxTokens", "input", "reasoning"]) {
+      const answer = refusal({ id: "m1", [field]: field === "headers" ? { a: "b" } : "x" });
+      if (answer.ok) return `${field} was accepted`;
+      if (answer.field !== field || !answer.error.includes(field)) return `${field} was refused without its name: ${answer.error}`;
+    }
+    const proto = refusal(JSON.parse('{"id":"m1","__proto__":{"baseUrl":"x"}}'));
+    if (proto.ok) return "__proto__ was accepted";
+    const odd = refusal({ id: "m1", "bad‮field": 1 });
+    if (odd.ok || odd.error.includes("‮")) return "a field name with a bidi character was accepted or repeated";
+    return refusal([{ id: "m1" }]).ok || refusal(null).ok || refusal("m1").ok ? "a body that isn't an object was accepted" : undefined;
+  });
+  await check("R3 a field of the wrong type or out of its bounds is refused", () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    const cases = [
+      [{}, "id"], [{ id: 5 }, "id"], [{ id: "has space" }, "id"], [{ id: "" }, "id"], [{ id: "x".repeat(201) }, "id"],
+      [{ id: "m1", name: 5 }, "name"], [{ id: "m1", name: "" }, "name"], [{ id: "m1", name: "   " }, "name"], [{ id: "m1", name: "n".repeat(101) }, "name"],
+      [{ id: "m1", name: "a‮b" }, "name"], [{ id: "m1", name: "a\nb" }, "name"],
+      [{ id: "m1", contextWindow: "8000" }, "contextWindow"], [{ id: "m1", contextWindow: 1.5 }, "contextWindow"], [{ id: "m1", contextWindow: 0 }, "contextWindow"],
+      [{ id: "m1", contextWindow: 5 }, "contextWindow"], [{ id: "m1", contextWindow: 999 }, "contextWindow"], [{ id: "m1", contextWindow: 10_000_001 }, "contextWindow"],
+      [{ id: "m1", readsImages: "yes" }, "readsImages"], [{ id: "m1", readsImages: 1 }, "readsImages"],
+    ];
+    for (const [body, field] of cases) {
+      const answer = refusal(body);
+      if (answer.ok || answer.field !== field) return `${JSON.stringify(body).slice(0, 80)} gave ${JSON.stringify(answer).slice(0, 160)}`;
+    }
+    for (const body of [{ id: "m1", contextWindow: 1_000 }, { id: "m1", contextWindow: 10_000_000 }, { id: "m1", name: "n".repeat(100) }, { id: "openrouter/vendor/model:free" }]) {
+      const answer = refusal(body);
+      if (!answer.ok) return `${JSON.stringify(body).slice(0, 80)} was refused: ${answer.error}`;
+    }
+    return undefined;
+  });
+  await check("R3 an accepted body gives a new object with only the four fields", () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    const body = { id: "gpt-new", name: "GPT new", contextWindow: 200_000, readsImages: true };
+    const answer = refusal(body);
+    if (!answer.ok) return `refused: ${answer.error}`;
+    if (answer.values === body) return "the body itself was returned";
+    if (!isDeepStrictEqual(answer.values, body)) return `the values are ${JSON.stringify(answer.values)}`;
+    const bare = refusal({ id: "gpt-new" });
+    return bare.ok && JSON.stringify(Object.keys(bare.values)) === '["id"]' ? undefined : `an id alone gave ${JSON.stringify(bare)}`;
+  });
+  await check("R10 listed ids that fail R1 or R2 are skipped and counted, the rest kept in order", () => {
+    const missing = needs("plainListedModelIds");
+    if (missing) return missing;
+    const answer = core.plainListedModelIds(["a", "!evil", "$X", "b:latest", "a$$b", "${HOME}", "c/d"]);
+    return JSON.stringify(answer) === JSON.stringify({ ids: ["a", "b:latest", "c/d"], skipped: 4 }) ? undefined : `gave ${JSON.stringify(answer)}`;
+  });
+  finish();
+}
+
+// ---- gateway ---------------------------------------------------------------------------------------------------
+if (role === "gateway") {
+  const { GATEWAY_PORT, SMOKE_GW_TOKEN, SMOKE_ADMIN_TOKEN, PI_CODING_AGENT_DIR: agentDir } = process.env;
+  const base = `http://127.0.0.1:${GATEWAY_PORT}`;
+  const admin = { authorization: `Bearer ${SMOKE_GW_TOKEN}`, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "content-type": "application/json" };
+  const enabled = await fetch(`${base}/admin/permissions/advanced`, { method: "POST", headers: admin, body: JSON.stringify({ enabled: true, confirm: "enable advanced settings" }) });
+  if (!enabled.ok) { console.log(`FAIL gateway setup: advanced settings answered ${enabled.status}`); process.exit(1); }
+
+  // /health every 20 ms until stop(); each sample is one request's time.
+  function sampler() {
+    const samples = [];
+    let running = true;
+    const done = (async () => {
+      while (running) {
+        const started = performance.now();
+        await fetch(`${base}/health`).then((reply) => reply.text());
+        samples.push(performance.now() - started);
+        await new Promise((next) => setTimeout(next, 20));
+      }
+    })();
+    return { samples, stop: async () => { running = false; await done; return samples; } };
+  }
+  const removeEnterprise = async () => {
+    const started = performance.now();
+    const reply = await fetch(`${base}/admin/providers/enterprise-openai`, { method: "DELETE", headers: admin });
+    return { status: reply.status, body: await reply.json().catch(() => ({})), answeredAt: Date.now(), took: performance.now() - started };
+  };
+  const max = (list) => Math.round(Math.max(...list));
+  const median = (list) => Math.round([...list].sort((a, b) => a - b)[Math.floor(list.length / 2)]);
+
+  await check("T-1.2 gateway: /health with no lock held (baseline)", async () => {
+    const health = sampler();
+    await new Promise((next) => setTimeout(next, 1_000));
+    const samples = await health.stop();
+    console.log(`MEASURE T-1.2 /health baseline: ${samples.length} samples, median ${median(samples)} ms, max ${max(samples)} ms`);
+    return max(samples) < 500 ? undefined : `/health took up to ${max(samples)} ms with nothing held`;
+  });
+
+  await check(`T-1.2 gateway: a CLI process holds the lock 1.5 s; the admin write waits for it and /health stays under ${HEALTH_LIMIT_MS} ms`, async () => {
+    const missing = needs("withModelsFileLock");
+    if (missing) return missing;
+    const held = await startHolder(agentDir, 1_500);
+    if (held.why) return held.why;
+    const health = sampler();
+    await new Promise((next) => setTimeout(next, 100));
+    const removed = await removeEnterprise();
+    const released = await held.holder.line("released");
+    await held.holder.exited;
+    await new Promise((next) => setTimeout(next, 200));
+    const samples = await health.stop();
+    const releasedAt = Number(released.split(" ")[1]);
+    console.log(`MEASURE T-1.2 /health while the gateway waited on a live 1.5 s holder: ${samples.length} samples, median ${median(samples)} ms, max ${max(samples)} ms; the DELETE took ${Math.round(removed.took)} ms`);
+    if (removed.status !== 200) return `the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
+    if (!released.endsWith("owned=true")) return "the gateway broke a live holder's lock";
+    if (removed.answeredAt < releasedAt) return `the DELETE answered ${releasedAt - removed.answeredAt} ms before the holder released`;
+    return max(samples) < HEALTH_LIMIT_MS ? undefined : `/health took up to ${max(samples)} ms`;
+  });
+
+  await check(`T-1.2 gateway: a lock that can't be had answers 409 "${BUSY}", and /health stays under ${HEALTH_LIMIT_MS} ms`, async () => {
+    mkdirSync(join(agentDir, "models.json.lock"));
+    const health = sampler();
+    await new Promise((next) => setTimeout(next, 100));
+    const removed = await removeEnterprise();
+    await new Promise((next) => setTimeout(next, 200));
+    const samples = await health.stop();
+    rmSync(join(agentDir, "models.json.lock"), { recursive: true, force: true });
+    console.log(`MEASURE T-1.2 /health while the gateway waited out the lock (busy): ${samples.length} samples, median ${median(samples)} ms, max ${max(samples)} ms; the DELETE took ${Math.round(removed.took)} ms`);
+    if (removed.status !== 409 || removed.body.error !== BUSY) return `the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
+    return max(samples) < HEALTH_LIMIT_MS ? undefined : `/health took up to ${max(samples)} ms`;
+  });
+
+  await check("T-1.3 gateway: removing a provider from a linked models.json answers 409 naming the link, and the target is kept", async () => {
+    const target = join(dirname(agentDir), "models-target.json");
+    const content = `${JSON.stringify({ providers: { "enterprise-openai": { baseUrl: "https://example.invalid/v1", api: "openai-completions", apiKey: "configured-in-auth-json", models: [{ id: "m1" }] } } }, null, 2)}\n`;
+    writeFileSync(target, content);
+    rmSync(join(agentDir, "models.json"), { force: true });
+    symlinkSync(target, join(agentDir, "models.json"));
+    const removed = await removeEnterprise();
+    const kept = lstatSync(join(agentDir, "models.json")).isSymbolicLink() && readFileSync(target, "utf-8") === content;
+    rmSync(join(agentDir, "models.json"), { force: true });
+    if (removed.status !== 409 || !String(removed.body.error).includes("is a link")) return `the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
+    return kept ? undefined : "the link or its target changed";
+  });
+  finish();
+}
+
+if (!["unit", "gateway", "writer", "holder"].includes(role)) {
+  console.log(`unknown role ${role}`);
+  process.exit(2);
+}
