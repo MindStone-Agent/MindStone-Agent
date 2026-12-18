@@ -18,10 +18,13 @@ RUN apt-get update \
 # time one mounts it while it is still empty, so the sandbox can decide the skill-files volume's owner
 # before the gateway (uid 1000) has written to it. The sandbox's mount stays read-only.
 RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
-  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills \
+  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills /scratch \
   && chown 1000:1000 /workspace /run/mindstone-sandbox /skills
 
-COPY sandbox/server.mjs sandbox/reap.mjs /opt/mindstone-sandbox/
+# The project folder (#613) may show another owner than the sandbox's uid (a VM's file sharing): git trusts it.
+RUN git config --system --add safe.directory /workspace/project
+
+COPY sandbox/server.mjs sandbox/git-sealed.mjs sandbox/reap.mjs /opt/mindstone-sandbox/
 
 ENV SANDBOX_PORT=8080 \
     SANDBOX_TOKEN_FILE=/run/mindstone-sandbox/token \

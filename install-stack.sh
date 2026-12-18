@@ -35,7 +35,7 @@ HOST_OLLAMA_URL="http://host.docker.internal:11434/v1"
 STACK_OLLAMA_URL="http://ollama:11434/v1"
 # Everything the installer creates in the install folder, and nothing else:
 # the printed delete removes exactly these.
-CREATED_FILES=(compose.yml librechat.yaml console.env.example .env gateway.env console.env search.env admin-password .admin-created "${MARKER}")
+CREATED_FILES=(compose.yml compose.project.yml compose.project-caseless.yml librechat.yaml console.env.example .env gateway.env console.env search.env admin-password .admin-created "${MARKER}")
 
 usage() {
   cat <<'USAGE'
@@ -78,7 +78,17 @@ Options:
                         for an install built from local checkouts; with this flag the run fails
                         if it can't be installed. The choice is remembered
   --without-updater     Turn the host updater off and remove it; the choice is remembered
-  --uninstall           Stop and remove the stack's containers. Data is kept
+  --project PATH        Approve PATH as the agent's project folder (#613): the sandbox mounts it
+                        read-write at /workspace/project, with its .git read-only, and runs
+                        as the folder's owner. It must be a git clone (run git init first). A
+                        home folder, a system folder, a hidden folder in your home, the install
+                        folder and a root-owned folder are refused. Kept in .env, so a re-run
+                        keeps it; run again with another PATH to change it. Not to be confused
+                        with MINDSTONE_PROJECT below, the Docker Compose project name
+  --no-project          Remove the approval: the sandbox no longer mounts the folder (the folder
+                        itself is never touched)
+  --uninstall           Stop and remove the stack's containers. Data is kept; a project folder's
+                        approval is removed (the folder itself is never touched)
   --help                Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -87,7 +97,8 @@ own docker compose commands):
   MINDSTONE_DIR, MINDSTONE_REF, CONSOLE_REF
   CONSOLE_PORT               same as --console-port (the flag wins). Default: 3080
   MINDSTONE_GATEWAY_PORT     same as --gateway-port (the flag wins). Default: 19789
-  MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack
+  MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack.
+                             It isn't the project folder: only --project sets that
   MINDSTONE_OLLAMA_BASE_URL  same as --ollama-url
 Give a port with its flag, as in
   curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | \
@@ -117,7 +128,7 @@ ROLLBACK_ARMED=""
 ROLLBACK_IMAGES=""
 ROLLBACK_ENV_TEXT=""
 ROLLBACK_FILES_DIR=""
-ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
+ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.project.yml compose.project-caseless.yml)
 rollback_refused_build() {
   local name id now images_failed=""
   # A rollback can't be cut short by Ctrl-C or a TERM: it always runs to its end. A Ctrl-C still reaches the docker call
@@ -387,7 +398,7 @@ download() {
     fi
   elif ! curl -fsSL --retry 3 "${url}" -o "${tmp}"; then
     rm -f "${tmp}"
-    fail "Could not download ${url}. Check the ref and your network."
+    fail "Could not download ${url}. ${3:-Check the ref and your network.}"
   fi
   if [[ -f "${dest}" ]] && ! cmp -s "${tmp}" "${dest}"; then
     backup="${dest}.bak.$(date +%Y%m%d%H%M%S)"
@@ -404,14 +415,20 @@ download() {
 dc() {
   local files=(-f "${INSTALL_DIR}/compose.yml") unset=() name
   [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")
+  # The project folder (#613) last, so its binds win over a same-target entry in compose.override.yml.
+  [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")
+  [[ -f "${INSTALL_DIR}/compose.project-caseless.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project-caseless.yml")
   # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env only.
   for name in $(compgen -e); do
     case "${name}" in
       COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
-        MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
+        MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID | \
+        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID) unset+=(-u "${name}") ;;
     esac
   done
-  env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
+  # Docker's build runs no git: buildx otherwise asks the host's git which commit each local build context is at, to
+  # label the image, and that git reads the context's own configuration (#613).
+  env ${unset[@]+"${unset[@]}"} BUILDX_GIT_INFO=0 BUILDX_GIT_LABELS=0 docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
 }
 
 have_tty() {
@@ -475,14 +492,26 @@ valid_clone_ref() {
   [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != */ && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != *.lock && "${ref}" != *@\{* ]] || return 1
   # A pull request's ref is whoever opened it, not a version of the Console.
   [[ "${ref}" != pull/* && "${ref}" != refs/pull/* ]] || return 1
-  [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || git check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
+  [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || sgit check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
 }
 
-# git with no user or system git config and none of git's location variables: a hook, a template,
-# a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched or run anything.
-# (Proxies set in the environment, HTTPS_PROXY and the like, still apply.) No prompt for a password,
-# no credential helper: both repositories are public.
-sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
+# sgit: the one way this installer runs git (#613; scripts/check-git-sink.mjs fails on the other spawn forms it
+# knows, listed there). Sealed against the git settings that run programs: no system or user configuration
+# (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
+# GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a
+# partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honour, and 2.39.4, 2.40.2, 2.41.1,
+# 2.42.2, 2.43.4 and 2.44.1 and later in their series: git_lazy_fetch_warning); no template folder (GIT_TEMPLATE_DIR
+# empty); no hooks from a hooks folder, no fsmonitor, no credential helper and no SSH command (core.sshCommand empty:
+# git can't start it; GIT_SSH_COMMAND unset), no git:// proxy from the environment (GIT_PROXY_COMMAND unset); no
+# password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and SSH_ASKPASS;
+# GIT_TERMINAL_PROMPT=0); never the ext:: transport, which runs a command (protocol.ext.allow=never, and
+# GIT_ALLOW_PROTOCOL unset, which git would take first); no pager (GIT_PAGER=cat, which git takes as none). So none of
+# the settings it turns off can run a program, and the commands it runs fire none of the others
+# (scripts/smoke-git-seal.sh). It runs from /, so a command that names no repository reads none from the caller's
+# folder: every path given to it is absolute. A setting a command needs (safe.directory for a repository found from a
+# folder) is given with -c at the call site, never one of the above. (Proxies set in the environment, HTTPS_PROXY and
+# the like, still apply.)
+sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_ALLOW_PROTOCOL -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
 
 # The commit a tag or branch of a repository is at (#461), asked of the repository itself (git
 # ls-remote, no API rate limit). A tag is preferred to a branch of the same name, as git does; an
@@ -529,17 +558,33 @@ clone_console() {
 # How a pinned ref is shown: its commit, or that it isn't pinned (no git).
 shown_commit() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then printf 'commit %s' "$1"; else printf 'not pinned to a commit'; fi; }
 
-# How a local checkout is shown: its path, commit and whether it has local changes.
+# How a local checkout is shown: its path and the commit it is at. Nothing about changes in it: telling a changed file
+# from the committed one can make git compare their contents, through the clean filter the checkout's configuration
+# names. The checkout is found from its folder, so it is named safe to git (an absolute path, from check_source).
 describe_source() {
   local commit
-  commit="$(git -C "$1" rev-parse --short HEAD 2>/dev/null || true)"
+  commit="$(sgit -C "$1" -c safe.directory="$1" rev-parse --short HEAD 2>/dev/null || true)"
   if [[ -z "${commit}" ]]; then
     printf '%s (local folder, not a git checkout)' "$1"
-  elif [[ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]]; then
-    printf '%s (local checkout at %s, with uncommitted changes)' "$1" "${commit}"
   else
     printf '%s (local checkout at %s)' "$1" "${commit}"
   fi
+}
+
+# git_lazy_fetch_warning: warns when the host's git ignores GIT_NO_LAZY_FETCH, which the sealed git sets so that a
+# partial clone's missing objects aren't fetched (fetching runs the program the checkout's configuration names). From
+# git's own source: 2.45.0 and later honour it, and so do the May 2024 maintenance releases and later ones in their
+# series (2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, 2.44.1); every other release ignores it. A suffix after the patch
+# number (.windows.1, " (Apple Git-154)") doesn't count. A warning, never a refusal.
+git_lazy_fetch_warning() {
+  local v ma mi pa min
+  v="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')"
+  [[ -n "${v}" ]] || return 0
+  read -r ma mi pa <<<"${v}"
+  (( ma < 2 || ( ma == 2 && mi < 45 ) )) || return 0
+  case "${ma}.${mi}" in 2.39) min=4 ;; 2.40) min=2 ;; 2.41) min=1 ;; 2.42) min=2 ;; 2.43) min=4 ;; 2.44) min=1 ;; *) min="" ;; esac
+  [[ -z "${min}" ]] || (( pa < min )) || return 0
+  warn "git ${ma}.${mi}.${pa} ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honour it, and so do 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 and later in their series): a git command the installer runs in a checkout that is a partial clone can then fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
 }
 
 # Whether a folder is a stack from before the marker file existed: it has the
@@ -587,7 +632,7 @@ print_delete_commands() {
 To delete the stack's data as well, which can't be undone:
   docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token ${project}_egress-config ${project}_skill-files
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
-  cd "${INSTALL_DIR}" && rm -rf data updater backups ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
+  cd "${INSTALL_DIR}" && rm -rf data updater backups ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' -o -name 'compose.project.yml.bak.*' -o -name 'compose.project-caseless.yml.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
 MSG
 }
@@ -820,10 +865,844 @@ remove_updater_agent() {
   esac
 }
 
+# -------------------------------------------------------------------------
+# The approved project folder (#613, docs/operations/SANDBOX.md, Project folder). --project PATH approves one
+# folder: checked here, before anything is written, and on every later run (the updater's included), since .env
+# keeps it. Approval is this flag only: no shell variable, config key or admin route sets it.
+PROJECT_DIR=""
+PROJECT_LABEL=""
+PROJECT_RESOLVED=""
+PROJECT_UID=""
+PROJECT_GID=""
+PROJECT_CASELESS=""
+PROJECT_ID=""
+ENGINE_CLASS=""
+
+# (The resolved path, or "not resolved": a quote inside ${...:-} trips bash 3.2.)
+project_refuse() { fail "Refusing ${PROJECT_LABEL} (${PROJECT_RESOLVED:-not resolved}): $1. Nothing was changed."; }
+
+# owner_ids PATH: "uid gid" of PATH (GNU stat, else BSD stat).
+owner_ids() {
+  local ids
+  ids="$(stat -c '%u %g' "$1" 2>/dev/null)" || ids="$(stat -f '%u %g' "$1" 2>/dev/null)" || return 1
+  [[ "${ids}" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  printf '%s' "${ids}"
+}
+# account_home UID: the home folder of the account with this uid; returns 1 when there is no such account.
+account_home() {
+  local line name
+  if command -v getent >/dev/null 2>&1; then
+    line="$(getent passwd "$1" 2>/dev/null)" || return 1
+    [[ -n "${line}" ]] || return 1
+    printf '%s' "$(cut -d: -f6 <<<"${line}")"
+  elif command -v dscl >/dev/null 2>&1; then
+    name="$(dscl . -search /Users UniqueID "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+    [[ -n "${name}" ]] || return 1
+    dscl . -read "/Users/${name}" NFSHomeDirectory 2>/dev/null | awk '{ sub(/^NFSHomeDirectory: */, ""); print; exit }'
+  else
+    line="$(U="$1" awk -F: '$3 == ENVIRON["U"] { print; exit }' /etc/passwd 2>/dev/null)"
+    [[ -n "${line}" ]] || return 1
+    printf '%s' "$(cut -d: -f6 <<<"${line}")"
+  fi
+}
+# login_defs KEY DEFAULT: a number from /etc/login.defs, or DEFAULT.
+login_defs() {
+  local value
+  value="$(K="$1" awk '$1 == ENVIRON["K"] && $2 ~ /^[0-9]+$/ { v = $2 } END { print v }' /etc/login.defs 2>/dev/null)" || value=""
+  printf '%s' "${value:-$2}"
+}
+inside_or_at() { [[ "$1" == "$2" || "$1" == "$2/"* ]]; }
+
+# is_or_under A B: A is the folder B or is inside it, by identity (-ef, so a link, another case or another path to the
+# same folder counts): some ancestor of A, A included, is B. B may not exist (then never).
+is_or_under() {
+  local a="$1"
+  while :; do
+    [[ ! "${a}" -ef "$2" ]] || return 0
+    [[ "${a}" != "/" && -n "${a}" ]] || return 1
+    a="$(dirname "${a}")"
+  done
+}
+
+# fs_type DIR: the type of the file system DIR is on (its own mount), in lower case, or nothing when it can't be read.
+# findmnt (Linux), else df -P for the mount point and mount(8)'s table read exactly: the line whose mount point is that
+# one, character for character, in its macOS ("DEV on MP (T, ...)": the type is the last " (" group) or Linux
+# ("DEV on MP type T (...)") form. No line, or more than one, is nothing: another mount whose path starts with this
+# one's (a folder named "V (apfs, local)" beside V) can't stand in for it.
+fs_type() {
+  local t mp
+  if t="$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" && [[ -n "${t}" ]]; then
+    printf '%s' "${t}" | head -n 1 | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  mp="$(df -P "$1" 2>/dev/null | awk 'NR == 2 { for (i = 6; i <= NF; i++) printf "%s%s", (i > 6 ? " " : ""), $i }')" || mp=""
+  [[ -n "${mp}" ]] || return 0
+  mount 2>/dev/null | MP="${mp}" awk '
+    {
+      line = $0; mac = ""; linux = ""
+      # macOS: everything before the last " (" must end in exactly " on MP".
+      last = 0; rest = line
+      while ((i = index(rest, " (")) > 0) { last += i + 1; rest = substr(rest, i + 2) }
+      if (last > 0 && substr(line, length(line)) == ")") {
+        head = substr(line, 1, last - 2); want = " on " ENVIRON["MP"]
+        if (length(head) > length(want) && substr(head, length(head) - length(want) + 1) == want) {
+          mac = substr(line, last + 1); sub(/[,)].*/, "", mac)
+        }
+      }
+      # Linux: " on MP type T (OPTIONS)" with nothing else after the mount point.
+      want = " on " ENVIRON["MP"] " type "
+      if ((j = index(line, want)) > 0) {
+        rest = substr(line, j + length(want))
+        if (rest ~ /^[^ ]+ \(.*\)$/) { linux = rest; sub(/ .*/, "", linux) }
+      }
+      if (mac != "" || linux != "") { n++; t = (mac != "" ? mac : linux) }
+    }
+    END { if (n == 1) print tolower(t) }'
+}
+
+# casefold DIR: 0 when DIR, or a folder above it on the same file system, has ext4's casefold attribute (lsattr shows
+# F: names compared without case, so other spellings reach .git), 1 when none has, 2 when it can't be read.
+casefold() {
+  local a="$1" dev here flags
+  dev="$(stat -c '%d' "$1" 2>/dev/null || stat -f '%d' "$1" 2>/dev/null)" || return 2
+  [[ -n "${dev}" ]] || return 2
+  while :; do
+    flags="$(lsattr -d "${a}" 2>/dev/null)" || return 2
+    flags="${flags%% *}"
+    [[ -n "${flags}" ]] || return 2
+    [[ "${flags}" != *F* ]] || return 0
+    [[ "${a}" != "/" ]] || return 1
+    a="$(dirname "${a}")"
+    here="$(stat -c '%d' "${a}" 2>/dev/null || stat -f '%d' "${a}" 2>/dev/null)" || return 2
+    [[ "${here}" == "${dev}" ]] || return 1
+  done
+}
+
+# fs_refusal DIR: why DIR's file system can't hold a project folder, with what to use instead, or nothing. Only file
+# systems measured for other names that reach .git are accepted: APFS (macOS: only the ASCII spellings of .git, which
+# the installer binds read-only), and ext4, xfs and btrfs (Linux: case-sensitive; ext4 only without casefold). HFS+ and
+# exFAT have more names for .git than those; the others weren't measured.
+fs_refusal() {
+  local t use rc
+  t="$(fs_type "$1")"
+  if [[ "$(uname -s)" == "Darwin" ]]; then use="use a folder on an APFS volume"; else use="use a folder on an ext4, xfs or btrfs file system"; fi
+  case "${t}" in
+    ext4)
+      # ext4's casefold (chattr +F) makes a folder's names caseless, inherited by every folder made in it.
+      rc=0; casefold "$1" || rc=$?
+      case "${rc}" in
+        0) printf "this folder is on ext4 with casefold (lsattr shows F) on it or a folder above it, so other names reach .git; use a folder without casefold" ;;
+        2) printf "this folder is on ext4, and whether it has casefold can't be read (lsattr -d, from e2fsprogs, failed or is missing); install e2fsprogs, or use a folder on xfs or btrfs" ;;
+      esac
+      return 0 ;;
+    apfs | xfs | btrfs) return 0 ;;
+    "") printf "this folder's file system can't be read; %s" "${use}" ;;
+    hfs | hfsplus) printf "this folder is on HFS+ (Mac OS Extended), where other names reach .git; %s" "${use}" ;;
+    exfat) printf "this folder is on exFAT, where other names reach .git; %s" "${use}" ;;
+    msdos | vfat | fat | fat32 | msdosfs) printf "this folder is on FAT, which a project folder hasn't been checked on; %s" "${use}" ;;
+    ntfs | ntfs3 | fuseblk) printf "this folder is on NTFS, which a project folder hasn't been checked on; %s" "${use}" ;;
+    9p | v9fs | drvfs) printf "this folder is a Windows drive shared into Linux, which a project folder hasn't been checked on; %s" "${use}" ;;
+    nfs | nfs4 | smbfs | cifs | smb3 | afpfs | webdav | fuse.sshfs)
+      printf "this folder is on a network file system (%s), which a project folder doesn't support; %s on this computer's own disk" "${t}" "${use}" ;;
+    *) printf "this folder is on %s, which a project folder hasn't been checked on; %s" "${t}" "${use}" ;;
+  esac
+}
+
+# submodules DIR: 0 when the repository in DIR has a submodule (a .gitmodules with an entry, a [submodule] section in
+# .git/config, a .git/modules folder, or a submodule, a gitlink, in the index), 1 when it has none, 2 when its index
+# can't be read. git reads the index sealed (sgit), the repository named safe (the folder may be another user's).
+submodules() {
+  local dir="$1" staged
+  if [[ -f "${dir}/.gitmodules" ]] && grep -qiE '^[[:space:]]*\[submodule' "${dir}/.gitmodules"; then return 0; fi
+  if [[ -f "${dir}/.git/config" ]] && grep -qiE '^[[:space:]]*\[submodule' "${dir}/.git/config"; then return 0; fi
+  [[ ! -e "${dir}/.git/modules" ]] || return 0
+  [[ -f "${dir}/.git/index" ]] || return 1
+  staged="$(sgit -C "${dir}" -c safe.directory="${dir}" ls-files --stage 2>/dev/null)" || return 2
+  if grep -q '^160000 ' <<<"${staged}"; then return 0; fi
+  return 1
+}
+
+# nested_git DIR: the first other git repository below DIR (any depth; links aren't followed), relative to DIR: a .git
+# other than DIR's own (a folder, file or link, any case), printed and 0; or a folder git would use as a repository
+# without one (HEAD beside refs, objects or commondir; not DIR itself), printed and 3. 1 when there is none; 2 when
+# part of DIR can't be read. The second form is asked of the file system, as git asks it: the names are looked up, not
+# compared, so they match as the disk matches them (on APFS, head and OBJECTS, and objects with a long s, U+017F).
+nested_git() {
+  local dir="$1" found rc=0
+  # Each path found ends "//", which no path find prints holds, so a name with a newline in it stays whole. The inner
+  # shell ends "exit 0": find fails when a batch it runs fails, which would read as a part that can't be read.
+  # shellcheck disable=SC2016
+  found="$(find "${dir}" -path "${dir}/.git" -prune -o \( -iname .git -exec printf '%s//' {} \; -quit \) -o \( -type d ! -path "${dir}" -exec sh -c '
+    for d; do
+      { [ -e "$d/HEAD" ] || [ -L "$d/HEAD" ]; } && { [ -e "$d/refs" ] || [ -e "$d/objects" ] || [ -e "$d/commondir" ]; } && printf "%s/HEAD//" "$d"
+    done; exit 0' sh {} + \) 2>/dev/null)" || rc=$?
+  found="${found%%//*}"
+  if [[ -n "${found}" ]]; then
+    case "${found##*/}" in [Hh][Ee][Aa][Dd]) printf '%s' "$(dirname "${found#"${dir}"/}")"; return 3 ;; esac
+    printf '%s' "${found#"${dir}"/}"; return 0
+  fi
+  [[ "${rc}" == 0 ]] || return 2
+  return 1
+}
+
+# in_folder DIR PATH BASE: the one rule for every path the installer trusts (a configuration file, an include, a hooks
+# folder and each hook in it, a command's words and the program the shell finds on PATH). 0 when PATH, as git or the
+# shell it starts would use it ("~" the home folder, a relative path from BASE), leads into DIR where the agent can
+# write. PATH is followed a part at a time as the kernel follows it: every link followed, the last part's included, and
+# a part that doesn't exist yet kept as written (the agent could make it). It leads in when, at any step, a part's
+# folder is DIR by identity (-ef: another case, another path or a link to DIR is DIR) and the part isn't DIR's own .git.
+# For a path that exists this is "its real path is inside DIR's real path"; it also holds for a path that only passes
+# through DIR (the agent could swap that part for a link) and for a link whose target isn't made yet. DIR itself and its
+# .git are mounts, never replaced. IN_FOLDER_HIT is then the rest of the path from DIR. 40 links (a loop) count as in.
+in_folder() {
+  local dir="$1" p="$2" base="$3" out="" rest part target hops=0
+  IN_FOLDER_HIT=""
+  case "${p}" in
+    "~") p="${HOME}" ;;
+    "~/"*) p="${HOME}/${p#"~/"}" ;;
+    /*) ;;
+    *) p="${base}/${p}" ;;
+  esac
+  rest="${p}"
+  while :; do
+    while [[ "${rest}" == /* ]]; do rest="${rest#/}"; done
+    [[ -n "${rest}" ]] || return 1
+    part="${rest%%/*}"
+    if [[ "${rest}" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "${part}" in
+      .) continue ;;
+      ..) out="${out%/*}"; continue ;;
+    esac
+    if [[ "${out:-/}" -ef "${dir}" && "${part}" != .git && ! "${out}/${part}" -ef "${dir}/.git" ]]; then
+      IN_FOLDER_HIT="${part}${rest:+/${rest}}"; return 0
+    fi
+    if [[ -L "${out}/${part}" ]]; then
+      hops=$((hops + 1))
+      if (( hops > 40 )); then IN_FOLDER_HIT="${out}/${part}"; return 0; fi
+      target="$(readlink "${out}/${part}")" || return 1
+      [[ "${target}" != /* ]] || out=""
+      rest="${target}${rest:+/${rest}}"
+    else
+      out="${out}/${part}"
+    fi
+  done
+}
+
+# command_words VALUE: sets WORDS to the words of VALUE as the shell splits one simple command: a quoted run is part of
+# its word ('/Applications/Sublime Text.app/x' is one word; p"".sh is p.sh), the quotes taken out, an unclosed quote
+# running to the end; a leading "!" dropped from each.
+command_words() {
+  local s="$1" i c q="" w="" have="" word
+  WORDS=()
+  for (( i = 0; i < ${#s}; i++ )); do
+    c="${s:i:1}"
+    if [[ -n "${q}" ]]; then
+      if [[ "${c}" == "${q}" ]]; then q=""; else w+="${c}"; fi
+    elif [[ "${c}" == "'" || "${c}" == '"' ]]; then
+      q="${c}"; have=1
+    elif [[ "${c}" == [[:space:]] ]]; then
+      if [[ -n "${have}" ]]; then word="${w#!}"; [[ -z "${word}" ]] || WORDS+=("${word}"); fi
+      w=""; have=""
+    else
+      w+="${c}"; have=1
+    fi
+  done
+  if [[ -n "${have}" ]]; then word="${w#!}"; [[ -z "${word}" ]] || WORDS+=("${word}"); fi
+}
+
+# path_word DIR WORD: 0 when WORD is read as a path: it starts with /, ~, ./ or ../; its first part names something at
+# DIR's top; or it holds a / with no = before it (a relative path whose folder isn't made yet, which the agent could
+# make). Not one: an option such as ControlPath=~/.ssh/cm (its value is read on its own).
+path_word() {
+  case "$2" in /* | "~"* | ./* | ../*) return 0 ;; esac
+  [[ ! -e "$1/${2%%/*}" && ! -L "$1/${2%%/*}" ]] || return 0
+  [[ "$2" == */* && "${2%%/*}" != *=* ]]
+}
+
+# on_path_in DIR NAME: 0 when the shell git starts would look for the program NAME in a folder that leads into DIR before
+# it finds it: git's own folder first (git puts it at the front of PATH), then each PATH entry, an empty or relative one
+# taken at DIR's top, where git runs commands. PATH_ENTRY is then that entry.
+on_path_in() {
+  local dir="$1" name="$2" rest e
+  rest="${PATH}"
+  e="$(sgit --exec-path 2>/dev/null)" && [[ -n "${e}" ]] && rest="${e}:${rest}"
+  while :; do
+    e="${rest%%:*}"
+    case "${e}" in "") e="${dir}" ;; /*) ;; *) e="${dir}/${e}" ;; esac
+    if in_folder "${dir}" "${e}/${name}" "${dir}"; then PATH_ENTRY="${rest%%:*}"; PATH_ENTRY="${PATH_ENTRY:-.}"; return 0; fi
+    [[ ! -f "${e}/${name}" || ! -x "${e}/${name}" ]] || return 1
+    [[ "${rest}" == *:* ]] || return 1
+    rest="${rest#*:}"
+  done
+}
+
+# words_point_in DIR VALUE [PREFIX]: 0 when the simple command VALUE leads into DIR (in_folder): a word that is a path
+# (path_word), or the value of a word NAME=value that is one, taken at DIR's top, where git runs it; or the program (the
+# first word, without a /; PREFIX before it: a credential helper "x" is the program git-credential-x) found on PATH in a
+# folder that leads there (on_path_in; PATH_ENTRY set, else empty).
+words_point_in() {
+  local dir="$1" word first=1 cand prefix="${3:-}"
+  PATH_ENTRY=""
+  command_words "$2"
+  for word in ${WORDS[@]+"${WORDS[@]}"}; do
+    if [[ -n "${first}" && ( -n "${prefix}" || ( "${word}" != */* && "${word}" != "~"* ) ) ]]; then
+      if on_path_in "${dir}" "${prefix}${word}"; then return 0; fi
+    else
+      for cand in "${word}" "${word#*=}"; do
+        if path_word "${dir}" "${cand}" && in_folder "${dir}" "${cand}" "${dir}"; then return 0; fi
+        [[ "${word}" == *=* ]] || break
+      done
+    fi
+    first=""
+  done
+  return 1
+}
+
+# shell_syntax VALUE: 0 when a command git runs through the shell is more than one simple command with plain words:
+# operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside ${NAME}), a
+# leading NAME=value, a $'...' or $"..." quote, or a word the shell would build by expansion: one that holds a $ without
+# being a single parameter ($NAME, ${NAME}, or a special one such as $@ or ${1}), such as sh${IFS}p.sh. Parameters such
+# as "$LOCAL" and $@ (git's own arguments, as in AWS CodeCommit's credential helper) and git's %f placeholders are plain
+# words. The same patterns name a parameter for the syntax rule (a brace or * of one is not syntax) and the word rule.
+SHELL_SYNTAX_RE=$'[][;&|<>()`\\\\*?{}]'
+SHELL_PARAM_BRACED='[$][{][A-Za-z_][A-Za-z0-9_]*[}]'
+SHELL_PARAM_SPECIAL='[$][@*#?0-9]|[$][{][@*#?0-9][}]'
+PLAIN_PARAM_RE="^(${SHELL_PARAM_BRACED}|[$][A-Za-z_][A-Za-z0-9_]*|${SHELL_PARAM_SPECIAL})\$"
+shell_syntax() {
+  local stripped word
+  [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]] || return 0
+  stripped="$(printf '%s' "$1" | sed -E -e "s/${SHELL_PARAM_BRACED}//g" -e "s/${SHELL_PARAM_SPECIAL}//g")"
+  [[ ! "${stripped}" =~ ${SHELL_SYNTAX_RE} ]] || return 0
+  [[ ! "$1" =~ ^[[:space:]]*!?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*= ]] || return 0
+  [[ "$1" != *'$'[\'\"]* ]] || return 0
+  command_words "$1"
+  for word in ${WORDS[@]+"${WORDS[@]}"}; do
+    [[ "${word}" != *'$'* || "${word}" =~ ${PLAIN_PARAM_RE} ]] || return 0
+  done
+  return 1
+}
+
+# git_config_points_in DIR: prints why the git configuration used in DIR (the system's, yours, the repository's, and every
+# file they include) makes git run, or read configuration from, something in DIR the agent could write, then \037 and
+# the fix, and returns 0; 1 when nothing does; 2 when it can't be read. git only lists the configuration here; nothing
+# it names runs. The scope of each setting (git config --show-scope) decides how it is read:
+# - every scope: a configuration file in DIR; core.hooksPath in DIR (husky's .husky/_, ignored by git status, is one);
+#   an include or includeIf path into DIR (whether or not its condition holds now);
+# - the repository's own (local and worktree scopes, and what they include), which the agent could write: every alias
+#   that starts with "!", any command with shell syntax beyond one simple command (shell_syntax), and a command a word
+#   of which names a file in DIR (words_point_in);
+# - the system's and yours (system and global scopes, and what they include), which only you write: the settings git
+#   runs on its own (core.fsmonitor, core.sshCommand, diff.external, diff, merge and filter drivers, and the like),
+#   refused when a word names a file in DIR or the command can't be checked; a pipeline is read a part at a time, each
+#   held to those rules. Your aliases run only when you type them.
+# config_files DIR: "scope<TAB>path" for each configuration file git would read in DIR whether or not it is there now (a
+# link whose target isn't made yet is one the agent could make): yours (GIT_CONFIG_GLOBAL, or XDG git/config and
+# ~/.gitconfig, as git finds them), the system's (the file git config --system names: GIT_CONFIG_SYSTEM or git's own;
+# else /etc/gitconfig; none with GIT_CONFIG_NOSYSTEM), and the repository's own .git/config and .git/config.worktree.
+# git is asked sealed (sgit), and git config --system reads that one file as text, whatever GIT_CONFIG_NOSYSTEM says.
+config_files() {
+  local dir="$1" out f
+  if [[ -n "${GIT_CONFIG_GLOBAL:-}" ]]; then out="${GIT_CONFIG_GLOBAL}"
+  else out="${XDG_CONFIG_HOME:-${HOME}/.config}/git/config"$'\n'"${HOME}/.gitconfig"
+  fi
+  while IFS= read -r f; do [[ -z "${f}" ]] || printf 'global\t%s\n' "${f}"; done <<<"${out}"
+  if [[ -z "${GIT_CONFIG_NOSYSTEM:-}" ]]; then
+    # The file's name: from its first setting's origin, or from git's words when it can't be read.
+    out="$(LC_ALL=C sgit config --system --list --show-origin 2>&1 | sed -nE "1{s/^file:([^	]*)	.*/\1/p;s/^fatal: unable to read config file '(.*)': .*/\1/p;}")" || out=""
+    [[ "${out}" == /* ]] || out="${GIT_CONFIG_SYSTEM:-/etc/gitconfig}"
+    printf 'system\t%s\n' "${out}"
+  fi
+  printf 'local\t%s\nworktree\t%s\n' "${dir}/.git/config" "${dir}/.git/config.worktree"
+}
+
+# config_list DIR: every setting git uses in DIR, as git config --list --show-scope --show-origin --includes -z lists
+# them, each "scope\037origin\037key<newline>value\037", in git's order (the system's, yours, the repository's, its
+# worktree's when extensions.worktreeConfig is on). git can't read those scopes sealed (sgit), so each file config_files
+# names is read on its own as text (git config --file, which follows its includes and their conditions in DIR as the
+# scope would) and given its scope. A file that isn't there is skipped, as git skips it. 2 when one can't be read.
+config_list() {
+  local dir="$1" scope file out fields=() i sys="" glob="" own="" files
+  files="$(config_files "${dir}")"
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" ]] || continue
+    case "${scope}" in
+      system) sys+="${scope}"$'\t'"${file}"$'\n' ;;
+      global) glob+="${scope}"$'\t'"${file}"$'\n' ;;
+      worktree) [[ "$(sgit --git-dir="${dir}/.git" config --file "${dir}/.git/config" --bool --get extensions.worktreeConfig 2>/dev/null)" == true ]] || continue
+        own+="${scope}"$'\t'"${file}"$'\n' ;;
+      *) own+="${scope}"$'\t'"${file}"$'\n' ;;
+    esac
+  done <<<"${files}"
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" && -e "${file}" ]] || continue
+    out="$(sgit --git-dir="${dir}/.git" config --file "${file}" --includes --list --show-origin -z | tr '\0' '\037')" || return 2
+    fields=()
+    IFS=$'\037' read -r -d '' -a fields <<<"${out}" || true
+    for (( i = 0; i + 1 < ${#fields[@]}; i += 2 )); do printf '%s\037%s\037%s\037' "${scope}" "${fields[i]}" "${fields[i + 1]}"; done
+  done <<<"${sys}${glob}${own}"
+}
+
+# config_hooks_path DIR: core.hooksPath as git uses it in DIR (the last one set, with git's own ~ expansion), from the
+# same files config_list reads; nothing when none is set. 2 when a file can't be read.
+config_hooks_path() {
+  local dir="$1" scope file out last=""
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" && -e "${file}" ]] || continue
+    [[ "${scope}" != worktree ]] || [[ "$(sgit --git-dir="${dir}/.git" config --file "${dir}/.git/config" --bool --get extensions.worktreeConfig 2>/dev/null)" == true ]] || continue
+    out="" ; out="$(sgit --git-dir="${dir}/.git" config --file "${file}" --includes --path --get-all core.hooksPath)" || [[ $? == 1 ]] || return 2
+    [[ -z "${out}" ]] || last="${out##*$'\n'}"
+  done <<<"$(config_files "${dir}" | awk -F'\t' '$1 == "system"' ; config_files "${dir}" | awk -F'\t' '$1 != "system"')"
+  printf '%s' "${last}"
+}
+
+# command_why: sets why and fix (git_config_points_in's) for a command words_point_in found leading into the folder: by
+# a word, or by the program the shell would find on PATH there (PATH_ENTRY).
+command_why() {
+  if [[ -n "${PATH_ENTRY}" ]]; then
+    why="git runs a command the shell would look for in the folder (${key} = ${value}, ${where}; your PATH holds ${PATH_ENTRY}, which leads to ${IN_FOLDER_HIT} in the folder)"
+    fix="take ${PATH_ENTRY} off PATH, or give ${key} the program's full path"
+  else
+    why="git runs a command from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"
+  fi
+}
+
+# leads_shown DIR PATH: PATH for a message, and where in DIR it leads when that isn't PATH itself (IN_FOLDER_HIT).
+leads_shown() {
+  if [[ "$2" == "$1/${IN_FOLDER_HIT}" ]]; then printf '%s' "$2"; else printf '%s, which leads to %s in the folder' "$2" "${IN_FOLDER_HIT}"; fi
+}
+
+git_config_points_in() {
+  local dir="$1" list scope origin kv key value file shown where strict rest part prefix why="" fix="" checked="" fields=() i
+  # Each file git would read, followed as a path (in_folder), whether it is there now or not.
+  while IFS=$'\t' read -r scope file; do
+    [[ -n "${file}" ]] || continue
+    if in_folder "${dir}" "${file}" "${dir}"; then printf '%s\037%s' "git reads its ${scope} configuration from a file in the folder ($(leads_shown "${dir}" "${file}"))" "move that file out of the folder"; return 0; fi
+  done <<<"$(config_files "${dir}")"
+  # Each setting is its scope, its origin and then "key<newline>value" (config_list), with paths as they are (-z: without
+  # it git quotes a path with an accented letter in it, which would read as a relative one), ended by \037.
+  list="$(config_list "${dir}" 2>/dev/null)" || return 2
+  IFS=$'\037' read -r -d '' -a fields <<<"${list}" || true
+  for (( i = 0; i + 2 < ${#fields[@]}; i += 3 )); do
+    scope="${fields[i]}"; origin="${fields[i + 1]}"; kv="${fields[i + 2]}"
+    key="${kv%%$'\n'*}"; value=""; [[ "${kv}" != *$'\n'* ]] || value="${kv#*$'\n'}"
+    case "${origin}" in file:*) file="${origin#file:}" ;; *) continue ;; esac
+    # Only the system's and yours are read for what git runs on its own; any other scope is read strictly.
+    case "${scope}" in system | global) strict="" ;; *) strict=1 ;; esac
+    [[ "${file}" == /* ]] || file="${dir}/${file}"
+    shown="${file#"${dir}/"}"
+    where="${scope} configuration, set in ${shown}"
+    if [[ "${file}" != "${checked}" ]]; then
+      checked="${file}"
+      if in_folder "${dir}" "${file}" "${dir}"; then why="git reads its ${scope} configuration from a file in the folder ($(leads_shown "${dir}" "${file}"))"; fix="move that file out of the folder"; break; fi
+    fi
+    case "${key}" in
+      core.hookspath)
+        # A hooks folder is in the folder when a hook in it would be.
+        if [[ -n "${value}" ]] && in_folder "${dir}" "${value%/}/pre-commit" "${dir}"; then why="git runs its hooks from the folder (core.hooksPath = ${value}, ${where})"; fix="point core.hooksPath outside the folder, or remove it from ${shown}"; break; fi ;;
+      include.path | includeif.*.path)
+        if [[ -n "${value}" ]] && in_folder "${dir}" "${value}" "$(dirname "${file}")"; then why="git reads configuration from the folder (${key} = ${value}, ${where})"; fix="point ${key} outside the folder, or remove it from ${shown}"; break; fi ;;
+      core.fsmonitor | core.sshcommand | core.gitproxy | core.askpass | core.editor | core.pager | core.alternaterefscommand | \
+      sequence.editor | diff.external | gpg.program | credential.helper | uploadpack.packobjectshook | \
+      diff.*.command | diff.*.textconv | merge.*.driver | filter.*.clean | filter.*.smudge | filter.*.process | \
+      gpg.*.program | credential.*.helper | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | \
+      hook.*.command | gpg.ssh.defaultkeycommand | interactive.difffilter | trailer.*.cmd | trailer.*.command | \
+      pager.* | remote.*.uploadpack | remote.*.receivepack | alias.*)
+        case "${key}" in core.fsmonitor) [[ ! "${value}" =~ ^([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|1|0)$ ]] || continue ;; alias.*) [[ "${value}" == '!'* ]] || continue ;; esac
+        # Your own aliases and the system's run only when you type them, like any command you run yourself.
+        case "${key}" in alias.*) [[ -n "${strict}" ]] || continue ;; esac
+        # An alias with "!" in the repository's configuration is a shell command git runs at the top of the folder (one
+        # without runs git itself).
+        case "${key}" in alias.*) why="git runs an alias through the shell at the top of the folder (${key} = ${value}, ${where})"; fix="move ${key} to your own configuration (git config --global), or remove it from ${shown}"; break ;; esac
+        # A credential helper that doesn't start with "!" or "/" is git's own command git credential-<it>: the program
+        # git looks for is git-credential-<its first word> (git's folder first, then PATH).
+        prefix=""
+        case "${key}" in credential.helper | credential.*.helper) [[ "${value}" == '!'* || "${value}" == /* ]] || prefix="git-credential-" ;; esac
+        # Yours and the system's: a pipeline (diff-so-fancy | less) is read a part at a time, each part held to the rules
+        # for one simple command; an empty part (||, or a pipe at either end) can't be checked.
+        if [[ -z "${strict}" && "${value}" == *"|"* ]]; then
+          rest="${value}"
+          while :; do
+            part="${rest%%|*}"
+            if [[ -z "${part//[[:space:]]/}" ]] || shell_syntax "${part}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break 2; fi
+            if words_point_in "${dir}" "${part}" "${prefix}"; then command_why; break 2; fi
+            [[ "${rest}" == *"|"* ]] || break
+            rest="${rest#*|}"
+          done
+          continue
+        fi
+        # Shell syntax beyond one simple command with plain words (shell_syntax), whose words can't be checked.
+        if shell_syntax "${value}"; then why="git runs a command through the shell whose parts can't be checked (${key} = ${value}, ${where})"; fix="write ${key} without that shell syntax, or remove it from ${shown}"; break; fi
+        if words_point_in "${dir}" "${value}" "${prefix}"; then command_why; break; fi ;;
+    esac
+  done
+  [[ -n "${why}" ]] || return 1
+  printf '%s\037%s' "${why}" "${fix}"
+}
+
+# Hooks (#613). A hook that is itself in the folder (the hooks folder, or a hook in it, leading there: in_folder) is
+# refused, as core.hooksPath there is (check_project_dir, step 14b). Any other hook that runs files the agent can edit is
+# not refused: named at approval, so the developer reads the agent's changes before running that git command. Hook
+# managers run the commands listed in a file in the folder (pre-commit's .pre-commit-config.yaml, lefthook.yml, husky's,
+# lint-staged's, npm's pre-commit package and yorkie from package.json, CaptainHook's captainhook.json, hk's hk.pkl);
+# other hooks are named by what they run (hook_runs). The exec server reports the same notices for .git/hooks.
+# Git's hook names (githooks(5)): an executable file of one of these names in the hooks folder runs; *.sample don't.
+GIT_HOOK_NAMES=" applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive update proc-receive post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit post-index-change "
+LEFTHOOK_FILES="lefthook.yml .lefthook.yml lefthook.yaml .lefthook.yaml lefthook.toml .lefthook.toml lefthook.json .lefthook.json"
+HUSKY_FILES=".huskyrc .huskyrc.json .huskyrc.yaml .huskyrc.yml .huskyrc.js .huskyrc.cjs husky.config.js husky.config.cjs"
+LINT_STAGED_FILES=".lintstagedrc .lintstagedrc.json .lintstagedrc.yaml .lintstagedrc.yml .lintstagedrc.mjs .lintstagedrc.cjs .lintstagedrc.js lint-staged.config.js lint-staged.config.mjs lint-staged.config.cjs"
+MAKE_FILES="GNUmakefile Makefile makefile"
+# What names each kind in a notice, in notice order (its number is its place here).
+HOOK_KINDS=(pre-commit lefthook husky lint-staged "pre-commit (npm)" yorkie CaptainHook hk npm yarn pnpm bun make hook hook)
+
+# first_present DIR NAME...: the first NAME there is at DIR's top (anything of that name), or nothing.
+first_present() {
+  local dir="$1" name; shift
+  for name in "$@"; do
+    if [[ -e "${dir}/${name}" || -L "${dir}/${name}" ]]; then printf '%s' "${name}"; return 0; fi
+  done
+}
+
+# hook_runs DIR TEXT: what a hook no manager matched runs that the agent can edit, from its TEXT (comment lines left
+# out), one per line, in order, once each: "path<TAB>FILE" for a word naming something at DIR's top (a word holding a /
+# or starting ./; a leading /. part, as in "$(dirname "$0")/../../scripts/x", and leading ./ and ../ parts dropped; a
+# word starting with any other / is a path outside), and "npm", "yarn", "pnpm", "bun" or "make" for those programs
+# (package.json or a Makefile lists what they run). Words split at spaces, tabs, quotes, ( ) ; & | < > = and `. "lfs"
+# alone when every line is git-lfs's own (command -v git-lfs, git lfs ...): git-lfs reads no command from the folder.
+hook_runs() {
+  local dir="$1" body w first seen=" " lfs='^[[:space:]]*(command -v git-lfs |git lfs )'
+  body="$(printf '%s\n' "$2" | grep -vE '^[[:space:]]*#' || true)"
+  if grep -qE "${lfs}" <<<"${body}" && ! grep -vE '^[[:space:]]*$' <<<"${body}" | grep -qvE "${lfs}"; then echo lfs; return 0; fi
+  while IFS= read -r w; do
+    case "${w}" in
+      npm | yarn | pnpm | bun | make)
+        if [[ "${seen}" != *" ${w} "* ]]; then seen+="${w} "; printf '%s\n' "${w}"; fi
+        continue ;;
+    esac
+    [[ "${w}" == */* ]] || continue
+    if [[ "${w}" == /* ]]; then [[ "${w}" == /.* ]] || continue; w="${w#/}"; fi
+    while [[ "${w}" == ./* || "${w}" == ../* ]]; do w="${w#*/}"; done
+    first="${w%%/*}"
+    [[ -n "${first}" && "${first}" != . && "${first}" != .. ]] || continue
+    [[ -e "${dir}/${first}" || -L "${dir}/${first}" ]] || continue
+    [[ ! "${dir}/${first}" -ef "${dir}/.git" ]] || continue
+    if [[ "${seen}" != *" path:${w} "* ]]; then seen+="path:${w} "; printf 'path\t%s\n' "${w}"; fi
+  done <<<"$(printf '%s\n' "${body}" | tr " \t\"'();&|<>=\`" '\n')"
+}
+
+# hook_notices DIR [HOOKS]: one line per hook (or group of hooks) in the hooks folder HOOKS (default DIR/.git/hooks) that
+# runs files the agent can edit in DIR, naming the hooks and what they run (each hook's first 64 KiB read, never run),
+# and 0; 2 when HOOKS or a hook in it can't be read.
+hook_notices() {
+  local dir="$1" hooks="${2:-$1/.git/hooks}" from f name content manager i file section lines="" line key="" prev="" group=() g
+  local cmds=() c n verb where found run kind
+  from="${hooks#"${dir}/"}"
+  [[ -e "${hooks}" || -L "${hooks}" ]] || return 0
+  [[ -d "${hooks}" && -r "${hooks}" && -x "${hooks}" ]] || return 2
+  for f in "${hooks}"/*; do
+    name="${f##*/}"
+    [[ "${GIT_HOOK_NAMES}" == *" ${name} "* && -f "${f}" && -x "${f}" ]] || continue
+    [[ -r "${f}" ]] || return 2
+    content="$(head -c 65536 "${f}" 2>/dev/null | LC_ALL=C tr -d '\000')" || return 2
+    i=0; found=""
+    for manager in pre-commit lefthook husky lint-staged pre-commit-npm yorkie captainhook hk; do
+      i=$((i + 1)); file=""; section=""
+      case "${manager}" in
+        pre-commit)
+          [[ "${content}" == *pre-commit.com* || "${content}" == *hook-impl* ]] || continue
+          file="$(printf '%s' "${content}" | LC_ALL=C grep -oE -- '--config=[^ '$'\t\r\f\v''"'"'"')]+' | head -n 1)"
+          file="${file#--config=}"; file="${file:-.pre-commit-config.yaml}" ;;
+        lefthook)
+          [[ "${content}" == *lefthook* ]] || continue
+          # shellcheck disable=SC2086
+          file="$(first_present "${dir}" ${LEFTHOOK_FILES})"; file="${file:-lefthook.yml}" ;;
+        husky)
+          [[ "${content}" == *husky* ]] || continue
+          # shellcheck disable=SC2086
+          if [[ "${content}" == *.husky/* ]]; then file=".husky/${name}"; else file="$(first_present "${dir}" ${HUSKY_FILES})"; fi
+          [[ -n "${file}" ]] || { file=package.json; section=husky; } ;;
+        lint-staged)
+          [[ "${content}" == *lint-staged* ]] || continue
+          # shellcheck disable=SC2086
+          file="$(first_present "${dir}" ${LINT_STAGED_FILES})"
+          [[ -n "${file}" ]] || { file=package.json; section=lint-staged; } ;;
+        pre-commit-npm)
+          [[ "${content}" == *"require.resolve('pre-commit')"* || "${content}" == *node_modules/pre-commit/* ]] || continue
+          file=package.json; section=pre-commit ;;
+        yorkie)
+          [[ "${content}" == *yorkie* ]] || continue
+          file=package.json; section=gitHooks ;;
+        captainhook)
+          [[ "${content}" == *captainhook* ]] || continue
+          file="$(printf '%s' "${content}" | LC_ALL=C grep -oE -- '--configuration=[^ '$'\t\r\f\v''"'"'"')]+' | head -n 1)"
+          file="${file#--configuration=}"; file="${file:-captainhook.json}" ;;
+        hk)
+          [[ "${content}" == *"hk run"* ]] || continue
+          file=hk.pkl ;;
+      esac
+      found=1
+      lines+="$(printf '%02d' "$((i - 1))")"$'\t'"${file}"$'\t'"${section}"$'\t'"${name}"$'\n'
+    done
+    [[ -z "${found}" ]] || continue
+    # No manager: what the hook runs, by its words; a hook whose words name nothing is named itself.
+    found=""
+    while IFS=$'\t' read -r run file; do
+      case "${run}" in
+        "") continue ;;
+        lfs) found=1; break ;;
+        path) kind=13; section="" ;;
+        make) kind=12; file="$(first_present "${dir}" ${MAKE_FILES})"; file="${file:-Makefile}"; section="" ;;
+        *) case "${run}" in npm) kind=8 ;; yarn) kind=9 ;; pnpm) kind=10 ;; *) kind=11 ;; esac; file=package.json; section=scripts ;;
+      esac
+      found=1
+      lines+="$(printf '%02d' "${kind}")"$'\t'"${file}"$'\t'"${section}"$'\t'"${name}"$'\n'
+    done <<<"$(hook_runs "${dir}" "${content}")"
+    [[ -n "${found}" ]] || lines+="14"$'\t'"${from}/${name}"$'\t'$'\t'"${name}"$'\n'
+  done
+  # One notice per kind and file, the hooks that run it together, in a set order.
+  lines="$(printf '%s' "${lines}" | LC_ALL=C sort)"
+  while :; do
+    IFS= read -r line || line=""
+    key="${line%$'\t'*}"
+    if [[ -n "${prev}" && "${key}" != "${prev}" ]]; then
+      IFS=$'\t' read -r i file section <<<"${prev}"
+      i=$((10#${i})); manager="${HOOK_KINDS[i]}"
+      cmds=()
+      for g in "${group[@]}"; do case "${g}" in pre-commit | prepare-commit-msg | commit-msg | post-commit) cmds+=("git commit"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-push) cmds+=("git push"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in post-checkout) cmds+=("git checkout"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-merge-commit | post-merge) cmds+=("git merge"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-rebase | post-rewrite) cmds+=("git rebase"); break ;; esac; done
+      for g in "${group[@]}"; do case "${g}" in pre-commit | prepare-commit-msg | commit-msg | post-commit | pre-push | post-checkout | pre-merge-commit | post-merge | pre-rebase | post-rewrite) ;; *) cmds+=("other git commands"); break ;; esac; done
+      n=${#cmds[@]}; c="${cmds[n - 1]}"; verb=runs
+      if (( n > 1 )); then verb=run; c="$(printf '%s, ' "${cmds[@]:0:n-1}")"; c="${c%, } and ${cmds[n - 1]}"; fi
+      where="${file}"; [[ -z "${section}" ]] || where="${file} (its \"${section}\" section)"
+      g="$(printf '%s, ' "${group[@]}" | sed 's/, $//')"
+      case "${i}" in
+        13) printf '%s in this folder %s %s, which the agent can edit (from %s: %s)\n' "${c}" "${verb}" "${file}" "${from}" "${g}" ;;
+        14) printf '%s in this folder %s %s, which can run files the agent can edit (from %s: %s)\n' "${c}" "${verb}" "${file}" "${from}" "${g}" ;;
+        *) printf '%s in this folder %s the commands listed in %s, which the agent can edit (%s, from %s: %s)\n' "${c}" "${verb}" "${where}" "${manager}" "${from}" "${g}" ;;
+      esac
+      group=()
+    fi
+    [[ -n "${line}" ]] || break
+    prev="${key}"; group+=("${line##*$'\t'}")
+  done <<<"${lines}"
+  return 0
+}
+
+# hooks_folder DIR: the hooks folder git uses in DIR (core.hooksPath, from any scope, else .git/hooks: config_hooks_path,
+# read as text; sealed git would only name its own /dev/null), a relative one taken at DIR's top. 1 when it can't be
+# read.
+hooks_folder() {
+  local dir="$1" h
+  h="$(config_hooks_path "${dir}" 2>/dev/null)" || return 1
+  [[ -n "${h}" ]] || h="${dir}/.git/hooks"
+  [[ "${h}" == /* ]] || h="${dir}/${h}"
+  printf '%s' "${h}"
+}
+
+# Whether this runs in WSL (Windows): a project folder there waits for its Windows test, as install-stack.ps1's does.
+in_wsl() { [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/version 2>/dev/null; }
+
+# system_folder PATH: the system folder PATH is or is inside (/etc, /Library, /private/var, ...), or nothing. Compared
+# without case, as on a case-insensitive disk (macOS) /LIBRARY is /Library; shown as written.
+system_folder() {
+  local lower first shown h
+  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  first="${lower#/}"; first="${first%%/*}"
+  shown="${1#/}"; shown="${shown%%/*}"
+  case "${first}" in
+    etc | usr | var | opt | bin | sbin | lib | lib[0-9]* | libx32 | boot | proc | sys | dev | run | system | library | applications)
+      printf '/%s' "${shown}" ;;
+    private)
+      # macOS: /etc, /var and /tmp are links into /private.
+      for h in /private/etc /private/var /private/tmp; do
+        if inside_or_at "${lower}" "${h}"; then printf '%s' "${h}"; return 0; fi
+      done ;;
+  esac
+  return 0
+}
+
+# engine_class: what kind of Docker engine runs the sandbox, from one docker info call against this host. Sets
+# ENGINE_CLASS to native-linux (this host's own kernel: the sandbox's files are this host's files, and the owner's
+# uid must be a person's) or vm (Docker Desktop, colima, OrbStack: a VM's kernel). Refuses what a project folder
+# can't work with: an engine it can't describe, Windows containers, rootless Docker, user namespaces (files would
+# land as ids the owner can't delete) and an engine on another machine (the folder would be that machine's path).
+# A wrong class never widens what is mounted; it changes only the uid floor, which only native Linux checks.
+engine_class() {
+  local info endpoint ostype kernel name os rest
+  info="$(docker info --format '{{.OSType}}|{{.KernelVersion}}|{{.Name}}|{{.OperatingSystem}}|{{json .SecurityOptions}}|{{json .Labels}}' 2>/dev/null)" || info=""
+  [[ -n "${info}" ]] || project_refuse "Docker's engine couldn't be described (docker info --format failed), so the folder's ownership can't be set safely"
+  IFS='|' read -r ostype kernel name os rest <<<"${info}"
+  [[ "${ostype}" == "linux" ]] || project_refuse "Docker is running ${ostype:-unknown} containers; the sandbox needs Linux containers"
+  [[ "${rest}" != *'name=rootless'* ]] || project_refuse "rootless Docker isn't supported with a project folder yet"
+  [[ "${rest}" != *'name=userns'* ]] || project_refuse "Docker remaps user ids (userns-remap), so the agent's files would belong to ids the folder's owner can't delete; that isn't supported with a project folder"
+  if [[ -n "${DOCKER_HOST:-}" ]]; then endpoint="${DOCKER_HOST}"
+  else endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || endpoint=""
+  fi
+  case "${endpoint}" in
+    unix://* | npipe://*) ;;
+    "") project_refuse "Docker's endpoint couldn't be read (docker context inspect failed)" ;;
+    *) project_refuse "Docker runs on another machine (${endpoint}), where this path isn't this folder" ;;
+  esac
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    ENGINE_CLASS=vm
+  elif [[ "${os}" == "Docker Desktop" || "${rest}" == *'com.docker.desktop.'* || "${kernel}" != "$(uname -r)" || "${name}" != "$(uname -n)" ]]; then
+    ENGINE_CLASS=vm
+  else
+    ENGINE_CLASS=native-linux
+  fi
+}
+
+# check_project_dir GIVEN: resolves GIVEN and refuses a folder the sandbox shouldn't have (docs/operations/SANDBOX.md
+# lists them; a denylist: the Admin's approval is the control), in this order, every check on the resolved path.
+# Sets PROJECT_DIR, PROJECT_UID, PROJECT_GID, PROJECT_CASELESS and ENGINE_CLASS. Creates, changes and runs nothing
+# in the folder.
+check_project_dir() {
+  local given="$1" dir user home homes=() h owner first uid_min uid_max workspaces in_workspaces shown a why rc real nested fix notices hooks
+  user="$(id -un 2>/dev/null || id -u)"
+  PROJECT_RESOLVED=""
+  # 1. It exists, is a folder, can be read; links and ".." are followed (the resolved path is what is mounted).
+  [[ -e "${given}" ]] || project_refuse "it doesn't exist"
+  [[ -d "${given}" ]] || project_refuse "it isn't a folder"
+  dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || project_refuse "it can't be read by ${user}"
+  # The path as the file system names it: on a case-insensitive disk (macOS) cd -P keeps the case it was given, so
+  # /users/me/.ssh would pass the checks below as a folder other than ~/.ssh. realpath gives the real names.
+  if command -v realpath >/dev/null 2>&1; then
+    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse "its real name can't be read (realpath failed)"
+  elif [[ "$(uname -s)" == "Darwin" ]]; then
+    project_refuse "its real name can't be read: realpath is missing (macOS 13 and later have it)"
+  fi
+  PROJECT_RESOLVED="${dir}"
+  [[ -r "${dir}" && -x "${dir}" ]] || project_refuse "it can't be read by ${user}"
+  # 2. Characters: the path goes into .env, which Compose reads unquoted.
+  [[ "${dir}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || project_refuse "the path may hold only letters, digits, spaces and . _ / @ + -"
+  # A part that starts or ends with a space: Compose drops a value's trailing spaces when it reads .env, so it would
+  # mount another folder than the one checked here.
+  [[ "${dir}/" != *"/ "* && "${dir}/" != *" /"* ]] || project_refuse "a part of the path starts or ends with a space, which .env can't keep; rename that folder without the space"
+  # 3. The root.
+  [[ "${dir}" != "/" ]] || project_refuse "it is the root folder"
+  # 4. A system folder, or anything inside one.
+  first="$(system_folder "${dir}")"
+  [[ -z "${first}" ]] || project_refuse "it is a system folder (${first}), or inside one"
+  # 5-7. A home folder (yours, and the folder owner's), a folder that contains one, anything inside a folder directly
+  # under one whose name starts with "." (~/.ssh, ~/.config), and on macOS ~/Library. Strictly inside the install
+  # folder's data/workspaces/ is allowed (the default install folder is ~/.mindstone-stack). Compared by identity, not
+  # as text: another case, a link or another path to the same folder (/Volumes/<boot disk>/...) is the same folder.
+  owner="$(owner_ids "${dir}")" || project_refuse "its owner can't be read"
+  PROJECT_UID="${owner% *}"; PROJECT_GID="${owner#* }"
+  for h in "${HOME}" "$(account_home "$(id -u)" || true)" "$(account_home "${PROJECT_UID}" || true)"; do
+    [[ -n "${h}" && -d "${h}" ]] || continue
+    homes+=("${h}")
+    # A home that is a link: the folder it names too, since "contains one" walks up from the path as written.
+    real="$(realpath "${h}" 2>/dev/null)" || real="$(cd -P "${h}" 2>/dev/null && pwd -P)" || real=""
+    if [[ -n "${real}" && "${real}" != "${h}" ]]; then homes+=("${real}"); fi
+  done
+  workspaces="${INSTALL_DIR}/data/workspaces"
+  in_workspaces=""
+  if is_or_under "${dir}" "${workspaces}" && [[ ! "${dir}" -ef "${workspaces}" ]]; then in_workspaces=1; fi
+  for home in ${homes[@]+"${homes[@]}"}; do
+    shown="$(realpath "${home}" 2>/dev/null)" || shown="$(cd -P "${home}" 2>/dev/null && pwd -P)" || shown="${home}"
+    if is_or_under "${home}" "${dir}"; then
+      project_refuse "it is a home folder (${shown}), or contains one; use a folder of its own, such as ${shown}/projects/my-game"
+    fi
+    a="${dir}"
+    while [[ "${a}" != "/" && -n "${a}" && -z "${in_workspaces}" ]]; do
+      if [[ "$(basename "${a}")" == .* && "$(dirname "${a}")" -ef "${home}" ]]; then
+        project_refuse "it is inside a hidden folder of ${shown} (one whose name starts with .); use a folder that isn't hidden, such as ${shown}/projects/my-game"
+      fi
+      a="$(dirname "${a}")"
+    done
+    if [[ "$(uname -s)" == "Darwin" ]] && is_or_under "${dir}" "${home}/Library"; then
+      project_refuse "it is ${shown}/Library, or inside it; use a folder outside it, such as ${shown}/projects/my-game"
+    fi
+  done
+  # 8. The install folder, anything inside it (but data/workspaces/), or a folder that contains it.
+  if is_or_under "${INSTALL_DIR}" "${dir}"; then
+    project_refuse "it is the install folder (${INSTALL_DIR}), or contains it; use a folder outside the install folder"
+  fi
+  if is_or_under "${dir}" "${INSTALL_DIR}" && [[ -z "${in_workspaces}" ]]; then
+    project_refuse "it is inside the install folder (${INSTALL_DIR}); use a folder outside it, or one inside its data/workspaces/"
+  fi
+  # 8b. A file system measured for other names that reach .git (fs_refusal).
+  why="$(fs_refusal "${dir}")"
+  [[ -z "${why}" ]] || project_refuse "${why}"
+  # The engine decides the uid floor below, and refuses an engine a folder can't be used with.
+  engine_class
+  # 9. Owned by root, or in root's group: the sandbox runs as the folder's owner and group, never as root.
+  [[ "${PROJECT_UID}" != 0 ]] || project_refuse "it is owned by root (uid 0)"
+  [[ "${PROJECT_GID}" != 0 ]] || project_refuse "its group is root's (gid 0)"
+  # 10. An owner with no account here; on native Linux, a system account's uid (below UID_MIN) or one above UID_MAX.
+  account_home "${PROJECT_UID}" >/dev/null || project_refuse "it is owned by uid ${PROJECT_UID}, which has no account here"
+  if [[ "${ENGINE_CLASS}" == "native-linux" ]]; then
+    uid_min="$(login_defs UID_MIN 1000)"; uid_max="$(login_defs UID_MAX 60000)"
+    (( PROJECT_UID >= uid_min )) || project_refuse "it is owned by uid ${PROJECT_UID}, below UID_MIN (${uid_min}, /etc/login.defs): a system account"
+    (( PROJECT_UID <= uid_max )) || project_refuse "it is owned by uid ${PROJECT_UID}, above UID_MAX (${uid_max}, /etc/login.defs)"
+  fi
+  # 11. Last: a .git folder of its own, mounted read-only over the project.
+  [[ ! -L "${dir}/.git" ]] || project_refuse "its .git is a symbolic link (the read-only mount would follow it out of the folder): use a full clone"
+  [[ -e "${dir}/.git" ]] || project_refuse "it has no .git: run git init there first"
+  [[ -d "${dir}/.git" ]] || project_refuse "its .git is a file (a worktree checkout or a submodule): use a full clone"
+  [[ -r "${dir}/.git" && -x "${dir}/.git" ]] || project_refuse "its .git can't be read by ${user}"
+  # 12. Submodules: the agent could change what a submodule points to, and git run in the folder would then run its
+  # code (in the sandbox, the exec server refuses work while a submodule is there too).
+  rc=0; submodules "${dir}" || rc=$?
+  case "${rc}" in
+    0) project_refuse "this repository has submodules, which a project folder doesn't support yet (the agent could change what a submodule points to, and git commands you run in the folder would then run its code); use a clone without submodules" ;;
+    2) project_refuse "its git index can't be read to check for submodules (is git installed?); install git, or use a clone git can read" ;;
+  esac
+  # 13. Another git repository inside it (a .git folder, file or link below its own, any case, or a folder git would use
+  # as one without a .git): git you run there would treat it as a repository of its own and run what its config says,
+  # and git add -A would make a .git one a submodule.
+  rc=0; nested="$(nested_git "${dir}")" || rc=$?
+  case "${rc}" in
+    0) project_refuse "it holds another git repository (${nested}), which a project folder doesn't support yet (git you run in the folder could then run code the agent put in it); remove that .git, or move that repository out of the folder" ;;
+    3) project_refuse "it holds another git repository (${nested}, a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet (git you run in that folder could then run code the agent put in it); remove that folder, or move it out of the project" ;;
+    2) project_refuse "a part of it can't be read to check for other git repositories inside it; make the whole folder readable by ${user}, or use another folder" ;;
+  esac
+  # 14. A git configuration that makes git run, or read configuration from, a file in the folder (git_config_points_in).
+  rc=0; why="$(git_config_points_in "${dir}")" || rc=$?
+  fix="${why#*$'\037'}"; why="${why%%$'\037'*}"
+  case "${rc}" in
+    0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); ${fix}" ;;
+    2)
+      # git before 2.26 can't say where each setting comes from (git config --show-scope).
+      a="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+      if [[ -n "${a}" ]] && (( ${a% *} < 2 || ( ${a% *} == 2 && ${a#* } < 26 ) )); then
+        project_refuse "its git configuration can't be checked: git ${a% *}.${a#* } is older than 2.26, which can't say where each setting comes from (git config --show-scope); update git"
+      fi
+      project_refuse "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" ;;
+  esac
+  # 14b. The hooks folder git uses (hooks_folder), and each hook in it, followed as a path (in_folder): one that leads
+  # into the folder (the hooks folder, or a hook, a link to a place there) is a hook the agent could write.
+  hooks="$(hooks_folder "${dir}")" || project_refuse "the hooks folder git uses here can't be read (git config failed); install git, or fix the configuration so git can read it"
+  shown="${hooks#"${dir}/"}"
+  for a in "" ${GIT_HOOK_NAMES}; do
+    if in_folder "${dir}" "${hooks}${a:+/${a}}" "${dir}"; then
+      project_refuse "git runs its hooks from the folder (${shown}${a:+/${a}} leads to ${IN_FOLDER_HIT} in the folder), which a project folder doesn't support yet (the agent could put code there that your git would run); replace the link with a copy of what it points to, or remove it"
+    fi
+  done
+  # 15. Hooks that run files the agent can edit (hook managers, scripts in the folder): not refused, named (hook_notices).
+  rc=0; notices="$(hook_notices "${dir}" "${hooks}")" || rc=$?
+  if [[ "${rc}" != 0 ]]; then
+    warn "Project folder ${dir}: whether a git hook in ${shown} runs commands from files the agent can edit can't be checked (${shown} or a hook in it can't be read). Read the agent's changes before you commit there."
+  fi
+  while IFS= read -r a; do
+    [[ -z "${a}" ]] || warn "Project folder ${dir}: ${a}. Read the agent's changes before you run that git command there."
+  done <<<"${notices}"
+  # A case-insensitive folder (the macOS default): .GIT is .git, so the installer binds every spelling read-only.
+  PROJECT_CASELESS=""
+  if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi
+  # What the folder is (its engine class, device and inode), so doctor can tell when the mounted folder is another one.
+  PROJECT_ID="${ENGINE_CLASS}:$(stat -c '%d:%i' "${dir}" 2>/dev/null || stat -f '%d:%i' "${dir}" 2>/dev/null)"
+  PROJECT_DIR="${dir}"
+}
+
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
   local arg_console_port="" arg_gateway_port=""
+  local arg_project="" no_project=0
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -843,16 +1722,26 @@ main() {
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
       --with-updater) updater_mode="on"; updater_flag=1; shift ;;
       --without-updater) updater_mode="off"; updater_flag=1; shift ;;
+      --project) [[ $# -ge 2 && -n "$2" ]] || fail "--project needs the path of a folder"; arg_project="$2"; shift 2 ;;
+      --no-project) no_project=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
     esac
   done
 
-  # A literal ~ (from a quoted --dir) means the home folder.
+  [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail "--project and --no-project can't be combined."
+  if [[ "${uninstall}" == "1" && ( -n "${arg_project}" || "${no_project}" == "1" ) ]]; then
+    fail "--uninstall can't be combined with --project or --no-project (it removes the project folder's approval itself)."
+  fi
+  # A literal ~ (from a quoted --dir or --project) means the home folder.
   # shellcheck disable=SC2088
   case "${INSTALL_DIR}" in
     "~" | "~/"*) INSTALL_DIR="${HOME}${INSTALL_DIR:1}" ;;
+  esac
+  # shellcheck disable=SC2088
+  case "${arg_project}" in
+    "~" | "~/"*) arg_project="${HOME}${arg_project:1}" ;;
   esac
   [[ "${INSTALL_DIR}" == /* ]] || INSTALL_DIR="${PWD}/${INSTALL_DIR}"
   while [[ "${INSTALL_DIR}" == */ && "${INSTALL_DIR}" != "/" ]]; do INSTALL_DIR="${INSTALL_DIR%/}"; done
@@ -872,11 +1761,26 @@ main() {
     log "Stopping the MindStone stack (project ${COMPOSE_PROJECT_NAME})..."
     remove_updater_agent
     dc --profile ollama down --remove-orphans
+    # The project folder's approval goes with the stack (#613): its files and .env keys, never the folder itself.
+    local had_project
+    had_project="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"
+    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_UID
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
     cat <<MSG
 
 The MindStone stack is stopped and its containers are removed.
 Your data is kept: the Docker volumes ${COMPOSE_PROJECT_NAME}_*, ${INSTALL_DIR}/data
 (the Console's database, uploads and logs) and the secrets in ${INSTALL_DIR}.
+MSG
+    [[ -z "${had_project}" ]] || cat <<MSG
+The project folder's approval is removed (${had_project} itself is untouched): a reinstall
+needs --project again.
+MSG
+    cat <<MSG
 
 Start it again:  cd "${INSTALL_DIR}" && docker compose up -d
 MSG
@@ -902,6 +1806,29 @@ MSG
   fi
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
     fail "sha256sum or shasum is required."
+  fi
+
+  # -------------------------------------------------------------------------
+  # The project folder (#613), settled before anything is downloaded, cloned, built or written: a refusal
+  # leaves a new install folder without .env, compose.yml or compose.project.yml, and an existing one as it was. The
+  # folder comes from --project, else from .env (an earlier run), and is checked again either way.
+  local wsl_hold="A project folder isn't supported on Windows yet; it needs its Windows test first. This is Windows (WSL): run the installer without --project for now, or with --no-project to remove one. Nothing was changed."
+  if [[ "${no_project}" == "1" ]]; then
+    PROJECT_DIR=""
+  elif in_wsl && [[ -n "${arg_project}" || -n "$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)" ]]; then
+    fail "${wsl_hold}"
+  elif [[ -n "${arg_project}" ]]; then
+    [[ "${arg_project}" == /* ]] || arg_project="${PWD}/${arg_project}"
+    PROJECT_LABEL="--project ${arg_project}"
+    check_project_dir "${arg_project}"
+  else
+    local stored_project
+    stored_project="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"
+    if [[ -n "${stored_project}" ]]; then
+      PROJECT_LABEL="MINDSTONE_PROJECT_DIR in ${ENV_FILE} (from an earlier run; --no-project removes it): ${stored_project}"
+      [[ "${stored_project}" == /* ]] || project_refuse "it isn't an absolute path"
+      check_project_dir "${stored_project}"
+    fi
   fi
 
   # -------------------------------------------------------------------------
@@ -959,7 +1886,7 @@ MSG
   [[ -n "${CONSOLE_SOURCE}" || -n "${console_other_context}" ]] || console_clone=1
   if [[ "${console_clone}" == "1" ]]; then
     # `command -v` isn't enough: on a Mac without the Command Line Tools, /usr/bin/git is a stub that fails.
-    git --version >/dev/null 2>&1 || fail "git is required: the Console is cloned at its ref and built locally. Install git (on macOS: xcode-select --install), or give a Console checkout with --console-source."
+    sgit --version >/dev/null 2>&1 || fail "git is required: the Console is cloned at its ref and built locally. Install git (on macOS: xcode-select --install), or give a Console checkout with --console-source."
     valid_clone_ref "${CONSOLE_REF}" || fail "Not a git ref the Console can be cloned at: ${CONSOLE_REF}"
     # Compose reads the build context from .env: a path with characters it treats specially would be misread.
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
@@ -1074,7 +2001,7 @@ MSG
   pin_ref() { # pin_ref WHAT GIT_URL REPO REF EXAMPLE
     local sha rc=0
     if [[ "$4" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$4"; return; fi
-    if ! git --version >/dev/null 2>&1; then
+    if ! sgit --version >/dev/null 2>&1; then
       warn "git isn't installed, so $1's ref $4 isn't pinned to a commit in .env. Install git and run this again for the Console's Update button to work, or give a full commit as the ref."
       printf '%s' "$4"; return
     fi
@@ -1194,6 +2121,7 @@ MSG
   # -------------------------------------------------------------------------
   # The install folder and its settings
   log "Install dir:        ${INSTALL_DIR}"
+  [[ -z "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]] || git_lazy_fetch_warning
   if [[ -n "${MINDSTONE_SOURCE}" ]]; then
     log "MindStone-Agent:    $(describe_source "${MINDSTONE_SOURCE}")"
   elif [[ -n "${msa_other_context}" ]]; then
@@ -1214,6 +2142,12 @@ MSG
   fi
   log "Console port:       127.0.0.1:${CONSOLE_PORT}   gateway port: 127.0.0.1:${MINDSTONE_GATEWAY_PORT}"
   log "Compose project:    ${COMPOSE_PROJECT_NAME}"
+  local project_line=""
+  if [[ -n "${PROJECT_DIR}" ]]; then
+    project_line="Project folder: ${PROJECT_DIR}, read-write at /workspace/project in the sandbox (.git read-only); the sandbox runs as ${PROJECT_UID}:${PROJECT_GID} (${ENGINE_CLASS} engine)"
+    [[ -z "${PROJECT_CASELESS}" ]] || project_line+="; the folder is case-insensitive, so every spelling of .git is mounted read-only"
+    log "${project_line}"
+  fi
 
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
@@ -1289,6 +2223,20 @@ MSG
   else
     env_unset "${ENV_FILE}" COMPOSE_PROFILES
   fi
+  # The project folder (#613): its resolved path and its owner's ids, which compose.yml gives the sandbox.
+  if [[ -n "${PROJECT_DIR}" ]]; then
+    env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"
+    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_UID <<<"${PROJECT_UID}"
+    env_set "${ENV_FILE}" MINDSTONE_SANDBOX_GID <<<"${PROJECT_GID}"
+    env_set "${ENV_FILE}" MINDSTONE_PROJECT_ID <<<"${PROJECT_ID}"
+    if [[ -n "${PROJECT_CASELESS}" ]]; then env_set "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS <<<"1"; else env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS; fi
+  else
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_DIR
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_UID
+    env_unset "${ENV_FILE}" MINDSTONE_SANDBOX_GID
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
+    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
+  fi
 
   # -------------------------------------------------------------------------
   # Files, pinned to the refs, or from the local checkouts
@@ -1306,6 +2254,18 @@ MSG
     [[ ! -f "${INSTALL_DIR}/${kept_file}" ]] || cp -p "${INSTALL_DIR}/${kept_file}" "${ROLLBACK_FILES_DIR}/${kept_file}"
   done
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
+  # The project folder's files (#613), from the same ref as compose.yml; without a project, none.
+  local no_project_files="A MindStone-Agent from before project folders (#613) has none: install a newer release, or run with --no-project."
+  if [[ -n "${PROJECT_DIR}" ]]; then
+    download "${msa_files}/deploy/docker/compose.project.yml" "${INSTALL_DIR}/compose.project.yml" "${no_project_files}"
+    if [[ -n "${PROJECT_CASELESS}" ]]; then
+      download "${msa_files}/deploy/docker/compose.project-caseless.yml" "${INSTALL_DIR}/compose.project-caseless.yml" "${no_project_files}"
+    else
+      rm -f "${INSTALL_DIR}/compose.project-caseless.yml"
+    fi
+  else
+    rm -f "${INSTALL_DIR}/compose.project.yml" "${INSTALL_DIR}/compose.project-caseless.yml"
+  fi
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
   mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/images" "${INSTALL_DIR}/data/logs"
@@ -1653,6 +2613,7 @@ MindStone is running.
 MSG
   local note_index
   for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
+  [[ -z "${project_line}" ]] || printf '  %s\n' "${project_line}"
   [[ -z "${identity_note}" ]] || printf '  %s\n' "${identity_note}"
   case "${admin_status}" in
     generated)

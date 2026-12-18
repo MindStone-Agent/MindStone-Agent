@@ -118,19 +118,27 @@ try { current = fs.readFileSync(tokenFile, "utf8").trim(); } catch { current = u
 if (current !== token) writeAtomic(tokenFile, `${token}\n`, 0o600);
 fs.chmodSync(tokenFile, 0o600);
 
-// The sandbox's token (#218), generated once into the volume the sandbox mounts read-only. Both
-// containers run as uid 1000, so the file stays 600. Used only when sandbox.enabled is true.
+// The sandbox's token (#218), generated once into the volume the sandbox mounts read-only. Used only when
+// sandbox.enabled is true. The sandbox reads it through the gateway's group (#613): with a project folder it runs
+// as the folder owner's uid, not 1000, and joins this container's gid (compose.yml's group_add), so on every start
+// the file is set to 640 and its folder to 750, group the gateway's, existing installs (600 and 700) included.
+// (A volume owned by the sandbox's uid can't work: the gateway writes the token, and chmods it, on every start.)
 const sandboxTokenFile = (process.env.MINDSTONE_SANDBOX_TOKEN_FILE || "").trim();
 if (sandboxTokenFile) {
   try {
     let existing;
     try { existing = fs.readFileSync(sandboxTokenFile, "utf8").trim(); } catch { existing = undefined; }
+    const tokenDir = path.dirname(sandboxTokenFile);
     if (!existing || existing.length < 32) {
-      fs.mkdirSync(path.dirname(sandboxTokenFile), { recursive: true, mode: 0o700 });
-      writeAtomic(sandboxTokenFile, `${crypto.randomBytes(32).toString("hex")}\n`, 0o600);
+      fs.mkdirSync(tokenDir, { recursive: true, mode: 0o750 });
+      writeAtomic(sandboxTokenFile, `${crypto.randomBytes(32).toString("hex")}\n`, 0o640);
       console.log("[docker-gateway-entrypoint] generated the sandbox token.");
     }
-    fs.chmodSync(sandboxTokenFile, 0o600);
+    const gid = process.getgid();
+    for (const [target, mode] of [[tokenDir, 0o750], [sandboxTokenFile, 0o640]]) {
+      if (fs.statSync(target).gid !== gid) fs.chownSync(target, -1, gid);
+      fs.chmodSync(target, mode);
+    }
   } catch (error) {
     // Not fatal: the gateway runs without the sandbox, and a turn with sandbox.enabled is refused.
     console.error(`[docker-gateway-entrypoint] could not prepare the sandbox token at ${sandboxTokenFile} (${error.message}); sandbox turns will be refused until it can be written.`);
