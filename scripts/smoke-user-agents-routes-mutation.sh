@@ -13,6 +13,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agent-routes-mutation.XX
 # trap (and $? reads 0 inside it), so a run that didn't reach its end is a failure here unless it exited non-zero itself.
 trap 'status=$?; rm -rf "${WORK}"; if [[ "${status}" -eq 0 && "${REACHED_END:-}" != "1" ]]; then echo "User agent routes mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== User agent routes mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -229,6 +230,7 @@ dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); pri
 [[ ${sweep_bad} -eq 0 ]] || { echo "User agent routes mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
 # The smoke's own exit status survives an early stop: macOS bash 3.2 exits 0 after an unbound-variable error under an
 # EXIT trap, so a copy of the smoke with an unset variable read right after its trap must exit non-zero under this bash.
+if ! anchors_only; then
 python3 - "${PROJECT_ROOT}/scripts/smoke-user-agents-routes.sh" "${WORK}/early-stop-smoke.sh" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
@@ -244,12 +246,13 @@ if (cd "${PROJECT_ROOT}" && "${BASH}" "${WORK}/early-stop-smoke.sh" </dev/null >
   exit 1
 fi
 echo "early-stop self-test: the routes smoke exits non-zero when it stops early"
+fi
 echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
 if [[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]]; then REACHED_END=1; exit 0; fi
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 killed=0
 ran=0
@@ -259,7 +262,7 @@ wrong=()
 while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
-  if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
   ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -270,7 +273,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -298,6 +302,8 @@ PY
     echo "killed: ${name} [$(grep -oE '^FAIL (UR|GR)[0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+# anchors_finish exits; the EXIT trap above counts a run that stopped before REACHED_END as a failure.
+if anchors_only; then REACHED_END=1; anchors_finish user-agents-routes "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 # A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
 if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
