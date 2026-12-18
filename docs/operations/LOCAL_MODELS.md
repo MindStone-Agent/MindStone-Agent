@@ -49,8 +49,9 @@ export MINDSTONE_LOCAL_OLLAMA_API_KEY="..."
 ```
 
 Without `export`, a gateway started through `scripts/env.sh` (`npm run mindstone`, `scripts/start-gateway.sh`, the
-Docker entrypoint) never sees it, while the launchd service and the bare `mindstone` command do; `mindstone doctor`
-names such a line (`runtime.envLocal`). See [How env.local is read](ISOLATION.md#how-envlocal-is-read).
+Docker entrypoint) sees it only if the name is already in its environment, while the launchd service and the bare
+`mindstone` command always do; `mindstone doctor` names such a line (`runtime.envLocal`). See
+[How env.local is read](ISOLATION.md#how-envlocal-is-read).
 
 A local provider's key or header value that reads any other variable (`$NAME` or `${NAME}`) or runs a
 command (`!...`) is not used, with or without `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`: the provider shows as

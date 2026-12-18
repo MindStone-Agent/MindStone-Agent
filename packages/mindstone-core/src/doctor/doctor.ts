@@ -233,23 +233,35 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const checks: MindStoneDoctorCheck[] = [];
 
   check(checks, existsSync(paths.runtimeDir) ? "pass" : "fail", "runtime.dir", "Runtime directory exists", paths.runtimeDir);
-  // env.local's assignments without `export` (#641): the launchd service and the bare `mindstone` command load them,
-  // but a gateway started through scripts/env.sh never sees them. Names only, never values. No env.local: no line.
+  // env.local as the two loaders read it (#641): the launchd service and the bare `mindstone` command load every
+  // assignment; scripts/env.sh exports only `export` lines and names already exported. Names and line numbers only,
+  // never values or content. No env.local: no line.
   {
     const envLocal = envLocalExportStatus(paths.runtimeDir);
-    if (envLocal.state === "unexported") {
-      const count = envLocal.names.length;
+    if (envLocal.state === "read" && envLocal.unexported.length > 0) {
+      const count = envLocal.unexported.length;
+      const them = count === 1 ? "it" : "them";
       check(
         checks,
         "warn",
         "runtime.envLocal",
-        `${count} assignment${count === 1 ? "" : "s"} in env.local without "export": a gateway started through scripts/env.sh (npm run mindstone, start-gateway.sh, the Docker entrypoint) never sees ${count === 1 ? "it" : "them"}`,
-        `Fix: add "export " in front of ${envLocal.names.join(", ")} in ${envLocal.path}`,
+        `${count} assignment${count === 1 ? "" : "s"} in env.local without "export": scripts/env.sh doesn't export ${them}, so a gateway started through it (npm run mindstone, start-gateway.sh, the Docker entrypoint) sees ${them} only if the name is already in its environment`,
+        `Fix: add "export " in front of ${envLocal.unexported.join(", ")} in ${envLocal.path}`,
       );
-    } else if (envLocal.state === "exported") {
+    } else if (envLocal.state === "read") {
       check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
     } else if (envLocal.state === "unreadable") {
-      check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}`);
+      check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}. Fix: make it a regular file the gateway's user can read, or remove it`);
+    }
+    if (envLocal.state === "read" && envLocal.badSpaceLines.length > 0) {
+      const lines = envLocal.badSpaceLines;
+      check(
+        checks,
+        "warn",
+        "runtime.envLocal.spaces",
+        `${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")} of env.local ${lines.length === 1 ? "has" : "have"} a character bash doesn't treat as a space; every scripts/env.sh start fails`,
+        `Fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in ${envLocal.path}`,
+      );
     }
   }
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);

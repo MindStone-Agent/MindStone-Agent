@@ -768,7 +768,7 @@ Default local paths:
 .runtime/env.local     # variables for the gateway, such as provider keys (optional)
 ```
 
-Start every line in `.runtime/env.local` with `export`, for example `export MINDSTONE_LOCAL_OLLAMA_API_KEY="..."`. A line without it reaches a gateway started by the bare `mindstone` command or the launchd service, but never one started through `scripts/env.sh` (`npm run mindstone`, `scripts/start-gateway.sh`, the Docker entrypoint). `mindstone doctor` names each such line (`runtime.envLocal`), never its value. Under the bare `mindstone` command and the launchd service, a value the gateway's environment already has wins over `env.local`. The full rules: [docs/operations/ISOLATION.md](docs/operations/ISOLATION.md#how-envlocal-is-read).
+Start every line in `.runtime/env.local` with `export`, for example `export MINDSTONE_LOCAL_OLLAMA_API_KEY="..."`, and separate the words with plain spaces. A line without `export` reaches a gateway started by the bare `mindstone` command or the launchd service, but one started through `scripts/env.sh` (`npm run mindstone`, `scripts/start-gateway.sh`, the Docker entrypoint) sees it only if the name is already in its environment. `mindstone doctor` names each such line (`runtime.envLocal`), never its value. Which value wins differs too: through `scripts/env.sh`, `env.local` wins; under the bare `mindstone` command and the launchd service, the environment wins, `env.local` can't set the paths and gateway address the CLI gives a default first, and its hosted provider keys win over the terminal's unless `MSA_ALLOW_HOST_PROVIDER_ENV=1`. The full rules: [docs/operations/ISOLATION.md](docs/operations/ISOLATION.md#how-envlocal-is-read).
 
 Check the active isolation paths with:
 
