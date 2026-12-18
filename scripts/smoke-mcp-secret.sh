@@ -15,7 +15,8 @@
 #   - every save is audited, with the secret it leaves and, when one was removed, its name; a refused save is not
 #   - no token value in GET /admin/mcp, servers.json or the audit log
 # Every check that fails prints "FAIL [<tag>] ..."; scripts/smoke-mcp-secret-mutation.sh reads the tag. A request
-# that gets no answer at all prints "FAIL [no-answer] ..." instead, whichever check it was for.
+# that gets no answer at all (or none within 30 s) prints "FAIL [no-answer] ..." instead, and one answered with a
+# 5xx prints "FAIL [server-error] ...", whichever check it was for.
 # The stub records a sha256 of each Authorization header, never the header, and the smoke compares hashes.
 # Binds gateway port base+146 and a stub on base+147. Serialize per smoke protocol. Synthetic secrets only;
 # stub providers only (mock routing); no outside network.
@@ -91,10 +92,10 @@ stub_pid=$!
 
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
 gateway_pid=$!
-for _ in $(seq 1 120); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -sf "${BASE}/health" >/dev/null 2>&1 || { tail -20 "${TEMP_RUNTIME}/gateway.log" >&2; echo "FAIL [setup] the gateway did not answer /health within 60 s" >&2; exit 1; }
-for _ in $(seq 1 40); do curl -s -o /dev/null "${STUB}/" && break; sleep 0.25; done
-curl -s -o /dev/null "${STUB}/" || { echo "FAIL [setup] the stub MCP server did not start" >&2; exit 1; }
+for _ in $(seq 1 120); do curl -sf --max-time 5 "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -sf --max-time 5 "${BASE}/health" >/dev/null 2>&1 || { tail -20 "${TEMP_RUNTIME}/gateway.log" >&2; echo "FAIL [setup] the gateway did not answer /health within 60 s" >&2; exit 1; }
+for _ in $(seq 1 40); do curl -s --max-time 5 -o /dev/null "${STUB}/" && break; sleep 0.25; done
+curl -s --max-time 5 -o /dev/null "${STUB}/" || { echo "FAIL [setup] the stub MCP server did not start" >&2; exit 1; }
 
 ADMIN=(-H "Authorization: Bearer ${MCP_SECRET_SMOKE_TOKEN}" -H "x-mindstone-admin-token: ${MCP_SECRET_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
 post() { curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
@@ -226,7 +227,7 @@ discover_sends "${HASH_A}" "[refuse-type] after refused secrets, discover still 
 expect "$(post /admin/secrets/mcp-carry3.token '{"value":"carry-smoke-third-0643"}')" 200 "[setup] storing a third token"
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry3.token"}')" 200 "[setup] saving the third secret"
 audited 11 mcp_server_changed mcp-carry3.token - "[audit] saving the third secret is audited"
-expect "$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/secrets/mcp-carry3.token")" 200 "[setup] deleting the third secret"
+expect "$(curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/secrets/mcp-carry3.token")" 200 "[setup] deleting the third secret"
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry3.token"}')" 400 "[setup] naming a deleted secret"
 cp "${BODY}" "${TEMP_RUNTIME}/named.json"
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'"}')" 400 "[keep-check] keeping a secret deleted since it was saved"

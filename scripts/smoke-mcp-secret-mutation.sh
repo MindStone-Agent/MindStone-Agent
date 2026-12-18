@@ -142,4 +142,4 @@ if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#unnamed[@]} -gt 0 ]]; t
   echo "MCP server secret mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#unnamed[@]} not killed by their check, ${#broken[@]} broken."
   exit 1
 fi
-echo "MCP server secret mutation check passed: all ${killed} mutants killed, each by its named check; ${crashes} crash check(s) reported as no answer, not as a kill."
+echo "MCP server secret mutation check passed: all ${killed} mutants killed, each by its named check; ${crashes} crash check(s) reported as a crash (no answer or a 5xx), not as a kill."
