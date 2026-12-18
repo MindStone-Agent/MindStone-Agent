@@ -220,7 +220,7 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
     tokenEnv: ctx.channelConfig[envKey],
     tokenFile: ctx.channelConfig[fileKey],
   });
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "calendar", fileSetting: fileKey }) : undefined;
   if (!resolved?.present) {
     throw new ConnectorConfigError(`calendar ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present ? `: ${resolved.error}` : ""}`);
   }

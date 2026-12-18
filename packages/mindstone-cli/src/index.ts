@@ -2160,7 +2160,7 @@ async function runCalendarCommand(argv: string[]): Promise<void> {
     throw new Error("channels.calendar is not configured/enabled. Configure it (three REFS: tokenEnv/clientIdEnv/clientSecretEnv) first.");
   }
   const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "calendar" }) : undefined;
   if (!resolved?.present) {
     throw new Error(`calendar refresh token unresolved: ${resolved && !resolved.present ? resolved.error : "no tokenEnv/tokenFile ref configured"}`);
   }

@@ -699,9 +699,9 @@ LOCAL="http://127.0.0.1:${FAKE_PORT}/v1"
 curl -s -o "${BODY}" "${ADMIN[@]}" "${BASE}/admin/models"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const ids=b.presets.map(p=>p.presetId).sort().join(","); if(ids!=="lmstudio,ollama,ollama-cloud,openai-compatible"){console.error("presets: "+ids);process.exit(1)} if(b.presets.find(p=>p.presetId==="ollama-cloud").needsKey!==true){process.exit(1)}' "${BODY}" || { echo "GET /admin/models should list the presets: $(cat "${BODY}")" >&2; exit 1; }
 printf '{"advancedSettings":false}\n' > "${PERMS}"
-expect "$(post /admin/secrets/cloud.key '{"value":"CLOUD-KEY-5521"}')" 200 "storing the provider key"
+expect "$(post /admin/secrets/local-openai.key '{"value":"CLOUD-KEY-5521"}')" 200 "storing the provider key"
 # Valid requests otherwise, so only the permission refuses them.
-expect "$(post /admin/providers/openai-compatible '{"secret":"cloud.key","baseUrl":"'"${LOCAL}"'"}')" 403 "registering a provider without the permission"
+expect "$(post /admin/providers/openai-compatible '{"secret":"local-openai.key","baseUrl":"'"${LOCAL}"'"}')" 403 "registering a provider without the permission"
 grep -q 'CLOUD-KEY-5521' "${FAKE_LOG}" 2>/dev/null && { echo "the key was sent before the permission check" >&2; exit 1; }
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings for providers"
 expect "$(post /admin/providers/nope '{}')" 404 "an unknown preset"
@@ -711,7 +711,7 @@ expect "$(post /admin/providers/ollama-cloud '{}')" 400 "Ollama Cloud with no ke
 expect "$(post /admin/providers/ollama-cloud '{"secret":"missing.key"}')" 400 "a secret that isn't stored"
 expect "$(post /admin/providers/ollama-cloud '{"secret":"a","env":"B_API_KEY"}')" 400 "both secret and env"
 # Where a key can go: a hosted provider's address is fixed; a local server stays local, over plain http(s).
-expect "$(post /admin/providers/ollama-cloud '{"secret":"cloud.key","baseUrl":"'"${LOCAL}"'"}')" 400 "moving a hosted provider's address"
+expect "$(post /admin/providers/ollama-cloud '{"secret":"local-openai.key","baseUrl":"'"${LOCAL}"'"}')" 400 "moving a hosted provider's address"
 expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m0"],"baseUrl":"http://example.com/v1"}')" 400 "a local server on a public host"
 expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m0"],"baseUrl":"http://user:pw@127.0.0.1:1/v1"}')" 400 "a base URL with credentials"
 expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY","models":["m0"],"baseUrl":"file:///etc/passwd"}')" 400 "a non-http base URL"
@@ -728,13 +728,13 @@ expect "$(post /admin/providers/ollama-cloud '{"env":"MINDSTONE_AGENT_GATEWAY_TO
 expect "$(post /admin/providers/lmstudio '{"env":"MINDSTONE_LOCAL_LMSTUDIO_API_KEY","models":["m0"]}')" 422 "a variable holding the admin credential"
 # A gateway credential variable named like an API key, and unset (so only the name can catch it).
 expect "$(post /admin/providers/ollama-cloud '{"env":"OLLAMA_API_KEY","models":["m0"]}')" 422 "a gateway credential variable named like an API key"
-expect "$(post /admin/secrets/copied.key '{"value":"'"${ADMIN_SMOKE_TOKEN}"'"}')" 200 "storing a copy of the service token"
-expect "$(post /admin/providers/openai-compatible '{"secret":"copied.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding the service token"
+expect "$(post /admin/secrets/copied.secret '{"value":"'"${ADMIN_SMOKE_TOKEN}"'","owner":"provider:local-openai"}')" 200 "storing a copy of the service token"
+expect "$(post /admin/providers/openai-compatible '{"secret":"copied.secret","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding the service token"
 # So is a copy of what the gateway's token file holds, though the token in use comes from the environment.
 HOST_FILE_WAS="$(cat "${TEMP_RUNTIME}/mindstone/secrets/gateway-token" 2>/dev/null || true)"
 printf 'HOST-FILE-TOKEN-80\n' > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
-expect "$(post /admin/secrets/copiedfile80.key '{"value":"HOST-FILE-TOKEN-80"}')" 200 "storing a copy of the gateway token file's content"
-expect "$(post /admin/providers/openai-compatible '{"secret":"copiedfile80.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding what the gateway's token file holds"
+expect "$(post /admin/secrets/copiedfile80.secret '{"value":"HOST-FILE-TOKEN-80","owner":"provider:local-openai"}')" 200 "storing a copy of the gateway token file's content"
+expect "$(post /admin/providers/openai-compatible '{"secret":"copiedfile80.secret","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding what the gateway's token file holds"
 # The same for a variable whose value is what that file holds.
 printf '%s\n' "${MINDSTONE_OLLAMA_CLOUD_API_KEY}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
 expect "$(post /admin/providers/ollama-cloud '{"env":"MINDSTONE_OLLAMA_CLOUD_API_KEY","models":["m0"]}')" 422 "a variable holding what the gateway's token file holds"
@@ -748,20 +748,20 @@ mkdir -p "${SECRETS_DIR:-${TEMP_RUNTIME}/mindstone/secrets}"; printf 'CONNECTOR-
 expect "$(post /admin/providers/openai-compatible '{"secret":"example","baseUrl":"'"${LOCAL}"'"}')" 422 "a connector's token as a provider key"
 grep -q "admin-smoke\|CONNECTOR-TOKEN-X\|${COPIED_ADMIN_API_KEY}" "${FAKE_LOG}" 2>/dev/null && { echo "a gateway or connector credential reached the provider URL" >&2; exit 1; }
 # A stored secret: listed with it, written to models.json (0600) as a literal, never echoed.
-expect "$(post /admin/providers/openai-compatible '{"secret":"cloud.key","baseUrl":"'"${LOCAL}"'"}')" 200 "registering a local server with a stored key"
+expect "$(post /admin/providers/openai-compatible '{"secret":"local-openai.key","baseUrl":"'"${LOCAL}"'"}')" 200 "registering a local server with a stored key"
 grep -q 'CLOUD-KEY-5521' "${BODY}" && { echo "the provider key was echoed" >&2; exit 1; }
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["local-openai/fake-large","local-openai/fake-small"]))process.exit(1)' "${BODY}" || { echo "listed models should be deduplicated, with unsafe ids dropped: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"auth":"Bearer CLOUD-KEY-5521"' "${FAKE_LOG}" || { echo "the listing should use the stored key" >&2; exit 1; }
 node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).providers["local-openai"]; if(m.apiKey!=="CLOUD-KEY-5521"||m.models.length!==2)process.exit(1)' "${MODELS_JSON}" || { echo "models.json should hold the provider with its key and models" >&2; exit 1; }
 [[ "$(mode_of "${MODELS_JSON}")" == "600" ]] || { echo "models.json is not 0600" >&2; exit 1; }
 grep -q 'CLOUD-KEY-5521' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" && { echo "the provider key reached the audit log" >&2; exit 1; }
-grep -q '"action":"provider_registered".*"keySource":"secret:cloud.key"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the registration was not audited" >&2; exit 1; }
+grep -q '"action":"provider_registered".*"keySource":"secret:local-openai.key"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the registration was not audited" >&2; exit 1; }
 # A stored secret that looks like a Pi template stays a literal key: "$VAR" isn't expanded and "!cmd" doesn't run (#80 review).
 PWNED="${TEMP_RUNTIME}/pwned"
-expect "$(post /admin/secrets/tmpl.key '{"value":"${ADMIN_SMOKE_TOKEN}x$HOME"}')" 200 "storing a secret that looks like a template"
-expect "$(post /admin/providers/lmstudio '{"secret":"tmpl.key","models":["m1"]}')" 200 "registering a template-looking secret"
-expect "$(post /admin/secrets/cmd.key '{"value":"!touch '"${PWNED}"'; echo k"}')" 200 "storing a secret that looks like a command"
-expect "$(post /admin/providers/ollama '{"secret":"cmd.key","models":["m2"]}')" 200 "registering a command-looking secret"
+expect "$(post /admin/secrets/lmstudio.key '{"value":"${ADMIN_SMOKE_TOKEN}x$HOME"}')" 200 "storing a secret that looks like a template"
+expect "$(post /admin/providers/lmstudio '{"secret":"lmstudio.key","models":["m1"]}')" 200 "registering a template-looking secret"
+expect "$(post /admin/secrets/ollama.key '{"value":"!touch '"${PWNED}"'; echo k"}')" 200 "storing a secret that looks like a command"
+expect "$(post /admin/providers/ollama '{"secret":"ollama.key","models":["m2"]}')" 200 "registering a command-looking secret"
 PI_RESOLVE="${PROJECT_ROOT}/vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
 MODELS_JSON="${MODELS_JSON}" PWNED="${PWNED}" node --input-type=module -e '
 const { resolveConfigValue } = await import(process.argv[1]);
@@ -776,11 +776,11 @@ expect "$(post /admin/providers/openai-compatible '{"env":"MINDSTONE_LOCAL_LOCAL
 node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).providers["local-openai"]; process.exit(m.apiKey==="$MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"?0:1)' "${MODELS_JSON}" || { echo "an env key should be stored as a reference" >&2; exit 1; }
 grep -q 'ENV-KEY-VALUE-3309' "${MODELS_JSON}" && { echo "an env key's value was written to models.json" >&2; exit 1; }
 # Failed listings: generic errors (nothing from the server's body, never the key), audited, and a size cap.
-expect "$(post /admin/providers/openai-compatible '{"secret":"cloud.key","baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/text"}')" 422 "a listing that isn't JSON"
+expect "$(post /admin/providers/openai-compatible '{"secret":"local-openai.key","baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/text"}')" 422 "a listing that isn't JSON"
 grep -q 'INTERNAL-SECRET\|CLOUD-KEY-5521' "${BODY}" && { echo "a failed listing echoed the server's body or the key" >&2; exit 1; }
 grep -q 'register without listing' "${BODY}" || { echo "the 422 should say how to register without listing" >&2; exit 1; }
 grep -q '"reason":"probe_failed"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "a failed listing was not audited" >&2; exit 1; }
-expect "$(post /admin/providers/openai-compatible '{"secret":"cloud.key","baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/huge"}')" 422 "a listing over the size cap"
+expect "$(post /admin/providers/openai-compatible '{"secret":"local-openai.key","baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/huge"}')" 422 "a listing over the size cap"
 grep -q 'too large' "${BODY}" || { echo "an oversized listing should be refused as too large: $(head -c 300 "${BODY}")" >&2; exit 1; }
 expect "$(post /admin/providers/ollama '{"baseUrl":"http://127.0.0.1:9/v1"}')" 422 "an unreachable local server"
 # A single-label host, such as the Docker stack's "ollama" service (#171), is local:
@@ -1383,16 +1383,18 @@ get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
 del() { curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}$1"; }
 auth_field() { node -e 'let a={};try{a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))}catch{};const e=a[process.argv[2]];console.log(e?JSON.stringify(e):"none")' "${AUTHJSON}" "$1"; }
 printf '{"advancedSettings":false}\n' > "${PERMS}"
-expect "$(post /admin/secrets/anth.key '{"value":"sk-ant-SENTINEL-98"}')" 200 "storing an Anthropic key as a secret"
+expect "$(post /admin/secrets/provider-anthropic.key '{"value":"sk-ant-SENTINEL-98"}')" 200 "storing an Anthropic key as a secret"
+# The same key under each other provider's own name: a stored secret is used only by its owner.
+for owner in xai mistral deepseek; do expect "$(post "/admin/secrets/provider-${owner}.key" '{"value":"sk-ant-SENTINEL-98"}')" 200 "storing the key as ${owner}'s"; done
 expect "$(get /admin/auth)" 200 "listing hosted providers"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const a=b.providers.find(p=>p.providerId==="anthropic"); if(!a||a.env!=="ANTHROPIC_API_KEY"||a.auth!==null){console.error("anthropic should be listed unset: "+JSON.stringify(a));process.exit(1)}' "${BODY}" || exit 1
-expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 403 "setting a provider key without the permission"
+expect "$(post /admin/auth/anthropic '{"secret":"provider-anthropic.key"}')" 403 "setting a provider key without the permission"
 [[ "$(auth_field anthropic)" == none ]] || { echo "a refused key reached auth.json" >&2; exit 1; }
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings for provider keys"
 # What's refused: an unknown provider, a key in the body, a bad or missing secret, gateway credentials, connector tokens.
-expect "$(post /admin/auth/nope '{"secret":"anth.key"}')" 404 "an unknown provider"
+expect "$(post /admin/auth/nope '{"secret":"provider-anthropic.key"}')" 404 "an unknown provider"
 expect "$(post /admin/auth/anthropic '{"apiKey":"sk-PLAIN-98"}')" 400 "a key in the body"
-expect "$(post /admin/auth/anthropic '{"secret":"anth.key","apiKey":"sk-PLAIN-98"}')" 400 "a key alongside the secret"
+expect "$(post /admin/auth/anthropic '{"secret":"provider-anthropic.key","apiKey":"sk-PLAIN-98"}')" 400 "a key alongside the secret"
 # A regular file outside secrets/, so only the name check can refuse it.
 printf 'TRAVERSAL-VALUE-98\n' > "${TEMP_RUNTIME}/mindstone/trav98"
 expect "$(post /admin/auth/anthropic '{"secret":"../trav98"}')" 400 "a traversal secret name"
@@ -1400,10 +1402,10 @@ expect "$(post /admin/auth/anthropic '{"secret":"missing.key"}')" 400 "a secret 
 [[ -e "${TEMP_RUNTIME}/mindstone/secrets/gateway-token" ]] || printf 'GW-TOKEN-SENTINEL-98\n' > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
 expect "$(post /admin/auth/anthropic '{"secret":"gateway-token"}')" 422 "the gateway token file as a provider key"
 # A copy of what the gateway's token file holds, under another name: refused by value, whichever credential is in use.
-expect "$(post /admin/secrets/copiedfile98.key "{\"value\":\"$(tr -d '\n' < "${TEMP_RUNTIME}/mindstone/secrets/gateway-token")\"}")" 200 "storing a copy of the gateway token file's content"
-expect "$(post /admin/auth/anthropic '{"secret":"copiedfile98.key"}')" 422 "a secret holding what the gateway's token file holds"
-expect "$(post /admin/secrets/copied98.key '{"value":"'"${ADMIN_SMOKE_TOKEN}"'"}')" 200 "storing a copy of the service token"
-expect "$(post /admin/auth/anthropic '{"secret":"copied98.key"}')" 422 "a secret holding the service token"
+expect "$(post /admin/secrets/copiedfile98.secret "$(node -e 'process.stdout.write(JSON.stringify({ value: require("fs").readFileSync(process.argv[1], "utf8").replace(/\n/g, ""), owner: "provider:anthropic" }))' "${TEMP_RUNTIME}/mindstone/secrets/gateway-token")")" 200 "storing a copy of the gateway token file's content"
+expect "$(post /admin/auth/anthropic '{"secret":"copiedfile98.secret"}')" 422 "a secret holding what the gateway's token file holds"
+expect "$(post /admin/secrets/copied98.secret '{"value":"'"${ADMIN_SMOKE_TOKEN}"'","owner":"provider:anthropic"}')" 200 "storing a copy of the service token"
+expect "$(post /admin/auth/anthropic '{"secret":"copied98.secret"}')" 422 "a secret holding the service token"
 printf 'CONNECTOR-TOKEN-98\n' > "${TEMP_RUNTIME}/mindstone/secrets/example"
 expect "$(post /admin/auth/anthropic '{"secret":"example"}')" 422 "a connector's token as a provider key"
 if grep -q 'CONNECTOR-TOKEN-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
@@ -1412,44 +1414,45 @@ chmod 000 "${TEMP_RUNTIME}/mindstone/secrets/example"
 expect "$(post /admin/auth/anthropic '{"secret":"example"}')" 422 "a connector's token file that can't be read"
 chmod 600 "${TEMP_RUNTIME}/mindstone/secrets/example"
 # A copy of the connector's token under another name is still refused (by value).
-expect "$(post /admin/secrets/copiedconn98.key '{"value":"CONNECTOR-TOKEN-98"}')" 200 "storing a copy of a connector token"
-expect "$(post /admin/auth/anthropic '{"secret":"copiedconn98.key"}')" 422 "a secret holding a connector's token"
+expect "$(post /admin/secrets/copiedconn98.secret '{"value":"CONNECTOR-TOKEN-98","owner":"provider:anthropic"}')" 200 "storing a copy of a connector token"
+expect "$(post /admin/auth/anthropic '{"secret":"copiedconn98.secret"}')" 422 "a secret holding a connector's token"
 if grep -q 'CONNECTOR-TOKEN-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
 # An Anthropic sign-in (OAuth) token is not an API key; another provider's key that merely looks like one is its own business.
-expect "$(post /admin/secrets/oat98.key '{"value":"sk-ant-oat01-NOT-AN-API-KEY-98"}')" 200 "storing an Anthropic sign-in token"
-expect "$(post /admin/auth/anthropic '{"secret":"oat98.key"}')" 422 "an Anthropic sign-in token as an API key"
+expect "$(post /admin/secrets/oat98.secret '{"value":"sk-ant-oat01-NOT-AN-API-KEY-98","owner":"provider:anthropic"}')" 200 "storing an Anthropic sign-in token"
+expect "$(post /admin/secrets/oat98-openrouter.secret '{"value":"sk-ant-oat01-NOT-AN-API-KEY-98","owner":"provider:openrouter"}')" 200 "storing an Anthropic sign-in token"
+expect "$(post /admin/auth/anthropic '{"secret":"oat98.secret"}')" 422 "an Anthropic sign-in token as an API key"
 grep -q 'sign-in' "${BODY}" || { echo "the refusal does not say it is a sign-in token: $(cat "${BODY}")" >&2; exit 1; }
 if grep -q 'NOT-AN-API-KEY-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
 [[ "$(auth_field anthropic)" == none ]] || { echo "a refused sign-in token reached auth.json" >&2; exit 1; }
-expect "$(post /admin/auth/openrouter '{"secret":"oat98.key"}')" 422 "an Anthropic sign-in token as another provider's key"
+expect "$(post /admin/auth/openrouter '{"secret":"oat98-openrouter.secret"}')" 422 "an Anthropic sign-in token as another provider's key"
 [[ "$(auth_field openrouter)" == none ]] || { echo "a refused sign-in token reached auth.json" >&2; exit 1; }
 # auth.json that is a symlink is refused and left as it is.
 [[ -e "${AUTHJSON}" ]] && mv "${AUTHJSON}" "${AUTHJSON}.aside"
 ln -s "${TEMP_RUNTIME}/elsewhere-auth.json" "${AUTHJSON}"
-expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 409 "auth.json that is a symlink"
+expect "$(post /admin/auth/anthropic '{"secret":"provider-anthropic.key"}')" 409 "auth.json that is a symlink"
 [[ -L "${AUTHJSON}" && ! -e "${TEMP_RUNTIME}/elsewhere-auth.json" ]] || { echo "a symlinked auth.json was written through or replaced" >&2; exit 1; }
 rm "${AUTHJSON}"
 [[ -e "${AUTHJSON}.aside" ]] && mv "${AUTHJSON}.aside" "${AUTHJSON}"
 [[ "$(auth_field anthropic)" == none ]] || { echo "a refused key reached auth.json" >&2; exit 1; }
 grep -q 'sk-PLAIN-98\|GW-TOKEN-SENTINEL-98\|CONNECTOR-TOKEN-98\|admin-smoke' "${AUTHJSON}" 2>/dev/null && { echo "a refused value reached auth.json" >&2; exit 1; }
 # Stored: escaped, 0600, never echoed, listed, audited.
-expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 200 "setting Anthropic's key from a stored secret"
+expect "$(post /admin/auth/anthropic '{"secret":"provider-anthropic.key"}')" 200 "setting Anthropic's key from a stored secret"
 grep -q 'SENTINEL-98' "${BODY}" && { echo "the key was echoed" >&2; exit 1; }
 [[ "$(mode_of "${AUTHJSON}")" == 600 ]] || { echo "auth.json is not 0600" >&2; exit 1; }
 [[ "$(auth_field anthropic)" == '{"type":"api_key","key":"sk-ant-SENTINEL-98"}' ]] || { echo "unexpected auth.json entry: $(auth_field anthropic)" >&2; exit 1; }
 expect "$(get /admin/auth)" 200 "listing after setting a key"
 grep -q 'SENTINEL-98' "${BODY}" && { echo "the list showed a key" >&2; exit 1; }
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.providers.find(p=>p.providerId==="anthropic").auth==="stored key"?0:1)' "${BODY}" || { echo "anthropic should show a stored key: $(cat "${BODY}")" >&2; exit 1; }
-grep -q '"userId":"smoke-admin","action":"provider_key_stored","provider":"anthropic","keySource":"secret:anth.key"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the key was not audited" >&2; exit 1; }
+grep -q '"userId":"smoke-admin","action":"provider_key_stored","provider":"anthropic","keySource":"secret:provider-anthropic.key"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the key was not audited" >&2; exit 1; }
 # Keys that look like templates stay literal through Pi's own resolver, and no command runs.
 PWNED98="${TEMP_RUNTIME}/pwned98"
-expect "$(post /admin/secrets/tmpl98.key '{"value":"${ADMIN_SMOKE_TOKEN}x$HOME"}')" 200 "storing a template-looking key"
+expect "$(post /admin/secrets/provider-openai.key '{"value":"${ADMIN_SMOKE_TOKEN}x$HOME"}')" 200 "storing a template-looking key"
 # A looser existing auth.json is narrowed by the write.
 chmod 644 "${AUTHJSON}"
-expect "$(post /admin/auth/openai '{"secret":"tmpl98.key"}')" 200 "setting a template-looking key"
+expect "$(post /admin/auth/openai '{"secret":"provider-openai.key"}')" 200 "setting a template-looking key"
 [[ "$(mode_of "${AUTHJSON}")" == 600 ]] || { echo "a looser auth.json was not narrowed" >&2; exit 1; }
-expect "$(post /admin/secrets/cmd98.key '{"value":"!touch '"${PWNED98}"'; echo k"}')" 200 "storing a command-looking key"
-expect "$(post /admin/auth/groq '{"secret":"cmd98.key"}')" 200 "setting a command-looking key"
+expect "$(post /admin/secrets/provider-groq.key '{"value":"!touch '"${PWNED98}"'; echo k"}')" 200 "storing a command-looking key"
+expect "$(post /admin/auth/groq '{"secret":"provider-groq.key"}')" 200 "setting a command-looking key"
 AUTHJSON="${AUTHJSON}" PWNED98="${PWNED98}" node --input-type=module -e '
 const { resolveConfigValue } = await import(process.argv[1]);
 const a = JSON.parse((await import("node:fs")).readFileSync(process.env.AUTHJSON, "utf8"));
@@ -1458,7 +1461,7 @@ if (resolveConfigValue(a.groq.key) !== `!touch ${process.env.PWNED98}; echo k`) 
 if ((await import("node:fs")).existsSync(process.env.PWNED98)) { console.error("a stored key ran as a command"); process.exit(1); }' "${PROJECT_ROOT}/vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js" || exit 1
 # An OAuth login stays on the host: not replaced, not removed.
 node -e 'const f=process.argv[1]; const fs=require("fs"); const a=JSON.parse(fs.readFileSync(f,"utf8")); a.xai={type:"oauth",access:"OAUTH-SENTINEL-98",refresh:"r",expires:Date.now()+3600000}; fs.writeFileSync(f, JSON.stringify(a,null,2))' "${AUTHJSON}"
-expect "$(post /admin/auth/xai '{"secret":"anth.key"}')" 409 "replacing an OAuth login"
+expect "$(post /admin/auth/xai '{"secret":"provider-xai.key"}')" 409 "replacing an OAuth login"
 expect "$(del /admin/auth/xai)" 409 "removing an OAuth login"
 [[ "$(auth_field xai)" == *OAUTH-SENTINEL-98* ]] || { echo "an OAuth login was changed" >&2; exit 1; }
 expect "$(get /admin/auth)" 200 "listing with an OAuth login"
@@ -1487,7 +1490,7 @@ await backend.withLockAsync(async (content) => {
 holder_pid=$!
 for _ in $(seq 1 50); do [[ -e "${AUTHJSON}.held" ]] && break; sleep 0.1; done
 [[ -e "${AUTHJSON}.held" ]] || { echo "control: the lock holder never took the lock" >&2; exit 1; }
-expect "$(post /admin/auth/mistral '{"secret":"anth.key"}')" 200 "setting a key while a refresh holds the lock"
+expect "$(post /admin/auth/mistral '{"secret":"provider-mistral.key"}')" 200 "setting a key while a refresh holds the lock"
 wait "${holder_pid}"
 rm -f "${AUTHJSON}.held"
 [[ "$(auth_field mistral)" != none ]] || { echo "a key set during a refresh was lost when the refresh wrote back" >&2; exit 1; }
@@ -1506,7 +1509,7 @@ holder_pid=$!
 for _ in $(seq 1 50); do [[ -e "${AUTHJSON}.held" ]] && break; sleep 0.1; done
 [[ -e "${AUTHJSON}.held" ]] || { echo "control: the lock holder never took the lock" >&2; exit 1; }
 WAIT_STARTED=$(date +%s)
-expect "$(post /admin/auth/deepseek '{"secret":"anth.key"}')" 409 "setting a key while the lock is held too long"
+expect "$(post /admin/auth/deepseek '{"secret":"provider-deepseek.key"}')" 409 "setting a key while the lock is held too long"
 grep -q 'in use' "${BODY}" || { echo "the refusal does not say the file is in use: $(cat "${BODY}")" >&2; exit 1; }
 expect "$(post /admin/secrets/afterwait98.key '{"value":"x-98"}')" 200 "another admin write after the bounded wait"
 WAITED=$(( $(date +%s) - WAIT_STARTED ))
