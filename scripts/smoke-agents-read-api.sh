@@ -10,8 +10,8 @@
 #       there; its persona follows the alias; the agent connectors answer as can't be removed
 #   R4  talking to other agents: the switch and each pair, read with the turn's own rule (one-way named with its
 #       setting), with delegation off install-wide reported in options and the per-agent view kept
-#   R5  "options" is a route, never an agent: only GET answers it; other methods are 405 without the options; no route
-#       names one agent yet; the config refuses a new agent (or default agent) called "options"
+#   R5  "options" is a route, never an agent: only GET answers it; other methods are 405 without the options; no read
+#       route names one agent; the config refuses a new agent (or default agent) called "options"
 #   R6  Users' agents (ua- ids) are never listed or resolved on the admin routes, an Admin's own included
 #   R7  the admin gate: no admin credential is 401, a non-admin role 403
 #   R8  each agent's etag is strong, stable, and changes only with that agent (its entry, its title, what it shows)
@@ -226,8 +226,9 @@ const scholar = o.personas.find((p) => p.id === "scholar");
 if (!scholar || scholar.name !== "Scholar" || scholar.skills.join() !== "note-taking,citations") problems.push("the scholar persona or its skills are missing");
 if (JSON.stringify(o.agents) !== JSON.stringify([{ id: "default", name: "Sage" }, { id: "research_bot", name: "Researcher" }, { id: "handmade", name: "MindStone (handmade)" }])) problems.push("options.agents is wrong");
 if (JSON.stringify(o.limits) !== JSON.stringify({ max: null, remaining: null }) || o.canCreate !== true || "reason" in o || "code" in o) problems.push("limits or canCreate is wrong");
-if (o.nameRule !== "1 to 60 characters of plain text on one line" || o.modelNote !== "This choice is permanent for this agent.") problems.push("nameRule or modelNote is not the User routes text");
-if (!/"options"/.test(o.idRule) || !/"ua-"/.test(o.idRule)) problems.push("idRule does not name the reserved ids");
+if (o.nameRule !== "1 to 60 characters of plain text on one line") problems.push("nameRule is not the User routes text");
+if (o.modelNote !== "This agent\u0027s model was chosen when it was created and stays fixed, so its memory window and behavior stay consistent. As an Admin, you can change it with Change model.") problems.push("modelNote is not the Admin text");
+if (!/"options"/.test(o.idRule) || !/"new"/.test(o.idRule) || !/"ua-"/.test(o.idRule)) problems.push("idRule does not name the reserved ids");
 if (JSON.stringify(o.delegationAvailable) !== JSON.stringify({ ok: true })) problems.push("delegationAvailable is wrong");
 const keys = Object.keys(o).sort().join();
 if (keys !== "agents,canCreate,defaultModelForNew,delegationAvailable,idRule,limits,modelNote,models,nameRule,ok,personas") problems.push(`options has the fields ${keys}`);
@@ -345,12 +346,13 @@ for method in PATCH DELETE POST PUT; do
   [[ "${status}" == 405 ]] || fail R5 "${method} /admin/agents/options answered ${status}, not 405"
   js 'b.ok === false && b.code === "method_not_allowed" && !("models" in b) && !("agents" in b)' || fail R5 "${method} /admin/agents/options answered with something other than the refusal"
 done
-for method in POST PATCH DELETE; do
+# POST /admin/agents and PATCH or DELETE /admin/agents/<id> are the write routes (smoke-agents-write-api.sh).
+for method in PUT DELETE; do
   [[ "$(call "${method}" /admin/agents '{"name":"x"}')" == 405 ]] || fail R5 "${method} /admin/agents is not 405"
   js 'b.code === "method_not_allowed" && !("agents" in b)' || fail R5 "${method} /admin/agents is not the refusal"
 done
-for method in GET PATCH DELETE; do
-  [[ "$(call "${method}" /admin/agents/research_bot '{"name":"x"}')" == 404 ]] || fail R5 "${method} /admin/agents/research_bot is not 404 (no route names one agent yet)"
+for method in GET PUT; do
+  [[ "$(call "${method}" /admin/agents/research_bot '{"name":"x"}')" == 404 ]] || fail R5 "${method} /admin/agents/research_bot is not 404 (no read route names one agent)"
 done
 options R5
 js 'Array.isArray(b.models) && b.models.length === 3' || fail R5 "GET /admin/agents/options is not the options"
@@ -545,10 +547,15 @@ for mark in ua-adm1abc ua-usr2abc AdminOwnMark UserTwoMark ua-legacy1 UA-Upper2 
   grep -qi -- "${mark}" "${TEMP_RUNTIME}/r6-options.json" && fail R6 "/admin/agents/options mentions ${mark}"
 done
 for id in ua-adm1abc ua-usr2abc ua-legacy1; do
-  for method in GET PATCH DELETE; do
+  status="$(call GET "/admin/agents/${id}")"
+  [[ "${status}" == 404 ]] || fail R6 "GET /admin/agents/${id} answered ${status}, not 404"
+  js 'b.ok === false && Object.keys(b).sort().join() === "error,ok"' || fail R6 "GET /admin/agents/${id} is not the plain unknown-endpoint refusal"
+  # The write routes (#674) don't resolve a User agent either: the same not_found as an id that isn't there.
+  for method in PATCH DELETE; do
     status="$(call "${method}" "/admin/agents/${id}" '{"name":"x"}')"
     [[ "${status}" == 404 ]] || fail R6 "${method} /admin/agents/${id} answered ${status}, not 404"
-    js 'b.ok === false && Object.keys(b).sort().join() === "error,ok"' || fail R6 "${method} /admin/agents/${id} is not the plain unknown-endpoint refusal"
+    js 'b.ok === false && b.code === "not_found" && Object.keys(b).sort().join() === "code,error,ok"' || fail R6 "${method} /admin/agents/${id} is not the not_found refusal"
+    grep -qi -- "${id}" "${BODY}" && fail R6 "${method} /admin/agents/${id} names the id in its refusal"
   done
 done
 edit "${BASE_EDIT}"

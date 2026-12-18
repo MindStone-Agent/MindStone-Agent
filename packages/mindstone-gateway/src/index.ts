@@ -37,6 +37,7 @@ import {
   effectivePermissions,
   ifMatchSatisfied,
   isAdvancedChange,
+  rawModelErrors,
   jsonDepth,
   MAX_PATCH_DEPTH,
   maskConfig,
@@ -104,7 +105,8 @@ import {
   userAgentSessionKey,
   type TurnCaller,
 } from "./user-agents.js";
-import { handleAdminAgentsRequest, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
+import { handleAdminAgentsRequest, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
+import { handleAdminAgentsWrite, type AdminAgentsWriteDeps } from "./agents-write.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -384,6 +386,7 @@ import {
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
   buildIdentityFormationPrompt,
+  formingIdentityName,
   isPendingMindStoneIdentity,
   writeOnboardingIdentityScaffold,
   getBuiltInMindStoneProfile,
@@ -3246,7 +3249,10 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
     // Missing or unreadable: treated as pending.
   }
   if (identity?.trim() && !isPendingMindStoneIdentity(identity)) return undefined;
-  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey, { paths }), config });
+  // An agent given a name on the Agents page (#534) forms around that name and its purpose.
+  const givenName = identity ? formingIdentityName(identity) : undefined;
+  const purpose = givenName ? readAgentDescription(config.agents[agentId]?.description).description : undefined;
+  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey, { paths }), config, ...(givenName ? { givenName, purpose } : {}) });
 }
 
 /**
@@ -5398,6 +5404,33 @@ function adminAgentsDeps(): AdminAgentsDeps {
     // Best effort, as a removal is: a turn of this agent, or a delegated child of it, running now.
     running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
     configUnreadableText: CONFIG_UNREADABLE,
+    // The write routes (#674), with the admin API's lock, config writer, permission and audit, for this request's user.
+    write: (req, res, url, context) => handleAdminAgentsWrite(req, res, url, context, adminAgentsWriteDeps(req, context)),
+  };
+}
+
+function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext): AdminAgentsWriteDeps {
+  const userId = forwardedUser(req).userId;
+  return {
+    sendJson,
+    modelListing: (config, agentDir) => adminModelListing(config, agentDir),
+    running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
+    configUnreadableText: CONFIG_UNREADABLE,
+    readBody: readAdminBody,
+    writeLock: withAdminWriteLock,
+    readConfig: () => {
+      const loaded = readGatewayConfigFile(context.configPath);
+      return { config: loaded.config, ...(loaded.error ? { error: loaded.error } : {}) };
+    },
+    writeConfig: (next) => {
+      // Through a symlinked config to its target, as every admin write (#75 review).
+      const target = realConfigPath(context.configPath);
+      writeFileAtomic(target, `${JSON.stringify(next, null, 2)}\n`, fileMode(target, 0o600));
+    },
+    advancedSettings: () => readAdminPermissions(context.paths.dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),
+    personaProblem: agentPersonaProblem,
+    formationMarkerPath: identityFormationMarker,
   };
 }
 
@@ -8301,18 +8334,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         // An agent's own persona (#534) must be one on the gateway that loads; one already in the file
         // never blocks an unrelated change.
-        const personasDir = personasDirFromConfig(current);
-        const personaErrors = agentPersonaErrors(current.agents, merged, (personaId) => {
-          const loaded = loadMindStonePersona(personasDir, personaId);
-          // The folder's own name, letter case included, so macOS and Linux read the same persona.
-          const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
-          if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
-          if (loaded.ok) return undefined;
-          // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
-          return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
-            ? "it doesn't load (the Personas page shows why)"
-            : "there is no persona with that id";
-        });
+        const personaErrors = agentPersonaErrors(current.agents, merged, agentPersonaProblem(current as MindStoneConfig));
         if (personaErrors.length > 0) {
           refuse(422, { error: personaErrors[0]!.error, errors: personaErrors }, { section, reason: "invalid", paths: personaErrors.map((entry) => entry.path) });
           return;
@@ -8327,6 +8349,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
+      }
+      // An agent runs only on a model from the Admin's list (#534): a model change here is checked as on the Agents
+      // page, with or without the advanced-settings permission. A model already stored isn't checked again.
+      if (section === "agents" || section === "routing") {
+        const modelErrors = rawModelErrors(current as MindStoneConfig, next);
+        if (modelErrors.length > 0) {
+          refuse(422, { error: modelErrors[0]!.error, code: "model_not_allowed", errors: modelErrors }, { section, reason: "model_not_allowed", paths: modelErrors.map((entry) => entry.path) });
+          return;
+        }
       }
       // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
       // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
@@ -8661,6 +8692,25 @@ function hostOnlyConfigChange(path: string, current: unknown, next: unknown): bo
   if (!isSetting(leaf) || !PATH_SETTING_NAME.test(segments[leaf]!)) return false;
   const location = (value: unknown) => value !== undefined && typeof value !== "boolean" && typeof value !== "number";
   return location(configValueAt(current, path)) || location(configValueAt(next, path));
+}
+
+/**
+ * Why an agent's own persona (#534) can't be used, or undefined when it can: one on the gateway that loads, named
+ * exactly as its folder is. Shared by the raw agents save and the Agents page.
+ */
+function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: string) => string | undefined {
+  const personasDir = personasDirFromConfig(config);
+  return (personaId) => {
+    const loaded = loadMindStonePersona(personasDir, personaId);
+    // The folder's own name, letter case included, so macOS and Linux read the same persona.
+    const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
+    if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
+    if (loaded.ok) return undefined;
+    // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
+    return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
+      ? "it doesn't load (the Personas page shows why)"
+      : "there is no persona with that id";
+  };
 }
 
 /** Admin writes run one at a time, so each reads the config and permission it writes against. */

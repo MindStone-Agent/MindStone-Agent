@@ -703,6 +703,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+    // The Agents page writes this list the first time an agent is made "Admins only" (#534), so an agent added by hand
+    // after that is hidden from regular users until it is listed: name each one, so the Admin can tell.
+    const adminsOnly = Object.keys(config?.agents ?? {}).filter((id) => id !== "default" && !nonOwnerAgents.includes(id));
+    if (adminsOnly.length > 0) {
+      check(checks, "info", "routing.nonOwnerAgents.adminsOnly", "Agents only admins can address", `${adminsOnly.join(", ")}; add an id to routing.nonOwnerAgents (Everyone on the Agents page) to open it to regular users`);
+    }
   }
 
   // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list

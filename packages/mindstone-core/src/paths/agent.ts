@@ -364,11 +364,12 @@ function hasReservedPrefix(id: string): boolean {
 }
 
 /**
- * Agent ids the agents API (#534) uses as words in its routes, so no agent can take one: `/admin/agents/options` is the
- * options route, and an agent named "options" could never be read, changed or removed there. Compared in any case.
+ * Agent ids the Agents page (#534) uses as words in its routes, so no agent can take one: `/admin/agents/options` is the
+ * options route, and an agent named "options" could never be read, changed or removed there; `new` names the
+ * Console's New agent page beside the agents' own pages, so an agent named "new" could never be opened there. Compared in any case.
  */
-export const RESERVED_AGENT_ROUTE_IDS: readonly string[] = ["options"];
-const RESERVED_ROUTE_ID_RULE = `can't be ${RESERVED_AGENT_ROUTE_IDS.map((id) => `"${id}"`).join(" or ")} (in any case), which the agents API uses as a route`;
+export const RESERVED_AGENT_ROUTE_IDS: readonly string[] = ["options", "new"];
+const RESERVED_ROUTE_ID_RULE = `can't be ${RESERVED_AGENT_ROUTE_IDS.map((id) => `"${id}"`).join(" or ")} (in any case), which the Agents page uses as a route`;
 
 function isReservedRouteId(id: string): boolean {
   return RESERVED_AGENT_ROUTE_IDS.includes(id.toLowerCase());
@@ -398,7 +399,7 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
     if (Object.keys(agents).some((key) => hasReservedPrefix(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
     }
-    // A word the agents API uses as a route (#534), the same way: only a key the write adds counts.
+    // A word the Agents page uses as a route (#534), the same way: only a key the write adds counts.
     if (Object.keys(agents).some((key) => isReservedRouteId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_ROUTE_ID_RULE}`);
     }
