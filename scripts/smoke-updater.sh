@@ -212,9 +212,6 @@ grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-be
 [[ "$(cat "${BK}/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || { echo "the backup should hold the Console's database dump" >&2; exit 1; }
 [[ "$(stat -f '%Lp' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -c '%a' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
 want "${S}/status.json" fromVersion 0.2.0-beta "the version updated from (#453)"
-# macOS (this machine, or the stub's default): the heartbeat carries no linger field.
-node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
-  || { echo "a heartbeat off Linux should have no linger field" >&2; exit 1; }
 
 # --- 5. Within the cooldown: refused.
 rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:05:00Z"}'
@@ -271,10 +268,19 @@ kept="$(find "${DIR}/backups" -mindepth 2 -maxdepth 2 -type d -name files | wc -
 [[ ! -e "${DIR}/backups/20200101T000001Z" && ! -e "${DIR}/backups/20200101T000002Z" && -e "${DIR}/backups/20200101T000006Z" ]] || { echo "the oldest backups should go first: $(ls "${DIR}/backups")" >&2; exit 1; }
 [[ ! -e "${DIR}/backups/20200101T000000Z-logonly" && -e "${DIR}/backups/29990101T000000Z-recentlog" ]] || { echo "only a log folder older than 7 days should go: $(ls "${DIR}/backups")" >&2; exit 1; }
 
-# --- 6e. On Linux the heartbeat says whether this user lingers (#453), as a boolean.
-printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n' > "${T}/bin/uname"
+# --- 6e. On Linux the heartbeat says whether this user lingers (#453), as a boolean; anywhere else it has no
+# linger field. The system name is faked both ways, so each case runs on whichever machine runs this smoke (#661).
+printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo "${FAKE_UNAME_S:-Linux}"; else exec /usr/bin/uname "$@"; fi\n' > "${T}/bin/uname"
 printf '#!/usr/bin/env bash\necho "${FAKE_LINGER:-no}"\n' > "${T}/bin/loginctl"
 chmod +x "${T}/bin/uname" "${T}/bin/loginctl"
+# Off Linux (macOS): no linger field, even where loginctl would say yes. The heartbeat is removed first, so the
+# check reads this run's heartbeat and can't pass on a file that was never written.
+rm -f "${S}/updater.json"
+fresh; FAKE_UNAME_S=Darwin FAKE_LINGER=yes run
+[[ -f "${S}/updater.json" ]] || { echo "the run off Linux wrote no heartbeat" >&2; exit 1; }
+want "${S}/updater.json" updaterVersion "$(sed -n 's/^UPDATER_VERSION=\([0-9]*\).*/\1/p' "${UPDATER}")" "the heartbeat off Linux"
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
+  || { echo "a heartbeat off Linux should have no linger field: $(cat "${S}/updater.json")" >&2; exit 1; }
 fresh; run
 node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (h.linger !== false) process.exit(1)' "${S}/updater.json" || { echo "Linux without lingering: linger should be false: $(cat "${S}/updater.json")" >&2; exit 1; }
 FAKE_LINGER=yes bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1
