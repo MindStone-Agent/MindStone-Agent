@@ -44,8 +44,37 @@ export const CONSOLE_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
 /** The longest display name, in characters. */
 export const CONSOLE_MODEL_NAME_MAX = 100;
 
-// Control and bidi characters, which a display name never holds (the set MODEL_ID_PATTERN refuses, spaces aside).
-const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/;
+/**
+ * The code points an added model's id or display name never holds, as inclusive ranges:
+ * C0 and C1 controls (U+0000-U+001F, U+007F-U+009F, which include NEL, U+0085); the Arabic
+ * letter mark (U+061C); zero-width characters and the left-to-right and right-to-left marks
+ * (U+200B-U+200F); the line and paragraph separators (U+2028, U+2029); the bidi embeddings and
+ * overrides (U+202A-U+202E); the word joiner and invisible operators (U+2060-U+2064); the bidi
+ * isolates (U+2066-U+2069); and the zero-width no-break space (U+FEFF). MODEL_ID_PATTERN
+ * refuses most of these for an id but not all (U+061C, U+2060-U+2064), so ids are checked
+ * against this set too.
+ */
+export const CONSOLE_MODEL_REFUSED_CODE_POINTS: ReadonlyArray<readonly [number, number]> = Object.freeze([
+  [0x0000, 0x001f],
+  [0x007f, 0x009f],
+  [0x061c, 0x061c],
+  [0x200b, 0x200f],
+  [0x2028, 0x2029],
+  [0x202a, 0x202e],
+  [0x2060, 0x2064],
+  [0x2066, 0x2069],
+  [0xfeff, 0xfeff],
+] as const);
+
+/** Whether `text` holds a control, bidi or invisible character (CONSOLE_MODEL_REFUSED_CODE_POINTS). */
+export function holdsRefusedCharacter(text: string): boolean {
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    if (CONSOLE_MODEL_REFUSED_CODE_POINTS.some(([low, high]) => code >= low && code <= high)) return true;
+  }
+  return false;
+}
+
 // A field name that is safe to repeat in a refusal; any other is "an unknown field".
 const NAMEABLE_FIELD = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 
@@ -61,9 +90,9 @@ export function plainValueProblem(field: string, value: string): string | undefi
 
 /**
  * Checks an add-by-id body under R1 to R3 and the field table: `id` matches
- * MODEL_ID_PATTERN; `name` is 1 to 100 characters with no control or bidi
- * characters; `contextWindow` is a whole number from 1,000 to 10,000,000;
- * `readsImages` is true or false. Returns a new object with only those fields.
+ * MODEL_ID_PATTERN and holds no control, bidi or invisible character; `name` is 1 to
+ * 100 characters with none either; `contextWindow` is a whole number from 1,000 to
+ * 10,000,000; `readsImages` is true or false. Returns a new object with only those fields.
  */
 export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "the body must be a JSON object" };
@@ -78,6 +107,7 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
   const id = record.id;
   if (typeof id !== "string") return { ok: false, field: "id", error: "id must be a string" };
   if (!MODEL_ID_PATTERN.test(id)) return { ok: false, field: "id", error: "id must be 1 to 200 characters with no spaces, control or bidi characters" };
+  if (holdsRefusedCharacter(id)) return { ok: false, field: "id", error: "id can't hold control, bidi or invisible characters" };
   const idProblem = plainValueProblem("id", id);
   if (idProblem) return { ok: false, field: "id", error: idProblem };
   const values: ConsoleModelValues = { id };
@@ -87,7 +117,7 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
     if (typeof name !== "string") return { ok: false, field: "name", error: "name must be a string" };
     const length = [...name].length;
     if (length < 1 || length > CONSOLE_MODEL_NAME_MAX || name.trim() === "") return { ok: false, field: "name", error: `name must be 1 to ${CONSOLE_MODEL_NAME_MAX} characters` };
-    if (CONTROL_OR_BIDI.test(name)) return { ok: false, field: "name", error: "name can't hold control or bidi characters" };
+    if (holdsRefusedCharacter(name)) return { ok: false, field: "name", error: "name can't hold control, bidi or invisible characters" };
     const nameProblem = plainValueProblem("name", name);
     if (nameProblem) return { ok: false, field: "name", error: nameProblem };
     values.name = name;

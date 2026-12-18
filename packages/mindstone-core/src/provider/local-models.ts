@@ -451,14 +451,16 @@ export function restoreIsolatedModelsFile(agentDir: string, content: Buffer): { 
   return underModelsFileLock(
     agentDir,
     (path) => ({ path, restored: false, error: MODELS_JSON_BUSY }),
-    () => {
-      const path = isolatedModelsPath(agentDir);
-      const linkRefusal = modelsJsonLinkRefusal(path);
-      if (linkRefusal) return { path, restored: false, error: linkRefusal };
-      writeIsolatedModelsBytes(agentDir, path, content);
-      return { path, restored: true };
-    },
+    () => restoreIsolatedModelsFileNow(agentDir, content),
   );
+}
+
+function restoreIsolatedModelsFileNow(agentDir: string, content: Buffer): { path: string; restored: boolean; error?: string } {
+  const path = isolatedModelsPath(agentDir);
+  const linkRefusal = modelsJsonLinkRefusal(path);
+  if (linkRefusal) return { path, restored: false, error: linkRefusal };
+  writeIsolatedModelsBytes(agentDir, path, content);
+  return { path, restored: true };
 }
 
 function writeIsolatedModelsConfig(agentDir: string, path: string, nextConfig: IsolatedModelsConfig): void {

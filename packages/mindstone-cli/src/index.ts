@@ -110,6 +110,7 @@ import {
   anthropicSignInStored,
   anthropicSignInTokenStoredAsKey,
   restoreIsolatedModelsFile,
+  writeFileAtomicSync,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -588,17 +589,25 @@ function preserveRuntimeFiles(runtimeDir: string, relativePaths: string[]): Pres
   return preserved;
 }
 
+/**
+ * Puts back the Pi files a reset kept, byte for byte. The runtime directory gets its usual mode, as init-runtime.sh
+ * makes it. The Pi agent directory holds keys and sign-ins, so it is made at 0700 before any file goes back, whichever
+ * files were kept. models.json goes back under its cross-process lock at 0600, as every models.json writer writes it
+ * (#500). auth.json goes back at 0600, as Pi writes it, through a new file made at 0600 and renamed into place, so it
+ * is never readable by others, even for a moment.
+ */
 function restoreRuntimeFiles(runtimeDir: string, files: PreservedRuntimeFile[]): void {
+  if (files.length === 0) return;
+  mkdirSync(runtimeDir, { recursive: true });
   for (const file of files) {
     const path = join(runtimeDir, file.relativePath);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     if (file.relativePath === "pi-agent/models.json") {
-      // models.json goes back under its cross-process lock, at 0600, as every models.json writer writes it (#500).
       const restored = restoreIsolatedModelsFile(dirname(path), file.body);
       if (restored.error) throw new Error(`Could not put back ${path}: ${restored.error}`);
       continue;
     }
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, file.body);
+    writeFileAtomicSync(path, file.body, 0o600);
   }
 }
 

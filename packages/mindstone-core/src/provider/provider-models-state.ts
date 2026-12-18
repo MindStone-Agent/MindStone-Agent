@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomicSync } from "../config/write.js";
 import { MODEL_ID_PATTERN } from "./local-models.js";
@@ -83,8 +83,30 @@ export function providerModelsStatePath(dataDir: string): string {
   return join(dataDir, "gateway", "provider-models.json");
 }
 
+/**
+ * An empty state. `providers` and `added` are keyed by provider id and have no prototype, so an id such as
+ * "constructor" finds nothing unless it was stored.
+ */
 export function emptyProviderModelsState(): ProviderModelsState {
-  return { version: PROVIDER_MODELS_STATE_VERSION, providers: {}, added: {}, takenOver: [], overrides: [] };
+  return {
+    version: PROVIDER_MODELS_STATE_VERSION,
+    providers: Object.create(null) as Record<string, ProviderListState>,
+    added: Object.create(null) as Record<string, AddedModelRecord[]>,
+    takenOver: [],
+    overrides: [],
+  };
+}
+
+/** The words for a state file that is a link: it is neither read through nor written over. */
+export const PROVIDER_MODELS_STATE_LINK = "the provider model list state file is a link";
+
+// Whether the state file is a link (a dangling one included); false for a file or no file.
+function stateFileIsLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -216,9 +238,13 @@ export function normalizeProviderModelsState(value: unknown): ProviderModelsStat
   return state;
 }
 
-/** Reads the state file. A missing file is an empty state; one that doesn't parse is an empty state with `error`. */
+/**
+ * Reads the state file. A missing file is an empty state; one that doesn't parse, or a link (never read through), is
+ * an empty state with `error`.
+ */
 export function readProviderModelsState(dataDir: string): ProviderModelsStateRead {
   const path = providerModelsStatePath(dataDir);
+  if (stateFileIsLink(path)) return { path, exists: true, state: emptyProviderModelsState(), error: PROVIDER_MODELS_STATE_LINK };
   if (!existsSync(path)) return { path, exists: false, state: emptyProviderModelsState() };
   let parsed: unknown;
   try {
@@ -235,10 +261,12 @@ export function readProviderModelsState(dataDir: string): ProviderModelsStateRea
 /**
  * Writes the state file whole: checked as on read (normalizeProviderModelsState),
  * to a new 0600 file renamed over the old one, in a folder created at 0700 if
- * missing. Call it inside withModelsFileLock, after any models.json write.
+ * missing. Call it inside withModelsFileLock, after any models.json write. A state file that is a link is refused
+ * (`error`, nothing written): the rename would replace the link unasked, as with models.json.
  */
-export function writeProviderModelsState(dataDir: string, state: ProviderModelsState): { path: string; state: ProviderModelsState } {
+export function writeProviderModelsState(dataDir: string, state: ProviderModelsState): { path: string; state: ProviderModelsState; error?: string } {
   const path = providerModelsStatePath(dataDir);
+  if (stateFileIsLink(path)) return { path, state: normalizeProviderModelsState(state), error: PROVIDER_MODELS_STATE_LINK };
   const stored = normalizeProviderModelsState(state);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileAtomicSync(path, `${JSON.stringify(stored, null, 2)}\n`, 0o600);

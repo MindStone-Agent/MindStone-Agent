@@ -4,15 +4,25 @@
 #
 #   T-1.1  two Node processes, each importing core's writer from the built dist, add 50 distinct ids each; all 100
 #          are kept, in every one of 20 runs (MODELS_LOCK_RACE_RUNS)
-#   T-1.2  a stale lock (a crashed writer's, or a killed holder's) is broken; a live holder is waited for, not broken;
-#          a lock that can't be had in 5 s gives "models.json is busy; try again" in core and a 409 at the gateway;
-#          /health latency is measured while the gateway waits on a lock a CLI process holds
-#   T-1.3  a linked models.json (and a dangling link) is refused by every writer, in core and at the gateway
+#   T-1.2  a stale lock (a crashed writer's, or a killed holder's) is broken; each writer (upsert, remove, record,
+#          restore) waits for a live holder (under the 2 s stale threshold) and writes only after it releases, one
+#          check per writer; a lock that can't be had in 5 s gives "models.json is busy; try again" in core, in the
+#          CLI setup's message (try again, not "fix or remove that file") and a 409 from each gateway route that
+#          writes models.json (the enterprise DELETE, the preset registration, the enterprise registration).
+#          /health limits at the gateway, each one a regression breaks:
+#            no lock held       an admin write holds /health under 150 ms (a write takes a few ms);
+#            a live holder      /health is held no longer than the holder still held the lock after the write
+#                               started, plus 300 ms (a gateway blocking past the release fails);
+#            a busy lock        /health is held no longer than the lock's 5 s wait, plus 300 ms (a gateway waiting
+#                               longer than the lock's wait fails)
+#   T-1.3  a linked models.json (and a dangling link) is refused by every writer in core and by each gateway route
 #   T-1.4  a models.json that doesn't parse is never rewritten (regression guard)
 #   T-1.5  with no agent directory, the first locked write creates it at 0700
-#   reset  mindstone reset --keep-pi-auth puts models.json back byte for byte, at 0600
-#   S-1..7 the state file: path, round trip, modes, a file that doesn't parse, nothing but its own fields, no "running"
-#   R1..R3, R10  the plain-value rules
+#   reset  mindstone reset --keep-pi-auth puts models.json and auth.json back byte for byte at 0600, in a pi-agent
+#          made 0700 whichever files were kept; the runtime folder keeps its usual mode
+#   S-1..9 the state file: path, round trip, modes, a file that doesn't parse, nothing but its own fields, no
+#          "running", ids such as "constructor" find only what was stored, a link is neither read nor written over
+#   R1..R3, R10  the plain-value rules, including control, bidi and invisible characters in an id or a name
 #
 # A real gateway (base+150) in a temporary runtime, with a network guard that refuses every address but loopback.
 # No model or provider is called. Every check prints PASS or FAIL with its name, and a failing check never stops the

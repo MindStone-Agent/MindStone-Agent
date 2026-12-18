@@ -14,7 +14,9 @@
 #   L4    the gateway answers a busy lock as unreadable, not as "models.json is busy"         T-1.2 (busy, gateway)
 #   L5    withModelsFileLock creates the agent directory with the usual mode, not 0700        T-1.5
 #   L6    upsertIsolatedProvider writes over a models.json that doesn't parse                 T-1.4 (upsert)
-#   L7    mindstone reset puts models.json back with a plain write (no lock, usual mode)      reset
+#   L7    mindstone reset puts models.json back with a plain write (no lock, usual mode)      reset (models.json)
+#         (that the reset's restore takes the lock can't be seen from outside: the reset removes the runtime
+#         folder, and any lock held in it, before it restores; restoreIsolatedModelsFile's lock is W4's)
 #   S1    the state file is written with the usual mode, not 0600                             S-3
 #   S2    the state file is written as given, not checked field by field                      S-5
 #   S3    an update pass "running" is written to the state file                               S-6
@@ -24,6 +26,25 @@
 #   M2b   R2 narrowed to "${" only                                                            R2
 #   M3    R3 removed: any field is accepted, and the values are the body's                    R3 (fields)
 #   M10   R10 removed: listed ids that fail R1 or R2 are kept                                 R10
+#   W1    upsertIsolatedProvider alone writes without the lock                                T-1.2 (upsert waits)
+#   W2    removeIsolatedProvider alone writes without the lock                                T-1.2 (remove waits)
+#   W3    recordIsolatedModelInputs alone writes without the lock                             T-1.2 (record waits)
+#   W4    restoreIsolatedModelsFile alone writes without the lock                             T-1.2 (restore waits)
+#   W5    the CLI setup answers a busy models.json with "fix or remove that file"            CLI setup busy message
+#   L7b   mindstone reset puts auth.json back with a plain write (usual mode)                 reset (auth.json)
+#   L7c   mindstone reset makes pi-agent with the usual mode, not 0700                        reset (pi-agent 0700)
+#   L8    the lock's wait doubled (10 s): the gateway blocks past 5 s                         T-1.2 gateway busy (DELETE)
+#   L9    the gateway's DELETE blocks 600 ms after its write                                  T-1.2 gateway live holder
+#   L10   the gateway's DELETE blocks 400 ms before its write, with no lock held              T-1.2 gateway no lock held
+#   P1    the preset registration answers a busy lock as unreadable                           T-1.2 gateway busy (preset)
+#   P2    the enterprise registration answers a busy lock as unwritable                       T-1.2 gateway busy (enterprise)
+#   P3    the enterprise DELETE answers a busy lock as unreadable                             T-1.2 gateway busy (DELETE)
+#   S5    the state's provider map has a prototype ("constructor" finds a function)          S-8
+#   S6    a linked state file is read through                                                 S-9
+#   S7    a linked state file is written over                                                 S-9
+#   M6    U+061C (Arabic letter mark) accepted                                                R3 (name characters)
+#   M6b   U+2028 and U+2029 (line and paragraph separators) accepted in a name                R3 (name characters)
+#   M6c   an id isn't checked for control, bidi or invisible characters                       R3 (id characters)
 # MUTANT_ONLY="M0 M1" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -41,9 +62,10 @@ STATE="packages/mindstone-core/src/provider/provider-models-state.ts"
 VALUES="packages/mindstone-core/src/provider/console-model-values.ts"
 GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 CLI_INDEX="packages/mindstone-cli/src/index.ts"
+WIZARD="packages/mindstone-core/src/wizard/config.ts"
 SMOKE="scripts/smoke-models-json-lock.sh"
 CHECKS="scripts/smoke-models-json-lock-checks.mjs"
-FILES=("${FILE_LOCK}" "${MODELS_LOCK}" "${LOCAL_MODELS}" "${STATE}" "${VALUES}" "${GATEWAY_INDEX}" "${CLI_INDEX}" "${SMOKE}" "${CHECKS}")
+FILES=("${FILE_LOCK}" "${MODELS_LOCK}" "${LOCAL_MODELS}" "${STATE}" "${VALUES}" "${GATEWAY_INDEX}" "${CLI_INDEX}" "${WIZARD}" "${SMOKE}" "${CHECKS}")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -84,7 +106,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-models-json-lock.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10"
+ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 M6 M6b M6c"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -128,10 +150,10 @@ mutate "${LOCAL_MODELS}" '    if (lstatSync(current.path).isSymbolicLink()) retu
 run_mutant M25c "T-1.3 recordIsolatedModelInputs refuses a linked models.json"
 
 mutate "${GATEWAY_INDEX}" '  if (error === MODELS_JSON_LINK) return {' '  if (error === "never") return {'
-run_mutant M25d "T-1.3 gateway: removing a provider from a linked models.json answers 409 naming the link"
+run_mutant M25d "T-1.3 gateway: DELETE /admin/providers/enterprise-openai answers a linked models.json with 409 naming the link"
 
 mutate "${FILE_LOCK}" 'export const STALE_LOCK_MS = 2_000;' 'export const STALE_LOCK_MS = 0;'
-run_mutant L1 "T-1.2 a live holder is not broken"
+run_mutant L1 "T-1.2 upsertIsolatedProvider waits for a live holder and writes only after it releases: the holder's lock was taken from it while it held it"
 
 mutate "${FILE_LOCK}" '        if (Date.now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS) {' '        if (Date.now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS * 1000) {'
 run_mutant L2 "T-1.2 a stale lock \(a crashed writer's, 10 s old\) is broken"
@@ -140,7 +162,7 @@ mutate "${LOCAL_MODELS}" '    if (isModelsFileBusy(error)) return busy(isolatedM
 run_mutant L3 "T-1.2 a lock that can't be had in 5 s gives \"models.json is busy; try again\" and writes nothing: the writer threw"
 
 mutate "${GATEWAY_INDEX}" '  if (error === MODELS_JSON_BUSY) return {' '  if (error === "never") return {'
-run_mutant L4 "T-1.2 gateway: a lock that can't be had answers 409"
+run_mutant L4 "T-1.2 gateway: DELETE /admin/providers/enterprise-openai answers a lock that can't be had with 409"
 
 mutate "${MODELS_LOCK}" '  mkdirSync(agentDir, { recursive: true, mode: 0o700 });' '  mkdirSync(agentDir, { recursive: true });'
 run_mutant L5 "T-1.5 withModelsFileLock creates a missing agent directory at 0700"
@@ -150,7 +172,8 @@ mutate "${LOCAL_MODELS}" '  if (current.error) {
   }' ''
 run_mutant L6 "T-1.4 upsertIsolatedProvider never rewrites a models.json that doesn't parse"
 
-mutate "${CLI_INDEX}" '    if (file.relativePath === "pi-agent/models.json") {' '    if (file.relativePath === "never") {'
+mutate "${CLI_INDEX}" '      const restored = restoreIsolatedModelsFile(dirname(path), file.body);
+      if (restored.error) throw new Error(`Could not put back ${path}: ${restored.error}`);' '      writeFileSync(path, file.body);'
 run_mutant L7 "reset --keep-pi-auth puts models.json back byte for byte at 0600"
 
 mutate "${STATE}" '  writeFileAtomicSync(path, `${JSON.stringify(stored, null, 2)}\n`, 0o600);' '  writeFileAtomicSync(path, `${JSON.stringify(stored, null, 2)}\n`);'
@@ -183,6 +206,83 @@ run_mutant M3 "R3 a field outside id, name, contextWindow and readsImages is ref
 mutate "${VALUES}" '    if (plainValueProblem("id", id)) skipped += 1;
     else kept.push(id);' '    kept.push(id);'
 run_mutant M10 "R10 listed ids that fail R1 or R2 are skipped and counted"
+
+mutate "${LOCAL_MODELS}" '  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, wrote: false, providerId, modelCount: 0, error: MODELS_JSON_BUSY }),
+    () => upsertIsolatedProviderNow(agentDir, providerId, provider, options),
+  );' '  return upsertIsolatedProviderNow(agentDir, providerId, provider, options);'
+run_mutant W1 "T-1.2 upsertIsolatedProvider waits for a live holder and writes only after it releases: it wrote"
+
+mutate "${LOCAL_MODELS}" '  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, removed: false, error: MODELS_JSON_BUSY }),
+    () => removeIsolatedProviderNow(agentDir, providerId),
+  );' '  return removeIsolatedProviderNow(agentDir, providerId);'
+run_mutant W2 "T-1.2 removeIsolatedProvider waits for a live holder and writes only after it releases: it wrote"
+
+mutate "${LOCAL_MODELS}" '  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, recorded: [], error: MODELS_JSON_BUSY }),
+    () => recordIsolatedModelInputsNow(agentDir, providerId, inputs),
+  );' '  return recordIsolatedModelInputsNow(agentDir, providerId, inputs);'
+run_mutant W3 "T-1.2 recordIsolatedModelInputs waits for a live holder and writes only after it releases: it wrote"
+
+mutate "${LOCAL_MODELS}" '  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, restored: false, error: MODELS_JSON_BUSY }),
+    () => restoreIsolatedModelsFileNow(agentDir, content),
+  );' '  return restoreIsolatedModelsFileNow(agentDir, content);'
+run_mutant W4 "T-1.2 restoreIsolatedModelsFile waits for a live holder and writes only after it releases: it wrote"
+
+mutate "${WIZARD}" '  return error === MODELS_JSON_BUSY' '  return error === "never"'
+run_mutant W5 "the CLI setup answers a busy models.json with \"try again\""
+
+mutate "${CLI_INDEX}" '    writeFileAtomicSync(path, file.body, 0o600);' '    writeFileSync(path, file.body);'
+run_mutant L7b "reset --keep-pi-auth puts auth.json back byte for byte at 0600"
+
+mutate "${CLI_INDEX}" '    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });' '    mkdirSync(dirname(path), { recursive: true });'
+run_mutant L7c "reset --keep-pi-auth makes pi-agent 0700 whichever files were kept"
+
+mutate "${FILE_LOCK}" 'export const LOCK_WAIT_MS = 5_000;' 'export const LOCK_WAIT_MS = 10_000;'
+run_mutant L8 "T-1.2 gateway: DELETE /admin/providers/enterprise-openai answers a lock that can't be had .*: /health took up to [0-9]+ ms, past the lock's"
+
+mutate "${GATEWAY_INDEX}" '      const removed = removeIsolatedProvider(agentDir, providerId);' '      const removed = removeIsolatedProvider(agentDir, providerId);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);'
+run_mutant L9 "T-1.2 gateway: a CLI process holds the lock 1.5 s"
+
+mutate "${GATEWAY_INDEX}" '      const removed = removeIsolatedProvider(agentDir, providerId);' '      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      const removed = removeIsolatedProvider(agentDir, providerId);'
+run_mutant L10 "T-1.2 gateway: with no lock held, an admin write holds /health under"
+
+mutate "${GATEWAY_INDEX}" 'modelsJsonRefusal(result.error, {' 'modelsJsonRefusal("", {'
+run_mutant P1 "T-1.2 gateway: POST /admin/providers/lmstudio answers a lock that can't be had"
+
+mutate "${GATEWAY_INDEX}" 'modelsJsonRefusal(result?.error ?? "", {' 'modelsJsonRefusal("", {'
+run_mutant P2 "T-1.2 gateway: POST /admin/providers/enterprise/enterprise-openai answers a lock that can't be had"
+
+mutate "${GATEWAY_INDEX}" 'modelsJsonRefusal(removed.error, {' 'modelsJsonRefusal("", {'
+run_mutant P3 "T-1.2 gateway: DELETE /admin/providers/enterprise-openai answers a lock that can't be had"
+
+mutate "${STATE}" '    providers: Object.create(null) as Record<string, ProviderListState>,' '    providers: {} as Record<string, ProviderListState>,'
+run_mutant S5 "S-8 state file: provider ids constructor, toString and __proto__ find only what was stored"
+
+mutate "${STATE}" '  if (stateFileIsLink(path)) return { path, exists: true,' '  if (false && stateFileIsLink(path)) return { path, exists: true,'
+run_mutant S6 "S-9 state file: a linked state file is neither read through nor written over: the link was read through"
+
+mutate "${STATE}" '  if (stateFileIsLink(path)) return { path, state:' '  if (false && stateFileIsLink(path)) return { path, state:'
+run_mutant S7 "S-9 state file: a linked state file is neither read through nor written over: the write over the link wasn't refused"
+
+mutate "${VALUES}" '  [0x061c, 0x061c],
+' ''
+run_mutant M6 "R3 a name holding a control, bidi or invisible character is refused"
+
+mutate "${VALUES}" '  [0x2028, 0x2029],
+' ''
+run_mutant M6b "R3 a name holding a control, bidi or invisible character is refused .*: a name with U\+2028"
+
+mutate "${VALUES}" '  if (holdsRefusedCharacter(id)) return' '  if (holdsRefusedCharacter(id.slice(0, 0))) return'
+run_mutant M6c "R3 an id holding a control, bidi or invisible character is refused"
 
 if anchors_only; then anchors_finish models-json-lock "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
