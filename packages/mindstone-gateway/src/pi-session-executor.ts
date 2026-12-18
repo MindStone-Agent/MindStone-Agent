@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -1183,7 +1183,8 @@ export function piSessionFinalModelError(capture: Pick<PiSessionEventCapture, "e
     if (event.stopReason !== "error") return undefined;
     // Cut generously here: the caller masks credentials and then cuts to what it shows, in that order,
     // so a credential is never cut in half before it is masked.
-    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? event.errorMessage.trim().slice(0, 4_000) : "no detail was given";
+    // A key command that failed is said without its text (Pi's words end with the command).
+    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? withoutKeyCommandText(event.errorMessage.trim()).slice(0, 4_000) : "no detail was given";
   }
   return undefined;
 }
@@ -1485,7 +1486,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const refusal = providerKeySourceRefusal(this.#agentDir, explicit.provider, explicit.id);
       if (refusal) throw new PiSessionModelCallFailedError(refusal);
       const configured = registry.hasConfiguredAuth ? registry.hasConfiguredAuth(explicit) : registry.getAvailable().some((model) => model.provider === explicit.provider && model.id === explicit.id);
-      if (!configured) throw new Error(`Pi model is known but not available in isolated runtime auth: ${explicit.provider}/${explicit.id}`);
+      // A provider with no usable key is said to the owner, naming the provider and the variable to set, before anything is sent.
+      const missingKey = providerMissingKeyMessage(this.#agentDir, explicit.provider, explicit.id, configured);
+      if (missingKey) throw new PiSessionModelCallFailedError(missingKey);
       return explicit;
     }
     // A requested id Pi doesn't know falls back to the configured default
@@ -1496,7 +1499,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     }
     // Provider key sources (GHSA-95v5-rhf2-g45c): never a refused provider's model.
     const refused = refusedKeySourceProviders(this.#agentDir);
-    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
+    // Nor one whose stored key Pi would send blank.
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider) && !providerMissingKeyMessage(this.#agentDir, model.provider, model.id, true));
     if (available.length > 0) {
       console.warn(`[mindstone] no configured Pi model resolved; using the first available one, ${available[0].provider}/${available[0].id}`);
       return available[0];
