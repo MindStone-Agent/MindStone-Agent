@@ -48,7 +48,12 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
-import { envLocalExportStatus } from "./env-local.js";
+import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
+
+/** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
+function lineList(lines: number[]): string {
+  return lines.length < 2 ? lines.join("") : `${lines.slice(0, -1).join(", ")} and ${lines[lines.length - 1]}`;
+}
 
 /**
  * Connectors that deliver every turn as a channel or thread turn, never as
@@ -234,34 +239,58 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   check(checks, existsSync(paths.runtimeDir) ? "pass" : "fail", "runtime.dir", "Runtime directory exists", paths.runtimeDir);
   // env.local as the two loaders read it (#641): the launchd service and the bare `mindstone` command load every
-  // assignment; scripts/env.sh exports only `export` lines and names already exported. Names and line numbers only,
-  // never values or content. No env.local: no line.
+  // assignment; scripts/env.sh exports only `export` lines and names already exported. LINE NUMBERS ONLY: nothing
+  // read from the file (no name, no value) is ever put in a check. The path and error codes are ours. No env.local:
+  // no line.
   {
     const envLocal = envLocalExportStatus(paths.runtimeDir);
-    if (envLocal.state === "read" && envLocal.unexported.length > 0) {
-      const count = envLocal.unexported.length;
-      const them = count === 1 ? "it" : "them";
-      check(
-        checks,
-        "warn",
-        "runtime.envLocal",
-        `${count} assignment${count === 1 ? "" : "s"} in env.local without "export": scripts/env.sh doesn't export ${them}, so a gateway started through it (npm run mindstone, start-gateway.sh, the Docker entrypoint) sees ${them} only if the name is already in its environment`,
-        `Fix: add "export " in front of ${envLocal.unexported.join(", ")} in ${envLocal.path}`,
-      );
-    } else if (envLocal.state === "read") {
-      check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
+    if (envLocal.state === "read") {
+      const unexported = envLocal.unexportedLines;
+      if (unexported.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal",
+          unexported.length === 1
+            ? `env.local line ${unexported[0]} looks like an assignment without export; add export at the start of that line`
+            : `lines ${lineList(unexported)} of env.local look like assignments without export; add export at the start of each`,
+          `${envLocal.path}: through scripts/env.sh (npm run mindstone, start-gateway.sh, the Docker entrypoint) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless MSA_ALLOW_HOST_PROVIDER_ENV=1 (docs/operations/ISOLATION.md)`,
+        );
+      } else if (envLocal.uncheckedFrom === undefined && envLocal.unclosedQuoteLine === undefined) {
+        check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
+      }
+      if (envLocal.uncheckedFrom !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unchecked",
+          `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there; check by hand that each assignment from line ${envLocal.uncheckedFrom} on starts with export`,
+          envLocal.path,
+        );
+      }
+      if (envLocal.unclosedQuoteLine !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unclosed",
+          `env.local line ${envLocal.unclosedQuoteLine} opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails`,
+          `Fix: close the quote in ${envLocal.path}`,
+        );
+      }
+      const spaces = envLocal.badSpaceLines;
+      if (spaces.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.spaces",
+          `${spaces.length === 1 ? `env.local line ${spaces[0]} has` : `lines ${lineList(spaces)} of env.local have`} a character bash doesn't treat as a space; every scripts/env.sh start fails`,
+          `Fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in ${envLocal.path}`,
+        );
+      }
     } else if (envLocal.state === "unreadable") {
       check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}. Fix: make it a regular file the gateway's user can read, or remove it`);
-    }
-    if (envLocal.state === "read" && envLocal.badSpaceLines.length > 0) {
-      const lines = envLocal.badSpaceLines;
-      check(
-        checks,
-        "warn",
-        "runtime.envLocal.spaces",
-        `${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")} of env.local ${lines.length === 1 ? "has" : "have"} a character bash doesn't treat as a space; every scripts/env.sh start fails`,
-        `Fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in ${envLocal.path}`,
-      );
+    } else if (envLocal.state === "tooLarge") {
+      check(checks, "warn", "runtime.envLocal", `env.local is over ${ENV_LOCAL_MAX_BYTES / 1024 / 1024} MiB, so the doctor doesn't read it`, `${envLocal.path}: ${envLocal.bytes} bytes`);
     }
   }
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);

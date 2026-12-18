@@ -5,11 +5,15 @@
 # smoke's own last line ("env.local doctor smoke failed: ..."). A failure on some other check, a crash or a smoke cut
 # short is never a kill. Every mutant must build (one that doesn't compile is a failure of this check, never a kill).
 #
-# Five mutants break the loaders themselves (the bare CLI's bin/mindstone.js and scripts/env.sh), so the checks of the
-# rules docs/operations/ISOLATION.md states are shown able to fail too. One mutant, whose expected id is "crash", makes
-# the doctor throw: the suite passes only if that run is counted as a crash and not a kill, though its log also holds a
-# FAIL E1 line (the proof that a crash is never counted as a kill). The working tree is never changed: mutants are
-# built in a temporary copy that links node_modules and vendor. Binds the smoke's port (base+146), one mutant at a time.
+# The groups: the doctor's rules (each killed by the check for that rule); its fail-closed stops (E14: each opener the
+# doctor doesn't read stops it at its line); four mutants that put text from env.local back into an output (the CLI's
+# line, the JSON detail, a JSON-only field, a field only GET /admin/doctor adds), each killed by E10, which searches the
+# whole output; five that break the loaders themselves (bin/mindstone.js and scripts/env.sh) and one that drops a name
+# from the docs, so the checks of the rules docs/operations/ISOLATION.md states are shown able to fail too. One
+# mutant, whose expected id is "crash", makes the doctor throw: the suite passes only if that run is counted as a crash
+# and not a kill, though its log also holds a FAIL line (the proof that a crash is never counted as a kill). The
+# working tree is never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the
+# smoke's port (base+146), one mutant at a time.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -46,6 +50,7 @@ verdict() {
 restore() {
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   rsync -a "${PROJECT_ROOT}/scripts/" "${WORK}/tree/scripts/"
+  rsync -a "${PROJECT_ROOT}/docs/" "${WORK}/tree/docs/"
 }
 
 anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
@@ -57,31 +62,48 @@ anchors_only || echo "unmutated copy: smoke passes"
 # replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-never flags an unexported line|E1|packages/mindstone-core/src/doctor/env-local.ts|          unexported.push(bash[1]!);|          void unexported;
-flags exported lines too|E3|packages/mindstone-core/src/doctor/env-local.ts|      } else if (rest && !rest.startsWith("#") && !ENV_LOCAL_EXPORTED.test(rest)) {|      } else if (rest && !rest.startsWith("#")) {
-"export" with no space after it counts as exported|E1|packages/mindstone-core/src/doctor/env-local.ts|const ENV_LOCAL_EXPORTED = /^export[ \t]/;|const ENV_LOCAL_EXPORTED = /^export/;
-the line-at-a-time parser comes back (every line starts a command)|E10|packages/mindstone-core/src/doctor/env-local.ts|    const commandStarts = open === undefined && !continued;|    const commandStarts = true;
-backslash escapes are ignored inside double quotes|E10|packages/mindstone-core/src/doctor/env-local.ts|        if (ch === "\\") at += 1;\n        else if (ch === (open === '"' ? '"' : "'")) open = undefined;|        if (false) at += 1;\n        else if (ch === (open === '"' ? '"' : "'")) open = undefined;
-backslash escapes are honored inside single quotes|E1|packages/mindstone-core/src/doctor/env-local.ts|      if (open === "'") {\n        if (ch === "'") open = undefined;|      if (open === "'") {\n        if (ch === "\\") at += 1;\n        else if (ch === "'") open = undefined;
-comments aren't recognized (an apostrophe in one opens a quote)|E1|packages/mindstone-core/src/doctor/env-local.ts|      if (ch === "#" && wordStart) break;\n|
-leading spaces and tabs aren't skipped|E1|packages/mindstone-core/src/doctor/env-local.ts|      const rest = raw.replace(/^[ \t]+/, "");|      const rest = raw;
-JavaScript white space is skipped as bash's (a BOM, a no-break space)|E12|packages/mindstone-core/src/doctor/env-local.ts|      const rest = raw.replace(/^[ \t]+/, "");|      const rest = raw.replace(/^\s+/, "");
+never flags an unexported line|E1|packages/mindstone-core/src/doctor/env-local.ts|    else if (raw.replace(/\r$/, "").trim().match(LOADER_ASSIGNMENT)?.[1] === assignment[2]) assignedAt.push(|    else if (lineNumber < 0) assignedAt.push(
+flags exported lines too|E1|packages/mindstone-core/src/doctor/env-local.ts|    if (assignment[1]) exported.add(assignment[2]!);\n    else if (raw|    if (lineNumber < 0) exported.add(assignment[2]!);\n    if (raw
+a later export isn't read (a false claim on a correct file)|E16|packages/mindstone-core/src/doctor/env-local.ts|      for (const name of bare[1]!.trim().split(/[ \t]+/)) exported.add(name);|      void bare;
+"export" with no space after it counts as exported|E1|packages/mindstone-core/src/doctor/env-local.ts|const COMMAND_ASSIGNMENT = /^(export[ \t]+)?|const COMMAND_ASSIGNMENT = /^(export[ \t]*)?
+the line after a value is read as a command (a PEM key's lines)|E1|packages/mindstone-core/src/doctor/env-local.ts|    index = value.end + 1;|    index += 1;
+backslash escapes are ignored inside double quotes|E1|packages/mindstone-core/src/doctor/env-local.ts|        if (inner === "\\") {\n          at += 2;|        if (inner === "\\" && false) {\n          at += 2;
+backslash escapes are honored inside single quotes|E1|packages/mindstone-core/src/doctor/env-local.ts|      let close = line.indexOf("'", at + 1);|      let close = line.indexOf("\\'", at) >= 0 ? -1 : line.indexOf("'", at + 1);
+comments aren't recognized|E1|packages/mindstone-core/src/doctor/env-local.ts|    if (rest === "" {PIPE}{PIPE} rest.startsWith("#")) {|    if (rest === "") {
+leading spaces and tabs aren't skipped|E1|packages/mindstone-core/src/doctor/env-local.ts|    const rest = raw.replace(/^[ \t]+/, "");|    const rest = raw;
+JavaScript white space is skipped as bash's (a BOM, a no-break space)|E12|packages/mindstone-core/src/doctor/env-local.ts|    const rest = raw.replace(/^[ \t]+/, "");|    const rest = raw.replace(/^\s+/, "");
 a no-break space or form feed after export is accepted|E12|packages/mindstone-core/src/doctor/env-local.ts|(afterExport && NOT_A_BASH_SPACE.test(afterExport[1]!))|(afterExport && false)
 CRLF lines lose their carriage return before bash's view|E8|packages/mindstone-core/src/doctor/env-local.ts|  const lines = text.split(|  const lines = text.replaceAll(String.fromCharCode(13), "").split(
-a name set twice is listed twice|E1|packages/mindstone-core/src/doctor/env-local.ts| && !seen.has(bash[1]!)) {|) {
-the value is shown with the name|E2|packages/mindstone-core/src/doctor/env-local.ts|          unexported.push(bash[1]!);|          unexported.push(`${bash[1]!}${raw.slice(raw.indexOf("="))}`);
-a missing env.local gets a line|E6|packages/mindstone-core/src/doctor/env-local.ts|    if (code === "ENOENT") return { state: "absent", path };|    if (code === "ENOENT") return { state: "read", path, unexported: [], badSpaceLines: [] };
+a missing env.local gets a line|E6|packages/mindstone-core/src/doctor/env-local.ts|    if (code === "ENOENT") return { state: "absent", path };|    if (code === "ENOENT") return { state: "read", path, unexportedLines: [], badSpaceLines: [] };
 env.local is opened blocking (a FIFO hangs the doctor)|E11|packages/mindstone-core/src/doctor/env-local.ts|    fd = openSync(path, constants.O_RDONLY {PIPE} (constants.O_NONBLOCK ?? 0));|    fd = openSync(path, constants.O_RDONLY);
-a file that isn't regular is read anyway|E11|packages/mindstone-core/src/doctor/env-local.ts|    if (!fstatSync(fd).isFile()) return { state: "unreadable", path, code: "not a regular file" };\n|
+a file that isn't regular is read anyway|E11|packages/mindstone-core/src/doctor/env-local.ts|    if (!stat.isFile()) return { state: "unreadable", path, code: "not a regular file" };\n|
+the size cap is gone|E13|packages/mindstone-core/src/doctor/env-local.ts|    if (stat.size > ENV_LOCAL_MAX_BYTES) return|    if (stat.size > ENV_LOCAL_MAX_BYTES * 1024) return
 the doctor crashes (crash proof: never a kill)|crash|packages/mindstone-core/src/doctor/env-local.ts|  const path = join(runtimeDir, "env.local");\n  let fd: number;|  const path = join(runtimeDir, "env.local");\n  if (path) throw new Error("mutation: the doctor crashes");\n  let fd: number;
 the doctor reads env.local from another folder|E1|packages/mindstone-core/src/doctor/doctor.ts|    const envLocal = envLocalExportStatus(paths.runtimeDir);|    const envLocal = envLocalExportStatus(paths.dataDir);
-an all-exported env.local gets no pass line|E5|packages/mindstone-core/src/doctor/doctor.ts|    } else if (envLocal.state === "read") {|    } else if (envLocal.state === "read" && false) {
+an all-exported env.local gets no pass line|E5|packages/mindstone-core/src/doctor/doctor.ts|      } else if (envLocal.uncheckedFrom === undefined && envLocal.unclosedQuoteLine === undefined) {|      } else if (false) {
+a pass in spite of lines the doctor didn't read|E16|packages/mindstone-core/src/doctor/doctor.ts|      } else if (envLocal.uncheckedFrom === undefined && envLocal.unclosedQuoteLine === undefined) {|      } else {
+the line-onward-not-checked warning isn't shown|E14|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.uncheckedFrom !== undefined) {|      if (envLocal.uncheckedFrom === -1) {
+the never-closed-quote warning isn't shown|E15|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.unclosedQuoteLine !== undefined) {|      if (envLocal.unclosedQuoteLine === -1) {
+the line-number space warning isn't shown|E12|packages/mindstone-core/src/doctor/doctor.ts|      if (spaces.length > 0) {|      if (spaces.length > 99) {
 an env.local that can't be read gets no line|E11|packages/mindstone-core/src/doctor/doctor.ts|    } else if (envLocal.state === "unreadable") {|    } else if (envLocal.state === "unreadable" && envLocal.code === "never") {
-the line-number warning isn't shown|E12|packages/mindstone-core/src/doctor/doctor.ts|    if (envLocal.state === "read" && envLocal.badSpaceLines.length > 0) {|    if (envLocal.state === "read" && envLocal.badSpaceLines.length > 99) {
+an env.local over the cap gets no line|E13|packages/mindstone-core/src/doctor/doctor.ts|    } else if (envLocal.state === "tooLarge") {|    } else if (envLocal.state === "tooLarge" && envLocal.bytes < 0) {
+fail closed: a value the doctor can't read is skipped, not a stop|E14|packages/mindstone-core/src/doctor/env-local.ts|    if (value.kind === "unsupported") {\n      uncheckedFrom = lineNumber;\n      break;\n    }|    if (value.kind === "unsupported") {\n      index += 1;\n      continue;\n    }
+fail closed: a command the doctor can't read is skipped (read with a here-document)|E14|packages/mindstone-core/src/doctor/env-local.ts|      uncheckedFrom = lineNumber; // a command the doctor doesn't read\n      break;|      index += 1; // a command the doctor doesn't read\n      continue;
+fail closed: "$(" inside double quotes is read as text|E14|packages/mindstone-core/src/doctor/env-local.ts|          if (line[at + 1] === "(") return UNSUPPORTED;|          if (line[at + 1] === "(") { at += 2; continue; }
+fail closed: "${" with more than a name is read as text|E14|packages/mindstone-core/src/doctor/env-local.ts|          if (!quotedParameter) return UNSUPPORTED;|          if (!quotedParameter) { at += 1; continue; }
+fail closed: $'...' is read as a plain $ and a quote|E14|packages/mindstone-core/src/doctor/env-local.ts|      if (line[at + 1] === "'") return UNSUPPORTED;|      if (line[at + 1] === "'") { at += 1; continue; }
+fail closed: a backslash at the end of a line ends the value|E14|packages/mindstone-core/src/doctor/env-local.ts|      if (at === line.length - 1) return UNSUPPORTED;|      if (at === line.length - 1) return { kind: "ok", end: index };
+fail closed: an array's parenthesis is read as text|E14|packages/mindstone-core/src/doctor/env-local.ts|const UNQUOTED_SPECIAL = new Set(["(", ")", |const UNQUOTED_SPECIAL = new Set([
+text from env.local in the CLI's line (a name beside each line number)|E10|packages/mindstone-core/src/doctor/env-local.ts|.map((entry) => entry.line),|.map((entry) => (entry.line + entry.name) as unknown as number),
+text from env.local in the JSON detail (the file's text after the path)|E10|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + text, ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
+text from env.local in a JSON-only field (not printed by the CLI)|E10|packages/mindstone-core/src/doctor/doctor.ts|MSA_ALLOW_HOST_PROVIDER_ENV=1 (docs/operations/ISOLATION.md)`,\n        );|MSA_ALLOW_HOST_PROVIDER_ENV=1 (docs/operations/ISOLATION.md)`,\n        );\n        Object.assign(checks[checks.length - 1]!, { source: readFileSync(envLocal.path, "utf-8") });
+text from env.local in a field only GET /admin/doctor adds|E10|packages/mindstone-gateway/src/index.ts|          title: maskInlineSecrets(entry.title),|          title: maskInlineSecrets(entry.title),\n          ...(entry.id === "runtime.envLocal" ? (() => { try { return { raw: readFileSync(join(runtimePathsFromEnv().runtimeDir, "env.local"), "utf-8") }; } catch { return {}; } })() : {}),
 the bare CLI lets env.local override the environment (a loader, not the doctor)|D3|packages/mindstone-cli/bin/mindstone.js|    if (process.env[key] !== undefined) continue;\n|
 the bare CLI doesn't give MINDSTONE_AGENT_GATEWAY_HOST a default first (a loader)|D4|packages/mindstone-cli/bin/mindstone.js|  setDefault("MINDSTONE_AGENT_GATEWAY_HOST", "127.0.0.1");\n|
 the bare CLI keeps the terminal's hosted provider keys (a loader)|D5|packages/mindstone-cli/bin/mindstone.js|      delete process.env[name];|      void name;
 scripts/env.sh exports every assignment (a loader, not the doctor)|D1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"|  set -a; source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"; set +a
+scripts/env.sh keeps the terminal's OPENAI_API_KEY (a loader)|D1c|scripts/env.sh|  unset OPENAI_API_KEY {PIPE}{PIPE} true\n|
+the docs leave out a hosted key scripts/env.sh unsets|DOC1|docs/operations/ISOLATION.md|`GROQ_API_KEY`, |
 EOT
 
 killed=0
