@@ -97,13 +97,15 @@ for _ in $(seq 1 40); do curl -s -o /dev/null "${STUB}/" && break; sleep 0.25; d
 curl -s -o /dev/null "${STUB}/" || { echo "FAIL [setup] the stub MCP server did not start" >&2; exit 1; }
 
 ADMIN=(-H "Authorization: Bearer ${MCP_SECRET_SMOKE_TOKEN}" -H "x-mindstone-admin-token: ${MCP_SECRET_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
-post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
-get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
-# No answer at all (curl's 000: the gateway died or dropped the connection) is never the check's own failure: it is
-# reported as [no-answer], whatever the check, so the mutation suite can't count a crash as a kill.
+post() { curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
+get() { curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
+# A crash is never the check's own failure, whatever the check, so the mutation suite can't count one as a kill:
+# no answer at all (curl's 000: the gateway died, dropped the connection, or took over 30 s) is reported as
+# [no-answer], and a 5xx (an exception the gateway's catch-all answered) as [server-error]. No check here expects a 5xx.
 expect() {
   local got="$1" want="$2" label="$3"
   if [[ "${got}" == "000" ]]; then echo "FAIL [no-answer] the gateway gave no answer during: ${label}" >&2; exit 1; fi
+  if [[ "${got}" == 5?? ]]; then echo "FAIL [server-error] the gateway answered ${got} during: ${label}: $(head -c 300 "${BODY}")" >&2; exit 1; fi
   [[ "${got}" == "${want}" ]] || { echo "FAIL ${label}: expected ${want}, got ${got}: $(head -c 600 "${BODY}")" >&2; exit 1; }
 }
 # field PATH prints the JSON value at a dotted path of the last body ("undefined" when there is none).
