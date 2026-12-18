@@ -255,6 +255,15 @@ anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "
 if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 anchors_only || echo "unmutated copy: smoke passes"
 
+# U33c (a removal takes a folder of another case) is only observable where a folder name's case doesn't matter: on a
+# case-sensitive filesystem `ua-cased1` and `UA-CASED1` are different folders, so UR2's case can't reach the check
+# (links are U33b and U13). There it is reported not applicable, left out of the count and never counted as killed;
+# on a case-insensitive filesystem it must be killed by name. The smoke's folders are under TMPDIR, as this probe is.
+mkdir "${WORK}/CaseProbe"
+CASE_INSENSITIVE=0
+[[ -d "${WORK}/caseprobe" ]] && CASE_INSENSITIVE=1
+rmdir "${WORK}/CaseProbe"
+not_applicable=()
 killed=0
 ran=0
 survived=()
@@ -264,6 +273,11 @@ while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
   if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  if ! anchors_only && [[ "${name}" == U33c\ * && "${CASE_INSENSITIVE}" -eq 0 ]]; then
+    not_applicable+=("${name%% *}")
+    echo "NOT APPLICABLE: ${name%% *} on a case-sensitive filesystem (folder names that differ only in case are different folders here)"
+    continue
+  fi
   ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -316,4 +330,4 @@ if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; the
   exit 1
 fi
 REACHED_END=1
-echo "User agent routes mutation check passed: all ${killed} mutants killed."
+echo "User agent routes mutation check passed: all ${killed} mutants killed.${not_applicable[0]:+ Not applicable here: ${not_applicable[*]}.}"
