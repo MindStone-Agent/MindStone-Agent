@@ -9,6 +9,7 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import {
 	contentText,
 	getCurrentSystemMessage,
+	isContextOverflow,
 	normalizeContext,
 	type RetryCallbacks,
 	type RetryPolicy,
@@ -28,6 +29,7 @@ import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,
+	type ContextEditableContent,
 	type ProjectedSessionEntry,
 	type SessionEntry,
 	type SessionProjection,
@@ -714,6 +716,159 @@ function buildSummarizationContext(promptText: string): TranscriptContext {
 	});
 }
 
+// MindStone patch (overflow recovery): summarize in parts and fall back without a model call.
+const SUMMARY_PROMPT_WINDOW_SHARE = 0.6;
+const SUMMARY_RESERVED_SAFETY_TOKENS = 4096;
+const MIN_SUMMARY_CHUNK_TOKENS = 512;
+const MIN_SUMMARY_CHUNK_CHARS = 1000;
+const MAX_SUMMARY_CHUNK_SPLITS = 16;
+const MAX_PROVIDER_SCALE = 4;
+
+/** Sizing against the provider's own token count, for summary requests and the no-model fallback. */
+export interface ProviderCountOptions {
+	/**
+	 * The provider's prompt tokens over the characters/4 estimate of the same request. Values
+	 * below 1 count as 1 and values above 4 count as 4.
+	 */
+	providerScale?: number;
+}
+
+/** A usable provider scale: at least 1 (characters/4 is the floor), at most 4. */
+export function normalizeProviderScale(scale: number | undefined): number {
+	if (scale === undefined || !Number.isFinite(scale) || scale <= 1) return 1;
+	return Math.min(MAX_PROVIDER_SCALE, scale);
+}
+
+function textTokenEstimate(text: string): number {
+	return Math.ceil(text.length / 4);
+}
+
+/**
+ * How many characters/4 tokens one summary request may use for its prompt. A summary request
+ * starts from the same context window as the conversation and must leave the model room to
+ * write the summary, so output and a safety margin are reserved before taking a share of the
+ * rest, and the share is divided by the provider scale. Undefined when the model has no
+ * context window to plan against.
+ */
+function summaryRequestPromptBudget(model: Model<any>, maxTokens: number, providerScale: number): number | undefined {
+	const contextWindow = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+	if (contextWindow <= 0) return undefined;
+	const room = contextWindow - maxTokens - SUMMARY_RESERVED_SAFETY_TOKENS;
+	if (room <= 0) return MIN_SUMMARY_CHUNK_TOKENS;
+	return Math.max(MIN_SUMMARY_CHUNK_TOKENS, Math.floor((room * SUMMARY_PROMPT_WINDOW_SHARE) / providerScale));
+}
+
+/** A summary's output limit: a share of the reserve, capped by the model's output limit. */
+function summaryMaxTokens(model: Model<any>, reserveTokens: number, share: number): number {
+	return Math.min(Math.floor(share * reserveTokens), model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY);
+}
+
+function splitSerializedMessages(parts: string[], maxChars: number): string[] {
+	const chunks: string[] = [];
+	let current = "";
+	const flush = (): void => {
+		if (current.length > 0) {
+			chunks.push(current);
+			current = "";
+		}
+	};
+	for (const part of parts) {
+		if (part.length === 0) continue;
+		if (part.length > maxChars) {
+			flush();
+			for (let offset = 0; offset < part.length; offset += maxChars) {
+				chunks.push(part.slice(offset, offset + maxChars));
+			}
+			continue;
+		}
+		if (current.length > 0 && current.length + 2 + part.length > maxChars) flush();
+		current = current.length > 0 ? `${current}\n\n${part}` : part;
+	}
+	flush();
+	return chunks.length > 0 ? chunks : [""];
+}
+
+/** Split one chunk in two, at a blank line near the middle when there is one. */
+function splitChunkInHalf(chunk: string): [string, string] {
+	const middle = Math.floor(chunk.length / 2);
+	const slack = Math.floor(chunk.length / 4);
+	const before = chunk.lastIndexOf("\n\n", middle);
+	const after = chunk.indexOf("\n\n", middle);
+	let at = middle;
+	if (before >= middle - slack && before > 0) at = before;
+	else if (after >= 0 && after <= middle + slack) at = after;
+	return [chunk.slice(0, at), chunk.slice(at).replace(/^\n\n/, "")];
+}
+
+interface ChunkedSummaryInput {
+	llmMessages: ReturnType<typeof convertToLlm>;
+	model: Model<any>;
+	maxTokens: number;
+	previousSummary: string | undefined;
+	buildPrompt: (conversationText: string, previousSummary: string | undefined, chunkIndex: number) => string;
+	complete: (promptText: string) => Promise<AssistantMessage>;
+	label: string;
+	providerScale?: number;
+}
+
+/**
+ * Summarize a span in one request when it fits, otherwise in sequential chunks: each request
+ * carries one chunk of the conversation and updates the running summary, so every request
+ * leaves room in the context window for the summary it asks the model to write. Chunks are
+ * sized by the provider scale; a chunk the provider still reports as overflowing is split in
+ * two and sent again.
+ */
+async function summarizeChunked(input: ChunkedSummaryInput): Promise<{ text: string; usage: Usage }> {
+	const { llmMessages, model, maxTokens, previousSummary, buildPrompt, complete, label } = input;
+	const providerScale = normalizeProviderScale(input.providerScale);
+	const systemTokens = textTokenEstimate(SUMMARIZATION_SYSTEM_PROMPT);
+	const firstPromptTokens = textTokenEstimate(buildPrompt("", previousSummary, 0));
+	const nextPromptTokens = textTokenEstimate(buildPrompt("", "", 1)) + maxTokens;
+	const singleRequestTokens = systemTokens + firstPromptTokens + 64;
+	const chunkedRequestTokens = systemTokens + Math.max(firstPromptTokens, nextPromptTokens) + 64;
+	const promptBudget = summaryRequestPromptBudget(model, maxTokens, providerScale);
+	const serializedParts = llmMessages
+		.map((message) => serializeConversation([message]))
+		.filter((part) => part.length > 0);
+	const conversationChars =
+		serializedParts.reduce((sum, part) => sum + part.length, 0) + Math.max(0, serializedParts.length - 1) * 2;
+	const conversationTokens = Math.ceil(conversationChars / 4);
+
+	let chunks: string[];
+	if (promptBudget === undefined || conversationTokens + singleRequestTokens <= promptBudget) {
+		chunks = [serializeConversation(llmMessages)];
+	} else {
+		const availableTokens = Math.max(MIN_SUMMARY_CHUNK_TOKENS, promptBudget - chunkedRequestTokens);
+		chunks = splitSerializedMessages(serializedParts, Math.max(MIN_SUMMARY_CHUNK_CHARS, availableTokens * 4));
+	}
+
+	const contextWindow = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+	let summary = previousSummary;
+	let usage: Usage | undefined;
+	let splits = 0;
+	let index = 0;
+	while (chunks.length > 0) {
+		const chunk = chunks.shift()!;
+		const response = await complete(buildPrompt(chunk, summary, index));
+		usage = usage ? combineUsage(usage, response.usage) : response.usage;
+		const overflowed = isContextOverflow(response, contextWindow, maxTokens);
+		if (overflowed && chunk.length >= 2 * MIN_SUMMARY_CHUNK_CHARS && splits < MAX_SUMMARY_CHUNK_SPLITS) {
+			splits += 1;
+			chunks.unshift(...splitChunkInHalf(chunk));
+			continue;
+		}
+		const failure = getSummarizationFailure(response, label);
+		if (failure) throw new Error(failure);
+		if (response.content.some((block) => block.type === "toolCall")) {
+			throw new Error(`${label} attempted to call a tool`);
+		}
+		summary = contentText(response.content);
+		index += 1;
+	}
+	if (!usage) throw new Error(`${label} returned no usage`);
+	return { text: summary ?? "", usage };
+}
+
 /** Generate or update a conversation summary and return its provider usage. */
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
@@ -730,30 +885,9 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	providerCount?: ProviderCountOptions,
 ): Promise<{ text: string; usage: Usage }> {
-	const maxTokens = Math.min(
-		Math.floor(0.8 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-	);
-
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
-	// Serialize conversation to text so model doesn't try to continue it
-	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-	const llmMessages = convertToLlm(currentMessages);
-	const conversationText = serializeConversation(llmMessages);
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
-
+	const maxTokens = summaryMaxTokens(model, reserveTokens, 0.8);
 	const completionOptions = createSummarizationOptions(
 		model,
 		maxTokens,
@@ -765,26 +899,40 @@ export async function generateSummaryWithUsage(
 		sessionId,
 	);
 
-	const response = await completeSummarization(
+	// Serialize conversation to text so model doesn't try to continue it
+	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
+	const llmMessages = convertToLlm(currentMessages);
+	const buildPrompt = (conversationText: string, prior: string | undefined): string => {
+		let basePrompt = prior ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+		if (customInstructions) {
+			basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+		}
+		let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+		if (prior) {
+			promptText += `<previous-summary>\n${prior}\n</previous-summary>\n\n`;
+		}
+		promptText += basePrompt;
+		return promptText;
+	};
+
+	return summarizeChunked({
+		llmMessages,
 		model,
-		buildSummarizationContext(promptText),
-		completionOptions,
-		streamFn,
-		retry,
-		callbacks,
-	);
-
-	const failure = getSummarizationFailure(response, "Summarization");
-	if (failure) {
-		throw new Error(failure);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Summarization attempted to call a tool");
-	}
-
-	const textContent = contentText(response.content);
-
-	return { text: textContent, usage: response.usage };
+		maxTokens,
+		previousSummary,
+		buildPrompt,
+		complete: (promptText) =>
+			completeSummarization(
+				model,
+				buildSummarizationContext(promptText),
+				completionOptions,
+				streamFn,
+				retry,
+				callbacks,
+			),
+		label: "Summarization",
+		providerScale: providerCount?.providerScale,
+	});
 }
 
 // ============================================================================
@@ -957,6 +1105,392 @@ export function prepareCompaction(
 	};
 }
 
+// MindStone patch (overflow recovery): deterministic compaction when summarization fails.
+// ============================================================================
+// No-model overflow fallback
+// ============================================================================
+
+export interface OverflowFallbackDetails extends CompactionDetails {
+	fallback: {
+		reason: "summarization_failed";
+		failedSummaryError: string;
+		droppedTurns: number;
+		droppedMessages: number;
+		droppedByRole: Record<string, number>;
+		/** Messages of the current turn left out because the turn alone did not fit. */
+		droppedCurrentTurnMessages: number;
+		droppedToolResults: number;
+		shortenedMessages: number;
+		previousSummaryKept: boolean;
+		previousSummaryShortened: boolean;
+		providerScale: number;
+		keepWindowShare: number;
+		/** The retained context in provider tokens (characters/4 times the provider scale), with the system prompt and tools. */
+		estimatedTokensAfter: number;
+		/** Provider tokens the retained context was cut to fit. */
+		targetTokens: number;
+	};
+}
+
+export interface OverflowFallbackCompaction {
+	summary: string;
+	firstKeptEntryId: string;
+	tokensBefore: number;
+	estimatedTokensAfter: number;
+	details: OverflowFallbackDetails;
+	edits: Array<{ targetId: string; replacement: { content: ContextEditableContent } }>;
+}
+
+export interface OverflowFallbackOptions extends ProviderCountOptions {
+	/** Characters/4 tokens every request sends besides its messages: the system prompt and the tool schemas. */
+	overheadTokens?: number;
+	/** Share of the context window, in provider tokens, the retained context may use (default 0.6). */
+	keepWindowShare?: number;
+}
+
+export const FALLBACK_KEEP_WINDOW_SHARE = 0.6;
+const MIN_FALLBACK_MESSAGE_TOKENS = 256;
+const FALLBACK_NOTE_RESERVE_CHARS = 1200;
+const PREVIOUS_SUMMARY_MAX_CHARS = 8000;
+const DROPPED_REQUEST_MAX_CHARS = 2000;
+const DROPPED_TOOL_RESULT_NOTE = "[tool result dropped to fit the context window]";
+const DROPPED_MESSAGE_NOTE = "[message content dropped to fit the context window]";
+const SHORTENED_MESSAGE_NOTE = "[earlier content shortened to fit the context window]";
+const SHORTENED_ARGUMENTS_NOTE = "[tool call arguments shortened to fit the context window]";
+
+function editableContentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	let text = "";
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const record = block as { type?: unknown; text?: unknown };
+		if (record.type === "text" && typeof record.text === "string") text += record.text;
+	}
+	return text;
+}
+
+function shortenFallbackText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const marker = `\n${SHORTENED_MESSAGE_NOTE}\n`;
+	if (maxChars <= marker.length + 8) return DROPPED_MESSAGE_NOTE;
+	const available = maxChars - marker.length;
+	const head = Math.ceil(available * 0.6);
+	const tail = available - head;
+	return `${text.slice(0, head)}${marker}${tail > 0 ? text.slice(text.length - tail) : ""}`;
+}
+
+/** A tool call whose arguments fit maxChars, or the same call with its arguments replaced by a shortened preview. */
+function shortenToolCall(call: Record<string, unknown>, maxChars: number): Record<string, unknown> {
+	const name = typeof call.name === "string" ? call.name : "";
+	const json = JSON.stringify(call.arguments ?? {});
+	if (name.length + json.length <= maxChars) return call;
+	const previewChars = Math.max(0, maxChars - name.length - SHORTENED_ARGUMENTS_NOTE.length - 32);
+	const preview = previewChars > 0 ? shortenFallbackText(json, previewChars) : "";
+	return {
+		...call,
+		arguments: preview ? { note: SHORTENED_ARGUMENTS_NOTE, preview } : { note: SHORTENED_ARGUMENTS_NOTE },
+	};
+}
+
+function fallbackReplacementForEntry(
+	entry: ProjectedSessionEntry,
+	maxChars: number,
+): ContextEditableContent | undefined {
+	const projected = entry.messages[0] as { role?: string; content?: unknown } | undefined;
+	if (!projected?.role) return undefined;
+	if (projected.role === "user" || projected.role === "custom" || projected.role === "toolResult") {
+		const text = editableContentText(projected.content);
+		if (!text) return DROPPED_MESSAGE_NOTE;
+		return shortenFallbackText(text, maxChars);
+	}
+	if (projected.role === "assistant") {
+		// Thinking is left out of a shortened reply; its text and tool calls share what is left.
+		const blocks = Array.isArray(projected.content) ? (projected.content as Array<Record<string, unknown>>) : [];
+		const toolCalls = blocks.filter((block) => block && block.type === "toolCall");
+		const text = blocks
+			.map((block) => (block.type === "text" && typeof block.text === "string" ? block.text : ""))
+			.join("");
+		if (toolCalls.length === 0) return [{ type: "text", text: shortenFallbackText(text, maxChars) }];
+		const textChars = Math.min(text.length, Math.floor(maxChars / 4));
+		const perCallChars = Math.max(64, Math.floor((maxChars - textChars) / toolCalls.length));
+		const replacementBlocks: Array<Record<string, unknown>> = [];
+		if (textChars > 0) replacementBlocks.push({ type: "text", text: shortenFallbackText(text, textChars) });
+		for (const call of toolCalls) replacementBlocks.push(shortenToolCall(call, perCallChars));
+		return replacementBlocks as unknown as ContextEditableContent;
+	}
+	return undefined;
+}
+
+function contextMessageTokens(entry: ProjectedSessionEntry): number {
+	return entry.messages.reduce((sum, message) => (message.role === "system" ? sum : sum + estimateTokens(message)), 0);
+}
+
+function replacementTokens(entry: ProjectedSessionEntry, content: ContextEditableContent): number {
+	const original = entry.messages[0] as AgentMessage | undefined;
+	if (!original) return 0;
+	const normalized =
+		(original.role === "assistant" || original.role === "toolResult") && typeof content === "string"
+			? [{ type: "text" as const, text: content }]
+			: content;
+	return estimateTokens({ ...original, content: normalized } as AgentMessage);
+}
+
+function isEditableFallbackEntry(entry: ProjectedSessionEntry): boolean {
+	if (entry.messages.length === 0) return false;
+	if (entry.sourceEntry.type === "custom_message") return true;
+	if (entry.sourceEntry.type !== "message") return false;
+	const role = entry.sourceEntry.message.role;
+	return role === "user" || role === "assistant" || role === "toolResult";
+}
+
+/**
+ * Cut context without asking a model when overflow recovery's summary cannot be produced.
+ *
+ * Everything is measured in provider tokens: characters/4 times the provider scale, with the
+ * system prompt and tools counted. The retained context must fit `keepWindowShare` of the
+ * window. In order, until it fits:
+ * 1. keep the oldest turn from which the rest fits, dropping older turns;
+ * 2. replace the oldest tool results of the kept turns with a short note;
+ * 3. shorten the largest kept user, assistant (text and tool call arguments) and custom messages;
+ * 4. leave out the oldest messages of the current turn, keeping its request in the summary.
+ * The previous compaction summary is kept, shortened when it is long. The summary says what
+ * was dropped or shortened. Undefined when nothing needs cutting, so the caller does not send
+ * the same context again; shortening an earlier fallback's own summary does not count as a cut.
+ */
+export function prepareOverflowFallbackCompaction(
+	pathEntries: SessionEntry[],
+	contextWindow: number,
+	failedSummaryError: string,
+	options?: OverflowFallbackOptions,
+): OverflowFallbackCompaction | undefined {
+	const projection = buildSessionProjection(pathEntries);
+	const entries = projection.entries;
+	if (entries.length === 0) return undefined;
+
+	const scale = normalizeProviderScale(options?.providerScale);
+	const overheadTokens =
+		options?.overheadTokens !== undefined && Number.isFinite(options.overheadTokens)
+			? Math.max(0, Math.ceil(options.overheadTokens))
+			: 0;
+	const requestedShare = options?.keepWindowShare;
+	const keepWindowShare =
+		requestedShare !== undefined && Number.isFinite(requestedShare) && requestedShare > 0
+			? Math.min(0.9, requestedShare)
+			: FALLBACK_KEEP_WINDOW_SHARE;
+
+	const prevCompactionIndex = entries.findIndex(
+		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
+	);
+	const boundaryStart = prevCompactionIndex >= 0 ? prevCompactionIndex + 1 : 0;
+	const prevCompaction =
+		prevCompactionIndex >= 0 ? (entries[prevCompactionIndex].sourceEntry as CompactionEntry) : undefined;
+
+	const entryTokens = entries.map(contextMessageTokens);
+	const tokensBefore = Math.ceil((overheadTokens + entryTokens.reduce((sum, tokens) => sum + tokens, 0)) * scale);
+	const suffixTokens = (from: number): number => {
+		let total = 0;
+		for (let i = from; i < entries.length; i += 1) total += entryTokens[i]!;
+		return total;
+	};
+
+	// The summary: the previous summary (shortened when long), what was dropped, and the dropped request.
+	const targetProviderTokens = contextWindow > 0 ? Math.floor(contextWindow * keepWindowShare) : 0;
+	const targetMessageTokens =
+		contextWindow > 0
+			? Math.max(MIN_FALLBACK_MESSAGE_TOKENS, Math.floor(targetProviderTokens / scale) - overheadTokens)
+			: undefined;
+	const previousSummaryChars =
+		targetMessageTokens !== undefined
+			? Math.min(PREVIOUS_SUMMARY_MAX_CHARS, Math.floor(targetMessageTokens * 4 * 0.1))
+			: PREVIOUS_SUMMARY_MAX_CHARS;
+	const previousSummary = prevCompaction ? shortenFallbackText(prevCompaction.summary, previousSummaryChars) : "";
+	const summaryReserveTokens = Math.ceil(
+		(previousSummary.length + FALLBACK_NOTE_RESERVE_CHARS + DROPPED_REQUEST_MAX_CHARS) / 4,
+	);
+	const targetTokens =
+		targetMessageTokens !== undefined ? Math.max(0, targetMessageTokens - summaryReserveTokens) : undefined;
+	const fits = (tokens: number): boolean => targetTokens === undefined || tokens <= targetTokens;
+
+	// 1. Keep the oldest turn from which the rest fits.
+	let turnStarts: number[] = [];
+	for (let i = boundaryStart; i < entries.length; i += 1) {
+		if (isProjectedTurnStart(entries[i]!)) turnStarts.push(i);
+	}
+	if (turnStarts.length === 0) {
+		for (let i = boundaryStart; i < entries.length; i += 1) {
+			const entry = entries[i]!;
+			if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) {
+				turnStarts = [i];
+				break;
+			}
+		}
+	}
+	if (turnStarts.length === 0) return undefined;
+	const latestTurnStart = turnStarts[turnStarts.length - 1]!;
+	let cutIndex = turnStarts.find((index) => fits(suffixTokens(index))) ?? latestTurnStart;
+	const droppedEntries = entries.slice(boundaryStart, cutIndex);
+	const droppedTurns = droppedEntries.filter((entry) => isProjectedTurnStart(entry)).length;
+
+	const edits = new Map<number, ContextEditableContent>();
+	let keptTokens = suffixTokens(cutIndex);
+	let droppedToolResults = 0;
+	let shortenedMessages = 0;
+
+	// 2. Replace the oldest kept tool results with a note.
+	const noteTokens = Math.ceil(DROPPED_TOOL_RESULT_NOTE.length / 4);
+	for (let i = cutIndex; i < entries.length && !fits(keptTokens); i += 1) {
+		const entry = entries[i]!;
+		if (!isEditableFallbackEntry(entry) || entry.messages[0]?.role !== "toolResult") continue;
+		if (entryTokens[i]! <= noteTokens) continue;
+		edits.set(i, DROPPED_TOOL_RESULT_NOTE);
+		keptTokens -= entryTokens[i]! - noteTokens;
+		entryTokens[i] = noteTokens;
+		droppedToolResults += 1;
+	}
+
+	// 3. Shorten the largest kept user, assistant and custom messages, only as much as needed.
+	if (!fits(keptTokens) && targetTokens !== undefined) {
+		const shrinkable = entries
+			.map((entry, index) => ({ entry, index }))
+			.filter(({ entry, index }) => {
+				if (index < cutIndex || !isEditableFallbackEntry(entry)) return false;
+				const role = entry.messages[0]?.role;
+				return role === "user" || role === "assistant" || role === "custom";
+			})
+			.sort((a, b) => entryTokens[b.index]! - entryTokens[a.index]! || a.index - b.index);
+		for (const { entry, index } of shrinkable) {
+			if (fits(keptTokens)) break;
+			const current = entryTokens[index]!;
+			const needed = keptTokens - targetTokens;
+			const maxChars = Math.max(0, (current - needed) * 4 - 4);
+			const replacement = fallbackReplacementForEntry(entry, maxChars);
+			if (replacement === undefined) continue;
+			const after = replacementTokens(entry, replacement);
+			if (after >= current) continue;
+			edits.set(index, replacement);
+			keptTokens -= current - after;
+			entryTokens[index] = after;
+			shortenedMessages += 1;
+		}
+	}
+
+	// 4. Leave out the oldest messages of the current turn when it still does not fit.
+	let droppedRequest: string | undefined;
+	let droppedCurrentTurnMessages = 0;
+	if (!fits(keptTokens)) {
+		const laterCuts: number[] = [];
+		for (let i = cutIndex + 1; i < entries.length; i += 1) {
+			const entry = entries[i]!;
+			if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) laterCuts.push(i);
+		}
+		if (laterCuts.length > 0) {
+			const nextCut = laterCuts.find((index) => fits(suffixTokens(index))) ?? laterCuts[laterCuts.length - 1]!;
+			for (let i = cutIndex; i < nextCut; i += 1) {
+				const entry = entries[i]!;
+				if (droppedRequest === undefined && entry.messages[0]?.role === "user") {
+					const original = entries[i]!.messages[0] as { content?: unknown };
+					droppedRequest = shortenFallbackText(editableContentText(original.content), DROPPED_REQUEST_MAX_CHARS);
+				}
+				droppedCurrentTurnMessages += entry.messages.filter((message) => message.role !== "system").length;
+				if (edits.has(i)) {
+					if (entry.messages[0]?.role === "toolResult") droppedToolResults -= 1;
+					else shortenedMessages -= 1;
+					edits.delete(i);
+				}
+			}
+			cutIndex = nextCut;
+			keptTokens = suffixTokens(cutIndex);
+		}
+	}
+
+	const droppedMessages = droppedEntries.flatMap((entry) =>
+		entry.messages.filter((message) => message.role !== "system"),
+	);
+	const previousSummaryShortened =
+		Boolean(prevCompaction) && previousSummary.length < (prevCompaction?.summary.length ?? 0);
+	// Shortening an earlier fallback's own summary again is not a cut: that summary only says what an
+	// earlier fallback dropped, so counting it would let a fallback that removes nothing be applied again
+	// on every retry.
+	const previousIsFallback = Boolean((prevCompaction?.details as { fallback?: unknown } | undefined)?.fallback);
+	const previousSummaryCut = previousSummaryShortened && !previousIsFallback;
+	// A fallback that cuts nothing would only send the same context again.
+	if (droppedMessages.length === 0 && edits.size === 0 && droppedCurrentTurnMessages === 0 && !previousSummaryCut) {
+		return undefined;
+	}
+	const droppedRoles: Record<string, number> = {};
+	for (const message of droppedMessages) {
+		droppedRoles[message.role] = (droppedRoles[message.role] ?? 0) + 1;
+	}
+	const roleSummary = Object.entries(droppedRoles)
+		.map(([role, count]) => `${count} ${role === "toolResult" ? "tool result" : role}${count === 1 ? "" : "s"}`)
+		.join(", ");
+	const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
+	const summaryLines: string[] = [
+		"[Context overflow fallback] A summary could not be generated, so context was cut without a model call to fit the context window.",
+		`Dropped ${plural(droppedTurns, "earlier turn")} (${plural(droppedMessages.length, "message")}${roleSummary ? `: ${roleSummary}` : ""}).`,
+	];
+	if (droppedToolResults > 0) {
+		summaryLines.push(`Replaced ${plural(droppedToolResults, "older tool result")} with a short note.`);
+	}
+	if (shortenedMessages > 0) {
+		summaryLines.push(`Shortened ${plural(shortenedMessages, "oversized message")}.`);
+	}
+	if (droppedCurrentTurnMessages > 0) {
+		summaryLines.push(`Left out the first ${plural(droppedCurrentTurnMessages, "message")} of the current turn.`);
+		if (droppedRequest) summaryLines.push(`The current turn's request was:\n${droppedRequest}`);
+	}
+	if (prevCompaction) {
+		summaryLines.push(
+			previousSummaryShortened
+				? `The earlier summary follows, shortened:\n${previousSummary}`
+				: `The earlier summary follows:\n${previousSummary}`,
+		);
+	}
+	summaryLines.push(
+		"The conversation continues from the latest kept message. In your next reply, say once, briefly, that earlier context was dropped to fit the context window.",
+	);
+	const summary = summaryLines.join("\n");
+	const summaryTokens = Math.ceil(summary.length / 4);
+	const estimatedTokensAfter = Math.ceil((overheadTokens + keptTokens + summaryTokens) * scale);
+
+	const previousDetails =
+		prevCompaction?.details && typeof prevCompaction.details === "object"
+			? (prevCompaction.details as Partial<CompactionDetails>)
+			: undefined;
+	const details: OverflowFallbackDetails = {
+		readFiles: Array.isArray(previousDetails?.readFiles) ? previousDetails.readFiles : [],
+		modifiedFiles: Array.isArray(previousDetails?.modifiedFiles) ? previousDetails.modifiedFiles : [],
+		fallback: {
+			reason: "summarization_failed",
+			failedSummaryError,
+			droppedTurns,
+			droppedMessages: droppedMessages.length,
+			droppedByRole: droppedRoles,
+			droppedCurrentTurnMessages,
+			droppedToolResults,
+			shortenedMessages,
+			previousSummaryKept: Boolean(prevCompaction),
+			previousSummaryShortened,
+			providerScale: scale,
+			keepWindowShare,
+			estimatedTokensAfter,
+			targetTokens: targetProviderTokens,
+		},
+	};
+
+	return {
+		summary,
+		firstKeptEntryId: entries[cutIndex]!.sourceEntry.id,
+		tokensBefore,
+		estimatedTokensAfter,
+		details,
+		edits: [...edits.entries()]
+			.sort(([a], [b]) => a - b)
+			.map(([index, content]) => ({ targetId: entries[index]!.sourceEntry.id, replacement: { content } })),
+	};
+}
+
 // ============================================================================
 // Main compaction function
 // ============================================================================
@@ -997,6 +1531,7 @@ export async function compact(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	providerCount?: ProviderCountOptions,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -1032,6 +1567,7 @@ export async function compact(
 				retry,
 				callbacks,
 				sessionId,
+				providerCount,
 			);
 			historyText = historyResult.text;
 			historyUsage = historyResult.usage;
@@ -1049,6 +1585,7 @@ export async function compact(
 			retry,
 			callbacks,
 			sessionId,
+			providerCount,
 		);
 		// Merge into single summary
 		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
@@ -1070,6 +1607,7 @@ export async function compact(
 			retry,
 			callbacks,
 			sessionId,
+			providerCount,
 		);
 		summary = result.text;
 		summaryUsage = result.usage;
@@ -1108,34 +1646,44 @@ async function generateTurnPrefixSummary(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	providerCount?: ProviderCountOptions,
 ): Promise<{ text: string; usage: Usage }> {
-	const maxTokens = Math.min(
-		Math.floor(0.5 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-	); // Smaller budget for turn prefix
-	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
-	const promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-
-	const response = await completeSummarization(
+	const maxTokens = summaryMaxTokens(model, reserveTokens, 0.5); // Smaller budget for turn prefix
+	const completionOptions = createSummarizationOptions(
 		model,
-		buildSummarizationContext(promptText),
-		createSummarizationOptions(model, maxTokens, apiKey, headers, env, signal, thinkingLevel, sessionId),
-		streamFn,
-		retry,
-		callbacks,
+		maxTokens,
+		apiKey,
+		headers,
+		env,
+		signal,
+		thinkingLevel,
+		sessionId,
 	);
-
-	const failure = getSummarizationFailure(response, "Turn prefix summarization");
-	if (failure) {
-		throw new Error(failure);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Turn prefix summarization attempted to call a tool");
-	}
-
-	return {
-		text: contentText(response.content),
-		usage: response.usage,
+	const llmMessages = convertToLlm(messages);
+	const buildPrompt = (conversationText: string, prior: string | undefined): string => {
+		if (!prior) {
+			return `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+		}
+		// A later part of a turn prefix too large for one request: merge it into the summary so far.
+		return `# Conversation\n${conversationText}\n\n<previous-summary>\n${prior}\n</previous-summary>\n\n# Instructions\nThe summary in <previous-summary> covers the earlier part of this turn prefix, and the messages above continue it. Return one updated summary of the whole prefix.\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	};
+
+	return summarizeChunked({
+		llmMessages,
+		model,
+		maxTokens,
+		previousSummary: undefined,
+		buildPrompt,
+		complete: (promptText) =>
+			completeSummarization(
+				model,
+				buildSummarizationContext(promptText),
+				completionOptions,
+				streamFn,
+				retry,
+				callbacks,
+			),
+		label: "Turn prefix summarization",
+		providerScale: providerCount?.providerScale,
+	});
 }

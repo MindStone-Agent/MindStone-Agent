@@ -1266,6 +1266,37 @@ function piSessionEventCallbackFromMetadata(metadata: Record<string, unknown> | 
   return typeof value === "function" ? value as PiSessionEventCallback : undefined;
 }
 
+/**
+ * The gateway log line for a failed overflow recovery (#642): Pi's model summary failed and its no-model
+ * fallback cut the context instead (with what it dropped), or recovery failed outright. Undefined for every
+ * other event, including a recovery whose summary succeeded.
+ */
+export function piSessionOverflowRecoveryLog(event: PiAgentEvent): string | undefined {
+  const record = event as unknown as {
+    type?: unknown;
+    reason?: unknown;
+    errorMessage?: unknown;
+    result?: { details?: { fallback?: Record<string, unknown> } } | undefined;
+  };
+  if (record.type !== "compaction_end" || record.reason !== "overflow") return undefined;
+  const fallback = record.result?.details?.fallback;
+  if (fallback && typeof fallback === "object") {
+    const failed = typeof fallback.failedSummaryError === "string" && fallback.failedSummaryError.trim()
+      ? fallback.failedSummaryError.trim()
+      : "summary generation failed";
+    const count = (key: string): number => numberValue(fallback[key]) ?? 0;
+    const after = numberValue(fallback.estimatedTokensAfter);
+    const target = numberValue(fallback.targetTokens);
+    const scale = numberValue(fallback.providerScale);
+    const fit = after !== undefined && target !== undefined ? `; about ${after} tokens kept for a target of ${target}` : "";
+    const scaled = scale !== undefined ? `; provider scale ${scale.toFixed(2)}` : "";
+    return `[mindstone] [chat] context overflow recovery failed: ${failed} (no-model fallback dropped ${count("droppedMessages")} earlier messages, left out ${count("droppedCurrentTurnMessages")} messages of the current turn, replaced ${count("droppedToolResults")} tool results and shortened ${count("shortenedMessages")} messages${fit}${scaled})`;
+  }
+  const errorMessage = typeof record.errorMessage === "string" && record.errorMessage.trim() ? record.errorMessage.trim() : undefined;
+  if (errorMessage) return `[mindstone] [chat] context overflow recovery failed: ${errorMessage}`;
+  return undefined;
+}
+
 export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEventCapture; record: (event: PiAgentEvent) => PiSessionEventSummary } {
   const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
@@ -1707,6 +1738,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           quotaRetryCancelled = true;
           queueMicrotask(() => { session.abortRetry?.(); });
         }
+        const overflowLog = piSessionOverflowRecoveryLog(event);
+        if (overflowLog) console.warn(overflowLog);
         // The usage ledger (#323): each model call the session makes (a reply, a tool round, a compaction).
         recordPiSessionUsageEvent(event, model, usageClock);
         // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call

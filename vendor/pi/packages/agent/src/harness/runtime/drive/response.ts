@@ -186,9 +186,11 @@ export async function publishResponse<TContext extends object | undefined>(
 	response: SettledAssistantMessage,
 	options: { recovery?: true } = {},
 ): Promise<ProcedureResult> {
+	// MindStone patch (near-zero length overflow): a reply that used its whole output limit is not overflow.
 	const overflow =
 		intent.at === "assistant.effect_pending" &&
-		(isContextOverflow(response, intent.contextWindow) || isRecoverableLength(response, intent.intendedOutputLimit));
+		(isContextOverflow(response, intent.contextWindow, intent.intendedOutputLimit) ||
+			isRecoverableLength(response, intent.intendedOutputLimit));
 	const overflowPreparation =
 		overflow && !intent.generationContext.overflowRecoveryUsed
 			? await prepareOverflowCompaction(lane, drive, intent)

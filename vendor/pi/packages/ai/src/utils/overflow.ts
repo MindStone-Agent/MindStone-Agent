@@ -29,8 +29,10 @@ import type { AssistantMessage } from "../types.ts";
  * - Mistral: "Prompt contains X tokens ... too large for model with Y maximum context length"
  * - z.ai: `{"code":"1261","message":"Prompt too long"}` or silent overflow via usage.input > contextWindow
  * - Xiaomi MiMo: Truncates input to fill contextWindow exactly, then returns finish_reason "length"
- *   with output=0 (no room left to generate). Detected via stopReason "length" + zero output +
+ *   with output=0 (no room left to generate). Detected via stopReason "length" + near-zero output +
  *   input filling the context window.
+ * - Ollama: A full window can return finish_reason "length" with completion_tokens 1 (near-zero
+ *   output), the same signal as Xiaomi MiMo with a slightly larger minimum output.
  * - DashScope/Qwen: "Range of input length should be [1, X]" (HTTP 400 invalid_parameter_error)
  * - Ollama: Some deployments truncate silently, others return errors like "prompt too long; exceeded max context length by X tokens"
  */
@@ -78,6 +80,18 @@ const NON_OVERFLOW_PATTERNS = [
 	/too many requests/i, // Generic HTTP 429 style
 ];
 
+// MindStone patch (near-zero length overflow): a length stop with near-zero output at a full window counts as overflow.
+/** A length stop with at most this much output at a full context window is treated as overflow. */
+export const NEAR_ZERO_OUTPUT_TOKENS = 32;
+
+/** Zero output, or near-zero output that stopped short of the requested output limit. */
+function isNearZeroOutput(output: number, maxOutputTokens: number | undefined): boolean {
+	if (output === 0) return true;
+	if (output > NEAR_ZERO_OUTPUT_TOKENS) return false;
+	return !(maxOutputTokens !== undefined && maxOutputTokens > 0 && output >= maxOutputTokens);
+}
+// End MindStone patch (near-zero length overflow).
+
 /**
  * Check if an assistant message represents a context overflow error.
  *
@@ -86,8 +100,8 @@ const NON_OVERFLOW_PATTERNS = [
  *    specific error message pattern.
  * 2. Silent overflow: Some providers accept overflow requests and return
  *    successfully. For these, we check if usage.input exceeds the context window.
- * 3. Length-stop overflow: Xiaomi MiMo can return "length" with zero output when
- *    the input fills the context window.
+ * 3. Length-stop overflow: a provider can return "length" with zero or near-zero output
+ *    when the input fills the context window (Xiaomi MiMo reports 0, Ollama can report 1).
  *
  * ## Reliability by Provider
  *
@@ -113,7 +127,9 @@ const NON_OVERFLOW_PATTERNS = [
  * - z.ai: Sometimes accepts overflow silently (detectable via usage.input > contextWindow),
  *   sometimes returns rate limit errors. Pass contextWindow param to detect silent overflow.
  * - Xiaomi MiMo: Truncates input to fit contextWindow then returns stopReason "length" with
- *   output=0. Pass contextWindow param to detect via the "filled context + zero output" signal.
+ *   output=0. Pass contextWindow param to detect via the "filled context + near-zero output" signal.
+ * - Ollama: Can return stopReason "length" with completion_tokens 1 at a full window; detected the
+ *   same way.
  * - Ollama: May truncate input silently for some setups, but may also return explicit
  *   overflow errors that match the patterns above. Silent truncation still cannot be
  *   detected here because we do not know the expected token count.
@@ -131,9 +147,16 @@ const NON_OVERFLOW_PATTERNS = [
  *
  * @param message - The assistant message to check
  * @param contextWindow - Optional context window size for detecting silent overflow (z.ai)
+ * @param maxOutputTokens - Optional output limit the request asked for, before any context-based
+ *   clamping. A length stop whose output reached it ran out of output budget, not context, so it
+ *   is not counted as a near-zero overflow (output exactly 0 still is).
  * @returns true if the message indicates a context overflow
  */
-export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
+export function isContextOverflow(
+	message: AssistantMessage,
+	contextWindow?: number,
+	maxOutputTokens?: number,
+): boolean {
 	// Case 1: Check error message patterns
 	if (message.stopReason === "error" && message.errorMessage) {
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
@@ -156,10 +179,11 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 		}
 	}
 
-	// Case 3: Length-stop overflow (Xiaomi MiMo style) - server truncates oversized input
-	// to fit the context window, leaving no room for output. Returns stopReason "length"
-	// with output=0 and input+cacheRead filling the context window.
-	if (contextWindow && message.stopReason === "length" && message.usage.output === 0) {
+	// MindStone patch (near-zero length overflow): some providers report 1 output token, not 0.
+	// Case 3: Length-stop overflow - server truncates or fills the context window, leaving no
+	// room for output. Returns stopReason "length" with zero or near-zero output (some providers
+	// report 0, Ollama can report 1) and input+cacheRead filling the context window.
+	if (contextWindow && message.stopReason === "length" && isNearZeroOutput(message.usage.output, maxOutputTokens)) {
 		const inputTokens = message.usage.input + message.usage.cacheRead;
 		if (inputTokens >= contextWindow * 0.99) {
 			return true;

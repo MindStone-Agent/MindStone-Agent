@@ -40,7 +40,12 @@ export type MindStonePiContext = {
 };
 
 export type MindStonePiContextResult = {
-  messages: MindStonePiContextMessage[];
+  messages?: MindStonePiContextMessage[];
+  /**
+   * The provider's own ratio for the last answered request this window sent (#642), so Pi's overflow recovery
+   * sizes its cuts by what the provider counted for what was actually sent, not for the whole stored conversation.
+   */
+  providerScale?: number;
 };
 
 export type MindStonePiContextHandler = (
@@ -175,6 +180,12 @@ export const WINDOW_FIXED_MARGIN = 1.1;
 /** A calibrated margin stays in [1.0, 1.5]: it only raises the count, and never by more than half. */
 const WINDOW_MARGIN_MIN = 1;
 const WINDOW_MARGIN_MAX = 1.5;
+/**
+ * The provider's own count over the window's characters / 4 for the same request, held at most this (#642). When the
+ * provider counts more than the margin allows for, this ratio is the floor under the count, so a turn that grows
+ * inside one tool loop reaches the ceiling before the provider's limit.
+ */
+const WINDOW_PROVIDER_RATIO_MAX = 4;
 /** The reply's reservation is at most this share of the window (see replyReservation). */
 export const WINDOW_REPLY_SHARE_MAX = 0.25;
 
@@ -244,10 +255,17 @@ export type WindowRequestCounts = {
   replyTokens: number;
   margin: number;
   marginSource: "calibrated" | "fixed";
+  /** The provider's own ratio for the last request, when known (#642). */
+  providerRatio?: number;
 };
 
+/** What characters / 4 is multiplied by: the margin, or the provider's own ratio when that is larger (#642). */
+function countMultiplier(counts: WindowRequestCounts): number {
+  return Math.max(counts.margin, counts.providerRatio ?? 0);
+}
+
 function windowUsed(messageTokens: number, counts: WindowRequestCounts): number {
-  return Math.ceil((counts.systemTokens + counts.toolTokens + messageTokens) * counts.margin) + counts.replyTokens + PI_CONTEXT_SAFETY_TOKENS;
+  return Math.ceil((counts.systemTokens + counts.toolTokens + messageTokens) * countMultiplier(counts)) + counts.replyTokens + PI_CONTEXT_SAFETY_TOKENS;
 }
 
 function protectedIndexes(messages: MindStonePiContextMessage[], minRecentMessages: number): Set<number> {
@@ -306,7 +324,8 @@ export type WindowCut = {
 
 /**
  * The sliding window (#509, #519): what a request counts is everything the provider counts, the system prompt,
- * the tool schemas and the messages (characters / 4, times the margin), plus the reply's reservation and Pi's own
+ * the tool schemas and the messages (characters / 4, times the margin or the provider's own ratio when that is larger),
+ * plus the reply's reservation and Pi's own
  * 4,096. At ceilingPercent of the window the oldest turns are left out until it is at floorPercent, always keeping
  * the newest minRecentMessages. A request the protected messages alone put over the window goes out as it is,
  * and Pi's overflow recovery handles it.
@@ -361,7 +380,7 @@ function withCurrentUsage(messages: MindStonePiContextMessage[], counts: WindowR
   });
   if (lastWithUsage === -1) return messages;
   const upTo = messages.slice(0, lastWithUsage + 1).reduce((total, message) => total + estimateMessageTokens(message), 0);
-  const tokens = Math.ceil((counts.systemTokens + counts.toolTokens + upTo) * counts.margin);
+  const tokens = Math.ceil((counts.systemTokens + counts.toolTokens + upTo) * countMultiplier(counts));
   const out = messages.slice();
   const original = out[lastWithUsage]!;
   out[lastWithUsage] = { ...original, usage: { ...(original.usage as Record<string, unknown>), input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens } };
@@ -371,10 +390,12 @@ function withCurrentUsage(messages: MindStonePiContextMessage[], counts: WindowR
 /**
  * The margin, one calibration slot per session (#519): the provider's own count of the last request this window
  * sent, over the window's characters / 4 for it, kept in [1.0, 1.5]; the fixed 1.10 until that has been seen, after
- * a gateway restart and after a model switch. When a reply comes back with no usage, the last calibrated value is
- * kept. In memory only.
+ * a gateway restart and after a model switch. The same ratio, held at most 4, is kept as the provider ratio (#642), a
+ * floor under the count when the provider counts more than the margin allows for. Because a reply is only paired with
+ * the request it answered, a reply kept from before a compaction or a retry never calibrates a later, smaller request.
+ * When a reply comes back with no usage, the last calibrated values are kept. In memory only.
  */
-const lastRequests = new Map<string, { modelKey: string; estimate: number; seenReply: number; margin?: number }>();
+const lastRequests = new Map<string, { modelKey: string; estimate: number; seenReply: number; margin?: number; providerRatio?: number }>();
 const LAST_REQUESTS_MAX = 2_000;
 
 function providerPromptTokens(message: MindStonePiContextMessage): number {
@@ -390,7 +411,7 @@ function newestReplyTime(messages: MindStonePiContextMessage[]): number {
   return reply && typeof reply.timestamp === "number" && Number.isFinite(reply.timestamp) ? reply.timestamp : 0;
 }
 
-function windowMargin(sessionKey: string | undefined, modelKey: string, messages: MindStonePiContextMessage[]): { margin: number; source: "calibrated" | "fixed" } {
+function windowMargin(sessionKey: string | undefined, modelKey: string, messages: MindStonePiContextMessage[]): { margin: number; source: "calibrated" | "fixed"; providerRatio?: number } {
   const last = sessionKey ? lastRequests.get(sessionKey) : undefined;
   if (!last) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
   // A ratio learned on one model's tokenizer isn't reused after a switch.
@@ -404,16 +425,24 @@ function windowMargin(sessionKey: string | undefined, modelKey: string, messages
   if (counted > 0 && last.estimate > 0) {
     const margin = Math.min(WINDOW_MARGIN_MAX, Math.max(WINDOW_MARGIN_MIN, counted / last.estimate));
     last.margin = margin;
-    return { margin, source: "calibrated" };
+    last.providerRatio = Math.min(WINDOW_PROVIDER_RATIO_MAX, counted / last.estimate);
+    return { margin, source: "calibrated", providerRatio: last.providerRatio };
   }
-  return last.margin !== undefined ? { margin: last.margin, source: "calibrated" } : { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
+  return last.margin !== undefined ? { margin: last.margin, source: "calibrated", providerRatio: last.providerRatio } : { margin: WINDOW_FIXED_MARGIN, source: "fixed" };
 }
 
 function rememberRequest(sessionKey: string | undefined, modelKey: string, estimate: number, seenReply: number): void {
   if (!sessionKey) return;
   const previous = lastRequests.get(sessionKey);
   lastRequests.delete(sessionKey);
-  lastRequests.set(sessionKey, { modelKey, estimate, seenReply, ...(previous?.modelKey === modelKey && previous.margin !== undefined ? { margin: previous.margin } : {}) });
+  const kept = previous?.modelKey === modelKey ? previous : undefined;
+  lastRequests.set(sessionKey, {
+    modelKey,
+    estimate,
+    seenReply,
+    ...(kept?.margin !== undefined ? { margin: kept.margin } : {}),
+    ...(kept?.providerRatio !== undefined ? { providerRatio: kept.providerRatio } : {}),
+  });
   if (lastRequests.size > LAST_REQUESTS_MAX) lastRequests.delete(lastRequests.keys().next().value as string);
 }
 
@@ -431,7 +460,16 @@ export function createMindStoneContextPruningExtension(
   if (policy.mode !== "sliding_window") return undefined;
 
   return (api: MindStonePiExtensionApi): void => {
-    api.on("context", (event, ctx) => {
+    // The provider's own ratio this request was counted with, handed to Pi with the handler's result (#642). Pi's
+    // overflow recovery sizes its cuts by it: its own estimate pairs each reply with the whole stored conversation,
+    // which reads low once this window trims requests.
+    let requestProviderRatio: number | undefined;
+    const reportingProviderRatio = (handler: MindStonePiContextHandler): MindStonePiContextHandler => (event, ctx) => {
+      requestProviderRatio = undefined;
+      const result = handler(event, ctx) as MindStonePiContextResult | undefined;
+      return requestProviderRatio === undefined ? result : { ...result, providerScale: requestProviderRatio };
+    };
+    api.on("context", reportingProviderRatio((event, ctx) => {
       const contextWindow = ctx.model?.contextWindow ?? 0;
       const modelKey = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
       let sessionKey: string | undefined;
@@ -446,13 +484,15 @@ export function createMindStoneContextPruningExtension(
       } catch {
         systemPrompt = "";
       }
-      const { margin, source } = windowMargin(sessionKey, modelKey, event.messages);
+      const { margin, source, providerRatio } = windowMargin(sessionKey, modelKey, event.messages);
+      requestProviderRatio = providerRatio;
       const counts: WindowRequestCounts = {
         systemTokens: Math.ceil(systemPrompt.length / 4),
         toolTokens: toolSchemaTokens(api),
         replyTokens: replyReservation(ctx.model?.maxTokens, contextWindow),
         margin,
         marginSource: source,
+        ...(providerRatio !== undefined ? { providerRatio } : {}),
       };
       const cut = pruneMessagesForPolicy(event.messages, contextWindow, policy, counts);
       const sent = cut ? cut.messages : event.messages;
@@ -460,9 +500,9 @@ export function createMindStoneContextPruningExtension(
       rememberRequest(sessionKey, modelKey, counts.systemTokens + counts.toolTokens + sentMessageTokens, newestReplyTime(event.messages));
       if (!cut) return undefined;
       // One line per cut: what QA reads to see the window at work (#519).
-      console.info(`[mindstone] [window] left out ${cut.messagesBefore - cut.messagesAfter} of ${cut.messagesBefore} messages: estimated ${cut.usedAfter} of ${contextWindow} (system ${counts.systemTokens}, tools ${counts.toolTokens}, messages ${cut.messageTokensAfter}, reply ${counts.replyTokens}; margin ${counts.marginSource} ${counts.margin.toFixed(2)})`);
+      console.info(`[mindstone] [window] left out ${cut.messagesBefore - cut.messagesAfter} of ${cut.messagesBefore} messages: estimated ${cut.usedAfter} of ${contextWindow} (system ${counts.systemTokens}, tools ${counts.toolTokens}, messages ${cut.messageTokensAfter}, reply ${counts.replyTokens}; margin ${counts.marginSource} ${counts.margin.toFixed(2)}${counts.providerRatio !== undefined && counts.providerRatio > counts.margin ? `; provider ratio ${counts.providerRatio.toFixed(2)}` : ""})`);
       return { messages: withCurrentUsage(cut.messages, counts) };
-    });
+    }));
   };
 }
 

@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHarness, getMessageText, type Harness } from "./harness.ts";
+import { createHarness, getAssistantTexts, getMessageText, type Harness } from "./harness.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
 	let resolve = () => {};
@@ -1029,7 +1029,8 @@ describe("durable length recovery", () => {
 		);
 	});
 
-	it("keeps omissions and does not retry when recovery compaction fails", async () => {
+	// MindStone patch (overflow recovery): a failed recovery summary falls back to a cut without a model call.
+	it("keeps omissions and retries after a no-model fallback when recovery compaction fails", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
 			settings: {
@@ -1041,14 +1042,23 @@ describe("durable length recovery", () => {
 		harness.setResponses([
 			fauxAssistantMessage("partial response", { stopReason: "length" }),
 			fauxAssistantMessage("summary failed", { stopReason: "error", errorMessage: "summary failed" }),
-			fauxAssistantMessage("must not retry"),
+			// Built when requested, after the fallback, so its timestamp is the one a real reply would carry.
+			async () => {
+				await new Promise((done) => setTimeout(done, 2));
+				return fauxAssistantMessage("answered after fallback");
+			},
+			// The answer still fills this 1,000-token window, so it is compacted afterwards without a retry.
+			fauxAssistantMessage("follow-up summary"),
 		]);
 
 		await harness.session.prompt("x".repeat(5000));
 
 		const entries = harness.sessionManager.getEntries();
 		expect(entries.some((entry) => entry.type === "context_edit")).toBe(true);
-		expect(entries.some((entry) => entry.type === "compaction")).toBe(false);
+		const compaction = entries.find((entry) => entry.type === "compaction");
+		expect(compaction?.type === "compaction" ? compaction.details : undefined).toMatchObject({
+			fallback: { reason: "summarization_failed", shortenedMessages: 1 },
+		});
 		expect(
 			entries.some((entry) => entry.type === "message" && getMessageText(entry.message) === "partial response"),
 		).toBe(true);
@@ -1057,6 +1067,289 @@ describe("durable length recovery", () => {
 				.buildSessionProjection()
 				.messages.some((message) => getMessageText(message) === "partial response"),
 		).toBe(false);
-		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.faux.state.callCount).toBe(4);
+		expect(
+			entries.some(
+				(entry) => entry.type === "message" && getMessageText(entry.message) === "answered after fallback",
+			),
+		).toBe(true);
+		expect(harness.eventsOfType("compaction_end").map((event) => [event.reason, event.willRetry])).toEqual([
+			["overflow", true],
+			["overflow", false],
+		]);
+	});
+
+	// MindStone patch (overflow recovery): recovery stops when the retries keep overflowing.
+	/**
+	 * Every request is refused as over the window: the turn's requests as an overflow error, summary
+	 * requests as a plain error. Each reply is built when it is requested, at least 2 ms after the one
+	 * before, so its timestamp is newer than the compaction entries written in between, unless
+	 * `stampTurn` gives the refusal a timestamp of its own.
+	 */
+	function refuseEveryRequest(calls: Array<"turn" | "summary">, stampTurn?: () => number | undefined) {
+		return async (context: unknown) => {
+			await new Promise((done) => setTimeout(done, 2));
+			if (JSON.stringify(context).includes("context summarization assistant")) {
+				calls.push("summary");
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "summary failed" });
+			}
+			calls.push("turn");
+			const timestamp = stampTurn?.();
+			return fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "prompt too long; exceeded max context length by 1000 tokens",
+				...(timestamp !== undefined ? { timestamp } : {}),
+			});
+		};
+	}
+
+	type FallbackSummary = { keepWindowShare: number; targetTokens: number; providerScale: number };
+
+	function fallbackDetails(harness: Harness): FallbackSummary[] {
+		return harness.sessionManager
+			.getEntries()
+			.flatMap((entry) =>
+				entry.type === "compaction" && (entry.details as { fallback?: unknown } | undefined)?.fallback
+					? [(entry.details as { fallback: FallbackSummary }).fallback]
+					: [],
+			);
+	}
+
+	/** The latest compaction entry's timestamp on the branch, in milliseconds. */
+	function latestCompactionTimestamp(harness: Harness): number | undefined {
+		const compaction = harness.sessionManager
+			.getBranch()
+			.filter((entry) => entry.type === "compaction")
+			.at(-1);
+		return compaction ? new Date(compaction.timestamp).getTime() : undefined;
+	}
+
+	it("stops after three fallbacks when every retry overflows", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 100000, maxTokens: 100 }],
+			settings: {
+				compaction: { keepRecentTokens: 1, reserveTokens: 0 },
+				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+			},
+		});
+		harnesses.push(harness);
+		const calls: Array<"turn" | "summary"> = [];
+		harness.setResponses(Array.from({ length: 30 }, () => refuseEveryRequest(calls)));
+
+		await harness.session.prompt("x".repeat(1_000_000));
+
+		// Each fallback cuts deeper, to half the share of the one before, and there are three of them.
+		const fallbacks = fallbackDetails(harness);
+		expect(fallbacks.map((fallback) => fallback.keepWindowShare)).toEqual([0.6, 0.3, 0.15]);
+		expect(fallbacks.map((fallback) => fallback.targetTokens)).toEqual([60000, 30000, 15000]);
+		// The turn and one retry after each fallback, then recovery stops.
+		expect(calls.filter((call) => call === "turn")).toHaveLength(4);
+		const ends = harness.eventsOfType("compaction_end");
+		expect(ends.at(-1)).toMatchObject({
+			reason: "overflow",
+			willRetry: false,
+			errorMessage:
+				"Context overflow recovery failed after compacting and retrying, including 3 cuts without a model call. Try reducing context or switching to a larger-context model.",
+		});
+	});
+
+	it("keeps recovering when a retry is refused in the same millisecond as the fallback", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 100000, maxTokens: 100 }],
+			settings: {
+				compaction: { keepRecentTokens: 1, reserveTokens: 0 },
+				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+			},
+		});
+		harnesses.push(harness);
+		const calls: Array<"turn" | "summary"> = [];
+		// A reply's timestamp is set when its request starts, and a fallback's retry goes out at once, so the
+		// retry can start in the very millisecond the fallback's compaction entry was written.
+		const latestCompactionTime = (): number | undefined => latestCompactionTimestamp(harness);
+		harness.setResponses(Array.from({ length: 30 }, () => refuseEveryRequest(calls, latestCompactionTime)));
+
+		await harness.session.prompt("x".repeat(1_000_000));
+
+		expect(fallbackDetails(harness).map((fallback) => fallback.keepWindowShare)).toEqual([0.6, 0.3, 0.15]);
+		expect(calls.filter((call) => call === "turn")).toHaveLength(4);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			willRetry: false,
+			errorMessage: expect.any(String),
+		});
+	});
+
+	it("keeps recovering when a retry starts in the same millisecond as a model-summary compaction", async () => {
+		const read: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read a file",
+			parameters: Type.Object({}),
+			// About 75,000 tokens: under the window, so no threshold compaction, but over the fallback's 60 percent.
+			execute: async () => ({ content: [{ type: "text", text: "r".repeat(300_000) }], details: {} }),
+		};
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 100000, maxTokens: 100 }],
+			tools: [read],
+			settings: {
+				compaction: { keepRecentTokens: 1, reserveTokens: 0 },
+				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+			},
+		});
+		harnesses.push(harness);
+		const calls: Array<"turn" | "summary"> = [];
+		let turnRequests = 0;
+		// The turn reads a large file and is refused as over the window. The model summary succeeds and keeps the
+		// tool round, so the retry after it is refused too. That retry starts in the millisecond the summary's
+		// compaction entry was written: a reply carries its request's start time, and the retry goes out as soon
+		// as the entry is written. The fallback then replaces the tool result without a model call, and the retry
+		// after it answers.
+		harness.setResponses(
+			Array.from({ length: 10 }, () => async (context: unknown) => {
+				await new Promise((done) => setTimeout(done, 2));
+				if (JSON.stringify(context).includes("context summarization assistant")) {
+					calls.push("summary");
+					return fauxAssistantMessage("summary of the request");
+				}
+				calls.push("turn");
+				turnRequests += 1;
+				if (turnRequests === 1) return fauxAssistantMessage(fauxToolCall("read", {}), { stopReason: "toolUse" });
+				if (turnRequests === 4) return fauxAssistantMessage("answered after the cut");
+				const timestamp = turnRequests === 3 ? latestCompactionTimestamp(harness) : undefined;
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "prompt too long; exceeded max context length by 1000 tokens",
+					...(timestamp !== undefined ? { timestamp } : {}),
+				});
+			}),
+		);
+
+		await harness.session.prompt("read the big file");
+
+		const compactions = harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction");
+		// The model summary, then a fallback for the retry refused in the summary's own millisecond.
+		expect(compactions).toHaveLength(2);
+		expect(compactions[0]?.type === "compaction" ? compactions[0].details : undefined).not.toHaveProperty("fallback");
+		expect(fallbackDetails(harness)).toHaveLength(1);
+		expect(calls).toEqual(["turn", "turn", "summary", "turn", "turn"]);
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "message" && getMessageText(entry.message) === "answered after the cut"),
+		).toBe(true);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.errorMessage !== undefined)).toEqual([]);
+	});
+
+	// MindStone patch (overflow recovery): a provider scale learned on one model is not used for another.
+	/**
+	 * A session on faux-1 that learned a provider scale two ways: a context extension reports 4 for each faux-1
+	 * request, and a faux-1 reply on the branch counted 2.5 times characters/4. Then the session switches to
+	 * faux-2, whose provider has reported nothing yet. Both models have a 100,000-token window. The first turn is
+	 * about 30,000 characters/4 tokens, the second about 2,000.
+	 */
+	async function sessionSwitchedAfterLearningScale(): Promise<Harness> {
+		const harness = await createHarness({
+			models: [
+				{ id: "faux-1", contextWindow: 100000, maxTokens: 1000 },
+				{ id: "faux-2", contextWindow: 100000, maxTokens: 1000 },
+			],
+			settings: {
+				// A summary covers the first turn and keeps the second whole.
+				compaction: { keepRecentTokens: 1000, reserveTokens: 2000 },
+				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+			},
+			extensionFactories: [
+				(pi) => {
+					pi.on("context", (_event, ctx) => (ctx.model?.id === "faux-1" ? { providerScale: 4 } : undefined));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("first answer")]);
+		await harness.session.prompt(`first question ${"a".repeat(120_000)}`);
+		const first = harness.getModel("faux-1")!;
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: `second question ${"b".repeat(8_000)}` }],
+			timestamp: Date.now(),
+		});
+		const reply = fauxAssistantMessage("second answer");
+		harness.sessionManager.appendMessage({
+			...reply,
+			api: first.api,
+			provider: first.provider,
+			model: first.id,
+			// About 32,000 characters/4 tokens were sent; the provider counted 2.5 times that.
+			usage: { ...reply.usage, input: 80_000, totalTokens: 80_000 },
+		});
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+		await harness.session.setModel(harness.getModel("faux-2")!);
+		return harness;
+	}
+
+	it("sizes a summary after a model switch by the new model's count, not the old model's", async () => {
+		const harness = await sessionSwitchedAfterLearningScale();
+		let summaryRequests = 0;
+		harness.setResponses(
+			Array.from({ length: 10 }, () => () => {
+				summaryRequests += 1;
+				return fauxAssistantMessage(`summary part ${summaryRequests}`);
+			}),
+		);
+
+		await harness.session.compact();
+
+		// The first turn's 30,000 tokens fit one request at faux-2's scale of 1 (about 57,000 a request). Faux-1's
+		// scale, 2.5 from its reply or 4 from the extension, leaves at most about 23,000 and sends it in parts.
+		expect(summaryRequests).toBe(1);
+	});
+
+	it("sizes a fallback after a model switch by the new model's count, not the old model's", async () => {
+		const harness = await sessionSwitchedAfterLearningScale();
+		harness.setResponses(
+			Array.from({ length: 10 }, () => async (context: unknown) => {
+				await new Promise((done) => setTimeout(done, 2));
+				if (JSON.stringify(context).includes("context summarization assistant")) {
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: "summary failed" });
+				}
+				if (JSON.stringify(context).includes("[Context overflow fallback]"))
+					return fauxAssistantMessage("answered");
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "prompt too long; exceeded max context length by 1000 tokens",
+				});
+			}),
+		);
+
+		await harness.session.prompt(`third question ${"c".repeat(300_000)}`);
+
+		// Faux-2 has no reply with usage yet and the extension reported nothing for it, so the fallback uses 1.
+		expect(fallbackDetails(harness).map((fallback) => fallback.providerScale)).toEqual([1]);
+		expect(getAssistantTexts(harness).at(-1)).toBe("answered");
+	});
+
+	it("does not apply a fallback that would only shorten an earlier fallback's summary again", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
+			settings: {
+				compaction: { keepRecentTokens: 1, reserveTokens: 0 },
+				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+			},
+		});
+		harnesses.push(harness);
+		const calls: Array<"turn" | "summary"> = [];
+		harness.setResponses(Array.from({ length: 30 }, () => refuseEveryRequest(calls)));
+
+		await harness.session.prompt("x".repeat(5000));
+
+		// The first fallback shortens the request; after that there is nothing left to cut, so recovery stops
+		// instead of re-shortening the first fallback's summary and sending the same context again.
+		expect(fallbackDetails(harness)).toHaveLength(1);
+		expect(calls.filter((call) => call === "turn")).toHaveLength(2);
+		// The failure names only the one cut that was applied.
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			willRetry: false,
+			errorMessage:
+				"Context overflow recovery failed after compacting and retrying, including 1 cut without a model call. Try reducing context or switching to a larger-context model.",
+		});
 	});
 });
