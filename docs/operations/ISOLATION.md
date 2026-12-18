@@ -82,6 +82,22 @@ export ANTHROPIC_API_KEY="..."
 
 `.runtime/` is gitignored.
 
+### How env.local is read
+
+Two loaders read `env.local`, and they don't follow the same rules (#641). Write every line so both read it the same way.
+
+**Start every line with `export`.** A correct line:
+
+```bash
+export MINDSTONE_LOCAL_OLLAMA_API_KEY="..."
+```
+
+A line without `export` (`MINDSTONE_LOCAL_OLLAMA_API_KEY="..."`) never reaches a gateway started through `scripts/env.sh`: `npm run mindstone -- gateway start`, `scripts/start-gateway.sh`, `scripts/dev-gateway.sh` and the Docker entrypoint. `scripts/env.sh` sources the file with bash, and bash passes on only exported variables. The same line does reach a gateway started by the bare `mindstone` command (`mindstone gateway start`, `mindstone gateway run`) or by the launchd service `mindstone gateway install` sets up: both run `packages/mindstone-cli/bin/mindstone.js`, which loads every assignment. So a key can work under one start and be missing under another. `mindstone doctor` names each assignment in `env.local` without `export` (`runtime.envLocal`, a warning), by name only, and passes when every assignment is exported. With no `env.local` it shows no line.
+
+**Which value wins.** Under the launchd service and the bare `mindstone` command, a value the gateway's environment already has wins over `env.local`: the five variables the launchd service sets itself (`MINDSTONE_AGENT_ROOT`, `MINDSTONE_AGENT_RUNTIME_DIR`, `MINDSTONE_AGENT_SUPERVISOR`, `PI_SKIP_VERSION_CHECK`, `PI_OFFLINE`), and anything set in the terminal that ran `mindstone`. A name set twice in `env.local` keeps its first value there. Through `scripts/env.sh`, `env.local` is sourced last, so its value wins, and a name set twice keeps its last value.
+
+**Write plain values.** The bare `mindstone` command reads each value as written: it trims spaces at the ends and removes one pair of quotes around the whole value, and nothing else, so `$HOME` stays the text `$HOME`, and a `# comment` after a value becomes part of it. Bash expands `$HOME` and drops the comment. A value in double quotes, with no `$`, backtick, backslash or `"` inside and nothing after the closing quote, reads the same under both.
+
 ## Provider key sources (`MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`)
 
 By default the gateway refuses certain provider `apiKey` and header values in `models.json` (provider, model and `modelOverrides` headers) and certain stored keys in `auth.json` as key sources. Keys the gateway stores itself, and references such as `$OPENAI_API_KEY`, work as before.
@@ -96,7 +112,7 @@ To allow these values, the host operator starts the gateway with:
 export MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1   # exactly 1
 ```
 
-in the gateway's environment (`.runtime/env.local` for a native gateway, the gateway service's environment in Docker). It is host-only: the gateway reads it once when it starts, and no admin API route or config section can set it. **Set it only if you control `models.json` and `auth.json` on the gateway host and trust every value in them: with it on, the gateway uses those values without these checks.** While it is on, the doctor shows a warning, "Provider key sources the gateway would otherwise refuse are allowed (MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1)". `mindstone doctor` reports the flag as set in its own environment, the terminal it runs in; the Console's doctor reports the gateway's own.
+in the gateway's environment (`.runtime/env.local` for a native gateway, as an `export` line: see [How env.local is read](#how-envlocal-is-read); the gateway service's environment in Docker). It is host-only: the gateway reads it once when it starts, and no admin API route or config section can set it. **Set it only if you control `models.json` and `auth.json` on the gateway host and trust every value in them: with it on, the gateway uses those values without these checks.** While it is on, the doctor shows a warning, "Provider key sources the gateway would otherwise refuse are allowed (MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1)". `mindstone doctor` reports the flag as set in its own environment, the terminal it runs in; the Console's doctor reports the gateway's own.
 
 A local provider's key (`ollama`, `lmstudio`, `local-openai`) has its own rule, which the flag doesn't change: it comes only from a stored key or the provider's own `MINDSTONE_LOCAL_<ID>_API_KEY`, and Ollama Cloud's only from a stored key, `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY` ([LOCAL_MODELS.md](LOCAL_MODELS.md#local-provider-keys)). Pi tells the policy which provider each value belongs to.
 

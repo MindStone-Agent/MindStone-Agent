@@ -765,7 +765,10 @@ Default local paths:
 .runtime/pi-agent      # isolated Pi agent config/auth/packages
 .runtime/pi-sessions   # isolated Pi session files
 .runtime/mindstone     # MindStone config, transcripts, memory, vectors, agents
+.runtime/env.local     # variables for the gateway, such as provider keys (optional)
 ```
+
+Start every line in `.runtime/env.local` with `export`, for example `export MINDSTONE_LOCAL_OLLAMA_API_KEY="..."`. A line without it reaches a gateway started by the bare `mindstone` command or the launchd service, but never one started through `scripts/env.sh` (`npm run mindstone`, `scripts/start-gateway.sh`, the Docker entrypoint). `mindstone doctor` names each such line (`runtime.envLocal`), never its value. Under the bare `mindstone` command and the launchd service, a value the gateway's environment already has wins over `env.local`. The full rules: [docs/operations/ISOLATION.md](docs/operations/ISOLATION.md#how-envlocal-is-read).
 
 Check the active isolation paths with:
 

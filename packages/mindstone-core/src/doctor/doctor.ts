@@ -48,6 +48,7 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { envLocalExportStatus } from "./env-local.js";
 
 /**
  * Connectors that deliver every turn as a channel or thread turn, never as
@@ -232,6 +233,25 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const checks: MindStoneDoctorCheck[] = [];
 
   check(checks, existsSync(paths.runtimeDir) ? "pass" : "fail", "runtime.dir", "Runtime directory exists", paths.runtimeDir);
+  // env.local's assignments without `export` (#641): the launchd service and the bare `mindstone` command load them,
+  // but a gateway started through scripts/env.sh never sees them. Names only, never values. No env.local: no line.
+  {
+    const envLocal = envLocalExportStatus(paths.runtimeDir);
+    if (envLocal.state === "unexported") {
+      const count = envLocal.names.length;
+      check(
+        checks,
+        "warn",
+        "runtime.envLocal",
+        `${count} assignment${count === 1 ? "" : "s"} in env.local without "export": a gateway started through scripts/env.sh (npm run mindstone, start-gateway.sh, the Docker entrypoint) never sees ${count === 1 ? "it" : "them"}`,
+        `Fix: add "export " in front of ${envLocal.names.join(", ")} in ${envLocal.path}`,
+      );
+    } else if (envLocal.state === "exported") {
+      check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
+    } else if (envLocal.state === "unreadable") {
+      check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}`);
+    }
+  }
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);
