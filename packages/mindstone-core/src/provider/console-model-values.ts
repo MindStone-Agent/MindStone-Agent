@@ -44,35 +44,71 @@ export const CONSOLE_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
 /** The longest display name, in characters. */
 export const CONSOLE_MODEL_NAME_MAX = 100;
 
-/**
- * The code points an added model's id or display name never holds, as inclusive ranges:
- * C0 and C1 controls (U+0000-U+001F, U+007F-U+009F, which include NEL, U+0085); the Arabic
- * letter mark (U+061C); zero-width characters and the left-to-right and right-to-left marks
- * (U+200B-U+200F); the line and paragraph separators (U+2028, U+2029); the bidi embeddings and
- * overrides (U+202A-U+202E); the word joiner and invisible operators (U+2060-U+2064); the bidi
- * isolates (U+2066-U+2069); and the zero-width no-break space (U+FEFF). MODEL_ID_PATTERN
- * refuses most of these for an id but not all (U+061C, U+2060-U+2064), so ids are checked
- * against this set too.
- */
-export const CONSOLE_MODEL_REFUSED_CODE_POINTS: ReadonlyArray<readonly [number, number]> = Object.freeze([
-  [0x0000, 0x001f],
-  [0x007f, 0x009f],
-  [0x061c, 0x061c],
-  [0x200b, 0x200f],
-  [0x2028, 0x2029],
-  [0x202a, 0x202e],
-  [0x2060, 0x2064],
-  [0x2066, 0x2069],
-  [0xfeff, 0xfeff],
-] as const);
+// The character rule for an added model's id and display name. The patterns are built from String.raw, so the
+// escapes stay escapes in this file. Refused outright:
+// - control, format, surrogate (a lone half of a pair), private-use, line separator and paragraph separator
+//   characters (Unicode categories Cc, Cf, Cs, Co, Zl and Zp): these include the bidi marks, embeddings, overrides
+//   and isolates, zero-width spaces, the soft hyphen and the invisible operators;
+// - the tag characters, U+E0000 to U+E007F, which can hide ASCII text after a visible name;
+// - characters that show nothing but aren't in those categories: the combining grapheme joiner (U+034F), the Hangul
+//   fillers (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille pattern (U+2800).
+// The zero-width non-joiner and joiner (U+200C, U+200D) are format characters that some text needs: a Persian word,
+// an emoji sequence such as a family or a rainbow flag. Each is allowed only between two characters that may stand
+// beside it (not a space, not refused, not another joiner), so never at the start or the end, and never doubled.
+const REFUSED_CATEGORY = new RegExp(String.raw`[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]`, "u");
+const WHITE_SPACE = new RegExp(String.raw`\p{White_Space}`, "u");
+const MARK = new RegExp(String.raw`\p{M}`, "u");
+const ZERO_WIDTH_NON_JOINER = 0x200c;
+const ZERO_WIDTH_JOINER = 0x200d;
+const TAG_FIRST = 0xe0000;
+const TAG_LAST = 0xe007f;
+const BLANK_LOOKING: ReadonlySet<number> = new Set([0x034f, 0x115f, 0x1160, 0x3164, 0xffa0, 0x2800]);
 
-/** Whether `text` holds a control, bidi or invisible character (CONSOLE_MODEL_REFUSED_CODE_POINTS). */
+function isJoiner(code: number): boolean {
+  return code === ZERO_WIDTH_NON_JOINER || code === ZERO_WIDTH_JOINER;
+}
+
+// A character refused wherever it stands (the joiners are judged by where they stand).
+function refusedOutright(character: string, code: number): boolean {
+  if (isJoiner(code)) return false;
+  return REFUSED_CATEGORY.test(character) || (code >= TAG_FIRST && code <= TAG_LAST) || BLANK_LOOKING.has(code);
+}
+
+// A character a joiner may stand beside: not a space, not refused, not another joiner. Marks are allowed, since an
+// emoji's presentation selector (U+FE0F) comes before the joiner in a sequence such as the rainbow flag.
+function joinable(character: string | undefined): boolean {
+  if (character === undefined) return false;
+  const code = character.codePointAt(0) ?? 0;
+  return !isJoiner(code) && !refusedOutright(character, code) && !WHITE_SPACE.test(character);
+}
+
+/**
+ * Whether `text` holds a character the rule above refuses: a control, format, surrogate, private-use or separator
+ * character, a tag character, a blank-looking filler, or a zero-width joiner or non-joiner that isn't between two
+ * characters it may stand beside.
+ */
 export function holdsRefusedCharacter(text: string): boolean {
-  for (const character of text) {
+  const characters = [...text];
+  for (let index = 0; index < characters.length; index += 1) {
+    const character = characters[index]!;
     const code = character.codePointAt(0) ?? 0;
-    if (CONSOLE_MODEL_REFUSED_CODE_POINTS.some(([low, high]) => code >= low && code <= high)) return true;
+    if (isJoiner(code)) {
+      if (!joinable(characters[index - 1]) || !joinable(characters[index + 1])) return true;
+      continue;
+    }
+    if (refusedOutright(character, code)) return true;
   }
   return false;
+}
+
+/** Whether `text` shows nothing: no character but spaces, marks, joiners and refused or blank-looking characters. */
+export function showsNothing(text: string): boolean {
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    if (isJoiner(code) || refusedOutright(character, code) || WHITE_SPACE.test(character) || MARK.test(character)) continue;
+    return false;
+  }
+  return true;
 }
 
 // A field name that is safe to repeat in a refusal; any other is "an unknown field".
@@ -90,9 +126,10 @@ export function plainValueProblem(field: string, value: string): string | undefi
 
 /**
  * Checks an add-by-id body under R1 to R3 and the field table: `id` matches
- * MODEL_ID_PATTERN and holds no control, bidi or invisible character; `name` is 1 to
- * 100 characters with none either; `contextWindow` is a whole number from 1,000 to
- * 10,000,000; `readsImages` is true or false. Returns a new object with only those fields.
+ * MODEL_ID_PATTERN; `name` is 1 to 100 characters; each holds no character the
+ * character rule refuses (holdsRefusedCharacter) and shows something (showsNothing);
+ * `contextWindow` is a whole number from 1,000 to 10,000,000; `readsImages` is true
+ * or false. Returns a new object with only those fields.
  */
 export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "the body must be a JSON object" };
@@ -107,7 +144,8 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
   const id = record.id;
   if (typeof id !== "string") return { ok: false, field: "id", error: "id must be a string" };
   if (!MODEL_ID_PATTERN.test(id)) return { ok: false, field: "id", error: "id must be 1 to 200 characters with no spaces, control or bidi characters" };
-  if (holdsRefusedCharacter(id)) return { ok: false, field: "id", error: "id can't hold control, bidi or invisible characters" };
+  if (holdsRefusedCharacter(id)) return { ok: false, field: "id", error: "id can't hold control, format, private-use, separator or blank-looking characters" };
+  if (showsNothing(id)) return { ok: false, field: "id", error: "id must show at least one character" };
   const idProblem = plainValueProblem("id", id);
   if (idProblem) return { ok: false, field: "id", error: idProblem };
   const values: ConsoleModelValues = { id };
@@ -117,7 +155,8 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
     if (typeof name !== "string") return { ok: false, field: "name", error: "name must be a string" };
     const length = [...name].length;
     if (length < 1 || length > CONSOLE_MODEL_NAME_MAX || name.trim() === "") return { ok: false, field: "name", error: `name must be 1 to ${CONSOLE_MODEL_NAME_MAX} characters` };
-    if (holdsRefusedCharacter(name)) return { ok: false, field: "name", error: "name can't hold control, bidi or invisible characters" };
+    if (holdsRefusedCharacter(name)) return { ok: false, field: "name", error: "name can't hold control, format, private-use, separator or blank-looking characters" };
+    if (showsNothing(name)) return { ok: false, field: "name", error: "name must show at least one character" };
     const nameProblem = plainValueProblem("name", name);
     if (nameProblem) return { ok: false, field: "name", error: nameProblem };
     values.name = name;

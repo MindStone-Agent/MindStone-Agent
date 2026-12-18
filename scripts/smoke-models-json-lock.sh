@@ -9,12 +9,18 @@
 #          check per writer; a lock that can't be had in 5 s gives "models.json is busy; try again" in core, in the
 #          CLI setup's message (try again, not "fix or remove that file") and a 409 from each gateway route that
 #          writes models.json (the enterprise DELETE, the preset registration, the enterprise registration).
-#          /health limits at the gateway, each one a regression breaks:
-#            no lock held       an admin write holds /health under 150 ms (a write takes a few ms);
+#          /health limits at the gateway, each one a regression breaks, with margins a heavily loaded machine
+#          doesn't cross (a review run at a load average near 100 saw 186 ms with no lock held, and a busy answer
+#          337 ms past the wait):
+#            no lock held       an admin write holds /health under 500 ms (a write takes a few ms; the suite's
+#                               mutant blocks 2 s);
 #            a live holder      /health is held no longer than the holder still held the lock after the write
-#                               started, plus 300 ms (a gateway blocking past the release fails);
-#            a busy lock        /health is held no longer than the lock's 5 s wait, plus 300 ms (a gateway waiting
-#                               longer than the lock's wait fails)
+#                               started, plus 1 s (a gateway blocking past the release fails; the mutant blocks 3 s
+#                               past it);
+#            a busy lock        /health is held no longer than the lock's 5 s wait, plus 1 s (a gateway waiting
+#                               longer than the lock's wait fails; the mutant waits 10 s)
+#          Each request goes on a connection of its own, so a kept-alive connection the gateway closed while its
+#          loop was blocked can't reset the next request; a request that fails anyway fails its check by name.
 #   T-1.3  a linked models.json (and a dangling link) is refused by every writer in core and by each gateway route
 #   T-1.4  a models.json that doesn't parse is never rewritten (regression guard)
 #   T-1.5  with no agent directory, the first locked write creates it at 0700
@@ -22,7 +28,10 @@
 #          made 0700 whichever files were kept; the runtime folder keeps its usual mode
 #   S-1..9 the state file: path, round trip, modes, a file that doesn't parse, nothing but its own fields, no
 #          "running", ids such as "constructor" find only what was stored, a link is neither read nor written over
-#   R1..R3, R10  the plain-value rules, including control, bidi and invisible characters in an id or a name
+#   R1..R3, R10  the plain-value rules, including the character rule for an id or a name: control, format,
+#          surrogate, private-use, separator and tag characters and blank-looking fillers refused (each class a
+#          named case); a zero-width non-joiner or joiner accepted only between two characters; a name that shows
+#          nothing refused; typographic punctuation, other scripts, a Persian name and emoji sequences accepted
 #
 # A real gateway (base+150) in a temporary runtime, with a network guard that refuses every address but loopback.
 # No model or provider is called. Every check prints PASS or FAIL with its name, and a failing check never stops the

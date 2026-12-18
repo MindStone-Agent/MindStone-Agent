@@ -19,6 +19,7 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync,
 } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -30,16 +31,20 @@ const [role, ...args] = process.argv.slice(2);
 const RACE_RUNS = Number(process.env.MODELS_LOCK_RACE_RUNS ?? 20);
 const RACE_IDS = 50;
 // The gateway's /health limits (T-1.2; plan 3.5: a wait for the lock blocks the event loop, Atomics.wait, for at
-// most the lock's 5 s wait). Each is set so a regression breaks it:
-// - no lock held: an admin write holds /health for under NO_HOLD_LIMIT_MS (a write takes a few ms; a gateway that
-//   blocks when nothing holds the lock fails here);
+// most the lock's 5 s wait). Each is set so a regression breaks it, with a margin that a heavily loaded machine
+// doesn't cross (a review run at a load average near 100 saw 186 ms with no lock held, and a busy answer 337 ms past
+// the wait):
+// - no lock held: an admin write holds /health for under NO_HOLD_LIMIT_MS, 500 ms (a write takes a few ms; a gateway
+//   that blocks when nothing holds the lock fails here; the suite's mutant blocks 2 s);
 // - a live holder: /health is held no longer than the holder still held the lock after the write started, plus
-//   SLACK_MS (a gateway that blocks past the holder's release fails here);
+//   SLACK_MS, 1 s (a gateway that blocks past the holder's release fails here; the suite's mutant blocks 3 s past it);
 // - a lock that can't be had: /health is held no longer than the lock's wait plus SLACK_MS (a gateway that waits
-//   longer than LOCK_WAIT_MS fails here).
+//   longer than LOCK_WAIT_MS fails here; the suite's mutant waits 10 s).
+// Each request goes on a connection of its own, so a kept-alive connection the gateway closes while its loop was
+// blocked can't reset the next request; a request that fails anyway fails the check by name.
 const LOCK_WAIT_MS = 5_000;
-const NO_HOLD_LIMIT_MS = 150;
-const SLACK_MS = 300;
+const NO_HOLD_LIMIT_MS = 500;
+const SLACK_MS = 1_000;
 const BUSY = "models.json is busy; try again";
 const char = (code) => String.fromCodePoint(code);
 
@@ -685,25 +690,114 @@ if (role === "unit") {
     }
     return undefined;
   });
-  // Control, bidi and invisible characters, by code point: C0 and C1 controls, NEL, the Arabic letter mark, zero-width
-  // characters and the directional marks, the line and paragraph separators, the bidi embeddings, overrides and
-  // isolates, the word joiner and invisible operators, and the zero-width no-break space.
-  const refusedCodePoints = [0x00, 0x1f, 0x7f, 0x85, 0x9f, 0x061c, 0x200b, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2060, 0x2064, 0x2066, 0x2069, 0xfeff];
-  await check("R3 a name holding a control, bidi or invisible character is refused (U+061C, U+2028 and U+2029 included)", () => {
+  // The character rule. Every non-ASCII character here is made from its code point, so this file holds none itself.
+  const chars = (...codes) => String.fromCodePoint(...codes);
+  const ZWNJ = 0x200c;
+  const ZWJ = 0x200d;
+  // Control, format, surrogate, private-use, separator and tag characters: each class by a named case, each placed
+  // between two letters.
+  const refusedClassCases = [
+    ["U+061C Arabic letter mark (format)", chars(0x061c)],
+    ["U+2028 line separator", chars(0x2028)],
+    ["U+2029 paragraph separator", chars(0x2029)],
+    ["U+0000 null (control)", chars(0x0000)],
+    ["U+0085 next line (control)", chars(0x0085)],
+    ["U+200B zero-width space (format)", chars(0x200b)],
+    ["U+200E left-to-right mark (format)", chars(0x200e)],
+    ["U+202E right-to-left override (format)", chars(0x202e)],
+    ["U+2066 left-to-right isolate (format)", chars(0x2066)],
+    ["U+2060 word joiner (format)", chars(0x2060)],
+    ["U+206A inhibit symmetric swapping (format)", chars(0x206a)],
+    ["U+206F nominal digit shapes (format)", chars(0x206f)],
+    ["U+00AD soft hyphen (format)", chars(0x00ad)],
+    ["U+180E Mongolian vowel separator (format)", chars(0x180e)],
+    ["U+FFF9 interlinear annotation anchor (format)", chars(0xfff9)],
+    ["U+FFFB interlinear annotation terminator (format)", chars(0xfffb)],
+    ["U+FEFF zero-width no-break space (format)", chars(0xfeff)],
+    ["U+E0041 tag letter A (hidden text)", chars(0xe0041)],
+    ["U+E007F cancel tag", chars(0xe007f)],
+    ["U+E0000 (tag block, unassigned)", chars(0xe0000)],
+    ["U+E000 private use", chars(0xe000)],
+    ["a lone surrogate (U+D800)", String.fromCharCode(0xd800)],
+  ];
+  const blankLookingCases = [
+    ["U+034F combining grapheme joiner", chars(0x034f)],
+    ["U+115F Hangul choseong filler", chars(0x115f)],
+    ["U+1160 Hangul jungseong filler", chars(0x1160)],
+    ["U+3164 Hangul filler", chars(0x3164)],
+    ["U+FFA0 halfwidth Hangul filler", chars(0xffa0)],
+    ["U+2800 Braille pattern blank", chars(0x2800)],
+  ];
+  const refusedCase = (field, cases) => {
+    for (const [label, character] of cases) {
+      const body = field === "name" ? { id: "m1", name: `GPT${character}b` } : { id: `gpt${character}b` };
+      const answer = refusal(body);
+      if (answer.ok || answer.field !== field) return `case ${label}: gave ${JSON.stringify(answer.ok ? { ok: true } : answer).slice(0, 120)}`;
+    }
+    return undefined;
+  };
+  await check("R3 a name holding a control, format, surrogate, private-use, separator or tag character is refused", () => needs("checkConsoleModelValues") ?? refusedCase("name", refusedClassCases));
+  await check("R3 an id holding a control, format, surrogate, private-use, separator or tag character is refused", () => needs("checkConsoleModelValues") ?? refusedCase("id", refusedClassCases));
+  await check("R3 a name or id holding a blank-looking filler is refused (U+034F, the Hangul fillers, U+2800)", () => needs("checkConsoleModelValues") ?? refusedCase("name", blankLookingCases) ?? refusedCase("id", blankLookingCases));
+  const acceptedName = (cases) => {
+    for (const [label, name] of cases) {
+      const answer = refusal({ id: "m1", name });
+      if (!answer.ok) return `case ${label}: refused (${answer.error})`;
+    }
+    return undefined;
+  };
+  await check("R3 typographic punctuation and names in other scripts are accepted", () => needs("checkConsoleModelValues") ?? acceptedName([
+    ["a right single quote", `Mistral${chars(0x2019)}s model`],
+    ["an em dash and an ellipsis", `Llama ${chars(0x2014)} 70B${chars(0x2026)}`],
+    ["curly double quotes", `Qwen ${chars(0x201c)}Coder${chars(0x201d)}`],
+    ["an en dash and a bullet", `Small ${chars(0x2013)} fast ${chars(0x2022)} cheap`],
+    ["Japanese", chars(0x65e5, 0x672c, 0x8a9e, 0x30e2, 0x30c7, 0x30eb)],
+    ["Arabic", chars(0x0646, 0x0645, 0x0648, 0x0630, 0x062c)],
+    ["Hebrew", chars(0x05de, 0x05d5, 0x05d3, 0x05dc)],
+    ["an accented letter", `Caf${chars(0xe9)}`],
+  ]));
+  await check("R3 a zero-width non-joiner or joiner between two characters is accepted (a Persian name, emoji sequences)", () => needs("checkConsoleModelValues") ?? acceptedName([
+    ["a Persian name with a non-joiner", chars(0x0645, 0x06cc, ZWNJ, 0x062e, 0x0648, 0x0627, 0x0647, 0x0645)],
+    ["a family emoji (joiners)", chars(0x1f468, ZWJ, 0x1f469, ZWJ, 0x1f467)],
+    ["a rainbow flag (a joiner after a presentation selector)", chars(0x1f3f3, 0xfe0f, ZWJ, 0x1f308)],
+  ]));
+  await check("R3 a zero-width non-joiner or joiner at the start, at the end, beside another or beside a space is refused", () => {
     const missing = needs("checkConsoleModelValues");
     if (missing) return missing;
-    for (const code of refusedCodePoints) {
-      const answer = refusal({ id: "m1", name: `a${char(code)}b` });
-      if (answer.ok || answer.field !== "name") return `a name with U+${code.toString(16).toUpperCase().padStart(4, "0")} gave ${JSON.stringify(answer).slice(0, 120)}`;
+    for (const [label, name] of [
+      ["a non-joiner at the start", `${chars(ZWNJ)}ab`],
+      ["a non-joiner at the end", `ab${chars(ZWNJ)}`],
+      ["a joiner at the end", `ab${chars(ZWJ)}`],
+      ["two joiners side by side", `a${chars(ZWNJ, ZWJ)}b`],
+      ["a joiner beside a space", `a ${chars(ZWJ)}b`],
+      ["a joiner alone", chars(ZWJ)],
+    ]) {
+      const answer = refusal({ id: "m1", name });
+      if (answer.ok || answer.field !== "name") return `case ${label}: gave ${JSON.stringify(answer.ok ? { ok: true } : answer).slice(0, 120)}`;
     }
     return undefined;
   });
-  await check("R3 an id holding a control, bidi or invisible character is refused (U+061C and U+2060 included)", () => {
+  await check("R3 a name that shows nothing is refused (only combining marks, only a presentation selector, only U+3164, only U+2800)", () => {
     const missing = needs("checkConsoleModelValues");
     if (missing) return missing;
-    for (const code of refusedCodePoints) {
-      const answer = refusal({ id: `a${char(code)}b` });
-      if (answer.ok || answer.field !== "id") return `an id with U+${code.toString(16).toUpperCase().padStart(4, "0")} gave ${JSON.stringify(answer).slice(0, 120)}`;
+    for (const [label, name] of [
+      ["only combining marks", chars(0x0301, 0x0302)],
+      ["a space and a combining mark", ` ${chars(0x0301)}`],
+      ["only a presentation selector", chars(0xfe0f)],
+      ["only U+3164", chars(0x3164, 0x3164)],
+      ["only U+2800", chars(0x2800)],
+    ]) {
+      const answer = refusal({ id: "m1", name });
+      if (answer.ok || answer.field !== "name") return `case ${label}: gave ${JSON.stringify(answer.ok ? { ok: true } : answer).slice(0, 120)}`;
+    }
+    return undefined;
+  });
+  await check("R3 typical model ids are accepted (llama3.1:8b, qwen2.5-coder:32b, org/model@rev)", () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    for (const id of ["llama3.1:8b", "qwen2.5-coder:32b", "org/model@rev", "openrouter/vendor/model:free", "gpt-4o-mini-2024-07-18"]) {
+      const answer = refusal({ id });
+      if (!answer.ok) return `${id} was refused: ${answer.error}`;
     }
     return undefined;
   });
@@ -741,6 +835,22 @@ if (role === "gateway") {
   // /health every 20 ms until stop(); each sample is one request's time. A request that fails (a connection reset
   // after a long block, for example) counts as a sample of the time it took, and is named in `errors`, so a check
   // fails by its own name rather than the run crashing.
+  // One request on a connection of its own (no keep-alive): { status, text }.
+  function request(method, path, body) {
+    return new Promise((done, fail) => {
+      const headers = { ...admin, connection: "close" };
+      const outgoing = httpRequest({ host: "127.0.0.1", port: Number(GATEWAY_PORT), path, method, headers, agent: false }, (reply) => {
+        let text = "";
+        reply.setEncoding("utf8");
+        reply.on("data", (chunk) => { text += chunk; });
+        reply.on("end", () => done({ status: reply.statusCode, text }));
+        reply.on("error", fail);
+      });
+      outgoing.on("error", fail);
+      if (body !== undefined) outgoing.write(JSON.stringify(body));
+      outgoing.end();
+    });
+  }
   function sampler() {
     const samples = [];
     const errors = [];
@@ -749,9 +859,9 @@ if (role === "gateway") {
       while (running) {
         const started = performance.now();
         try {
-          await fetch(`${base}/health`).then((reply) => reply.text());
+          await request("GET", "/health");
         } catch (error) {
-          errors.push(error instanceof Error ? (error.cause?.code ?? error.message) : String(error));
+          errors.push(error instanceof Error ? (error.code ?? error.message) : String(error));
         }
         samples.push(performance.now() - started);
         await new Promise((next) => setTimeout(next, 20));
@@ -765,10 +875,12 @@ if (role === "gateway") {
     const startedAt = Date.now();
     const started = performance.now();
     try {
-      const reply = await fetch(`${base}${path}`, { method, headers: admin, ...(body ? { body: JSON.stringify(body) } : {}) });
-      return { status: reply.status, body: await reply.json().catch(() => ({})), startedAt, answeredAt: Date.now(), took: performance.now() - started };
+      const reply = await request(method, path, body);
+      let parsed = {};
+      try { parsed = JSON.parse(reply.text); } catch { parsed = {}; }
+      return { status: reply.status, body: parsed, startedAt, answeredAt: Date.now(), took: performance.now() - started };
     } catch (error) {
-      return { status: 0, body: { error: `the request failed: ${error instanceof Error ? (error.cause?.code ?? error.message) : String(error)}` }, startedAt, answeredAt: Date.now(), took: performance.now() - started };
+      return { status: 0, body: { error: `the request failed: ${error instanceof Error ? (error.code ?? error.message) : String(error)}` }, startedAt, answeredAt: Date.now(), took: performance.now() - started };
     }
   }
   const healthFailures = (health) => (health.errors.length ? `${health.errors.length} /health request(s) failed (${health.errors[0]})` : undefined);
