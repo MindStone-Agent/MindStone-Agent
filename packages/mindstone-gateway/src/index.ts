@@ -85,6 +85,7 @@ import { resolveClassificationPolicy, classificationFailsOpen, classificationDoc
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
+import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
@@ -105,6 +106,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
+import { handleAdminAgentsRequest, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -503,6 +505,11 @@ import {
   type McpTool,
   ollamaChatModelIds,
   probeOpenAiCompatibleModels,
+  probeProviderModels,
+  providerKeyEnvNames,
+  providerKeyFix,
+  providerKeyRule,
+  providerProbeKeyValue,
   readIsolatedModelsConfig,
   upsertIsolatedProvider,
   buildMindStoneSkillDraft,
@@ -722,6 +729,13 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
    * `"mindstone": { "status": <status> }` (#416: "reply_held", the gateway is holding back text).
    */
   status(status: ReplyStreamStatus, text: string): void;
+  /**
+   * Ends the stream with an error event instead of a reply (#582): `data: {"error": {...}}`, then [DONE]. A client
+   * reads it as the turn's refusal, with the same code and text the surface answers with when it sends nothing
+   * before the provider answers. Used only once something was already shown, since until then the answer is a
+   * plain error status (nothing is sent until there is text or a note to send).
+   */
+  fail(error: { message: string; type: string; code: string }): void;
   /** The stop chunk and [DONE]. */
   end(): void;
 } {
@@ -755,6 +769,14 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       if (!text || ended || res.writableEnded || res.destroyed) return;
       start();
       res.write(chunk({ reasoning_content: text }, null).replace(/\}\n\n$/, `,"mindstone":{"status":${JSON.stringify(status)}}}\n\n`));
+    },
+    fail(error) {
+      if (ended || res.writableEnded || res.destroyed) return;
+      start();
+      ended = true;
+      res.write(`data: ${JSON.stringify({ error })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
     },
     end() {
       if (ended || res.writableEnded || res.destroyed) return;
@@ -862,16 +884,89 @@ function routingFailureMessage(body: unknown, audience: RouteAudience): string {
   return audience === "owner" ? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
 }
 
+/** True for a route result whose model call the provider refused because the account is out of quota (#582). */
+function providerQuotaAnswered(body: unknown): boolean {
+  return (body as { code?: unknown } | undefined)?.code === PROVIDER_QUOTA_CODE;
+}
+
+/** The headers a failed route's answer carries: `x-should-retry: false` on a quota refusal (#582), none otherwise. */
+function failureHeaders(body: unknown): Record<string, string> {
+  return providerQuotaAnswered(body) ? { ...PROVIDER_QUOTA_HEADERS } : {};
+}
+
+/** The refusal a route put on its result (provider, model and which limit it was), when it is a quota refusal. */
+function providerQuotaOf(body: unknown): ProviderQuotaRefusal | undefined {
+  const field = (body as { providerQuota?: { provider?: unknown; model?: unknown; kind?: unknown } } | undefined)?.providerQuota;
+  if (typeof field?.provider !== "string" || typeof field.model !== "string") return undefined;
+  return { provider: field.provider, model: field.model, kind: field.kind === "weekly" || field.kind === "session" ? field.kind : "unknown" };
+}
+
+/**
+ * The provider and model a quota refusal names, read off the model id the turn runs on (`ollama/glm-5.3:cloud`):
+ * the provider is its first part, the model what follows it. An id with no provider keeps the routing mode's own
+ * name, which is all the gateway knows then.
+ */
+function providerQuotaRefusalFor(modelId: string, providerMode: string, kind: ProviderQuotaKind): ProviderQuotaRefusal {
+  const slash = modelId.indexOf("/");
+  if (slash <= 0 || slash === modelId.length - 1) return { provider: providerMode, model: modelId, kind };
+  return { provider: modelId.slice(0, slash), model: modelId.slice(slash + 1), kind };
+}
+
+/**
+ * The one log line a refused turn writes (#582): the surface it came in on, the provider, the model and which limit
+ * it was. Never the user, the message, the account the provider named, or the provider's own words.
+ */
+function providerQuotaLogLine(refusal: ProviderQuotaRefusal & { surface: string }): string {
+  const limit = refusal.kind === "unknown" ? "quota" : `${refusal.kind} limit`;
+  return `[mindstone] provider_quota: a ${refusal.surface} turn was refused by provider ${refusal.provider} for model ${refusal.model} (${limit})`;
+}
+
+/**
+ * The surface a refused turn came in on, for that line: the names #593's setup line uses, and a connector's own
+ * name only when it is registered, so nothing a caller sends can reach the line.
+ */
+function refusalLogSurface(source: TranscriptEntry["source"]): string {
+  const substrate = source?.substrate ?? "";
+  if (substrate.startsWith("connector:")) {
+    const connectorId = substrate.slice("connector:".length);
+    return getConnector(connectorId as Parameters<typeof getConnector>[0]) ? `connector ${connectorId}` : "connector";
+  }
+  if (source?.channel === "openai-chat-completions" || source?.channel === "openai-responses") return source.channel;
+  if (substrate === "gateway-rpc" || substrate === "gateway-rest" || substrate === "gateway-app-engine") return substrate;
+  return "unlisted";
+}
+
+/**
+ * The answer a failed model call gets, by what failed. A quota refusal is its own status, code and text (#582),
+ * written for the asker here rather than copied from the provider's answer; anything else is the routing failure
+ * it was (#147).
+ */
+function modelCallFailureAnswer(status: number, body: unknown, audience: RouteAudience): { status: number; message: string; type: string; code: string } {
+  if (providerQuotaAnswered(body)) {
+    const refusal = providerQuotaOf(body);
+    const message = refusal
+      ? providerQuotaText(audience, refusal)
+      : typeof (body as { error?: unknown }).error === "string" ? (body as { error: string }).error : PROVIDER_QUOTA_USER_TEXT;
+    return { status: PROVIDER_QUOTA_STATUS, message, type: PROVIDER_QUOTA_CODE, code: PROVIDER_QUOTA_CODE };
+  }
+  return { status, message: routingFailureMessage(body, audience), type: "routing_error", code: "routing_error" };
+}
+
 /**
  * A failed route's body for a caller that is not the owner (an app-, tenant-
  * or user-scoped run): the same refusal without the failure's own text or its
- * transcript entry, which can carry a provider's words.
+ * transcript entry, which can carry a provider's words, and without which
+ * provider, model and limit refused it.
  */
 function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<string, unknown> {
   const record = body as Record<string, unknown>;
   if (audience === "owner") return record;
   // `reason` (no_text, #260) says what kind of failure it was: the owner's, like the failure's own text.
-  const { entry: _entry, reason: _reason, ...rest } = record;
+  // `providerQuota` names the provider, the model and the limit (#582), which the Admin's text says and the text a
+  // scoped caller gets must not, so it goes with them.
+  const { entry: _entry, reason: _reason, providerQuota: _providerQuota, ...rest } = record;
+  // A quota refusal's text is written for the asker already (#582): it holds nothing of the provider's answer.
+  if (providerQuotaAnswered(body)) return rest;
   return { ...rest, error: routingFailureMessage(body, audience) };
 }
 
@@ -1299,6 +1394,48 @@ async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined,
   if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);
   if (!(await userAgentModelAvailable(config, locked))) return unavailableUserAgentModelText(locked);
   return undefined;
+}
+
+/** The status and code of a turn refused for naming a model the gateway doesn't have (#638). */
+const UNKNOWN_MODEL_STATUS = 404;
+const UNKNOWN_MODEL_CODE = "model_not_found";
+/** How much of a requested model id the refusal repeats. */
+const UNKNOWN_MODEL_SHOWN_MAX = 200;
+
+/**
+ * The refusal a turn gets when the owner names a model the gateway's model registry doesn't have (#638). Pi runs an
+ * id it doesn't know on another model (the configured default, else the first it has), while the reply named the
+ * requested one: a user saw a model answer that never did. Only an id the owner's request names is checked, and only
+ * when the gateway would run that id as a model: an agent alias (`mindstone/<agentId>`), the agent's or the install's
+ * own model setting, a User agent's fixed model and a non-owner's request (which never chooses the model) run as
+ * before. A provider with no model registry (the mock route) runs any id. Undefined: the turn may run.
+ */
+async function unknownModelRefusal(input: {
+  config: MindStoneConfig | undefined;
+  agentId: string;
+  metadata: Record<string, unknown> | undefined;
+  audience: RouteAudience;
+  provider: MindStoneModelProvider | undefined;
+}): Promise<string | undefined> {
+  if (!input.provider?.knowsModel) return undefined;
+  const requested = input.metadata?.model;
+  if (typeof requested !== "string" || !requested) return undefined;
+  // Only the owner chooses the model (a User agent's own turn is "agent_owner", its model fixed), and an agent alias
+  // names the agent, not a model. Both are checked here, not through the resolved model below: with no
+  // routing.defaultModel an alias resolves to itself (mindstone/<agentId>), which that check can't tell from a model id.
+  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;
+  // The model the turn would run on is the requested id only when the owner names a model, not an agent alias.
+  if (resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id !== requested) return undefined;
+  let known: boolean;
+  try {
+    known = await input.provider.knowsModel(requested);
+  } catch {
+    // The registry couldn't be read: the turn reports that failure itself.
+    return undefined;
+  }
+  if (known) return undefined;
+  const shown = requested.length > UNKNOWN_MODEL_SHOWN_MAX ? `${requested.slice(0, UNKNOWN_MODEL_SHOWN_MAX)}...` : requested;
+  return `The model ${shown} isn't available: no model provider on this gateway has it. Choose another model, or add the provider that serves it.`;
 }
 
 function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
@@ -2736,11 +2873,20 @@ function entryForScopedRun(entry: TranscriptEntry | undefined): TranscriptEntry 
 /**
  * Provider diagnostics as they are stored and sent: every error text in them
  * (what a provider said when a model call failed) with credentials masked, as
- * a failed turn's own error is (#258).
+ * a failed turn's own error is (#258). A provider's quota refusal is not kept at
+ * all (#582): its answer names the account, which is no credential and so is not
+ * masked, and it can carry a URL. It is stored as a line that names only the
+ * limit. That is how a turn cut off by a refusal after text (#551) keeps its
+ * diagnostics without the provider's words.
  */
 function maskDiagnosticErrors<T>(value: T): T {
   const walk = (node: unknown, key?: string): unknown => {
-    if (typeof node === "string") return key !== undefined && /error/i.test(key) ? maskInlineSecrets(node) : node;
+    if (typeof node === "string") {
+      if (key === undefined || !/error/i.test(key)) return node;
+      const quota = providerQuotaKind(node);
+      if (quota !== undefined) return `429 ${PROVIDER_QUOTA_CODE}: the provider refused the call, the account is out of quota${quota === "unknown" ? "" : ` (${quota} limit)`}; its own answer is not kept`;
+      return maskInlineSecrets(node);
+    }
     if (Array.isArray(node)) return node.map((item) => walk(item, key));
     if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([name, item]) => [name, walk(item, name)]));
     return node;
@@ -3272,9 +3418,22 @@ function setupIncompleteAnswered(body: unknown): boolean {
   return (body as { setupIncomplete?: unknown } | undefined)?.setupIncomplete === true;
 }
 
-/** A turn that asked no model and wrote nothing into the session: classification refused it, or setup isn't finished. */
+/** A turn the route refused for naming a model the gateway doesn't have (#638): no model was asked. */
+function unknownModelRefused(body: unknown): boolean {
+  return (body as { code?: unknown } | undefined)?.code === UNKNOWN_MODEL_CODE;
+}
+
+/** A Console turn answered with that refusal as the assistant's reply (#638): no model was asked, so it never reaches the session. */
+function unknownModelAnswered(body: unknown): boolean {
+  return (body as { unknownModel?: unknown } | undefined)?.unknownModel === true;
+}
+
+/**
+ * A turn that asked no model and wrote nothing into the session: classification refused it, setup isn't finished, or
+ * it named a model the gateway doesn't have.
+ */
 function turnNotAsked(body: unknown): boolean {
-  return classificationRefused(body) || setupIncompleteAnswered(body);
+  return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);
 }
 
 /**
@@ -3321,6 +3480,46 @@ function recordSetupIncomplete(params: { sessionKey: string; agentId: string; au
  * while any runs (#156 review), unless it has run so long it may never end (#158).
  */
 const turnsInFlight = new Map<symbol, number>();
+
+/**
+ * A turn the provider refused because the account is out of quota (#582): a 429 with code `provider_quota`, a text
+ * written for the asker, and a transcript event that holds that text, never the provider's answer (it names the
+ * account, and can carry a URL and a key). The log line is written once per refused turn, after the event is stored.
+ */
+function refuseQuotaTurn(params: {
+  input: Parameters<typeof runConfiguredRouteUncounted>[0];
+  agentPaths?: AgentPaths;
+  source: TranscriptEntry["source"];
+  runId: string;
+  providerId: string;
+  modelId: string;
+  kind: ProviderQuotaKind;
+}): { routed: true; status: number; body: Record<string, unknown> } {
+  const refusal = providerQuotaRefusalFor(params.modelId, params.providerId, params.kind);
+  const entry = appendTranscriptEntry({
+    sessionKey: params.input.sessionKey,
+    agentId: params.input.agentId,
+    role: "event",
+    text: providerQuotaText(params.input.audience, refusal),
+    source: params.source,
+    runId: params.runId,
+    metadata: { event: PROVIDER_QUOTA_CODE, provider: refusal.provider, model: refusal.model, quotaKind: refusal.kind, ...(params.input.scope ? { scope: params.input.scope } : {}) },
+  }, { paths: params.agentPaths });
+  console.warn(providerQuotaLogLine({ ...refusal, surface: refusalLogSurface(params.source) }));
+  return {
+    routed: true,
+    status: PROVIDER_QUOTA_STATUS,
+    body: {
+      ok: false,
+      runId: params.runId,
+      error: entry.text,
+      type: PROVIDER_QUOTA_CODE,
+      code: PROVIDER_QUOTA_CODE,
+      providerQuota: refusal,
+      entry,
+    },
+  };
+}
 
 export async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
   const turn = Symbol("turn");
@@ -3466,6 +3665,11 @@ async function runConfiguredRouteUncounted(input: {
   if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return { routed: true, status: 409, body: { ok: false, error: unavailableUserAgentModelText(lockedModel), code: "model_unavailable" } };
   const provider = resolveProvider(input.config, agentPaths);
   if (!provider) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
+  // A model the owner names that the gateway doesn't have (#638): refused before anything is read or any model is
+  // asked. The chat completions and Responses entry points check it before anything is stored; this covers every
+  // other caller that names one (`/chat/send`, an App Engine run).
+  const unknownModel = await unknownModelRefusal({ config: input.config, agentId: input.agentId, metadata: input.metadata, audience: input.audience, provider });
+  if (unknownModel) return { routed: true, status: UNKNOWN_MODEL_STATUS, body: { ok: false, error: unknownModel, code: UNKNOWN_MODEL_CODE } };
 
   let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience, lockedModel);
   const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
@@ -4559,6 +4763,14 @@ async function runConfiguredRouteUncounted(input: {
     }
     // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.
     const modelFailed = error instanceof PiSessionModelCallFailedError;
+    // A provider refusing the turn because the account is out of quota (#582) is its own answer: recognized from the
+    // failure's own text, before that text is masked, and nothing of it is stored, logged or sent. It answers a 429
+    // with code provider_quota and a text written for the asker, and it is never retried (the session stops the retry
+    // Pi would otherwise make, in pi-session-executor.ts).
+    const quotaKind = modelFailed ? providerQuotaKind(error.message) : undefined;
+    if (quotaKind) {
+      return refuseQuotaTurn({ input, agentPaths, source, runId: run.id, providerId: provider.id, modelId: model.id, kind: quotaKind });
+    }
     const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
     if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
     const entry = appendTranscriptEntry({
@@ -4683,6 +4895,22 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       ...(userLabel ? { classification: userLabel } : {}),
     }, { paths: store.paths });
     const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
+    if (routed.routed && providerQuotaAnswered(routed.body)) {
+      // The provider refused the turn because the account is out of quota (#582): a 429 `provider_quota`, as the setup
+      // answer above is a 503, so a client reads the code and the text rather than a routing failure. The entries are
+      // the message and the turn's own event, whose text is the refusal written for this asker.
+      const failure = modelCallFailureAnswer(routed.status, routed.body, "owner");
+      const quotaEntry = (routed.body as { entry?: TranscriptEntry }).entry;
+      return {
+        status: failure.status,
+        headers: failureHeaders(routed.body),
+        body: {
+          ...(rpcError(id, failure.code, failure.message) as Record<string, unknown>),
+          persisted: true,
+          entries: [...(quotaEntry ? [userEntry, quotaEntry] : [userEntry])],
+        },
+      };
+    }
     if (routed.routed) {
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
@@ -5162,6 +5390,57 @@ async function handleShellToolsRequest(
   });
 }
 
+/**
+ * Pi's models and providers as the admin routes show them (#38 P2): `GET /admin/models`, and the agents API's models
+ * (#534). Each model with what it takes (#297) and whether `routing.availableModels` allows it (#538); each provider with
+ * whether it is configured (has its key). When Pi can't list them, both lists are empty and `error` says so.
+ */
+async function adminModelListing(config: MindStoneConfig | undefined, agentDir: string): Promise<AdminModelListing> {
+  // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
+  const allowlist = modelAllowlist(config);
+  try {
+    const pi = new PiMindStoneProvider({ agentDir });
+    const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
+    // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
+    // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
+    // nothing), so a model registered without `input` is left out as unknown.
+    // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
+    // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
+    const isolated = readIsolatedModelsConfig(agentDir).config.providers;
+    const models = piModels.map((model) => {
+      const listed: unknown = isolated[model.provider]?.models;
+      const stored = Array.isArray(listed)
+        ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
+          Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
+        : undefined;
+      const raw: unknown = stored ? stored.input : model.input;
+      const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
+      return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
+    });
+    const providers = piProviders.map((provider) => ({
+      id: provider.id,
+      name: provider.name,
+      configured: provider.authStatus?.configured === true,
+      modelCount: provider.modelCount,
+      availableModelCount: provider.availableModelCount,
+    }));
+    return { models, providers };
+  } catch {
+    return { models: [], providers: [], error: "could not list Pi's models" };
+  }
+}
+
+/** What the agents API (agents-api.ts) takes from the gateway, so that module never imports this one. */
+function adminAgentsDeps(): AdminAgentsDeps {
+  return {
+    sendJson,
+    modelListing: (config, agentDir) => adminModelListing(config, agentDir),
+    // Best effort, as a removal is: a turn of this agent, or a delegated child of it, running now.
+    running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
+    configUnreadableText: CONFIG_UNREADABLE,
+  };
+}
+
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
@@ -5257,6 +5536,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (url.pathname === "/admin/tools/shell") {
     await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
+    return;
+  }
+  // The Agents page's routes (#534): every agent the config defines, and what the form offers. Admins only (the gate
+  // above); Users' own agents are never here (design §4.4).
+  if (url.pathname === "/admin/agents" || url.pathname.startsWith("/admin/agents/")) {
+    await handleAdminAgentsRequest(req, res, url, { config: gateConfig.config, configError: Boolean(gateConfig.error), configPath, paths }, adminAgentsDeps());
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
@@ -5490,40 +5775,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // (auth summarised, never a key), and Pi's providers and models (#38, P2).
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const registered = registeredProviders(agentDir);
-    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image">; allowed: boolean }> = [];
-    // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
-    const allowlist = modelAllowlist(gateConfig.config);
-    let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
-    let listError: string | undefined;
-    try {
-      const pi = new PiMindStoneProvider({ agentDir });
-      const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
-      // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
-      // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
-      // nothing), so a model registered without `input` is left out as unknown.
-      // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
-      // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
-      const isolated = readIsolatedModelsConfig(agentDir).config.providers;
-      models = piModels.map((model) => {
-        const listed: unknown = isolated[model.provider]?.models;
-        const stored = Array.isArray(listed)
-          ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
-            Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
-          : undefined;
-        const raw: unknown = stored ? stored.input : model.input;
-        const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
-        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
-      });
-      providers = piProviders.map((provider) => ({
-        id: provider.id,
-        name: provider.name,
-        configured: provider.authStatus?.configured === true,
-        modelCount: provider.modelCount,
-        availableModelCount: provider.availableModelCount,
-      }));
-    } catch {
-      listError = "could not list Pi's models";
-    }
+    const { models, providers, error: listError } = await adminModelListing(gateConfig.config, agentDir);
     sendJson(res, 200, {
       ok: true,
       presets: Object.values(LOCAL_PROVIDER_PRESETS).map((preset) => ({
@@ -7083,7 +7335,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
         const address = parseMcpServerUrl(body.url, "url", { allowPrivateHosts });
         if ("error" in address) throw new McpRegistryError(address.error, "address");
-        if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
+        // `secret`: a stored secret's name replaces the saved one, null removes it, and left out the saved one is kept (#643).
+        if (body.secret !== undefined && body.secret !== null && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret, or null to remove it", "invalid");
         if (typeof body.secret === "string") {
           const read = readProviderSecret(body.secret, loaded.config, configPath, paths);
           if ("error" in read) {
@@ -7098,16 +7351,33 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           if (!existing && registry.servers.length >= MCP_MAX_SERVERS) throw new McpRegistryError(`at most ${MCP_MAX_SERVERS} MCP servers`, "too_many_servers", 409);
           // A new address is a different server: what was allowed at the old one doesn't follow it.
           const sameAddress = existing?.url === address.toString();
+          // A saved secret is kept only at the address it was saved for: its token goes to that address
+          // alone. A new address with a saved secret and no `secret` is refused, never sent the old token
+          // and never silently left without one: the admin names the secret again, or null.
+          if (body.secret === undefined && existing?.secret && !sameAddress) {
+            throw new McpRegistryError(`${serverId} has the stored secret ${existing.secret}, which is sent to its current address only; to change the address, send "secret" again: the stored secret's name, or null for none`, "secret_address_changed");
+          }
+          const secret = typeof body.secret === "string" ? body.secret : body.secret === null ? undefined : existing?.secret;
+          // A kept secret gets the checks a named one gets, and the same refusal: it may have been deleted
+          // since, or now hold a gateway credential.
+          const kept = body.secret === undefined ? secret : undefined;
+          if (kept) {
+            const read = readProviderSecret(kept, loaded.config, configPath, paths);
+            if ("error" in read) {
+              refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: kept });
+              return;
+            }
+          }
           const entry: McpServerEntry = {
             id: serverId,
             url: address.toString(),
-            ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+            ...(secret ? { secret } : {}),
             addedAt: existing?.addedAt ?? new Date().toISOString(),
             addedBy: existing?.addedBy ?? userId,
             tools: sameAddress ? existing!.tools : [],
           };
           writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
-          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), toolsKept: entry.tools.length });
+          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), ...(existing?.secret && !entry.secret ? { secretRemoved: existing.secret } : {}), toolsKept: entry.tools.length });
           sendJson(res, 200, { ok: true, server: mcpAdminView({ servers: [entry] }).servers[0] });
         });
         return;
@@ -7475,7 +7745,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const body = await readAdminBody(req, res);
     if (!body) return;
-    const parsed = parseProviderRegistration(body, preset.baseUrl, !preset.placeholderApiKey);
+    const parsed = parseProviderRegistration(body, preset.baseUrl, !preset.placeholderApiKey, preset.providerId);
     if ("error" in parsed) {
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: presetId });
       return;
@@ -7495,7 +7765,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // from this body. The gateway's own credentials are host-only: they must
     // never be sent to a provider URL (#38, P2).
     let apiKey: string | undefined;
-    let probeKey: string | undefined;
+    let probeKey: { secret: string } | { env: string } | undefined;
     let keySource: string;
     const refuseHostCredential = () =>
       refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: presetId });
@@ -7511,7 +7781,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Pi reads apiKey as a template ("!cmd" runs a command, "$VAR" reads the
       // environment), so the stored value is escaped to stay a literal key.
       apiKey = literalConfigValue(value);
-      probeKey = value;
+      probeKey = { secret: value };
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
@@ -7521,7 +7791,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       apiKey = `$${parsed.env}`;
-      probeKey = process.env[parsed.env];
+      // The probe reads the variable itself, once the variable has passed the provider's rule.
+      probeKey = { env: parsed.env };
       keySource = `env:${parsed.env}`;
     } else if (preset.placeholderApiKey) {
       apiKey = preset.placeholderApiKey;
@@ -7545,7 +7816,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let visionModels = new Set<string>();
     let textOnlyModels = new Set<string>();
     if (!models) {
-      const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
+      // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
+      const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), timeoutMs: 5_000 });
       if (!probe.ok) {
         // The key was sent to the URL, so the attempt is audited too.
         refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
@@ -7557,7 +7829,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
       // that answers 401 or 403 is asked once more, with the key that just listed the models.
       if (presetId === "ollama" || presetId === "ollama-cloud") {
-        const cloudKey = presetId === "ollama-cloud" ? probeKey : undefined;
+        // Read through the same guard as the listing: a variable Ollama Cloud's rule refuses is never read.
+        const cloudRead = presetId === "ollama-cloud" ? providerProbeKeyValue(preset.providerId, probeKey) : undefined;
+        const cloudKey = cloudRead && "apiKey" in cloudRead ? cloudRead.apiKey : undefined;
         const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
         models = chat.ids;
         notChatModels = chat.dropped;
@@ -8727,6 +9001,7 @@ function parseProviderRegistration(
   body: Record<string, unknown>,
   defaultBaseUrl: string,
   remote: boolean,
+  providerId: string,
 ): { error: string } | { secret?: string; env?: string; baseUrl: string; models?: string[] } {
   const allowed = new Set(["secret", "env", "baseUrl", "models"]);
   const unknown = Object.keys(body).filter((key) => !allowed.has(key));
@@ -8734,6 +9009,12 @@ function parseProviderRegistration(
   if (body.secret !== undefined && body.env !== undefined) return { error: "send either secret or env, not both" };
   if (body.secret !== undefined && (typeof body.secret !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.secret) || body.secret.includes(".."))) {
     return { error: "secret must be the name of a stored secret" };
+  }
+  // A local provider's key comes only from a stored secret or its own variable, MINDSTONE_LOCAL_<ID>_API_KEY;
+  // Ollama Cloud's only from a stored secret, OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY.
+  const keyEnvNames = providerKeyEnvNames(providerId);
+  if (body.env !== undefined && keyEnvNames && !keyEnvNames.includes(body.env as string)) {
+    return { error: `env must be ${keyEnvNames.join(" or ")}: ${providerKeyRule(providerId)}; ${providerKeyFix(providerId)}` };
   }
   // Only variables named for an API key: a provider key must not be any
   // variable of the gateway process (HOME, a connector's token, …).
@@ -10379,7 +10660,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const routedBody = routed.status !== 200
         ? failureBodyForAudience(routed.body, runAudience)
         : runAudience === "owner" ? answered : { ...answered, entry: entryForScopedRun(answered.entry) };
-      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
+      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody }, failureHeaders(routed.body));
       return;
     }
     const runEventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-app-engine", memoryScope } });
@@ -10450,7 +10731,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }, { paths: store.paths });
     const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
     if (routed.routed) {
-      sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) });
+      sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) }, failureHeaders(routed.body));
       return;
     }
     const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
@@ -10660,6 +10941,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       });
       return;
     }
+    // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked.
+    const responsesUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
+    if (responsesUnknownModel) {
+      sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(responsesUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
+      return;
+    }
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
     // (#106 review), as chat completions already drops their system prompts.
@@ -10734,7 +11021,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
+      // A failed model call (#147): a quota refusal answers 429 `provider_quota` with its own text (#582).
+      const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
+      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
 
@@ -10973,6 +11262,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         ...(summary.usage ? { usage: openAiUsage(summary.usage) } : {}),
         mindstone: { persisted: false },
       });
+      return;
+    }
+
+    // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked,
+    // as JSON also for a streamed request, since no stream has started. Not a request that forwards a role (the
+    // Console's): the Console shows any non-2xx answer as a model provider failure, so its turn goes on to the route,
+    // which refuses it before any model is asked, and the refusal is the assistant's reply below (the setup line's rule).
+    const chatUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
+    if (chatUnknownModel && !roleHeaderSent) {
+      sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(chatUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
       return;
     }
 
@@ -11310,6 +11609,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         body: { ok: true, setupIncomplete: true, provider: "placeholder", model, entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } }) },
       };
     }
+    if (routed.routed && roleHeaderSent && providerQuotaAnswered(routed.body)) {
+      // The provider refused the turn because the account is out of quota (#582), asked by the Console: the same rule
+      // as the setup line above. The Console shows any non-2xx answer as a model provider failure, so the refusal is
+      // the assistant's reply in the chat, and what the turn stored stays an event, never a reply, and is not added
+      // to the session (the model never answered). A route answers provider_quota only when the turn wrote no text: a
+      // refusal after text is #551's cut-off, so this holds also when a tool note already started the stream.
+      const refusal = routed.body as { entry?: TranscriptEntry };
+      routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
+    }
+    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) {
+      // A model the owner named that the gateway doesn't have (#638), asked by the Console: the same rule as the setup
+      // line and the quota refusal above. The refusal is the assistant's reply in the chat, and what the turn stores is
+      // an event that holds it, never a reply; nothing is added to the session (the route refused it before any model
+      // was asked), and the conversation's path isn't moved on (turnNotAsked).
+      const refusalText = (routed.body as { error?: unknown }).error;
+      const entry = appendTranscriptEntry({
+        sessionKey,
+        agentId,
+        role: "event",
+        text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
+        source,
+        metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model },
+      }, { paths: store.paths });
+      routed = { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
+    }
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
@@ -11338,6 +11662,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       live.write(shown.finish(routedBody.entry?.text ?? ""));
       if (shown.diverged) console.warn(`[mindstone] [chat] the streamed reply and the stored reply differ (run ${routedBody.runId ?? "unknown"}): ${shown.shown.length} characters shown, ${(routedBody.entry?.text ?? "").length} stored`);
       live.end();
+      return;
+    }
+    if (live && routed.routed && providerQuotaAnswered(routed.body)) {
+      // A provider's quota refusal (#582) on a streamed request from a client other than the Console. A route answers
+      // provider_quota only when the turn wrote no text (after text it is #551's cut-off). The stream's headers go out
+      // with its first byte, so a turn that showed nothing is answered with the same 429 a request without `stream`
+      // gets. If only a tool note was shown, the headers are gone: the stream ends with an SSE error event carrying the
+      // same code and text, the one place left for them.
+      const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
+      if (live.started) live.fail({ message: failure.message, type: failure.type, code: failure.code });
+      else sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
     if (live && routed.routed) {
@@ -11382,7 +11717,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
+      // A failed model call (#147): a quota refusal answers 429 `provider_quota` with its own text (#582).
+      const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
+      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
 
@@ -11887,6 +12224,16 @@ async function handleConnectorInbound(params: {
         return;
       }
       replyText = noAnswer("no final text");
+    } else if (providerQuotaAnswered(routed.body)) {
+      // The provider refused the turn because the account is out of quota (#582): the sender is told, in the
+      // conversation, instead of the turn ending without an answer, and never with the provider's own words (they
+      // name the account and can carry a URL and a key). The Admin's line, which says what can be done about it, goes
+      // only to the owner in a direct message; a shared or owner channel is read by others. The turn's log line and
+      // transcript event are the route's, one each, so this adds neither.
+      recordFailure("an inbound message was not answered by a model: the provider refused it because the account is out of quota");
+      const quotaAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      const refusal = providerQuotaOf(routed.body);
+      replyText = refusal ? providerQuotaText(quotaAudience, refusal) : PROVIDER_QUOTA_USER_TEXT;
     } else if (routed.status !== 200) {
       // A failed run's text is an internal error, never a reply: it goes to the
       // runtime status (and the transcript already holds routing_failed), not

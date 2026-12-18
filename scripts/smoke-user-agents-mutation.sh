@@ -11,6 +11,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agents-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== User agents mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -33,9 +34,9 @@ run_smoke() {
   grep -q "^User agents smoke test passed.$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
 # kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
@@ -123,6 +124,7 @@ L2 the install default used for a User agent|packages/mindstone-gateway/src/inde
 L3 a User agent with no model falls back to Pi|packages/mindstone-gateway/src/index.ts|  const fallback = config?.routing?.defaultModel;\n  return fallback && !isAgentModelAlias(fallback, config) ? fallback : undefined;|  return resolveAgentModelId({ config, agentId: record?.id ?? "default" });|FAIL UA10: no model to run on
 L3b the turn runs with no model|packages/mindstone-gateway/src/index.ts|  if (capabilities && !lockedModel) return { routed: true, status: 409,|  if (false) return { routed: true, status: 409,|FAIL UA10: no model to run on
 L3c the entry point asks the turn with no model|packages/mindstone-gateway/src/index.ts|  if (!locked) return NO_USER_AGENT_MODEL_TEXT;|  if (!locked) return undefined;|FAIL GU9: /v1/chat/completions
+L6 a User agent's own alias refused as an unknown model|packages/mindstone-gateway/src/index.ts|  if (input.audience !== "owner" {PIPE}{PIPE} isAgentModelAlias(requested, input.config)) return undefined;|  if (isAgentModelAlias(requested, input.config)) return undefined;|FAIL GU14: expected the agent's answer
 A1 User agent proposals listed to the Admin|packages/mindstone-gateway/src/index.ts|    const visible = store.list().filter((action) => approvalVisibleTo(action, undefined));|    const visible = store.list();|FAIL GU6: a User agent proposal is listed or counted for the Admin
 A2 a User agent proposal shown to the Admin|packages/mindstone-gateway/src/index.ts|(entry) => approvalVisibleTo(entry, undefined));\n    if (!action) {|(entry) => true);\n    if (!action) {|FAIL GU6: the Admin can see a User agent proposal
 A3 a User agent proposal approvable by anyone|packages/mindstone-core/src/channels/approval-actions.ts|  const action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));|  const action = store.get(id);|FAIL UA5: deciding a User agent proposal
@@ -169,7 +171,7 @@ wrong=()
 while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
-  if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
   ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -180,7 +182,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -208,6 +211,7 @@ PY
     echo "killed: ${name} [$(grep -oE '^FAIL (UA|GU)[0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish user-agents "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 # A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
 if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi

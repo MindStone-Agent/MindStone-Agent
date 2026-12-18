@@ -277,7 +277,7 @@ expect "$(apply '{"version":"0.2.9"}')" 409 "apply a version that isn't the newe
 expect "$(apply '{"version":"9.3.0-beta"}')" 202 "apply"
 want updater.pending.version 9.3.0-beta "the request is pending"
 node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const k=Object.keys(d).sort().join(","); if (k!=="at,requestedBy,version"||d.version!=="9.3.0-beta"||d.requestedBy!=="smoke-admin") { console.error("the request should be exactly version, requestedBy, at: "+JSON.stringify(d)); process.exit(1); }' "${REQ_FILE}"
-[[ "$(stat -f '%Lp' "${REQ_FILE}" 2>/dev/null || stat -c '%a' "${REQ_FILE}")" == 600 ]] || { echo "the request should be mode 600" >&2; exit 1; }
+[[ "$(stat -c '%a' "${REQ_FILE}" 2>/dev/null || stat -f '%Lp' "${REQ_FILE}")" == 600 ]] || { echo "the request should be mode 600" >&2; exit 1; }
 grep -q '"action":"update_requested","version":"9.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "apply should be audited" >&2; exit 1; }
 expect "$(apply '{"version":"9.3.0-beta"}')" 409 "a second apply while one waits"
 code="$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/updates/request")"

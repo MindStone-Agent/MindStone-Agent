@@ -21,7 +21,7 @@ RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
   && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills \
   && chown 1000:1000 /workspace /run/mindstone-sandbox /skills
 
-COPY sandbox/server.mjs /opt/mindstone-sandbox/server.mjs
+COPY sandbox/server.mjs sandbox/reap.mjs /opt/mindstone-sandbox/
 
 ENV SANDBOX_PORT=8080 \
     SANDBOX_TOKEN_FILE=/run/mindstone-sandbox/token \

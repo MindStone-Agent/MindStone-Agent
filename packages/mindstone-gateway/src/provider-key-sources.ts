@@ -6,6 +6,14 @@
  * start, the values core's key-sources.ts describes are refused: by their form,
  * or for naming a gateway credential (by the variable's name, or by what it holds).
  *
+ * Providers whose key sources are pinned, with or without the flag: a local
+ * provider (ollama, lmstudio, local-openai), whose own variable is
+ * MINDSTONE_LOCAL_<ID>_API_KEY, and Ollama Cloud (OLLAMA_API_KEY or
+ * MINDSTONE_OLLAMA_CLOUD_API_KEY). A key or header value of one that runs a
+ * command, or reads any other variable, is refused (pinnedKeySourceRefusal).
+ * Pi names the provider for every value it resolves, so this one policy is where
+ * every local provider request takes its key from.
+ *
  * The policy is installed in Pi's one resolver (the marked MindStone patch in
  * vendor/pi/.../resolve-config-value.ts), so it covers every file, field and
  * caller in this process. It is installed by the loaders that hand the gateway
@@ -18,7 +26,10 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  findPinnedKeySourceRefusals,
   findRefusedKeySources,
+  isPinnedKeySourceRefused,
+  pinnedKeySourceMessage,
   loadMindStoneConfig,
   loadMindStoneConfigKeepingLast,
   providerKeySourcesAllowed,
@@ -32,12 +43,15 @@ import { carriesGatewayCredential, gatewayCredentialEnvNames } from "./gateway-c
 
 type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
 
+/** The provider whose value Pi resolves. Pi names it for every value; a call that doesn't is refused. */
+type ConfigValueContext = { providerId: string } | undefined;
+
 type PiConfigValuePolicy = {
-  allows(source: ConfigValueSource): boolean;
-  refusal(description: string, source: { kind: "bang" } | { kind: "env"; name: string }): string;
+  allows(source: ConfigValueSource, context: ConfigValueContext): boolean;
+  refusal(description: string, source: { kind: "bang" } | { kind: "env"; name: string }, context: ConfigValueContext): string;
 };
 
-type PiResolverModule = { setConfigValuePolicy?: unknown };
+type PiResolverModule = { setConfigValuePolicy?: unknown; configValuePolicyNamesProvider?: unknown };
 
 const RESOLVER_PATH = "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js";
 
@@ -66,17 +80,32 @@ function currentConfig(): { configPath: string; config: MindStoneConfig | undefi
 
 const loggedRefusals = new Set<string>();
 
-/** The gateway's policy: everything is allowed when the host operator set the flag at start. */
+/** The provider Pi named, or undefined when it named none. */
+function namedProvider(context: ConfigValueContext): string | undefined {
+  return context && typeof context.providerId === "string" ? context.providerId : undefined;
+}
+
+/**
+ * The gateway's policy. A pinned provider's value (a local provider's, Ollama Cloud's) is refused by its rule whatever the flag says;
+ * a value no provider is named for is refused (fail-closed); otherwise everything is allowed when the host
+ * operator set the flag at start.
+ */
 export const providerKeySourcePolicy: PiConfigValuePolicy = {
-  allows(source) {
+  allows(source, context) {
+    const providerId = namedProvider(context);
+    if (providerId === undefined) return false;
+    if (isPinnedKeySourceRefused(providerId, source)) return false;
     if (providerKeySourcesAllowed()) return true;
     if (source.kind === "bang") return false;
     const { config, configPath } = currentConfig();
     if (gatewayCredentialEnvNames(config).includes(source.name)) return false;
     return !(source.value !== undefined && source.value.trim() !== "" && carriesGatewayCredential(source.value, config, configPath));
   },
-  refusal(description, source) {
-    const message = refusedKeySourceMessage(description, source);
+  refusal(description, source, context) {
+    const providerId = namedProvider(context);
+    const message = providerId !== undefined && isPinnedKeySourceRefused(providerId, source)
+      ? pinnedKeySourceMessage(description, providerId, source)
+      : refusedKeySourceMessage(description, source);
     if (!loggedRefusals.has(message)) {
       loggedRefusals.add(message);
       // The message has no control or bidirectional formatting characters (refusedKeySourceMessage).
@@ -99,22 +128,35 @@ function refusedSources(agentDir: string, providerId?: string) {
  * Why a provider in this Pi agent directory is refused, in the resolver's
  * words, or undefined when it isn't. Any refused key or header value of the
  * provider refuses it, a model's own header included, for every model of it.
- * The model is accepted for the callers' convenience; it doesn't narrow this.
+ * A pinned provider's value that its rule refuses comes first,
+ * with or without the flag. The model is accepted for the callers'
+ * convenience; it doesn't narrow this.
  */
 export function providerKeySourceRefusal(agentDir: string, providerId: string, _modelId?: string): string | undefined {
+  const local = findPinnedKeySourceRefusals([agentDir], { providerId })[0];
+  if (local) return pinnedKeySourceMessage(refusedKeySourceDescription(local), local.providerId, local.source);
   const refused = refusedSources(agentDir, providerId)[0];
   if (!refused) return undefined;
   const reason = refused.reason.kind === "bang" ? { kind: "bang" as const } : { kind: "env" as const, name: refused.reason.name };
   return refusedKeySourceMessage(refusedKeySourceDescription(refused), reason);
 }
 
-/** The providers in this Pi agent directory refused for their key sources (none with the flag). */
+/** The providers in this Pi agent directory refused for their key sources: by a pinned provider's rule, and (without the flag) the others. */
 export function refusedKeySourceProviders(agentDir: string): Set<string> {
-  return new Set(refusedSources(agentDir).map((source) => source.providerId));
+  return new Set([...findPinnedKeySourceRefusals([agentDir]), ...refusedSources(agentDir)].map((source) => source.providerId));
 }
 
 /** What a Pi base without the policy hook means: every model call fails until it is rebuilt. */
 const MISSING_HOOK = "the vendored Pi base has no provider key source policy (the MindStone patch in resolve-config-value.ts is missing), so every model call fails until it is rebuilt with npm run build:pi";
+
+/** What a Pi base whose hook doesn't name the provider means: built before it did, so it is rebuilt. */
+const OLD_HOOK = "the vendored Pi base's provider key source policy doesn't name the provider (it was built from an older MindStone patch in resolve-config-value.ts), so every model call fails until it is rebuilt with npm run build:pi";
+
+function hookProblem(resolver: PiResolverModule): string | undefined {
+  if (typeof resolver.setConfigValuePolicy !== "function") return MISSING_HOOK;
+  if (resolver.configValuePolicyNamesProvider !== true) return OLD_HOOK;
+  return undefined;
+}
 
 /**
  * Install the gateway's policy in the vendored Pi resolver. Throws when the
@@ -123,7 +165,8 @@ const MISSING_HOOK = "the vendored Pi base has no provider key source policy (th
  */
 export async function installProviderKeySourcePolicy(projectRoot: string): Promise<void> {
   const resolver = (await import(pathToFileURL(join(projectRoot, RESOLVER_PATH)).href)) as PiResolverModule;
-  if (typeof resolver.setConfigValuePolicy !== "function") throw new Error(MISSING_HOOK);
+  const problem = hookProblem(resolver);
+  if (problem) throw new Error(problem);
   (resolver.setConfigValuePolicy as (policy: PiConfigValuePolicy) => void)(providerKeySourcePolicy);
 }
 
@@ -131,7 +174,7 @@ export async function installProviderKeySourcePolicy(projectRoot: string): Promi
 export async function providerKeySourceHookProblem(projectRoot: string): Promise<string | undefined> {
   try {
     const resolver = (await import(pathToFileURL(join(projectRoot, RESOLVER_PATH)).href)) as PiResolverModule;
-    return typeof resolver.setConfigValuePolicy === "function" ? undefined : MISSING_HOOK;
+    return hookProblem(resolver);
   } catch {
     return "the vendored Pi base can't be loaded, so every model call fails until it is built with npm run build:pi";
   }
