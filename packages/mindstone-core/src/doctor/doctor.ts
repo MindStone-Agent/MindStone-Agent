@@ -12,7 +12,7 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
-import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
@@ -303,6 +303,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
   // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
   {
+    // Agent ids that differ only in letter case (#674): on a disk that ignores case they share one folder.
+    const twins = agentIdCaseTwins(config);
+    if (twins.length > 0) check(checks, "warn", "config.agentIds.caseTwins", `Agent ids that differ only in letter case share one folder on a disk that ignores case: ${twins.map(([a, b]) => `"${a}" and "${b}"`).join("; ")}. The Agents page won't rename or remove either; rename one on the gateway host`);
     const reserved = reservedConfigAgentIdCount(config);
     const on = multiUserEnabled(config);
     if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case, which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);

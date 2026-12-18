@@ -49,7 +49,7 @@ import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 import { agentDelegationIssues } from "../config/agent-entry.js";
 import { modelAllowlistProblem } from "../config/model-allowlist.js";
-import { configReservedAgentIdIssues } from "../paths/agent.js";
+import { configAgentIdCaseTwinIssues, configReservedAgentIdIssues } from "../paths/agent.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
@@ -284,6 +284,8 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   issues.push(...agentDelegationIssues(config, options.before));
   // A new agent id may not take the prefix kept for Users' agents (#391); one already in the config never blocks a save.
   issues.push(...configReservedAgentIdIssues(config, options.before));
+  // A new agent id may not differ from another only in letter case (#674); a pair already in the config still loads.
+  issues.push(...configAgentIdCaseTwinIssues(config, options.before));
   {
     const multiUser: unknown = (config as { multiUser?: unknown }).multiUser;
     if (multiUser !== undefined && (!multiUser || typeof multiUser !== "object" || Array.isArray(multiUser))) issues.push("multiUser must be an object ({ enabled: true or false })");

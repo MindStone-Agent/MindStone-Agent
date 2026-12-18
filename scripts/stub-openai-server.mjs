@@ -76,7 +76,9 @@ const server = createServer((req, res) => {
   });
 });
 
-// STUB_OPENAI_PORT pins the port (a smoke that keeps to a port range); unset, the system picks a free one.
+// STUB_OPENAI_PORT pins the port (a smoke that keeps to a port range); unset, the system picks a free one. Set it on
+// one command only (`STUB_OPENAI_PORT=<port> node ...`), never exported: a smoke that starts several stubs would give
+// them all the same port.
 server.listen(Number(process.env.STUB_OPENAI_PORT ?? 0), "127.0.0.1", () => {
   console.log(JSON.stringify({ port: server.address().port }));
 });

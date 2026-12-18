@@ -42,7 +42,7 @@ the purpose is unchecked on a change|W4|packages/mindstone-gateway/src/agents-wr
 the persona is unchecked|W4|packages/mindstone-gateway/src/agents-write.ts|  const problem = personaProblem(config)(value);|  const problem = value === value ? undefined : personaProblem(config)(value);
 a pair id that names no agent is taken|W4|packages/mindstone-gateway/src/agents-write.ts|    if (!listed.includes(other) {PIPE}{PIPE} sameAgent(config, other, id)) refuse(422, "delegate_unknown"|    if (Date.now() < 0) refuse(422, "delegate_unknown"
 identityPath is taken from the body|W4|packages/mindstone-gateway/src/agents-write.ts|  if (host) refuse(422, "host_only"|  if (host && Date.now() < 0) refuse(422, "host_only"
-a starter identity over 4000 characters is taken|W4|packages/mindstone-gateway/src/agents-write.ts|[...identity.text].length <= AGENT_IDENTITY_TEXT_MAX_CHARS|[...identity.text].length <= AGENT_IDENTITY_TEXT_MAX_CHARS * 2
+a starter identity over 4000 characters is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if ([...text].length > AGENT_IDENTITY_TEXT_MAX_CHARS) return|  if ([...text].length > AGENT_IDENTITY_TEXT_MAX_CHARS * 2) return
 create checks the list but not the provider|W5|packages/mindstone-gateway/src/agents-write.ts|listing.models.filter((model) => model.allowed && configured.has(model.provider))|listing.models.filter((model) => model.allowed)
 a model change skips the list|W5|packages/mindstone-gateway/src/agents-write.ts|    const model = checkModel(body.model, await offeredModels(current, context, deps));|    const model = String(body.model);
 the model changes without confirmModelChange|W5|packages/mindstone-gateway/src/agents-write.ts|    if (confirmModelChange !== true) refuse(409, "model_locked"|    if (Date.now() < 0) refuse(409, "model_locked"
@@ -58,9 +58,9 @@ a change ignores a stale etag|W7|packages/mindstone-gateway/src/agents-write.ts|
 the title writer rewrites the whole file|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  let after = withIdentityTitle(before, params.name);|  let after = "# " + params.name.trim() + String.fromCharCode(10);
 a renamed pending file gets no forming line|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (before.trim() && isPendingMindStoneIdentity(before) && !isPendingMindStoneIdentity(after)) {|  if (Date.now() < 0) {
 the forming line counts as a placeholder name|W8|packages/mindstone-core/src/identity/activation.ts|(isPendingMindStoneIdentity(markdown) && !hasIdentityFormingMarker(markdown));|isPendingMindStoneIdentity(markdown);
-the agents folder check takes no realpath|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|    root = realpathSync(agentsFolder(configPath));\n    parent = realpathSync(dirname(path));|    root = agentsFolder(configPath);\n    parent = dirname(path);
-an identity file that is a link is written|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (isLink(path)) return false;|  if (isLink(path) && Date.now() < 0) return false;
-the no-identity-file refusal gives the other sentence|W8|packages/mindstone-gateway/src/agents-write.ts|where.reason === "no_identity_file" ? `This agent has no identity file set|where.reason !== "no_identity_file" ? `This agent has no identity file set
+the agents folder check takes no realpath|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|    realRoot = realpathSync(root);{AND}    parent = realpathSync(dirname(path));|    realRoot = root;{AND}    parent = dirname(path);
+an identity file that is a link is written|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (isLink(path)) return "outside_agents_folder";|  if (isLink(path) && Date.now() < 0) return "outside_agents_folder";
+the no-identity-file refusal gives the other sentence|W8|packages/mindstone-gateway/src/agents-write.ts|  if (reason === "no_identity_file") return|  if (reason === "no_identity_file") return IDENTITY_OUTSIDE_TEXT; if (Date.now() < 0) return
 a formation file has no forming line|W9|packages/mindstone-core/src/identity/agent-identity-file.ts|    : [IDENTITY_FORMING_MARKER, "", `You are|    : ["", "", `You are
 any named title reads as pending|W9|packages/mindstone-core/src/identity/activation.ts|    hasIdentityFormingMarker(markdown) {PIPE}{PIPE}|    /^# /m.test(markdown) {PIPE}{PIPE}
 the formation prompt keeps the onboarding seed for every agent|W9|packages/mindstone-gateway/src/index.ts|  const givenName = identity ? formingIdentityName(identity) : undefined;|  const givenName = identity ? undefined : formingIdentityName("");
@@ -70,12 +70,12 @@ an agent with a running turn is removed|W10|packages/mindstone-gateway/src/agent
 the agent connectors answer as is removed|W10|packages/mindstone-gateway/src/agents-write.ts|  if (id === connectorAgentId(current) {PIPE}{PIPE} id === current.routing?.defaultAgentId) refuse(409, "answers_connectors"|  if (Date.now() < 0) refuse(409, "answers_connectors"
 the default agent is not refused as default|W10|packages/mindstone-gateway/src/agents-write.ts|  if (id === "default") refuse(409, "is_default"|  if (Date.now() < 0) refuse(409, "is_default"
 an emptied list is removed|W10|packages/mindstone-gateway/src/agents-write.ts|  return list.filter((entry) => entry !== id);|  const kept = list.filter((entry) => entry !== id);\n  return kept.length ? kept : JSON.parse("{}").none;
-mayAsk lists keep a removed agent|W10|packages/mindstone-gateway/src/agents-write.ts|    if (isObject(own) && isNames(own.mayAsk)) own.mayAsk = withoutId(own.mayAsk, id);|    void own;
+mayAsk lists keep a removed agent|W10|packages/mindstone-gateway/src/agents-write.ts|    if (isObject(own) && isNames(own.mayAsk)) own.mayAsk = known(config, withoutId(own.mayAsk, id));|    void own;
 a folder holding another agent's file is moved|W10|packages/mindstone-gateway/src/agents-write.ts|          if (real && (real === realFolder {PIPE}{PIPE} within(realFolder, real))) movable = false;|          if (real && Date.now() < 0) movable = false;
 a linked folder is moved|W10|packages/mindstone-gateway/src/agents-write.ts|    let movable = stat.isDirectory() && !stat.isSymbolicLink();{AND}        movable = within(realRoot, realFolder) && dirname(realFolder) === realRoot;|    let movable = true;{AND}        movable = Boolean(realRoot);
 the formation record is not moved|W10|packages/mindstone-gateway/src/agents-write.ts|      renameSync(markerPath, join(destination, "identity-formation.json"));|      void markerPath;
-a removal is not recorded|W10|packages/mindstone-gateway/src/agents-write.ts|  writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt }]);|  void removedAt;
-a remade agent stays recorded as removed|W10|packages/mindstone-gateway/src/agents-write.ts|  if (removed.some((entry) => entry.id === id)) writeRemovedAgents(|  if (Date.now() < 0) writeRemovedAgents(
+a removal is not recorded|W10|packages/mindstone-gateway/src/agents-write.ts|  const recordNote = writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt }]);|  const recordNote = removedAt ? undefined : "";
+a remade agent stays recorded as removed|W10|packages/mindstone-gateway/src/agents-write.ts|  const note = removed.some((entry) => entry.id === id) ? writeRemovedAgents(|  const note = Date.now() < 0 ? writeRemovedAgents(
 the raw check covers only agents.*.defaultModel|W11|packages/mindstone-gateway/src/admin-api.ts|  if (JSON.stringify(before?.routing?.defaultModel) !== JSON.stringify(installDefault)) {|  if (Date.now() < 0) {
 clearing an agent's model is never checked|W11|packages/mindstone-gateway/src/admin-api.ts|      if (!installHasDefault) errors.push({ path, error: MODEL_REQUIRED_TEXT });|      void installHasDefault;
 an agent alias is refused on the raw route|W11|packages/mindstone-gateway/src/admin-api.ts|isAgentModelAlias(value, after) {PIPE}{PIPE} modelAllowed(allowlist, value);|modelAllowed(allowlist, value);
@@ -86,7 +86,6 @@ a rename is audited with the new name|W12|packages/mindstone-gateway/src/agents-
 a refusal is not audited|W12|packages/mindstone-gateway/src/agents-write.ts|      deps.audit({ action: "refused", status, method, reason: refusal.code,|      void ({ action: "refused", status, method, reason: refusal.code,
 the etag is checked after the fields|W13|packages/mindstone-gateway/src/agents-write.ts|  if (view.etag !== ifMatch) refuse(412, "stale", STALE_TEXT);\n\n  checkUnknownFields(body, PATCH_FIELDS);{AND}  const configChanged = |  checkUnknownFields(body, PATCH_FIELDS);{AND}  if (view.etag !== ifMatch) refuse(412, "stale", STALE_TEXT);\n  const configChanged = 
 a config that doesn't load is written over|W13|packages/mindstone-gateway/src/agents-write.ts|  if (loaded.error) refuse(503,|  if (loaded.error && Date.now() < 0) refuse(503,
-the config's own check is skipped|W13|packages/mindstone-gateway/src/agents-write.ts|    issues = validateMindStoneConfig(next, { before: current });|    issues = [];
 an empty change is answered as a change|W13|packages/mindstone-gateway/src/agents-write.ts|  if (!["name", "purpose", "model", "persona", "access", "talks", "pairs", "askSelf"].some((field) => body[field] !== undefined)) {|  if (Date.now() < 0) {
 the doctor doesn't name Admins-only agents|W14|packages/mindstone-core/src/doctor/doctor.ts|    if (adminsOnly.length > 0) {|    if (Date.now() < 0) {
 the write routes run before the admin gate|W15|packages/mindstone-gateway/src/index.ts|  if (url.pathname === "/admin/agents" {PIPE}{PIPE} url.pathname.startsWith("/admin/agents/")) {\n    await handleAdminAgentsRequest(req, res, url, { config: gateConfig.config, configError: Boolean(gateConfig.error), configPath, paths }, adminAgentsDeps());\n    return;\n  }\n{AND}  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole });|{AND}  if (url.pathname === "/admin/agents" {PIPE}{PIPE} url.pathname.startsWith("/admin/agents/")) {\n    await handleAdminAgentsRequest(req, res, url, { config: gateConfig.config, configError: Boolean(gateConfig.error), configPath, paths }, adminAgentsDeps());\n    return;\n  }\n  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole });
@@ -99,12 +98,37 @@ switch on is not added back to other agents' lists|P4|packages/mindstone-gateway
 switch on requires advanced settings|P4|packages/mindstone-gateway/src/agents-write.ts|      for (const other of switchOn(next, id)) touched.add(other);|      checkAdvanced(["agents.delegation"], deps);\n      for (const other of switchOn(next, id)) touched.add(other);
 create skips other agents' explicit lists|P5|packages/mindstone-gateway/src/agents-write.ts|    touched = joinOnCreate(next, id);|    touched = [];
 a one-way pair is saved without the confirm|P6|packages/mindstone-gateway/src/agents-write.ts|      if (pair.state === "one-way" && !confirmOneWay) refuse(409, "one_way_confirm", `The pair with ${other} is one-way, set in the config. Turning it on|      if (Date.now() < 0) refuse(409, "one_way_confirm", `The pair with ${other} is one-way, set in the config. Turning it on
-a pair turns on while a switch is off|P6|packages/mindstone-gateway/src/agents-write.ts|      if (talksOf(next, id).state !== "on" {PIPE}{PIPE} talksOf(next, other).state !== "on") refuse(409, "pair_needs_switch"|      if (Date.now() < 0) refuse(409, "pair_needs_switch"
+a pair turns on while a switch is off|P6|packages/mindstone-gateway/src/agents-write.ts|      if (!pairable(next, id) {PIPE}{PIPE} !pairable(next, other)) refuse(409, "pair_needs_switch"|      if (Date.now() < 0) refuse(409, "pair_needs_switch"
 the install's list is not checked on pair on|P6|packages/mindstone-gateway/src/agents-write.ts|      if (installListLimits(next, id, other)) refuse(|      if (Date.now() < 0) refuse(
 an askable one-way pair has the mayAsk code|P6|packages/mindstone-gateway/src/agents-api.ts|so ${from} can't ask ${to}.`, reasonCode: "not_askable" };|so ${from} can't ask ${to}.`, reasonCode: "may_ask" };
 askSelf requires advanced settings on the agents route|P7|packages/mindstone-gateway/src/agents-write.ts|      fields.push("askSelf");|      fields.push("askSelf");\n      checkAdvanced(["agents.delegation.askSelf"], deps);
 the view is read from mayAsk alone|P8|packages/mindstone-gateway/src/agents-api.ts|asks.get(from)?.has(canonicalAgentId(config, to)) === true;|asks.size >= 0 && Boolean(config?.agents?.[from]?.delegation?.mayAsk === undefined {PIPE}{PIPE} config?.agents?.[from]?.delegation?.mayAsk === "all" {PIPE}{PIPE} config?.agents?.[from]?.delegation?.mayAsk?.includes(to));
 a talk write also writes routing.delegation|P9|packages/mindstone-gateway/src/agents-write.ts|  addToList(config, a, b);\n  addToList(config, b, a);|  Object.assign(config.routing ?? {}, { delegation: Object.assign({}, config.routing?.delegation, { enabled: true }) });\n  addToList(config, a, b);\n  addToList(config, b, a);
+a starter text may hold control characters|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(|  if (Date.now() < 0 && /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(
+a missing identity folder gets the host-set sentence|W8|packages/mindstone-gateway/src/agents-write.ts|  if (reason === "folder_missing") return|  if (Date.now() < 0) return
+talks off is ignored on create|W1c|packages/mindstone-gateway/src/agents-write.ts|  if (talks === false) touched = switchOff(next, id);|  if (talks === false && Date.now() < 0) touched = switchOff(next, id);
+askSelf is not written on create|W1c|packages/mindstone-gateway/src/agents-write.ts|  if (askSelf !== undefined) delegationOf(next, id).askSelf = askSelf;|  if (askSelf !== undefined && Date.now() < 0) delegationOf(next, id).askSelf = askSelf;
+the persona is not written on create|W1c|packages/mindstone-gateway/src/agents-write.ts|      ...(purpose ? { description: purpose } : {}),\n      ...(persona ? { persona } : {}),|      ...(purpose ? { description: purpose } : {}),\n      ...(persona && Date.now() < 0 ? { persona } : {}),
+Everyone on a new agent leaves it out of the list|W1c|packages/mindstone-gateway/src/agents-write.ts|    routing.nonOwnerAgents = Object.keys(agents); return { widens: true };|    routing.nonOwnerAgents = Object.keys(agents).filter((key) => key !== id); return { widens: true };
+pairs.off is ignored on create|W1c|packages/mindstone-gateway/src/agents-write.ts|    for (const other of off) pairOff(next, id, other);|    for (const other of off) void other;
+the audit records no user|W12|packages/mindstone-gateway/src/index.ts|    audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),|    audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: null, target: "agents", ...event }),
+a forming file is not offered formation|W8|packages/mindstone-gateway/src/index.ts|  if (identity?.trim() && !isPendingMindStoneIdentity(identity)) return undefined;|  if (identity?.trim() && (!isPendingMindStoneIdentity(identity) {PIPE}{PIPE} identity.includes("mindstone-identity: forming"))) return undefined;
+a failed rename save leaves the new title|W8|packages/mindstone-gateway/src/agents-write.ts|      undoRename();|      void undoRename;
+an emptied list stops an agent taking pairs|P11|packages/mindstone-gateway/src/agents-write.ts|  return isObject(value) && (value.askable === undefined {PIPE}{PIPE} value.askable === true);|  return isObject(value) && (value.askable === undefined {PIPE}{PIPE} value.askable === true) && !(Array.isArray(value.mayAsk) && value.mayAsk.length === 0);
+the switch reads an emptied list as set in config|P10|packages/mindstone-gateway/src/agents-api.ts|  if (askableOff) return { state: "config"|  if (asksNobody && !askableOff) return { state: "config" };\n  if (askableOff) return { state: "config"
+the delegate rule reads an empty mayAsk as anyone|P12|packages/mindstone-gateway/src/delegate.ts|askable(id) && (!mayAsk {PIPE}{PIPE} mayAsk.has(id));|askable(id) && (!mayAsk {PIPE}{PIPE} mayAsk.size === 0 {PIPE}{PIPE} mayAsk.has(id));
+the raw route takes a case twin|W16|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configAgentIdCaseTwinIssues(config, options.before));|  void configAgentIdCaseTwinIssues;
+a case twin is removed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin));|  if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin));
+a case twin is renamed|W16|packages/mindstone-gateway/src/agents-write.ts|      if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");|      if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin), "name");
+the doctor doesn't name case twins|W16|packages/mindstone-core/src/doctor/doctor.ts|    if (twins.length > 0) check(|    if (Date.now() < 0) check(
+a rewritten list keeps a removed agent's id|W13|packages/mindstone-gateway/src/agents-write.ts|  return list.filter((entry) => ids.has(entry));|  return [...list];
+setup's title is taken as a name|W2|packages/mindstone-core/src/config/agent-name.ts|  if (SETUP_AGENT_TITLE.test(value.trim())) return|  if (Date.now() < 0) return
+a record that can't be written fails the removal|W10|packages/mindstone-gateway/src/agents-write.ts|    return "The record of removed agents (admin/removed-agents.json) couldn't be written.";|    throw new Error("record");
+a body that doesn't parse is not audited|W12|packages/mindstone-gateway/src/agents-write.ts|    deps.audit({ action: "refused", status: 400,|    void ({ action: "refused", status: 400,
+a 405 is not audited|W12|packages/mindstone-gateway/src/agents-api.ts|    deps.refused?.(req, { status: 405,|    if (Date.now() < 0) deps.refused?.(req, { status: 405,
+the advanced refusal's errors carry no field|W6|packages/mindstone-gateway/src/agents-write.ts|advanced.map((path) => ({ field: "access", path,|advanced.map((path) => ({ path,
+the etag is compared with the config read before the lock|W7|packages/mindstone-gateway/src/agents-write.ts|  const before = await buildAgentViews(contextWith(context, current), deps);\n  const view = viewFor(before.views, id);\n  if (view.etag !== ifMatch) refuse(412, "stale", STALE_TEXT);\n\n  checkUnknownFields(body, PATCH_FIELDS);|  const before = await buildAgentViews(context, deps);\n  const view = viewFor(before.views, id);\n  if (view.etag !== ifMatch) refuse(412, "stale", STALE_TEXT);\n\n  checkUnknownFields(body, PATCH_FIELDS);
+the create pair check runs after the first write|W1c|packages/mindstone-gateway/src/agents-write.ts|  for (const other of off) if (!pairable(current, other)) refuse(409, "pair_needs_switch", `${other} doesn't take pairs (its askable is false), so a pair with it is its own setting; change it on ${other}, not here.`, "pairs");{AND}    refuse(409, "id_taken", `The folder agents/${id}/ can't be made for the new agent. Choose another name.`, "name");\n  }|{AND}    refuse(409, "id_taken", `The folder agents/${id}/ can't be made for the new agent. Choose another name.`, "name");\n  }\n  for (const other of off) if (!pairable(current, other)) refuse(409, "pair_needs_switch", `${other} doesn't take pairs (its askable is false), so a pair with it is its own setting; change it on ${other}, not here.`, "pairs");
 EOT
 
 # One helper for the table (scripts written to the work folder, never run from stdin):
@@ -145,7 +169,7 @@ if (command === "parse") {
   for (const m of rows(a)) {
     if (names.has(m.name)) problems.push(`two mutants are named "${m.name}"`);
     names.add(m.name);
-    if (!/^(W\d+b?|P\d+)$/.test(m.expect)) problems.push(`${m.name}: its check "${m.expect}" is not a check id`);
+    if (!/^(W\d+[bc]?|P\d+)$/.test(m.expect)) problems.push(`${m.name}: its check "${m.expect}" is not a check id`);
     if (m.finds.length !== m.replaces.length) { problems.push(`${m.name}: the find and replacement have different numbers of edits`); continue; }
     const result = applied(m, readFileSync(join(b, m.file), "utf8"));
     if (result.error) { problems.push(`${m.name}: ${result.error}`); continue; }
@@ -226,10 +250,20 @@ killed=0
 total=0
 survived=()
 broken=()
+# The W16b mutants (another agent's folder spelled in another letter case) can only show on a disk that ignores case.
+# The probe is this run's own folder, on the smoke's TMPDIR: on a case-sensitive disk they are NOT APPLICABLE, left out
+# of the count, and never counted as killed.
+: >"${WORK}/case-probe"
+case_insensitive=""
+[[ -e "${WORK}/CASE-PROBE" ]] && case_insensitive=1
 while IFS= read -r row; do
   [[ -n "${row}" ]] || continue
   name="$(node -e 'console.log(JSON.parse(process.argv[1]).name)' "${row}")"
   expect="$(node -e 'console.log(JSON.parse(process.argv[1]).expect)' "${row}")"
+  if ! anchors_only && [[ "${expect}" == "W16b" && -z "${case_insensitive}" ]]; then
+    echo "NOT APPLICABLE: ${name} on a case-sensitive filesystem"
+    continue
+  fi
   total=$((total + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   rsync -a "${PROJECT_ROOT}/docs/" "${WORK}/tree/docs/"
@@ -253,7 +287,7 @@ while IFS= read -r row; do
     echo "killed: ${name} [FAIL ${expect}] ($(grep -m1 "^FAIL ${expect}: " "${WORK}/smoke.log" | cut -c1-140))"
   else
     survived+=("${name} (the smoke failed, but not on: ${expect})")
-    echo "SURVIVED: ${name} (failed on: $(grep -oE '^FAIL (W[0-9]+b?|P[0-9]+)' "${WORK}/smoke.log" | sort -u | tr '\n' ' '))"
+    echo "SURVIVED: ${name} (failed on: $(grep -oE '^FAIL (W[0-9]+[bc]?|P[0-9]+)' "${WORK}/smoke.log" | sort -u | tr '\n' ' '))"
   fi
 done <"${WORK}/selected.jsonl"
 if anchors_only; then anchors_finish agents-write-api "exactly once"; fi

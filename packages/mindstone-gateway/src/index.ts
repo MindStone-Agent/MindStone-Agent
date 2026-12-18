@@ -5404,6 +5404,7 @@ function adminAgentsDeps(): AdminAgentsDeps {
     // Best effort, as a removal is: a turn of this agent, or a delegated child of it, running now.
     running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
     configUnreadableText: CONFIG_UNREADABLE,
+    refused: (req, event) => appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: forwardedUser(req).userId ?? null, target: "agents", action: "refused", ...event }),
     // The write routes (#674), with the admin API's lock, config writer, permission and audit, for this request's user.
     write: (req, res, url, context) => handleAdminAgentsWrite(req, res, url, context, adminAgentsWriteDeps(req, context)),
   };

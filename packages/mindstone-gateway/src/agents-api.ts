@@ -57,6 +57,8 @@ export type AdminAgentsDeps = {
   running: (agentId: string) => boolean;
   /** The admin API's sentence for a config file that doesn't load. */
   configUnreadableText: string;
+  /** Audit a refusal these routes answer themselves (a method they don't take), for the request's user. */
+  refused?: (req: IncomingMessage, event: Record<string, unknown>) => void;
   /** The write routes (`POST /admin/agents`, `PATCH` and `DELETE /admin/agents/<id>`), in agents-write.ts. */
   write?: (req: IncomingMessage, res: ServerResponse, url: URL, context: AdminAgentsContext) => Promise<void>;
 };
@@ -236,8 +238,9 @@ function switchesOf(config: MindStoneConfig | undefined, id: string): { malforme
 
 /**
  * The agent's one switch, "Talks to other agents": on unless the config turns it off. Off when nobody may ask it
- * (`askable` false) and it asks nobody (`mayAsk` empty), which is what the page writes; "config" when only one of the
- * two holds (set in the config by hand), with the setting named.
+ * (`askable` false) and it asks nobody (`mayAsk` empty), which is what the page writes; "config" when other agents
+ * can't ask it but it may still ask them (set in the config by hand), with the setting named. An agent others may ask
+ * whose `mayAsk` is empty is on with every pair off (what turning its pairs off one by one leaves).
  */
 export function talksOf(config: MindStoneConfig | undefined, id: string): TalkState {
   const own = switchesOf(config, id);
@@ -246,7 +249,6 @@ export function talksOf(config: MindStoneConfig | undefined, id: string): TalkSt
   const asksNobody = own.mayAsk !== undefined && own.mayAsk !== "all" && !(Array.isArray(own.mayAsk) && own.mayAsk.every((entry) => typeof entry === "string") && own.mayAsk.length > 0);
   if (askableOff && asksNobody) return { state: "off" };
   if (askableOff) return { state: "config", reason: `Other agents can't ask it (agents.${id}.delegation.askable is false), but it can ask them.` };
-  if (asksNobody) return { state: "config", reason: `It asks no other agent (agents.${id}.delegation.mayAsk is empty), but they can ask it.` };
   return { state: "on" };
 }
 
@@ -407,7 +409,10 @@ function agentEtag(config: MindStoneConfig | undefined, id: string, shown: Recor
 
 export async function handleAdminAgentsRequest(req: IncomingMessage, res: ServerResponse, url: URL, context: AdminAgentsContext, deps: AdminAgentsDeps): Promise<void> {
   const route = url.pathname;
-  const methodNotAllowed = (takes = "GET") => deps.sendJson(res, 405, { ok: false, error: `This route takes ${takes}.`, code: "method_not_allowed" });
+  const methodNotAllowed = (takes = "GET") => {
+    deps.refused?.(req, { status: 405, method: req.method, path: route, reason: "method_not_allowed" });
+    deps.sendJson(res, 405, { ok: false, error: `This route takes ${takes}.`, code: "method_not_allowed" });
+  };
   const configUnreadable = () => deps.sendJson(res, 503, { ok: false, error: deps.configUnreadableText, code: "config_unreadable" });
 
   if (route === ADMIN_AGENTS_ROUTE) {

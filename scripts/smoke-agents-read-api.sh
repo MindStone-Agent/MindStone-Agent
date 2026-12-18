@@ -33,7 +33,10 @@ cleanup() {
   for pid in ${gateway_pid:-} ${alpha_pid:-} ${beta_pid:-} ${gamma_pid:-} ${slow_chat_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
   rm -rf "${TEMP_RUNTIME}"
 }
-trap cleanup EXIT
+# The exit status survives the cleanup, and a run that never reached its end exits 1 even when bash reports 0 (bash
+# 3.2 can exit 0 from a script it stopped part way), so a stop part way is never read as a pass.
+completed=""
+trap 'status=$?; cleanup; [[ ${status} -ne 0 || -n "${completed}" ]] || status=1; exit "${status}"' EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" PROJECT_ROOT
 cd "${PROJECT_ROOT}"
 echo "== Agents read API smoke test =="
@@ -571,4 +574,5 @@ pass
 
 if [[ -n "${failed}" ]]; then echo "Failed checks:${failed}" >&2; exit 1; fi
 echo "passed: ${checks} check groups"
+completed=1
 echo "PASS: the agents read API matches the config (${checks} check groups)"

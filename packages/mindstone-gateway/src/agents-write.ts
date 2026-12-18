@@ -15,11 +15,13 @@
  * - Talking to other agents is written as the agents' own `delegation.askable` and `delegation.mayAsk` (free, as on the
  *   raw route), never as `routing.delegation.*`.
  */
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   agentDescriptionProblem,
+  agentIdCaseTwin,
+  agentIdentityTextProblem,
   agentIdentityTitlePath,
   agentNameKey,
   agentNameProblem,
@@ -32,6 +34,8 @@ import {
   validateMindStoneConfig,
   writeAgentIdentityScaffold,
   writeAgentIdentityTitle,
+  writeFileAtomicSync,
+  type IdentityTitleProblem,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
 import { changedPaths, isAdvancedChange, MODEL_NOT_ALLOWED_TEXT } from "./admin-api.js";
@@ -70,7 +74,8 @@ export type AdminAgentsWriteDeps = Pick<AdminAgentsDeps, "sendJson" | "modelList
 };
 
 type Json = Record<string, unknown>;
-type Refusal = { status: number; code: string; error: string; field?: string; errors?: Array<{ path?: string; error: string }> };
+/** A refusal. Each entry of `errors` names the setting (`path`) and, where the Console has an input for it, the `field`. */
+type Refusal = { status: number; code: string; error: string; field?: string; errors?: Array<{ field?: string; path?: string; error: string }> };
 
 class Refused extends Error {
   constructor(readonly refusal: Refusal) {
@@ -90,7 +95,17 @@ const STALE_TEXT = "The agent changed since you read it. Reload and try again.";
 const NOT_FOUND_TEXT = "There is no agent with that id here.";
 const NAME_TAKEN_TEXT = "Another agent already has that name. Choose another name.";
 const IDENTITY_OUTSIDE_TEXT = "This agent's identity file is set on the gateway host; rename it there.";
-const IDENTITY_INVALID_TEXT = `The identity must be { "mode": "starter", "text": "..." } with at most ${AGENT_IDENTITY_TEXT_MAX_CHARS.toLocaleString("en-US")} characters, or { "mode": "formation" }.`;
+/** Why a rename can't write the identity file, one sentence for each reason. */
+function identityProblemText(id: string, reason: IdentityTitleProblem): string {
+  if (reason === "no_identity_file") return `This agent has no identity file set; set agents.${id}.identityPath on the gateway host.`;
+  if (reason === "folder_missing") return `This agent's identity folder doesn't exist, so its name can't be written. Make the folder on the gateway host, or remove the agent and make it again on the Agents page.`;
+  return IDENTITY_OUTSIDE_TEXT;
+}
+/** The refusal for an agent whose id differs from another's only in letter case: neither's files can be told apart. */
+function caseTwinText(id: string, twin: string): string {
+  return `The agent ids "${id}" and "${twin}" differ only in letter case, so on a disk that ignores case they share one folder. The Agents page won't rename or remove either; rename one in the config on the gateway host.`;
+}
+const IDENTITY_INVALID_TEXT = `The identity must be { "mode": "starter", "text": "..." } with at most ${AGENT_IDENTITY_TEXT_MAX_CHARS.toLocaleString("en-US")} characters of text (line breaks and tabs, but no other control or invisible characters), or { "mode": "formation" }.`;
 const PAIR_NEEDS_SWITCH_TEXT = "Turn on \"Talks to other agents\" for both agents first.";
 const PAIR_SET_BY_INSTALL_TEXT = "The install's list of agents that can be asked (routing.delegation.agents) limits this pair. That list is changed in advanced settings, not here.";
 const RUNNING_TEXT = "This agent is answering now. Try again when it finishes.";
@@ -232,6 +247,20 @@ function mayAskOf(config: MindStoneConfig, id: string): "all" | string[] {
   return Array.isArray(mayAsk) && mayAsk.every((entry) => typeof entry === "string") ? [...(mayAsk as string[])] : [];
 }
 
+/** The ids a list may name: the agents' keys, `default` and the default agent (as the config's own check counts them). */
+function knownIds(config: MindStoneConfig): Set<string> {
+  const ids = new Set<string>(["default", ...Object.keys(config.agents ?? {})]);
+  const defaultId = config.routing?.defaultAgentId;
+  if (typeof defaultId === "string") ids.add(defaultId);
+  return ids;
+}
+
+/** A list as a write leaves it: without ids that name no agent (an agent removed by hand), so they never block a save. */
+function known(config: MindStoneConfig, list: readonly string[]): string[] {
+  const ids = knownIds(config);
+  return list.filter((entry) => ids.has(entry));
+}
+
 function names(config: MindStoneConfig, list: readonly string[], id: string): boolean {
   return list.some((entry) => sameAgent(config, entry, id));
 }
@@ -240,7 +269,7 @@ function names(config: MindStoneConfig, list: readonly string[], id: string): bo
 function dropFromList(config: MindStoneConfig, from: string, id: string): boolean {
   const list = mayAskOf(config, from);
   if (list === "all" || !names(config, list, id)) return false;
-  delegationOf(config, from).mayAsk = list.filter((entry) => !sameAgent(config, entry, id));
+  delegationOf(config, from).mayAsk = known(config, list.filter((entry) => !sameAgent(config, entry, id)));
   return true;
 }
 
@@ -248,8 +277,18 @@ function dropFromList(config: MindStoneConfig, from: string, id: string): boolea
 function addToList(config: MindStoneConfig, to: string, id: string): boolean {
   const list = mayAskOf(config, to);
   if (list === "all" || names(config, list, id)) return false;
-  delegationOf(config, to).mayAsk = [...list, id];
+  delegationOf(config, to).mayAsk = known(config, [...list, id]);
   return true;
+}
+
+/**
+ * Whether an agent can take pairs: others may ask it (`askable` absent or true, in a well-formed delegation). A list
+ * emptied by pair changes doesn't stop it: an agent whose pairs are all off is still switched on.
+ */
+export function pairable(config: MindStoneConfig, id: string): boolean {
+  const value = agentSetting(config, id, "delegation");
+  if (value === undefined || value === null) return true;
+  return isObject(value) && (value.askable === undefined || value.askable === true);
 }
 
 /** Switch off: nobody asks it, it asks nobody, and it leaves every other agent's explicit list (#534, ruling Q5). */
@@ -261,14 +300,15 @@ export function switchOff(config: MindStoneConfig, id: string): string[] {
 }
 
 /**
- * Switch on: back to a fresh agent's default (askable, asks every agent), and added to every switch-on agent's
- * explicit list. Pairs turned off before it went off are not remembered.
+ * Switch on: back to a fresh agent's default (askable, asks every agent), and added to the explicit list of every agent
+ * that can take pairs. Pairs turned off before it went off are not remembered: each pair with such an agent comes back
+ * on, unless the install's list (routing.delegation.agents) limits it.
  */
 export function switchOn(config: MindStoneConfig, id: string): string[] {
   const own = delegationOf(config, id);
   own.askable = true;
   own.mayAsk = "all";
-  return otherAgents(config, id).filter((other) => talksOf(config, other).state === "on" && addToList(config, other, id));
+  return otherAgents(config, id).filter((other) => pairable(config, other) && addToList(config, other, id));
 }
 
 /** Pair off: each leaves the other's list; an "all" becomes the explicit list of the other agents. */
@@ -276,7 +316,7 @@ export function pairOff(config: MindStoneConfig, a: string, b: string): void {
   for (const [from, to] of [[a, b], [b, a]] as const) {
     const list = mayAskOf(config, from);
     const explicit = list === "all" ? otherAgents(config, from) : list;
-    if (list === "all" || names(config, explicit, to)) delegationOf(config, from).mayAsk = explicit.filter((entry) => !sameAgent(config, entry, to));
+    if (list === "all" || names(config, explicit, to)) delegationOf(config, from).mayAsk = known(config, explicit.filter((entry) => !sameAgent(config, entry, to)));
   }
 }
 
@@ -286,9 +326,9 @@ export function pairOn(config: MindStoneConfig, a: string, b: string): void {
   addToList(config, b, a);
 }
 
-/** A new agent joins every switch-on agent's explicit list, so it pairs with each of them. */
+/** A new agent joins every explicit list of an agent that can take pairs, so it pairs with each of them. */
 export function joinOnCreate(config: MindStoneConfig, id: string): string[] {
-  return otherAgents(config, id).filter((other) => talksOf(config, other).state === "on" && addToList(config, other, id));
+  return otherAgents(config, id).filter((other) => pairable(config, other) && addToList(config, other, id));
 }
 
 /** A pair's state, read with the turn's own rule (both directions, an owner's turn, the install-wide gate open). */
@@ -326,12 +366,13 @@ export function removeAgentEverywhere(config: MindStoneConfig, id: string): void
   delete config.agents![id];
   const routing = config.routing as Json | undefined;
   const isNames = (value: unknown): value is string[] => Array.isArray(value) && value.every((entry) => typeof entry === "string");
+  // The remaining agents' lists keep only ids that still name an agent; routing's lists lose only this one.
   if (routing && isNames(routing.nonOwnerAgents)) routing.nonOwnerAgents = withoutId(routing.nonOwnerAgents, id);
   const delegation = routing?.delegation;
   if (isObject(delegation) && isNames(delegation.agents)) delegation.agents = withoutId(delegation.agents, id);
   for (const entry of Object.values(config.agents ?? {})) {
     const own = (entry as unknown as Json | undefined)?.delegation;
-    if (isObject(own) && isNames(own.mayAsk)) own.mayAsk = withoutId(own.mayAsk, id);
+    if (isObject(own) && isNames(own.mayAsk)) own.mayAsk = known(config, withoutId(own.mayAsk, id));
   }
 }
 
@@ -422,7 +463,7 @@ function validate(next: MindStoneConfig, current: MindStoneConfig): void {
 
 function checkAdvanced(advanced: string[], deps: AdminAgentsWriteDeps): void {
   if (advanced.length > 0 && !deps.advancedSettings()) {
-    refuse(403, "advanced", ADVANCED_TEXT, "access", advanced.map((path) => ({ path, error: "needs the advanced-settings permission" })));
+    refuse(403, "advanced", ADVANCED_TEXT, "access", advanced.map((path) => ({ field: "access", path, error: "needs the advanced-settings permission" })));
   }
 }
 
@@ -444,12 +485,16 @@ function readRemovedAgents(dataDir: string): RemovedAgent[] {
   }
 }
 
-function writeRemovedAgents(dataDir: string, entries: RemovedAgent[]): void {
-  const path = removedAgentsPath(dataDir);
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600, flag: "w" });
-  renameSync(temp, path);
+/** Write the removed agents' record; a failure is told, never thrown (the write it follows has happened). */
+function writeRemovedAgents(dataDir: string, entries: RemovedAgent[]): string | undefined {
+  try {
+    const path = removedAgentsPath(dataDir);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileAtomicSync(path, `${JSON.stringify(entries, null, 2)}\n`, 0o600);
+    return undefined;
+  } catch {
+    return "The record of removed agents (admin/removed-agents.json) couldn't be written.";
+  }
 }
 
 // --- Moving a removed agent's files ---
@@ -579,11 +624,14 @@ async function create(body: Json, context: AdminAgentsContext, deps: AdminAgents
   const identity = body.identity;
   const identityOk = isObject(identity)
     && ((identity.mode === "formation" && Object.keys(identity).every((key) => key === "mode"))
-      || (identity.mode === "starter" && typeof identity.text === "string" && [...identity.text].length <= AGENT_IDENTITY_TEXT_MAX_CHARS && Object.keys(identity).every((key) => key === "mode" || key === "text")));
+      || (identity.mode === "starter" && typeof identity.text === "string" && !agentIdentityTextProblem(identity.text) && Object.keys(identity).every((key) => key === "mode" || key === "text")));
   if (!identityOk) refuse(422, "identity_invalid", IDENTITY_INVALID_TEXT, "identity");
   const before = await buildAgentViews(contextWith(context, current), deps);
   if (nameTaken(before.views, name)) refuse(409, "name_taken", NAME_TAKEN_TEXT, "name");
   const off = checkPairIds(current, "", isObject(body.pairs) ? body.pairs.off : undefined, "pairs.off");
+  // Making an agent never rewrites another agent's own list without its confirm: a pair with an agent that can't take
+  // pairs (askable false) is that agent's own setting, changed only by a deliberate PATCH. Checked before any write.
+  for (const other of off) if (!pairable(current, other)) refuse(409, "pair_needs_switch", `${other} doesn't take pairs (its askable is false), so a pair with it is its own setting; change it on ${other}, not here.`, "pairs");
   const id = deriveAgentId(name, takenIds(current, context.configPath));
 
   const next = clone(current);
@@ -632,11 +680,11 @@ async function create(body: Json, context: AdminAgentsContext, deps: AdminAgents
     throw error;
   }
   const removed = readRemovedAgents(context.paths.dataDir);
-  if (removed.some((entry) => entry.id === id)) writeRemovedAgents(context.paths.dataDir, removed.filter((entry) => entry.id !== id));
+  const note = removed.some((entry) => entry.id === id) ? writeRemovedAgents(context.paths.dataDir, removed.filter((entry) => entry.id !== id)) : undefined;
   const after = await buildAgentViews(contextWith(context, next), deps);
   return {
     status: 201,
-    body: { ok: true, agent: viewFor(after.views, id) },
+    body: { ok: true, agent: viewFor(after.views, id), ...(note ? { note } : {}) },
     audit: { action: "agent_created", agentId: id, model, access, talks: talks !== false, identityMode: (identity as Json).mode, ...(persona ? { persona } : {}), ...(touched.length ? { touched } : {}) },
   };
 }
@@ -676,10 +724,10 @@ async function change(req: IncomingMessage, body: Json, url: URL, context: Admin
     const name = checkName(body.name);
     if (name !== view.name || view.nameIsPlaceholder) {
       if (nameTaken(before.views, name, id)) refuse(409, "name_taken", NAME_TAKEN_TEXT, "name");
+      const twin = agentIdCaseTwin(current, id);
+      if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");
       const where = agentIdentityTitlePath(context.configPath, entry.identityPath);
-      if (!where.ok) {
-        refuse(422, "identity_host_set", where.reason === "no_identity_file" ? `This agent has no identity file set; set agents.${id}.identityPath on the gateway host.` : IDENTITY_OUTSIDE_TEXT, "name");
-      }
+      if (!where.ok) refuse(422, "identity_host_set", identityProblemText(id, where.reason), "name");
       rename = name;
       fields.push("name");
     }
@@ -730,7 +778,7 @@ async function change(req: IncomingMessage, body: Json, url: URL, context: Admin
     const off = checkPairIds(next, id, body.pairs.off, "pairs.off");
     if (on.some((other) => off.includes(other))) refuse(422, "field_invalid", "An agent can't be in both pairs.on and pairs.off.", "pairs");
     for (const other of on) {
-      if (talksOf(next, id).state !== "on" || talksOf(next, other).state !== "on") refuse(409, "pair_needs_switch", PAIR_NEEDS_SWITCH_TEXT, "pairs");
+      if (!pairable(next, id) || !pairable(next, other)) refuse(409, "pair_needs_switch", PAIR_NEEDS_SWITCH_TEXT, "pairs");
       if (installListLimits(next, id, other)) refuse(409, "pair_set_by_install", PAIR_SET_BY_INSTALL_TEXT, "pairs");
       const pair = pairStateOf(next, id, other);
       if (pair.state === "on") continue;
@@ -762,11 +810,21 @@ async function change(req: IncomingMessage, body: Json, url: URL, context: Admin
     validate(next, current);
     checkAdvanced(advancedPaths(current, next, (path) => narrowsAccess && path === "routing.nonOwnerAgents", widens), deps);
   }
+  let undoRename = () => undefined as void;
   if (rename !== undefined) {
     const written = writeAgentIdentityTitle({ configPath: context.configPath, identityPath: entry.identityPath, name: rename });
-    if (!written.ok) refuse(422, "identity_host_set", IDENTITY_OUTSIDE_TEXT, "name");
+    if (!written.ok) refuse(422, "identity_host_set", identityProblemText(id, written.reason), "name");
+    undoRename = written.undo;
   }
-  if (configChanged) deps.writeConfig(next);
+  if (configChanged) {
+    try {
+      deps.writeConfig(next);
+    } catch (error) {
+      // The rename and the config change are one write: the identity file goes back as it was.
+      undoRename();
+      throw error;
+    }
+  }
   const after = await buildAgentViews(contextWith(context, next), deps);
   const audit: Json[] = [];
   if (fields.length > 0) audit.push({ action: "agent_updated", agentId: id, fields, ...(touched.size ? { touched: [...touched].filter((other) => other !== id) } : {}) });
@@ -785,6 +843,8 @@ async function remove(req: IncomingMessage, url: URL, context: AdminAgentsContex
   if (id === "default") refuse(409, "is_default", "The default agent can't be removed.");
   if (id === connectorAgentId(current) || id === current.routing?.defaultAgentId) refuse(409, "answers_connectors", "Connectors answer as this agent (routing.defaultAgentId), so it can't be removed. Make another agent the default first.");
   if (deps.running(id)) refuse(409, "running", RUNNING_TEXT);
+  const twin = agentIdCaseTwin(current, id);
+  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin));
 
   const next = clone(current);
   removeAgentEverywhere(next, id);
@@ -800,10 +860,11 @@ async function remove(req: IncomingMessage, url: URL, context: AdminAgentsContex
     moved = { identity: "left", note: `agents/${id}/ was left in place: it couldn't be moved.` };
   }
   const removedAt = new Date().toISOString();
-  writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt }]);
+  const recordNote = writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt }]);
+  const note = [moved.note, recordNote].filter(Boolean).join(" ");
   return {
     status: 200,
-    body: { ok: true, removed: id, kept: { conversations: true, memory: true, identity: moved.identity }, ...(moved.note ? { note: moved.note } : {}) },
+    body: { ok: true, removed: id, kept: { conversations: true, memory: true, identity: moved.identity }, ...(note ? { note } : {}) },
     audit: { action: "agent_removed", agentId: id, identity: moved.identity },
   };
 }
@@ -814,7 +875,11 @@ export async function handleAdminAgentsWrite(req: IncomingMessage, res: ServerRe
   const target = method === "POST" ? undefined : url.pathname.slice("/admin/agents/".length);
   // The body first (DELETE takes none), then everything else under the lock, so a slow body can't write back a stale copy.
   const body = method === "DELETE" ? {} : await deps.readBody(req, res);
-  if (!body) return;
+  if (!body) {
+    // The admin API's reader has answered 400 (not a JSON object, or too large): audited as a refusal too.
+    deps.audit({ action: "refused", status: 400, method, reason: "invalid_body", ...(target ? { agentId: target.slice(0, 64) } : {}) });
+    return;
+  }
   await deps.writeLock(async () => {
     try {
       if (method === "POST") {

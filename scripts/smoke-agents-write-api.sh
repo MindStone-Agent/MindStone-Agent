@@ -26,7 +26,10 @@
 #       methods; every documented code was seen
 #   W14 the doctor names agents left out of a set routing.nonOwnerAgents
 #   W15 the admin gate on the write routes; every code seen is in docs/gateway/API_REFERENCE.md
-#   P1-P9 talking to other agents, as plan section 7.5 lists them
+#   W16 agent ids that differ only in letter case: no write adds one; the doctor names a pair; neither is renamed or
+#       removed, so agents/default and agents/victim stay as they are
+#   P1-P9 talking to other agents, as plan section 7.5 lists them; P10 and P11 a list emptied by pair changes; P12 the
+#       runtime: an agent whose mayAsk is [] asks no one, and one with none set follows the install
 # Binds the gateway on port base+137 and the stubs on base+138, base+139 and base+145. Failures print "FAIL <id>: ...".
 # AG2_CONTINUE=1 records every failing check and goes on (the mutation check reads which ones failed). Synthetic keys only.
 set -euo pipefail
@@ -39,8 +42,10 @@ cleanup() {
   for pid in ${gateway_pid:-} ${alpha_pid:-} ${beta_pid:-} ${gamma_pid:-} ${slow_chat_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
   rm -rf "${TEMP_RUNTIME}"
 }
-# The exit status survives the cleanup, so a stop part way is never read as a pass.
-trap 'status=$?; cleanup; exit "${status}"' EXIT
+# The exit status survives the cleanup, and a run that never reached its end exits 1 even when bash reports 0 (bash
+# 3.2 can exit 0 from a script it stopped part way), so a stop part way is never read as a pass.
+completed=""
+trap 'status=$?; cleanup; [[ ${status} -ne 0 || -n "${completed}" ]] || status=1; exit "${status}"' EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" PROJECT_ROOT
 cd "${PROJECT_ROOT}"
 echo "== Agents write API smoke test =="
@@ -249,6 +254,32 @@ expect "${status}" 200 - W1b "setting the persona"
 js 'b.agent.persona && b.agent.persona.id === "scholar"' || fail W1b "the persona was not set"
 pass
 
+# --- W1c: create with every optional field ---
+reset
+grant
+status="$(call POST /admin/agents '{"name":"Quiet One","purpose":"Keeps to itself.","model":"alpha/stub-model","identity":{"mode":"formation"},"talks":false,"askSelf":true,"persona":"scholar","access":"everyone","pairs":{"off":["handmade"]}}')"
+expect "${status}" 201 - W1c "a create with talks off, askSelf, a persona and Everyone, with a grant"
+ungrant
+cfg 'const d = c.agents["quiet-one"].delegation; d.askable === false && Array.isArray(d.mayAsk) && d.mayAsk.length === 0 && d.askSelf === true' || fail W1c "talks off and askSelf were not written: $(node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.env.CONFIG,"utf8")).agents["quiet-one"]))')"
+cfg 'c.agents["quiet-one"].persona === "scholar"' || fail W1c "the persona was not written"
+cfg 'JSON.stringify(c.routing.nonOwnerAgents) === JSON.stringify(["default", "research_bot", "handmade", "quiet-one"])' || fail W1c "Everyone did not fill the list with every agent"
+status="$(call POST /admin/agents '{"name":"Picky","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"},"pairs":{"off":["handmade"]}}')"
+expect "${status}" 201 - W1c "a create with one pair off"
+agents W1c
+js 'v("picky").pairView.find((p) => p.id === "handmade").state === "off" && v("picky").pairView.find((p) => p.id === "research_bot").state === "on"' || fail W1c "pairs.off on create did not turn only that pair off"
+# pairs.off naming an agent that can't take pairs (askable false) is refused before anything is written: making an
+# agent never rewrites that agent's own list. The state on disk is what proves it.
+edit 'c.agents.handmade.delegation = { askable: false }'
+CONFIG_HASH="$(shasum "${CONFIG}" | cut -d' ' -f1)"
+AUDIT_BEFORE="$(wc -l <"${AUDIT}" 2>/dev/null || echo 0)"
+status="$(call POST /admin/agents '{"name":"Intruder","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"},"pairs":{"off":["handmade"]}}')"
+expect "${status}" 409 pair_needs_switch W1c "pairs.off naming an agent that can't take pairs"
+js 'b.field === "pairs"' || fail W1c "pair_needs_switch on create is not by the pairs field"
+[[ ! -e "${DATA}/agents/intruder" ]] || fail W1c "a refused create left the folder agents/intruder"
+[[ "$(shasum "${CONFIG}" | cut -d' ' -f1)" == "${CONFIG_HASH}" ]] || fail W1c "a refused create changed config.json"
+! tail -n +"$((AUDIT_BEFORE + 1))" "${AUDIT}" | grep -q '"agent_created"' || fail W1c "a refused create is audited as a create"
+pass
+
 # --- W2: names ---
 reset
 for name in '""' '"   "' "\"$(printf 'x%.0s' $(seq 1 61))\"" '"two\nlines"' '"in​visible"' '42'; do
@@ -258,6 +289,10 @@ for name in '""' '"   "' "\"$(printf 'x%.0s' $(seq 1 61))\"" '"two\nlines"' '"in
 done
 status="$(call POST /admin/agents '{"name":" RESEARCHER ","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"}}')"
 expect "${status}" 409 name_taken W2 "a name another agent has, in another case"
+for name in "MindStone Agent" "mindstone agent identity pending"; do
+  status="$(call POST /admin/agents "{\"name\":\"${name}\",\"purpose\":\"x\",\"model\":\"alpha/stub-model\",\"identity\":{\"mode\":\"formation\"}}")"
+  expect "${status}" 422 name_invalid W2 "setup's title ${name} as a name"
+done
 status="$(call POST /admin/agents "{\"name\":\"$(printf 'y%.0s' $(seq 1 60))\",\"purpose\":\"x\",\"model\":\"alpha/stub-model\",\"identity\":{\"mode\":\"formation\"}}")"
 expect "${status}" 201 - W2 "the control: a 60-character name"
 patch default '{"name":"Sage"}' >/dev/null
@@ -306,6 +341,34 @@ cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w3.json" || fail W3 "a refused
 [[ "$(call PATCH /admin/config/agents '{"newbie":{"id":"newbie","defaultModel":"alpha/stub-model"}}')" == 200 ]] || fail W3 "the control (a new agent newbie) was refused"
 pass
 
+# --- W16a: case twins are never written, and neither of a pair is renamed or removed ---
+reset
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w16.json"
+for change in '{"Default":{"id":"Default","defaultModel":"alpha/stub-model"}}' '{"RESEARCH_BOT":{"id":"RESEARCH_BOT","defaultModel":"alpha/stub-model"}}'; do
+  status="$(call PATCH /admin/config/agents "${change}")"
+  [[ "${status}" == 422 ]] && js '/differ only in letter case/.test(JSON.stringify(b))' || fail W16 "the raw route took a case twin ${change} (${status})"
+done
+grant
+[[ "$(call PATCH /admin/config/agents '{"Handmade":{"id":"Handmade","defaultModel":"alpha/stub-model"}}')" == 422 ]] || fail W16 "the raw route took a case twin with advanced settings"
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"DEFAULT"}')" == 422 ]] || fail W16 "routing.defaultAgentId took a case twin of default"
+ungrant
+cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w16.json" || fail W16 "a refused twin was written"
+# A config that already has a pair (made by hand) loads and runs; the doctor names it; neither agent is renamed or removed.
+mkdir -p "${DATA}/agents/victim"
+printf '# Victim\n\nStays put.\n' >"${DATA}/agents/victim/IDENTITY.md"
+cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/w16-default.md"
+cp "${DATA}/agents/default/USER.md" "${TEMP_RUNTIME}/w16-user.md"
+edit 'c.agents.Default = { id: "Default", identityPath: "agents/Default/IDENTITY.md", userPath: "agents/Default/USER.md", defaultModel: "alpha/stub-model" }; c.agents.victim = { id: "victim", identityPath: "agents/victim/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.VICTIM = { id: "VICTIM", identityPath: "agents/VICTIM/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+agents W16
+[[ "$(call GET /admin/doctor)" == 200 ]] && node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const c=r.checks.find((x)=>x.id==="config.agentIds.caseTwins"); const text=c ? Object.values(c).join(" ") : ""; process.exit(c && c.severity === "warn" && /"default" and "Default"/.test(text) && /"victim" and "VICTIM"/.test(text) ? 0 : 1)' "${BODY}" || fail W16 "the doctor does not name both case-twin pairs"
+for id in Default VICTIM victim; do
+  status="$(remove "${id}")"; expect "${status}" 409 case_twin W16 "removing ${id}, one of a case-twin pair"
+  js "new RegExp('\"(Default|default|VICTIM|victim)\"').test(b.error)" || fail W16 "the case_twin refusal for ${id} does not name the other id"
+  status="$(patch "${id}" '{"name":"Twin Renamed"}')"; expect "${status}" 409 case_twin W16 "renaming ${id}, one of a case-twin pair"
+done
+cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/w16-default.md" && cmp -s "${DATA}/agents/default/USER.md" "${TEMP_RUNTIME}/w16-user.md" && [[ "$(cat "${DATA}/agents/victim/IDENTITY.md")" == "$(printf '# Victim\n\nStays put.')" ]] || fail W16 "a refused twin write changed agents/default or agents/victim"
+pass
+
 # --- W4: the other fields ---
 reset
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w4.json"
@@ -322,13 +385,16 @@ status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-
 status="$(patch research_bot '{"userPath":"agents/default/USER.md"}')"; expect "${status}" 422 host_only W4 "userPath in a PATCH"
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"$(printf 'z%.0s' $(seq 1 4001))\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter identity of 4,001 characters"
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"other\"}}")"; expect "${status}" 422 identity_invalid W4 "an identity mode that isn't one"
+for text in 'bell\u0007here' 'zero\u200bwidth' 'line\u2028sep'; do
+  status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"${text}\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter text with ${text}"
+done
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\"}")"; expect "${status}" 422 identity_invalid W4 "no identity"
 status="$(call POST /admin/agents "{${F},\"purpose\":\"x\",\"color\":\"blue\"}")"; expect "${status}" 422 field_invalid W4 "an unknown field"
 status="$(call POST /admin/agents "{${F},\"purpose\":\"x\",\"access\":\"all\"}")"; expect "${status}" 422 field_invalid W4 "an access that isn't one"
 status="$(patch research_bot '{"talks":"yes"}')"; expect "${status}" 422 field_invalid W4 "talks that isn't true or false"
 cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w4.json" || fail W4 "a refused change was written"
 [[ ! -e "${DATA}/agents/fielder" ]] || fail W4 "a refused create made a folder"
-status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"$(printf 'z%.0s' $(seq 1 4000))\"}}")"; expect "${status}" 201 - W4 "the control: a starter identity of 4,000 characters"
+status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"line one\n\tline two $(printf 'z%.0s' $(seq 1 3980))\"}}")"; expect "${status}" 201 - W4 "the control: a starter identity of 4,000 characters with a line break and a tab"
 pass
 
 # --- W5: models ---
@@ -357,7 +423,7 @@ reset
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w6.json"
 status="$(call POST /admin/agents '{"name":"Opener","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"},"access":"everyone"}')"
 expect "${status}" 403 advanced W6 "Everyone on a new agent with the list unset, no grant"
-js 'b.field === "access"' || fail W6 "advanced is not by the access field"
+js 'b.field === "access" && Array.isArray(b.errors) && b.errors.every((e) => e.field === "access" && typeof e.path === "string")' || fail W6 "advanced is not by the access field (top level and each error)"
 cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w6.json" || fail W6 "a refused Everyone was written"
 [[ ! -e "${DATA}/agents/opener" ]] || fail W6 "a refused create made a folder"
 status="$(call POST /admin/agents '{"name":"Opener","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"}}')"
@@ -401,6 +467,15 @@ status="$(IFM="${BEFORE_TAG}" call PATCH /admin/agents/research_bot '{"name":"Se
 call GET /admin/config >/dev/null
 node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).etag === process.argv[2] ? 0 : 1)' "${BODY}" "${CONFIG_TAG}" || fail W7 "a rename changed the config's etag"
 status="$(IFM="${BEFORE_TAG}" call PATCH /admin/agents/research_bot '{"purpose":"x"}')"; expect "${status}" 412 stale W7 "the etag from before the rename"
+# Five changes sent at once with the same etag: the etag is compared under the lock with the config as it is then, so
+# exactly one goes through and the others see it changed (412). Each request read the config before the lock, so one
+# compared with that copy would let all five through.
+TAG="$(etag research_bot)"
+race_pids=()
+for n in 1 2 3 4 5; do (BODY="${TEMP_RUNTIME}/race-${n}.json" IFM="${TAG}" node "${TEMP_RUNTIME}/call.mjs" PATCH /admin/agents/research_bot "{\"purpose\":\"Racer ${n}\"}" >"${TEMP_RUNTIME}/race-${n}.status") & race_pids+=($!); done
+# Only these five (a bare wait would wait on the stubs and the gateway too).
+wait "${race_pids[@]}"
+[[ "$(cat "${TEMP_RUNTIME}"/race-*.status | sort | tr '\n' ' ')" == "200 412 412 412 412 " ]] || fail W7 "five changes with one etag at once answered $(cat "${TEMP_RUNTIME}"/race-*.status | sort | tr '\n' ' '), not one 200 and four 412"
 pass
 
 # --- W8: rename ---
@@ -432,6 +507,21 @@ status="$(patch folderlink '{"name":"Moved"}')"; expect "${status}" 422 identity
 cmp -s "${OUTSIDE}/IDENTITY.md" "${TEMP_RUNTIME}/outside-before.md" && [[ "$(cat "${OUTSIDE}/fl/IDENTITY.md")" == "# Folder link" ]] || fail W8 "a refused rename changed a host-set file"
 status="$(patch handmade '{"name":"Crafted"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent with no identity file set"
 js '/has no identity file set; set agents\.handmade\.identityPath on the gateway host/.test(b.error)' || fail W8 "the no-identity-file refusal doesn't say so"
+edit 'c.agents.nofolder = { id: "nofolder", identityPath: "agents/nofolder/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+status="$(patch nofolder '{"name":"Homeless"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent whose identity folder doesn't exist"
+js '/identity folder doesn.t exist/.test(b.error)' || fail W8 "a missing identity folder gets the host-set sentence, not its own"
+# B2: the renamed pending default still forms, around its new name.
+: >"${BODIES}"
+chat mindstone/default "hello"
+grep -qF 'Name (fixed, given by the owner): Sage' "${BODIES}" || fail W8 "the formation prompt is not offered (with the new name) after renaming the pending default"
+# A rename whose config save fails puts the identity file back: the config's folder can't take a new file.
+cp "${DATA}/agents/research_bot/IDENTITY.md" "${TEMP_RUNTIME}/rb-before-undo.md"
+TAG="$(etag research_bot)"
+chmod a-w "${DATA}"
+status="$(IFM="${TAG}" call PATCH /admin/agents/research_bot '{"name":"Undone","purpose":"Changed too."}')"
+chmod u+w "${DATA}"
+[[ "${status}" != 200 ]] || fail W8 "the control: a save into a read-only config folder succeeded"
+cmp -s "${DATA}/agents/research_bot/IDENTITY.md" "${TEMP_RUNTIME}/rb-before-undo.md" || fail W8 "a rename whose config save failed left the new title"
 pass
 
 # --- W9: identity at create, formation ---
@@ -525,8 +615,16 @@ cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-before.md"
 status="$(remove sharer)"; expect "${status}" 200 - W10 "removing an agent that shares the default agent's file"
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-before.md" && [[ -d "${DATA}/agents/default" ]] || fail W10 "removing a sharer touched agents/default/"
 status="$(remove linkfolder)"; expect "${status}" 200 - W10 "removing an agent whose folder is a link out"
-[[ -L "${DATA}/agents/linkfolder" && -f "${OUTSIDE}/folder/IDENTITY.md" ]] || fail W10 "a linked folder or its target was moved"
 js 'b.kept.identity === "left"' || fail W10 "a linked folder is not reported left"
+# The removal record can't be written (its path is a folder): the removal stands, says so, and is audited.
+rm -f "${DATA}/admin/removed-agents.json"; mkdir -p "${DATA}/admin/removed-agents.json"
+edit 'c.agents.unrecorded = { id: "unrecorded", defaultModel: "alpha/stub-model" }'
+status="$(remove unrecorded)"; expect "${status}" 200 - W10 "removing an agent while its record can't be written"
+js '/removed-agents\.json/.test(b.note ?? "")' || fail W10 "a record that couldn't be written isn't in the note"
+cfg '!("unrecorded" in c.agents)' || fail W10 "the removal didn't stand when its record failed"
+tail -n 1 "${AUDIT}" | grep -q '"agent_removed"' || fail W10 "the removal isn't audited when its record failed"
+rm -rf "${DATA}/admin/removed-agents.json"
+[[ -L "${DATA}/agents/linkfolder" && -f "${OUTSIDE}/folder/IDENTITY.md" ]] || fail W10 "a linked folder or its target was moved"
 pass
 
 # --- W11: the raw routes ---
@@ -572,6 +670,13 @@ if (!refused || refused.reason !== "name_invalid" || refused.status !== 422) pro
 if (!lines.every((e) => e.userId === "smoke-admin")) problems.push("a line is not the signed user");
 if (problems.length) { console.error(problems.join("; ")); process.exit(1); }' "${AUDIT}" 2>"${TEMP_RUNTIME}/w12.txt" || fail W12 "$(cat "${TEMP_RUNTIME}/w12.txt")"
 grep -qE 'Zebrafish|Quokka|Narwhal' "${AUDIT}" && fail W12 "the audit holds a name, purpose or identity text"
+: >"${AUDIT}"
+[[ "$(call POST /admin/agents '{ not json')" == 400 ]] || fail W12 "a body that doesn't parse is not 400"
+[[ "$(call PUT /admin/agents '{}')" == 405 ]] || fail W12 "PUT /admin/agents is not 405"
+node -e '
+const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.target === "agents" && e.action === "refused");
+const ok = lines.some((e) => e.status === 400 && e.reason === "invalid_body" && e.userId === "smoke-admin") && lines.some((e) => e.status === 405 && e.reason === "method_not_allowed" && e.userId === "smoke-admin");
+process.exit(ok ? 0 : 1);' "${AUDIT}" || fail W12 "a 400 or 405 refusal is not audited as refused with the user: $(cat "${AUDIT}")"
 pass
 
 # --- W13: order and the other refusals ---
@@ -589,13 +694,10 @@ status="$(IFM='"x"' call PATCH /admin/agents/options '{"purpose":"x"}')"; expect
 status="$(call PUT /admin/agents '{}')"; expect "${status}" 405 method_not_allowed W13 "PUT /admin/agents"
 status="$(patch research_bot '{}')"; expect "${status}" 422 nothing_to_change W13 "an empty change"
 status="$(patch research_bot '{"confirmOneWay":true}')"; expect "${status}" 422 nothing_to_change W13 "a confirm with nothing to change"
-# A change that leaves the config invalid is refused whole, with its problems: a hand-edited list naming no agent is
-# rewritten by a pair change, and the config's own check refuses it.
-edit 'c.agents.research_bot.delegation = { mayAsk: ["handmade", "default", "ghost"] }'
-cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-invalid.json"
-status="$(patch research_bot '{"pairs":{"off":["handmade"]}}')"; expect "${status}" 422 invalid W13 "a change that leaves a list naming no agent"
-cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-invalid.json" || fail W13 "an invalid change was written"
-js 'Array.isArray(b.errors) && b.errors.length > 0' || fail W13 "invalid has no errors list"
+# A list naming an agent removed by hand ("ghost") doesn't block a change that rewrites it: the stale id is dropped.
+edit 'c.agents.research_bot.delegation = { mayAsk: ["handmade", "default", "ghost"] }; c.agents.handmade.delegation = { mayAsk: ["research_bot", "ghost"] }'
+status="$(patch research_bot '{"pairs":{"off":["handmade"]}}')"; expect "${status}" 200 - W13 "a pair change on agents whose lists name a removed agent"
+cfg 'JSON.stringify(c.agents.research_bot.delegation.mayAsk) === JSON.stringify(["default"]) && JSON.stringify(c.agents.handmade.delegation.mayAsk) === JSON.stringify([])' || fail W13 "the stale id was not dropped from the rewritten lists: $(node -e 'const c=JSON.parse(require("fs").readFileSync(process.env.CONFIG,"utf8")); console.log(JSON.stringify([c.agents.research_bot.delegation, c.agents.handmade.delegation]))')"
 pass
 
 # --- W14: the doctor ---
@@ -705,8 +807,50 @@ done
 [[ "$(cfg_delegation)" == "${BEFORE_DELEGATION}" ]] || fail P9 "a talk write changed routing.delegation: $(cfg_delegation)"
 pass
 
+# --- P10, P11: a list emptied by pair changes doesn't stop an agent taking pairs ---
+reset; edit 'c.agents = { default: c.agents.default, ben: { id: "ben", defaultModel: "alpha/stub-model" } }'
+status="$(patch ben '{"pairs":{"off":["default"]}}')"; expect "${status}" 200 - P10 "two agents: pair off"
+agents P10
+js 'v("ben").talks.state === "on" && v("default").talks.state === "on"' || fail P10 "an agent whose pairs are all off reads as switched $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.talks.state).join(" "))' "${BODY}"), not on"
+status="$(patch ben '{"pairs":{"on":["default"]}}')"; expect "${status}" 200 - P10 "two agents: the pair back on"
+agents P10
+[[ "$(pair ben default)" == on ]] || fail P10 "the pair turned back on reads $(pair ben default), not on"
+pass
+reset; edit 'c.agents = { default: c.agents.default, ana: { id: "ana", defaultModel: "alpha/stub-model" }, ben: { id: "ben", defaultModel: "alpha/stub-model" } }'
+patch ben '{"pairs":{"off":["default"]}}' >/dev/null
+agents P11
+SWITCHES_BEFORE="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.filter((a)=>a.id!=="ana").map((a)=>a.id+":"+a.talks.state).join(" "))' "${BODY}")"
+status="$(patch ana '{"talks":false}')"; expect "${status}" 200 - P11 "ana off"
+agents P11
+[[ "$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.filter((a)=>a.id!=="ana").map((a)=>a.id+":"+a.talks.state).join(" "))' "${BODY}")" == "${SWITCHES_BEFORE}" ]] || fail P11 "switching ana off changed another agent's switch (${SWITCHES_BEFORE} before)"
+status="$(patch ana '{"talks":true}')"; expect "${status}" 200 - P11 "ana back on"
+agents P11
+js 'v("ana").pairView.every((p) => p.state === "on")' || fail P11 "not every one of ana's pairs is on after switching back on: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(JSON.stringify(b.agents.find((a)=>a.id==="ana").pairView))' "${BODY}")"
+[[ "$(pair ben default)" == off ]] || fail P11 "the ben-default pair turned off before came back"
+pass
+
+# --- P12: the runtime: an agent whose mayAsk is [] asks no one; one with none set follows the install ---
+reset; edit 'c.agents.mute = { id: "mute", defaultModel: "alpha/stub-model", delegation: { mayAsk: [] } }; c.agents.free = { id: "free", defaultModel: "alpha/stub-model" }'
+agents P12
+js 'v("mute").talks.state === "on" && v("mute").pairView.every((p) => p.state !== "on")' || fail P12 "the control: mute does not read as on with no pair on"
+: >"${BODIES}"; chat mindstone/mute "hello"
+node -e 'const lines=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean).map((l)=>JSON.parse(l)); const tools=(lines.at(-1)?.tools??[]).map((t)=>t.function?.name); process.exit(lines.length && !tools.includes("delegate") ? 0 : 1)' "${BODIES}" || fail P12 "an agent whose mayAsk is [] is offered the delegate tool"
+: >"${BODIES}"; chat mindstone/free "hello"
+node -e 'const lines=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean).map((l)=>JSON.parse(l)); const tool=(lines.at(-1)?.tools??[]).find((t)=>t.function?.name==="delegate"); const targets=(tool?.function?.parameters?.properties?.agent?.enum??[]).slice().sort().join(","); process.exit(targets==="default,handmade,mute,research_bot"?0:1)' "${BODIES}" || fail P12 "an agent with no mayAsk is not offered every other agent the install allows"
+node --input-type=module -e '
+import { readFileSync } from "node:fs";
+import { createDelegateTool, delegateAgentsForTurn, delegationLimits } from "./packages/mindstone-gateway/dist/delegate.js";
+const c = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+const agents = delegateAgentsForTurn(c, "owner", "mute", () => true);
+const tool = createDelegateTool({ agents, limits: delegationLimits(c), config: c, runChild: async () => ({ ok: true, text: "should not run" }) });
+const out = await tool.execute("call-1", { agent: "free", task: "say hi" });
+const text = JSON.stringify(out);
+process.exit(agents.length === 0 && /is not an agent you can delegate to/.test(text) && !/should not run/.test(text) ? 0 : 1);' || fail P12 "a delegation from an agent whose mayAsk is [] was not refused"
+pass
+
 # --- W15b and the tally: every documented code was seen, and every code seen is in the API reference ---
-DOC_CODES="config_unreadable not_found method_not_allowed etag_required stale name_invalid name_taken id_taken reserved_id purpose_invalid model_not_allowed model_locked persona_unknown delegate_unknown one_way_confirm pair_needs_switch pair_set_by_install identity_host_set host_only running is_default answers_connectors advanced nothing_to_change invalid identity_invalid field_invalid"
+# `invalid` (the config's own check) is a guard no field of these routes reaches today, so it isn't in the tally.
+DOC_CODES="config_unreadable not_found method_not_allowed etag_required stale name_invalid name_taken id_taken reserved_id purpose_invalid model_not_allowed model_locked persona_unknown delegate_unknown one_way_confirm pair_needs_switch pair_set_by_install identity_host_set case_twin host_only running is_default answers_connectors advanced nothing_to_change identity_invalid field_invalid"
 missing=""
 for code in ${DOC_CODES}; do grep -q "^${code} " "${CODES}" || missing="${missing} ${code}"; done
 [[ -z "${missing}" ]] || fail W13 "codes never seen:${missing}"
@@ -718,4 +862,5 @@ pass
 
 if [[ -n "${failed}" ]]; then echo "Failed checks:${failed}" >&2; exit 1; fi
 echo "passed: ${checks} check groups"
+completed=1
 echo "PASS: the agents write API (${checks} check groups)"

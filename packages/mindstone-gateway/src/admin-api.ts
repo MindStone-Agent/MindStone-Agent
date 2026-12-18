@@ -534,9 +534,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "agents.*.defaultModel", value: isShortText },
   { pattern: "agents.*.contextWindowTokens", value: inRange(1024, 10_000_000) },
   { pattern: "agents.*.profileId", value: isId },
-  // Display text only: a client shows it under the agent's name. It names no
-  // variable, URL, file or directory, opens the agent to nobody and is never
-  // put in a prompt. One line, bounded, no control or format characters.
+  // The agent's purpose: a client shows it under the agent's name, other agents
+  // read it in the delegate tool's list, and an agent made on the Agents page to
+  // form its identity has it in its first formation prompt (#674). It names no
+  // variable, URL, file or directory and opens the agent to nobody. One line,
+  // bounded, no control or format characters.
   { pattern: "agents.*.description", value: isAgentDescription },
   // An agent's own persona and its delegation switches among the configured agents (#534): free for an
   // Admin. A persona is one already on the gateway (the agents PATCH refuses one that doesn't load) and

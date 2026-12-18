@@ -3,7 +3,8 @@
  * chat, #543), and the file a new agent starts with.
  *
  * - Only a file inside `<config folder>/agents/` is ever written, found with every link followed (realpath), and never
- *   through a link: a host-set identity file elsewhere is the gateway host's to change.
+ *   through a link: a host-set identity file elsewhere is the gateway host's to change. (Agent ids that differ only in
+ *   letter case are refused before this: see core's agentIdCaseTwins.)
  * - Writes are atomic: the new text goes to a file beside it, which then replaces it.
  * - The title is the agent's name (the first `# ` line, as the identity loader reads it). A rename changes that line
  *   and nothing else; a pending file stays pending (the forming line is added when the title no longer says so).
@@ -34,21 +35,35 @@ function within(root: string, path: string): boolean {
   return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
 }
 
+/** Why a path can't be written by the Agents page: outside the agents folder (or through a link), or its folder missing. */
+export type AgentFolderProblem = "outside_agents_folder" | "folder_missing";
+
 /**
  * Whether a file may be written by the Agents page: it resolves inside the agents folder once every link on the way is
- * followed, and the file itself is not a link (one to nothing included). The folder it is in must exist.
+ * followed, and the file itself is not a link (one to nothing included). Undefined when it may; otherwise why not: a
+ * folder that doesn't exist (one inside the agents folder by name) is told apart from one that leads elsewhere.
  */
-export function insideAgentsFolder(configPath: string, path: string): boolean {
-  let root: string;
+export function agentFolderProblem(configPath: string, path: string): AgentFolderProblem | undefined {
+  const root = agentsFolder(configPath);
+  let realRoot: string;
   let parent: string;
   try {
-    root = realpathSync(agentsFolder(configPath));
+    realRoot = realpathSync(root);
+  } catch {
+    return within(root, dirname(path)) || dirname(path) === root ? "folder_missing" : "outside_agents_folder";
+  }
+  try {
     parent = realpathSync(dirname(path));
   } catch {
-    return false;
+    return within(root, join(dirname(path), "x")) ? "folder_missing" : "outside_agents_folder";
   }
-  if (isLink(path)) return false;
-  return within(root, join(parent, "x"));
+  if (isLink(path)) return "outside_agents_folder";
+  return within(realRoot, join(parent, "x")) ? undefined : "outside_agents_folder";
+}
+
+/** Whether a file may be written by the Agents page (agentFolderProblem finds nothing wrong). */
+export function insideAgentsFolder(configPath: string, path: string): boolean {
+  return agentFolderProblem(configPath, path) === undefined;
 }
 
 /** Write a file atomically: a new file beside it (never through a link), then a rename over it. */
@@ -77,18 +92,29 @@ function asData(text: string): string {
     .replace(/<!--/g, "<\\!--");
 }
 
+/** Why a rename can't write the agent's identity file. */
+export type IdentityTitleProblem = "no_identity_file" | AgentFolderProblem;
+
 export type IdentityTitleResult =
-  | { ok: true; changed: boolean }
-  | { ok: false; reason: "no_identity_file" | "outside_agents_folder" };
+  | { ok: true; changed: boolean; undo: () => void }
+  | { ok: false; reason: IdentityTitleProblem };
+
+/** What is wrong with a starter identity's text, or undefined: control and format characters, except line breaks and tabs. */
+export function agentIdentityTextProblem(text: string): string | undefined {
+  if ([...text].length > AGENT_IDENTITY_TEXT_MAX_CHARS) return `is longer than ${AGENT_IDENTITY_TEXT_MAX_CHARS.toLocaleString("en-US")} characters`;
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text.replace(/[\n\t]/g, ""))) return "has a control or invisible character (only line breaks and tabs are kept)";
+  return undefined;
+}
 
 /**
  * Where a rename would write, or why it can't: the agent's `identityPath` must be set (the name is read only through
- * it) and resolve inside the agents folder.
+ * it) and name a file inside the agents folder exactly as the disk has it (agentFolderProblem).
  */
-export function agentIdentityTitlePath(configPath: string, identityPath: unknown): { ok: true; path: string } | { ok: false; reason: "no_identity_file" | "outside_agents_folder" } {
+export function agentIdentityTitlePath(configPath: string, identityPath: unknown): { ok: true; path: string } | { ok: false; reason: IdentityTitleProblem } {
   if (typeof identityPath !== "string" || !identityPath.trim()) return { ok: false, reason: "no_identity_file" };
   const path = resolvePathRelativeToConfig(identityPath, configPath);
-  return insideAgentsFolder(configPath, path) ? { ok: true, path } : { ok: false, reason: "outside_agents_folder" };
+  const problem = agentFolderProblem(configPath, path);
+  return problem ? { ok: false, reason: problem } : { ok: true, path };
 }
 
 /** The text with its first `# ` title set to `# <name>` (one added at the top when it has none), nothing else changed. */
@@ -111,15 +137,21 @@ export function withIdentityTitle(markdown: string, name: string): string {
 export function writeAgentIdentityTitle(params: { configPath: string; identityPath: unknown; name: string }): IdentityTitleResult {
   const where = agentIdentityTitlePath(params.configPath, params.identityPath);
   if (!where.ok) return where;
-  const before = existsSync(where.path) ? readFileSync(where.path, "utf-8") : "";
+  const existed = existsSync(where.path);
+  const before = existed ? readFileSync(where.path, "utf-8") : "";
+  // Puts the file back as it was, for a rename whose config save then fails.
+  const undo = () => {
+    if (existed) writeAtomic(where.path, before);
+    else rmSync(where.path, { force: true });
+  };
   let after = withIdentityTitle(before, params.name);
   if (before.trim() && isPendingMindStoneIdentity(before) && !isPendingMindStoneIdentity(after)) {
     // The forming line goes right under the title, so the rest of the file is unchanged.
     after = after.replace(/^(# [^\n]*\n?)/m, (title) => `${title.endsWith("\n") ? title : `${title}\n`}${IDENTITY_FORMING_MARKER}\n`);
   }
-  if (after === before) return { ok: true, changed: false };
+  if (after === before) return { ok: true, changed: false, undo: () => undefined };
   writeAtomic(where.path, after);
-  return { ok: true, changed: true };
+  return { ok: true, changed: true, undo };
 }
 
 /**

@@ -417,6 +417,52 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
   return issues;
 }
 
+/**
+ * The agent ids a config names that differ only in letter case (#674): each `agents` key, `default` (always an
+ * agent's id) and `routing.defaultAgentId`, as pairs of the two spellings. On a disk that ignores letter case the two
+ * share one folder (`agents/Default/` is `agents/default/`), so neither can be given files of its own.
+ */
+export function agentIdCaseTwins(config: unknown): Array<[string, string]> {
+  const c = (config ?? {}) as { agents?: unknown; routing?: { defaultAgentId?: unknown } };
+  const ids = new Set<string>(["default"]);
+  if (c.agents && typeof c.agents === "object" && !Array.isArray(c.agents)) for (const key of Object.keys(c.agents)) ids.add(key);
+  if (typeof c.routing?.defaultAgentId === "string") ids.add(c.routing.defaultAgentId);
+  const list = [...ids];
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i < list.length; i += 1) {
+    for (let j = i + 1; j < list.length; j += 1) if (list[i]!.toLowerCase() === list[j]!.toLowerCase()) pairs.push([list[i]!, list[j]!]);
+  }
+  return pairs;
+}
+
+/** The id an agent's id differs from only in letter case (agentIdCaseTwins), or undefined. */
+export function agentIdCaseTwin(config: unknown, id: string): string | undefined {
+  for (const [a, b] of agentIdCaseTwins(config)) {
+    if (a === id) return b;
+    if (b === id) return a;
+  }
+  return undefined;
+}
+
+/**
+ * An agent id a write adds that differs only in letter case from another (#674): a new `agents` key, or a new
+ * `routing.defaultAgentId`, that is a case twin (agentIdCaseTwins) of an `agents` key, `default` or the default agent.
+ * Only an id the write adds or changes counts, so a config that already has a twin still loads and saves (the doctor
+ * names the pair). Names the two ids.
+ */
+export function configAgentIdCaseTwinIssues(config: unknown, before?: unknown): string[] {
+  const checkAll = before === undefined;
+  const had = (before as { agents?: unknown } | undefined)?.agents;
+  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const added = (id: string) => checkAll || (!Object.hasOwn(hadKeys, id) && id !== hadDefault && id !== "default");
+  const issues: string[] = [];
+  for (const [a, b] of agentIdCaseTwins(config)) {
+    if (added(a) || added(b)) issues.push(`the agent ids "${a.slice(0, 64)}" and "${b.slice(0, 64)}" differ only in letter case, so on a disk that ignores case they share one folder; choose another id`);
+  }
+  return issues;
+}
+
 /** How many agent ids in the config start with "ua-": `config.agents` keys and `routing.defaultAgentId` (the doctor's warning). */
 export function reservedConfigAgentIdCount(config: MindStoneConfig | undefined): number {
   const agents = config?.agents;

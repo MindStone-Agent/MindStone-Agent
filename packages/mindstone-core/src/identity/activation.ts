@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type { MindStoneConfig, MindStoneOnboardingIdentity, MindStoneOnboardingPreferences } from "../config/types.js";
+import { SETUP_AGENT_TITLE } from "../config/agent-name.js";
 import { getBuiltInMindStoneProfile } from "../profile/index.js";
 
 export type MindStoneIdentityActivationOptions = {
@@ -112,7 +113,7 @@ export function isPendingMindStoneIdentity(markdown: string): boolean {
  * The titles setup gives an agent before it has a name of its own: "MindStone Agent" and "MindStone Agent Identity
  * Pending", in any case.
  */
-const SETUP_TITLE = /^mindstone agent(?: identity pending)?$/i;
+const SETUP_TITLE = SETUP_AGENT_TITLE;
 
 /**
  * Whether an agent's IDENTITY.md still names no agent of its own: its first title is one of setup's titles, or the file
