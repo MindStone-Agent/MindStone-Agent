@@ -84,6 +84,10 @@ mutant SM4 "(S5) a write lands on the host, owned by" deploy/docker/compose.yml 
 mutant SM5 "(S10) /skills can be listed and read" packages/mindstone-core/src/skills/code.ts '    const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o644);' '    const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);' packages/mindstone-core/src/skills/code.ts '      fchmodSync(fd, 0o644);' '      fchmodSync(fd, 0o600);'
 if anchors_only; then anchors_finish project-folder-stack "exactly once"; fi
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
-[[ -n "${ONLY:-}" || "${killed}" -eq 4 ]] || { echo "ERROR: ${killed} of 4 mutants killed" >&2; exit 1; }
+# Every mutant that ran was killed; without ONLY, every mutant this file defines ran (counted from the file, so the
+# check can't fall behind the list).
+defined="$(grep -c '^mutant SM' "${BASH_SOURCE[0]}")"
+[[ "${killed}" -eq "${total}" ]] || { echo "ERROR: ${killed} of ${total} mutants killed" >&2; exit 1; }
+[[ -n "${ONLY:-}" || "${total}" -eq "${defined}" ]] || { echo "ERROR: ${total} of ${defined} mutants ran" >&2; exit 1; }
 echo "Project folder stack mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
 completed=1
