@@ -106,6 +106,8 @@
     "smoke:skill-files": "./scripts/smoke-skill-files.sh",
     "smoke:skill-files-mutation": "./scripts/smoke-skill-files-mutation.sh",
     "smoke:sandbox": "./scripts/smoke-sandbox.sh",
+    "smoke:sandbox-reaper": "./scripts/smoke-sandbox-reaper.sh",
+    "smoke:sandbox-reaper-mutation": "./scripts/smoke-sandbox-reaper-mutation.sh",
     "smoke:skill-files-volume": "./scripts/smoke-skill-files-volume.sh",
     "smoke:redact": "./scripts/smoke-redact.sh",
     "smoke:classification": "./scripts/smoke-classification.sh",
