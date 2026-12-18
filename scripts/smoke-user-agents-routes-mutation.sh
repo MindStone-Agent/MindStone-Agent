@@ -227,7 +227,8 @@ sys.exit(0 if n == 1 else "found %d times" % n)
 done <<<"${MUTANTS}"
 dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); print w[1] }' | sort | uniq -d)"
 [[ -z "${dupes}" ]] || { echo "SWEEP: mutant names used twice: ${dupes}"; sweep_bad=$((sweep_bad + 1)); }
-[[ ${sweep_bad} -eq 0 ]] || { echo "User agent routes mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
+# In anchors-only mode the loop below names each stale anchor by its mutant, so the sweep would only stop it early.
+[[ ${sweep_bad} -eq 0 ]] || anchors_only || { echo "User agent routes mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
 # The smoke's own exit status survives an early stop: macOS bash 3.2 exits 0 after an unbound-variable error under an
 # EXIT trap, so a copy of the smoke with an unset variable read right after its trap must exit non-zero under this bash.
 if ! anchors_only; then
@@ -247,7 +248,7 @@ if (cd "${PROJECT_ROOT}" && "${BASH}" "${WORK}/early-stop-smoke.sh" </dev/null >
 fi
 echo "early-stop self-test: the routes smoke exits non-zero when it stops early"
 fi
-echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
+anchors_only || echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
 if [[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]]; then REACHED_END=1; exit 0; fi
 
 anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
