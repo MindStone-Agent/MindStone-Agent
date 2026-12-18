@@ -13,6 +13,7 @@ import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
@@ -322,6 +323,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
       );
     }
+    // A User agent's folder that the index doesn't list (#391): left by a removal that couldn't finish, or by a turn that
+    // resolved its store just before its agent was removed. Its data stays on disk until the Admin removes it.
+    if (index) {
+      const unlisted = unlistedUserAgentFolders(paths.dataDir, new Set(index.agents.map((agent) => agent.id)));
+      if (unlisted.length) check(checks, "warn", "multiUser.unlistedFolders", `${unlisted.length} folder(s) under the agents folder have a User agent's id but no agent in the index (left by a removal); remove them on the gateway host once nothing needs them`, unlisted.join(", "));
+    }
+    // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.
+    if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(checks, "fail", "multiUser.testTurnPause", "MINDSTONE_TEST_TURN_PAUSE_FILE is set in the environment this doctor runs in: a test setting that pauses Users' agents' turns; unset it on the gateway host (the gateway says so in its log at start when it is set in its own environment)");
     // Who a request is for (#394): with Users' agents on, signed identity is enforced, and the user a request names is
     // the one the Console signed. That holds only with a usable Console public key; without one it can't be verified.
     if (on) {

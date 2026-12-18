@@ -275,12 +275,12 @@ mkdirSync(join(D, "agents", "ua-deep1"), { recursive: true });
 symlinkSync(rt.transcriptDir, join(D, "agents", "ua-deep1", "transcripts"));
 const deep = core.tryPathsForAgent("ua-deep1", { config: on });
 if (deep.ok || deep.error.code !== "store_outside") F(`ua-deep1: a store folder that is a link was not refused (${deep.ok ? "ok" : deep.error.code})`);
-// A configured agent folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused.
+// A folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused. The folder of
+// an agent is found by its exact name in the agents folder (agentFolder), so it is refused on every disk, whatever
+// realpath returns there (Linux returns the name as given, even in a casefold folder).
 mkdirSync(join(D, "agents", "UA-CASE1"), { recursive: true });
-const caseInsensitive = existsSync(join(D, "agents", "ua-case1"));
 const twin = core.tryPathsForAgent("ua-case1", { config: on });
-if (caseInsensitive && (twin.ok || twin.error.code !== "store_outside")) F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
-if (!caseInsensitive && !twin.ok) F("ua-case1 was refused on a case-sensitive disk, where UA-CASE1 is another folder");
+if (twin.ok || twin.error.code !== "store_outside") F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
 // With User agents on, the prefix in another case is refused; off, such an id is the default store as before.
 const upper = core.tryPathsForAgent("UA-abc1", { config: on });
 if (upper.ok || upper.error.code !== "invalid_agent_id") F(`UA-abc1 with multiUser on was not refused (${upper.ok ? upper.paths.store : upper.error.code})`);
