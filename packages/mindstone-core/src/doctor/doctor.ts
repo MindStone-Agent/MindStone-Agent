@@ -264,7 +264,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
           checks,
           "warn",
           "runtime.envLocal.unchecked",
-          `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there; check by hand that each assignment from line ${envLocal.uncheckedFrom} on starts with export`,
+          `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand.`,
           envLocal.path,
         );
       }
@@ -289,12 +289,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
           `Fix: put each value on one line in ${envLocal.path}`,
         );
       }
-      if (envLocal.crlf) {
+      if (envLocal.crLines > 0) {
         check(
           checks,
           "warn",
           "runtime.envLocal.crlf",
-          "env.local has Windows (CRLF) line endings; under scripts/env.sh every value ends in a carriage return",
+          envLocal.crLines === 1
+            ? "1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh that value ends in a CR"
+            : `${envLocal.crLines} lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh those values end in a CR`,
           `Fix: save it with Unix (LF) line endings: ${envLocal.path}`,
         );
       }

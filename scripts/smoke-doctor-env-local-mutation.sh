@@ -9,8 +9,10 @@
 # doctor doesn't read stops it at its line); four mutants that put a whole fixture token back into an output (the CLI's
 # line, the JSON detail, a JSON-only field, a field only GET /admin/doctor adds), each killed by E10, which searches the
 # whole output; three that put text from the file into a detail without a whole token (M1 a PEM header, M2 the first
-# five characters of each value, M3 the file lower-cased), each killed by the template check T1, and one that changes
-# another check when env.local is there, killed by T2; five that break the loaders themselves (bin/mindstone.js and
+# five characters of each value, M3 the file lower-cased), each killed by the template check T1; two that put the file's
+# text, lower-cased, outside every check (M4 on the CLI's Summary line, M5 in the report's summary, which the route
+# spreads into its body), each needing both the whole-output check W and the fragment net F to fail ("W+F"); one that
+# changes another check when env.local is there, killed by T2; five that break the loaders themselves (bin/mindstone.js and
 # scripts/env.sh) and two that make the doctor's lists drift from scripts/env.sh or the docs (DOC1, DOC2), so the
 # checks of the rules docs/operations/ISOLATION.md states are shown able to fail too. One
 # mutant, whose expected id is "crash", makes the doctor throw: the suite passes only if that run is counted as a crash
@@ -44,11 +46,13 @@ run_smoke() {
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 SMOKE_KEEP_GOING=1 ./scripts/smoke-doctor-env-local.sh </dev/null >"${WORK}/smoke.log" 2>&1) || return 1
   grep -q "^env.local doctor smoke passed" "${WORK}/smoke.log"
 }
-# How a failing run ended: "crash" (a CRASH line, or no last line), else "killed" when the named check failed.
+# How a failing run ended: "crash" (a CRASH line, or no last line), else "killed" when the named check failed. An
+# expectation of several ids joined by "+" (W+F) needs every one of them to have failed.
 verdict() {
-  local expect="$1"
+  local expect="$1" one
   if grep -q '^CRASH ' "${WORK}/smoke.log" || ! grep -q '^env.local doctor smoke failed: ' "${WORK}/smoke.log"; then echo crash; return; fi
-  if grep -qE "^FAIL ${expect}: " "${WORK}/smoke.log"; then echo killed; else echo other; fi
+  for one in ${expect//+/ }; do grep -qE "^FAIL ${one}: " "${WORK}/smoke.log" || { echo other; return; }; done
+  echo killed
 }
 restore() {
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
@@ -67,17 +71,20 @@ MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 never flags an unexported line|E1|packages/mindstone-core/src/doctor/env-local.ts|    else if (raw.replace(/\r$/, "").trim().match(LOADER_ASSIGNMENT)?.[1] === assignment[2]) assignedAt.push(|    else if (lineNumber < 0) assignedAt.push(
 flags exported lines too|E1|packages/mindstone-core/src/doctor/env-local.ts|    if (assignment[1]) exported.add(assignment[2]!);\n    else if (raw|    if (lineNumber < 0) exported.add(assignment[2]!);\n    if (raw
-a later export isn't read (a false claim on a correct file)|E16|packages/mindstone-core/src/doctor/env-local.ts|      for (const name of bare[1]!.trim().split(/[ \t]+/)) exported.add(name);|      void bare;
-"export" with no space after it counts as exported|E1|packages/mindstone-core/src/doctor/env-local.ts|const COMMAND_ASSIGNMENT = /^(export[ \t]+{PIPE}|const COMMAND_ASSIGNMENT = /^(export[ \t]*{PIPE}
-declare -x isn't read as an export (a false claim)|E16|packages/mindstone-core/src/doctor/env-local.ts|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x{PIPE}typeset[ \t]+-x)|const BARE_EXPORT = /^(?:export{PIPE}typeset[ \t]+-x)
-typeset -x isn't read as an export (a false claim)|E16|packages/mindstone-core/src/doctor/env-local.ts|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x{PIPE}typeset[ \t]+-x)|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x)
+a later export isn't read (a false claim on a correct file)|E1|packages/mindstone-core/src/doctor/env-local.ts|      for (const name of bare[1]!.trim().split(/[ \t]+/)) exported.add(name);|      void bare;
+"export" with no space after it counts as exported|E1|packages/mindstone-core/src/doctor/env-local.ts|const COMMAND_ASSIGNMENT = /^(export[ \t]+)?|const COMMAND_ASSIGNMENT = /^(export[ \t]*)?
+a bare declare -x NAME or typeset -x NAME is read as an export again (a false pass on line 1)|E16|packages/mindstone-core/src/doctor/env-local.ts|const BARE_EXPORT = /^export((?:|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x{PIPE}typeset[ \t]+-x)((?:
+declare -x NAME=value and typeset -x NAME=value are accepted again (a false pass: the launchd service skips them)|E16|packages/mindstone-core/src/doctor/env-local.ts|const COMMAND_ASSIGNMENT = /^(export[ \t]+)?|const COMMAND_ASSIGNMENT = /^(export[ \t]+{PIPE}declare[ \t]+-x[ \t]+{PIPE}typeset[ \t]+-x[ \t]+)?
 the names scripts/env.sh exports aren't counted (a false claim)|E16|packages/mindstone-core/src/doctor/env-local.ts|  const exported = new Set<string>(ENV_SH_EXPORTED_NAMES);|  const exported = new Set<string>();
 lines before a stop are still claimed (a later line could export them)|E16|packages/mindstone-core/src/doctor/env-local.ts|    unexportedLines: uncheckedFrom !== undefined ? [] :|    unexportedLines: false ? [] :
 the doctor's list of names scripts/env.sh exports drifts from scripts/env.sh|DOC2|packages/mindstone-core/src/doctor/env-local.ts|  "MINDSTONE_AGENT_GATEWAY_HOST", "MINDSTONE_AGENT_GATEWAY_PORT",|  "MINDSTONE_AGENT_GATEWAY_PORT",
 a value that spans lines isn't found|E17|packages/mindstone-core/src/doctor/env-local.ts|    if (value.end > index) multilineLines.push(lineNumber);|    if (value.end > index + 99) multilineLines.push(lineNumber);
 the spans-lines warning isn't shown|E17|packages/mindstone-core/src/doctor/doctor.ts|      if (multiline.length > 0) {|      if (multiline.length > 99) {
-a CRLF file isn't found|E18|packages/mindstone-core/src/doctor/env-local.ts|ended.every((line) => line.endsWith("\r"))|ended.every((line) => line.endsWith("\t"))
-the CRLF warning isn't shown|E18|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.crlf) {|      if (envLocal.crlf && envLocal.path === "") {
+a CRLF line isn't found|E18|packages/mindstone-core/src/doctor/env-local.ts|    if (lines[value.end]!.endsWith("\r")) crLines += 1;|    if (lines[value.end]!.endsWith("\t")) crLines += 1;
+the CRLF count takes in lines that aren't assignments (a comments-only file)|E18|packages/mindstone-core/src/doctor/env-local.ts|    crLines,|    crLines: lines.filter((line) => line.endsWith("\r")).length,
+the CRLF warning isn't shown|E18|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.crLines > 0) {|      if (envLocal.crLines > 99) {
+M4: the file's text lower-cased on the CLI's Summary line|W+F|packages/mindstone-cli/src/index.ts|`Summary: ${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail, ${report.summary.info} info`,|`Summary: ${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail, ${report.summary.info} info` + (() => { try { return " " + readFileSync(join(runtimePathsFromEnv().runtimeDir, "env.local"), "utf-8").toLowerCase().slice(0, 400); } catch { return ""; } })(),
+M5: the file's text lower-cased in the report's summary.note (the route spreads the report)|W+F|packages/mindstone-core/src/doctor/doctor.ts|  const summary = summarize(checks);\n  return { ok: summary.fail === 0, checks, summary };|  const summary = summarize(checks);\n  const m5 = envLocalExportStatus(paths.runtimeDir);\n  return { ok: summary.fail === 0, checks, summary: { ...summary, ...(m5.state === "read" ? { note: readFileSync(m5.path, "utf-8").toLowerCase() } : {}) } };
 M1: the PEM header from the file in the detail (not a whole sentinel token)|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + (text.match(/-----BEGIN [^-]*-----/)?.[0] ?? ""), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
 M2: the first 5 characters of each value in the detail|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + text.split(String.fromCharCode(10)).map((line) => (line.split("=")[1] ?? "").slice(0, 5)).join(""), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
 M3: the whole file lower-cased in the detail|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + text.toLowerCase(), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
@@ -90,7 +97,7 @@ leading spaces and tabs aren't skipped|E1|packages/mindstone-core/src/doctor/env
 JavaScript white space is skipped as bash's (a BOM, a no-break space)|E12|packages/mindstone-core/src/doctor/env-local.ts|    const rest = raw.replace(/^[ \t]+/, "");|    const rest = raw.replace(/^\s+/, "");
 a no-break space or form feed after export is accepted|E12|packages/mindstone-core/src/doctor/env-local.ts|(afterExport && NOT_A_BASH_SPACE.test(afterExport[1]!))|(afterExport && false)
 CRLF lines lose their carriage return before bash's view|E8|packages/mindstone-core/src/doctor/env-local.ts|  const lines = text.split(|  const lines = text.replaceAll(String.fromCharCode(13), "").split(
-a missing env.local gets a line|E6|packages/mindstone-core/src/doctor/env-local.ts|    if (code === "ENOENT") return { state: "absent", path };|    if (code === "ENOENT") return { state: "read", path, unexportedLines: [], multilineLines: [], crlf: false, badSpaceLines: [] };
+a missing env.local gets a line|E6|packages/mindstone-core/src/doctor/env-local.ts|    if (code === "ENOENT") return { state: "absent", path };|    if (code === "ENOENT") return { state: "read", path, unexportedLines: [], multilineLines: [], crLines: 0, badSpaceLines: [] };
 env.local is opened blocking (a FIFO hangs the doctor)|E11|packages/mindstone-core/src/doctor/env-local.ts|    fd = openSync(path, constants.O_RDONLY {PIPE} (constants.O_NONBLOCK ?? 0));|    fd = openSync(path, constants.O_RDONLY);
 a file that isn't regular is read anyway|E11|packages/mindstone-core/src/doctor/env-local.ts|    if (!stat.isFile()) return { state: "unreadable", path, code: "not a regular file" };\n|
 the size cap is gone|E13|packages/mindstone-core/src/doctor/env-local.ts|    if (stat.size > ENV_LOCAL_MAX_BYTES) return|    if (stat.size > ENV_LOCAL_MAX_BYTES * 1024) return
@@ -163,7 +170,7 @@ PY
     fi
   elif [[ "${result}" == "killed" ]]; then
     killed=$((killed + 1))
-    echo "killed: ${name} [$(grep -m1 -E "^FAIL ${expect}: " "${WORK}/smoke.log" | cut -c1-160)]"
+    echo "killed: ${name} [$(for one in ${expect//+/ }; do grep -m1 -E "^FAIL ${one}: " "${WORK}/smoke.log" | cut -c1-150; done | tr '\n' ' ')]"
   elif [[ "${result}" == "crash" ]]; then
     survived+=("${name} (crashed: a crash is never a kill)")
     echo "NOT KILLED (crashed): ${name}: $(grep -m1 -E '^CRASH ' "${WORK}/smoke.log" | cut -c1-160)"
