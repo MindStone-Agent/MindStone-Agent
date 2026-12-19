@@ -15,7 +15,12 @@
  */
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import {
+  ADMIN_AGENT_MODEL_NOTE,
+  AGENT_NAME_RULE,
+  agentFolder,
+  agentIdCaseTwin,
   agentPersonaId,
   agentSetting,
   discoverMindStonePersonas,
@@ -55,6 +60,10 @@ export type AdminAgentsDeps = {
   running: (agentId: string) => boolean;
   /** The admin API's sentence for a config file that doesn't load. */
   configUnreadableText: string;
+  /** Audit a refusal these routes answer themselves (a method they don't take), for the request's user. */
+  refused?: (req: IncomingMessage, event: Record<string, unknown>) => void;
+  /** The write routes (`POST /admin/agents`, `PATCH` and `DELETE /admin/agents/<id>`), in agents-write.ts. */
+  write?: (req: IncomingMessage, res: ServerResponse, url: URL, context: AdminAgentsContext) => Promise<void>;
 };
 
 export type AdminAgentsContext = {
@@ -68,11 +77,8 @@ export type AdminAgentsContext = {
 export const ADMIN_AGENTS_ROUTE = "/admin/agents";
 export const ADMIN_AGENTS_OPTIONS_ROUTE = "/admin/agents/options";
 
-/** The name rule the form shows, the User routes' own (#391). */
-export const AGENT_NAME_RULE = "1 to 60 characters of plain text on one line";
 /** How a new agent's id is made (the write routes apply it): from its name, and never a reserved or used one. */
-export const AGENT_ID_RULE = "Made from the name: lower-case letters, digits and hyphens, 1 to 40 characters, starting with a letter or a digit (agent-<number> when the name gives none). Never starting with \"ua-\" (kept for Users' agents), never \"options\", and never an id or folder another agent has, in any case. It never changes.";
-export const AGENT_MODEL_NOTE = "This choice is permanent for this agent.";
+export const AGENT_ID_RULE = "Made from the name: lower-case letters, digits and hyphens, 1 to 40 characters, starting with a letter or a digit (agent-<number> when the name gives none). Never starting with \"ua-\" (kept for Users' agents), never \"options\" or \"new\", and never an id or folder another agent has, in any case. It never changes.";
 const NO_MODELS_TEXT = "There is no model to choose for a new agent: no model with a configured provider is in the install's list of available models. Add a provider's key on the Models page, or widen the list.";
 
 /** What the Console's proxy can put in `/admin/agents/<id>` (the "addressable" rule): an id outside it is shown read-only. */
@@ -82,7 +88,9 @@ const HIDDEN = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u20
 const NAME_MAX = 80;
 
 type TalkState = { state: "on" | "off" | "config"; reason?: string };
-type PairState = { id: string; name: string; state: "on" | "off" | "one-way"; reason?: string };
+/** Why a pair is one-way, for a program to act on: the install's list, an agent's askable, or one side's mayAsk. */
+export type PairReasonCode = "install_list" | "not_askable" | "may_ask";
+type PairState = { id: string; name: string; state: "on" | "off" | "one-way"; reason?: string; reasonCode?: PairReasonCode };
 
 /** One agent as an Admin sees it on the Agents page. */
 export type AgentView = {
@@ -104,7 +112,7 @@ export type AgentView = {
   answersConnectors: boolean;
   addressable: boolean;
   etag: string;
-  removable: { ok: boolean; reason?: "default" | "connectors" | "running" };
+  removable: { ok: boolean; reason?: "default" | "connectors" | "case_twin" | "running" };
 };
 
 // --- Which agents ---
@@ -130,7 +138,7 @@ function isDefaultAgent(config: MindStoneConfig | undefined, id: string): boolea
 }
 
 /** The agent connectors answer as: routing.defaultAgentId, else `default` (the gateway's connector turns). */
-function connectorAgentId(config: MindStoneConfig | undefined): string {
+export function connectorAgentId(config: MindStoneConfig | undefined): string {
   return config?.routing?.defaultAgentId ?? "default";
 }
 
@@ -169,13 +177,19 @@ function nameOf(config: MindStoneConfig | undefined, configPath: string, id: str
 /**
  * Where the agent's identity stands, read where identity formation reads it (its `identityPath`, else
  * `agents/<id>/IDENTITY.md` beside the config): "missing" with no file, "pending" while it is still setup's scaffold (or
- * empty), "formed" once it is the agent's own.
+ * empty), "formed" once it is the agent's own. The `agents/<id>/` folder is found by its exact name (agentFolder,
+ * #674): one stored under another spelling is another agent's, so it reads as "missing".
  */
 function identityOf(config: MindStoneConfig | undefined, configPath: string, id: string): AgentView["identity"] {
   const own = config?.agents?.[id]?.identityPath;
-  const path = typeof own === "string" && own ? own : isConfigId(id) ? `agents/${id}/IDENTITY.md` : undefined;
+  let path: string | undefined;
+  if (typeof own === "string" && own) path = resolvePathRelativeToConfig(own, configPath);
+  else if (isConfigId(id)) {
+    const found = agentFolder(resolvePathRelativeToConfig("agents", configPath), id);
+    path = found.ok ? join(found.path, "IDENTITY.md") : undefined;
+  }
   if (!path) return "missing";
-  const markdown = readText(resolvePathRelativeToConfig(path, configPath));
+  const markdown = readText(path);
   if (markdown === undefined) return "missing";
   return !markdown.trim() || isPendingMindStoneIdentity(markdown) ? "pending" : "formed";
 }
@@ -186,7 +200,7 @@ function identityOf(config: MindStoneConfig | undefined, configPath: string, id:
  * Who may address the agent, by the gateway's own rule (mayAddressAgent, #137): `default` always; every agent while
  * `routing.nonOwnerAgents` is unset; then only the ids it lists (a value that isn't a list of names lists none).
  */
-function accessOf(config: MindStoneConfig | undefined, id: string): AgentView["access"] {
+export function accessOf(config: MindStoneConfig | undefined, id: string): AgentView["access"] {
   if (id === "default") return "always";
   const allowed: unknown = config?.routing?.nonOwnerAgents;
   if (allowed === undefined) return "everyone";
@@ -200,7 +214,7 @@ function accessOf(config: MindStoneConfig | undefined, id: string): AgentView["a
  * not false), so each agent's own switches and the install's list read as the turn reads them. Whether the gate is open
  * is `options.delegationAvailable`.
  */
-function withDelegationOpen(config: MindStoneConfig | undefined): MindStoneConfig {
+export function withDelegationOpen(config: MindStoneConfig | undefined): MindStoneConfig {
   const routing = config?.routing ?? {};
   return {
     ...(config ?? {}),
@@ -233,30 +247,30 @@ function switchesOf(config: MindStoneConfig | undefined, id: string): { malforme
 
 /**
  * The agent's one switch, "Talks to other agents": on unless the config turns it off. Off when nobody may ask it
- * (`askable` false) and it asks nobody (`mayAsk` empty), which is what the page writes; "config" when only one of the
- * two holds (set in the config by hand), with the setting named.
+ * (`askable` false) and it asks nobody (`mayAsk` empty), which is what the page writes; "config" when other agents
+ * can't ask it but it may still ask them (set in the config by hand), with the setting named. An agent others may ask
+ * whose `mayAsk` is empty is on with every pair off (what turning its pairs off one by one leaves).
  */
-function talksOf(config: MindStoneConfig | undefined, id: string): TalkState {
+export function talksOf(config: MindStoneConfig | undefined, id: string): TalkState {
   const own = switchesOf(config, id);
   if (own.malformed) return { state: "off", reason: `agents.${id}.delegation isn't an object, so it reads as off.` };
   const askableOff = !(own.askable === undefined || own.askable === true);
   const asksNobody = own.mayAsk !== undefined && own.mayAsk !== "all" && !(Array.isArray(own.mayAsk) && own.mayAsk.every((entry) => typeof entry === "string") && own.mayAsk.length > 0);
   if (askableOff && asksNobody) return { state: "off" };
   if (askableOff) return { state: "config", reason: `Other agents can't ask it (agents.${id}.delegation.askable is false), but it can ask them.` };
-  if (asksNobody) return { state: "config", reason: `It asks no other agent (agents.${id}.delegation.mayAsk is empty), but they can ask it.` };
   return { state: "on" };
 }
 
-/** The setting that keeps `from` from asking `to`, in the order the turn's rule applies them. */
-function blockedBy(config: MindStoneConfig | undefined, from: string, to: string): string {
+/** The setting that keeps `from` from asking `to`, in the order the turn's rule applies them: a sentence and its code. */
+export function blockedBy(config: MindStoneConfig | undefined, from: string, to: string): { reason: string; reasonCode: PairReasonCode } {
   const listed: unknown = config?.routing?.delegation?.agents;
   if (listed !== undefined) {
     const names = Array.isArray(listed) && listed.every((entry) => typeof entry === "string") ? (listed as string[]).map((entry) => canonicalAgentId(config, entry)) : [];
-    if (!names.includes(canonicalAgentId(config, to))) return `routing.delegation.agents doesn't name ${to}, so ${from} can't ask it.`;
+    if (!names.includes(canonicalAgentId(config, to))) return { reason: `routing.delegation.agents doesn't name ${to}, so ${from} can't ask it.`, reasonCode: "install_list" };
   }
   const theirs = switchesOf(config, to);
-  if (theirs.malformed || !(theirs.askable === undefined || theirs.askable === true)) return `agents.${to}.delegation.askable is false, so ${from} can't ask ${to}.`;
-  return `agents.${from}.delegation.mayAsk doesn't name ${to}, so ${from} can't ask it.`;
+  if (theirs.malformed || !(theirs.askable === undefined || theirs.askable === true)) return { reason: `agents.${to}.delegation.askable is false, so ${from} can't ask ${to}.`, reasonCode: "not_askable" };
+  return { reason: `agents.${from}.delegation.mayAsk doesn't name ${to}, so ${from} can't ask it.`, reasonCode: "may_ask" };
 }
 
 // --- Models ---
@@ -340,7 +354,7 @@ export async function buildAgentViews(context: AdminAgentsContext, deps: Pick<Ad
         const otherName = names.get(other)!.name;
         if (out && back) return { id: other, name: otherName, state: "on" };
         if (!out && !back) return { id: other, name: otherName, state: "off" };
-        return { id: other, name: otherName, state: "one-way", reason: out ? blockedBy(config, other, id) : blockedBy(config, id, other) };
+        return { id: other, name: otherName, state: "one-way", ...(out ? blockedBy(config, other, id) : blockedBy(config, id, other)) };
       });
     const talks = talksOf(config, id);
     const askSelf = canAsk(id, id);
@@ -349,14 +363,17 @@ export async function buildAgentViews(context: AdminAgentsContext, deps: Pick<Ad
     const isDefault = isDefaultAgent(config, id);
     const answersConnectors = id === connectorAgentId(config);
     const persona = personaId ? { id: personaId, name: personaNames.get(personaId) ?? personaId } : null;
-    // `default` is never removed; the agent connectors answer as isn't either. A running one waits (best effort).
+    // `default` is never removed; the agent connectors answer as isn't either, nor one of a case-twin pair (its
+    // removal is refused: agents-write.ts). A running one waits (best effort).
     const removable: AgentView["removable"] = id === "default"
       ? { ok: false, reason: "default" }
       : answersConnectors
         ? { ok: false, reason: "connectors" }
-        : deps.running(id)
-          ? { ok: false, reason: "running" }
-          : { ok: true };
+        : agentIdCaseTwin(config, id) !== undefined
+          ? { ok: false, reason: "case_twin" }
+          : deps.running(id)
+            ? { ok: false, reason: "running" }
+            : { ok: true };
     return {
       id,
       kind: "configured",
@@ -404,11 +421,15 @@ function agentEtag(config: MindStoneConfig | undefined, id: string, shown: Recor
 
 export async function handleAdminAgentsRequest(req: IncomingMessage, res: ServerResponse, url: URL, context: AdminAgentsContext, deps: AdminAgentsDeps): Promise<void> {
   const route = url.pathname;
-  const methodNotAllowed = () => deps.sendJson(res, 405, { ok: false, error: "This route takes GET.", code: "method_not_allowed" });
+  const methodNotAllowed = (takes = "GET") => {
+    deps.refused?.(req, { status: 405, method: req.method, path: route, reason: "method_not_allowed" });
+    deps.sendJson(res, 405, { ok: false, error: `This route takes ${takes}.`, code: "method_not_allowed" });
+  };
   const configUnreadable = () => deps.sendJson(res, 503, { ok: false, error: deps.configUnreadableText, code: "config_unreadable" });
 
   if (route === ADMIN_AGENTS_ROUTE) {
-    if (req.method !== "GET") return methodNotAllowed();
+    if (req.method === "POST" && deps.write) return deps.write(req, res, url, context);
+    if (req.method !== "GET") return methodNotAllowed(deps.write ? "GET or POST" : "GET");
     if (context.configError) return configUnreadable();
     const { views } = await buildAgentViews(context, deps);
     deps.sendJson(res, 200, { ok: true, agents: views });
@@ -449,13 +470,15 @@ export async function handleAdminAgentsRequest(req: IncomingMessage, res: Server
       ...(models.length > 0 ? {} : { reason: NO_MODELS_TEXT, code: "no_models" }),
       nameRule: AGENT_NAME_RULE,
       idRule: AGENT_ID_RULE,
-      modelNote: AGENT_MODEL_NOTE,
+      modelNote: ADMIN_AGENT_MODEL_NOTE,
       delegationAvailable: delegationAvailability(config),
     });
     return;
   }
   if (route === ADMIN_AGENTS_OPTIONS_ROUTE) return methodNotAllowed();
 
-  // No route names one agent yet: every other path here, a User agent's id included, is the admin API's unknown endpoint.
+  // One agent: `PATCH` and `DELETE /admin/agents/<id>` change and remove it (agents-write.ts, which answers 404 not_found
+  // for an id it doesn't list, a User agent's included). Anything else here is the admin API's unknown endpoint.
+  if (deps.write && /^\/admin\/agents\/[^/]+$/.test(route) && (req.method === "PATCH" || req.method === "DELETE")) return deps.write(req, res, url, context);
   deps.sendJson(res, 404, { ok: false, error: "unknown admin endpoint" });
 }

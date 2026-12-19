@@ -364,11 +364,12 @@ function hasReservedPrefix(id: string): boolean {
 }
 
 /**
- * Agent ids the agents API (#534) uses as words in its routes, so no agent can take one: `/admin/agents/options` is the
- * options route, and an agent named "options" could never be read, changed or removed there. Compared in any case.
+ * Agent ids the Agents page (#534) uses as words in its routes, so no agent can take one: `/admin/agents/options` is the
+ * options route, and an agent named "options" could never be read, changed or removed there; `new` names the
+ * Console's New agent page beside the agents' own pages, so an agent named "new" could never be opened there. Compared in any case.
  */
-export const RESERVED_AGENT_ROUTE_IDS: readonly string[] = ["options"];
-const RESERVED_ROUTE_ID_RULE = `can't be ${RESERVED_AGENT_ROUTE_IDS.map((id) => `"${id}"`).join(" or ")} (in any case), which the agents API uses as a route`;
+export const RESERVED_AGENT_ROUTE_IDS: readonly string[] = ["options", "new"];
+const RESERVED_ROUTE_ID_RULE = `can't be ${RESERVED_AGENT_ROUTE_IDS.map((id) => `"${id}"`).join(" or ")} (in any case), which the Agents page uses as a route`;
 
 function isReservedRouteId(id: string): boolean {
   return RESERVED_AGENT_ROUTE_IDS.includes(id.toLowerCase());
@@ -398,7 +399,7 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
     if (Object.keys(agents).some((key) => hasReservedPrefix(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
     }
-    // A word the agents API uses as a route (#534), the same way: only a key the write adds counts.
+    // A word the Agents page uses as a route (#534), the same way: only a key the write adds counts.
     if (Object.keys(agents).some((key) => isReservedRouteId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_ROUTE_ID_RULE}`);
     }
@@ -412,6 +413,87 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
   }
   if (typeof defaultId === "string" && isReservedRouteId(defaultId) && (checkAll || defaultId !== hadDefault)) {
     issues.push(`routing.defaultAgentId ${RESERVED_ROUTE_ID_RULE}`);
+  }
+  return issues;
+}
+
+/**
+ * Whether an id is lowercase ASCII (#674): every character is printable ASCII and none is a capital letter. A disk that
+ * ignores letter case folds more than ASCII case (APFS treats "ſ" as "s", "ß" as "ss" and "ﬁ" as "fi"), and no
+ * rule here can know every disk's folding, so a new id is held to the one set every disk stores as written.
+ */
+export function isLowercaseAsciiAgentId(id: string): boolean {
+  return /^[\x20-\x7e]+$/.test(id) && !/[A-Z]/.test(id);
+}
+
+const LOWERCASE_ASCII_RULE = "must be lowercase ASCII for a new id (no capital letters and no characters outside ASCII), so no disk can fold it into another agent's folder";
+
+/**
+ * A new agent id that isn't lowercase ASCII (isLowercaseAsciiAgentId): a key the write adds to `agents`, or a
+ * `routing.defaultAgentId` the write sets to an id that isn't already an `agents` key. New keys only: an id already in
+ * the config still loads and saves, and choosing an existing agent as the default never counts. Names no value.
+ */
+export function configAgentIdAsciiIssues(config: unknown, before?: unknown): string[] {
+  const issues: string[] = [];
+  const checkAll = before === undefined;
+  const had = (before as { agents?: unknown } | undefined)?.agents;
+  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const agents = (config as { agents?: unknown } | undefined)?.agents;
+  if (agents && typeof agents === "object" && !Array.isArray(agents)) {
+    if (Object.keys(agents).some((key) => !isLowercaseAsciiAgentId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${LOWERCASE_ASCII_RULE}`);
+    }
+  }
+  const defaultId = (config as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  if (typeof defaultId === "string" && !isLowercaseAsciiAgentId(defaultId) && (checkAll || (defaultId !== hadDefault && !Object.hasOwn(hadKeys, defaultId)))) {
+    issues.push(`routing.defaultAgentId ${LOWERCASE_ASCII_RULE}`);
+  }
+  return issues;
+}
+
+/**
+ * The agent ids a config names that differ only in letter case (#674): each `agents` key, `default` (always an
+ * agent's id) and `routing.defaultAgentId`, as pairs of the two spellings. On a disk that ignores letter case the two
+ * share one folder (`agents/Default/` is `agents/default/`), so neither can be given files of its own.
+ */
+export function agentIdCaseTwins(config: unknown): Array<[string, string]> {
+  const c = (config ?? {}) as { agents?: unknown; routing?: { defaultAgentId?: unknown } };
+  const ids = new Set<string>(["default"]);
+  if (c.agents && typeof c.agents === "object" && !Array.isArray(c.agents)) for (const key of Object.keys(c.agents)) ids.add(key);
+  if (typeof c.routing?.defaultAgentId === "string") ids.add(c.routing.defaultAgentId);
+  const list = [...ids];
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i < list.length; i += 1) {
+    for (let j = i + 1; j < list.length; j += 1) if (list[i]!.toLowerCase() === list[j]!.toLowerCase()) pairs.push([list[i]!, list[j]!]);
+  }
+  return pairs;
+}
+
+/** The id an agent's id differs from only in letter case (agentIdCaseTwins), or undefined. */
+export function agentIdCaseTwin(config: unknown, id: string): string | undefined {
+  for (const [a, b] of agentIdCaseTwins(config)) {
+    if (a === id) return b;
+    if (b === id) return a;
+  }
+  return undefined;
+}
+
+/**
+ * An agent id a write adds that differs only in letter case from another (#674): a new `agents` key, or a new
+ * `routing.defaultAgentId`, that is a case twin (agentIdCaseTwins) of an `agents` key, `default` or the default agent.
+ * Only an id the write adds or changes counts, so a config that already has a twin still loads and saves (the doctor
+ * names the pair). Names the two ids.
+ */
+export function configAgentIdCaseTwinIssues(config: unknown, before?: unknown): string[] {
+  const checkAll = before === undefined;
+  const had = (before as { agents?: unknown } | undefined)?.agents;
+  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const added = (id: string) => checkAll || (!Object.hasOwn(hadKeys, id) && id !== hadDefault && id !== "default");
+  const issues: string[] = [];
+  for (const [a, b] of agentIdCaseTwins(config)) {
+    if (added(a) || added(b)) issues.push(`the agent ids "${a.slice(0, 64)}" and "${b.slice(0, 64)}" differ only in letter case, so on a disk that ignores case they share one folder; choose another id`);
   }
   return issues;
 }

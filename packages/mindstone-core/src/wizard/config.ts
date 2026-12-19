@@ -49,7 +49,9 @@ import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 import { agentDelegationIssues } from "../config/agent-entry.js";
 import { modelAllowlistProblem } from "../config/model-allowlist.js";
-import { configReservedAgentIdIssues } from "../paths/agent.js";
+import { configAgentIdAsciiIssues, configAgentIdCaseTwinIssues, configReservedAgentIdIssues } from "../paths/agent.js";
+import { agentFolder } from "../paths/agent-folder.js";
+import { agentFolderOfPath, configAgentFolderSpellingIssues } from "../paths/agent-folder-path.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
@@ -284,6 +286,10 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   issues.push(...agentDelegationIssues(config, options.before));
   // A new agent id may not take the prefix kept for Users' agents (#391); one already in the config never blocks a save.
   issues.push(...configReservedAgentIdIssues(config, options.before));
+  // A new agent id may not differ from another only in letter case (#674); a pair already in the config still loads.
+  issues.push(...configAgentIdCaseTwinIssues(config, options.before));
+  // A new agent id is lowercase ASCII (#674): new keys only, so an id already in the config still loads and saves.
+  issues.push(...configAgentIdAsciiIssues(config, options.before));
   {
     const multiUser: unknown = (config as { multiUser?: unknown }).multiUser;
     if (multiUser !== undefined && (!multiUser || typeof multiUser !== "object" || Array.isArray(multiUser))) issues.push("multiUser must be an object ({ enabled: true or false })");
@@ -1717,7 +1723,9 @@ export async function runMindStoneConfigWizard(
     after = next;
   }
 
-  const issues = validateMindStoneConfig(after, { before });
+  // An identity or user file this run sets (the agent id's default `agents/<id>/...` included) opens only a folder in
+  // agents/ found by its exact name (#674, agentFolder): never one stored under another spelling.
+  const issues = [...validateMindStoneConfig(after, { before }), ...configAgentFolderSpellingIssues(after, before, configPath)];
   if (issues.length > 0) {
     await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
     throw new Error("MindStone config validation failed");
@@ -2130,6 +2138,9 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
   const fromId = (file: string): string => {
     const path = resolvePathRelativeToConfig(`agents/${agentId}/${file}`, configPath);
     if (!isConfigId(agentId) || !isInsideFolder(agentsRoot, path)) throw new Error("the default agent's id isn't one folder name in the agents folder");
+    // Its folder by its exact name (#674, agentFolder): an entry stored under another spelling is another folder's.
+    const found = agentFolder(agentsRoot, agentId);
+    if (!found.ok && found.reason !== "missing") throw new Error("the default agent's folder in the agents folder is stored under another spelling (or can't be read), so its files would be another folder's");
     // A link there, even one to nothing, is never written through (the folder check can't follow a link to nothing).
     for (const at of [path, `${path}.pre-onboarding-placeholder.bak`]) {
       let link = false;
@@ -2142,10 +2153,18 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
     }
     return path;
   };
+  // A configured path into agents/ (setup's own `agents/<id>/...` included) opens only a folder found by its exact
+  // name (#674): one stored under another spelling is another folder, so nothing is written there.
+  const configured = (value: string): string => {
+    const path = resolvePathRelativeToConfig(value, configPath);
+    const found = agentFolderOfPath(agentsRoot, path);
+    if (found && !found.ok && found.reason !== "missing") throw new Error("the default agent's file names a folder in the agents folder stored under another spelling (or one that can't be read), so it would be another folder's");
+    return path;
+  };
   return {
     agentId,
-    identityPath: agent?.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : fromId("IDENTITY.md"),
-    userPath: agent?.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : fromId("USER.md"),
+    identityPath: agent?.identityPath ? configured(agent.identityPath) : fromId("IDENTITY.md"),
+    userPath: agent?.userPath ? configured(agent.userPath) : fromId("USER.md"),
   };
 }
 

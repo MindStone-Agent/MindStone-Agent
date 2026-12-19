@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type { MindStoneConfig, MindStoneOnboardingIdentity, MindStoneOnboardingPreferences } from "../config/types.js";
+import { SETUP_AGENT_TITLE } from "../config/agent-name.js";
 import { getBuiltInMindStoneProfile } from "../profile/index.js";
 
 export type MindStoneIdentityActivationOptions = {
@@ -83,8 +84,21 @@ export function isInitializerPlaceholderIdentity(markdown: string): boolean {
     /placeholder identity for a newly initialized MindStone-Agent runtime/i.test(markdown);
 }
 
+/**
+ * The line that keeps a named identity pending (#534): an agent made on the Agents page to form its identity in its
+ * first chat, or a pending scaffold renamed there, has its own name as the title, so the placeholder titles below no
+ * longer say it is pending. This line does. It says nothing about setup to the model reading the identity.
+ */
+export const IDENTITY_FORMING_MARKER = "<!-- mindstone-identity: forming -->";
+
+/** Whether an IDENTITY.md carries the forming line, on a line of its own. */
+export function hasIdentityFormingMarker(markdown: string): boolean {
+  return /^<!-- mindstone-identity: forming -->[ \t]*$/m.test(markdown);
+}
+
 export function isPendingMindStoneIdentity(markdown: string): boolean {
   return /^#\s+MindStone Agent Identity Pending\s*$/m.test(markdown) ||
+    hasIdentityFormingMarker(markdown) ||
     // The onboarding scaffold: its title and the line naming who set it up and when.
     (/^#\s+MindStone Agent\s*$/m.test(markdown) && /^Set up by .+ on \d{4}-\d{2}-\d{2}T\S+\.\s*$/m.test(markdown)) ||
     isInitializerPlaceholderIdentity(markdown) ||
@@ -99,7 +113,7 @@ export function isPendingMindStoneIdentity(markdown: string): boolean {
  * The titles setup gives an agent before it has a name of its own: "MindStone Agent" and "MindStone Agent Identity
  * Pending", in any case.
  */
-const SETUP_TITLE = /^mindstone agent(?: identity pending)?$/i;
+const SETUP_TITLE = SETUP_AGENT_TITLE;
 
 /**
  * Whether an agent's IDENTITY.md still names no agent of its own: its first title is one of setup's titles, or the file
@@ -107,7 +121,18 @@ const SETUP_TITLE = /^mindstone agent(?: identity pending)?$/i;
  * included). The one rule the Agents API reads a name by; the identity's state reads isPendingMindStoneIdentity itself.
  */
 export function isPlaceholderAgentName(markdown: string, title: string | undefined): boolean {
-  return (title !== undefined && SETUP_TITLE.test(title)) || isPendingMindStoneIdentity(markdown);
+  // The forming line keeps a file pending but names the agent by its title: that title is the name it was given.
+  return (title !== undefined && SETUP_TITLE.test(title)) || (isPendingMindStoneIdentity(markdown) && !hasIdentityFormingMarker(markdown));
+}
+
+/**
+ * The name a forming identity was given (#534): its first `# ` title when the file carries the forming line and the
+ * title isn't one of setup's. Undefined otherwise.
+ */
+export function formingIdentityName(markdown: string): string | undefined {
+  if (!hasIdentityFormingMarker(markdown)) return undefined;
+  const title = markdown.split(/\r?\n/).map((line) => line.trim()).find((line) => line.startsWith("# "))?.replace(/^#\s+/, "").trim();
+  return title && !SETUP_TITLE.test(title) ? title : undefined;
 }
 
 function isPendingIdentity(markdown: string): boolean {
@@ -227,7 +252,8 @@ export function synthesizeMindStoneIdentityActivation(
   const userExists = userPath ? existsSync(userPath) : false;
   const previousIdentity = identityExists ? readFileSync(identityPath, "utf-8") : "";
   const previousIdentityPending = identityExists ? isPendingIdentity(previousIdentity) : false;
-  const name = synthesizeName(config, agentId);
+  // A forming identity keeps the name it was given on the Agents page (#534).
+  const name = (previousIdentityPending ? formingIdentityName(previousIdentity) : undefined) ?? synthesizeName(config, agentId);
   const now = options.now ?? new Date().toISOString();
   const identityMarkdown = buildActivatedIdentityMarkdown({
     config,
