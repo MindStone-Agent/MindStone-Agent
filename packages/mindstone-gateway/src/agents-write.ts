@@ -17,10 +17,13 @@
  */
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   agentDescriptionProblem,
+  agentFolder,
+  agentFolderIn,
   agentIdCaseTwin,
+  agentIdentityText,
   agentIdentityTextProblem,
   agentIdentityTitlePath,
   agentNameKey,
@@ -166,21 +169,29 @@ export function slugFromName(name: string): string | undefined {
   return SLUG.test(slug) ? slug : undefined;
 }
 
-/** The ids and folder names a new id may not take, lower-cased: every config key, the default agent's id, every folder in agents/. */
-function takenIds(config: MindStoneConfig, configPath: string): Set<string> {
+/**
+ * What a new id may not take: every config key and the default agent's id, lower-cased; and any id the agents folder
+ * already has an entry for, found by the shared lookup on one listing of it (agentFolderIn): an entry of that exact
+ * name, or one the disk opens under it although it is stored under another spelling (letter case, normalization form,
+ * or a name the disk folds, such as "ſ" for "s").
+ */
+function takenIds(config: MindStoneConfig, configPath: string): { has: (id: string) => boolean } {
   const taken = new Set(Object.keys(config.agents ?? {}).map((id) => id.toLowerCase()));
   const defaultId = config.routing?.defaultAgentId;
   if (typeof defaultId === "string") taken.add(defaultId.toLowerCase());
+  const root = agentsFolder(configPath);
+  let names: string[] = [];
   try {
-    for (const name of readdirSync(agentsFolder(configPath))) taken.add(name.toLowerCase());
+    names = readdirSync(root);
   } catch {
     // No agents folder yet: no folder is taken.
   }
-  return taken;
+  // "missing" is the only answer that leaves the id free: an entry of it, a twin and an unreadable one all take it.
+  return { has: (id) => taken.has(id.toLowerCase()) || (() => { const found = agentFolderIn(root, names, id); return found.ok || found.reason !== "missing"; })() };
 }
 
 /** A new agent's id, from its name (#534 §3.1 step 5). */
-export function deriveAgentId(name: string, taken: ReadonlySet<string>): string {
+export function deriveAgentId(name: string, taken: { has: (id: string) => boolean }): string {
   const slug = slugFromName(name);
   if (slug) {
     if (hasUserAgentIdPrefix(slug)) refuse(422, "reserved_id", `That name makes the id "${slug}", and ids starting "ua-" are kept for Users' agents. Choose another name.`, "name");
@@ -499,13 +510,16 @@ function writeRemovedAgents(dataDir: string, entries: RemovedAgent[]): string | 
 
 // --- Moving a removed agent's files ---
 
-/** The real path of a file, or of its folder when the file doesn't exist; undefined when neither resolves. */
+/**
+ * The real path of a file, or of its folder when the file doesn't exist; undefined when neither resolves. The disk's
+ * own (realpathSync.native): each name as it is stored, so a path spelled in another case reads as the folder it opens.
+ */
 function realOrParent(path: string): string | undefined {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     try {
-      return join(realpathSync(dirname(path)), path.split(/[\\/]/).pop() ?? "");
+      return join(realpathSync.native(dirname(path)), path.split(/[\\/]/).pop() ?? "");
     } catch {
       return undefined;
     }
@@ -514,29 +528,37 @@ function realOrParent(path: string): string | undefined {
 
 /**
  * Move a removed agent's own files out of the way, to `agents/.removed/<id>-<time>/`: its folder `agents/<id>/` (only
- * that folder, only when it is a real folder directly in the agents folder once links are followed, and holds no other
- * agent's identity or user file), and its identity-formation record. A file anywhere else, whoever's path names it,
- * stays where it is.
+ * that folder, found by its exact name on disk (agentFolder), only when it is a real folder directly in the agents
+ * folder once links are followed, and holds no other agent's identity or user file), and its identity-formation record
+ * (also by its exact name). An entry the disk opens under the id but stores under another spelling is another
+ * folder's: it stays, and so does a file anywhere else, whoever's path names it. Real paths are the disk's own
+ * (realpathSync.native), so another agent's path spelled in another case is still seen to be in the folder.
  */
 function moveRemovedFiles(configPath: string, id: string, remaining: MindStoneConfig, markerPath: string): { identity: "moved" | "left" | "none"; note?: string } {
   const root = agentsFolder(configPath);
-  const folder = join(root, id);
   const destination = join(root, ".removed", `${id}-${new Date().toISOString().replace(/[:.]/g, "-")}`);
   const notes: string[] = [];
   let identity: "moved" | "left" | "none" = "none";
+  const found = agentFolder(root, id);
+  const folder = found.ok ? found.path : join(root, id);
   let stat: ReturnType<typeof lstatSync> | undefined;
-  try {
-    stat = lstatSync(folder);
-  } catch {
-    stat = undefined;
+  if (found.ok) {
+    try {
+      stat = lstatSync(folder);
+    } catch {
+      stat = undefined;
+    }
+  } else if (found.reason !== "missing") {
+    identity = "left";
+    notes.push(`agents/${id}/ was left in place: the agents folder has an entry stored under another spelling of that name (another letter case or form), or can't be read.`);
   }
   if (stat) {
     let movable = stat.isDirectory() && !stat.isSymbolicLink();
     let realFolder = "";
     if (movable) {
       try {
-        const realRoot = realpathSync(root);
-        realFolder = realpathSync(folder);
+        const realRoot = realpathSync.native(root);
+        realFolder = realpathSync.native(folder);
         movable = within(realRoot, realFolder) && dirname(realFolder) === realRoot;
       } catch {
         movable = false;
@@ -561,9 +583,10 @@ function moveRemovedFiles(configPath: string, id: string, remaining: MindStoneCo
       notes.push(`agents/${id}/ was left in place: it is a link, isn't a folder directly in agents/, or holds another agent's file.`);
     }
   }
+  // The record by its exact name too: on a disk that ignores case, another agent's record answers to this one's.
   let markerExists = false;
   try {
-    markerExists = lstatSync(markerPath).isFile();
+    markerExists = agentFolder(dirname(markerPath), basename(markerPath)).ok && lstatSync(markerPath).isFile();
   } catch {
     markerExists = false;
   }
@@ -668,7 +691,7 @@ async function create(body: Json, context: AdminAgentsContext, deps: AdminAgents
       agentId: id,
       name,
       purpose,
-      identity: (identity as Json).mode === "starter" ? { mode: "starter", text: (identity as Json).text as string } : { mode: "formation" },
+      identity: (identity as Json).mode === "starter" ? { mode: "starter", text: agentIdentityText((identity as Json).text as string) } : { mode: "formation" },
     });
   } catch {
     refuse(409, "id_taken", `The folder agents/${id}/ can't be made for the new agent. Choose another name.`, "name");
@@ -820,8 +843,14 @@ async function change(req: IncomingMessage, body: Json, url: URL, context: Admin
     try {
       deps.writeConfig(next);
     } catch (error) {
-      // The rename and the config change are one write: the identity file goes back as it was.
-      undoRename();
+      // The rename and the config change are one write: the identity file goes back as it was. A failure to put it
+      // back never takes the place of the save's own error (that one is what the request failed on); it is added to
+      // that error as a note, so the admin audit's "failed" line records both.
+      try {
+        undoRename();
+      } catch (undoError) {
+        if (error instanceof Error) error.message = `${error.message} (note: the identity file's new title couldn't be put back: ${undoError instanceof Error ? undoError.message : String(undoError)})`;
+      }
       throw error;
     }
   }

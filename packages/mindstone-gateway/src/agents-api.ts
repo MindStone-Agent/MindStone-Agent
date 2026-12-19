@@ -15,9 +15,12 @@
  */
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import {
   ADMIN_AGENT_MODEL_NOTE,
   AGENT_NAME_RULE,
+  agentFolder,
+  agentIdCaseTwin,
   agentPersonaId,
   agentSetting,
   discoverMindStonePersonas,
@@ -109,7 +112,7 @@ export type AgentView = {
   answersConnectors: boolean;
   addressable: boolean;
   etag: string;
-  removable: { ok: boolean; reason?: "default" | "connectors" | "running" };
+  removable: { ok: boolean; reason?: "default" | "connectors" | "case_twin" | "running" };
 };
 
 // --- Which agents ---
@@ -174,13 +177,19 @@ function nameOf(config: MindStoneConfig | undefined, configPath: string, id: str
 /**
  * Where the agent's identity stands, read where identity formation reads it (its `identityPath`, else
  * `agents/<id>/IDENTITY.md` beside the config): "missing" with no file, "pending" while it is still setup's scaffold (or
- * empty), "formed" once it is the agent's own.
+ * empty), "formed" once it is the agent's own. The `agents/<id>/` folder is found by its exact name (agentFolder,
+ * #674): one stored under another spelling is another agent's, so it reads as "missing".
  */
 function identityOf(config: MindStoneConfig | undefined, configPath: string, id: string): AgentView["identity"] {
   const own = config?.agents?.[id]?.identityPath;
-  const path = typeof own === "string" && own ? own : isConfigId(id) ? `agents/${id}/IDENTITY.md` : undefined;
+  let path: string | undefined;
+  if (typeof own === "string" && own) path = resolvePathRelativeToConfig(own, configPath);
+  else if (isConfigId(id)) {
+    const found = agentFolder(resolvePathRelativeToConfig("agents", configPath), id);
+    path = found.ok ? join(found.path, "IDENTITY.md") : undefined;
+  }
   if (!path) return "missing";
-  const markdown = readText(resolvePathRelativeToConfig(path, configPath));
+  const markdown = readText(path);
   if (markdown === undefined) return "missing";
   return !markdown.trim() || isPendingMindStoneIdentity(markdown) ? "pending" : "formed";
 }
@@ -354,14 +363,17 @@ export async function buildAgentViews(context: AdminAgentsContext, deps: Pick<Ad
     const isDefault = isDefaultAgent(config, id);
     const answersConnectors = id === connectorAgentId(config);
     const persona = personaId ? { id: personaId, name: personaNames.get(personaId) ?? personaId } : null;
-    // `default` is never removed; the agent connectors answer as isn't either. A running one waits (best effort).
+    // `default` is never removed; the agent connectors answer as isn't either, nor one of a case-twin pair (its
+    // removal is refused: agents-write.ts). A running one waits (best effort).
     const removable: AgentView["removable"] = id === "default"
       ? { ok: false, reason: "default" }
       : answersConnectors
         ? { ok: false, reason: "connectors" }
-        : deps.running(id)
-          ? { ok: false, reason: "running" }
-          : { ok: true };
+        : agentIdCaseTwin(config, id) !== undefined
+          ? { ok: false, reason: "case_twin" }
+          : deps.running(id)
+            ? { ok: false, reason: "running" }
+            : { ok: true };
     return {
       id,
       kind: "configured",

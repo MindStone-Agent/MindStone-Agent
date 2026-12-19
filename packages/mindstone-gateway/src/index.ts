@@ -385,6 +385,7 @@ import {
   displayEmbeddingUrl,
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
+  agentFolder,
   buildIdentityFormationPrompt,
   formingIdentityName,
   isPendingMindStoneIdentity,
@@ -3223,6 +3224,17 @@ function identityFormationMarker(agentId: string): string {
 }
 
 /**
+ * The agent's formation record by its exact name (#674, agentFolder): encodeURIComponent keeps ASCII letter case, so
+ * on a disk that ignores case `Helper.json` answers for `helper.json`. "ok": this agent's own record is there;
+ * "missing": none; "twin": an entry stored under another spelling (or one that can't be listed), another agent's.
+ */
+function identityFormationMarkerState(agentId: string): "ok" | "missing" | "twin" {
+  const marker = identityFormationMarker(agentId);
+  const found = agentFolder(dirname(marker), basename(marker));
+  return found.ok ? "ok" : found.reason === "missing" ? "missing" : "twin";
+}
+
+/**
  * The identity-formation prompt for this turn (#102), when: setup has
  * finished (onboarding.identity is set), the agent is a configured one, its
  * IDENTITY.md is still the pending scaffold (or the initializer placeholder,
@@ -3232,7 +3244,8 @@ function identityFormationMarker(agentId: string): string {
 function pendingIdentityFormation(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string, sessionKey: string, paths: AgentPaths): MindStoneIdentityFormationPrompt | undefined {
   if (!config?.onboarding?.identity) return undefined;
   if (!config.agents || !Object.hasOwn(config.agents, agentId)) return undefined;
-  if (existsSync(identityFormationMarker(agentId))) return undefined;
+  // Formation runs only with no record of it in any spelling: another agent's record (a twin) leaves this one unformed.
+  if (identityFormationMarkerState(agentId) !== "missing") return undefined;
   // An agent that already has a real identity isn't sent back to formation
   // (an install onboarded before this gateway recorded the marker).
   // Read the file where the scaffold writer puts it (the default path when
@@ -3240,11 +3253,21 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
   // files configured.
   // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
   if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
-  const identityPath = config.agents[agentId]?.identityPath ?? `agents/${agentId}/IDENTITY.md`;
-  const resolvedIdentity = isAbsolute(identityPath) ? identityPath : resolvePath(dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json")), identityPath);
+  const configFolder = dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json"));
+  const ownPath = config.agents[agentId]?.identityPath;
+  let resolvedIdentity: string | undefined;
+  if (ownPath) resolvedIdentity = isAbsolute(ownPath) ? ownPath : resolvePath(configFolder, ownPath);
+  else {
+    // The default file is in the agent's own folder, found by its exact name (#674, agentFolder): on a disk that folds
+    // names, `agents/<id>/` can open another agent's folder (one stored as "assistant" answers for "aſsistant"), whose
+    // pending identity this agent must never read. Such a twin forms nothing; a folder not there yet reads as pending.
+    const found = agentFolder(resolvePath(configFolder, "agents"), agentId);
+    if (!found.ok && found.reason !== "missing") return undefined;
+    if (found.ok) resolvedIdentity = join(found.path, "IDENTITY.md");
+  }
   let identity: string | undefined;
   try {
-    identity = readFileSync(resolvedIdentity, "utf-8");
+    if (resolvedIdentity) identity = readFileSync(resolvedIdentity, "utf-8");
   } catch {
     // Missing or unreadable: treated as pending.
   }
@@ -3270,8 +3293,9 @@ function claimIdentityFormation(agentId: string, sessionKey: string): boolean {
   }
 }
 
-/** A formation turn that didn't complete gives the claim back, so the next conversation starts it. */
+/** A formation turn that didn't complete gives the claim back, so the next conversation starts it. Only its own record. */
 function releaseIdentityFormation(agentId: string): void {
+  if (identityFormationMarkerState(agentId) !== "ok") return;
   try {
     unlinkSync(identityFormationMarker(agentId));
   } catch {
@@ -10210,10 +10234,12 @@ function adminUserFile(
   let root: string;
   let parent: string;
   try {
-    root = realpathSync(join(dirname(configPath), "agents"));
-    parent = realpathSync(dirname(target));
+    // The disk's own real paths (realpathSync.native, #674): each name as it is stored, so the by-name check below
+    // also refuses a folder spelled in another letter case or form, which a disk that folds names would open.
+    root = realpathSync.native(join(dirname(configPath), "agents"));
+    parent = realpathSync.native(dirname(target));
     // The agents folder itself is a real folder next to the config, not a link to one elsewhere.
-    if (root !== join(realpathSync(dirname(configPath)), "agents")) return outside;
+    if (root !== join(realpathSync.native(dirname(configPath)), "agents")) return outside;
   } catch {
     return { ok: false, status: 409, error: "USER.md's folder doesn't exist yet; finish guided setup first" };
   }
