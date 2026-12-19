@@ -27,9 +27,14 @@
 #   W14 the doctor names agents left out of a set routing.nonOwnerAgents
 #   W15 the admin gate on the write routes; every code seen is in docs/gateway/API_REFERENCE.md
 #   W16 agent ids that differ only in letter case: no write adds one; the doctor names a pair; neither is renamed or
-#       removed, so agents/default and agents/victim stay as they are
+#       removed (the view says why), so agents/default and agents/victim stay as they are
+#   W16b only on a disk that ignores case (NOT APPLICABLE elsewhere): another agent's path spelled in another case
+#       keeps a folder in place; folded twins ("aſsistant", "ﬁle", "ß") never move, read or take another agent's folder:
+#       a twin's chat sees no other agent's pending identity; a rename never writes through a folder spelled another way
+#   W16c Unicode forms (NFD and NFC): an agent whose folder is stored in the other form is never moved by a removal
 #   P1-P9 talking to other agents, as plan section 7.5 lists them; P10 and P11 a list emptied by pair changes; P12 the
 #       runtime: an agent whose mayAsk is [] asks no one, and one with none set follows the install
+# The disk is the oracle: W16b and W16c build the twins on the disk this run's TMPDIR is on.
 # Binds the gateway on port base+137 and the stubs on base+138, base+139 and base+145. Failures print "FAIL <id>: ...".
 # AG2_CONTINUE=1 records every failing check and goes on (the mutation check reads which ones failed). Synthetic keys only.
 set -euo pipefail
@@ -339,6 +344,23 @@ grant
 ungrant
 cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w3.json" || fail W3 "a refused change was written"
 [[ "$(call PATCH /admin/config/agents '{"newbie":{"id":"newbie","defaultModel":"alpha/stub-model"}}')" == 200 ]] || fail W3 "the control (a new agent newbie) was refused"
+# New ids are lowercase ASCII on every write path (new keys only): a capital letter or a letter outside ASCII is refused
+# on both raw routes, with or without the permission; an id already in the config still saves, and may be the default.
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w3b.json"
+for change in '{"Fresh":{"id":"Fresh","defaultModel":"alpha/stub-model"}}' '{"fr\u00e9d":{"id":"fr\u00e9d","defaultModel":"alpha/stub-model"}}' '{"a\u017fsistant":{"id":"a\u017fsistant","defaultModel":"alpha/stub-model"}}'; do
+  status="$(call PATCH /admin/config/agents "${change}")"
+  [[ "${status}" == 422 ]] && js '/lowercase ASCII/.test(JSON.stringify(b))' || fail W3 "the raw route took the new id in ${change} (${status})"
+done
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"Fresh"}')" == 422 ]] && js '/lowercase ASCII/.test(JSON.stringify(b))' || fail W3 "routing.defaultAgentId took a new id with a capital letter"
+grant
+[[ "$(call PATCH /admin/config/agents '{"Fresh":{"id":"Fresh","defaultModel":"alpha/stub-model"}}')" == 422 ]] || fail W3 "a new id with a capital letter was taken with advanced settings"
+ungrant
+cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w3b.json" || fail W3 "a refused id was written"
+[[ "$(call PATCH /admin/config/agents '{"Team-Lead":{"description":"Leads the team."}}')" == 200 ]] || fail W3 "an id already in the config (Team-Lead) no longer saves"
+grant
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"Team-Lead"}')" == 200 ]] || fail W3 "an agent already in the config (Team-Lead) can't be made the default"
+ungrant
+edit 'c.routing.defaultAgentId = "default"'
 pass
 
 # --- W16a: case twins are never written, and neither of a pair is renamed or removed ---
@@ -353,6 +375,17 @@ grant
 [[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"DEFAULT"}')" == 422 ]] || fail W16 "routing.defaultAgentId took a case twin of default"
 ungrant
 cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w16.json" || fail W16 "a refused twin was written"
+# A lowercase ASCII id (which the id rule takes) that is a case twin of a key made by hand is refused for the twin.
+edit 'c.agents.Helper = { id: "Helper", defaultModel: "alpha/stub-model" }'
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w16b.json"
+status="$(call PATCH /admin/config/agents '{"helper":{"id":"helper","defaultModel":"alpha/stub-model"}}')"
+[[ "${status}" == 422 ]] && js '/differ only in letter case/.test(JSON.stringify(b))' || fail W16 "the raw route took helper, a case twin of Helper (${status})"
+grant
+status="$(call PATCH /admin/config/routing '{"defaultAgentId":"helper"}')"
+[[ "${status}" == 422 ]] && js '/differ only in letter case/.test(JSON.stringify(b))' || fail W16 "routing.defaultAgentId took helper, a case twin of Helper (${status})"
+ungrant
+cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w16b.json" || fail W16 "a refused lowercase twin was written"
+edit 'delete c.agents.Helper' 
 # A config that already has a pair (made by hand) loads and runs; the doctor names it; neither agent is renamed or removed.
 mkdir -p "${DATA}/agents/victim"
 printf '# Victim\n\nStays put.\n' >"${DATA}/agents/victim/IDENTITY.md"
@@ -361,12 +394,90 @@ cp "${DATA}/agents/default/USER.md" "${TEMP_RUNTIME}/w16-user.md"
 edit 'c.agents.Default = { id: "Default", identityPath: "agents/Default/IDENTITY.md", userPath: "agents/Default/USER.md", defaultModel: "alpha/stub-model" }; c.agents.victim = { id: "victim", identityPath: "agents/victim/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.VICTIM = { id: "VICTIM", identityPath: "agents/VICTIM/IDENTITY.md", defaultModel: "alpha/stub-model" }'
 agents W16
 [[ "$(call GET /admin/doctor)" == 200 ]] && node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const c=r.checks.find((x)=>x.id==="config.agentIds.caseTwins"); const text=c ? Object.values(c).join(" ") : ""; process.exit(c && c.severity === "warn" && /"default" and "Default"/.test(text) && /"victim" and "VICTIM"/.test(text) ? 0 : 1)' "${BODY}" || fail W16 "the doctor does not name both case-twin pairs"
+agents W16
+js '["Default", "VICTIM", "victim"].every((id) => v(id).removable.ok === false && v(id).removable.reason === "case_twin")' || fail W16 "an agent of a case-twin pair is not shown as not removable for case_twin"
 for id in Default VICTIM victim; do
   status="$(remove "${id}")"; expect "${status}" 409 case_twin W16 "removing ${id}, one of a case-twin pair"
   js "new RegExp('\"(Default|default|VICTIM|victim)\"').test(b.error)" || fail W16 "the case_twin refusal for ${id} does not name the other id"
   status="$(patch "${id}" '{"name":"Twin Renamed"}')"; expect "${status}" 409 case_twin W16 "renaming ${id}, one of a case-twin pair"
 done
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/w16-default.md" && cmp -s "${DATA}/agents/default/USER.md" "${TEMP_RUNTIME}/w16-user.md" && [[ "$(cat "${DATA}/agents/victim/IDENTITY.md")" == "$(printf '# Victim\n\nStays put.')" ]] || fail W16 "a refused twin write changed agents/default or agents/victim"
+pass
+
+# --- W16b: on a disk that ignores case, every lookup of an agent's folder is by its exact name (the disk is the oracle) ---
+# The probe is this run's own folder: on a case-sensitive disk none of this can happen, and W16b is NOT APPLICABLE.
+: >"${TEMP_RUNTIME}/case-probe"
+enc() { node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$1"; }
+# tree_of <folders in agents/>: each file's hash; a folder that has gone lists nothing (never a stop).
+tree_of() { (cd "${DATA}/agents" && find "$@" -type f -exec shasum {} + 2>/dev/null | sort) || true; }
+if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
+  # Another agent's identityPath spells this agent's folder in another case: real paths are the disk's own, so the
+  # folder is seen to hold that file, and the removal leaves it.
+  reset
+  printf '# Bob\n\nBob lives here.\n' >"${DATA}/agents/research_bot/BOB.md"
+  edit 'c.agents.bob = { id: "bob", identityPath: "agents/Research_Bot/BOB.md", defaultModel: "alpha/stub-model" }'
+  # A rename never writes through a folder its path spells another way (the folder's own name is the configured one).
+  cp "${DATA}/agents/research_bot/BOB.md" "${TEMP_RUNTIME}/bob-before.md"
+  status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W16b "renaming an agent whose path spells its folder in another case"
+  cmp -s "${DATA}/agents/research_bot/BOB.md" "${TEMP_RUNTIME}/bob-before.md" || fail W16b "a rename wrote through a folder spelled in another case"
+  status="$(remove research_bot)"; expect "${status}" 200 - W16b "removing research_bot while bob's path names its folder as Research_Bot"
+  js 'b.kept.identity === "left"' || fail W16b "a folder holding another agent's file (named in another case) is not reported left"
+  [[ -f "${DATA}/agents/research_bot/BOB.md" && -f "${DATA}/agents/research_bot/IDENTITY.md" ]] || fail W16b "removing research_bot moved bob's file (its path spells the folder Research_Bot)"
+  # Folded twins: each pair is two agents the config tells apart, whose folder names this disk folds into one. The
+  # real agent has its folder (and a pending identity); the twin has none of its own.
+  reset
+  mkdir -p "${DATA}/agents/assistant" "${DATA}/agents/file" "${DATA}/agents/ss" "${DATA}/agents/$(printf '\xc5\xbfcout')"
+  printf '# Secret Keeper\n\n<!-- mindstone-identity: forming -->\n\nYou are Secret Keeper.\n' >"${DATA}/agents/assistant/IDENTITY.md"
+  printf '# File Keeper\n\nKeeps files.\n' >"${DATA}/agents/file/IDENTITY.md"
+  printf '# Double S\n\nTwo letters.\n' >"${DATA}/agents/ss/IDENTITY.md"
+  edit 'for (const id of ["assistant", "aſsistant", "file", "ﬁle", "ss", "ß"]) c.agents[id] = { id, defaultModel: "alpha/stub-model" }'
+  tree_of assistant file ss >"${TEMP_RUNTIME}/twins-before.txt"
+  agents W16b
+  js 'v("aſsistant").identity === "missing" && v("assistant").identity === "pending"' || fail W16b "the view reads another agent's folder for a twin's identity: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
+  # A twin's first chat runs no formation, and never reads the other agent's pending identity. A signed Console chat
+  # names its agent as mindstone/<id> in ASCII only, so the twin that can reach a chat is the ASCII case twin "Assistant"
+  # (made by hand; the config's twin rule refuses only new ones): agents/Assistant/ opens agents/assistant/ here.
+  edit 'c.agents.Assistant = { id: "Assistant", defaultModel: "alpha/stub-model" }'
+  : >"${BODIES}"
+  chat mindstone/Assistant "hello"
+  [[ -s "${BODIES}" ]] || fail W16b "the control: the twin's chat never reached the model"
+  grep -qF 'Secret Keeper' "${BODIES}" && fail W16b "a twin's chat read another agent's pending identity (Assistant saw assistant's)"
+  edit 'delete c.agents.Assistant'
+  : >"${BODIES}"
+  chat mindstone/assistant "hello"
+  grep -qF 'Name (fixed, given by the owner): Secret Keeper' "${BODIES}" || fail W16b "the control: assistant's own chat does not form around its pending identity"
+  # Removing each twin moves nothing: the folder the disk opens under its id is another agent's.
+  for id in $'a\xc5\xbfsistant' $'\xef\xac\x81le' $'\xc3\x9f'; do
+    tag="$(etag "${id}")"
+    status="$(IFM="${tag}" call DELETE "/admin/agents/$(enc "${id}")")"; expect "${status}" 200 - W16b "removing the twin ${id}"
+    # The disk first: the other agents' files are where they were, and nothing went to agents/.removed.
+    tree_of assistant file ss >"${TEMP_RUNTIME}/twins-after.txt"
+    cmp -s "${TEMP_RUNTIME}/twins-before.txt" "${TEMP_RUNTIME}/twins-after.txt" && [[ -z "$(ls -A "${DATA}/agents/.removed" 2>/dev/null)" ]] || fail W16b "removing the twin ${id} moved another agent's files: $(diff "${TEMP_RUNTIME}/twins-before.txt" "${TEMP_RUNTIME}/twins-after.txt" | head -2 | tr '\n' ' ')"
+    js 'b.kept.identity === "left" && typeof b.note === "string"' || fail W16b "removing the twin ${id} is not reported left"
+  done
+  # A new agent's id is taken by a folder the disk opens under it (stored as "ſcout"), found before anything is made.
+  status="$(call POST /admin/agents '{"name":"Scout","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"}}')"; expect "${status}" 409 id_taken W16b "a name whose id a folded folder (ſcout) takes"
+  js '/a folder in agents\/ already has/.test(b.error)' || fail W16b "the folded folder was found only when the new folder was made"
+  [[ -z "$(ls -A "${DATA}/agents/$(printf '\xc5\xbfcout')")" ]] || fail W16b "the refused create wrote into the folded folder"
+  pass
+else
+  echo "NOT APPLICABLE: W16b (this disk is case-sensitive)"
+fi
+
+# --- W16c: Unicode forms: a folder stored in the other form is another agent's, on any disk ---
+reset
+NFD="$(printf 'cafe\xcc\x81')"
+mkdir -p "${DATA}/agents/${NFD}"
+printf '# Cafe Owner\n\nRuns the cafe.\n' >"${DATA}/agents/${NFD}/IDENTITY.md"
+edit 'for (const id of ["café", "café"]) c.agents[id] = { id, defaultModel: "alpha/stub-model" }'
+tree_of "${NFD}" >"${TEMP_RUNTIME}/nfd-before.txt"
+tag="$(etag $'caf\xc3\xa9')"
+status="$(IFM="${tag}" call DELETE "/admin/agents/$(enc $'caf\xc3\xa9')")"; expect "${status}" 200 - W16c "removing the composed (NFC) twin"
+cp "${BODY}" "${TEMP_RUNTIME}/w16c.json"
+tree_of "${NFD}" >"${TEMP_RUNTIME}/nfd-after.txt"
+[[ -s "${TEMP_RUNTIME}/nfd-after.txt" ]] && cmp -s "${TEMP_RUNTIME}/nfd-before.txt" "${TEMP_RUNTIME}/nfd-after.txt" || fail W16c "removing the NFC twin moved the NFD agent's folder"
+cp "${TEMP_RUNTIME}/w16c.json" "${BODY}"
+js 'b.kept.identity !== "moved"' || fail W16c "removing the NFC twin reports the NFD agent's folder moved"
 pass
 
 # --- W4: the other fields ---
@@ -385,7 +496,7 @@ status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-
 status="$(patch research_bot '{"userPath":"agents/default/USER.md"}')"; expect "${status}" 422 host_only W4 "userPath in a PATCH"
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"$(printf 'z%.0s' $(seq 1 4001))\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter identity of 4,001 characters"
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"other\"}}")"; expect "${status}" 422 identity_invalid W4 "an identity mode that isn't one"
-for text in 'bell\u0007here' 'zero\u200bwidth' 'line\u2028sep'; do
+for text in 'bell\u0007here' 'zero\u200bwidth' 'line\u2028sep' 'filler\u3164here' 'braille\u2800blank' 'cgj\u034fhere' 'hangul\u115fchoseong' 'marks a\u0301\u0301\u0301\u0301\u0301'; do
   status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"${text}\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter text with ${text}"
 done
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\"}")"; expect "${status}" 422 identity_invalid W4 "no identity"
@@ -395,6 +506,21 @@ status="$(patch research_bot '{"talks":"yes"}')"; expect "${status}" 422 field_i
 cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w4.json" || fail W4 "a refused change was written"
 [[ ! -e "${DATA}/agents/fielder" ]] || fail W4 "a refused create made a folder"
 status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"line one\n\tline two $(printf 'z%.0s' $(seq 1 3980))\"}}")"; expect "${status}" 201 - W4 "the control: a starter identity of 4,000 characters with a line break and a tab"
+# Windows line breaks are taken and stored as plain ones; four combining marks in a row are kept.
+status="$(call POST /admin/agents '{"name":"Crlf","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"line one\r\nline two a\u0301\u0301\u0301\u0301"}}')"; expect "${status}" 201 - W4 "a starter text with CRLF line breaks"
+[[ -f "${DATA}/agents/crlf/IDENTITY.md" ]] && ! grep -q $'\r' "${DATA}/agents/crlf/IDENTITY.md" && grep -qxF 'line one' "${DATA}/agents/crlf/IDENTITY.md" || fail W4 "a CRLF starter text was not stored with plain line breaks"
+# A new agent whose identity file can't be written (its folder is made unwritable by the umask) leaves no folder.
+node --input-type=module -e '
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeAgentIdentityScaffold } from "./packages/mindstone-core/dist/index.js";
+const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "n2");
+mkdirSync(join(root, "agents"), { recursive: true });
+writeFileSync(join(root, "config.json"), "{}\n");
+process.umask(0o277);
+let threw = false;
+try { writeAgentIdentityScaffold({ configPath: join(root, "config.json"), agentId: "unwritable", name: "Unwritable", purpose: "", identity: { mode: "formation" } }); } catch { threw = true; }
+process.exit(threw && !existsSync(join(root, "agents", "unwritable")) ? 0 : 1);' || fail W4 "a new agent whose identity file could not be written left its folder (or the write did not fail)"
 pass
 
 # --- W5: models ---
@@ -522,6 +648,32 @@ status="$(IFM="${TAG}" call PATCH /admin/agents/research_bot '{"name":"Undone","
 chmod u+w "${DATA}"
 [[ "${status}" != 200 ]] || fail W8 "the control: a save into a read-only config folder succeeded"
 cmp -s "${DATA}/agents/research_bot/IDENTITY.md" "${TEMP_RUNTIME}/rb-before-undo.md" || fail W8 "a rename whose config save failed left the new title"
+# When the file then can't be put back either, the request fails with the save's own error, the undo's failure noted.
+node --input-type=module -e '
+import { chmodSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildAgentViews } from "./packages/mindstone-gateway/dist/agents-api.js";
+import { handleAdminAgentsWrite } from "./packages/mindstone-gateway/dist/agents-write.js";
+const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "n4");
+const folder = join(root, "agents", "rb");
+mkdirSync(folder, { recursive: true });
+writeFileSync(join(folder, "IDENTITY.md"), "# Old Name\n\nKept.\n");
+const configPath = join(root, "config.json");
+const config = { agents: { default: { id: "default" }, rb: { id: "rb", identityPath: "agents/rb/IDENTITY.md" } } };
+writeFileSync(configPath, JSON.stringify(config));
+const deps = {
+  sendJson: () => {}, modelListing: async () => ({ providers: [], models: [] }), running: () => false, configUnreadableText: "x",
+  readBody: async () => ({ name: "New Name", purpose: "Changed too." }), writeLock: async (work) => work(),
+  readConfig: () => ({ config: JSON.parse(readFileSync(configPath, "utf8")) }),
+  writeConfig: () => { chmodSync(folder, 0o555); throw new Error("the save failed"); },
+  advancedSettings: () => false, audit: () => {}, personaProblem: () => () => undefined, formationMarkerPath: (id) => join(root, id + ".json"),
+};
+const context = { config, configError: false, configPath, paths: { dataDir: root, piAgentDir: join(root, "pi") } };
+const etag = (await buildAgentViews(context, deps)).views.find((v) => v.id === "rb").etag;
+let message = "";
+try { await handleAdminAgentsWrite({ method: "PATCH", headers: { "if-match": etag } }, {}, new URL("http://x/admin/agents/rb"), context, deps); } catch (error) { message = String(error?.message ?? error); }
+chmodSync(folder, 0o755);
+process.exit(/^the save failed \(note: the identity file.s new title couldn.t be put back/.test(message) ? 0 : 1);' || fail W8 "a rename whose save failed and whose file could not be put back did not fail with the save's own error, noted"
 pass
 
 # --- W9: identity at create, formation ---
@@ -692,6 +844,13 @@ status="$(IFM='"x"' call PATCH /admin/agents/nope '{"purpose":"x"}')"; expect "$
 status="$(IFM='"x"' call DELETE /admin/agents/ua-abc123def456)"; expect "${status}" 404 not_found W13 "DELETE on a User agent's id"
 status="$(IFM='"x"' call PATCH /admin/agents/options '{"purpose":"x"}')"; expect "${status}" 405 method_not_allowed W13 "PATCH on the options route"
 status="$(call PUT /admin/agents '{}')"; expect "${status}" 405 method_not_allowed W13 "PUT /admin/agents"
+# A setting edited by hand elsewhere in the config fails the config's own check: a create is refused with invalid, and
+# nothing is written (the config byte for byte, and no folder).
+edit 'c.usage = { enabled: true }'
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w13.json"
+status="$(call POST /admin/agents '{"name":"Checked","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"}}')"; expect "${status}" 422 invalid W13 "a create while a hand-edited setting fails the config's own check"
+cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w13.json" && [[ ! -e "${DATA}/agents/checked" ]] || fail W13 "a create refused as invalid wrote the config or made a folder"
+edit 'delete c.usage'
 status="$(patch research_bot '{}')"; expect "${status}" 422 nothing_to_change W13 "an empty change"
 status="$(patch research_bot '{"confirmOneWay":true}')"; expect "${status}" 422 nothing_to_change W13 "a confirm with nothing to change"
 # A list naming an agent removed by hand ("ghost") doesn't block a change that rewrites it: the stale id is dropped.
@@ -849,8 +1008,7 @@ process.exit(agents.length === 0 && /is not an agent you can delegate to/.test(t
 pass
 
 # --- W15b and the tally: every documented code was seen, and every code seen is in the API reference ---
-# `invalid` (the config's own check) is a guard no field of these routes reaches today, so it isn't in the tally.
-DOC_CODES="config_unreadable not_found method_not_allowed etag_required stale name_invalid name_taken id_taken reserved_id purpose_invalid model_not_allowed model_locked persona_unknown delegate_unknown one_way_confirm pair_needs_switch pair_set_by_install identity_host_set case_twin host_only running is_default answers_connectors advanced nothing_to_change identity_invalid field_invalid"
+DOC_CODES="invalid config_unreadable not_found method_not_allowed etag_required stale name_invalid name_taken id_taken reserved_id purpose_invalid model_not_allowed model_locked persona_unknown delegate_unknown one_way_confirm pair_needs_switch pair_set_by_install identity_host_set case_twin host_only running is_default answers_connectors advanced nothing_to_change identity_invalid field_invalid"
 missing=""
 for code in ${DOC_CODES}; do grep -q "^${code} " "${CODES}" || missing="${missing} ${code}"; done
 [[ -z "${missing}" ]] || fail W13 "codes never seen:${missing}"

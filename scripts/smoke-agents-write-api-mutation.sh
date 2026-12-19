@@ -30,19 +30,19 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 create writes no defaultModel|W1|packages/mindstone-gateway/src/agents-write.ts|      defaultModel: model,\n      ...(purpose ? { description: purpose } : {}),|      ...(purpose ? { description: purpose } : {}),
 identityPath sent through isAdvancedChange|W1|packages/mindstone-gateway/src/agents-write.ts|path === `agents.${id}.identityPath` {PIPE}{PIPE} path === `agents.${id}.userPath`|path === "none" {PIPE}{PIPE} path === `agents.${id}.userPath`
 a new agent gets no USER.md path|W1|packages/mindstone-gateway/src/agents-write.ts|      ...(userPath ? { userPath } : {}),\n|
-a starter identity is written raw|W1|packages/mindstone-core/src/identity/agent-identity-file.ts|    ? asData(params.identity.text).trim()|    ? params.identity.text.trim()
+a starter identity is written raw|W1|packages/mindstone-core/src/identity/agent-identity-file.ts|      ? asData(agentIdentityText(params.identity.text)).trim()|      ? agentIdentityText(params.identity.text).trim()
 a change writes the whole entry from the body|W1b|packages/mindstone-gateway/src/agents-write.ts|    const was = entry.description;|    for (const key of Object.keys(entry)) if (key !== "id" && key !== "identityPath") delete entry[key];\n    const was = entry.description;
 the name length is unchecked|W2|packages/mindstone-core/src/config/agent-name.ts|  if (length > AGENT_NAME_MAX_CHARS) return|  if (length > AGENT_NAME_MAX_CHARS * 10) return
 names are compared case-sensitively|W2|packages/mindstone-core/src/config/agent-name.ts|  return name.trim().normalize("NFKC").toLowerCase();|  return name.trim().normalize("NFKC");
 a ua- id is made from a name|W3|packages/mindstone-gateway/src/agents-write.ts|    if (hasUserAgentIdPrefix(slug)) refuse(|    if (hasUserAgentIdPrefix(slug) && Date.now() < 0) refuse(
-a folder in agents/ doesn't take an id|W3|packages/mindstone-gateway/src/agents-write.ts|    for (const name of readdirSync(agentsFolder(configPath))) taken.add(name.toLowerCase());|    for (const name of readdirSync(agentsFolder(configPath))) void name;
+a folder in agents/ doesn't take an id|W3|packages/mindstone-gateway/src/agents-write.ts|return found.ok {PIPE}{PIPE} found.reason !== "missing"; })() };|return Boolean(found) && Date.now() < 0; })() };
 ids are compared in one case|W3|packages/mindstone-gateway/src/agents-write.ts|  const taken = new Set(Object.keys(config.agents ?? {}).map((id) => id.toLowerCase()));|  const taken = new Set(Object.keys(config.agents ?? {}).map((id) => id));
 new is not a reserved id|W3|packages/mindstone-core/src/paths/agent.ts|["options", "new"]|["options"]
 the purpose is unchecked on a change|W4|packages/mindstone-gateway/src/agents-write.ts|    const purpose = checkPurpose(body.purpose);|    const purpose = String(body.purpose);
 the persona is unchecked|W4|packages/mindstone-gateway/src/agents-write.ts|  const problem = personaProblem(config)(value);|  const problem = value === value ? undefined : personaProblem(config)(value);
 a pair id that names no agent is taken|W4|packages/mindstone-gateway/src/agents-write.ts|    if (!listed.includes(other) {PIPE}{PIPE} sameAgent(config, other, id)) refuse(422, "delegate_unknown"|    if (Date.now() < 0) refuse(422, "delegate_unknown"
 identityPath is taken from the body|W4|packages/mindstone-gateway/src/agents-write.ts|  if (host) refuse(422, "host_only"|  if (host && Date.now() < 0) refuse(422, "host_only"
-a starter identity over 4000 characters is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if ([...text].length > AGENT_IDENTITY_TEXT_MAX_CHARS) return|  if ([...text].length > AGENT_IDENTITY_TEXT_MAX_CHARS * 2) return
+a starter identity over 4000 characters is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if ([...value].length > AGENT_IDENTITY_TEXT_MAX_CHARS) return|  if ([...value].length > AGENT_IDENTITY_TEXT_MAX_CHARS * 2) return
 create checks the list but not the provider|W5|packages/mindstone-gateway/src/agents-write.ts|listing.models.filter((model) => model.allowed && configured.has(model.provider))|listing.models.filter((model) => model.allowed)
 a model change skips the list|W5|packages/mindstone-gateway/src/agents-write.ts|    const model = checkModel(body.model, await offeredModels(current, context, deps));|    const model = String(body.model);
 the model changes without confirmModelChange|W5|packages/mindstone-gateway/src/agents-write.ts|    if (confirmModelChange !== true) refuse(409, "model_locked"|    if (Date.now() < 0) refuse(409, "model_locked"
@@ -58,7 +58,7 @@ a change ignores a stale etag|W7|packages/mindstone-gateway/src/agents-write.ts|
 the title writer rewrites the whole file|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  let after = withIdentityTitle(before, params.name);|  let after = "# " + params.name.trim() + String.fromCharCode(10);
 a renamed pending file gets no forming line|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (before.trim() && isPendingMindStoneIdentity(before) && !isPendingMindStoneIdentity(after)) {|  if (Date.now() < 0) {
 the forming line counts as a placeholder name|W8|packages/mindstone-core/src/identity/activation.ts|(isPendingMindStoneIdentity(markdown) && !hasIdentityFormingMarker(markdown));|isPendingMindStoneIdentity(markdown);
-the agents folder check takes no realpath|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|    realRoot = realpathSync(root);{AND}    parent = realpathSync(dirname(path));|    realRoot = root;{AND}    parent = dirname(path);
+the agents folder check takes no realpath|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|    realRoot = realpathSync.native(root);{AND}    parent = realpathSync.native(dirname(path));|    realRoot = root;{AND}    parent = dirname(path);
 an identity file that is a link is written|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (isLink(path)) return "outside_agents_folder";|  if (isLink(path) && Date.now() < 0) return "outside_agents_folder";
 the no-identity-file refusal gives the other sentence|W8|packages/mindstone-gateway/src/agents-write.ts|  if (reason === "no_identity_file") return|  if (reason === "no_identity_file") return IDENTITY_OUTSIDE_TEXT; if (Date.now() < 0) return
 a formation file has no forming line|W9|packages/mindstone-core/src/identity/agent-identity-file.ts|    : [IDENTITY_FORMING_MARKER, "", `You are|    : ["", "", `You are
@@ -104,7 +104,7 @@ an askable one-way pair has the mayAsk code|P6|packages/mindstone-gateway/src/ag
 askSelf requires advanced settings on the agents route|P7|packages/mindstone-gateway/src/agents-write.ts|      fields.push("askSelf");|      fields.push("askSelf");\n      checkAdvanced(["agents.delegation.askSelf"], deps);
 the view is read from mayAsk alone|P8|packages/mindstone-gateway/src/agents-api.ts|asks.get(from)?.has(canonicalAgentId(config, to)) === true;|asks.size >= 0 && Boolean(config?.agents?.[from]?.delegation?.mayAsk === undefined {PIPE}{PIPE} config?.agents?.[from]?.delegation?.mayAsk === "all" {PIPE}{PIPE} config?.agents?.[from]?.delegation?.mayAsk?.includes(to));
 a talk write also writes routing.delegation|P9|packages/mindstone-gateway/src/agents-write.ts|  addToList(config, a, b);\n  addToList(config, b, a);|  Object.assign(config.routing ?? {}, { delegation: Object.assign({}, config.routing?.delegation, { enabled: true }) });\n  addToList(config, a, b);\n  addToList(config, b, a);
-a starter text may hold control characters|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(|  if (Date.now() < 0 && /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(
+a starter text may hold control characters|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (AGENT_DESCRIPTION_REFUSED.test(|  if (Date.now() < 0 && AGENT_DESCRIPTION_REFUSED.test(
 a missing identity folder gets the host-set sentence|W8|packages/mindstone-gateway/src/agents-write.ts|  if (reason === "folder_missing") return|  if (Date.now() < 0) return
 talks off is ignored on create|W1c|packages/mindstone-gateway/src/agents-write.ts|  if (talks === false) touched = switchOff(next, id);|  if (talks === false && Date.now() < 0) touched = switchOff(next, id);
 askSelf is not written on create|W1c|packages/mindstone-gateway/src/agents-write.ts|  if (askSelf !== undefined) delegationOf(next, id).askSelf = askSelf;|  if (askSelf !== undefined && Date.now() < 0) delegationOf(next, id).askSelf = askSelf;
@@ -129,6 +129,20 @@ a 405 is not audited|W12|packages/mindstone-gateway/src/agents-api.ts|    deps.r
 the advanced refusal's errors carry no field|W6|packages/mindstone-gateway/src/agents-write.ts|advanced.map((path) => ({ field: "access", path,|advanced.map((path) => ({ path,
 the etag is compared with the config read before the lock|W7|packages/mindstone-gateway/src/agents-write.ts|  const before = await buildAgentViews(contextWith(context, current), deps);\n  const view = viewFor(before.views, id);\n  if (view.etag !== ifMatch) refuse(412, "stale", STALE_TEXT);\n\n  checkUnknownFields(body, PATCH_FIELDS);|  const before = await buildAgentViews(context, deps);\n  const view = viewFor(before.views, id);\n  if (view.etag !== ifMatch) refuse(412, "stale", STALE_TEXT);\n\n  checkUnknownFields(body, PATCH_FIELDS);
 the create pair check runs after the first write|W1c|packages/mindstone-gateway/src/agents-write.ts|  for (const other of off) if (!pairable(current, other)) refuse(409, "pair_needs_switch", `${other} doesn't take pairs (its askable is false), so a pair with it is its own setting; change it on ${other}, not here.`, "pairs");{AND}    refuse(409, "id_taken", `The folder agents/${id}/ can't be made for the new agent. Choose another name.`, "name");\n  }|{AND}    refuse(409, "id_taken", `The folder agents/${id}/ can't be made for the new agent. Choose another name.`, "name");\n  }\n  for (const other of off) if (!pairable(current, other)) refuse(409, "pair_needs_switch", `${other} doesn't take pairs (its askable is false), so a pair with it is its own setting; change it on ${other}, not here.`, "pairs");
+writes run without the lock|W7|packages/mindstone-gateway/src/index.ts|    writeLock: withAdminWriteLock,\n    readConfig: () => {|    writeLock: async (work) => work(),\n    readConfig: () => {
+the config's own check is skipped|W13|packages/mindstone-gateway/src/agents-write.ts|  if (issues.length > 0) refuse(422, "invalid"|  if (issues.length > 0 && Date.now() < 0) refuse(422, "invalid"
+a new id may hold capitals or letters outside ASCII|W3|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configAgentIdAsciiIssues(config, options.before));|  void configAgentIdAsciiIssues;
+the view says a case twin is removable|W16|packages/mindstone-gateway/src/agents-api.ts|        : agentIdCaseTwin(config, id) !== undefined|        : agentIdCaseTwin(config, id) !== undefined && Date.now() < 0
+a starter text may hold the letters that render as nothing|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (AGENT_DESCRIPTION_REFUSED.test(value.replace(|  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value.replace(
+a CRLF starter text is refused|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  const value = agentIdentityText(text);|  const value = text;
+a failed identity write leaves the new folder|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|    rmSync(folder, { recursive: true, force: true });|    void folder;
+a failed undo replaces the save's error|W8|packages/mindstone-gateway/src/agents-write.ts|      try {\n        undoRename();\n      } catch (undoError) {|      try {\n        undoRename();\n      } finally {\n        void 0;\n      }\n      try {\n        void 0;\n      } catch (undoError) {
+real paths keep the caller's spelling|W16b|packages/mindstone-gateway/src/agents-write.ts|    return realpathSync.native(path);{AND}      return join(realpathSync.native(dirname(path)),|    return realpathSync(path);{AND}      return join(realpathSync(dirname(path)),
+a removal bypasses the folder lookup|W16b|packages/mindstone-gateway/src/agents-write.ts|  const found = agentFolder(root, id);\n  const folder = found.ok ? found.path : join(root, id);|  const found = Object.assign(agentFolder(root, id), { ok: (() => { try { lstatSync(join(root, id)); return true; } catch { return false; } })() });\n  const folder = join(root, id);
+a removal bypasses the folder lookup (Unicode forms)|W16c|packages/mindstone-gateway/src/agents-write.ts|  const found = agentFolder(root, id);\n  const folder = found.ok ? found.path : join(root, id);|  const found = Object.assign(agentFolder(root, id), { ok: (() => { try { lstatSync(join(root, id)); return true; } catch { return false; } })() });\n  const folder = join(root, id);
+the formation read bypasses the folder lookup|W16b|packages/mindstone-gateway/src/index.ts|    const found = agentFolder(resolvePath(configFolder, "agents"), agentId);|    const found = Object.assign(agentFolder(resolvePath(configFolder, "agents"), agentId), { ok: true, path: join(resolvePath(configFolder, "agents"), agentId) });
+the view's identity bypasses the folder lookup|W16b|packages/mindstone-gateway/src/agents-api.ts|    const found = agentFolder(resolvePathRelativeToConfig("agents", configPath), id);|    const found = Object.assign(agentFolder(resolvePathRelativeToConfig("agents", configPath), id), { ok: true, path: join(resolvePathRelativeToConfig("agents", configPath), id) });
+a rename writes through a folder spelled another way|W16b|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (found && !found.ok && found.reason !== "missing") return "outside_agents_folder";{AND}  if (basename(parent) !== basename(dirname(path))) return "outside_agents_folder";|  void found;{AND}  void basename;
 EOT
 
 # One helper for the table (scripts written to the work folder, never run from stdin):
@@ -250,18 +264,26 @@ killed=0
 total=0
 survived=()
 broken=()
-# The W16b mutants (another agent's folder spelled in another letter case) can only show on a disk that ignores case.
-# The probe is this run's own folder, on the smoke's TMPDIR: on a case-sensitive disk they are NOT APPLICABLE, left out
-# of the count, and never counted as killed.
+# The W16b mutants (another agent's folder spelled in another letter case, or a name the disk folds) can only show on a
+# disk that ignores case (CASE_ONLY); the W16c mutants (a folder stored in another Unicode form) only on one that ignores
+# the form (APFS does; ext4 doesn't). The probes are this run's own folder, on the smoke's TMPDIR: where a mutant can't
+# show, it is NOT APPLICABLE, left out of the count, and never counted as killed.
 : >"${WORK}/case-probe"
 case_insensitive=""
 [[ -e "${WORK}/CASE-PROBE" ]] && case_insensitive=1
+: >"${WORK}/$(printf 'cafe\xcc\x81')"
+form_insensitive=""
+[[ -e "${WORK}/$(printf 'caf\xc3\xa9')" ]] && form_insensitive=1
 while IFS= read -r row; do
   [[ -n "${row}" ]] || continue
   name="$(node -e 'console.log(JSON.parse(process.argv[1]).name)' "${row}")"
   expect="$(node -e 'console.log(JSON.parse(process.argv[1]).expect)' "${row}")"
   if ! anchors_only && [[ "${expect}" == "W16b" && -z "${case_insensitive}" ]]; then
     echo "NOT APPLICABLE: ${name} on a case-sensitive filesystem"
+    continue
+  fi
+  if ! anchors_only && [[ "${expect}" == "W16c" && -z "${form_insensitive}" ]]; then
+    echo "NOT APPLICABLE: ${name} on a filesystem that keeps Unicode forms apart"
     continue
   fi
   total=$((total + 1))
