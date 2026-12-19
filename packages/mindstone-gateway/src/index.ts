@@ -7369,7 +7369,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
             addedBy: existing?.addedBy ?? userId,
             tools: sameAddress ? existing!.tools : [],
           };
-          // Its token is bound to this address (the stored secret ownership rule), before the server is written.
+          // Its token is bound to this address (the stored secret ownership rule), before the server is written. The
+          // name is checked again here, inside the lock: it was read under its exact name before the lock was taken,
+          // and the folder may have changed since.
+          if (typeof body.secret === "string" && storedSecretNameState(paths.dataDir, body.secret) !== "exact") throw new McpRegistryError(`no stored secret named ${body.secret}`, "no_secret", 400);
           const bindRefusal = typeof body.secret === "string" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;
           if (bindRefusal) throw new McpRegistryError(bindRefusal, "secret_address", 422);
           writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
@@ -8542,7 +8545,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const deleteNameState = storedSecretNameState(paths.dataDir, name);
       if (deleteNameState === "folded" || deleteNameState === "unlisted") {
         const folded = deleteNameState === "folded";
-        refuse(409, { error: folded ? `no stored secret is named exactly ${name}; another one's name differs from it only in case or in letters the gateway host's filesystem treats as the same, and it is left as it is` : "the stored secrets folder can't be listed, so this name can't be confirmed; make the folder listable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
+        refuse(409, { error: folded ? `no stored secret is named exactly ${name}; another one's name differs from it only in case or in letters the gateway host's filesystem treats as the same, and it is left as it is` : "the stored secrets folder can't be listed or searched, so this name can't be confirmed; make the folder listable and searchable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
         return;
       }
       let entry: ReturnType<typeof lstatSync>;
@@ -8623,7 +8626,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const writeNameState = storedSecretNameState(paths.dataDir, name);
       if (writeNameState === "folded" || writeNameState === "unlisted") {
         const folded = writeNameState === "folded";
-        refuse(409, { error: folded ? `another stored secret's name differs from ${name} only in case or in letters the gateway host's filesystem treats as the same; remove or rename that one on the gateway host, then store this one` : "the stored secrets folder can't be listed, so this name can't be confirmed; make the folder listable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
+        refuse(409, { error: folded ? `another stored secret's name differs from ${name} only in case or in letters the gateway host's filesystem treats as the same; remove or rename that one on the gateway host, then store this one` : "the stored secrets folder can't be listed or searched, so this name can't be confirmed; make the folder listable and searchable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
         return;
       }
       // Replacing a secret, or writing one a connector is configured to read

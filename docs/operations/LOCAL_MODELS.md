@@ -155,8 +155,9 @@ gateway read before stays matched by the outbound guard for the life of the proc
 file is called since (renamed, re-linked or removed), with where it could go when it was last read. A deleted
 secret's value stays limited to the address it was last bound to until the gateway restarts: restart the gateway
 after deleting a secret. A
-secrets folder that can't be listed works the same way: the values read before (and each secret the owner records
-name, where the folder can still be searched) stay matched, and nothing else is held back. The doctor fails each
+secrets folder that can't be listed: the values read before stay matched under their names. A value read through a
+recorded name, when this process never listed it, is matched under no owner, so it isn't sent, by its owner either,
+until the folder can be listed again (`secrets.folder`). The doctor fails each
 by name: `secrets.unreadable.<name>` for a secret (with its owner) and `secrets.folder` for the folder. A stored
 secret the gateway can't read isn't recognized in another owner's settings until it can be read. While the owner
 records file can't be read, a request that carries a stored value is refused (where it may go isn't known) and a
@@ -357,7 +358,7 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   checked the same way (`mcp.secretOwner.<server>`, `tools.webSearch.secretOwner`), and so is each connector
   setting it refuses (`connector.secretOwner.<id>.<setting>`). A secret the upgrade step bound, or gave to a
   connector, is a warning (`secrets.boundAtUpgrade.<name>`, `secrets.adoptedAtUpgrade.<name>`), and so is a stored
-  secret whose name differs from its owner's only in case, or in letters this filesystem folds (`secrets.caseVariant.<name>`): it isn't used, and nothing is stored or removed under the owner's name while it is there (`409`, `reason: "name_folded"`). The `secrets.ownership` line fails when the
+  secret whose name differs from its owner's only in case, or in letters this filesystem folds (`secrets.caseVariant.<name>`): it isn't used; where this filesystem folds the two names, nothing is stored or removed under the owner's name while it is there (`409`, `reason: "name_folded"`). While the stored secrets folder can't be listed or searched, nothing is stored or removed under any name (`409`, `reason: "folder_unlisted"`). The `secrets.ownership` line fails when the
   doctor couldn't check (a stored secret, `models.json`, `auth.json` or the owner records it can't read, a secrets
   folder it can't list, or records of the wrong shape) and never reports that as clean; each stored secret it
   can't read is also its own failed line (`secrets.unreadable.<name>`), and so is a folder it can't list

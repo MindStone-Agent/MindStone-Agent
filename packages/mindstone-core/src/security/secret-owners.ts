@@ -783,6 +783,9 @@ function addValues(names: Map<string, string[]>, name: string, values: readonly 
   for (const value of values) names.set(value, [...(names.get(value) ?? []), name]);
 }
 
+/** The label a value read through a recorded name, while the secrets folder can't be listed, is matched under. */
+const UNCONFIRMED_NAME_SUFFIX = " (name not confirmed)";
+
 /**
  * The stored secrets' values (trimmed) mapped to their names, kept in this process only. Regular files only
  * (a link is not followed); `skip` leaves out files by path (the gateway's own credential files, refused
@@ -811,7 +814,7 @@ export function storedSecretValueIndex(dataDir: string, skip: readonly string[] 
       if (name.includes("/") || name.startsWith(".") || valuesRead.has(path)) continue;
       // Never listed: the disk may open another stored secret's file under this key's spelling, so what is read here
       // is matched under a label no owner has (no record carries it and secretOwnerFromName parses none).
-      valuesRead.set(path, { dir, name: `${name} (name not confirmed)`, values: [] });
+      valuesRead.set(path, { dir, name: `${name}${UNCONFIRMED_NAME_SUFFIX}`, values: [] });
     }
     for (const [path, entry] of [...valuesRead]) {
       if (entry.dir !== dir || skipped.has(resolve(path))) continue;
@@ -929,7 +932,8 @@ export function unreadableSecretsOwnedBy(dataDir: string, index: ValueIndex, use
  * A stored secret a value is a copy of, which its user doesn't own (or owns, but bound to another address, or to none
  * yet: `boundTo`): the secret's name and owner, never the value.
  */
-export type CrossOwnerCopy = { name: string; owner?: SecretOwner; addressMismatch?: { boundTo?: string; sentTo: string } };
+/** `unconfirmedIn`: the secrets folder, when the copy's name is a label for a name it couldn't list (UNCONFIRMED_NAME_SUFFIX). */
+export type CrossOwnerCopy = { name: string; owner?: SecretOwner; addressMismatch?: { boundTo?: string; sentTo: string }; unconfirmedIn?: string };
 
 /**
  * The stored secret `value` is a copy of (the whole value, or a word of it of 8 or more characters), which `user`
@@ -972,7 +976,7 @@ export function crossOwnerSecretCopy(
     return { name: owned[0]!, owner: user, addressMismatch: { ...(boundTo ? { boundTo } : {}), sentTo: targets.find((target) => target !== boundTo) ?? targets[0]! } };
   }
   const owner = storedSecretOwner(dataDir, sorted[0]!, owners);
-  return { name: sorted[0]!, ...(owner ? { owner } : {}) };
+  return { name: sorted[0]!, ...(owner ? { owner } : {}), ...(sorted[0]!.endsWith(UNCONFIRMED_NAME_SUFFIX) ? { unconfirmedIn: join(dataDir, "secrets") } : {}) };
 }
 
 /** The refusal for a value that is another owner's stored secret: the field, the secret's name and owner, the rule and the fix. Never the value. */
@@ -983,6 +987,11 @@ export function crossOwnerCopyMessage(description: string, user: SecretOwner, co
   if (copy.addressMismatch) {
     const where = copy.addressMismatch.boundTo ? `was entered for ${shownInMessage(copy.addressMismatch.boundTo)}` : "isn't bound to an address yet";
     return `${field} holds the stored secret ${name}, which ${where}, so it isn't sent to ${shownInMessage(copy.addressMismatch.sentTo)}: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
+  }
+  // A value read through a recorded name the folder never listed: whose it is can't be confirmed, its owner's included.
+  if (copy.name.endsWith(UNCONFIRMED_NAME_SUFFIX)) {
+    const recorded = shownInMessage(copy.name.slice(0, -UNCONFIRMED_NAME_SUFFIX.length), 64);
+    return `${field} isn't used: the stored secrets folder can't be listed, so ${recorded} can't be confirmed as its own. Fix: make ${shownInMessage(copy.unconfirmedIn ?? "the stored secrets folder")} listable by the gateway, then restart the gateway`;
   }
   const whose = copy.owner ? `belongs to ${describeSecretOwner(copy.owner)}` : "has no owner";
   return `${field} holds a copy of the stored secret ${name}, which ${whose}, so it isn't used: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;

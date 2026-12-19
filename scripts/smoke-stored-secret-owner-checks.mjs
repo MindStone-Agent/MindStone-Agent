@@ -10,7 +10,9 @@
 //   - the fix texts pass the gateway's masking unchanged (so every refusal shows them whole);
 //   - names the filesystem folds (twins: ASCII case, long s, the fi ligature, sharp s, the Kelvin sign): the name's
 //     state as the disk answers it, the doctor's line, the upgrade step and a connector binding or reading only an
-//     exact name, and a value read with the folder unlistable matched under a label no owner has.
+//     exact name, a value read with the folder unlistable matched under a label no owner has, and a folder listable
+//     but not searchable answering "unlisted" for a name it doesn't list;
+//   - a provider's own key read with the folder unlistable is refused as a name that can't be confirmed.
 // Each check prints FAIL[name]: why on failure; the last line is CHECKS_DONE count=N.
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -252,11 +254,51 @@ check("names bounded", core.shownInMessage("n".repeat(1400)).length === 123 && c
       chmodSync(dir, 0o700);
     }
     check("twin unlisted label", labelled.length === 1 && labelled[0] !== "twin-label.secret" && core.secretOwnerFromName(labelled[0]) === undefined && !core.readSecretRecords(dataDir).records.has(labelled[0]), `a value read through a recorded name with the folder unlistable is matched as ${JSON.stringify(labelled)}`);
+    // A folder that can be listed but not searched (0400): a name it lists is exact, and one it doesn't list can't be
+    // looked up, so it is unlisted (never missing). On every disk.
+    chmodSync(dir, 0o400);
+    let unsearchable;
+    let listedThere;
+    try {
+      unsearchable = core.storedSecretNameState(dataDir, "unl-any.secret");
+      listedThere = core.storedSecretNameState(dataDir, "MCP-Twin.token");
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    check("twin state unsearchable folder", unsearchable === "unlisted" && listedThere === "exact", `with the folder listable but not searchable: unl-any.secret is ${unsearchable}, MCP-Twin.token is ${listedThere}`);
     console.log(`TWINS folding=${folded}/${twins.length}`);
   } finally {
     chmodSync(dir, 0o700);
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(agentDir, { recursive: true, force: true });
+  }
+}
+
+// A provider's own key, read through its recorded name in a process that never listed the folder (0300): it is matched
+// under a label no owner has, so it isn't used by its owner either, and the refusal says the folder can't be listed
+// (never that the key is another owner's). A data folder of its own, so nothing here was read before.
+{
+  const dataDir = mkdtempSync(join(tmpdir(), "secret-unconfirmed-"));
+  const dir = join(dataDir, "secrets");
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    mkdirSync(join(dataDir, "admin"), { mode: 0o700 });
+    writeFileSync(join(dir, "lm-own.secret"), "unconfirmed-unit-value-0005", { mode: 0o600 });
+    const user = { kind: "provider", id: "lmstudio" };
+    core.recordSecretOwner(dataDir, "lm-own.secret", user);
+    chmodSync(dir, 0o300);
+    let copy;
+    try {
+      copy = core.crossOwnerSecretCopy(dataDir, user, "unconfirmed-unit-value-0005");
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    const message = copy && !("error" in copy) ? core.crossOwnerCopyMessage("models.json providers.lmstudio.apiKey", user, copy) : `no copy: ${JSON.stringify(copy)}`;
+    const expected = `models.json providers.lmstudio.apiKey isn't used: the stored secrets folder can't be listed, so lm-own.secret can't be confirmed as its own. Fix: make ${dir} listable by the gateway, then restart the gateway`;
+    check("unconfirmed own key", message === expected, `the refusal of a provider's own key read with the folder unlistable is: ${message}`);
+  } finally {
+    chmodSync(dir, 0o700);
+    rmSync(dataDir, { recursive: true, force: true });
   }
 }
 

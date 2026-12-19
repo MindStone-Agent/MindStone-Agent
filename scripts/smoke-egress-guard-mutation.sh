@@ -63,6 +63,9 @@
 #   NE   inside a longer base64 text, the end edge keeps the last group's partly determined characters
 #   NS   inside a longer base64 text, the start edge takes floor, not ceil (a character mixed with the byte before)
 #   NV   inside a longer base64 text, the base64url form of the core is dropped
+#   Production order (no router, the request addressed to https://ollama.com, a MockAgent under the guard):
+#   OF   the address comparison is flipped (the key bound to https://ollama.com is refused there)
+#   OA   every stored value is let through (the key bound elsewhere reaches https://ollama.com)
 # MUTANT_ONLY="GD HE" runs just those (exact ids); SKIP_UNMUTATED=1 skips the unmutated run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -114,7 +117,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-egress-guard.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26 NA NQ RC RD RF NE NS NV"
+ALL_IDS="GD GF GW GU GO HE HF HW HT HA HD HP HX H2 HB HM WS WK MU MD MB NR NJ N6 NC NU PX FI FG FO FU FD FB FS FA FK AN AD AS AR NW MQ EU EH EJ EF EB FR Q6 Q26 NA NQ RC RD RF NE NS NV OF OA"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 # GU removes the guard's early load of Pi's undici. That load matters only on a Node whose own fetch leaves the v2
@@ -283,6 +286,11 @@ mutate "${GUARD}" 'whole.slice(Math.ceil(' 'whole.slice(Math.floor('
 run_mutant NS "^FAIL\[encoders: Gmail reply, the value mid-text \(alignment 1\)\]"
 mutate "${GUARD}" 'forms.add(core).add(core.replace(/\+/g, "-").replace(/\//g, "_"));' 'forms.add(core);'
 run_mutant NV "^FAIL\[encoders: Gmail reply, the value mid-text \(alignment 1\)\]"
+
+mutate "${GUARD}" '  if ("origin" in rule) return requestOrigin(url) === rule.origin;' '  if ("origin" in rule) return requestOrigin(url) !== rule.origin;'
+run_mutant OF "^FAIL\[production order: ollama-cloud.key to https://ollama.com, bound there, is allowed\]"
+mutate "${GUARD}" '    if (targetAllowed && proxyAllowed) continue;' '    if (targetAllowed || proxyAllowed || request.via !== "-") continue;'
+run_mutant OA "^FAIL\[production order: ollama-cloud.key to https://ollama.com, bound elsewhere, is refused\]"
 
 if anchors_only; then anchors_finish egress-guard "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }

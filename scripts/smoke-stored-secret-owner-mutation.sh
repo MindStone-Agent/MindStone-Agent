@@ -83,6 +83,13 @@
 #   Y4 a connector reads a stored secret whose name can't be confirmed (the folder can't be listed)
 #   Y5 the upgrade step binds a name no file is stored under exactly
 #   Y7 the web search setting binds a name no file is stored under exactly
+#   PU1 storing a secret refuses only a folded name, not one it can't confirm (the folder can't be listed or searched)
+#   PU2 removing a secret refuses only a folded name, not one it can't confirm
+#   PU3 a name a folder that can't be searched doesn't list is reported as one nothing is stored under
+#   N3 the doctor's candidate name drops the compatibility forms (NFKC), so a twin in those letters isn't named
+# Not mutated: an MCP server's save checks its secret's exact name again inside the admin lock, just before it binds
+# it. That check only matters when the folder changes between the read and the lock (a race), which no smoke can
+# arrange in order, so no mutant stands for it.
 # A mutant with a fourth argument must also not fail that check: for MO1 and MB4, nothing reaches the other address
 # or the proxy, which shows the outbound guard alone holds when the check before sending is gone. A fifth argument
 # lists more checks (one pattern a line) that must each fail too: Y2 and Y6 are killed only when the disk-state and
@@ -156,7 +163,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 Y2 Y6 Y3 Y4 Y5 Y7 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 Y2 Y6 Y3 Y4 Y5 Y7 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL PU1 PU2 PU3 N3"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -288,6 +295,19 @@ mutate "${CORE_OWNERS}" '    if (storedSecretNameState(options.dataDir, name) !=
 run_mutant Y5 "FAIL unit: FAIL\\[twin upgrade bind\\]"
 mutate "${GATEWAY_INDEX}" '(webSecretExact ? bindForRegistration(' '(webSecretExact || webSecret.length > 0 ? bindForRegistration('
 run_mutant Y7 "twin: the web search setting bound ws-gone.secret, which no file is stored under"
+# A name that can't be confirmed (the folder can't be listed or searched), on every disk.
+mutate "${GATEWAY_INDEX}" '      if (writeNameState === "folded" || writeNameState === "unlisted") {' '      if (writeNameState === "folded") {'
+run_mutant PU1 "twin: with the secrets folder unlistable, storing unl-new.secret was not refused with 409" source "" "twin: with the secrets folder unlistable, unl-new.secret was written
+twin: with the secrets folder unlistable, a record was written for unl-new.secret"
+mutate "${GATEWAY_INDEX}" '      if (deleteNameState === "folded" || deleteNameState === "unlisted") {' '      if (deleteNameState === "folded") {'
+run_mutant PU2 "twin: with the secrets folder unlistable, DELETE unl-held.secret was not refused with 409" source "" "twin: with the secrets folder unlistable, DELETE unl-held.secret removed its file"
+mutate "${CORE_OWNERS}" '    // Only "no such entry" is missing; any other answer can'"'"'t rule out a folded name.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unlisted";' '    // Only "no such entry" is missing; any other answer can'"'"'t rule out a folded name.
+    void error;
+    return "missing";'
+run_mutant PU3 "FAIL unit: FAIL\\[twin state unsearchable folder\\]"
+mutate "${CORE_OWNERS}" '    const like = name.normalize("NFKC").toLowerCase().replace(/ß/g, "ss");' '    const like = name.toLowerCase().replace(/ß/g, "ss");'
+run_mutant N3 "FAIL unit: FAIL\\[twin doctor web-[^]]+earch-brave\\]" source "" "" folding
 
 mutate "${GATEWAY_INDEX}" '        assertSecretRecordsWritable(paths.dataDir);
       } catch (error) {

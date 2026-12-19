@@ -421,6 +421,31 @@ fs.rmSync(`${process.env.SECRETS_DIR}/MCP-Evil.token`);
   await call("DELETE", "/admin/secrets/MCP-Twin.token");
   if (!folds) await call("DELETE", "/admin/secrets/mcp-twin.token");
   if (fs.readdirSync(process.env.SECRETS_DIR).some((name) => name.toLowerCase() === "mcp-twin.token")) fail("twin: a twin file was left behind");
+  // A name that can't be confirmed, on every disk: with the secrets folder searchable but not listable (0300), storing
+  // a new name and removing a held one are each refused with 409 (reason folder_unlisted), and nothing is written or
+  // removed. The audit is read right after the store, before anything else is audited.
+  const unlHeld = await call("POST", "/admin/secrets/unl-held.secret", { value: "sso-value-unl-held-0003" });
+  if (unlHeld.status !== 200) fail(`twin: unl-held.secret couldn't be stored: ${unlHeld.status} ${unlHeld.text.slice(0, 200)}`);
+  const unlNewPath = `${process.env.SECRETS_DIR}/unl-new.secret`;
+  const unlHeldPath = `${process.env.SECRETS_DIR}/unl-held.secret`;
+  let unlStored, unlStoredAudit, unlRemoved, unlRemovedAudit;
+  fs.chmodSync(process.env.SECRETS_DIR, 0o300);
+  try {
+    unlStored = await call("POST", "/admin/secrets/unl-new.secret", { value: "sso-value-unl-new-0004" });
+    unlStoredAudit = lastAudit();
+    unlRemoved = await call("DELETE", "/admin/secrets/unl-held.secret");
+    unlRemovedAudit = lastAudit();
+  } finally {
+    fs.chmodSync(process.env.SECRETS_DIR, 0o700);
+  }
+  if (unlStored.status !== 409 || unlStored.json?.ok !== false) fail(`twin: with the secrets folder unlistable, storing unl-new.secret was not refused with 409: ${unlStored.status} ${unlStored.text.slice(0, 200)}`);
+  if (unlStoredAudit.reason !== "folder_unlisted" || unlStoredAudit.secret !== "unl-new.secret") fail(`twin: the refused store of unl-new.secret isn't audited as folder_unlisted: ${JSON.stringify(unlStoredAudit).slice(0, 200)}`);
+  if (fs.existsSync(unlNewPath)) fail("twin: with the secrets folder unlistable, unl-new.secret was written");
+  if (core.readSecretRecords(process.env.MINDSTONE_AGENT_DATA_DIR).records.has("unl-new.secret")) fail("twin: with the secrets folder unlistable, a record was written for unl-new.secret");
+  if (unlRemoved.status !== 409 || unlRemovedAudit.reason !== "folder_unlisted") fail(`twin: with the secrets folder unlistable, DELETE unl-held.secret was not refused with 409 (folder_unlisted): ${unlRemoved.status} ${unlRemoved.text.slice(0, 200)}; audited ${JSON.stringify(unlRemovedAudit).slice(0, 200)}`);
+  if (!fs.existsSync(unlHeldPath) || fs.readFileSync(unlHeldPath, "utf8") !== "sso-value-unl-held-0003") fail("twin: with the secrets folder unlistable, DELETE unl-held.secret removed its file");
+  await call("DELETE", "/admin/secrets/unl-held.secret");
+  if (fs.existsSync(unlNewPath)) fs.rmSync(unlNewPath);
   // The web search setting binds only a name a file is stored under exactly: ws-gone.secret is recorded as the web
   // search tool's, but no file has that name, so naming it binds nothing (its use is refused at the read). Every disk.
   core.recordSecretOwner(process.env.MINDSTONE_AGENT_DATA_DIR, "ws-gone.secret", { kind: "web-search" });

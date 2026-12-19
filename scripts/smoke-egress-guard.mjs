@@ -752,6 +752,54 @@ check(logged.includes("provider-alpha.key") && logged.includes("outbound request
 for (const value of VALUES) check(!holds(logged, value), "log", "the log holds a stored value");
 ok(`refusals are recorded by owner and logged by name only (${warnings.length} log lines, no value)`);
 
+// 9. Production order: no fetch router, and the request addressed to https://ollama.com as the gateway sends it. The
+// Ollama Cloud key bound to https://ollama.com goes there; the same key bound to another address doesn't. Nothing
+// reaches the network: the global dispatcher under the guard is an undici MockAgent that records each request and
+// answers it in process (net connect disabled), set as Pi's undici sets one, so the guard wraps it as it wraps any
+// global dispatcher and checks the request before the MockAgent sees it. No socket is opened (counted at net.Socket's connect, which tls uses too).
+// After the store changes here the refusals recorded before are cleared, so this runs after 8.
+const OLLAMA = "egress-ollama-cloud-key-4415";
+const OLLAMA_ORIGIN = "https://ollama.com:443";
+const slotSymbols = [Symbol.for("undici.globalDispatcher.1"), Symbol.for("undici.globalDispatcher.2")];
+const slotsBefore = slotSymbols.map((symbol) => globalThis[symbol]);
+const mock = new undici.MockAgent();
+mock.disableNetConnect();
+const intercepted = [];
+mock.get("https://ollama.com").intercept({ path: "/api/show", method: "POST" }).reply((options) => {
+  intercepted.push({ path: options.path, headers: Object.fromEntries(Object.entries(options.headers ?? {}).map(([key, value]) => [key.toLowerCase(), String(value)])) });
+  return { statusCode: 200, data: '{"capabilities":["completion"]}' };
+}).persist();
+undici.setGlobalDispatcher(mock);
+let socketsOpened = 0;
+const realConnect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function connect(...args) {
+  socketsOpened += 1;
+  return realConnect.apply(this, args);
+};
+const toOllama = () => fetch("https://ollama.com/api/show", { method: "POST", headers: { authorization: `Bearer ${OLLAMA}`, "content-type": "application/json" }, body: '{"model":"gpt-oss:120b"}' })
+  .then(async (response) => ({ status: response.status, body: await response.text() }), (error) => ({ error: String(error?.cause?.message ?? error?.message) }));
+fs.writeFileSync(join(dataDir, "secrets", "ollama-cloud.key"), `${OLLAMA}\n`, { mode: 0o600 });
+records((owners) => { owners["ollama-cloud.key"] = { owner: "provider:ollama-cloud", storedAt: "2026-01-01T00:00:00.000Z", address: OLLAMA_ORIGIN, boundAt: "2026-01-01T00:00:00.000Z#00000003", boundBy: "registration" }; });
+const allowedAtOllama = await toOllama();
+// The dispatcher fetch used: a guarded wrapper of the MockAgent, so the MockAgent sits below the guard's check.
+const guardedMock = slotSymbols.map((symbol) => Boolean(globalThis[symbol]?.[Symbol.for("mindstone.egressGuarded")]));
+const keyIntercepted = intercepted.filter((request) => request.headers.authorization === `Bearer ${OLLAMA}`).length;
+check(allowedAtOllama.status === 200 && keyIntercepted === 1 && guardedMock.every(Boolean), "production order: ollama-cloud.key to https://ollama.com, bound there, is allowed", `the key bound to ${OLLAMA_ORIGIN}, sent there: ${JSON.stringify(allowedAtOllama).slice(0, 300)}; the MockAgent under the guard got ${keyIntercepted} keyed request(s); slots guarded (v1, v2) ${JSON.stringify(guardedMock)}`);
+intercepted.length = 0;
+const warningsAtOther = warnings.length;
+records((owners) => { owners["ollama-cloud.key"].address = "https://api.example.net:443"; owners["ollama-cloud.key"].boundAt = "2026-01-01T00:00:00.000Z#00000004"; });
+const refusedAtOllama = await toOllama();
+const refusalLogged = warnings.slice(warningsAtOther).some((line) => line.includes("outbound request refused (fetch)") && line.includes("ollama-cloud.key") && line.includes(OLLAMA_ORIGIN));
+check(String(refusedAtOllama.error ?? "").includes(RULE) && String(refusedAtOllama.error).includes("ollama-cloud.key") && intercepted.length === 0 && refusalLogged, "production order: ollama-cloud.key to https://ollama.com, bound elsewhere, is refused", `the key bound to https://api.example.net:443, sent to https://ollama.com: ${JSON.stringify(refusedAtOllama).slice(0, 300)}; the MockAgent under the guard got ${intercepted.length} request(s); the guard logged the refusal: ${refusalLogged}`);
+net.Socket.prototype.connect = realConnect;
+check(socketsOpened === 0, "production order: no socket", `${socketsOpened} socket(s) opened`);
+check(!holds(warnings.join("\n"), OLLAMA), "production order: log", "the log holds the Ollama Cloud key");
+slotSymbols.forEach((symbol, index) => { globalThis[symbol] = slotsBefore[index]; });
+await mock.close();
+fs.rmSync(join(dataDir, "secrets", "ollama-cloud.key"));
+records((owners) => { delete owners["ollama-cloud.key"]; });
+ok("production order (no router, sent to https://ollama.com): the Ollama Cloud key bound there is allowed, bound elsewhere is refused by the guard before the dispatcher under it, and no socket is opened");
+
 console.warn = realWarn;
 for (const server of servers) server.close();
 console.log(`EGRESS_DONE count=${checks} failures=${failures}`);
