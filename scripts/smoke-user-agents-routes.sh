@@ -534,7 +534,7 @@ start_gateway GR1
 cat >"${UNIT_DIR}/gateway.mjs" <<'JS'
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { connect } from "node:net";
 import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
@@ -1288,14 +1288,21 @@ await group("GR11", async () => {
 });
 
 await group("GR11b", async () => {
-  // A User agent whose name the agents folder holds only in another case (its folder renamed so, which every disk
-  // allows): the doctor names it; its store is refused, so a removal is the unknown id's 404 with nothing removed; a
+  // A User agent whose name the agents folder holds only in another case (its folder renamed so, through a temporary name:
+  // a rename that only changes the case does nothing on a Linux casefold disk): the doctor names it; its store is refused, so a removal is the unknown id's 404 with nothing removed; a
   // removal already marked never finishes while that entry is there and says it must be moved, never to send the
   // removal again; once the entry is back under the agent's name, the owner's retry finishes it.
   const twin = (await create("user-fourteen", { name: "Twin", model: "stub/chat" })).json.agent;
   const root = join(D, "agents", twin.id);
   const moved = join(D, "agents", twin.id.toUpperCase());
-  renameSync(root, moved);
+  const respell = (from, to) => {
+    const tmp = from + ".case-tmp";
+    renameSync(from, tmp);
+    renameSync(tmp, to);
+    const names = readdirSync(join(D, "agents"));
+    if (!names.includes(basename(to)) || names.includes(basename(from))) F("GR11b", `the fixture couldn't make the twin: wanted ${basename(to)} and not ${basename(from)}, the folder lists ${JSON.stringify(names)}`);
+  };
+  respell(root, moved);
   writeFileSync(join(moved, "keep.txt"), "keep");
   const lineFor = () => core.getMindStoneDoctorReport({ env: process.env }).checks.find((c) => c.id === "multiUser.caseTwins");
   const listed = lineFor();
@@ -1309,7 +1316,7 @@ await group("GR11b", async () => {
   if (/again/i.test(blocked.json?.error ?? "") || !/another case or spelling/.test(blocked.json?.error ?? "")) F("GR11b", `a removal an entry of another case blocks says to send it again: ${blocked.text}`);
   const removingLine = lineFor();
   if (!removingLine || !String(removingLine.detail ?? "").split(", ").includes(twin.id)) F("GR11b", `the doctor's line for a User agent behind an entry of another case (its removal unfinished): ${JSON.stringify(removingLine)}`);
-  renameSync(moved, root);
+  respell(moved, root);
   const finished = await remove("user-fourteen", twin.id, undefined);
   if (finished.status !== 200 || existsSync(root) || JSON.stringify(indexFile().agents).includes(twin.id)) F("GR11b", `the owner's retry once the entry was back: ${finished.status} ${finished.text}`);
   if (lineFor()) F("GR11b", "the doctor still names an agent whose removal finished");
