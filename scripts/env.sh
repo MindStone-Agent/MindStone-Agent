@@ -68,7 +68,88 @@ if [[ "${MSA_ALLOW_HOST_PROVIDER_ENV:-0}" != "1" ]]; then
   unset AWS_SESSION_TOKEN || true
 fi
 
+# env.local holds keys, so nothing bash says while it reads the file may reach the terminal or a log (#686): bash's
+# error for a broken line quotes that line, value included, and a bare `declare`, `set` or `export -p` line prints
+# every variable. The file is checked first by the same reading `mindstone doctor` uses, which gives back fixed words
+# and a line number only, then sourced with stdout and stderr both sent to /dev/null. If bash stops, the EXIT trap
+# says so by line number from that check, never with bash's text.
+# Before the source, stderr is still the terminal's. During it, stderr is /dev/null, so the trap writes to fd 9, a copy
+# made just before the source and closed straight after it.
+_msa_env_local_say() {
+  printf 'scripts/env.sh: %s\n' "$1" >&2
+}
+_msa_env_local_say_saved() {
+  printf 'scripts/env.sh: %s\n' "$1" >&9 2>/dev/null || true
+}
+
+# The checker's verdict ("spaces N", "unclosed N", "unchecked N", "ok", ...), or nothing when it can't run (the
+# packages aren't built yet, or there's no node). Anything not in that shape counts as nothing.
+_msa_env_local_verdict() {
+  local checker="${MINDSTONE_AGENT_ROOT}/packages/mindstone-core/dist/doctor/env-local.js"
+  local verdict=""
+  if [[ -f "${checker}" ]] && command -v node >/dev/null 2>&1; then
+    verdict="$(node --input-type=module -e 'const { pathToFileURL } = await import("node:url"); const m = await import(pathToFileURL(process.argv[1]).href); process.stdout.write(m.envLocalShellVerdict(process.argv[2]));' "${checker}" "${MINDSTONE_AGENT_RUNTIME_DIR}" 2>/dev/null </dev/null)" || verdict=""
+  fi
+  if [[ "${verdict}" =~ ^(ok|absent|unreadable|tooLarge|(spaces|unclosed|unchecked)\ [1-9][0-9]{0,6})$ ]]; then
+    printf '%s' "${verdict}"
+  fi
+}
+
+# Runs when bash stops while it sources env.local. An `exit` in env.local ends the start as it always did, with its
+# own status and nothing printed. Bash 3.2 hands this trap a status of 0 for an unset variable, so the `exit` it
+# meant is told apart by the function below rather than by the status.
+_msa_env_local_stopped() {
+  local status="$1"
+  trap - EXIT
+  if [[ -n "${_msa_env_local_exit_status}" ]]; then
+    exec 9>&-
+    builtin exit "${_msa_env_local_exit_status}"
+  fi
+  if ! [[ "${status}" =~ ^[0-9]+$ ]] || [[ "${status}" -eq 0 ]]; then status=1; fi
+  case "${_msa_env_local_verdict_now}" in
+    unchecked\ *)
+      _msa_env_local_say_saved "bash stopped loading env.local at line ${_msa_env_local_verdict_now#unchecked } or later (exit ${status}). Its message is hidden because it can print values. mindstone doctor doesn't read the shell syntax from that line on; check those lines by hand (an unset variable is a common cause)." ;;
+    "")
+      _msa_env_local_say_saved "bash stopped loading env.local (exit ${status}). Its message is hidden because it can print values. Build MindStone-Agent and run mindstone doctor to find the line, and check that every variable the file uses is set." ;;
+    *)
+      _msa_env_local_say_saved "bash stopped loading env.local (exit ${status}). Its message is hidden because it can print values. Run mindstone doctor to find the line, and check that every variable the file uses is set." ;;
+  esac
+  exec 9>&-
+  builtin exit "${status}"
+}
+
 if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
+  _msa_env_local_verdict_now="$(_msa_env_local_verdict)"
+  case "${_msa_env_local_verdict_now}" in
+    spaces\ *)
+      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces } has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."
+      exit 1 ;;
+    unclosed\ *)
+      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#unclosed } opens a quote that is never closed. Nothing from env.local was loaded."
+      exit 1 ;;
+  esac
+  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
+    _msa_env_local_say "env.local can't be read by this user; check its owner and mode. Nothing from env.local was loaded."
+    exit 1
+  fi
+  if ! "${BASH}" -n "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>&1; then
+    case "${_msa_env_local_verdict_now}" in
+      unchecked\ *) _msa_env_local_say "bash can't parse env.local, at line ${_msa_env_local_verdict_now#unchecked } or later. Its message is hidden because it can quote values. mindstone doctor doesn't read the shell syntax from that line on; check those lines by hand. Nothing from env.local was loaded." ;;
+      *) _msa_env_local_say "bash can't parse env.local. Its message is hidden because it can quote values. Run mindstone doctor to find the line. Nothing from env.local was loaded." ;;
+    esac
+    exit 2
+  fi
+  _msa_env_local_exit_status=""
+  exit() { _msa_env_local_exit_status="${1:-$?}"; builtin exit "$@"; }
+  exec 9>&2
+  # The trap's first step hides its own trace, so an env.local `set -x` can't trace the trap either.
+  trap '{ _msa_env_local_status=$?; set +xv; } 2>/dev/null; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT
   # shellcheck disable=SC1091
-  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"
+  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
+  { set +xv; } 2>/dev/null
+  trap - EXIT
+  unset -f exit
+  exec 9>&-
+  unset -v _msa_env_local_exit_status _msa_env_local_verdict_now _msa_env_local_status
 fi
+unset -f _msa_env_local_say _msa_env_local_say_saved _msa_env_local_verdict _msa_env_local_stopped

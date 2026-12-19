@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# scripts/env.sh never lets text from .runtime/env.local reach any output (#686).
+#
+# env.local holds keys. Before this, bash's own message for a broken line quoted that line, value included, and a
+# bare `declare`, `set` or `export -p` line (or `set -x`) printed every variable. Now scripts/env.sh checks the file
+# with the reading `mindstone doctor` uses, refuses the lines bash always stops on, and sources the rest with stdout
+# and stderr both sent to /dev/null. When bash stops, it says so by line number only.
+#
+# Every fixture name and value holds the marker N686. A leak check is: N686 appears nowhere in a run's stdout or
+# stderr. Each case also has its exact expected message (or none) and exit status, so a run that prints nothing
+# because it never ran fails by name.
+#
+# Cases run: straight through `source scripts/env.sh`; through the three ways a start sources it
+# (scripts/mindstone, which `npm run mindstone` runs; scripts/start-gateway.sh; scripts/docker-gateway-entrypoint.sh)
+# with a stub `node` on PATH that stands in for everything but the checker, so no gateway starts; with no node at
+# all (the checker can't run, as before a first build); and a fuzz of broken files. Values of the files that load
+# are compared by sha256 inside the shell: no value text is printed. Fake values only; no network.
+#
+# Not covered: a line that writes to /dev/tty reaches the terminal whatever scripts/env.sh does with stdout and
+# stderr. This smoke doesn't open a terminal, so it doesn't run that case.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
+TEMP="$(mktemp -d "${TMPDIR:-/tmp}/msa-envsh-686.XXXXXX")"
+cleanup() { chmod -R u+rwX "${TEMP}" 2>/dev/null || true; rm -rf "${TEMP}"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS + 1)); printf 'PASS %s: %s\n' "$1" "$2"; }
+fail() { FAIL=$((FAIL + 1)); printf 'FAIL %s: %s\n' "$1" "$2"; }
+
+CHECKER="packages/mindstone-core/dist/doctor/env-local.js"
+if [[ ! -f "${CHECKER}" ]]; then
+  echo "${CHECKER} isn't built: run npm run build:mindstone first" >&2
+  exit 1
+fi
+REAL_NODE="$(command -v node)"
+BASH_BIN="${ENV_SH_SMOKE_BASH:-$(command -v bash)}"
+echo "== scripts/env.sh env.local smoke (#686): $("${BASH_BIN}" -c 'echo "bash ${BASH_VERSION}"') =="
+
+sha() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# A stub node: the checker's call (node --input-type=module -e ...) goes to the real node; anything else prints a
+# marker and exits 0, so an entry point that gets past scripts/env.sh says so without starting anything.
+STUB_BIN="${TEMP}/stub-bin"
+mkdir -p "${STUB_BIN}"
+cat >"${STUB_BIN}/node" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--input-type=module" ]]; then exec "${REAL_NODE}" "\$@"; fi
+echo "STUB-NODE-RAN"
+exit 0
+EOF
+chmod +x "${STUB_BIN}/node"
+# A PATH with no node at all, for the case where the checker can't run.
+NONODE_BIN="${TEMP}/nonode-bin"
+mkdir -p "${NONODE_BIN}"
+for tool in bash sh cat cut dirname mkdir tr grep sed printf env rm ls uname shasum sha256sum perl true false; do
+  found="$(type -P "${tool}" 2>/dev/null || true)"
+  if [[ -n "${found}" && "${found}" == /* ]]; then ln -sf "${found}" "${NONODE_BIN}/${tool}"; fi
+done
+
+FIX="${TEMP}/fix"
+mkdir -p "${FIX}"
+fixture() { mkdir -p "${FIX}/$1"; printf "$2" >"${FIX}/$1/env.local"; }
+
+# name | file | what scripts/env.sh says (fixed text, or empty) | exit status | "cont" if the start goes on
+fixture nbsp 'export\xc2\xa0FAKEKEY_N686=sk-N686-nbsp\n'
+fixture bom '\xef\xbb\xbfexport FAKEKEY_N686=sk-N686-bom\n'
+fixture space 'export FAKEKEY_N686= sk-N686-space\n'
+fixture unbound 'export FAKEKEY_N686="$UNSET_N686_NAME"\n'
+fixture unboundlate 'export FAKEKEY_N686=sk-N686-ok\nexport OTHER_N686="$UNSET_N686_LATER"\n'
+fixture declare 'export FAKEKEY_N686=sk-N686-declare\ndeclare\n'
+fixture typeset 'export FAKEKEY_N686=sk-N686-typeset\ntypeset\n'
+fixture setcmd 'export FAKEKEY_N686=sk-N686-set\nset\n'
+fixture exportp 'export FAKEKEY_N686=sk-N686-exportp\nexport -p\n'
+fixture envcmd 'export FAKEKEY_N686=sk-N686-env\nenv\n'
+fixture echo 'export FAKEKEY_N686=sk-N686-echo\necho "$FAKEKEY_N686"\necho "$FAKEKEY_N686" >&2\n'
+fixture setx 'set -x\nexport FAKEKEY_N686=sk-N686-setx\n'
+fixture setv 'set -v\nexport FAKEKEY_N686=sk-N686-setv\n'
+fixture eofif 'if true; then\nexport FAKEKEY_N686=sk-N686-eofif\n'
+fixture unclosed 'export FAKEKEY_N686="sk-N686-unclosed\n'
+fixture unclosedlate 'export A_N686=1\nexport FAKEKEY_N686="sk-N686-unclosed\n'
+fixture badcmd 'export FAKEKEY_N686=sk-N686-badcmd\nnot_a_command_N686 sk-N686-arg\n'
+fixture falsecmd 'export FAKEKEY_N686=sk-N686-false\nfalse\n'
+fixture exit0 'export FAKEKEY_N686=sk-N686-exit0\nexit 0\nexport LATER_N686=1\n'
+fixture exit3 'export FAKEKEY_N686=sk-N686-exit3\nexit 3\n'
+fixture exitbare 'export FAKEKEY_N686=sk-N686-exitbare\nfalse || exit\n'
+fixture exectrue 'export FAKEKEY_N686=sk-N686-exec\nexec true\n'
+fixture execfalse 'export FAKEKEY_N686=sk-N686-execf\nexec false\n'
+fixture good 'export FAKEKEY_N686=sk-N686-good\n'
+fixture heredoc 'export FAKEPEM_N686="$(cat <<EOF\n-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----\nEOF\n)"\n'
+fixture seta 'set -a\nFAKEA_N686=sk-N686-seta\nset +a\n'
+fixture multiline 'export FAKEML_N686="sk-N686-line1\nsk-N686-line2"\n'
+# A file this user can't read (mode 000). As root every file is readable, so the case is left out then.
+fixture unreadable 'export FAKEKEY_N686=sk-N686-unreadable\n'
+chmod 000 "${FIX}/unreadable/env.local"
+
+M_SPACES1="scripts/env.sh: env.local line 1 has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."
+M_UNCLOSED1="scripts/env.sh: env.local line 1 opens a quote that is never closed. Nothing from env.local was loaded."
+M_UNCLOSED2="scripts/env.sh: env.local line 2 opens a quote that is never closed. Nothing from env.local was loaded."
+m_stopped_unchecked() { printf 'scripts/env.sh: bash stopped loading env.local at line %s or later (exit %s). Its message is hidden because it can print values. mindstone doctor doesn'"'"'t read the shell syntax from that line on; check those lines by hand (an unset variable is a common cause).' "$1" "$2"; }
+m_stopped() { printf 'scripts/env.sh: bash stopped loading env.local (exit %s). Its message is hidden because it can print values. Run mindstone doctor to find the line, and check that every variable the file uses is set.' "$1"; }
+m_stopped_nochecker() { printf 'scripts/env.sh: bash stopped loading env.local (exit %s). Its message is hidden because it can print values. Build MindStone-Agent and run mindstone doctor to find the line, and check that every variable the file uses is set.' "$1"; }
+M_PARSE_UNCHECKED1="scripts/env.sh: bash can't parse env.local, at line 1 or later. Its message is hidden because it can quote values. mindstone doctor doesn't read the shell syntax from that line on; check those lines by hand. Nothing from env.local was loaded."
+M_UNREADABLE="scripts/env.sh: env.local can't be read by this user; check its owner and mode. Nothing from env.local was loaded."
+M_PARSE="scripts/env.sh: bash can't parse env.local. Its message is hidden because it can quote values. Run mindstone doctor to find the line. Nothing from env.local was loaded."
+
+# The expected message and status with the checker, then without it (no node).
+expect() {
+  case "$1:$2" in
+    nbsp:checker|bom:checker) printf '%s\n1\nstop' "${M_SPACES1}" ;;
+    nbsp:nochecker|bom:nochecker) printf '%s\n127\nstop' "$(m_stopped_nochecker 127)" ;;
+    space:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 1 1)" ;;
+    space:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker 1)" ;;
+    unbound:checker|unboundlate:checker) printf '%s\n1\nstop' "$(m_stopped 1)" ;;
+    unbound:nochecker|unboundlate:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker 1)" ;;
+    eofif:checker) printf '%s\n2\nstop' "${M_PARSE_UNCHECKED1}" ;;
+    eofif:nochecker) printf '%s\n2\nstop' "${M_PARSE}" ;;
+    unclosed:checker) printf '%s\n1\nstop' "${M_UNCLOSED1}" ;;
+    unclosedlate:checker) printf '%s\n1\nstop' "${M_UNCLOSED2}" ;;
+    unclosed:nochecker|unclosedlate:nochecker) printf '%s\n2\nstop' "${M_PARSE}" ;;
+    badcmd:checker) printf '%s\n127\nstop' "$(m_stopped_unchecked 2 127)" ;;
+    badcmd:nochecker) printf '%s\n127\nstop' "$(m_stopped_nochecker 127)" ;;
+    falsecmd:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 2 1)" ;;
+    falsecmd:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker 1)" ;;
+    unreadable:*) printf '%s\n1\nstop' "${M_UNREADABLE}" ;;
+    exit0:*) printf '\n0\nstop' ;;
+    exit3:*) printf '\n3\nstop' ;;
+    exitbare:*) printf '\n1\nstop' ;;
+    exectrue:*) printf '\n0\nstop' ;;
+    execfalse:*) printf '\n1\nstop' ;;
+    *) printf '\n0\ncont' ;;
+  esac
+}
+
+# After scripts/env.sh, in the shell that sourced it: what loaded (by hash), and that it left nothing behind.
+AFTER='
+st=""
+[[ "${FAKEKEY_N686:-}" == "" ]] || st+="K"
+h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
+printf "CONT key=%s pem=%s seta=%s ml=%s fd9=%s exit=%s xtrace=%s verbose=%s\n" \
+  "$(h "${FAKEKEY_N686:-}")" "$(h "${FAKEPEM_N686:-}")" "$(h "${FAKEA_N686:-}")" "$(h "${FAKEML_N686:-}")" \
+  "$( { : >&9; } 2>/dev/null && echo open || echo closed)" "$(type -t exit)" \
+  "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)"
+'
+
+# What the CONT line must say for each file that loads.
+expect_cont() {
+  local key pem="" seta="" ml=""
+  case "$1" in
+    declare) key="sk-N686-declare" ;; typeset) key="sk-N686-typeset" ;; setcmd) key="sk-N686-set" ;;
+    exportp) key="sk-N686-exportp" ;; envcmd) key="sk-N686-env" ;; echo) key="sk-N686-echo" ;;
+    setx) key="sk-N686-setx" ;; setv) key="sk-N686-setv" ;; good) key="sk-N686-good" ;;
+    heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
+    seta) key=""; seta="sk-N686-seta" ;;
+    multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
+    *) key="" ;;
+  esac
+  printf 'CONT key=%s pem=%s seta=%s ml=%s fd9=closed exit=builtin xtrace=off verbose=off' \
+    "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)"
+}
+
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline"
+if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
+
+# check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
+check() {
+  local id="$1" case="$2" where="$3" out="$4" rc="$5" mode="$6"
+  local exp msg status flow
+  exp="$(expect "${case}" "${mode}")"
+  msg="$(sed -n 1p <<<"${exp}")"
+  status="$(sed -n 2p <<<"${exp}")"
+  flow="$(sed -n 3p <<<"${exp}")"
+  local leaks
+  leaks="$(grep -c 'N686' <<<"${out}" || true)"
+  if [[ "${leaks}" == "0" ]]; then pass "${id}" "${case} ${where}: no text from env.local in the output"; else fail "${id}" "${case} ${where}: ${leaks} output line(s) hold text from env.local"; fi
+  local said
+  said="$(grep '^scripts/env.sh: ' <<<"${out}" || true)"
+  if [[ "${said}" == "${msg}" ]]; then pass "${id}" "${case} ${where}: scripts/env.sh says exactly what's expected$([[ -z "${msg}" ]] && echo ' (nothing)')"; else fail "${id}" "${case} ${where}: scripts/env.sh's message isn't the expected one"; fi
+  if [[ "${rc}" == "${status}" ]]; then pass "${id}" "${case} ${where}: exit ${rc}"; else fail "${id}" "${case} ${where}: exit ${rc}, expected ${status}"; fi
+  local others
+  others="$(grep -v -e '^scripts/env.sh: ' -e '^CONT ' -e '^STUB-NODE-RAN$' <<<"${out}" | grep -c . || true)"
+  if [[ "${others}" == "0" ]]; then pass "${id}" "${case} ${where}: no other output"; else fail "${id}" "${case} ${where}: ${others} other output line(s)"; fi
+  if [[ "${flow}" == "cont" ]]; then
+    if [[ "${where}" == sourced* ]]; then
+      if [[ "$(grep '^CONT ' <<<"${out}" || true)" == "$(expect_cont "${case}")" ]]; then pass "${id}" "${case} ${where}: the file loaded (values match by hash) and env.sh left no fd 9, exit function or trace on"; else fail "${id}" "${case} ${where}: what loaded, or what env.sh left behind, isn't as expected"; fi
+    else
+      if grep -q '^STUB-NODE-RAN$' <<<"${out}"; then pass "${id}" "${case} ${where}: the start went on"; else fail "${id}" "${case} ${where}: the start didn't go on"; fi
+    fi
+  else
+    if grep -q -e '^CONT ' -e '^STUB-NODE-RAN$' <<<"${out}"; then fail "${id}" "${case} ${where}: the start went on, but bash stops on this file"; else pass "${id}" "${case} ${where}: the start stopped"; fi
+  fi
+}
+
+run_sourced() { # CASE PATH: source scripts/env.sh in a shell, then report what it left
+  local out rc=0
+  out="$(PATH="$2" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/$1" "${BASH_BIN}" -c "source scripts/env.sh; ${AFTER}" 2>&1)" || rc=$?
+  printf '%s\n%s' "${rc}" "${out}"
+}
+run_entry() { # CASE SCRIPT: an entry point with the stub node. The docker entrypoint runs its arguments, so it gets none.
+  local out rc=0 args=(--version)
+  [[ "$2" == *docker-gateway-entrypoint.sh ]] && args=()
+  out="$(PATH="${STUB_BIN}:${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/$1" MINDSTONE_AGENT_GATEWAY_TOKEN=fake-gateway-token-0000 "${BASH_BIN}" "$2" ${args[@]+"${args[@]}"} 2>&1 </dev/null)" || rc=$?
+  printf '%s\n%s' "${rc}" "${out}"
+}
+
+for case in ${CASES}; do
+  r="$(run_sourced "${case}" "${PATH}")"
+  check S1 "${case}" sourced "$(sed 1d <<<"${r}")" "$(sed -n 1p <<<"${r}")" checker
+done
+for case in ${CASES}; do
+  r="$(run_sourced "${case}" "${NONODE_BIN}")"
+  check S2 "${case}" sourced-no-node "$(sed 1d <<<"${r}")" "$(sed -n 1p <<<"${r}")" nochecker
+done
+for entry in scripts/mindstone scripts/start-gateway.sh scripts/docker-gateway-entrypoint.sh; do
+  for case in ${CASES}; do
+    r="$(run_entry "${case}" "${entry}")"
+    check S3 "${case}" "via ${entry}" "$(sed 1d <<<"${r}")" "$(sed -n 1p <<<"${r}")" checker
+  done
+done
+
+# S4: no env.local at all: scripts/env.sh says nothing and the start goes on.
+mkdir -p "${FIX}/none"
+r="$(run_sourced none "${PATH}")"
+if [[ "$(sed -n 1p <<<"${r}")" == "0" && "$(sed 1d <<<"${r}" | grep -c '^scripts/env.sh: ' || true)" == "0" ]] && grep -q '^CONT .*fd9=closed exit=builtin' <<<"${r}"; then pass S4 "no env.local: nothing said, the start goes on"; else fail S4 "no env.local: unexpected output or status"; fi
+
+# S5: the checker's verdict is used only in its fixed shape. A checker that prints file text is ignored, not echoed.
+EVIL="${TEMP}/evil"
+mkdir -p "${EVIL}/packages/mindstone-core/dist/doctor" "${EVIL}/scripts"
+cp scripts/env.sh "${EVIL}/scripts/env.sh"
+printf 'export function envLocalShellVerdict() { return "spaces 1 sk-N686-from-checker"; }\n' >"${EVIL}/packages/mindstone-core/dist/doctor/env-local.js"
+out5=""; rc5=0
+out5="$(cd "${EVIL}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unbound" "${BASH_BIN}" -c 'source scripts/env.sh' 2>&1)" || rc5=$?
+if [[ "$(grep -c N686 <<<"${out5}" || true)" == "0" && "${out5}" == "$(m_stopped_nochecker 1)" && "${rc5}" == "1" ]]; then pass S5 "a verdict not in the fixed shape is ignored: no text from it is printed"; else fail S5 "a verdict not in the fixed shape reached the output, or the fallback message is wrong"; fi
+
+# S6: a fuzz of broken files. Lines are drawn from fragments that break bash in different ways; each holds N686.
+FRAGS=(
+  'export FAKE_N686_%d=sk-N686-%d'
+  'FAKE_N686_%d=sk-N686-%d'
+  'export\xc2\xa0FAKE_N686_%d=sk-N686-%d'
+  '\xef\xbb\xbfexport FAKE_N686_%d=sk-N686-%d'
+  'export FAKE_N686_%d= sk-N686-%d'
+  'export FAKE_N686_%d="$UNSET_N686_%d"'
+  'export FAKE_N686_%d="sk-N686-%d'
+  "export FAKE_N686_%d='sk-N686-%d"
+  'declare FAKE_N686_%d=sk-N686-%d'
+  'declare'
+  'set'
+  'export -p'
+  'set -x'
+  'echo sk-N686-%d-%d'
+  'echo sk-N686-%d-%d >&2'
+  'not_a_cmd_N686_%d sk-N686-%d'
+  'export FAKE_N686_%d=$(printf sk-N686-%d)'
+  'export FAKE_N686_%d=`printf sk-N686-%d`'
+  'if [ -n "sk-N686-%d-%d" ]; then'
+  'cat <<EOF'
+  'sk-N686-%d-%d'
+  'export FAKE_N686_%d=sk-N686-%d\r'
+  'export FAKE_N686_%d=sk-N686-%d # sk-N686-c'
+  ')'
+  'export FAKE_N686_%d=(sk-N686-%d)'
+  'local FAKE_N686_%d=sk-N686-%d'
+  'readonly FAKE_N686_%d=sk-N686-%d'
+  'unset UNSET_N686_%d; : "${UNSET_N686_%d:?sk-N686}"'
+)
+RANDOM=686
+fuzz_runs="${ENV_SH_SMOKE_FUZZ:-150}"
+fuzz_leaks=0
+fuzz_other=0
+fuzz_cont=0
+for i in $(seq 1 "${fuzz_runs}"); do
+  dir="${FIX}/fuzz${i}"
+  mkdir -p "${dir}"
+  : >"${dir}/env.local"
+  n=$((RANDOM % 5 + 1))
+  for _ in $(seq 1 "${n}"); do
+    frag="${FRAGS[$((RANDOM % ${#FRAGS[@]}))]}"
+    # shellcheck disable=SC2059
+    printf "${frag}\n" "${RANDOM}" "${RANDOM}" >>"${dir}/env.local"
+  done
+  out=""; rc=0
+  out="$(MINDSTONE_AGENT_RUNTIME_DIR="${dir}" "${BASH_BIN}" -c 'source scripts/env.sh; echo CONT' 2>&1 </dev/null)" || rc=$?
+  if grep -q N686 <<<"${out}"; then fuzz_leaks=$((fuzz_leaks + 1)); [[ "${fuzz_leaks}" -le 3 ]] && cp "${dir}/env.local" "${TEMP}/fuzz-leak-${i}.env.local"; fi
+  if [[ "$(grep -v -e '^scripts/env.sh: ' -e '^CONT$' <<<"${out}" | grep -c . || true)" != "0" ]]; then fuzz_other=$((fuzz_other + 1)); [[ "${fuzz_other}" -le 3 ]] && cp "${dir}/env.local" "${FUZZ_KEEP:-${TEMP}}/fuzz-other-${i}.env.local"; fi
+  if [[ "${out}" == *CONT* ]]; then fuzz_cont=$((fuzz_cont + 1)); fi
+done
+if [[ "${fuzz_leaks}" == "0" ]]; then pass S6 "fuzz: ${fuzz_runs} broken files, no text from any reached the output (${fuzz_cont} loaded, $((fuzz_runs - fuzz_cont)) stopped)"; else fail S6 "fuzz: ${fuzz_leaks} of ${fuzz_runs} files leaked text"; fi
+if [[ "${fuzz_other}" == "0" ]]; then pass S6 "fuzz: no output but scripts/env.sh's own lines"; else fail S6 "fuzz: ${fuzz_other} of ${fuzz_runs} runs printed something else"; fi
+if [[ "$((fuzz_runs - fuzz_cont))" -gt 0 && "${fuzz_cont}" -gt 0 ]]; then pass S6 "fuzz: both outcomes happened (the fuzz reached both paths)"; else fail S6 "fuzz: only one outcome happened, so one path went untested"; fi
+
+echo
+echo "PASS ${PASS}, FAIL ${FAIL}"
+if [[ "${FAIL}" -ne 0 ]]; then
+  echo "scripts/env.sh env.local smoke failed: ${FAIL} check(s)"
+  exit 1
+fi
+echo "scripts/env.sh env.local smoke passed"

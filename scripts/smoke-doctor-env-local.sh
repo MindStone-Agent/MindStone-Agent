@@ -270,11 +270,11 @@ clean() {
 #      counts for them taken off), the whole document must equal the run with no env.local's, every key included
 #      (top-level fields, summary, every other check). No field is masked: the baseline is taken in the same smoke run
 #      with the same runtime folder and port, the report holds no timestamp or duration, and three smoke runs in a row
-#      passed with nothing masked. On the two scripts/env.sh runs where bash stops on the file (E12, E15; mode
-#      bashfail:FORM), bash's own error line is pinned (B): exactly one line, "<env.local>: line N: " and then bash's
-#      fixed wording for that fixture, only N varying. Only that line is left out of W; every other line must be a line
-#      of the run with no env.local. F and E10 run on the whole output, bash's line included.
-#   B  (bashfail only) exactly one line of the output is bash's, in its pinned form.
+#      passed with nothing masked. On the two scripts/env.sh runs that stop on the file (E12, E15; mode
+#      bashfail:FORM), scripts/env.sh's own line is pinned (B): exactly one line, in its fixed wording for that
+#      fixture (#686). Only that line is left out of W; every other line must be a line of the run with no env.local.
+#      F and E10 run on the whole output, that line included.
+#   B  (bashfail only) exactly one line of the output is scripts/env.sh's, in its pinned form.
 #   T1 every runtime.envLocal* check, title AND detail, matches one fixed template, in which only digits, our own
 #      path, an error code (E[A-Z0-9]+) and a byte count may vary; in JSON its keys are exactly id, severity, title
 #      and detail.
@@ -284,28 +284,31 @@ clean() {
 #      path.
 # It prints counts, check ids and line numbers only, never a title, a detail or a fragment.
 # Usage: node templates.mjs cli|json|bashfail:FORM FILE ENV_LOCAL_PATH save|compare BASELINE_FILE [FIXTURE_FILE]
-# (FORM is spaces or unclosed: the fixture whose bash error line is pinned; bashfail runs compare only.)
+# (FORM is spaces or unclosed: the fixture whose scripts/env.sh line is pinned; bashfail runs compare only.)
 cat >"${TEMP}/templates.mjs" <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
 const [modeArg, file, envLocalPath, action, baselineFile, fixtureFile] = process.argv.slice(2);
 const raw = readFileSync(file, "utf8");
 const P = envLocalPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-// bashfail:FORM, a scripts/env.sh run where bash stops on the file (#686). Bash's own error line is pinned: exactly one
-// line, "<env.local>: line N: " and then bash's fixed wording for that fixture, with only N varying. Bash 3.2.57 and
-// 5.2.21 print the same wording for both fixtures. Only a line in that exact form is left out of W; F, and E10 in the
-// smoke, run on the whole output, bash's line included (it holds no fixture text).
-const BASH_FORMS = { spaces: "﻿export: command not found", unclosed: "unexpected EOF while looking for matching `\"'" };
+// bashfail:FORM, a scripts/env.sh run that stops on the file. Since #686 scripts/env.sh refuses such a file before
+// bash reads it and says so in one fixed line, by line number only; bash's own message, which quoted the line, is
+// never printed. That line is pinned exactly: only it is left out of W; F, and E10 in the smoke, run on the whole
+// output, that line included (it holds no fixture text).
+const BASH_FORMS = {
+  spaces: "scripts/env.sh: env.local line 1 has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded.",
+  unclosed: "scripts/env.sh: env.local line 2 opens a quote that is never closed. Nothing from env.local was loaded.",
+};
 const bashForm = modeArg.startsWith("bashfail:") ? modeArg.slice("bashfail:".length) : undefined;
 const mode = bashForm !== undefined ? "bashfail" : modeArg;
 if (bashForm !== undefined && !(bashForm in BASH_FORMS)) { console.log(`B bad no pinned form named ${bashForm.slice(0, 20)}`); process.exit(0); }
-const bashLine = bashForm === undefined ? undefined : new RegExp(`^${P}: line \\d+: ${BASH_FORMS[bashForm].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+const bashLine = bashForm === undefined ? undefined : { test: (line) => line === BASH_FORMS[bashForm] };
 let bashLines = 0;
 const text = mode !== "bashfail" ? raw : raw.split("\n").filter((line) => {
   const own = bashLine.test(line);
   if (own) bashLines += 1;
   return !own;
 }).join("\n");
-if (mode === "bashfail") console.log(bashLines === 1 ? "B ok 1 line of bash's own, in its pinned wording" : `B bad ${bashLines} line(s) in bash's pinned wording, not exactly 1`);
+if (mode === "bashfail") console.log(bashLines === 1 ? "B ok 1 line of scripts/env.sh's own, in its pinned wording" : `B bad ${bashLines} line(s) in scripts/env.sh's pinned wording, not exactly 1`);
 const plainLines = text.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
 let checks;
 if (mode === "cli" || mode === "bashfail") {
@@ -501,15 +504,15 @@ cli_case E1 "unexported lines are reported by number only" mixed "${E_MIXED}" en
 cli_case E5 "every assignment exported, with comments and blank lines: the line passes" exported "${L_PASS}" envsh
 cli_case E6 "no env.local: no env.local line" "" "" envsh bare
 cli_case E12 "lines that start with a character bash doesn't treat as a space are named by number" spaces "${E_SPACES}" bare
-# Through scripts/env.sh this file never reaches the doctor: bash itself stops on it. Bash's own error line is pinned
-# (B: exactly one line, in bash's fixed wording) and only that line is left out of W; clean() (E10) and F search the
-# whole output, bash's line included, and the doctor printed nothing at all.
+# Through scripts/env.sh this file never reaches the doctor: scripts/env.sh refuses it before bash reads it (#686).
+# Its one line is pinned (B: exactly that line) and only that line is left out of W; clean() (E10) and F search the
+# whole output, that line included, and the doctor printed nothing at all.
 use spaces
 envsh_rc=0
 envsh_out="$(with_timeout 20 ./scripts/mindstone doctor 2>&1)" || envsh_rc=$?
-if [[ ${envsh_rc} -ne 0 && ${envsh_rc} -ne 142 ]] && grep -q "command not found" <<<"${envsh_out}"; then pass E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
+if [[ ${envsh_rc} -ne 0 && ${envsh_rc} -ne 142 ]] && grep -q "^scripts/env.sh: env.local line 1 has a character bash doesn't treat as a space" <<<"${envsh_out}"; then pass E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
 same E12 "through scripts/env.sh the doctor printed no line of its own" "$(cli_lines "${envsh_out}")$(grep -c '^Result: ' <<<"${envsh_out}" | grep -v '^0$' || true)" ""
-clean E10 "the CLI output (spaces, envsh, bash's line included)" "${envsh_out}"
+clean E10 "the CLI output (spaces, envsh, scripts/env.sh's line included)" "${envsh_out}"
 printf '%s\n' "${envsh_out}" >"${TEMP}/cli.txt"
 tcheck "CLI envsh, spaces (bash stops)" bashfail:spaces "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json" "${FIX}/spaces"
 for case in ${CLOSED_CASES}; do
@@ -519,11 +522,11 @@ cli_case E15 "a quote never closed is reported by its line, with no pass" unclos
 use unclosed
 envsh_rc=0
 envsh_out="$(with_timeout 20 ./scripts/mindstone doctor 2>&1)" || envsh_rc=$?
-if [[ ${envsh_rc} -ne 0 && ${envsh_rc} -ne 142 ]] && grep -q "unexpected EOF" <<<"${envsh_out}"; then pass E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
-# As for E12: bash's one line is pinned and only it is left out of W; E10 and F search the whole output, and the
-# doctor printed nothing.
+if [[ ${envsh_rc} -ne 0 && ${envsh_rc} -ne 142 ]] && grep -q "^scripts/env.sh: env.local line 2 opens a quote that is never closed" <<<"${envsh_out}"; then pass E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
+# As for E12: scripts/env.sh's one line is pinned and only it is left out of W; E10 and F search the whole output,
+# and the doctor printed nothing.
 same E15 "through scripts/env.sh the doctor printed no line of its own" "$(cli_lines "${envsh_out}")$(grep -c '^Result: ' <<<"${envsh_out}" | grep -v '^0$' || true)" ""
-clean E10 "the CLI output (unclosed, envsh, bash's line included)" "${envsh_out}"
+clean E10 "the CLI output (unclosed, envsh, scripts/env.sh's line included)" "${envsh_out}"
 printf '%s\n' "${envsh_out}" >"${TEMP}/cli.txt"
 tcheck "CLI envsh, unclosed (bash stops)" bashfail:unclosed "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json" "${FIX}/unclosed"
 cli_case E16 "export later on the same line: no false claim, the doctor stops at line 3" exportlater "${E_EXPORTLATER}" envsh bare
