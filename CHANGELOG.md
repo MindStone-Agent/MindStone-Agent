@@ -81,9 +81,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **What `scripts/env.sh` does now:**
     - It checks the file first, with the reading `mindstone doctor` uses. A line with a character bash doesn't treat as a space, or a quote never closed, stops the start with "scripts/env.sh: env.local line N ..." and loads nothing. The check reads only plain assignments, comments and blank lines up to the first line it doesn't read, so bash reaches a line it names unless an earlier line stops it first (an unset variable, for example). The start exits 127 for the first and 2 for the second, the statuses bash gives for most such lines.
     - A file this user can't read stops the start (exit 1) with a message that names no text.
-    - It then sources the file with stdout and stderr both hidden. If bash stops there, `scripts/env.sh` says so in one fixed line and the start exits with bash's status, or 1 when bash 3.2 reports 0 (it does for an unset variable, and for a file that ends inside a quote or a block: with no check to name the line first, such a file now exits 1 on bash 3.2, where it exited 2).
-    - An `exit` whose argument isn't a number bash takes (up to nine digits, with an optional sign) gets a fixed line instead of bash's message, which quoted the argument, and exits 1.
-    - What it changes in the shell that sources it is put back afterwards: that shell's own EXIT trap (which still runs when bash stops on the file), `set -x` and `set -v`, an `exit` function, its background jobs and its open file descriptors.
+    - It then sources the file with stdout and stderr both hidden. If bash stops there, `scripts/env.sh` says so in one fixed line and the start exits with bash's status, or 1 when bash 3.2 reports 0 (it does for an unset variable, a syntax error, and a file that ends inside a quote or a block: such a file now exits 1 on bash 3.2, where it exited 2). The line points to the bare doctor (`node packages/mindstone-cli/bin/mindstone.js doctor`), since `npm run mindstone -- doctor` goes through `scripts/env.sh` and would stop the same way.
+    - An `exit` whose argument isn't digits only (up to nine, with an optional sign) gets a fixed line instead of bash's message, which quoted the argument, and exits 1. That includes a few forms bash takes as numbers, such as `" 3"`.
+    - What it changes in the shell that sources it is put back afterwards: that shell's own EXIT trap (which still runs when bash stops on the file, with the status the start ends with as `$?`), `set -x` and `set -v`, an `exit` function, its background jobs and its open file descriptors.
     - It turns `set -x` and `set -v` off after loading, and stops bash from later reporting the end of a job the file started in the background (that report quotes the job's command line).
     - The check runs with `NODE_OPTIONS` cleared, so a debugger flag meant for the gateway can't hold the start.
   - **What stays the same:** a file that loads today still loads, with the same values: here-documents, `$(...)`, `set -a` blocks and shell options included. An `exit` with a number, or none, ends the start with that status and nothing printed. A stop by a failing command, a `return` with a status or `( exit N )` keeps its status and now gets the fixed line. With no `node`, or before the first build, the first check can't run: the file is still sourced with both streams hidden, and the message has no line number.
@@ -93,14 +93,16 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
     - An `exec` that only redirects (`exec >>log 2>&1`) no longer applies to the rest of the start; bash undoes it when the file ends. Redirect the start itself instead.
     - An EXIT trap the file sets is cleared when it ends.
     - While the file loads, a test of whether stdout or stderr is a terminal (`[ -t 1 ]`, `[ -t 2 ]`) sees none.
-    - With stderr closed, a file that loads still loads, and a stop says nothing.
+    - With stderr closed, or with file descriptors 3 to 9 all held open by the caller, a file that loads still loads, and a stop says nothing.
   - **Not covered:**
     - a line that writes to `/dev/tty`;
     - a command in `env.local` that writes on purpose to the saved copies of stderr and stdout that `scripts/env.sh` keeps while the file loads (the first two of file descriptors 9 down to 3 the caller doesn't hold open), or sends bash's trace there with `BASH_XTRACEFD`;
     - an EXIT trap the file sets, which replaces `scripts/env.sh`'s: if bash then stops, that trap runs with the terminal's stderr, so its own errors can show, and nothing else is said;
     - a `node` that hangs: the check has no time limit, so it holds the start;
     - commands the start runs afterwards, which can print a value the file set (an invalid `LC_ALL`, for example);
-    - with `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line (fixed text).
+    - with `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line (fixed text);
+    - an `exit` that skips the `exit` function `scripts/env.sh` defines while the file loads (`command exit`, or `exit` under `set -o posix`): it gets the stop line, and `exit 0` then ends the start with 1;
+    - on bash 3.2, a background command the file kills at once (`cmd & kill $!`) can run the stop handler in that child, so the stop line shows while the start goes on.
   - **Tests:** `npm run smoke:env-sh-env-local` runs fake files through `scripts/env.sh` directly, with no `node`, and through `scripts/mindstone`, `scripts/start-gateway.sh` and the Docker entrypoint, plus a fuzz of broken files. A run passes only when no text from the file appears in any output, the message and the exit status are exactly the expected ones, and a file that loads gives the expected values, compared by hash. `npm run smoke:env-sh-env-local-mutation` checks that each part of the change fails it, at the case it is aimed at, when removed.
 
 ## [0.3.13-beta] - 2026-12-16

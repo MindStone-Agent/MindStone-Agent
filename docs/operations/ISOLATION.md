@@ -115,9 +115,9 @@ So a key without `export` can work under one start and be missing under another.
 
 1. **Checks the file first,** with the same reading `mindstone doctor` uses. Only fixed words and a line number come back to the shell. If a line has a character bash doesn't treat as a space, or opens a quote that is never closed, the start stops with "scripts/env.sh: env.local line N ..." and nothing from the file is loaded. The check reads only plain assignments, comments and blank lines up to the first line it doesn't read, so bash reaches a line it names unless an earlier line stops it first (an unset variable, for example). The start exits 127 for the first and 2 for the second, the statuses bash gives for most such lines.
 2. **Stops on a file it can't read** (exit 1), with a message that holds no text from the file.
-3. **Sources the file with stdout and stderr both sent to `/dev/null`,** under `set -euo pipefail` as before, so bash stops at the same line it always did. If it stops, `scripts/env.sh` says so in one fixed line, and the start exits with bash's status, or 1 when bash 3.2 reports 0 (it does for an unset variable, and for a file that ends inside a quote or a block: with no check to name the line first, such a file now exits 1 on bash 3.2, where it exited 2). When `mindstone doctor` doesn't read the shell syntax from some line on, the message names that line too. Bash's own message is never shown. An `exit` whose argument isn't a number bash takes (up to nine digits, with an optional sign) gets a fixed line instead of bash's message, which would quote the argument.
+3. **Sources the file with stdout and stderr both sent to `/dev/null`,** under `set -euo pipefail` as before, so bash stops at the same line it always did. If it stops, `scripts/env.sh` says so in one fixed line, and the start exits with bash's status, or 1 when bash 3.2 reports 0 (it does for an unset variable, a syntax error, and a file that ends inside a quote or a block: such a file now exits 1 on bash 3.2, where it exited 2). The line points to the bare doctor (`node packages/mindstone-cli/bin/mindstone.js doctor`), since `npm run mindstone -- doctor` goes through `scripts/env.sh` and would stop the same way. When `mindstone doctor` doesn't read the shell syntax from some line on, the message names that line too. Bash's own message is never shown. An `exit` whose argument isn't digits only (up to nine, with an optional sign) gets a fixed line instead of bash's message, which would quote the argument. That includes a few forms bash takes as numbers, such as `" 3"`.
 4. **Cleans up after loading:** it turns `set -x` and `set -v` off, so a trace started in `env.local` doesn't trace the rest of the start, and stops bash from later reporting the end of a job the file started in the background, since that report quotes the job's command line.
-5. **Puts back what it changed in the shell that sources it:** that shell's own EXIT trap (which still runs when bash stops on the file), `set -x` and `set -v`, an `exit` function, its background jobs and its open file descriptors.
+5. **Puts back what it changed in the shell that sources it:** that shell's own EXIT trap (which still runs when bash stops on the file, with the status the start ends with as `$?`), `set -x` and `set -v`, an `exit` function, its background jobs and its open file descriptors.
 
 The check in step 1 runs with `NODE_OPTIONS` cleared, so a debugger or preload flag meant for the gateway can't hold the start.
 
@@ -131,7 +131,7 @@ What changes besides the output:
 - An `exec` that only redirects (`exec >>log 2>&1`) no longer applies to the rest of the start: bash undoes it when the file ends. Redirect the start itself instead.
 - An EXIT trap the file sets is cleared when it ends.
 - While the file loads, a test of whether stdout or stderr is a terminal (`[ -t 1 ]`, `[ -t 2 ]`) sees none.
-- With stderr closed, a file that loads still loads, and a stop says nothing.
+- With stderr closed, or with file descriptors 3 to 9 all held open by the caller, a file that loads still loads, and a stop says nothing.
 
 What this doesn't cover:
 - A line that writes to `/dev/tty` reaches the terminal.
@@ -140,6 +140,8 @@ What this doesn't cover:
 - A `node` that hangs holds the start: the check in step 1 has no time limit.
 - Commands the start runs afterwards can print a value the file set (an invalid `LC_ALL`, for example).
 - With `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line, which is fixed text.
+- An `exit` that skips the `exit` function `scripts/env.sh` defines while the file loads (`command exit`, or `exit` under `set -o posix`) gets the stop line, and `exit 0` then ends the start with 1.
+- On bash 3.2, a background command the file kills at once (`cmd & kill $!`) can run the stop handler in that child, so the stop line shows while the start goes on.
 
 **Which value wins** when a name is both in `env.local` and set some other way:
 

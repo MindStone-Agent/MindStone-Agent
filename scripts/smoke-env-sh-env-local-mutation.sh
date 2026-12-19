@@ -71,18 +71,23 @@ set -x stays on after env.local turned it on|S1:setx|scripts/env.sh|  source "${
 [bash 4+] turning the trace off is itself traced to a BASH_XTRACEFD of stdout|S1:xtracefd1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } >/dev/null 2>&1|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } 2>/dev/null
 the saved copy of stderr isn't closed after the source|S1:good|scripts/env.sh|  [[ -z "${_msa_env_local_caller_exit}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_exit}"\n  _msa_env_local_close_saved|  [[ -z "${_msa_env_local_caller_exit}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_exit}"
 the exit function is left defined after the source|S1:good|scripts/env.sh|  unset -f exit\n  [[ -z "${_msa_env_local_caller_exit}" ]]|  [[ -z "${_msa_env_local_caller_exit}" ]]
-a background job's end is still reported (its command line)|S1:bgjob|scripts/env.sh|      *) disown "${_msa_env_local_job}" 2>/dev/null {PIPE}{PIPE} true ;;|      *) : ;;
-only the last job the file started is disowned|S1:bgjob2|scripts/env.sh|  for _msa_env_local_job in $(jobs -p 2>/dev/null); do|  for _msa_env_local_job in $(jobs -p 2>/dev/null {PIPE} tail -1); do
-the caller's own jobs are disowned too|S8|scripts/env.sh|      *" ${_msa_env_local_job} "*) ;;|      *" ${_msa_env_local_job} "*) disown "${_msa_env_local_job}" ;;
+a background job's end is still reported (its command line)|S1:bgjob|scripts/env.sh|      *) disown "${job}" 2>/dev/null {PIPE}{PIPE} true ;;|      *) : ;;
+only the last job the file started is disowned|S1:bgjob2|scripts/env.sh|  pids="$(jobs -p 2>/dev/null)" {PIPE}{PIPE} pids=""|  pids="$(jobs -p 2>/dev/null {PIPE} tail -1)" {PIPE}{PIPE} pids=""
+the caller's own jobs are disowned too|S8|scripts/env.sh|      *" ${job} "*) ;;|      *" ${job} "*) disown "${job}" ;;
 the caller's EXIT trap isn't put back after the source|S8|scripts/env.sh|  trap - EXIT\n  [[ -z "${_msa_env_local_caller_trap}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_trap}"\n  unset -f exit|  trap - EXIT\n  unset -f exit
-the caller's EXIT trap doesn't run when bash stops|S8|scripts/env.sh|  _msa_env_local_close_saved\n  [[ -z "${caller_command}" ]] {PIPE}{PIPE} eval "${caller_command}"\n  builtin exit "${status}"|  _msa_env_local_close_saved\n  builtin exit "${status}"
-the caller's EXIT trap runs with stdout and stderr still hidden|S8|scripts/env.sh|  _msa_env_local_restore_streams\n  _msa_env_local_close_saved\n  [[ -z "${caller_command}" ]] {PIPE}{PIPE} eval "${caller_command}"\n  builtin exit "${status}"|  _msa_env_local_close_saved\n  [[ -z "${caller_command}" ]] {PIPE}{PIPE} eval "${caller_command}"\n  builtin exit "${status}"
+the caller's EXIT trap doesn't run when bash stops|S8|scripts/env.sh|  _msa_env_local_run_caller_trap "${caller_command}" "${status}"\n  builtin exit "${status}"|  builtin exit "${status}"
+the caller's EXIT trap runs with stdout and stderr still hidden|S8|scripts/env.sh|  _msa_env_local_restore_streams\n  _msa_env_local_close_saved\n  _msa_env_local_run_caller_trap "${caller_command}" "${status}"|  _msa_env_local_close_saved\n  _msa_env_local_run_caller_trap "${caller_command}" "${status}"
 the caller's set -x isn't put back|S8|scripts/env.sh|  [[ "${_msa_env_local_restore_flags}" != *x* ]] {PIPE}{PIPE} set -x\n|
 the caller's exit function isn't put back|S8|scripts/env.sh|  [[ -z "${_msa_env_local_caller_exit}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_exit}"\n|
 the saved copy of stderr always takes fd 9, even one the caller holds open|S8|scripts/env.sh|    if ! { true >&"${_msa_env_local_try}"; } 2>/dev/null; then|    if true; then
 stderr isn't checked before it is copied (closed stderr ends the start)|S9|scripts/env.sh|  if { :; } 3>&2; then _msa_env_local_stderr_open=1; fi|  _msa_env_local_stderr_open=1
 an exit with more digits than bash takes goes to bash's exit|S1:exithuge|scripts/env.sh|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]+$ ]]; then
 an exit with a plus sign isn't taken as a number|S1:exitplus|scripts/env.sh|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then|    if [[ $# -eq 1 && "$1" =~ ^-?[0-9]{1,9}$ ]]; then
+the file's IFS splits the job list (bash 3.2 merges the PIDs)|S1:ifsjobs|scripts/env.sh|  while IFS= read -r job; do|  for job in ${pids}; do
+the stop handler doesn't disown the file's jobs before the caller's trap|S8|scripts/env.sh|  trap - EXIT\n  _msa_env_local_disown_new|  trap - EXIT
+the caller's trap doesn't get the status the start ends with as $?|S8|scripts/env.sh|  ( builtin exit "$2" ) 2>/dev/null\n|
+the saved stdout copy isn't closed after the source|S1:good|scripts/env.sh|  [[ -z "${_msa_env_local_out_fd}" ]] {PIPE}{PIPE} eval "exec ${_msa_env_local_out_fd}>&-"\n|
+the caller's set -v isn't put back|S8|scripts/env.sh|  [[ "${_msa_env_local_restore_flags}" != *v* ]] {PIPE}{PIPE} set -v\n|
 a line bash doesn't treat as spaced isn't refused first|S1:nbsp|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
 a quote never closed isn't refused first|S1:unclosed|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
 an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then

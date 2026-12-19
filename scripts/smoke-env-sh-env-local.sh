@@ -126,6 +126,12 @@ fixture bgjob '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel --token=sk-N686-bg 
 # Two such jobs: every job the file started is covered, not only the last.
 fixture bgjob2 '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-a --token=sk-N686-bg-a &\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-b --token=sk-N686-bg-b &\nexport FAKEKEY_N686=sk-N686-bgjob2\n'
 : >"${FIX}/bgjob2/wait-after"
+# The same with an IFS that would merge a list of PIDs into one word.
+fixture ifsjobs 'IFS=:\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-a --token=sk-N686-ifs-a &\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-b --token=sk-N686-ifs-b &\nexport FAKEKEY_N686=sk-N686-ifsjobs\n'
+: >"${FIX}/ifsjobs/wait-after"
+# For S8: a job like those, then a line bash stops on; and a deliberate exit 5.
+fixture bgfail '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel --token=sk-N686-bgfail &\nsleep 0.05\nexport A_N686="$UNSET_N686_BG"\n'
+fixture exit5 'export FAKEKEY_N686=sk-N686-exit5\nexit 5\n'
 # set -v, then a line bash stops on: bash echoes env.sh's own trap line (fixed text), which is allowed for this case.
 fixture setvfail 'set -v\nexport FAKEKEY_N686=sk-N686-setvfail\nnot_a_command_N686 sk-N686-arg\n'
 # bash 4.1 and later send the trace to the fd named here (stdout); on bash 3.2 it is only a variable.
@@ -138,9 +144,9 @@ M_SPACES1="scripts/env.sh: env.local line 1 has a character bash doesn't treat a
 M_SPACES2="scripts/env.sh: env.local line 2 has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."
 M_UNCLOSED1="scripts/env.sh: env.local line 1 opens a quote that is never closed. Nothing from env.local was loaded."
 M_UNCLOSED2="scripts/env.sh: env.local line 2 opens a quote that is never closed. Nothing from env.local was loaded."
-m_stopped_unchecked() { printf 'scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Run mindstone doctor, and check that every variable the file uses is set; the doctor doesn'"'"'t read the shell syntax from line %s on, so check those lines by hand too.' "$1"; }
-m_stopped() { printf '%s' "scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Run mindstone doctor, and check that every variable the file uses is set."; }
-m_stopped_nochecker() { printf '%s' "scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run mindstone doctor, and check that every variable the file uses is set."; }
+m_stopped_unchecked() { printf 'scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set; the doctor doesn'"'"'t read the shell syntax from line %s on, so check those lines by hand too.' "$1"; }
+m_stopped() { printf '%s' "scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set."; }
+m_stopped_nochecker() { printf '%s' "scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set."; }
 M_BADEXIT="scripts/env.sh: env.local ran exit with something other than a number. Bash's message is hidden because it would quote it."
 # bash 3.2 hands the EXIT trap a status of 0 for a file that ends inside a quote or a block; scripts/env.sh exits 1
 # then. Newer bash hands it 2, bash's own status.
@@ -188,9 +194,9 @@ AFTER='
 st=""
 [[ "${FAKEKEY_N686:-}" == "" ]] || st+="K"
 h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
-printf "CONT key=%s pem=%s seta=%s ml=%s fd9=%s exit=%s xtrace=%s verbose=%s\n" \
+printf "CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=%s xtrace=%s verbose=%s\n" \
   "$(h "${FAKEKEY_N686:-}")" "$(h "${FAKEPEM_N686:-}")" "$(h "${FAKEA_N686:-}")" "$(h "${FAKEML_N686:-}")" \
-  "$( { : >&9; } 2>/dev/null && echo open || echo closed)" "$(type -t exit)" \
+  "$(o=""; for f in 3 4 5 6 7 8 9; do { : >&"$f"; } 2>/dev/null && o="${o}${f}"; done; echo "${o:-closed}")" "$(type -t exit)" \
   "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)"
 '
 
@@ -202,17 +208,17 @@ expect_cont() {
     exportp) key="sk-N686-exportp" ;; envcmd) key="sk-N686-env" ;; echo) key="sk-N686-echo" ;;
     setx) key="sk-N686-setx" ;; setv) key="sk-N686-setv" ;; good) key="sk-N686-good" ;;
     extglob) key="sk-N686-extglob" ;; setefi) key="sk-N686-setefi" ;; retfi) key="sk-N686-retfi" ;;
-    bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
     *) key="" ;;
   esac
-  printf 'CONT key=%s pem=%s seta=%s ml=%s fd9=closed exit=builtin xtrace=off verbose=off' \
+  printf 'CONT key=%s pem=%s seta=%s ml=%s fds=closed exit=builtin xtrace=off verbose=off' \
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -274,7 +280,7 @@ done
 # S4: no env.local at all: scripts/env.sh says nothing and the start goes on.
 mkdir -p "${FIX}/none"
 r="$(run_sourced none "${PATH}")"
-if [[ "$(sed -n 1p <<<"${r}")" == "0" && "$(sed 1d <<<"${r}" | grep -c '^scripts/env.sh: ' || true)" == "0" ]] && grep -q '^CONT .*fd9=closed exit=builtin' <<<"${r}"; then pass S4 "no env.local: nothing said, the start goes on"; else fail S4 "no env.local: unexpected output or status"; fi
+if [[ "$(sed -n 1p <<<"${r}")" == "0" && "$(sed 1d <<<"${r}" | grep -c '^scripts/env.sh: ' || true)" == "0" ]] && grep -q '^CONT .*fds=closed exit=builtin' <<<"${r}"; then pass S4 "no env.local: nothing said, the start goes on"; else fail S4 "no env.local: unexpected output or status"; fi
 
 # S5: the checker's verdict is used only in its fixed shape. A checker that prints file text is ignored, not echoed.
 EVIL="${TEMP}/evil"
@@ -295,27 +301,37 @@ if [[ "${rc7}" == "127" && "${out7}" == "${M_SPACES1}" ]]; then pass S7 "NODE_OP
 # S8: the shell that sources env.sh keeps its own state: its EXIT trap (which still runs, also when bash stops on the
 # file), a background job it started, an fd 9 it holds open, set -x, and an exit function of its own.
 caller='
-trap "echo CALLER-TRAP-RAN" EXIT
+trap "echo CALLER-TRAP-RAN rc=\$?" EXIT
 (sleep 0.6; echo CALLER-BG-DONE) &
 exec 9>/dev/null
 exit() { builtin exit "$@"; }
-set -x
+set -xv
 source scripts/env.sh
 st="$-"
-set +x
-printf "CALLER fd9=%s trap=%s exitfn=%s xtrace=%s\n" "$( { : >&9; } 2>/dev/null && echo open || echo closed)" "$(trap -p EXIT | grep -c CALLER-TRAP-RAN)" "$(type -t exit)" "$([[ ${st} == *x* ]] && echo on || echo off)"
+set +xv
+printf "CALLER fd9=%s trap=%s exitfn=%s xtrace=%s verbose=%s\n" "$( { : >&9; } 2>/dev/null && echo open || echo closed)" "$(trap -p EXIT | grep -c CALLER-TRAP-RAN)" "$(type -t exit)" "$([[ ${st} == *x* ]] && echo on || echo off)" "$([[ ${st} == *v* ]] && echo on || echo off)"
 wait
 '
 out8=""; rc8=0
 out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c "${caller}" 2>/dev/null)" || rc8=$?
-if [[ "${rc8}" == "0" && "$(grep '^CALLER ' <<<"${out8}")" == "CALLER fd9=open trap=1 exitfn=function xtrace=on" ]] && grep -q '^CALLER-BG-DONE$' <<<"${out8}" && [[ "$(tail -1 <<<"${out8}")" == "CALLER-TRAP-RAN" ]]; then pass S8 "a file that loads: the caller's trap, job, fd 9, set -x and exit function are all as they were"; else fail S8 "a file that loads: the caller's own state changed"; fi
+if [[ "${rc8}" == "0" && "$(grep '^CALLER ' <<<"${out8}")" == "CALLER fd9=open trap=1 exitfn=function xtrace=on verbose=on" ]] && grep -q '^CALLER-BG-DONE$' <<<"${out8}" && [[ "$(tail -1 <<<"${out8}")" == "CALLER-TRAP-RAN rc=0" ]]; then pass S8 "a file that loads: the caller's trap, job, fd 9, set -x, set -v and exit function are all as they were"; else fail S8 "a file that loads: the caller's own state changed"; fi
 out8=""; rc8=0
 out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unbound" "${BASH_BIN}" -c "${caller}" 2>&1)" || rc8=$?
 # The caller's own background job may still print after the shell exits (it never reaches its wait), as it always
 # did: the order checked is the message, then the caller's trap.
 m8="$(grep -n -x -F "$(m_stopped)" <<<"${out8}" | head -1 | cut -d: -f1 || true)"
-t8="$(grep -n -x 'CALLER-TRAP-RAN' <<<"${out8}" | head -1 | cut -d: -f1 || true)"
+t8="$(grep -n -x 'CALLER-TRAP-RAN rc=1' <<<"${out8}" | head -1 | cut -d: -f1 || true)"
 if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" && -n "${m8}" && -n "${t8}" && "${t8}" -gt "${m8}" ]]; then pass S8 "a file bash stops on: the message, then the caller's own trap runs, and no text from the file"; else fail S8 "a file bash stops on: the caller's trap didn't run after the message, or text from the file showed"; fi
+
+# The caller's trap gets the status the start ends with as $?: a deliberate exit 5 says nothing and ends with 5.
+out8=""; rc8=0
+out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/exit5" "${BASH_BIN}" -c 'trap "echo CALLER-TRAP-RAN rc=\$?" EXIT; source scripts/env.sh; echo NOT-REACHED' 2>&1)" || rc8=$?
+if [[ "${rc8}" == "5" && "${out8}" == "CALLER-TRAP-RAN rc=5" ]]; then pass S8 "exit 5 in the file: nothing said, the caller's trap sees 5, the start ends with 5"; else fail S8 "exit 5 in the file: exit ${rc8}, or the caller's trap didn't see 5"; fi
+# A job the file started, then a stop, with a caller trap that runs a command in the foreground: bash must not report
+# the job (the report quotes its command line).
+out8=""; rc8=0
+out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/bgfail" "${BASH_BIN}" -c 'trap "sleep 0.8; echo CALLER-TRAP-RAN" EXIT; source scripts/env.sh' 2>&1)" || rc8=$?
+if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" ]] && grep -qx 'CALLER-TRAP-RAN' <<<"${out8}"; then pass S8 "a job, then a stop, then a caller trap that waits: no text from the file"; else fail S8 "a job, then a stop, then a caller trap that waits: exit ${rc8}, or text from the file showed"; fi
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
 out9=""; rc9=0

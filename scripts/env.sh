@@ -90,6 +90,20 @@ _msa_env_local_close_saved() {
   _msa_env_local_fd=""
   _msa_env_local_out_fd=""
 }
+# Disowns each job env.local started in the background (not the caller's own): the job keeps running, but bash no
+# longer reports how it ended, a report that quotes the job's command line. The PIDs are read one per line, so an IFS
+# the file set can't merge them.
+_msa_env_local_disown_new() {
+  local job pids
+  pids="$(jobs -p 2>/dev/null)" || pids=""
+  while IFS= read -r job; do
+    [[ -n "${job}" ]] || continue
+    case "${_msa_env_local_caller_jobs}" in
+      *" ${job} "*) ;;
+      *) disown "${job}" 2>/dev/null || true ;;
+    esac
+  done <<<"${pids}"
+}
 # Puts stdout and stderr back from their saved copies, for the caller's own EXIT trap when bash stops on the file.
 _msa_env_local_restore_streams() {
   [[ -z "${_msa_env_local_out_fd}" ]] || eval "exec 1>&${_msa_env_local_out_fd}"
@@ -117,7 +131,10 @@ _msa_env_local_verdict() {
 # runs, after that line, as the start ends.
 _msa_env_local_stopped() {
   local status="$1" caller_command=""
+  # The shell is ending: nothing here may end it early.
+  set +e
   trap - EXIT
+  _msa_env_local_disown_new
   # The caller's own EXIT trap would not run now (bash runs the EXIT trap once), so its command is run here, last.
   # `trap -p` gives it as `trap -- 'COMMAND' EXIT`; a stand-in `trap` takes the command from that.
   if [[ -n "${_msa_env_local_caller_trap}" ]]; then
@@ -128,7 +145,7 @@ _msa_env_local_stopped() {
   if [[ "${_msa_env_local_exit_status}" =~ ^[-+]?[0-9]{1,9}$ ]]; then
     _msa_env_local_restore_streams
     _msa_env_local_close_saved
-    [[ -z "${caller_command}" ]] || eval "${caller_command}"
+    _msa_env_local_run_caller_trap "${caller_command}" "${_msa_env_local_exit_status}"
     builtin exit "${_msa_env_local_exit_status}"
   fi
   if ! [[ "${status}" =~ ^[0-9]+$ ]] || [[ "${status}" -eq 0 ]]; then status=1; fi
@@ -137,17 +154,23 @@ _msa_env_local_stopped() {
   else
     case "${_msa_env_local_verdict_now}" in
       unchecked\ *)
-        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Run mindstone doctor, and check that every variable the file uses is set; the doctor doesn't read the shell syntax from line ${_msa_env_local_verdict_now#unchecked } on, so check those lines by hand too." ;;
+        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set; the doctor doesn't read the shell syntax from line ${_msa_env_local_verdict_now#unchecked } on, so check those lines by hand too." ;;
       "")
-        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run mindstone doctor, and check that every variable the file uses is set." ;;
+        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set." ;;
       *)
-        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Run mindstone doctor, and check that every variable the file uses is set." ;;
+        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set." ;;
     esac
   fi
   _msa_env_local_restore_streams
   _msa_env_local_close_saved
-  [[ -z "${caller_command}" ]] || eval "${caller_command}"
+  _msa_env_local_run_caller_trap "${caller_command}" "${status}"
   builtin exit "${status}"
+}
+# The caller's EXIT trap command, with $? set to the status the start ends with, as bash would give it.
+_msa_env_local_run_caller_trap() {
+  [[ -n "$1" ]] || return 0
+  ( builtin exit "$2" ) 2>/dev/null
+  eval "$1"
 }
 
 if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
@@ -214,22 +237,15 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   unset -f exit
   [[ -z "${_msa_env_local_caller_exit}" ]] || eval "${_msa_env_local_caller_exit}"
   _msa_env_local_close_saved
-  # A job env.local started in the background stays running, but bash no longer reports how it ended: that report
-  # quotes the job's command line. The caller's own jobs are left as they were.
-  for _msa_env_local_job in $(jobs -p 2>/dev/null); do
-    case "${_msa_env_local_caller_jobs}" in
-      *" ${_msa_env_local_job} "*) ;;
-      *) disown "${_msa_env_local_job}" 2>/dev/null || true ;;
-    esac
-  done
+  _msa_env_local_disown_new
   _msa_env_local_restore_flags="${_msa_env_local_caller_flags}"
   unset -v _msa_env_local_exit_status _msa_env_local_verdict_now _msa_env_local_status _msa_env_local_caller_trap \
     _msa_env_local_caller_flags _msa_env_local_caller_exit _msa_env_local_caller_jobs _msa_env_local_fd \
-    _msa_env_local_out_fd _msa_env_local_try _msa_env_local_job _msa_env_local_stderr_open
+    _msa_env_local_out_fd _msa_env_local_try _msa_env_local_stderr_open
   # The caller's own trace settings, last, so the lines above aren't traced for it.
   [[ "${_msa_env_local_restore_flags}" != *v* ]] || set -v
   [[ "${_msa_env_local_restore_flags}" != *x* ]] || set -x
   unset -v _msa_env_local_restore_flags
 fi
 unset -f _msa_env_local_say _msa_env_local_say_saved _msa_env_local_close_saved _msa_env_local_restore_streams \
-  _msa_env_local_verdict _msa_env_local_stopped
+  _msa_env_local_verdict _msa_env_local_stopped _msa_env_local_disown_new _msa_env_local_run_caller_trap
