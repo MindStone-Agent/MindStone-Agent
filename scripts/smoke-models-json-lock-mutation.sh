@@ -36,13 +36,24 @@
 #   L8    the lock's wait doubled (10 s): the gateway blocks past 5 s                         T-1.2 gateway busy (DELETE)
 #   L9    the gateway's DELETE blocks 3 s after its write                                     T-1.2 gateway no lock held (median)
 #   L10   the gateway's DELETE blocks 400 ms before every write, with no lock held            T-1.2 gateway no lock held (median)
-#   L11   the lock is retried every 300 ms, not 5 ms                                          T-1.2 release to acquire (median)
-#   L12   the lock is retried every 900 ms, not 5 ms                                          T-1.2 release to acquire (median)
-#   L15   the lock is retried every 150 ms                                                    T-1.2 release to acquire (median)
-#   L16   the lock is retried every 225 ms                                                    T-1.2 release to acquire (median)
-#   L13   the retry slows to 700 ms after half a second of waiting                            T-1.2 gateway live holder lag (median)
-#   L14   the retry backs off exponentially (doubling every 100 ms of waiting, up to 1 s)    T-1.2 gateway live holder lag (median)
+#   L11   the lock is retried every 300 ms, not 5 ms                                          T-1.2 retry trace (fresh holder)
+#   L12   the lock is retried every 900 ms                                                    T-1.2 retry trace (fresh holder)
+#   L15   the lock is retried every 150 ms                                                    T-1.2 retry trace (fresh holder)
+#   L16   the lock is retried every 225 ms                                                    T-1.2 retry trace (fresh holder)
+#   L13   the retry slows to 700 ms after half a second of waiting                            T-1.2 retry trace (fresh holder)
+#   L14   the retry backs off exponentially (doubling every 100 ms of waiting, up to 1 s)    T-1.2 retry trace (fresh holder)
+#   X1    the retry slows to 700 ms after 1 s of waiting                                      T-1.2 retry trace (fresh holder)
+#   X2    the retry sleeps until the deadline after 1 s of waiting                            T-1.2 retry trace (fresh holder)
+#   R100  the lock is retried every 100 ms                                                    T-1.2 retry trace (fresh holder)
+#   R80   the lock is retried every 80 ms                                                     T-1.2 retry trace (fresh holder)
+#   JIT   the retry is jittered (5 ms, plus or minus up to 3 ms)                              T-1.2 retry trace (fresh holder)
+#   MC1   the lock's clock is wired from an environment variable                              T-1.2 clock test-only (process.env)
+#   MC2   a production caller passes the lock a sleep                                         T-1.2 clock test-only (a call passes a clock)
+#   RC1   the real path's sleep does nothing (the waiter spins)                               T-1.2 real clock busy (CPU)
+#   RC2   the wait's timeout never fires                                                      T-1.2 real clock busy (never ends)
 #   L17   the gateway blocks 800 ms on the first admin write after an idle second             T-1.2 gateway isolated writes (median)
+#   X3    the gateway blocks 800 ms just after answering the first write after an idle second T-1.2 gateway isolated writes (median)
+#   WS1   a name of only spaces answered with the length rule                                 R3 a name of only spaces
 #   P1    the preset registration answers a busy lock as unreadable                           T-1.2 gateway busy (preset)
 #   P2    the enterprise registration answers a busy lock as unwritable                       T-1.2 gateway busy (enterprise)
 #   P3    the enterprise DELETE answers a busy lock as unreadable                             T-1.2 gateway busy (DELETE)
@@ -120,7 +131,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-models-json-lock.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 A1 N1 N2 N4 N5 N6 J1 J2 SP1 SP2 L11 L12 L15 L16 L13 L14 L17"
+ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 A1 N1 N2 N4 N5 N6 J1 J2 SP1 SP2 L11 L12 L15 L16 L13 L14 X1 X2 R100 R80 JIT MC1 MC2 RC1 RC2 L17 X3 WS1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -153,7 +164,7 @@ run_mutant() {
 }
 if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
-mutate "${MODELS_LOCK}" '  return withFileLock(modelsFileLockPath(agentDir), "models.json", body);' '  return body();'
+mutate "${MODELS_LOCK}" '  return withFileLock(modelsFileLockPath(agentDir), "models.json", body, clock);' '  return body();'
 run_mutant M0 "T-1.1 two processes adding 50 ids each keep all 100"
 
 mutate "${LOCAL_MODELS}" '  if (linkRefusal) return { path: isolatedModelsPath(agentDir), wrote: false, providerId, modelCount: 0, error: linkRefusal };' '  void linkRefusal;'
@@ -171,7 +182,7 @@ run_mutant M25d "T-1.3 gateway: DELETE /admin/providers/enterprise-openai answer
 mutate "${FILE_LOCK}" 'export const STALE_LOCK_MS = 2_000;' 'export const STALE_LOCK_MS = 0;'
 run_mutant L1 "T-1.2 upsertIsolatedProvider waits for a live holder and writes only after it releases: the holder's lock was taken from it while it held it"
 
-mutate "${FILE_LOCK}" '        if (Date.now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS) {' '        if (Date.now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS * 1000) {'
+mutate "${FILE_LOCK}" '        if (now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS) {' '        if (now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS * 1000) {'
 run_mutant L2 "T-1.2 a stale lock \(a crashed writer's, 10 s old\) is broken"
 
 mutate "${LOCAL_MODELS}" '    if (isModelsFileBusy(error)) return busy(isolatedModelsPath(agentDir));' '    void busy;'
@@ -314,30 +325,72 @@ run_mutant J1 "R3 a zero-width non-joiner or joiner is refused unless it stands 
 mutate "${VALUES}" '  return test(LETTER, after) || test(MARK, after) || test(DIGIT, after) || test(EMOJI, after);' '  return test(LETTER, after) || test(DIGIT, after) || test(EMOJI, after);'
 run_mutant J2 "R3 joiners inside words and emoji sequences are accepted: case Bengali ra with ya-phala"
 
-mutate "${VALUES}" '      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) {' '      if (codeOf(characters[index + 1]) === SPACE) {'
+mutate "${VALUES}" '      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) return SPACE_RULE;' '      if (codeOf(characters[index + 1]) === SPACE) return SPACE_RULE;'
 run_mutant SP1 "R3 a name with a space at the start or the end, or two spaces in a row, is refused: case a space at the start"
 
-mutate "${VALUES}" '      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) {' '      if (index === 0 || index === characters.length - 1) {'
+mutate "${VALUES}" '      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) return SPACE_RULE;' '      if (index === 0 || index === characters.length - 1) return SPACE_RULE;'
 run_mutant SP2 "R3 a name with a space at the start or the end, or two spaces in a row, is refused: case two spaces in a row"
 
-# A slow retry also slows T-1.1's 20 races of 100 contended writes to many minutes, so these run it once.
-mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(300);'
-MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L11 "T-1.2 a waiter takes the lock within 40 ms of another process releasing it \(median of 25, random holds\): the median from release to acquire was"
+# Every other retry fails the retry trace on every run (TRACE). A slow retry also slows T-1.1's 20 races of 100
+# contended writes to many minutes, so these run the race once.
+TRACE="T-1.2 retry trace \(withFileLock\): a fresh holder makes the waiter sleep exactly 5 ms between tries .*: sleep [0-9]+ of [0-9]+ was"
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(300);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L11 "${TRACE}"
 
-mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(900);'
-MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L12 "T-1.2 a waiter takes the lock within 40 ms of another process releasing it \(median of 25, random holds\): the median from release to acquire was"
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(900);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L12 "${TRACE}"
 
-mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(150);'
-MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L15 "T-1.2 a waiter takes the lock within 40 ms of another process releasing it \(median of 25, random holds\): the median from release to acquire was"
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(150);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L15 "${TRACE}"
 
-mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(225);'
-MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L16 "T-1.2 a waiter takes the lock within 40 ms of another process releasing it \(median of 25, random holds\): the median from release to acquire was"
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(225);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L16 "${TRACE}"
 
-mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(Date.now() > deadline - 4500 ? 700 : 5);'
-MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L13 "T-1.2 gateway: a CLI process holds the lock 1 s or 1.6 s; .*: the write's median lag after the holder's release was"
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(now() > deadline - 4500 ? 700 : LOCK_RETRY_MS);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L13 "${TRACE}"
 
-mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(Math.min(1000, 5 * 2 ** Math.floor((Date.now() - (deadline - LOCK_WAIT_MS)) / 100)));'
-MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L14 "T-1.2 gateway: a CLI process holds the lock 1 s or 1.6 s; .*: the write's median lag after the holder's release was"
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(Math.min(1000, LOCK_RETRY_MS * 2 ** Math.floor((now() - (deadline - LOCK_WAIT_MS)) / 100)));'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L14 "${TRACE}"
+
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(now() > deadline - 4000 ? 700 : LOCK_RETRY_MS);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant X1 "${TRACE}"
+
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(now() > deadline - 4000 ? Math.max(LOCK_RETRY_MS, deadline - now()) : LOCK_RETRY_MS);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant X2 "${TRACE}"
+
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(100);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant R100 "${TRACE}"
+
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(80);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant R80 "${TRACE}"
+
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(LOCK_RETRY_MS + Math.floor(Math.random() * 7) - 3);'
+run_mutant JIT "${TRACE}"
+
+# The clock is test-only: wired from the environment, or passed by a production caller.
+mutate "${FILE_LOCK}" '  const now = clock?.now ?? Date.now;' '  const now = clock?.now ?? (process.env.MINDSTONE_LOCK_CLOCK_SKEW_MS ? () => Date.now() + Number(process.env.MINDSTONE_LOCK_CLOCK_SKEW_MS) : Date.now);'
+run_mutant MC1 "T-1.2 the lock's clock and sleep are test-only: no built call passes them, and the lock reads no setting: packages/mindstone-core/dist/config/file-lock.js holds process.env"
+
+mutate "${LOCAL_MODELS}" '    return withModelsFileLock(agentDir, body);' '    return withModelsFileLock(agentDir, body, { sleep: () => undefined });'
+run_mutant MC2 "T-1.2 the lock's clock and sleep are test-only: no built call passes them, and the lock reads no setting: packages/mindstone-core/dist/provider/local-models.js passes withModelsFileLock a clock"
+
+# The real-clock wiring: a sleep that does nothing (the waiter spins), and a timeout that never fires.
+mutate "${FILE_LOCK}" '  const sleep = clock?.sleep ?? sleepSync;' '  const sleep = clock?.sleep ?? ((ms: number) => void ms);'
+run_mutant RC1 "T-1.2 real clock: a lock that can't be had gives .*: the wait used [0-9]+ ms of CPU"
+
+mutate "${FILE_LOCK}" '      if (now() > deadline) throw new FileLockTimeoutError(what);' '      if (now() < 0) throw new FileLockTimeoutError(what);'
+run_mutant RC2 "T-1.2 real clock: a lock that can't be had gives .*: the wait hadn't ended after"
+
+# The gateway blocks 800 ms just after answering the first write after an idle second.
+mutate "${GATEWAY_INDEX}" '      sendJson(res, 200, { ok: true, providerId, removed: removed.removed });' '      sendJson(res, 200, { ok: true, providerId, removed: removed.removed });
+      const idleFor = Date.now() - ((globalThis as { lastAdminWriteAt?: number }).lastAdminWriteAt ?? 0);
+      (globalThis as { lastAdminWriteAt?: number }).lastAdminWriteAt = Date.now();
+      if (idleFor > 1000) setImmediate(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800));'
+run_mutant X3 "T-1.2 gateway: with no lock held, an admin write after an idle spell .*: /health was held a median of"
+
+# A name of only spaces answered with the length rule again.
+mutate "${VALUES}" '    if (length < 1 || length > CONSOLE_MODEL_NAME_MAX) return' '    if (length < 1 || length > CONSOLE_MODEL_NAME_MAX || name.trim() === "") return'
+run_mutant WS1 "R3 a name of only spaces .*: case only a tab: answered"
 
 mutate "${GATEWAY_INDEX}" '      const removed = removeIsolatedProvider(agentDir, providerId);' '      const idleFor = Date.now() - ((globalThis as { lastAdminWriteAt?: number }).lastAdminWriteAt ?? 0);
       if (idleFor > 1000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);

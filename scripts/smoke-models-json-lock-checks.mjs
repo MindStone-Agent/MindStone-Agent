@@ -30,63 +30,50 @@ const [role, ...args] = process.argv.slice(2);
 
 const RACE_RUNS = Number(process.env.MODELS_LOCK_RACE_RUNS ?? 20);
 const RACE_IDS = 50;
-// The latency checks (T-1.2; plan 3.5: a wait for the lock blocks the event loop, Atomics.wait, for at most the
-// lock's 5 s wait). Fixed limits on a single time either flaked under load or let a slow lock pass, so each check
-// compares medians over several trials in the same run, except the busy check, which works on a scale load doesn't
-// reach. A retry period P leaves a gap spread evenly from 0 to P between a release and the next take; each limit sits
-// far enough below the gap a wrong retry leaves that its median can't fall under the limit by luck, and well above
-// what a 5 ms retry gives at about 20 busy processes (gaps of a few ms):
-// - release to acquire (core, no gateway): a holder in another process holds the lock a random 300 to 700 ms
-//   (seeded, the seed printed; MODELS_LOCK_SEED replays one) and releases it, 25 times; the median time from its
-//   release to this process taking the lock must be under RELEASE_TO_ACQUIRE_MEDIAN_MS, 40 ms. A 5 ms retry gives a
-//   few ms. A 150 ms retry gives gaps spread over 0 to 150 ms (median near 75 ms; its median falls under 40 ms in 25
-//   rounds with probability 0.6%, about once in 160 runs); a 225 ms retry 0.01%; 300 and 900 ms retries never. A random hold means no period can divide it;
-// - a live holder (gateway): a CLI process holds the lock 1 s or 1.6 s (LIVE_TRIALS trials; both under the lock's 2 s
-//   stale threshold, past which a live holder is treated as crashed, #680) while an admin write
-//   waits; the write's answer comes no later than the holder's release plus a lag whose median must be under
-//   LIVE_LAG_MEDIAN_MS, 100 ms. The lag is the write's own time minus the time the holder still held the lock after
-//   the write started. A 5 ms retry gives a few ms; a retry that slows to 700 ms after half a second gives lags over
-//   0 to 700 ms (its median falls under 100 ms in 9 trials with probability 0.45%, about once in 220 runs); an
-//   exponential backoff fails further out;
-// - no lock held, writes back to back (gateway): /health's median during back-to-back admin writes (at least
-//   WRITES, for at least WRITES_FOR_MS, 1 s) must be within WRITE_BLOCK_MEDIAN_MS, 100 ms, of its median over 2 s
-//   with no writes. A gateway that blocks 400 ms on every write fails;
-// - no lock held, isolated writes (gateway): ISOLATED_WRITES admin writes, each after more than 1.1 s with none; for
-//   each, the longest /health time in that write's window minus the no-writes median; the median of those must be
-//   under ISOLATED_EXTRA_MEDIAN_MS, 100 ms. A gateway that blocks 800 ms on the first write after an idle second
-//   fails, which the back-to-back median hides;
-// - a lock that can't be had (gateway): /health is held no longer than the lock's 5 s wait plus BUSY_SLACK_MS, 1 s.
-//   Kept as a fixed limit: a gateway waiting twice the wait is 4 s past it, and a load average near 100 moved this
-//   time by 337 ms.
+// Timing (T-1.2; plan 3.5: a wait for the lock blocks the event loop, Atomics.wait, for at most the lock's 5 s wait).
+// Statistical checks on the retry kept missing crafted retries (each tuning of a median left a new blind spot), so
+// the retry policy is checked exactly instead, and the median and lag checks on it are gone:
+// - the retry trace (core, a fake clock): the lock's wait takes an optional clock and sleep, for tests only; a check
+//   drives whole waits with a fake clock that advances by each sleep and records every sleep. Every sleep must be
+//   exactly LOCK_RETRY_MS (5 ms); a fresh holder makes the waiter give up with FileLockTimeoutError on the first try
+//   past the 5 s wait; a holder whose lock is older than 2 s by the fake clock is broken on the first try past 2 s;
+//   no holder means no sleep. Through withFileLock and through withModelsFileLock alike. Any other retry (slower,
+//   faster, backing off, jittered) fails it on every run;
+// - the clock is test-only: a check reads the built core, gateway and CLI and fails if any call passes a clock to the
+//   lock outside the lock's own modules, or if those modules read the environment or export anything mutable;
+// - one real-clock check of the production wiring, with wide bounds: a lock another process holds 200 ms and releases
+//   is taken within 2 s of the release; a lock that can't be had gives the busy answer between 4 s and 8 s, sleeping
+//   between tries (under 0.5 s of CPU over the wait; a waiter that spins uses seconds). It runs in a child, killed
+//   after 12 s, so a wait that never ends fails it instead of hanging the run, and the checks after it that would
+//   wait on a lock that can't be had fail by name instead of hanging;
+// - event-loop latency at the gateway is checked only by: /health's median during back-to-back admin writes (at
+//   least WRITES, for at least WRITES_FOR_MS, 1 s) within WRITE_BLOCK_MEDIAN_MS, 100 ms, of its median over 2 s with
+//   no writes; ISOLATED_WRITES admin writes, each after more than 1.1 s with none, where the longest /health time in
+//   each write's window (from its start to 1 s after its answer) past the median before the first write has a median
+//   under ISOLATED_EXTRA_MEDIAN_MS, 100 ms; and, when the lock can't be had, /health held no longer than the lock's
+//   5 s wait plus BUSY_SLACK_MS, 1 s (a gateway waiting twice the wait is 4 s past it; a load average near 100 moved
+//   this time by 337 ms). The live-holder check keeps its correctness (the write waits, writes after the release,
+//   and the holder keeps its lock) with no latency limit.
 // Each request goes on a connection of its own, so a kept-alive connection the gateway closed while its loop was
 // blocked can't reset the next request; a request that fails anyway fails the check by name.
 const LOCK_WAIT_MS = 5_000;
-const RELEASE_TO_ACQUIRE_MEDIAN_MS = 40;
-const RELEASE_TO_ACQUIRE_HOLD_MIN_MS = 300;
-const RELEASE_TO_ACQUIRE_HOLD_MAX_MS = 700;
-const RELEASE_TO_ACQUIRE_ROUNDS = 25;
-const LIVE_HOLDS_MS = [1_000, 1_600, 1_000, 1_600, 1_000, 1_600, 1_000, 1_600, 1_000];
-const LIVE_TRIALS = LIVE_HOLDS_MS.length;
-const LIVE_LAG_MEDIAN_MS = 100;
 const WRITES = 10;
 const WRITES_FOR_MS = 1_000;
 const WRITE_BLOCK_MEDIAN_MS = 100;
 const ISOLATED_WRITES = 5;
 const ISOLATED_IDLE_MS = 1_200;
+const ISOLATED_AFTER_MS = 1_000;
 const ISOLATED_EXTRA_MEDIAN_MS = 100;
 const BUSY_SLACK_MS = 1_000;
-const SEED = Number(process.env.MODELS_LOCK_SEED ?? Math.floor(Math.random() * 2 ** 31));
-// A small seeded generator (mulberry32), so a run's random holds can be replayed from its printed seed.
-function seededRandom(seed) {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+// The real-clock check's wide bounds: it proves the production wiring, it doesn't measure latency.
+const REAL_ACQUIRE_WITHIN_MS = 2_000;
+const REAL_BUSY_MIN_MS = 4_000;
+const REAL_BUSY_MAX_MS = 8_000;
+const REAL_BUSY_CPU_MAX_MS = 500;
+const REAL_BUSY_KILL_MS = 12_000;
+// Left by the real-clock check when the lock's wait never ends, so the checks that would wait on a lock that can't
+// be had fail by name instead of hanging (the gateway checks read it too).
+const WAIT_NEVER_ENDS = "lock-wait-never-ends";
 const BUSY = "models.json is busy; try again";
 const char = (code) => String.fromCodePoint(code);
 
@@ -110,25 +97,21 @@ if (role === "writer") {
   }
   process.exit(0);
 }
-if (role === "cycler") {
-  // Takes the lock once per "go <hold ms>" line, says "held <round> <time>", holds it that long, says
-  // "released <round> <time>" just before it lets go, and repeats <rounds> times.
-  const [agentDir, rounds] = args;
-  const { createInterface } = await import("node:readline");
-  const input = createInterface({ input: process.stdin });
-  say("ready");
-  let round = 0;
-  for await (const line of input) {
-    const [word, holdMs] = line.split(" ");
-    if (word !== "go") continue;
-    round += 1;
-    core.withModelsFileLock(agentDir, () => {
-      say(`held ${round} ${Date.now()}`);
-      sleepSync(Number(holdMs));
-      say(`released ${round} ${Date.now()}`);
-    });
-    if (round >= Number(rounds)) break;
+if (role === "busywait") {
+  // A real-clock wait on a lock that can't be had (a folder where the lock file goes): one writer call, its answer,
+  // how long it took and the CPU it used, as one JSON line.
+  const [agentDir] = args;
+  mkdirSync(join(agentDir, "models.json.lock"), { recursive: true });
+  const started = Date.now();
+  const cpu = process.cpuUsage();
+  let answer;
+  try {
+    answer = core.upsertIsolatedProvider(agentDir, "p", { name: "p", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "p-key", models: [{ id: "m1" }] });
+  } catch (error) {
+    answer = { threw: error instanceof Error ? error.message : String(error) };
   }
+  const used = process.cpuUsage(cpu);
+  say(`done ${JSON.stringify({ error: answer.error, wrote: answer.wrote, threw: answer.threw, took: Date.now() - started, cpuMs: Math.round((used.user + used.system) / 1000) })}`);
   process.exit(0);
 }
 if (role === "holder") {
@@ -176,6 +159,69 @@ function freshDir(label) {
 const mode = (path) => statSync(path).mode & 0o777;
 const bytes = (path) => readFileSync(path);
 const same = (a, b) => Buffer.compare(a, b) === 0;
+// The top-level arguments of the call whose "(" is at `open` in built JavaScript, as text; undefined when the call
+// can't be read to its ")". Strings, template literals (with their ${...} parts) and comments are skipped.
+function callArguments(text, open) {
+  const skipQuoted = (index, quote) => {
+    for (let at = index + 1; at < text.length; at += 1) {
+      if (text[at] === "\\") at += 1;
+      else if (text[at] === quote) return at;
+    }
+    return -1;
+  };
+  const skipTemplate = (index) => {
+    for (let at = index + 1; at < text.length; at += 1) {
+      if (text[at] === "\\") at += 1;
+      else if (text[at] === "`") return at;
+      else if (text[at] === "$" && text[at + 1] === "{") {
+        at = skipCode(at + 1);
+        if (at < 0) return -1;
+      }
+    }
+    return -1;
+  };
+  // From an opening bracket to its match; returns the match's index.
+  const skipCode = (index) => {
+    let depth = 0;
+    for (let at = index; at < text.length; at += 1) {
+      const character = text[at];
+      if (character === '"' || character === "'") at = skipQuoted(at, character);
+      else if (character === "`") at = skipTemplate(at);
+      else if (character === "/" && text[at + 1] === "/") at = text.indexOf("\n", at);
+      else if (character === "/" && text[at + 1] === "*") at = text.indexOf("*/", at) + 1;
+      else if ("([{".includes(character)) depth += 1;
+      else if (")]}".includes(character)) {
+        depth -= 1;
+        if (depth === 0) return at;
+      }
+      if (at < 0) return -1;
+    }
+    return -1;
+  };
+  const args = [];
+  let depth = 0;
+  let start = open + 1;
+  for (let at = open; at < text.length; at += 1) {
+    const character = text[at];
+    if (character === '"' || character === "'") at = skipQuoted(at, character);
+    else if (character === "`") at = skipTemplate(at);
+    else if (character === "/" && text[at + 1] === "/") at = text.indexOf("\n", at);
+    else if (character === "/" && text[at + 1] === "*") at = text.indexOf("*/", at) + 1;
+    else if ("([{".includes(character)) depth += 1;
+    else if (")]}".includes(character)) {
+      depth -= 1;
+      if (depth === 0) {
+        args.push(text.slice(start, at));
+        return args.map((arg) => arg.trim()).filter((arg) => arg.length > 0);
+      }
+    } else if (character === "," && depth === 1) {
+      args.push(text.slice(start, at));
+      start = at + 1;
+    }
+    if (at < 0) return undefined;
+  }
+  return undefined;
+}
 function leftovers(dir) {
   return existsSync(dir) ? readdirSync(dir).filter((name) => name.includes(".lock") || name.includes(".tmp-")) : [];
 }
@@ -339,36 +385,162 @@ if (role === "unit") {
     });
   }
 
-  // T-1.2 (3.5): how soon a waiter takes the lock once a holder in another process lets it go. The median of
-  // RELEASE_TO_ACQUIRE_ROUNDS rounds, each holding the lock a random time, so neither load on single rounds nor a retry
-  // period that happens to divide the hold decides it (see RELEASE_TO_ACQUIRE_MEDIAN_MS above).
-  await check(`T-1.2 a waiter takes the lock within ${RELEASE_TO_ACQUIRE_MEDIAN_MS} ms of another process releasing it (median of ${RELEASE_TO_ACQUIRE_ROUNDS}, random holds)`, async () => {
+  // T-1.2 (3.5): the retry policy, traced exactly on a fake clock. The lock's wait takes an optional clock and sleep
+  // (tests only); the fake clock advances by each sleep, and every sleep is recorded.
+  const PLANTED = "999999:a-holder";
+  // One whole wait. holder: "none" (no lock file), "fresh" (a lock the holder keeps fresh: its time moves with the
+  // fake clock) or "stale" (a lock left alone, so it ages by the fake clock). Returns what the wait did.
+  const traceWait = (label, holder, take) => {
+    const agentDir = freshDir(`trace-${label}-${holder}`);
+    const lockPath = join(agentDir, "models.json.lock");
+    if (holder !== "none") writeFileSync(lockPath, PLANTED);
+    const startedAt = holder === "none" ? Date.now() : Math.floor(statSync(lockPath).mtimeMs);
+    let fake = startedAt;
+    const sleeps = [];
+    let brokenAt;
+    const clock = {
+      now: () => fake,
+      sleep: (ms) => {
+        // A wait that never ends would loop here forever: past twice the wait's sleeps, the trace stops it.
+        if (sleeps.length > (2 * LOCK_WAIT_MS) / 5) throw new Error(`the wait went on past ${sleeps.length} sleeps (${fake - startedAt} ms by the fake clock)`);
+        if (brokenAt === undefined && holder === "stale" && !(existsSync(lockPath) && readFileSync(lockPath, "utf-8") === PLANTED)) brokenAt = fake - startedAt;
+        sleeps.push(ms);
+        fake += ms;
+        if (holder === "fresh") utimesSync(lockPath, fake / 1000, fake / 1000);
+      },
+    };
+    let ran = false;
+    let error;
+    try {
+      take(agentDir, lockPath, clock, () => { ran = true; });
+    } catch (caught) {
+      error = caught;
+    }
+    return { sleeps, elapsed: fake - startedAt, ran, error, brokenAt };
+  };
+  const otherSleeps = (sleeps) => {
+    const other = sleeps.findIndex((ms) => ms !== 5);
+    return other < 0 ? undefined : `sleep ${other + 1} of ${sleeps.length} was ${sleeps[other]} ms, not 5 ms (then ${sleeps.slice(other, other + 5).join(", ")} ms)`;
+  };
+  const lockWays = [
+    ["withFileLock", (agentDir, lockPath, clock, body) => core.withFileLock(lockPath, "trace", body, clock)],
+    ["withModelsFileLock", (agentDir, lockPath, clock, body) => core.withModelsFileLock(agentDir, body, clock)],
+  ];
+  for (const [label, take] of lockWays) {
+    await check(`T-1.2 retry trace (${label}): a fresh holder makes the waiter sleep exactly 5 ms between tries and give up with FileLockTimeoutError on the first try past the 5 s wait`, () => {
+      const missing = needs(label);
+      if (missing) return missing;
+      if (core.LOCK_RETRY_MS !== 5 || core.LOCK_WAIT_MS !== LOCK_WAIT_MS) return `the lock's retry is ${core.LOCK_RETRY_MS} ms and its wait ${core.LOCK_WAIT_MS} ms, not 5 ms and ${LOCK_WAIT_MS} ms`;
+      const wait = traceWait(label, "fresh", take);
+      console.log(`MEASURE T-1.2 retry trace (${label}, fresh holder): ${wait.sleeps.length} sleeps, ${wait.elapsed} ms by the fake clock, ${wait.error ? wait.error.name : "no error"}`);
+      const other = otherSleeps(wait.sleeps);
+      if (other) return other;
+      if (wait.ran) return "the body ran while the holder held the lock";
+      if (!(wait.error instanceof core.FileLockTimeoutError)) return `the wait ended with ${wait.error ? `${wait.error.name}: ${wait.error.message}` : "no error"}, not FileLockTimeoutError`;
+      return wait.elapsed === LOCK_WAIT_MS + 5 && wait.sleeps.length === LOCK_WAIT_MS / 5 + 1 ? undefined : `it gave up after ${wait.elapsed} ms and ${wait.sleeps.length} sleeps, not on the first try past ${LOCK_WAIT_MS} ms (${LOCK_WAIT_MS + 5} ms, ${LOCK_WAIT_MS / 5 + 1} sleeps)`;
+    });
+    await check(`T-1.2 retry trace (${label}): a lock older than 2 s by the fake clock is broken on the first try past 2 s, and the body runs`, () => {
+      const missing = needs(label);
+      if (missing) return missing;
+      const wait = traceWait(label, "stale", take);
+      console.log(`MEASURE T-1.2 retry trace (${label}, stale holder): broken at ${wait.brokenAt} ms, ${wait.sleeps.length} sleeps, the body ${wait.ran ? "ran" : "didn't run"} at ${wait.elapsed} ms`);
+      const other = otherSleeps(wait.sleeps);
+      if (other) return other;
+      if (wait.error) return `the wait ended with ${wait.error.name}: ${wait.error.message}`;
+      if (!wait.ran) return "the body didn't run";
+      return wait.brokenAt === 2_005 && wait.elapsed === 2_010 ? undefined : `the lock was broken at ${wait.brokenAt} ms and taken at ${wait.elapsed} ms, not on the first try past 2 s (2005 ms, taken at 2010 ms)`;
+    });
+    await check(`T-1.2 retry trace (${label}): with no holder, the body runs with no sleep`, () => {
+      const missing = needs(label);
+      if (missing) return missing;
+      const wait = traceWait(label, "none", take);
+      if (wait.error) return `the wait ended with ${wait.error.name}: ${wait.error.message}`;
+      if (!wait.ran) return "the body didn't run";
+      return wait.sleeps.length === 0 ? undefined : `it slept ${wait.sleeps.length} times (${wait.sleeps.slice(0, 5).join(", ")} ms)`;
+    });
+  }
+
+  // The clock and sleep are test-only: no built call outside the lock's own modules passes them, and those modules
+  // read no environment variable, use no global and export nothing mutable.
+  await check("T-1.2 the lock's clock and sleep are test-only: no built call passes them, and the lock reads no setting", () => {
+    const roots = ["mindstone-core", "mindstone-gateway", "mindstone-cli", "mindstone-pi-adapter"].map((name) => join(PROJECT_ROOT, "packages", name, "dist"));
+    const lockModules = [join(roots[0], "config", "file-lock.js"), join(roots[0], "provider", "models-file-lock.js")];
+    for (const path of lockModules) {
+      if (!existsSync(path)) return `${path.slice(PROJECT_ROOT.length + 1)} isn't built`;
+      const text = readFileSync(path, "utf-8");
+      for (const banned of ["process.env", "globalThis", "export let ", "export var "]) if (text.includes(banned)) return `${path.slice(PROJECT_ROOT.length + 1)} holds ${banned.trim()}`;
+    }
+    const lock = readFileSync(lockModules[0], "utf-8");
+    if (!lock.includes("clock?.now ?? Date.now") || !lock.includes("clock?.sleep ?? sleepSync")) return "the lock's defaults aren't Date.now and its own sleep";
+    const files = [];
+    const walk = (dir) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (entry.name.endsWith(".js") && !lockModules.includes(path)) files.push(path);
+      }
+    };
+    for (const root of roots) if (existsSync(root)) walk(root);
+    let calls = 0;
+    for (const path of files) {
+      const text = readFileSync(path, "utf-8");
+      for (const match of text.matchAll(/\b(withFileLock|withModelsFileLock)\(/g)) {
+        if (/function\s*$/.test(text.slice(Math.max(0, match.index - 12), match.index))) continue;
+        const args = callArguments(text, match.index + match[0].length - 1);
+        if (!args) return `a call to ${match[1]} in ${path.slice(PROJECT_ROOT.length + 1)} couldn't be read`;
+        calls += 1;
+        const allowed = match[1] === "withFileLock" ? 3 : 2;
+        if (args.length > allowed) return `${path.slice(PROJECT_ROOT.length + 1)} passes ${match[1]} a clock: ${args[allowed].slice(0, 80)}`;
+      }
+    }
+    // The scan has to have found the production calls (the connector queue, the approvals file, the models.json
+    // writers), or it proves nothing.
+    return calls >= 3 ? undefined : `only ${calls} calls to the lock were found in the built code`;
+  });
+
+  // One real-clock check of the production wiring, with wide bounds (it doesn't measure latency).
+  await check(`T-1.2 real clock: a lock another process holds 200 ms and releases is taken within ${REAL_ACQUIRE_WITHIN_MS} ms of the release`, async () => {
     const missing = needs("withModelsFileLock");
     if (missing) return missing;
-    const agentDir = freshDir("release-to-acquire");
-    const random = seededRandom(SEED);
-    const holds = Array.from({ length: RELEASE_TO_ACQUIRE_ROUNDS }, () => RELEASE_TO_ACQUIRE_HOLD_MIN_MS + Math.floor(random() * (RELEASE_TO_ACQUIRE_HOLD_MAX_MS - RELEASE_TO_ACQUIRE_HOLD_MIN_MS)));
-    const cycler = child(["cycler", agentDir, String(RELEASE_TO_ACQUIRE_ROUNDS)]);
-    await cycler.line("ready");
-    const gaps = [];
-    for (let round = 1; round <= RELEASE_TO_ACQUIRE_ROUNDS; round += 1) {
-      cycler.proc.stdin.write(`go ${holds[round - 1]}\n`);
-      await cycler.line(`held ${round} `);
-      let acquiredAt = 0;
-      core.withModelsFileLock(agentDir, () => { acquiredAt = Date.now(); });
-      const released = await cycler.line(`released ${round} `);
-      gaps.push(acquiredAt - Number(released.split(" ")[2]));
-    }
-    await cycler.exited;
-    const sorted = [...gaps].sort((a, b) => a - b);
-    const middle = sorted[Math.floor(sorted.length / 2)];
-    console.log(`MEASURE T-1.2 release to acquire (seed ${SEED}; holds ${Math.min(...holds)} to ${Math.max(...holds)} ms; gaps in ms, sorted): ${sorted.join(", ")}; median ${middle} ms`);
-    if (sorted[0] < 0) return `the lock was taken ${-sorted[0]} ms before the holder released it`;
-    return middle < RELEASE_TO_ACQUIRE_MEDIAN_MS ? undefined : `the median from release to acquire was ${middle} ms`;
+    const agentDir = freshDir("real-acquire");
+    const held = await startHolder(agentDir, 200);
+    if (held.why) return held.why;
+    let acquiredAt = 0;
+    core.withModelsFileLock(agentDir, () => { acquiredAt = Date.now(); });
+    const released = await held.holder.line("released");
+    await held.holder.exited;
+    const gap = acquiredAt - Number(released.split(" ")[1]);
+    console.log(`MEASURE T-1.2 real clock: taken ${gap} ms after the release`);
+    if (gap < 0) return `the lock was taken ${-gap} ms before the holder released it`;
+    return gap <= REAL_ACQUIRE_WITHIN_MS ? undefined : `the lock was taken ${gap} ms after the release`;
   });
+  await check(`T-1.2 real clock: a lock that can't be had gives "${BUSY}" between ${REAL_BUSY_MIN_MS / 1000} s and ${REAL_BUSY_MAX_MS / 1000} s, sleeping between tries (under ${REAL_BUSY_CPU_MAX_MS} ms of CPU)`, async () => {
+    const agentDir = freshDir("real-busy");
+    const waiter = child(["busywait", agentDir]);
+    let timer;
+    const outcome = await Promise.race([
+      waiter.line("done", REAL_BUSY_KILL_MS + 1_000).then((line) => JSON.parse(line.slice(5))),
+      new Promise((done) => { timer = setTimeout(() => done(undefined), REAL_BUSY_KILL_MS); }),
+    ]).catch(() => undefined);
+    clearTimeout(timer);
+    if (!outcome) {
+      waiter.proc.kill("SIGKILL");
+      writeFileSync(join(scratch, WAIT_NEVER_ENDS), "the real-clock check's wait never ended\n");
+      return `the wait hadn't ended after ${REAL_BUSY_KILL_MS / 1000} s`;
+    }
+    await waiter.exited;
+    console.log(`MEASURE T-1.2 real clock: the busy answer after ${outcome.took} ms, ${outcome.cpuMs} ms of CPU`);
+    if (outcome.threw) return `the writer threw (${outcome.threw})`;
+    if (outcome.error !== BUSY) return `the answer was ${JSON.stringify(outcome.error)} (wrote ${outcome.wrote})`;
+    if (outcome.took < REAL_BUSY_MIN_MS || outcome.took > REAL_BUSY_MAX_MS) return `the busy answer came after ${outcome.took} ms`;
+    return outcome.cpuMs < REAL_BUSY_CPU_MAX_MS ? undefined : `the wait used ${outcome.cpuMs} ms of CPU: it didn't sleep between tries`;
+  });
+  const waitNeverEnds = () => (existsSync(join(scratch, WAIT_NEVER_ENDS)) ? "not run: the lock's wait never ends (the real-clock check above), so this would hang" : undefined);
 
   // T-1.2 (3.5): a lock that can't be had within the wait gives the busy answer, and nothing is written.
   await check(`T-1.2 a lock that can't be had in 5 s gives "${BUSY}" and writes nothing`, () => {
+    const never = waitNeverEnds();
+    if (never) return never;
     const agentDir = freshDir("busy");
     core.upsertIsolatedProvider(agentDir, "p", provider([{ id: "m1" }]));
     const before = bytes(join(agentDir, "models.json"));
@@ -393,7 +565,7 @@ if (role === "unit") {
 
   // The CLI setup's busy message: a busy lock means try again, not "fix or remove that file".
   await check('the CLI setup answers a busy models.json with "try again", not "fix or remove that file"', async () => {
-    const missing = needs("runMindStoneConfigWizard");
+    const missing = needs("runMindStoneConfigWizard") ?? waitNeverEnds();
     if (missing) return missing;
     const runtime = freshDir("wizard-runtime");
     mkdirSync(join(runtime, "pi-agent", "models.json.lock"), { recursive: true });
@@ -914,6 +1086,16 @@ if (role === "unit") {
     ["a space at the end", "Llama "],
     ["two spaces in a row", "Llama  3"],
   ]));
+  await check("R3 a name of only spaces (a tab, U+3000, a plain space) gets the space rule's answer, not the length's", () => {
+    const missing = needs("checkConsoleModelValues");
+    if (missing) return missing;
+    for (const [label, name] of [["only a tab", chars(0x09)], ["only U+3000", chars(0x3000)], ["only a plain space", " "], ["three plain spaces", "   "]]) {
+      const answer = refusal({ id: "m1", name });
+      if (answer.ok || answer.field !== "name") return `case ${label}: gave ${JSON.stringify(answer.ok ? { ok: true } : answer).slice(0, 120)}`;
+      if (!answer.error.includes("start or end with a space")) return `case ${label}: answered "${answer.error}", not the space rule`;
+    }
+    return undefined;
+  });
   await check("R3 typographic punctuation is accepted in a name", () => needs("checkConsoleModelValues") ?? acceptedName([
     ["a right single quote", `Mistral${chars(0x2019)}s model`],
     ["an em dash and an ellipsis", `Llama ${chars(0x2014)} 70B${chars(0x2026)}`],
@@ -1079,57 +1261,53 @@ if (role === "gateway") {
   });
 
   // No lock held, isolated writes: a gateway that blocks only on the first write after an idle spell is hidden by the
-  // back-to-back median, so each of these writes comes after more than 1.1 s with none.
-  await check(`T-1.2 gateway: with no lock held, an admin write after an idle spell holds /health no more than ${ISOLATED_EXTRA_MEDIAN_MS} ms past its median with no writes (median of ${ISOLATED_WRITES} isolated writes)`, async () => {
+  // back-to-back median, so each of these writes comes after more than 1.1 s with none. Each write's window runs
+  // from its start to ISOLATED_AFTER_MS after its answer, so a block queued just after the answer is in it; the
+  // baseline is the samples before the first write, so no write's window is in it.
+  await check(`T-1.2 gateway: with no lock held, an admin write after an idle spell holds /health no more than ${ISOLATED_EXTRA_MEDIAN_MS} ms past its median before any write, from the write's start to ${ISOLATED_AFTER_MS} ms after its answer (median of ${ISOLATED_WRITES} isolated writes)`, async () => {
     const health = sampler();
     const answers = [];
     for (let write = 0; write < ISOLATED_WRITES; write += 1) {
       await new Promise((next) => setTimeout(next, ISOLATED_IDLE_MS));
       answers.push(await removeEnterprise());
     }
-    await settle();
+    await new Promise((next) => setTimeout(next, ISOLATED_AFTER_MS + 200));
     await health.stop();
     const refused = answers.find((answer) => answer.status !== 200);
     if (refused) return `a DELETE answered ${refused.status} ${JSON.stringify(refused.body)}`;
-    const overlaps = (sample, answer) => sample.startedAt <= answer.answeredAt && sample.endedAt >= answer.startedAt;
-    const quiet = health.timed.filter((sample) => !answers.some((answer) => overlaps(sample, answer))).map((sample) => sample.took);
-    if (quiet.length < 5) return `only ${quiet.length} /health samples were taken with no write`;
-    const baseline = median(quiet);
-    const extras = answers.map((answer) => Math.max(0, ...health.timed.filter((sample) => overlaps(sample, answer)).map((sample) => sample.took - baseline)));
-    console.log(`MEASURE T-1.2 /health around isolated admin writes: ${quiet.length} samples with no write, median ${baseline} ms; the longest past it in each write's window ${extras.map((extra) => Math.round(extra)).join(", ")} ms, median ${median(extras)} ms; the writes took ${answers.map((answer) => Math.round(answer.took)).join(", ")} ms`);
-    if (median(extras) >= ISOLATED_EXTRA_MEDIAN_MS) return `/health was held a median of ${median(extras)} ms past its no-write median by isolated writes`;
+    const inWindow = (sample, answer) => sample.startedAt <= answer.answeredAt + ISOLATED_AFTER_MS && sample.endedAt >= answer.startedAt;
+    const before = health.timed.filter((sample) => sample.endedAt < answers[0].startedAt).map((sample) => sample.took);
+    if (before.length < 5) return `only ${before.length} /health samples were taken before the first write`;
+    const baseline = median(before);
+    const extras = answers.map((answer) => Math.max(0, ...health.timed.filter((sample) => inWindow(sample, answer)).map((sample) => sample.took - baseline)));
+    console.log(`MEASURE T-1.2 /health around isolated admin writes: ${before.length} samples before the first write, median ${baseline} ms; the longest past it in each write's window (to ${ISOLATED_AFTER_MS} ms after its answer) ${extras.map((extra) => Math.round(extra)).join(", ")} ms, median ${median(extras)} ms; the writes took ${answers.map((answer) => Math.round(answer.took)).join(", ")} ms`);
+    if (median(extras) >= ISOLATED_EXTRA_MEDIAN_MS) return `/health was held a median of ${median(extras)} ms past its median before any write by isolated writes`;
     return healthFailures(health);
   });
 
-  // The live holder: the write waits, answers after the release, and keeps the holder's lock; and how soon it answers
-  // after the release (its lag) has a median under LIVE_LAG_MEDIAN_MS over LIVE_TRIALS trials. The holds are 1 s and
-  // 1.6 s, under the lock's 2 s stale threshold, since a holder past it is treated as crashed (#680).
-  await check(`T-1.2 gateway: a CLI process holds the lock 1 s or 1.6 s; the admin write waits for it, answers after the release, and its median lag after the release is under ${LIVE_LAG_MEDIAN_MS} ms (${LIVE_TRIALS} trials)`, async () => {
+  // The live holder: the write waits, writes after the release, and the holder keeps its lock. No latency limit: the
+  // retry is checked exactly by the retry trace, and its real-clock wiring by the real-clock check.
+  await check("T-1.2 gateway: a CLI process holds the lock 1.5 s; the admin write waits for it, answers after the release, and the holder keeps its lock", async () => {
     const missing = needs("withModelsFileLock");
     if (missing) return missing;
-    const lags = [];
-    for (const hold of LIVE_HOLDS_MS) {
-      const held = await startHolder(agentDir, hold);
-      if (held.why) return held.why;
-      await new Promise((next) => setTimeout(next, 100));
-      const removed = await removeEnterprise();
-      const released = await held.holder.line("released");
-      await held.holder.exited;
-      const releasedAt = Number(released.split(" ")[1]);
-      if (removed.status !== 200) return `with a ${hold} ms hold, the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
-      if (!released.endsWith("owned=true")) return `with a ${hold} ms hold, the gateway broke a live holder's lock`;
-      if (removed.answeredAt < releasedAt) return `with a ${hold} ms hold, the DELETE answered ${releasedAt - removed.answeredAt} ms before the holder released`;
-      // The write's own time minus the time the holder still held the lock after the write started.
-      lags.push(Math.round(removed.took - (releasedAt - removed.startedAt)));
-    }
-    const sorted = [...lags].sort((a, b) => a - b);
-    console.log(`MEASURE T-1.2 the admin write's lag after a live holder's release (holds ${LIVE_HOLDS_MS.join(", ")} ms; ms, sorted): ${sorted.join(", ")}; median ${median(lags)} ms`);
-    return median(lags) < LIVE_LAG_MEDIAN_MS ? undefined : `the write's median lag after the holder's release was ${median(lags)} ms`;
+    const held = await startHolder(agentDir, 1_500);
+    if (held.why) return held.why;
+    await new Promise((next) => setTimeout(next, 100));
+    const removed = await removeEnterprise();
+    const released = await held.holder.line("released");
+    await held.holder.exited;
+    const releasedAt = Number(released.split(" ")[1]);
+    console.log(`MEASURE T-1.2 the admin write answered ${removed.answeredAt - releasedAt} ms after a live 1.5 s holder's release`);
+    if (removed.status !== 200) return `the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
+    if (!released.endsWith("owned=true")) return "the gateway broke a live holder's lock";
+    if (removed.answeredAt < releasedAt) return `the DELETE answered ${releasedAt - removed.answeredAt} ms before the holder released`;
+    return undefined;
   });
 
   // Each route that writes models.json answers a busy lock and a link with its own 409.
   for (const [route, call] of Object.entries(routes)) {
     await check(`T-1.2 gateway: ${route} answers a lock that can't be had with 409 "${BUSY}", and /health is held no longer than the lock's wait (plus ${BUSY_SLACK_MS} ms)`, async () => {
+      if (existsSync(join(scratch, WAIT_NEVER_ENDS))) return "not run: the lock's wait never ends (the real-clock check), so this would hang the gateway";
       mkdirSync(join(agentDir, "models.json.lock"));
       const health = sampler();
       await new Promise((next) => setTimeout(next, 100));
@@ -1158,7 +1336,7 @@ if (role === "gateway") {
   finish();
 }
 
-if (!["unit", "gateway", "writer", "holder", "cycler"].includes(role)) {
+if (!["unit", "gateway", "writer", "holder", "busywait"].includes(role)) {
   console.log(`unknown role ${role}`);
   process.exit(2);
 }

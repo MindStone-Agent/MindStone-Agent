@@ -9,29 +9,36 @@
 #          check per writer; a lock that can't be had in 5 s gives "models.json is busy; try again" in core, in the
 #          CLI setup's message (try again, not "fix or remove that file") and a 409 from each gateway route that
 #          writes models.json (the enterprise DELETE, the preset registration, the enterprise registration).
-#          Latency, measured against the same run with medians, since a fixed limit on a single time either flaked
-#          under load or let a slow lock pass:
-#            release to acquire  a holder in another process holds the lock a random 300 to 700 ms (seeded; the seed
-#                                is printed, MODELS_LOCK_SEED replays it) and releases it, 25 times; the median from
-#                                its release to this process taking the lock is under 40 ms. The lock is retried
-#                                every 5 ms (a few ms under 20 busy processes); a 150 ms retry gives about 75 ms
-#                                and passes by luck with probability 0.6%, slower retries never. A random hold
-#                                means no retry period can divide it;
-#            a live holder       at the gateway, over 9 trials a CLI process holds the lock 1 s or 1.6 s (under the
-#                                2 s stale threshold, #680) while an admin write waits; the median lag from the
-#                                release to the write's answer is under 100 ms (a few ms at 20 busy processes; a
-#                                retry that slows to 700 ms after half a second passes by luck with probability
-#                                0.45%, an exponential backoff never);
-#            no lock held        at the gateway, /health's median during back-to-back admin writes (at least 10,
-#                                for at least 1 s) is within 100 ms of its median over 2 s with no writes (a 400 ms
-#                                block on every write fails);
-#            isolated writes     5 admin writes, each after more than 1.1 s with none; the median of the longest
-#                                /health time in each write's window past the no-write median is under 100 ms (a
-#                                gateway that blocks 800 ms on the first write after an idle second fails, which
-#                                the back-to-back median hides);
+#          Timing. The median and lag checks on the retry are gone: each tuning of their statistics left a blind
+#          spot the next crafted retry aimed at. The retry is now checked exactly, and its wiring once on the real
+#          clock:
+#            retry trace         the lock's wait takes an optional clock and sleep, for tests only; whole waits run
+#                                on a fake clock that advances by each sleep, with every sleep recorded, through
+#                                withFileLock and withModelsFileLock: every sleep is exactly 5 ms; a fresh holder
+#                                makes the waiter give up with FileLockTimeoutError on the first try past 5 s; a
+#                                lock older than 2 s by the fake clock is broken on the first try past 2 s; no
+#                                holder means no sleep. Any other retry fails it, on every run;
+#            test-only clock     the built core, gateway and CLI pass the lock no clock outside its own modules,
+#                                and those modules read no environment variable and export nothing mutable;
+#            real clock          with the real clock and wide bounds, to prove the production wiring (not to
+#                                measure latency): a lock another process holds 200 ms is taken within 2 s of its
+#                                release; a lock that can't be had gives the busy answer between 4 s and 8 s,
+#                                using under 0.5 s of CPU (a waiter that spins uses seconds). It runs in a child
+#                                killed after 12 s, so a wait that never ends fails it, and the later checks that
+#                                would wait on such a lock fail by name instead of hanging.
+#          Event-loop latency at the gateway is checked only by these three:
+#            no lock held        /health's median during back-to-back admin writes (at least 10, for at least 1 s)
+#                                is within 100 ms of its median over 2 s with no writes (a 400 ms block on every
+#                                write fails);
+#            isolated writes     5 admin writes, each after more than 1.1 s with none; the longest /health time in
+#                                each write's window, from its start to 1 s after its answer, past the median before
+#                                the first write, has a median under 100 ms (a gateway that blocks 800 ms on the
+#                                first write after an idle second, before or just after answering, fails);
 #            a busy lock         /health is held no longer than the lock's 5 s wait plus 1 s. Kept as a fixed limit:
 #                                a gateway waiting twice the wait is 4 s past it, while a load average near 100
 #                                moved this time by 337 ms.
+#          The live-holder check at the gateway keeps its correctness (the write waits, answers after the release,
+#          and the holder keeps its lock) with no latency limit.
 #          Each request goes on a connection of its own, so a kept-alive connection the gateway closed while its
 #          loop was blocked can't reset the next request; a request that fails anyway fails its check by name.
 #   T-1.3  a linked models.json (and a dangling link) is refused by every writer in core and by each gateway route

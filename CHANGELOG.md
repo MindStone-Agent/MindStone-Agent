@@ -27,7 +27,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
       - **Ids:** an id the Console adds must be visible ASCII: letters, digits and ASCII punctuation. Every Ollama, Hugging Face and LM Studio id we know of is ASCII, and an id outside it could look exactly like another. Ids written to `models.json` any other way are unchanged.
       - **Names:** a display name is 1 to 100 characters, holds no control or bidi character, and follows the plain-value rule. It also holds none of the characters that can hide text. It is refused for:
         - a control, format (the bidi marks and overrides among them), surrogate, private-use, line separator or paragraph separator character;
-        - a default-ignorable code point (the Hangul fillers, the variation selectors, the Mongolian free variation selectors, the tag characters and others), the blank Braille pattern, or a Hangul filler;
+        - a default-ignorable code point (the variation selectors, the Mongolian free variation selectors, the tag characters and others), a Hangul filler, or the blank Braille pattern;
         - any space but the plain space, a space at the start or the end, or two spaces in a row;
         - a variation selector (U+FE0E or U+FE0F) anywhere but straight after an emoji. Keycaps count as emoji: `#`, `*` and `0` to `9`;
         - a zero-width joiner or non-joiner anywhere but between two characters that aren't ASCII. The character before it must be a letter, a mark, an emoji, or a variation selector or skin-tone modifier that follows an emoji. The character after it must be a letter, a mark, a digit or an emoji.
@@ -39,16 +39,28 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
         - subdivision flags, such as Scotland's;
         - ideographic and Mongolian variation selectors;
         - the soft hyphen and the no-break space.
-      - **What it accepts that renders blank:** a few rare characters render blank but aren't in these classes, such as U+1D159, and are accepted.
+      - **What it accepts that may hide or show nothing:** these known cases pass the rule:
+        - unassigned code points;
+        - noncharacters;
+        - a name made only of combining marks;
+        - symbols that render blank, such as U+1D159;
+        - a variation selector after an emoji-class ASCII character (a digit, `#`, `*`), or after ©, ® or ™;
+        - a joiner between two non-ASCII Latin letters.
     - The cross-process lock helper moved to `config/file-lock.ts`, and the old path still exports it.
-  - `npm run smoke:models-json-lock` checks the lock with two processes adding 50 ids each (all 100 kept in 20 of 20 runs). It also checks the stale and busy cases, and that each writer waits for a live holder. It checks latency against the same run, using medians rather than a single time:
-    - over 25 rounds, each holding the lock a random 300 to 700 ms (the seed is printed), the median time from one process releasing the lock to another taking it is under 40 ms;
-    - at the gateway, over 9 trials with a CLI process holding the lock 1 s or 1.6 s, the median time from the release to the admin write's answer is under 100 ms;
-    - at the gateway, with no lock held, `/health`'s median during back-to-back admin writes is within 100 ms of its median with no writes;
-    - at the gateway, over 5 admin writes that each follow an idle spell of more than 1.1 s, the median of the longest `/health` time in each write's window, past the median with no writes, is under 100 ms;
-    - when the lock can't be had, `/health` is held for no longer than the 5 s wait plus 1 s.
+  - `npm run smoke:models-json-lock` checks the lock with two processes adding 50 ids each (all 100 kept in 20 of 20 runs). It also checks the stale and busy cases, and that each writer waits for a live holder. It checks the lock's timing as follows.
+    - **Retry timing is checked exactly.** The lock's wait takes an optional clock and sleep as a parameter on the call. Tests use it; production callers pass nothing, and no setting can select it. The smoke drives whole waits on a fake clock and records every sleep, through `withFileLock` and `withModelsFileLock`:
+      - every sleep is exactly 5 ms (`LOCK_RETRY_MS`);
+      - with a fresh holder, the waiter gives up on the first try past the 5 s wait;
+      - a lock older than 2 s is broken on the first try past 2 s;
+      - with no holder, nothing sleeps.
+    - **The clock stays test-only.** The smoke reads the built code: no call outside the lock's own modules passes it a clock, and those modules read no environment variable and export nothing mutable.
+    - **The production wiring is checked once on the real clock, with wide bounds.** A lock another process holds 200 ms is taken within 2 s of its release. A lock that can't be had gives the busy answer between 4 s and 8 s, using under 0.5 s of CPU.
+    - **The median and lag checks on the retry were removed.** Event-loop latency at the gateway is now checked only by:
+      - `/health`'s median during back-to-back admin writes, within 100 ms of its median with no writes;
+      - 5 admin writes that each follow an idle spell of more than 1.1 s: the longest `/health` time in each write's window, from its start to 1 s after its answer, must have a median under 100 ms past the median before the first write;
+      - when the lock can't be had, `/health` held for no longer than the 5 s wait plus 1 s.
 
-    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (54 mutants), and each must fail its own named check.
+    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (65 mutants), and each must fail its own named check.
 
 ### Fixed
 - **`npm run smoke:docker-stack` passes where Docker Compose is installed (#666).** It doesn't change the product. Two of its compose checks predated the sandbox's egress proxy (#308), which pins its DNS search domain and sits on the `sandbox` and `outbound` networks on purpose. The DNS check now expects exactly the gateway and the egress proxy to pin theirs, both to `.`, so it fails if either loses it or another service gains one. The network check now expects the egress proxy on `sandbox` and `outbound`. Both services' pins are also read from `deploy/docker/compose.yml` directly, so a machine without Compose checks them too. `compose.yml`'s comment on the `sandbox` network now names the egress proxy.

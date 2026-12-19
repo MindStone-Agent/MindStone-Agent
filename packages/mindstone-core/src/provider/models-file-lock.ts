@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { FileLockTimeoutError, withFileLock } from "../config/file-lock.js";
+import { FileLockTimeoutError, withFileLock, type FileLockClock } from "../config/file-lock.js";
 
 /**
  * The answer a models.json writer gives when another process holds the lock past
@@ -31,10 +31,11 @@ export function modelsFileLockPath(agentDir: string): string {
  * this lock again. A wait for the lock blocks the event loop (Atomics.wait) for at
  * most LOCK_WAIT_MS; a lock older than STALE_LOCK_MS is from a crashed writer and
  * is broken. Throws FileLockTimeoutError when the lock can't be had in time.
+ * `clock` is for tests only (FileLockClock); production callers pass nothing.
  */
-export function withModelsFileLock<T>(agentDir: string, body: () => T): T {
+export function withModelsFileLock<T>(agentDir: string, body: () => T, clock?: FileLockClock): T {
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-  return withFileLock(modelsFileLockPath(agentDir), "models.json", body);
+  return withFileLock(modelsFileLockPath(agentDir), "models.json", body, clock);
 }
 
 /** Whether `error` is the models.json lock's timeout. */

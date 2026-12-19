@@ -80,6 +80,7 @@ const TEXT_SELECTOR = 0xfe0e;
 const EMOJI_SELECTOR = 0xfe0f;
 const SPACE = 0x20;
 const BLANK_LOOKING: ReadonlySet<number> = new Set([0x2800, 0x115f, 0x1160, 0x3164, 0xffa0]);
+const SPACE_RULE = "name can't start or end with a space, or hold two spaces in a row";
 
 const codeOf = (character: string | undefined): number => (character === undefined ? -1 : (character.codePointAt(0) ?? -1));
 const isJoiner = (character: string | undefined): boolean => codeOf(character) === ZERO_WIDTH_JOINER || codeOf(character) === ZERO_WIDTH_NON_JOINER;
@@ -105,6 +106,8 @@ function joinsBefore(after: string | undefined): boolean {
  * rule and never repeats the name.
  */
 export function consoleModelNameProblem(name: string): string | undefined {
+  // A name of only spaces (a tab or an ideographic space included) gets the space rule's answer.
+  if (name.trim() === "") return SPACE_RULE;
   const characters = [...name];
   for (let index = 0; index < characters.length; index += 1) {
     const character = characters[index]!;
@@ -120,9 +123,7 @@ export function consoleModelNameProblem(name: string): string | undefined {
       continue;
     }
     if (code === SPACE) {
-      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) {
-        return "name can't start or end with a space, or hold two spaces in a row";
-      }
+      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) return SPACE_RULE;
       continue;
     }
     if (REFUSED_CLASS.test(character)) return "name can't hold control, format, private-use or separator characters";
@@ -174,7 +175,7 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
     const name = record.name;
     if (typeof name !== "string") return { ok: false, field: "name", error: "name must be a string" };
     const length = [...name].length;
-    if (length < 1 || length > CONSOLE_MODEL_NAME_MAX || name.trim() === "") return { ok: false, field: "name", error: `name must be 1 to ${CONSOLE_MODEL_NAME_MAX} characters` };
+    if (length < 1 || length > CONSOLE_MODEL_NAME_MAX) return { ok: false, field: "name", error: `name must be 1 to ${CONSOLE_MODEL_NAME_MAX} characters` };
     const characterProblem = consoleModelNameProblem(name);
     if (characterProblem) return { ok: false, field: "name", error: characterProblem.startsWith("name") ? characterProblem : `name: ${characterProblem}` };
     const nameProblem = plainValueProblem("name", name);
