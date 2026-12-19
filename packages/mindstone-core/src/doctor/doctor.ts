@@ -264,7 +264,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
           checks,
           "warn",
           "runtime.envLocal.unchecked",
-          `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand.`,
+          envLocal.uncheckedReason === "declare"
+            ? `env.local line ${envLocal.uncheckedFrom} uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value. Lines before it may also need export, and lines after it are not checked.`
+            : `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand.`,
           envLocal.path,
         );
       }

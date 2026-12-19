@@ -162,6 +162,9 @@ printf 'set -a\nA_N641=VAL641-1\nB_N641=VAL641-2\n' >"${FIX}/seta"
 printf 'declare -x FAKEA_N641=VAL641-declare-q7\nexport OK_N641=VAL641-ok\n' >"${FIX}/declarex"
 printf 'typeset -x FAKED_N641=VAL641-typeset-q7\nexport OK_N641=VAL641-ok\n' >"${FIX}/typesetx"
 printf 'FAKEC_N641=VAL641-declare-bare\ndeclare -x FAKEC_N641\n' >"${FIX}/declarebare"
+# `local` stops the doctor with the same reason. Not run through scripts/env.sh: bash stops there ("can only be used in
+# a function").
+printf 'local FAKEL_N641=VAL641-local\nexport OK_N641=VAL641-ok\n' >"${FIX}/localx"
 # More correct files: an `export` past the line the doctor stops at; a name scripts/env.sh exports itself before it
 # reads env.local (its default value, so the doctor's other checks don't change).
 printf 'FAKEB_N641=VAL641-1\nFAKEX_N641=$(true)\nexport FAKEB_N641\n' >"${FIX}/paststop"
@@ -173,6 +176,18 @@ printf 'export A_N641=VAL641-1\r\nB_N641=VAL641-2\r\n' >"${FIX}/crlf"
 printf 'export K_N641=VAL641-crlf-k\r\nexport J_N641=VAL641-crlf-j' >"${FIX}/crlfnofinal"
 printf 'export A_N641=VAL641-m1\r\nexport B_N641=VAL641-m2\nexport C_N641=VAL641-m3\r\n' >"${FIX}/crlfmixed"
 printf '# a comment\r\n# another comment\r\n' >"${FIX}/crlfcomments"
+# The CR count is over the whole file, whatever the reading does: a comment after a value in a CRLF file (it must not
+# stop the reading, and the lines after it count); the same with the comment on line 2; a value that spans lines (each
+# of its lines counts); a first line the doctor doesn't read (the count is still given); a comment after a bare
+# `export NAME`; and a bare `export NAME` ending in a CR, which bash rejects ("not a valid identifier", so set -e
+# stops scripts/env.sh): it must stay a stop. That last one isn't run through scripts/env.sh: bash's error quotes the
+# name.
+printf 'export A_N641=VAL641-c1 # note IN641CMTA\r\nexport B_N641=VAL641-c2\r\nexport C_N641=VAL641-c3\r\n' >"${FIX}/crlfcomment"
+printf 'export B_N641=VAL641-n2\r\nexport A_N641=VAL641-n1 # note IN641CMTB\r\nexport C_N641=VAL641-n3\r\nexport D_N641=VAL641-n4\r\n' >"${FIX}/crlfcount"
+printf 'export PEM_N641="-----BEGIN KEY-----\r\nIN641CRLFMULTI==\r\n-----END KEY-----"\r\nexport OK_N641=VAL641-ok\r\n' >"${FIX}/crlfmultiline"
+printf 'FAKE_N641=$(true)\r\nexport B_N641=VAL641-b\r\n' >"${FIX}/crlfstop"
+printf 'A_N641=VAL641-1\r\nexport A_N641 # note IN641CMTC\r\n' >"${FIX}/crlfbarecomment"
+printf 'export A_N641\r\n' >"${FIX}/crlfbareexport"
 # Over the 1 MiB cap: comment lines, 1 MiB and a byte.
 python3 -c 'import sys; data = ("# VAL641 filler line for the size cap\n" * 30000).encode()[:1048577]; data += b"#" * (1048577 - len(data)); open(sys.argv[1], "wb").write(data)' "${FIX}/large"
 
@@ -181,6 +196,8 @@ L_ONE='warn|runtime.envLocal|env.local line 1 looks like an assignment without e
 L_PASS='pass|runtime.envLocal|Every assignment in env.local starts with "export"'
 # The "line N onward not checked" line, for a line number.
 unchecked_line() { printf '%s' "warn|runtime.envLocal.unchecked|env.local line $1 onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand."; }
+# The same check's line when the stop is a declare, typeset or local line.
+declare_line() { printf '%s' "warn|runtime.envLocal.unchecked|env.local line $1 uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value. Lines before it may also need export, and lines after it are not checked."; }
 # The CRLF line for a count of lines.
 crlf_line() { if [[ "$1" == "1" ]]; then printf '%s' "warn|runtime.envLocal.crlf|1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh that value ends in a CR"; else printf '%s' "warn|runtime.envLocal.crlf|$1 lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh those values end in a CR"; fi; }
 L_MULTI_OF="the launchd service and the bare mindstone command read only"
@@ -194,8 +211,21 @@ E_CRLFNOFINAL="${L_PASS}
 $(crlf_line 1)"
 E_CRLFMIXED="${L_PASS}
 $(crlf_line 2)"
-E_DECLARE="$(unchecked_line 1)"
-E_DECLAREBARE="$(unchecked_line 2)"
+E_CRLFCOMMENT="${L_PASS}
+$(crlf_line 3)"
+E_CRLFCOUNT="${L_PASS}
+$(crlf_line 4)"
+E_CRLFMULTILINE="${L_PASS}
+warn|runtime.envLocal.multiline|env.local line 1 starts a value that spans lines; ${L_MULTI_OF} its first line
+$(crlf_line 4)"
+E_CRLFSTOP="$(unchecked_line 1)
+$(crlf_line 2)"
+E_CRLFBARECOMMENT="${L_PASS}
+$(crlf_line 2)"
+E_CRLFBAREEXPORT="$(unchecked_line 1)
+$(crlf_line 1)"
+E_DECLARE="$(declare_line 1)"
+E_DECLAREBARE="$(declare_line 2)"
 E_PASTSTOP="$(unchecked_line 2)"
 E_SPACES="${L_PASS}
 warn|runtime.envLocal.spaces|lines 1, 2, 3 and 5 of env.local have a character bash doesn't treat as a space; every scripts/env.sh start fails"
@@ -240,9 +270,11 @@ clean() {
 #      counts for them taken off), the whole document must equal the run with no env.local's, every key included
 #      (top-level fields, summary, every other check). No field is masked: the baseline is taken in the same smoke run
 #      with the same runtime folder and port, the report holds no timestamp or duration, and three smoke runs in a row
-#      passed with nothing masked. On the two scripts/env.sh runs where bash stops on the file (E12, E15), bash's own error
-#      lines ("<env.local>: line N: ...") are left out (#686: bash can quote the file there); every other line must
-#      be a line of the run with no env.local (mode bashfail).
+#      passed with nothing masked. On the two scripts/env.sh runs where bash stops on the file (E12, E15; mode
+#      bashfail:FORM), bash's own error line is pinned (B): exactly one line, "<env.local>: line N: " and then bash's
+#      fixed wording for that fixture, only N varying. Only that line is left out of W; every other line must be a line
+#      of the run with no env.local. F and E10 run on the whole output, bash's line included.
+#   B  (bashfail only) exactly one line of the output is bash's, in its pinned form.
 #   T1 every runtime.envLocal* check, title AND detail, matches one fixed template, in which only digits, our own
 #      path, an error code (E[A-Z0-9]+) and a byte count may vary; in JSON its keys are exactly id, severity, title
 #      and detail.
@@ -254,16 +286,25 @@ clean() {
 # Usage: node templates.mjs cli|json FILE ENV_LOCAL_PATH save|compare BASELINE_FILE [FIXTURE_FILE]
 cat >"${TEMP}/templates.mjs" <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
-const [mode, file, envLocalPath, action, baselineFile, fixtureFile] = process.argv.slice(2);
+const [modeArg, file, envLocalPath, action, baselineFile, fixtureFile] = process.argv.slice(2);
 const raw = readFileSync(file, "utf8");
-// bashfail: bash's own error lines on a file it can't source ("<env.local>: line N: ..."), left out (#686).
-const bashPrefix = `${envLocalPath}: line `;
+const P = envLocalPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// bashfail:FORM, a scripts/env.sh run where bash stops on the file (#686). Bash's own error line is pinned: exactly one
+// line, "<env.local>: line N: " and then bash's fixed wording for that fixture, with only N varying. Bash 3.2.57 and
+// 5.2.21 print the same wording for both fixtures. Only a line in that exact form is left out of W; F, and E10 in the
+// smoke, run on the whole output, bash's line included (it holds no fixture text).
+const BASH_FORMS = { spaces: "﻿export: command not found", unclosed: "unexpected EOF while looking for matching `\"'" };
+const bashForm = modeArg.startsWith("bashfail:") ? modeArg.slice("bashfail:".length) : undefined;
+const mode = bashForm !== undefined ? "bashfail" : modeArg;
+if (bashForm !== undefined && !(bashForm in BASH_FORMS)) { console.log(`B bad no pinned form named ${bashForm.slice(0, 20)}`); process.exit(0); }
+const bashLine = bashForm === undefined ? undefined : new RegExp(`^${P}: line \\d+: ${BASH_FORMS[bashForm].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 let bashLines = 0;
 const text = mode !== "bashfail" ? raw : raw.split("\n").filter((line) => {
-  const own = line.startsWith(bashPrefix) && /^\d+: /.test(line.slice(bashPrefix.length));
+  const own = bashLine.test(line);
   if (own) bashLines += 1;
   return !own;
 }).join("\n");
+if (mode === "bashfail") console.log(bashLines === 1 ? "B ok 1 line of bash's own, in its pinned wording" : `B bad ${bashLines} line(s) in bash's pinned wording, not exactly 1`);
 const plainLines = text.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
 let checks;
 if (mode === "cli" || mode === "bashfail") {
@@ -280,7 +321,6 @@ if (mode === "cli" || mode === "bashfail") {
   const body = JSON.parse(text);
   checks = (body.report ?? body).checks;
 }
-const P = envLocalPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const N = "(?:\\d+(?:, \\d+)* and \\d+|\\d+)";
 const ENVSH_DETAIL = `${P}: through scripts/env\\.sh \\(npm run mindstone, start-gateway\\.sh, the Docker entrypoint\\) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless MSA_ALLOW_HOST_PROVIDER_ENV=1 \\(docs/operations/ISOLATION\\.md\\)`;
 const MULTI = "the launchd service and the bare mindstone command read only";
@@ -289,6 +329,7 @@ const templates = [
   `warn\\|runtime\\.envLocal\\|lines ${N} of env\\.local look like assignments without export; add export at the start of each\\|${ENVSH_DETAIL}`,
   `pass\\|runtime\\.envLocal\\|Every assignment in env\\.local starts with "export"\\|${P}`,
   `warn\\|runtime\\.envLocal\\.unchecked\\|env\\.local line \\d+ onward not checked: the doctor doesn't read the shell syntax there\\. Lines before it may also need export; check every assignment in the file by hand\\.\\|${P}`,
+  `warn\\|runtime\\.envLocal\\.unchecked\\|env\\.local line \\d+ uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value\\. Lines before it may also need export, and lines after it are not checked\\.\\|${P}`,
   `warn\\|runtime\\.envLocal\\.unclosed\\|env\\.local line \\d+ opens a quote that is never closed; bash stops there, so every scripts/env\\.sh start fails\\|Fix: close the quote in ${P}`,
   `warn\\|runtime\\.envLocal\\.spaces\\|(?:env\\.local line \\d+ has|lines ${N} of env\\.local have) a character bash doesn't treat as a space; every scripts/env\\.sh start fails\\|Fix: replace it with a plain space or remove it \\(a byte order mark, a no-break space, a form feed, a carriage return\\) in ${P}`,
   `warn\\|runtime\\.envLocal\\.multiline\\|(?:env\\.local line \\d+ starts a value that spans lines; ${MULTI} its first line|lines ${N} of env\\.local start values that span lines; ${MULTI} their first line)\\|Fix: put each value on one line in ${P}`,
@@ -346,11 +387,11 @@ if (mode === "cli") {
   }
   console.log(bad.length === 0 ? `W ok ${plainLines.length} line(s)` : `W bad ${bad.length} output line(s) are neither in the run with no env.local nor an env.local template line: line(s) ${bad.slice(0, 12).join(", ")}`);
 } else if (mode === "bashfail") {
-  // Through scripts/env.sh on a file bash can't source: bash's own error lines ("<env.local>: line N: ...") are left
-  // out (#686, they can quote the file); every other line must be a line of the run with no env.local.
+  // Through scripts/env.sh on a file bash can't source: only bash's line in its pinned form (above) is left out; every
+  // other line must be a line of the run with no env.local.
   const allowed = new Set(base.lines);
   const bad = plainLines.map((line, i) => (allowed.has(line) ? 0 : i + 1)).filter((n) => n > 0);
-  console.log(bad.length === 0 ? `W ok ${plainLines.length} line(s), with bash's own ${bashLines} left out` : `W bad ${bad.length} output line(s) besides bash's own are not in the run with no env.local: line(s) ${bad.slice(0, 12).join(", ")}`);
+  console.log(bad.length === 0 ? `W ok ${plainLines.length} line(s), with bash's pinned ${bashLines} left out` : `W bad ${bad.length} output line(s) besides bash's pinned one are not in the run with no env.local: line(s) ${bad.slice(0, 12).join(", ")}`);
 } else {
   const now = withoutEnvLocal();
   const paths = [];
@@ -371,6 +412,7 @@ if (fixtureFile) {
     "through scripts/env.sh (npm run mindstone, start-gateway.sh, the docker entrypoint) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless msa_allow_host_provider_env=1 (docs/operations/isolation.md)",
     'every assignment in env.local starts with "export"',
     "onward not checked: the doctor doesn't read the shell syntax there. lines before it may also need export; check every assignment in the file by hand.",
+    "uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export name=value. lines before it may also need export, and lines after it are not checked.",
     "opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails fix: close the quote in",
     "has have a character bash doesn't treat as a space; every scripts/env.sh start fails fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in",
     "starts a value that spans lines; the launchd service and the bare mindstone command read only its first line start values that span lines; read only their first line fix: put each value on one line in",
@@ -379,7 +421,8 @@ if (fixtureFile) {
     "env.local is over 1 mib, so the doctor doesn't read it bytes",
   ].join("\n");
   const allowedText = `${base.text}\n${vocabulary}\n${envLocalPath.toLowerCase()}`;
-  const output = text.toLowerCase();
+  // The whole output, unfiltered: in mode bashfail, bash's pinned line too.
+  const output = raw.toLowerCase();
   const values = new Set();
   // Each line's value (after its first "=") and the whole line: a PEM body line like "MIIE...b3Rpbm==" has its
   // first "=" at its end, so its value alone would leave its text out.
@@ -401,12 +444,12 @@ if (fixtureFile) {
   console.log(found === 0 ? `F ok ${checked} fragment(s)` : `F bad ${found} fragment(s) of the fixture's values appear in the output (none of them is printed here)`);
 }
 NODE
-# tcheck LABEL MODE FILE BASELINE [FIXTURE]: run W, T1, T2 and (with a fixture) F on one doctor output. MODE bashfail
-# (a scripts/env.sh run where bash stops on the file) runs W and F only: the doctor printed no check there.
-# Its loop variable is local: bash scoping is dynamic, and a plain `id` here would overwrite the caller's.
+# tcheck LABEL MODE FILE BASELINE [FIXTURE]: run W, T1, T2 and (with a fixture) F on one doctor output. MODE
+# bashfail:FORM (a scripts/env.sh run where bash stops on the file) runs B, W and F only: the doctor printed no check
+# there. Its loop variable is local: bash scoping is dynamic, and a plain `id` here would overwrite the caller's.
 tcheck() {
   local out line tid ids="W T1 T2"
-  [[ "$2" != "bashfail" ]] || ids="W"
+  [[ "$2" != bashfail:* ]] || ids="B W"
   [[ -z "${5:-}" ]] || ids="${ids} F"
   out="$(node "${TEMP}/templates.mjs" "$2" "$3" "${ENV_LOCAL}" compare "$4" ${5:+"$5"} 2>&1 || true)"
   for tid in ${ids}; do
@@ -457,16 +500,17 @@ cli_case E1 "unexported lines are reported by number only" mixed "${E_MIXED}" en
 cli_case E5 "every assignment exported, with comments and blank lines: the line passes" exported "${L_PASS}" envsh
 cli_case E6 "no env.local: no env.local line" "" "" envsh bare
 cli_case E12 "lines that start with a character bash doesn't treat as a space are named by number" spaces "${E_SPACES}" bare
-# Through scripts/env.sh this file never reaches the doctor: bash itself stops on it. Bash's own error lines (which
-# can quote the line, #686) are left out of W and F and not searched by clean(); every other line of that output is
-# checked (W in mode bashfail, and F), and the doctor printed nothing at all.
+# Through scripts/env.sh this file never reaches the doctor: bash itself stops on it. Bash's own error line is pinned
+# (B: exactly one line, in bash's fixed wording) and only that line is left out of W; clean() (E10) and F search the
+# whole output, bash's line included, and the doctor printed nothing at all.
 use spaces
 envsh_rc=0
 envsh_out="$(with_timeout 20 ./scripts/mindstone doctor 2>&1)" || envsh_rc=$?
 if [[ ${envsh_rc} -ne 0 && ${envsh_rc} -ne 142 ]] && grep -q "command not found" <<<"${envsh_out}"; then pass E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
 same E12 "through scripts/env.sh the doctor printed no line of its own" "$(cli_lines "${envsh_out}")$(grep -c '^Result: ' <<<"${envsh_out}" | grep -v '^0$' || true)" ""
+clean E10 "the CLI output (spaces, envsh, bash's line included)" "${envsh_out}"
 printf '%s\n' "${envsh_out}" >"${TEMP}/cli.txt"
-tcheck "CLI envsh, spaces (bash stops)" bashfail "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json" "${FIX}/spaces"
+tcheck "CLI envsh, spaces (bash stops)" bashfail:spaces "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json" "${FIX}/spaces"
 for case in ${CLOSED_CASES}; do
   cli_case E14 "${case}: the doctor stops at line 2 and reports only line 1" "closed-${case}" "${E_CLOSED}" envsh bare
 done
@@ -475,11 +519,12 @@ use unclosed
 envsh_rc=0
 envsh_out="$(with_timeout 20 ./scripts/mindstone doctor 2>&1)" || envsh_rc=$?
 if [[ ${envsh_rc} -ne 0 && ${envsh_rc} -ne 142 ]] && grep -q "unexpected EOF" <<<"${envsh_out}"; then pass E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
-# As for E12: bash's own error lines on this path are left out (#686); every other line is checked, and the doctor
-# printed nothing.
+# As for E12: bash's one line is pinned and only it is left out of W; E10 and F search the whole output, and the
+# doctor printed nothing.
 same E15 "through scripts/env.sh the doctor printed no line of its own" "$(cli_lines "${envsh_out}")$(grep -c '^Result: ' <<<"${envsh_out}" | grep -v '^0$' || true)" ""
+clean E10 "the CLI output (unclosed, envsh, bash's line included)" "${envsh_out}"
 printf '%s\n' "${envsh_out}" >"${TEMP}/cli.txt"
-tcheck "CLI envsh, unclosed (bash stops)" bashfail "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json" "${FIX}/unclosed"
+tcheck "CLI envsh, unclosed (bash stops)" bashfail:unclosed "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json" "${FIX}/unclosed"
 cli_case E16 "export later on the same line: no false claim, the doctor stops at line 3" exportlater "${E_EXPORTLATER}" envsh bare
 cli_case E16 "set -a: no false claim, the doctor stops at line 1" seta "${E_SETA}" envsh bare
 cli_case E16 "declare -x NAME=value (the launchd service skips it): not checked, never a pass" declarex "${E_DECLARE}" envsh bare
@@ -492,6 +537,13 @@ cli_case E18 "a CRLF file is reported by a count of lines" crlf "${E_CRLF}" envs
 cli_case E18 "a CRLF file with no final line ending is reported" crlfnofinal "${E_CRLFNOFINAL}" envsh bare
 cli_case E18 "a file with mixed line endings is reported" crlfmixed "${E_CRLFMIXED}" envsh bare
 cli_case E18 "a CRLF file of comments only gets no CRLF line" crlfcomments "${L_PASS}" envsh bare
+cli_case E18 "a comment after a value in a CRLF file doesn't stop the reading; every line counts" crlfcomment "${E_CRLFCOMMENT}" envsh bare
+cli_case E18 "a comment after a value on line 2 of a CRLF file: all 4 lines count" crlfcount "${E_CRLFCOUNT}" envsh bare
+cli_case E18 "each line of a value that spans lines in a CRLF file counts" crlfmultiline "${E_CRLFMULTILINE}" envsh bare
+cli_case E18 "a CRLF file whose first line the doctor doesn't read still gets its count" crlfstop "${E_CRLFSTOP}" envsh bare
+cli_case E18 "a comment after a bare export in a CRLF file doesn't stop the reading" crlfbarecomment "${E_CRLFBARECOMMENT}" envsh bare
+cli_case E18 "a bare export ending in a CR stays a stop" crlfbareexport "${E_CRLFBAREEXPORT}" bare
+cli_case E16 "local NAME=value (the launchd service skips it): the declare reason, never a pass" localx "${E_DECLARE}" bare
 cli_case E13 "an env.local over 1 MiB is reported and not read" large "${E_LARGE}" envsh bare
 rm -rf "${ENV_LOCAL}"; mkdir "${ENV_LOCAL}"
 doctor_cli cli-folder envsh
@@ -551,6 +603,13 @@ json_case E18 "a CRLF file" crlf "${E_CRLF}"
 json_case E18 "a CRLF file with no final line ending" crlfnofinal "${E_CRLFNOFINAL}"
 json_case E18 "a file with mixed line endings" crlfmixed "${E_CRLFMIXED}"
 json_case E18 "a CRLF file of comments only" crlfcomments "${L_PASS}"
+json_case E18 "a comment after a value in a CRLF file" crlfcomment "${E_CRLFCOMMENT}"
+json_case E18 "a comment after a value on line 2 of a CRLF file" crlfcount "${E_CRLFCOUNT}"
+json_case E18 "a value that spans lines in a CRLF file" crlfmultiline "${E_CRLFMULTILINE}"
+json_case E18 "a CRLF file whose first line the doctor doesn't read" crlfstop "${E_CRLFSTOP}"
+json_case E18 "a comment after a bare export in a CRLF file" crlfbarecomment "${E_CRLFBARECOMMENT}"
+json_case E18 "a bare export ending in a CR" crlfbareexport "${E_CRLFBAREEXPORT}"
+json_case E16 "local NAME=value: the declare reason" localx "${E_DECLARE}"
 json_case E12 "lines with a character bash doesn't treat as a space" spaces "${E_SPACES}"
 for case in ${CLOSED_CASES}; do json_case E14 "${case}: the doctor stops at line 2" "closed-${case}" "${E_CLOSED}"; done
 json_case E15 "a quote never closed" unclosed "${E_UNCLOSED}"
@@ -616,6 +675,8 @@ if [[ "${up}" == "1" ]]; then
   route_case E17 "a value that spans lines" multiline "${E_MULTILINE}"
   route_case E18 "a CRLF file" crlf "${E_CRLF}"
   route_case E18 "a CRLF file with no final line ending" crlfnofinal "${E_CRLFNOFINAL}"
+  route_case E18 "a comment after a value in a CRLF file" crlfcomment "${E_CRLFCOMMENT}"
+  route_case E18 "a CRLF file whose first line the doctor doesn't read" crlfstop "${E_CRLFSTOP}"
   route_case E16 "declare -x NAME=value: not checked" declarex "${E_DECLARE}"
   route_case E16 "typeset -x NAME=value: not checked" typesetx "${E_DECLARE}"
   route_case E16 "an export past the stop" paststop "${E_PASTSTOP}"

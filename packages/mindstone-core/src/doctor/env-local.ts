@@ -38,8 +38,17 @@ export const ENV_SH_EXPORTED_NAMES: readonly string[] = Object.freeze([
  */
 const COMMAND_ASSIGNMENT = /^(export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=/;
 
-/** `export NAME [NAME...]` with no value, and at most a comment after it: it exports those names. */
-const BARE_EXPORT = /^export((?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)+)(?:[ \t]+(?:#.*)?)?$/;
+/** A command that starts with `declare`, `typeset` or `local`: the stop at such a line gets its own reason. */
+const LOADER_SKIPS = /^(?:declare|typeset|local)(?:[ \t]|$)/;
+
+/**
+ * `export NAME [NAME...]` with no value, and at most a comment after it: it exports those names. A comment runs to the
+ * end of the line, a CR included ([\s\S], not ".", which doesn't match a CR; a line holds no \n).
+ */
+const BARE_EXPORT = /^export((?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)+)(?:[ \t]+(?:#[\s\S]*)?)?$/;
+
+/** A line that, with its trailing CR set aside, is blank (spaces and tabs only) or a comment. */
+const BLANK_OR_COMMENT = /^[ \t]*(?:#|$)/;
 
 /** Characters JavaScript counts as white space (a BOM, a no-break space, a form feed, a CR, ...) that bash doesn't. */
 const NOT_A_BASH_SPACE = /[^\S \t]/;
@@ -59,12 +68,18 @@ export type EnvLocalScan = {
   unexportedLines: number[];
   /** Lines that start a value spanning lines: the CLI's loader (the launchd service) reads only the first line. */
   multilineLines: number[];
-  /** How many assignments end their line in \r (Windows line endings): under scripts/env.sh each such value ends in a CR. */
+  /**
+   * How many lines of the whole file end in \r (Windows line endings) and, with that CR set aside, aren't blank or a
+   * comment. Counted apart from the reading: where, or whether, it stops doesn't change this. A line inside a value
+   * that spans lines counts as its own line (bash keeps its CR in the value).
+   */
   crLines: number;
   /** Lines where a command starts with a character bash doesn't treat as a space. */
   badSpaceLines: number[];
   /** The first line the doctor doesn't read (shell syntax it doesn't model): nothing from there on is reported. */
   uncheckedFrom?: number;
+  /** Set when the line at uncheckedFrom starts with `declare`, `typeset` or `local` (the CLI's loader skips it). */
+  uncheckedReason?: "declare";
   /** The line of a quote that is never closed: bash fails there, so every start through scripts/env.sh does. */
   unclosedQuoteLine?: number;
 };
@@ -87,7 +102,9 @@ function readValue(lines: string[], start: number, from: number): ValueEnd {
   for (;;) {
     if (at >= line.length) return { kind: "ok", end: index };
     const ch = line[at]!;
-    if (ch === " " || ch === "\t") return /^[ \t]+(?:#.*)?$/.test(line.slice(at)) ? { kind: "ok", end: index } : UNSUPPORTED;
+    // A comment runs to the end of the line, a CR included ([\s\S]: "." doesn't match a CR, and a line holds no \n). A
+    // space and then a CR with no "#" stays unsupported: bash reads the CR as another word.
+    if (ch === " " || ch === "\t") return /^[ \t]+(?:#[\s\S]*)?$/.test(line.slice(at)) ? { kind: "ok", end: index } : UNSUPPORTED;
     if (ch === "'") {
       let close = line.indexOf("'", at + 1);
       while (close < 0) {
@@ -168,8 +185,8 @@ export function scanEnvLocal(text: string): EnvLocalScan {
   const exported = new Set<string>(ENV_SH_EXPORTED_NAMES);
   const badSpaceLines: number[] = [];
   const multilineLines: number[] = [];
-  let crLines = 0;
   let uncheckedFrom: number | undefined;
+  let uncheckedReason: "declare" | undefined;
   let unclosedQuoteLine: number | undefined;
   // bash splits commands on \n; a \r is an ordinary character to it (so a CRLF file's blank line is the command "\r").
   const lines = text.split("\n");
@@ -200,6 +217,7 @@ export function scanEnvLocal(text: string): EnvLocalScan {
     const assignment = rest.match(COMMAND_ASSIGNMENT);
     if (!assignment) {
       uncheckedFrom = lineNumber; // a command the doctor doesn't read
+      if (LOADER_SKIPS.test(rest)) uncheckedReason = "declare";
       break;
     }
     const value = readValue(lines, index, raw.length - rest.length + assignment[0].length);
@@ -214,9 +232,10 @@ export function scanEnvLocal(text: string): EnvLocalScan {
     if (assignment[1]) exported.add(assignment[2]!);
     else if (raw.replace(/\r$/, "").trim().match(LOADER_ASSIGNMENT)?.[1] === assignment[2]) assignedAt.push({ line: lineNumber, name: assignment[2]! });
     if (value.end > index) multilineLines.push(lineNumber);
-    if (lines[value.end]!.endsWith("\r")) crLines += 1; // the assignment's last line: under bash its value ends in a CR
     index = value.end + 1;
   }
+  // Over the whole file, apart from the reading above, so a stop (or none) doesn't change it.
+  const crLines = lines.filter((line) => line.endsWith("\r") && !BLANK_OR_COMMENT.test(line.slice(0, -1))).length;
   return {
     // Past a stop, a later line could export an earlier one: no claim then (the unchecked line says to check them all).
     unexportedLines: uncheckedFrom !== undefined ? [] : assignedAt.filter((entry) => !exported.has(entry.name)).map((entry) => entry.line),
@@ -224,6 +243,7 @@ export function scanEnvLocal(text: string): EnvLocalScan {
     crLines,
     badSpaceLines,
     ...(uncheckedFrom !== undefined ? { uncheckedFrom } : {}),
+    ...(uncheckedReason !== undefined ? { uncheckedReason } : {}),
     ...(unclosedQuoteLine !== undefined ? { unclosedQuoteLine } : {}),
   };
 }

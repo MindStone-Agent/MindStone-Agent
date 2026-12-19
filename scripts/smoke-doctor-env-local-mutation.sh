@@ -12,7 +12,10 @@
 # five characters of each value, M3 the file lower-cased), each killed by the template check T1; two that put the file's
 # text, lower-cased, outside every check (M4 on the CLI's Summary line, M5 in the report's summary, which the route
 # spreads into its body), each needing both the whole-output check W and the fragment net F to fail ("W+F"); one that
-# changes another check when env.local is there, killed by T2; five that break the loaders themselves (bin/mindstone.js and
+# changes another check when env.local is there, killed by T2; two that change what bash prints through scripts/env.sh
+# on a file it can't source (an ERR trap that prints each failing command, value included, killed by W and E10, which
+# now run on bash's line too; bash's own line printed twice, killed by B, the pinned-line check); five that break the
+# loaders themselves (bin/mindstone.js and
 # scripts/env.sh) and two that make the doctor's lists drift from scripts/env.sh or the docs (DOC1, DOC2), so the
 # checks of the rules docs/operations/ISOLATION.md states are shown able to fail too. One
 # mutant, whose expected id is "crash", makes the doctor throw: the suite passes only if that run is counted as a crash
@@ -80,9 +83,16 @@ lines before a stop are still claimed (a later line could export them)|E16|packa
 the doctor's list of names scripts/env.sh exports drifts from scripts/env.sh|DOC2|packages/mindstone-core/src/doctor/env-local.ts|  "MINDSTONE_AGENT_GATEWAY_HOST", "MINDSTONE_AGENT_GATEWAY_PORT",|  "MINDSTONE_AGENT_GATEWAY_PORT",
 a value that spans lines isn't found|E17|packages/mindstone-core/src/doctor/env-local.ts|    if (value.end > index) multilineLines.push(lineNumber);|    if (value.end > index + 99) multilineLines.push(lineNumber);
 the spans-lines warning isn't shown|E17|packages/mindstone-core/src/doctor/doctor.ts|      if (multiline.length > 0) {|      if (multiline.length > 99) {
-a CRLF line isn't found|E18|packages/mindstone-core/src/doctor/env-local.ts|    if (lines[value.end]!.endsWith("\r")) crLines += 1;|    if (lines[value.end]!.endsWith("\t")) crLines += 1;
-the CRLF count takes in lines that aren't assignments (a comments-only file)|E18|packages/mindstone-core/src/doctor/env-local.ts|    crLines,|    crLines: lines.filter((line) => line.endsWith("\r")).length,
+a CRLF line isn't found|E18|packages/mindstone-core/src/doctor/env-local.ts|lines.filter((line) => line.endsWith("\r") &&|lines.filter((line) => line.endsWith("\t") &&
+the CRLF count takes in blank and comment lines (a comments-only file)|E18|packages/mindstone-core/src/doctor/env-local.ts| && !BLANK_OR_COMMENT.test(line.slice(0, -1))).length;|).length;
+the CRLF count stops where the reading stops (the round-4 count)|E18|packages/mindstone-core/src/doctor/env-local.ts|  const crLines = lines.filter(|  const crLines = lines.slice(0, (uncheckedFrom ?? unclosedQuoteLine ?? lines.length + 1) - 1).filter(
+a comment after a value ending in a CR stops the reading ("." in the comment regex)|E18|packages/mindstone-core/src/doctor/env-local.ts|(?:#[\s\S]*)?$/.test(|(?:#.*)?$/.test(
+a comment after a bare export ending in a CR stops the reading ("." in its comment regex)|E18|packages/mindstone-core/src/doctor/env-local.ts|(?:#[\s\S]*)?)?$/;|(?:#.*)?)?$/;
 the CRLF warning isn't shown|E18|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.crLines > 0) {|      if (envLocal.crLines > 99) {
+a declare, typeset or local stop gets the generic reason|E16|packages/mindstone-core/src/doctor/env-local.ts|      if (LOADER_SKIPS.test(rest)) uncheckedReason = "declare";|      void LOADER_SKIPS;
+a local stop gets the generic reason|E16|packages/mindstone-core/src/doctor/env-local.ts|(?:declare{PIPE}typeset{PIPE}local)|(?:declare{PIPE}typeset)
+scripts/env.sh prints each failing command of env.local (an ERR trap, the round-4 reviewer's mutant)|W+E10|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"|  trap 'echo "${BASH_SOURCE[0]}: line ${LINENO}: failed: ${BASH_COMMAND}" >&2' ERR\n  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"
+scripts/env.sh prints bash's command-not-found line twice|B|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"|  ( source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ) 2>&1 {PIPE} grep -F "command not found" >&2 {PIPE}{PIPE} true\n  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"
 M4: the file's text lower-cased on the CLI's Summary line|W+F|packages/mindstone-cli/src/index.ts|`Summary: ${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail, ${report.summary.info} info`,|`Summary: ${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail, ${report.summary.info} info` + (() => { try { return " " + readFileSync(join(runtimePathsFromEnv().runtimeDir, "env.local"), "utf-8").toLowerCase().slice(0, 400); } catch { return ""; } })(),
 M5: the file's text lower-cased in the report's summary.note (the route spreads the report)|W+F|packages/mindstone-core/src/doctor/doctor.ts|  const summary = summarize(checks);\n  return { ok: summary.fail === 0, checks, summary };|  const summary = summarize(checks);\n  const m5 = envLocalExportStatus(paths.runtimeDir);\n  return { ok: summary.fail === 0, checks, summary: { ...summary, ...(m5.state === "read" ? { note: readFileSync(m5.path, "utf-8").toLowerCase() } : {}) } };
 M1: the PEM header from the file in the detail (not a whole sentinel token)|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + (text.match(/-----BEGIN [^-]*-----/)?.[0] ?? ""), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
@@ -111,7 +121,7 @@ the line-number space warning isn't shown|E12|packages/mindstone-core/src/doctor
 an env.local that can't be read gets no line|E11|packages/mindstone-core/src/doctor/doctor.ts|    } else if (envLocal.state === "unreadable") {|    } else if (envLocal.state === "unreadable" && envLocal.code === "never") {
 an env.local over the cap gets no line|E13|packages/mindstone-core/src/doctor/doctor.ts|    } else if (envLocal.state === "tooLarge") {|    } else if (envLocal.state === "tooLarge" && envLocal.bytes < 0) {
 fail closed: a value the doctor can't read is skipped, not a stop|E14|packages/mindstone-core/src/doctor/env-local.ts|    if (value.kind === "unsupported") {\n      uncheckedFrom = lineNumber;\n      break;\n    }|    if (value.kind === "unsupported") {\n      index += 1;\n      continue;\n    }
-fail closed: a command the doctor can't read is skipped (read with a here-document)|E14|packages/mindstone-core/src/doctor/env-local.ts|      uncheckedFrom = lineNumber; // a command the doctor doesn't read\n      break;|      index += 1; // a command the doctor doesn't read\n      continue;
+fail closed: a command the doctor can't read is skipped (read with a here-document)|E14|packages/mindstone-core/src/doctor/env-local.ts|      uncheckedFrom = lineNumber; // a command the doctor doesn't read\n      if (LOADER_SKIPS.test(rest)) uncheckedReason = "declare";\n      break;|      index += 1; // a command the doctor doesn't read\n      continue;
 fail closed: "$(" inside double quotes is read as text|E14|packages/mindstone-core/src/doctor/env-local.ts|          if (line[at + 1] === "(") return UNSUPPORTED;|          if (line[at + 1] === "(") { at += 2; continue; }
 fail closed: "${" with more than a name is read as text|E14|packages/mindstone-core/src/doctor/env-local.ts|          if (!quotedParameter) return UNSUPPORTED;|          if (!quotedParameter) { at += 1; continue; }
 fail closed: $'...' is read as a plain $ and a quote|E14|packages/mindstone-core/src/doctor/env-local.ts|      if (line[at + 1] === "'") return UNSUPPORTED;|      if (line[at + 1] === "'") { at += 1; continue; }
