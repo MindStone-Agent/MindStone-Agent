@@ -28,7 +28,8 @@ function check(name, ok, detail) {
 
 // What a scoped (app) run's answer must never name: the provider, the model or the limit. Each term is a whole word,
 // because the answer also carries a run id of random base36 text, and "m1", "weekly" or "stub" turn up inside it by
-// chance. The unit phase's matcher self-test holds this pattern to both sides.
+// chance. The unit phase's matcher self-test holds the pattern to a boundary on each side of every term, and to the
+// case-insensitive flag.
 const SCOPED_ANSWER_LEAK = /\bstub\b|\bm1\b|\bweekly\b|\bsession limit\b|"kind"/i;
 
 // The matched text with about 40 characters on each side, or "" when nothing matched.
@@ -135,10 +136,10 @@ if (PHASE === "unit") {
   // turn up inside it by chance; those must not match, and the same words standing alone must.
   {
     const realAnswer = JSON.stringify({ runId: "run_mjm1k2weeklyz_xstubq9", status: "failed", text: "The provider could not answer. Ask the Admin." });
-    for (const body of ["run_abcm1xyz", "run_qweeklyz9", "run_xstubq", realAnswer]) {
+    for (const body of ["run_abcm1xyz", "run_qweeklyz9", "run_xstubq", JSON.stringify({ runId: "run_mjk2ab_x9qam1" }), JSON.stringify({ runId: "run_mjk2ab_xqstub" }), JSON.stringify({ runId: "run_mjk2_aweekly" }), "m1x stubby weeklyz", realAnswer]) {
       check(`matcher self-test: no match inside ${body.slice(0, 30)}`, !SCOPED_ANSWER_LEAK.test(body), `the leak matcher fired inside a run id: ...${leakContext(body)}...`);
     }
-    for (const body of ["refused m1.", "provider stub said no", "your weekly limit", "hit the session limit", '{"kind":"quota"}']) {
+    for (const body of ["refused m1.", "provider stub said no", "your weekly limit", "hit the session limit", '{"kind":"quota"}', "Refused M1, Weekly"]) {
       check(`matcher self-test: matches ${body.slice(0, 30)}`, SCOPED_ANSWER_LEAK.test(body), `the leak matcher missed: ${body}`);
     }
     const long = `${"a".repeat(100)} stub ${"b".repeat(100)}`;
