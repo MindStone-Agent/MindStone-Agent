@@ -302,5 +302,23 @@ check("names bounded", core.shownInMessage("n".repeat(1400)).length === 123 && c
   }
 }
 
+// A host-made file whose name is literally the label ("... (name not confirmed)"), in a folder that CAN be listed:
+// another provider's copy of its value is refused as a secret with no owner, never as a folder that can't be listed.
+{
+  const dataDir = mkdtempSync(join(tmpdir(), "secret-hostlabel-"));
+  const dir = join(dataDir, "secrets");
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    mkdirSync(join(dataDir, "admin"), { mode: 0o700 });
+    writeFileSync(join(dir, "host-made (name not confirmed)"), "host-label-unit-value-0006", { mode: 0o600 });
+    const user = { kind: "provider", id: "lmstudio" };
+    const copy = core.crossOwnerSecretCopy(dataDir, user, "host-label-unit-value-0006");
+    const message = copy && !("error" in copy) ? core.crossOwnerCopyMessage("models.json providers.lmstudio.apiKey", user, copy) : `no copy: ${JSON.stringify(copy)}`;
+    check("host-made label in a listable folder", message.includes("which has no owner") && !message.includes("can't be listed"), `the refusal of a copy of a host-made file named like the label, in a listable folder, is: ${message}`);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
 console.log(`CHECKS_DONE count=${count}`);
 process.exit(failed ? 1 : 0);

@@ -86,6 +86,7 @@
 #   PU1 storing a secret refuses only a folded name, not one it can't confirm (the folder can't be listed or searched)
 #   PU2 removing a secret refuses only a folded name, not one it can't confirm
 #   PU3 a name a folder that can't be searched doesn't list is reported as one nothing is stored under
+#   UB a host-made file named like the unconfirmed label is called unlistable in a folder that can be listed
 #   N3 the doctor's candidate name drops the compatibility forms (NFKC), so a twin in those letters isn't named
 # Not mutated: an MCP server's save checks its secret's exact name again inside the admin lock, just before it binds
 # it. That check only matters when the folder changes between the read and the lock (a race), which no smoke can
@@ -163,7 +164,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 Y2 Y6 Y3 Y4 Y5 Y7 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL PU1 PU2 PU3 N3"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 Y2 Y6 Y3 Y4 Y5 Y7 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL PU1 PU2 PU3 N3 UB"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -308,6 +309,8 @@ mutate "${CORE_OWNERS}" '    // Only "no such entry" is missing; any other answe
 run_mutant PU3 "FAIL unit: FAIL\\[twin state unsearchable folder\\]"
 mutate "${CORE_OWNERS}" '    const like = name.normalize("NFKC").toLowerCase().replace(/ß/g, "ss");' '    const like = name.toLowerCase().replace(/ß/g, "ss");'
 run_mutant N3 "FAIL unit: FAIL\\[twin doctor web-[^]]+earch-brave\\]" source "" "" folding
+mutate "${CORE_OWNERS}" '...(index.folderUnreadable && sorted[0]!.endsWith(UNCONFIRMED_NAME_SUFFIX) ? { unconfirmedIn' '...(sorted[0]!.endsWith(UNCONFIRMED_NAME_SUFFIX) ? { unconfirmedIn'
+run_mutant UB "FAIL unit: FAIL\\[host-made label in a listable folder\\]"
 
 mutate "${GATEWAY_INDEX}" '        assertSecretRecordsWritable(paths.dataDir);
       } catch (error) {

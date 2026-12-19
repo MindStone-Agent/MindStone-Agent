@@ -976,7 +976,7 @@ export function crossOwnerSecretCopy(
     return { name: owned[0]!, owner: user, addressMismatch: { ...(boundTo ? { boundTo } : {}), sentTo: targets.find((target) => target !== boundTo) ?? targets[0]! } };
   }
   const owner = storedSecretOwner(dataDir, sorted[0]!, owners);
-  return { name: sorted[0]!, ...(owner ? { owner } : {}), ...(sorted[0]!.endsWith(UNCONFIRMED_NAME_SUFFIX) ? { unconfirmedIn: join(dataDir, "secrets") } : {}) };
+  return { name: sorted[0]!, ...(owner ? { owner } : {}), ...(index.folderUnreadable && sorted[0]!.endsWith(UNCONFIRMED_NAME_SUFFIX) ? { unconfirmedIn: join(dataDir, "secrets") } : {}) };
 }
 
 /** The refusal for a value that is another owner's stored secret: the field, the secret's name and owner, the rule and the fix. Never the value. */
@@ -989,7 +989,7 @@ export function crossOwnerCopyMessage(description: string, user: SecretOwner, co
     return `${field} holds the stored secret ${name}, which ${where}, so it isn't sent to ${shownInMessage(copy.addressMismatch.sentTo)}: ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`;
   }
   // A value read through a recorded name the folder never listed: whose it is can't be confirmed, its owner's included.
-  if (copy.name.endsWith(UNCONFIRMED_NAME_SUFFIX)) {
+  if (copy.unconfirmedIn !== undefined && copy.name.endsWith(UNCONFIRMED_NAME_SUFFIX)) {
     const recorded = shownInMessage(copy.name.slice(0, -UNCONFIRMED_NAME_SUFFIX.length), 64);
     return `${field} isn't used: the stored secrets folder can't be listed, so ${recorded} can't be confirmed as its own. Fix: make ${shownInMessage(copy.unconfirmedIn ?? "the stored secrets folder")} listable by the gateway, then restart the gateway`;
   }
