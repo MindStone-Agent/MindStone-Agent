@@ -31,31 +31,62 @@ const [role, ...args] = process.argv.slice(2);
 const RACE_RUNS = Number(process.env.MODELS_LOCK_RACE_RUNS ?? 20);
 const RACE_IDS = 50;
 // The latency checks (T-1.2; plan 3.5: a wait for the lock blocks the event loop, Atomics.wait, for at most the
-// lock's 5 s wait). Fixed limits on a single time either flaked under load or let a slow lock pass, so two of the
-// three compare medians, and the third works on a scale where load doesn't reach its margin:
-// - release to acquire (core, no gateway): a holder in another process holds the lock 450 ms and releases it, 15
-//   times; the median time from its release to this process taking the lock must be under
-//   RELEASE_TO_ACQUIRE_MEDIAN_MS, 100 ms. The lock is retried every 5 ms, so the median is a few ms; a retry every
-//   300 ms gives about 150 ms, and every 900 ms about 450 ms, whatever the load does to single samples;
-// - no lock held (gateway): /health's median during back-to-back admin writes (at least WRITES of them, kept up for
-//   at least WRITES_FOR_MS, 1 s, so there are enough samples) must be within WRITE_BLOCK_MEDIAN_MS, 100 ms, of its
-//   median over 2 s with no writes, in the same run. A write takes a few ms; a gateway that blocks 400 ms on every
-//   write gives a median near 200 ms over its baseline;
+// lock's 5 s wait). Fixed limits on a single time either flaked under load or let a slow lock pass, so each check
+// compares medians over several trials in the same run, except the busy check, which works on a scale load doesn't
+// reach. A retry period P leaves a gap spread evenly from 0 to P between a release and the next take; each limit sits
+// far enough below the gap a wrong retry leaves that its median can't fall under the limit by luck, and well above
+// what a 5 ms retry gives at about 20 busy processes (gaps of a few ms):
+// - release to acquire (core, no gateway): a holder in another process holds the lock a random 300 to 700 ms
+//   (seeded, the seed printed; MODELS_LOCK_SEED replays one) and releases it, 25 times; the median time from its
+//   release to this process taking the lock must be under RELEASE_TO_ACQUIRE_MEDIAN_MS, 40 ms. A 5 ms retry gives a
+//   few ms. A 150 ms retry gives gaps spread over 0 to 150 ms (median near 75 ms; its median falls under 40 ms in 25
+//   rounds with probability 0.6%, about once in 160 runs); a 225 ms retry 0.01%; 300 and 900 ms retries never. A random hold means no period can divide it;
+// - a live holder (gateway): a CLI process holds the lock 1 s or 1.6 s (LIVE_TRIALS trials; both under the lock's 2 s
+//   stale threshold, past which a live holder is treated as crashed, #680) while an admin write
+//   waits; the write's answer comes no later than the holder's release plus a lag whose median must be under
+//   LIVE_LAG_MEDIAN_MS, 100 ms. The lag is the write's own time minus the time the holder still held the lock after
+//   the write started. A 5 ms retry gives a few ms; a retry that slows to 700 ms after half a second gives lags over
+//   0 to 700 ms (its median falls under 100 ms in 9 trials with probability 0.45%, about once in 220 runs); an
+//   exponential backoff fails further out;
+// - no lock held, writes back to back (gateway): /health's median during back-to-back admin writes (at least
+//   WRITES, for at least WRITES_FOR_MS, 1 s) must be within WRITE_BLOCK_MEDIAN_MS, 100 ms, of its median over 2 s
+//   with no writes. A gateway that blocks 400 ms on every write fails;
+// - no lock held, isolated writes (gateway): ISOLATED_WRITES admin writes, each after more than 1.1 s with none; for
+//   each, the longest /health time in that write's window minus the no-writes median; the median of those must be
+//   under ISOLATED_EXTRA_MEDIAN_MS, 100 ms. A gateway that blocks 800 ms on the first write after an idle second
+//   fails, which the back-to-back median hides;
 // - a lock that can't be had (gateway): /health is held no longer than the lock's 5 s wait plus BUSY_SLACK_MS, 1 s.
 //   Kept as a fixed limit: a gateway waiting twice the wait is 4 s past it, and a load average near 100 moved this
 //   time by 337 ms.
-// The live-holder check keeps its other assertions (the write waits and answers after the release) without a latency
-// limit: once the lock is free, how soon a waiter takes it is the release-to-acquire check.
 // Each request goes on a connection of its own, so a kept-alive connection the gateway closed while its loop was
 // blocked can't reset the next request; a request that fails anyway fails the check by name.
 const LOCK_WAIT_MS = 5_000;
-const RELEASE_TO_ACQUIRE_MEDIAN_MS = 100;
-const RELEASE_TO_ACQUIRE_HOLD_MS = 450;
-const RELEASE_TO_ACQUIRE_ROUNDS = 15;
+const RELEASE_TO_ACQUIRE_MEDIAN_MS = 40;
+const RELEASE_TO_ACQUIRE_HOLD_MIN_MS = 300;
+const RELEASE_TO_ACQUIRE_HOLD_MAX_MS = 700;
+const RELEASE_TO_ACQUIRE_ROUNDS = 25;
+const LIVE_HOLDS_MS = [1_000, 1_600, 1_000, 1_600, 1_000, 1_600, 1_000, 1_600, 1_000];
+const LIVE_TRIALS = LIVE_HOLDS_MS.length;
+const LIVE_LAG_MEDIAN_MS = 100;
 const WRITES = 10;
 const WRITES_FOR_MS = 1_000;
 const WRITE_BLOCK_MEDIAN_MS = 100;
+const ISOLATED_WRITES = 5;
+const ISOLATED_IDLE_MS = 1_200;
+const ISOLATED_EXTRA_MEDIAN_MS = 100;
 const BUSY_SLACK_MS = 1_000;
+const SEED = Number(process.env.MODELS_LOCK_SEED ?? Math.floor(Math.random() * 2 ** 31));
+// A small seeded generator (mulberry32), so a run's random holds can be replayed from its printed seed.
+function seededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 const BUSY = "models.json is busy; try again";
 const char = (code) => String.fromCodePoint(code);
 
@@ -80,15 +111,16 @@ if (role === "writer") {
   process.exit(0);
 }
 if (role === "cycler") {
-  // Takes the lock once per "go" line, says "held <round> <time>", holds it <hold ms>, says "released <round> <time>"
-  // just before it lets go, and repeats <rounds> times.
-  const [agentDir, rounds, holdMs] = args;
+  // Takes the lock once per "go <hold ms>" line, says "held <round> <time>", holds it that long, says
+  // "released <round> <time>" just before it lets go, and repeats <rounds> times.
+  const [agentDir, rounds] = args;
   const { createInterface } = await import("node:readline");
   const input = createInterface({ input: process.stdin });
   say("ready");
   let round = 0;
   for await (const line of input) {
-    if (line !== "go") continue;
+    const [word, holdMs] = line.split(" ");
+    if (word !== "go") continue;
     round += 1;
     core.withModelsFileLock(agentDir, () => {
       say(`held ${round} ${Date.now()}`);
@@ -307,17 +339,20 @@ if (role === "unit") {
     });
   }
 
-  // T-1.2 (3.5): how soon a waiter takes the lock once a holder in another process lets it go. The median of 15
-  // rounds, so load on single rounds doesn't decide it (see RELEASE_TO_ACQUIRE_MEDIAN_MS above).
-  await check(`T-1.2 a waiter takes the lock within ${RELEASE_TO_ACQUIRE_MEDIAN_MS} ms of another process releasing it (median of ${RELEASE_TO_ACQUIRE_ROUNDS})`, async () => {
+  // T-1.2 (3.5): how soon a waiter takes the lock once a holder in another process lets it go. The median of
+  // RELEASE_TO_ACQUIRE_ROUNDS rounds, each holding the lock a random time, so neither load on single rounds nor a retry
+  // period that happens to divide the hold decides it (see RELEASE_TO_ACQUIRE_MEDIAN_MS above).
+  await check(`T-1.2 a waiter takes the lock within ${RELEASE_TO_ACQUIRE_MEDIAN_MS} ms of another process releasing it (median of ${RELEASE_TO_ACQUIRE_ROUNDS}, random holds)`, async () => {
     const missing = needs("withModelsFileLock");
     if (missing) return missing;
     const agentDir = freshDir("release-to-acquire");
-    const cycler = child(["cycler", agentDir, String(RELEASE_TO_ACQUIRE_ROUNDS), String(RELEASE_TO_ACQUIRE_HOLD_MS)]);
+    const random = seededRandom(SEED);
+    const holds = Array.from({ length: RELEASE_TO_ACQUIRE_ROUNDS }, () => RELEASE_TO_ACQUIRE_HOLD_MIN_MS + Math.floor(random() * (RELEASE_TO_ACQUIRE_HOLD_MAX_MS - RELEASE_TO_ACQUIRE_HOLD_MIN_MS)));
+    const cycler = child(["cycler", agentDir, String(RELEASE_TO_ACQUIRE_ROUNDS)]);
     await cycler.line("ready");
     const gaps = [];
     for (let round = 1; round <= RELEASE_TO_ACQUIRE_ROUNDS; round += 1) {
-      cycler.proc.stdin.write("go\n");
+      cycler.proc.stdin.write(`go ${holds[round - 1]}\n`);
       await cycler.line(`held ${round} `);
       let acquiredAt = 0;
       core.withModelsFileLock(agentDir, () => { acquiredAt = Date.now(); });
@@ -327,7 +362,7 @@ if (role === "unit") {
     await cycler.exited;
     const sorted = [...gaps].sort((a, b) => a - b);
     const middle = sorted[Math.floor(sorted.length / 2)];
-    console.log(`MEASURE T-1.2 release to acquire (ms, sorted): ${sorted.join(", ")}; median ${middle} ms`);
+    console.log(`MEASURE T-1.2 release to acquire (seed ${SEED}; holds ${Math.min(...holds)} to ${Math.max(...holds)} ms; gaps in ms, sorted): ${sorted.join(", ")}; median ${middle} ms`);
     if (sorted[0] < 0) return `the lock was taken ${-sorted[0]} ms before the holder released it`;
     return middle < RELEASE_TO_ACQUIRE_MEDIAN_MS ? undefined : `the median from release to acquire was ${middle} ms`;
   });
@@ -802,8 +837,28 @@ if (role === "unit") {
     return undefined;
   });
 
-  // Names: the allowlist, the always-refused characters, the placement rules and visibility, each a check of its own.
-  await check("R3 a name holding a code point that isn't a letter, mark, digit, punctuation, symbol or space is refused", () => needs("checkConsoleModelValues") ?? refusedName([
+  // Names (#500 plan 3.1 plus hidden characters): the refused classes, the characters that show nothing, the
+  // placement rules for selectors, joiners and spaces, each a check of its own.
+  // The 36-bit hidden name: a selector after each visible character and a joiner between Latin letters carry bits
+  // (the payload "hide"), after "Llama 3.1 8B Instruct".
+  const hiddenBits = (() => {
+    const base = [..."Llama 3.1 8B Instruct"];
+    const isLetter = (s) => new RegExp(String.raw`^\p{L}$`, "u").test(s);
+    const isVisible = (s) => new RegExp(String.raw`^[\p{L}\p{N}\p{P}\p{S}]$`, "u").test(s);
+    let payload = BigInt(`0x${Buffer.from("hide").toString("hex")}`);
+    let out = "";
+    for (let index = 0; index < base.length; index += 1) {
+      out += base[index];
+      if (!isVisible(base[index])) continue;
+      const options = ["", chars(0xfe0e), chars(VS16)];
+      if (isLetter(base[index]) && base[index + 1] && isLetter(base[index + 1])) options.push(chars(ZWJ), chars(ZWNJ));
+      const count = BigInt(options.length);
+      out += options[Number(payload % count)];
+      payload /= count;
+    }
+    return out;
+  })();
+  await check("R3 a name holding a control, format, surrogate, private-use or separator character, or a space other than U+0020, is refused", () => needs("checkConsoleModelValues") ?? refusedName([
     ["U+0000 null (control)", `a${chars(0x0000)}b`],
     ["U+0085 next line (control)", `a${chars(0x0085)}b`],
     ["U+061C Arabic letter mark (format)", `a${chars(0x061c)}b`],
@@ -817,15 +872,11 @@ if (role === "unit") {
     ["U+2029 paragraph separator", `a${chars(0x2029)}b`],
     ["U+00A0 no-break space", `Llama${chars(0x00a0)}3`],
     ["U+3000 ideographic space", `a${chars(0x3000)}b`],
+    ["U+2009 thin space", `Llama${chars(0x2009)}3`],
     ["U+E000 private use", `a${chars(0xe000)}b`],
-    ["U+2065 (unassigned)", `a${chars(0x2065)}b`],
-    ["U+E0080 (unassigned)", `a${chars(0xe0080)}b`],
-    ["U+FFFF (noncharacter)", `a${chars(0xffff)}b`],
-    ["U+FDD0 (noncharacter)", `a${chars(0xfdd0)}b`],
-    ["U+1FFFE (noncharacter)", `a${chars(0x1fffe)}b`],
     ["a lone surrogate (U+D800)", `a${String.fromCharCode(0xd800)}b`],
   ]));
-  await check("R3 a name holding a character that shows nothing is refused (default-ignorable characters, U+2800)", () => needs("checkConsoleModelValues") ?? refusedName([
+  await check("R3 a name holding a character that shows nothing is refused (default-ignorable characters, U+2800, the Hangul fillers)", () => needs("checkConsoleModelValues") ?? refusedName([
     ["a single U+180B Mongolian variation selector", `a${chars(0x180b)}b`],
     ["U+3164 Hangul filler", `a${chars(0x3164)}b`],
     ["U+115F Hangul choseong filler", `${chars(0x115f, 0x1161)}`],
@@ -836,31 +887,32 @@ if (role === "unit") {
     ["U+180B repeated", `a${repeat(0x180b, 10)}`],
     ["U+17B4 repeated", `a${repeat(0x17b4, 10)}`],
     ["U+2800 Braille pattern blank", `a${chars(0x2800)}b`],
+    ["U+2065 (unassigned, default-ignorable)", `a${chars(0x2065)}b`],
+    ["U+E0080 (unassigned, default-ignorable)", `a${chars(0xe0080)}b`],
   ]));
-  await check("R3 a variation selector is refused unless it stands once, straight after a visible character", () => needs("checkConsoleModelValues") ?? refusedName([
+  await check("R3 a variation selector is refused unless it follows an emoji", () => needs("checkConsoleModelValues") ?? refusedName([
+    ["a selector after a Latin letter", `Llama${chars(VS16)}`],
+    ["a text selector after a period", `v3.${chars(0xfe0e)}1`],
     ["A and U+FE0F 20 times", `A${repeat(VS16, 20)}`],
     ["U+FE0F at the start", `${chars(VS16)}a`],
     ["U+FE0E after a combining mark", `a${chars(0x0301, 0xfe0e)}`],
-    ["U+FE0F after a space", `a ${chars(VS16)}`],
+    ["two selectors after an emoji", chars(0x2764, VS16, VS16)],
   ]));
-  await check("R3 a combining mark at the start, or more than 4 on one character, is refused", () => needs("checkConsoleModelValues") ?? refusedName([
-    ["a and 90 combining marks", `a${repeat(0x0301, 90)}`],
-    ["a and 5 combining marks", `a${chars(0x0301, 0x0302, 0x0303, 0x0304, 0x0308)}`],
-    ["a combining mark at the start", `${chars(0x0301)}abc`],
-  ]));
-  await check("R3 a zero-width non-joiner or joiner is refused unless it joins a letter or emoji to a letter or emoji", () => needs("checkConsoleModelValues") ?? refusedName([
+  await check("R3 a zero-width non-joiner or joiner is refused unless it stands between two characters that aren't ASCII and may be joined", () => needs("checkConsoleModelValues") ?? refusedName([
     ["a non-joiner at the start", `${chars(ZWNJ)}ab`],
+    ["a joiner between Latin letters", `Lla${chars(ZWJ)}ma`],
+    ["the 36-bit hidden name (selectors and joiners carrying bits)", hiddenBits],
     ["a non-joiner at the end", `ab${chars(ZWNJ)}`],
     ["a joiner at the end of a word (Malayalam chillu)", `x ${chars(0x0d28, 0x0d4d, ZWJ)}`],
-    ["two joiners side by side", `a${chars(ZWNJ, ZWJ)}b`],
-    ["a joiner beside a space", `a ${chars(ZWJ)}b`],
-    ["a joiner before a combining mark", `a${chars(ZWJ, 0x0301)}`],
-    ["a joiner between two combining marks", `a${chars(0x0301, ZWJ, 0x0302)}`],
+    ["two joiners side by side", `${chars(0x0915, ZWNJ, ZWJ, 0x0937)}`],
+    ["a joiner beside a space", `${chars(0x0915)} ${chars(ZWJ, 0x0937)}`],
+    ["a joiner after a Hindi letter before an ASCII letter", `${chars(0x0915, 0x094d, ZWJ)}a`],
     ["a and (U+FE0F, joiner) 40 times", `a${chars(...Array(40).fill([VS16, ZWJ]).flat())}`],
   ]));
-  await check("R3 a name that shows nothing is refused (a space with marks)", () => needs("checkConsoleModelValues") ?? refusedName([
-    ["a space and a combining mark", ` ${chars(0x0301)}`],
-    ["a space and two combining marks", ` ${chars(0x0301, 0x0302)}`],
+  await check("R3 a name with a space at the start or the end, or two spaces in a row, is refused", () => needs("checkConsoleModelValues") ?? refusedName([
+    ["a space at the start", " Llama"],
+    ["a space at the end", "Llama "],
+    ["two spaces in a row", "Llama  3"],
   ]));
   await check("R3 typographic punctuation is accepted in a name", () => needs("checkConsoleModelValues") ?? acceptedName([
     ["a right single quote", `Mistral${chars(0x2019)}s model`],
@@ -880,13 +932,20 @@ if (role === "unit") {
     ["Tibetan", chars(0x0f56, 0x0f7c, 0x0f51)],
     ["an accented letter", `Caf${chars(0xe9)}`],
     ["a with 4 combining marks", `a${chars(0x0301, 0x0302, 0x0303, 0x0304)}`],
+    ["Burmese (a discount)", chars(0x101c, 0x103b, 0x103e, 0x1031, 0x102c, 0x1037, 0x1005, 0x103b, 0x1031, 0x1038)],
+    ["Burmese (to reduce)", chars(0x101c, 0x103b, 0x103e, 0x1031, 0x102c, 0x103a)],
+    ["Burmese (to hope)", chars(0x101e, 0x103b, 0x103e, 0x1031, 0x102c, 0x103a)],
+    ["a plain name with spaces", "Llama 3.1 8B Instruct"],
   ]));
   await check("R3 joiners inside words and emoji sequences are accepted", () => needs("checkConsoleModelValues") ?? acceptedName([
     ["Hindi half form (joiner)", chars(0x0915, 0x094d, ZWJ, 0x0937)],
     ["Hindi non-joiner", chars(0x0915, 0x094d, ZWNJ, 0x0937)],
     ["Hindi eyelash ra", chars(0x0930, 0x094d, ZWJ, 0x092f)],
+    ["Bengali ra with ya-phala (a joiner before a mark)", chars(0x09b0, ZWJ, 0x09cd, 0x09af)],
     ["Sinhala yansaya", chars(0x0dc1, 0x0dca, ZWJ, 0x0dbb)],
     ["a Persian name with a non-joiner", chars(0x0645, 0x06cc, ZWNJ, 0x062e, 0x0648, 0x0627, 0x0647, 0x0645)],
+    ["a Persian non-joiner before a Persian digit", chars(0x0645, ZWNJ, 0x06f1)],
+    ["a text-style heart in a joiner sequence", chars(0x2764, 0xfe0e, ZWJ, 0x1f525)],
     ["a family emoji", chars(0x1f468, ZWJ, 0x1f469, ZWJ, 0x1f467)],
     ["a technologist with a skin tone", chars(0x1f469, 0x1f3fd, ZWJ, 0x1f4bb)],
     ["a kiss with two skin tones", chars(0x1f9d1, 0x1f3fb, ZWJ, 0x2764, VS16, ZWJ, 0x1f48b, ZWJ, 0x1f9d1, 0x1f3ff)],
@@ -896,6 +955,8 @@ if (role === "unit") {
     ["thumbs up with a skin tone", chars(0x1f44d, 0x1f3fd)],
     ["keycap 1", chars(0x31, VS16, 0x20e3)],
     ["keycap #", chars(0x23, VS16, 0x20e3)],
+    ["keycap *", chars(0x2a, VS16, 0x20e3)],
+    ["keycap 0", chars(0x30, VS16, 0x20e3)],
     ["a red heart", chars(0x2764, VS16)],
     ["the US flag", chars(0x1f1fa, 0x1f1f8)],
   ]));
@@ -951,22 +1012,27 @@ if (role === "gateway") {
   }
   function sampler() {
     const samples = [];
+    // Each sample's wall-clock start and end, beside its time, for the windows of single writes.
+    const timed = [];
     const errors = [];
     let running = true;
     const done = (async () => {
       while (running) {
         const started = performance.now();
+        const startedAt = Date.now();
         try {
           await request("GET", "/health");
         } catch (error) {
           errors.push(error instanceof Error ? (error.code ?? error.message) : String(error));
         }
-        samples.push(performance.now() - started);
+        const took = performance.now() - started;
+        samples.push(took);
+        timed.push({ startedAt, endedAt: Date.now(), took });
         await new Promise((next) => setTimeout(next, 20));
       }
     })();
     const stop = async () => { running = false; await done; return samples; };
-    return { samples, errors, stop };
+    return { samples, timed, errors, stop };
   }
   // An admin request; a request that fails answers status 0 with the failure in `body.error`.
   async function send(method, path, body) {
@@ -1012,27 +1078,53 @@ if (role === "gateway") {
     return healthFailures(quiet) ?? healthFailures(busy);
   });
 
-  // The live holder: the write waits and answers after the release, and the holder keeps its lock. Its latency is not
-  // limited here: how long a waiter takes once the lock is free is the core release-to-acquire check, and how long a
-  // write blocks the gateway when it has the lock at once is the no-lock check above.
-  await check("T-1.2 gateway: a CLI process holds the lock 1.5 s; the admin write waits for it and answers after the release", async () => {
+  // No lock held, isolated writes: a gateway that blocks only on the first write after an idle spell is hidden by the
+  // back-to-back median, so each of these writes comes after more than 1.1 s with none.
+  await check(`T-1.2 gateway: with no lock held, an admin write after an idle spell holds /health no more than ${ISOLATED_EXTRA_MEDIAN_MS} ms past its median with no writes (median of ${ISOLATED_WRITES} isolated writes)`, async () => {
+    const health = sampler();
+    const answers = [];
+    for (let write = 0; write < ISOLATED_WRITES; write += 1) {
+      await new Promise((next) => setTimeout(next, ISOLATED_IDLE_MS));
+      answers.push(await removeEnterprise());
+    }
+    await settle();
+    await health.stop();
+    const refused = answers.find((answer) => answer.status !== 200);
+    if (refused) return `a DELETE answered ${refused.status} ${JSON.stringify(refused.body)}`;
+    const overlaps = (sample, answer) => sample.startedAt <= answer.answeredAt && sample.endedAt >= answer.startedAt;
+    const quiet = health.timed.filter((sample) => !answers.some((answer) => overlaps(sample, answer))).map((sample) => sample.took);
+    if (quiet.length < 5) return `only ${quiet.length} /health samples were taken with no write`;
+    const baseline = median(quiet);
+    const extras = answers.map((answer) => Math.max(0, ...health.timed.filter((sample) => overlaps(sample, answer)).map((sample) => sample.took - baseline)));
+    console.log(`MEASURE T-1.2 /health around isolated admin writes: ${quiet.length} samples with no write, median ${baseline} ms; the longest past it in each write's window ${extras.map((extra) => Math.round(extra)).join(", ")} ms, median ${median(extras)} ms; the writes took ${answers.map((answer) => Math.round(answer.took)).join(", ")} ms`);
+    if (median(extras) >= ISOLATED_EXTRA_MEDIAN_MS) return `/health was held a median of ${median(extras)} ms past its no-write median by isolated writes`;
+    return healthFailures(health);
+  });
+
+  // The live holder: the write waits, answers after the release, and keeps the holder's lock; and how soon it answers
+  // after the release (its lag) has a median under LIVE_LAG_MEDIAN_MS over LIVE_TRIALS trials. The holds are 1 s and
+  // 1.6 s, under the lock's 2 s stale threshold, since a holder past it is treated as crashed (#680).
+  await check(`T-1.2 gateway: a CLI process holds the lock 1 s or 1.6 s; the admin write waits for it, answers after the release, and its median lag after the release is under ${LIVE_LAG_MEDIAN_MS} ms (${LIVE_TRIALS} trials)`, async () => {
     const missing = needs("withModelsFileLock");
     if (missing) return missing;
-    const held = await startHolder(agentDir, 1_500);
-    if (held.why) return held.why;
-    const health = sampler();
-    await new Promise((next) => setTimeout(next, 100));
-    const removed = await removeEnterprise();
-    const released = await held.holder.line("released");
-    await held.holder.exited;
-    await settle();
-    const samples = await health.stop();
-    const releasedAt = Number(released.split(" ")[1]);
-    console.log(`MEASURE T-1.2 /health while the gateway waited on a live 1.5 s holder: ${samples.length} samples, median ${median(samples)} ms, max ${max(samples)} ms (the holder held the lock ${releasedAt - removed.startedAt} ms after the write started); the DELETE took ${Math.round(removed.took)} ms`);
-    if (removed.status !== 200) return `the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
-    if (!released.endsWith("owned=true")) return "the gateway broke a live holder's lock";
-    if (removed.answeredAt < releasedAt) return `the DELETE answered ${releasedAt - removed.answeredAt} ms before the holder released`;
-    return healthFailures(health);
+    const lags = [];
+    for (const hold of LIVE_HOLDS_MS) {
+      const held = await startHolder(agentDir, hold);
+      if (held.why) return held.why;
+      await new Promise((next) => setTimeout(next, 100));
+      const removed = await removeEnterprise();
+      const released = await held.holder.line("released");
+      await held.holder.exited;
+      const releasedAt = Number(released.split(" ")[1]);
+      if (removed.status !== 200) return `with a ${hold} ms hold, the DELETE answered ${removed.status} ${JSON.stringify(removed.body)}`;
+      if (!released.endsWith("owned=true")) return `with a ${hold} ms hold, the gateway broke a live holder's lock`;
+      if (removed.answeredAt < releasedAt) return `with a ${hold} ms hold, the DELETE answered ${releasedAt - removed.answeredAt} ms before the holder released`;
+      // The write's own time minus the time the holder still held the lock after the write started.
+      lags.push(Math.round(removed.took - (releasedAt - removed.startedAt)));
+    }
+    const sorted = [...lags].sort((a, b) => a - b);
+    console.log(`MEASURE T-1.2 the admin write's lag after a live holder's release (holds ${LIVE_HOLDS_MS.join(", ")} ms; ms, sorted): ${sorted.join(", ")}; median ${median(lags)} ms`);
+    return median(lags) < LIVE_LAG_MEDIAN_MS ? undefined : `the write's median lag after the holder's release was ${median(lags)} ms`;
   });
 
   // Each route that writes models.json answers a busy lock and a link with its own 409.

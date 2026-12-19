@@ -44,8 +44,6 @@ export const CONSOLE_MODEL_CONTEXT_WINDOW_MIN = 1_000;
 export const CONSOLE_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
 /** The longest display name, in characters. */
 export const CONSOLE_MODEL_NAME_MAX = 100;
-/** The most combining marks one character may carry in a name. */
-export const CONSOLE_MODEL_NAME_MAX_MARKS = 4;
 
 // The patterns are built from String.raw, so the escapes stay escapes in this file.
 
@@ -53,44 +51,53 @@ export const CONSOLE_MODEL_NAME_MAX_MARKS = 4;
 // Ollama, Hugging Face and LM Studio id is ASCII, and an id outside it could show exactly like another.
 const CONSOLE_ID = new RegExp(String.raw`^[!-~]+$`);
 
-// A name is checked against an allowlist, code point by code point:
-// - allowed: letters, marks, numbers, punctuation and symbols (categories L, M, N, P, S) and U+0020 SPACE. Nothing
-//   else: no other space, no control, format, surrogate, private-use, unassigned or noncharacter code point;
-// - always refused, even inside an allowed category: default-ignorable code points (which show nothing: the Hangul
-//   fillers, the variation selectors, the combining grapheme joiner, the Mongolian free variation selectors, the
-//   tag characters and others), and the blank Braille pattern (U+2800);
-// - placement-checked exceptions to that refusal:
-//   - the zero-width joiner and non-joiner (U+200D, U+200C) stand only after a letter, a mark that isn't a variation
-//     selector, an emoji, or a U+FE0F or skin-tone modifier that follows an emoji, and only before a letter or an
-//     emoji; never first, last or doubled. This keeps Hindi half forms and eyelash ra, Persian words and emoji
-//     sequences;
-//   - the variation selectors U+FE0E and U+FE0F stand only singly, straight after a letter, number, punctuation
-//     mark or symbol (so keycaps such as 1 and # with U+FE0F and U+20E3 pass);
-// - no mark at the start, and at most CONSOLE_MODEL_NAME_MAX_MARKS marks in a row after any one character;
-// - at least one letter, number, punctuation mark or symbol.
-const NAME_ALLOWED = new RegExp(String.raw`^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$`, "u");
+// A display name (#500 plan 3.1: 1 to 100 characters, no control or bidi characters, the plain-value rule), with
+// the characters that can hide text refused as well:
+// - refused: control, format (which covers bidi), surrogate, private-use, line separator and paragraph separator
+//   characters (categories Cc, Cf, Cs, Co, Zl, Zp); default-ignorable code points; every space but U+0020; the blank
+//   Braille pattern (U+2800) and the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0);
+// - U+0020 not at the start or the end, and never two in a row;
+// - exceptions, by placement:
+//   - a zero-width joiner or non-joiner (U+200D, U+200C) only between two characters that aren't ASCII: after a
+//     letter, a mark, an emoji, or a U+FE0E, U+FE0F or skin-tone modifier that follows an emoji; and before a letter,
+//     a mark, a digit or an emoji. So Hindi half forms, the Bengali ra with ya-phala, Persian words and emoji
+//     sequences pass, and a joiner between ASCII letters (which could carry hidden bits) doesn't;
+//   - a variation selector U+FE0E or U+FE0F only straight after a character that is an emoji (\p{Emoji}, which
+//     includes the keycap bases #, * and 0 to 9). A selector after a letter or punctuation could carry hidden bits.
+// Everything else is accepted, in any script and with any number of combining marks.
+const REFUSED_CLASS = new RegExp(String.raw`^[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]$`, "u");
 const DEFAULT_IGNORABLE = new RegExp(String.raw`^\p{Default_Ignorable_Code_Point}$`, "u");
+const SPACE_SEPARATOR = new RegExp(String.raw`^\p{Zs}$`, "u");
 const LETTER = new RegExp(String.raw`^\p{L}$`, "u");
 const MARK = new RegExp(String.raw`^\p{M}$`, "u");
-const VISIBLE = new RegExp(String.raw`^[\p{L}\p{N}\p{P}\p{S}]$`, "u");
+const DIGIT = new RegExp(String.raw`^\p{N}$`, "u");
 const EMOJI = new RegExp(String.raw`^\p{Extended_Pictographic}$`, "u");
+const EMOJI_PROPERTY = new RegExp(String.raw`^\p{Emoji}$`, "u");
 const EMOJI_MODIFIER = new RegExp(String.raw`^\p{Emoji_Modifier}$`, "u");
 const ZERO_WIDTH_NON_JOINER = 0x200c;
 const ZERO_WIDTH_JOINER = 0x200d;
 const TEXT_SELECTOR = 0xfe0e;
 const EMOJI_SELECTOR = 0xfe0f;
-const BRAILLE_BLANK = 0x2800;
+const SPACE = 0x20;
+const BLANK_LOOKING: ReadonlySet<number> = new Set([0x2800, 0x115f, 0x1160, 0x3164, 0xffa0]);
 
 const codeOf = (character: string | undefined): number => (character === undefined ? -1 : (character.codePointAt(0) ?? -1));
 const isJoiner = (character: string | undefined): boolean => codeOf(character) === ZERO_WIDTH_JOINER || codeOf(character) === ZERO_WIDTH_NON_JOINER;
 const isSelector = (character: string | undefined): boolean => codeOf(character) === TEXT_SELECTOR || codeOf(character) === EMOJI_SELECTOR;
 const test = (pattern: RegExp, character: string | undefined): boolean => character !== undefined && pattern.test(character);
+const notAscii = (character: string | undefined): boolean => codeOf(character) > 0x7f;
 
 // Whether a joiner may stand after `before` (with `beforeThat` ahead of it).
 function joinsAfter(before: string | undefined, beforeThat: string | undefined): boolean {
-  if (test(LETTER, before) || test(EMOJI, before)) return true;
-  if (test(MARK, before) && !isSelector(before)) return true;
-  return (codeOf(before) === EMOJI_SELECTOR || test(EMOJI_MODIFIER, before)) && test(EMOJI, beforeThat);
+  if (!notAscii(before)) return false;
+  if (test(LETTER, before) || test(MARK, before) || test(EMOJI, before)) return true;
+  return (isSelector(before) || test(EMOJI_MODIFIER, before)) && test(EMOJI, beforeThat);
+}
+
+// Whether a joiner may stand before `after`.
+function joinsBefore(after: string | undefined): boolean {
+  if (!notAscii(after)) return false;
+  return test(LETTER, after) || test(MARK, after) || test(DIGIT, after) || test(EMOJI, after);
 }
 
 /**
@@ -99,35 +106,30 @@ function joinsAfter(before: string | undefined, beforeThat: string | undefined):
  */
 export function consoleModelNameProblem(name: string): string | undefined {
   const characters = [...name];
-  let marksInARow = 0;
-  let visible = false;
   for (let index = 0; index < characters.length; index += 1) {
     const character = characters[index]!;
-    const before = characters[index - 1];
+    const code = codeOf(character);
     if (isJoiner(character)) {
-      if (!joinsAfter(before, characters[index - 2]) || !(test(LETTER, characters[index + 1]) || test(EMOJI, characters[index + 1]))) {
-        return "a zero-width joiner or non-joiner may only join two letters or emoji";
+      if (!joinsAfter(characters[index - 1], characters[index - 2]) || !joinsBefore(characters[index + 1])) {
+        return "a zero-width joiner or non-joiner may only stand between two characters that aren't ASCII";
       }
-      marksInARow = 0;
       continue;
     }
     if (isSelector(character)) {
-      if (!test(VISIBLE, before) || isSelector(characters[index + 1])) return "a variation selector may only follow a visible character, once";
-      marksInARow += 1;
+      if (!test(EMOJI_PROPERTY, characters[index - 1])) return "a variation selector may only follow an emoji";
       continue;
     }
-    if (!NAME_ALLOWED.test(character)) return "name can hold only letters, marks, digits, punctuation, symbols and spaces";
-    if (DEFAULT_IGNORABLE.test(character) || codeOf(character) === BRAILLE_BLANK) return "name can't hold characters that show nothing";
-    if (MARK.test(character)) {
-      if (index === 0) return "name can't start with a combining mark";
-      marksInARow += 1;
-      if (marksInARow > CONSOLE_MODEL_NAME_MAX_MARKS) return `name can't stack more than ${CONSOLE_MODEL_NAME_MAX_MARKS} combining marks on one character`;
+    if (code === SPACE) {
+      if (index === 0 || index === characters.length - 1 || codeOf(characters[index + 1]) === SPACE) {
+        return "name can't start or end with a space, or hold two spaces in a row";
+      }
       continue;
     }
-    marksInARow = 0;
-    if (VISIBLE.test(character)) visible = true;
+    if (REFUSED_CLASS.test(character)) return "name can't hold control, format, private-use or separator characters";
+    if (DEFAULT_IGNORABLE.test(character) || BLANK_LOOKING.has(code)) return "name can't hold characters that show nothing";
+    if (SPACE_SEPARATOR.test(character)) return "name can't hold a space other than the plain space";
   }
-  return visible ? undefined : "name must show at least one character";
+  return undefined;
 }
 
 // A field name that is safe to repeat in a refusal; any other is "an unknown field".

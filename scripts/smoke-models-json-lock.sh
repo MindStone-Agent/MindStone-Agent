@@ -11,18 +11,27 @@
 #          writes models.json (the enterprise DELETE, the preset registration, the enterprise registration).
 #          Latency, measured against the same run with medians, since a fixed limit on a single time either flaked
 #          under load or let a slow lock pass:
-#            release to acquire  a holder in another process holds the lock 450 ms and releases it, 15 times; the
-#                                median from its release to this process taking the lock is under 100 ms (the
-#                                lock is retried every 5 ms; a 300 ms retry gives about 150 ms, a 900 ms one about
-#                                450 ms);
+#            release to acquire  a holder in another process holds the lock a random 300 to 700 ms (seeded; the seed
+#                                is printed, MODELS_LOCK_SEED replays it) and releases it, 25 times; the median from
+#                                its release to this process taking the lock is under 40 ms. The lock is retried
+#                                every 5 ms (a few ms under 20 busy processes); a 150 ms retry gives about 75 ms
+#                                and passes by luck with probability 0.6%, slower retries never. A random hold
+#                                means no retry period can divide it;
+#            a live holder       at the gateway, over 9 trials a CLI process holds the lock 1 s or 1.6 s (under the
+#                                2 s stale threshold, #680) while an admin write waits; the median lag from the
+#                                release to the write's answer is under 100 ms (a few ms at 20 busy processes; a
+#                                retry that slows to 700 ms after half a second passes by luck with probability
+#                                0.45%, an exponential backoff never);
 #            no lock held        at the gateway, /health's median during back-to-back admin writes (at least 10,
-#                                for at least 1 s) is within 100 ms of its median over 2 s with no writes (a write
-#                                takes a few ms; a 400 ms block on every write fails);
+#                                for at least 1 s) is within 100 ms of its median over 2 s with no writes (a 400 ms
+#                                block on every write fails);
+#            isolated writes     5 admin writes, each after more than 1.1 s with none; the median of the longest
+#                                /health time in each write's window past the no-write median is under 100 ms (a
+#                                gateway that blocks 800 ms on the first write after an idle second fails, which
+#                                the back-to-back median hides);
 #            a busy lock         /health is held no longer than the lock's 5 s wait plus 1 s. Kept as a fixed limit:
 #                                a gateway waiting twice the wait is 4 s past it, while a load average near 100
 #                                moved this time by 337 ms.
-#          The live-holder check at the gateway keeps its other assertions (the write waits and answers after the
-#          release) but no latency limit, which the release-to-acquire check now covers.
 #          Each request goes on a connection of its own, so a kept-alive connection the gateway closed while its
 #          loop was blocked can't reset the next request; a request that fails anyway fails its check by name.
 #   T-1.3  a linked models.json (and a dangling link) is refused by every writer in core and by each gateway route
@@ -33,11 +42,13 @@
 #   S-1..9 the state file: path, round trip, modes, a file that doesn't parse, nothing but its own fields, no
 #          "running", ids such as "constructor" find only what was stored, a link is neither read nor written over
 #   R1..R3, R10  the plain-value rules. A Console id is visible ASCII only (real Ollama, Hugging Face and LM
-#          Studio ids accepted; a variation selector, a combining mark or a space refused). A name is checked
-#          against an allowlist (letters, marks, digits, punctuation, symbols and U+0020), with default-ignorable
-#          characters and U+2800 refused, variation selectors and joiners only where they belong, at most 4
-#          combining marks per character, and something visible; each rule a check of its own with named cases,
-#          including the hidden-text name, and accepted names in many scripts, emoji sequences and typography
+#          Studio ids accepted; a variation selector, a combining mark or a space refused). A name (plan 3.1: no
+#          control or bidi characters) also refuses the characters that can hide text: control, format,
+#          surrogate, private-use and separator characters, default-ignorable code points, U+2800, the Hangul
+#          fillers, any space but U+0020, a space at the start or the end or two in a row, a variation selector
+#          anywhere but after an emoji, and a joiner anywhere but between two characters that aren't ASCII; each
+#          rule a check of its own with named cases (the hidden-text names among them), and accepted names in many
+#          scripts (Burmese, Bengali ra with ya-phala among them), emoji sequences and typography
 #
 # A real gateway (base+150) in a temporary runtime, with a network guard that refuses every address but loopback.
 # No model or provider is called. Every check prints PASS or FAIL with its name, and a failing check never stops the
