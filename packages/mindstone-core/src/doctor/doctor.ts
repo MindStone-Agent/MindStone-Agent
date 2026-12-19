@@ -297,8 +297,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
           "warn",
           "runtime.envLocal.crlf",
           envLocal.crLines === 1
-            ? "1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh that value ends in a CR"
-            : `${envLocal.crLines} lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh those values end in a CR`,
+            ? "1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh a value at the end of that line ends in a CR"
+            : `${envLocal.crLines} lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh a value at the end of such a line ends in a CR`,
           `Fix: save it with Unix (LF) line endings: ${envLocal.path}`,
         );
       }

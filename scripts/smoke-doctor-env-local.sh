@@ -199,7 +199,7 @@ unchecked_line() { printf '%s' "warn|runtime.envLocal.unchecked|env.local line $
 # The same check's line when the stop is a declare, typeset or local line.
 declare_line() { printf '%s' "warn|runtime.envLocal.unchecked|env.local line $1 uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value. Lines before it may also need export, and lines after it are not checked."; }
 # The CRLF line for a count of lines.
-crlf_line() { if [[ "$1" == "1" ]]; then printf '%s' "warn|runtime.envLocal.crlf|1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh that value ends in a CR"; else printf '%s' "warn|runtime.envLocal.crlf|$1 lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh those values end in a CR"; fi; }
+crlf_line() { if [[ "$1" == "1" ]]; then printf '%s' "warn|runtime.envLocal.crlf|1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh a value at the end of that line ends in a CR"; else printf '%s' "warn|runtime.envLocal.crlf|$1 lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh a value at the end of such a line ends in a CR"; fi; }
 L_MULTI_OF="the launchd service and the bare mindstone command read only"
 E_MIXED="warn|runtime.envLocal|lines 8, 10, 11, 13 and 20 of env.local look like assignments without export; add export at the start of each
 warn|runtime.envLocal.multiline|lines 16, 20 and 23 of env.local start values that span lines; ${L_MULTI_OF} their first line"
@@ -283,7 +283,8 @@ clean() {
 #      in the output unless it is also in the run with no env.local, in the doctor's own env.local wording or in our
 #      path.
 # It prints counts, check ids and line numbers only, never a title, a detail or a fragment.
-# Usage: node templates.mjs cli|json FILE ENV_LOCAL_PATH save|compare BASELINE_FILE [FIXTURE_FILE]
+# Usage: node templates.mjs cli|json|bashfail:FORM FILE ENV_LOCAL_PATH save|compare BASELINE_FILE [FIXTURE_FILE]
+# (FORM is spaces or unclosed: the fixture whose bash error line is pinned; bashfail runs compare only.)
 cat >"${TEMP}/templates.mjs" <<'NODE'
 import { readFileSync, writeFileSync } from "node:fs";
 const [modeArg, file, envLocalPath, action, baselineFile, fixtureFile] = process.argv.slice(2);
@@ -333,7 +334,7 @@ const templates = [
   `warn\\|runtime\\.envLocal\\.unclosed\\|env\\.local line \\d+ opens a quote that is never closed; bash stops there, so every scripts/env\\.sh start fails\\|Fix: close the quote in ${P}`,
   `warn\\|runtime\\.envLocal\\.spaces\\|(?:env\\.local line \\d+ has|lines ${N} of env\\.local have) a character bash doesn't treat as a space; every scripts/env\\.sh start fails\\|Fix: replace it with a plain space or remove it \\(a byte order mark, a no-break space, a form feed, a carriage return\\) in ${P}`,
   `warn\\|runtime\\.envLocal\\.multiline\\|(?:env\\.local line \\d+ starts a value that spans lines; ${MULTI} its first line|lines ${N} of env\\.local start values that span lines; ${MULTI} their first line)\\|Fix: put each value on one line in ${P}`,
-  `warn\\|runtime\\.envLocal\\.crlf\\|(?:1 line of env\\.local ends in a carriage return \\(Windows line endings\\); under scripts/env\\.sh that value ends in a CR|\\d+ lines of env\\.local end in a carriage return \\(Windows line endings\\); under scripts/env\\.sh those values end in a CR)\\|Fix: save it with Unix \\(LF\\) line endings: ${P}`,
+  `warn\\|runtime\\.envLocal\\.crlf\\|(?:1 line of env\\.local ends in a carriage return \\(Windows line endings\\); under scripts/env\\.sh a value at the end of that line ends in a CR|\\d+ lines of env\\.local end in a carriage return \\(Windows line endings\\); under scripts/env\\.sh a value at the end of such a line ends in a CR)\\|Fix: save it with Unix \\(LF\\) line endings: ${P}`,
   `warn\\|runtime\\.envLocal\\|env\\.local can't be read as a file\\|${P}: (?:E[A-Z0-9]+|not a regular file|unknown error)\\. Fix: make it a regular file the gateway's user can read, or remove it`,
   `warn\\|runtime\\.envLocal\\|env\\.local is over 1 MiB, so the doctor doesn't read it\\|${P}: \\d+ bytes`,
 ].map((source) => new RegExp(`^${source}$`));
@@ -416,7 +417,7 @@ if (fixtureFile) {
     "opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails fix: close the quote in",
     "has have a character bash doesn't treat as a space; every scripts/env.sh start fails fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in",
     "starts a value that spans lines; the launchd service and the bare mindstone command read only its first line start values that span lines; read only their first line fix: put each value on one line in",
-    "line of env.local ends in a carriage return (windows line endings); under scripts/env.sh that value ends in a cr lines of env.local end in a carriage return (windows line endings); under scripts/env.sh those values end in a cr fix: save it with unix (lf) line endings:",
+    "line of env.local ends in a carriage return (windows line endings); under scripts/env.sh a value at the end of that line ends in a cr lines of env.local end in a carriage return (windows line endings); under scripts/env.sh a value at the end of such a line ends in a cr fix: save it with unix (lf) line endings:",
     "env.local can't be read as a file not a regular file unknown error. fix: make it a regular file the gateway's user can read, or remove it",
     "env.local is over 1 mib, so the doctor doesn't read it bytes",
   ].join("\n");
