@@ -7297,7 +7297,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
         const address = parseMcpServerUrl(body.url, "url", { allowPrivateHosts });
         if ("error" in address) throw new McpRegistryError(address.error, "address");
-        if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
+        // `secret`: a stored secret's name replaces the saved one, null removes it, and left out the saved one is kept (#643).
+        if (body.secret !== undefined && body.secret !== null && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret, or null to remove it", "invalid");
         if (typeof body.secret === "string") {
           const read = readProviderSecret(body.secret, loaded.config, configPath, paths);
           if ("error" in read) {
@@ -7312,16 +7313,33 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           if (!existing && registry.servers.length >= MCP_MAX_SERVERS) throw new McpRegistryError(`at most ${MCP_MAX_SERVERS} MCP servers`, "too_many_servers", 409);
           // A new address is a different server: what was allowed at the old one doesn't follow it.
           const sameAddress = existing?.url === address.toString();
+          // A saved secret is kept only at the address it was saved for: its token goes to that address
+          // alone. A new address with a saved secret and no `secret` is refused, never sent the old token
+          // and never silently left without one: the admin names the secret again, or null.
+          if (body.secret === undefined && existing?.secret && !sameAddress) {
+            throw new McpRegistryError(`${serverId} has the stored secret ${existing.secret}, which is sent to its current address only; to change the address, send "secret" again: the stored secret's name, or null for none`, "secret_address_changed");
+          }
+          const secret = typeof body.secret === "string" ? body.secret : body.secret === null ? undefined : existing?.secret;
+          // A kept secret gets the checks a named one gets, and the same refusal: it may have been deleted
+          // since, or now hold a gateway credential.
+          const kept = body.secret === undefined ? secret : undefined;
+          if (kept) {
+            const read = readProviderSecret(kept, loaded.config, configPath, paths);
+            if ("error" in read) {
+              refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: kept });
+              return;
+            }
+          }
           const entry: McpServerEntry = {
             id: serverId,
             url: address.toString(),
-            ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+            ...(secret ? { secret } : {}),
             addedAt: existing?.addedAt ?? new Date().toISOString(),
             addedBy: existing?.addedBy ?? userId,
             tools: sameAddress ? existing!.tools : [],
           };
           writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
-          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), toolsKept: entry.tools.length });
+          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), ...(existing?.secret && !entry.secret ? { secretRemoved: existing.secret } : {}), toolsKept: entry.tools.length });
           sendJson(res, 200, { ok: true, server: mcpAdminView({ servers: [entry] }).servers[0] });
         });
         return;
