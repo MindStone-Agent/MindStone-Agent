@@ -362,10 +362,10 @@ js 'Array.isArray(b.models) && b.models.length === 3' || fail R5 "GET /admin/age
 # The raw config route refuses a new agent called "options", in any case, with or without advanced settings.
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-r5.json"
 [[ "$(call PATCH /admin/config/agents '{"options":{"id":"options"}}')" == 422 ]] || fail R5 "a new agent called options was not refused"
-[[ "$(call PATCH /admin/config/agents '{"Options":{"id":"Options"}}')" == 422 ]] || fail R5 "a new agent called Options was not refused"
+[[ "$(call PATCH /admin/config/agents '{"Options":{"id":"Options"}}')" == 422 ]] && js '/uses as a route/.test(JSON.stringify(b))' || fail R5 "a new agent called Options was not refused as a route word (a capital letter is refused on its own too, #674)"
 [[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"options"}')" == 422 ]] || fail R5 "routing.defaultAgentId options was not refused"
-[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"OPTIONS"}')" == 422 ]] || fail R5 "routing.defaultAgentId OPTIONS was not refused"
-[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"Options"}')" == 422 ]] || fail R5 "routing.defaultAgentId Options was not refused"
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"OPTIONS"}')" == 422 ]] && js '/uses as a route/.test(JSON.stringify(b))' || fail R5 "routing.defaultAgentId OPTIONS was not refused as a route word"
+[[ "$(call PATCH /admin/config/routing '{"defaultAgentId":"Options"}')" == 422 ]] && js '/uses as a route/.test(JSON.stringify(b))' || fail R5 "routing.defaultAgentId Options was not refused as a route word"
 [[ "$(call POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" == 200 ]] || fail R5 "granting advanced settings for the test failed"
 [[ "$(call PATCH /admin/config/agents '{"options":{"id":"options"}}')" == 422 ]] || fail R5 "a new agent called options was not refused with advanced settings"
 printf '{"advancedSettings":false}\n' >"${PERMS}"
