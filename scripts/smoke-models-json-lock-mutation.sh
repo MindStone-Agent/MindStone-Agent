@@ -34,25 +34,24 @@
 #   L7b   mindstone reset puts auth.json back with a plain write (usual mode)                 reset (auth.json)
 #   L7c   mindstone reset makes pi-agent with the usual mode, not 0700                        reset (pi-agent 0700)
 #   L8    the lock's wait doubled (10 s): the gateway blocks past 5 s                         T-1.2 gateway busy (DELETE)
-#   L9    the gateway's DELETE blocks 3 s after its write (well past the holder's release)    T-1.2 gateway live holder
-#   L10   the gateway's DELETE blocks 2 s before its write, with no lock held                 T-1.2 gateway no lock held
+#   L9    the gateway's DELETE blocks 3 s after its write                                     T-1.2 gateway no lock held (median)
+#   L10   the gateway's DELETE blocks 400 ms before every write, with no lock held            T-1.2 gateway no lock held (median)
+#   L11   the lock is retried every 300 ms, not 5 ms                                          T-1.2 release to acquire (median)
+#   L12   the lock is retried every 900 ms, not 5 ms                                          T-1.2 release to acquire (median)
 #   P1    the preset registration answers a busy lock as unreadable                           T-1.2 gateway busy (preset)
 #   P2    the enterprise registration answers a busy lock as unwritable                       T-1.2 gateway busy (enterprise)
 #   P3    the enterprise DELETE answers a busy lock as unreadable                             T-1.2 gateway busy (DELETE)
 #   S5    the state's provider map has a prototype ("constructor" finds a function)          S-8
 #   S6    a linked state file is read through                                                 S-9
 #   S7    a linked state file is written over                                                 S-9
-#   M6    format characters (Cf) accepted                                                     R3 name characters, U+061C
-#   M6b   line and paragraph separators (Zl, Zp) accepted                                     R3 name characters, U+2028
-#   M6c   an id isn't checked by the character rule                                           R3 id characters, U+061C
-#   M6d   surrogates (Cs) accepted                                                            R3 name characters, lone surrogate
-#   M6e   private-use characters (Co) accepted                                                R3 name characters, U+E000
-#   M6f   the tag block's own range dropped (its unassigned U+E0000 accepted)                 R3 name characters, U+E0000
-#   M7a   the refused set widened to U+2000-U+206F (typographic punctuation refused)          R3 typographic punctuation accepted
-#   M7b   the joiner exception removed (every zero-width non-joiner and joiner refused)       R3 joiners between characters accepted
-#   M7c   the joiner's placement unchecked (a joiner at the start, the end or doubled)        R3 joiner placement refused
-#   M7d   the blank-name rule removed                                                         R3 a name that shows nothing refused
-#   M7e   the blank-looking fillers accepted                                                  R3 blank-looking fillers refused
+#   A1    the Console id class widened past visible ASCII                                     R3 id outside visible ASCII, U+E0178
+#   N1    default-ignorable characters accepted in a name                                     R3 shows nothing, a single U+180B
+#   N2    the variation selector placement rule dropped                                       R3 variation selector, U+FE0F 20 times
+#   N3    the combining mark cap dropped                                                      R3 combining marks, a and 90 marks
+#   N4    the joiner placement rule dropped                                                   R3 joiners, a non-joiner at the start
+#   N5    the name allowlist widened to every code point                                      R3 code points outside the allowlist, U+0000
+#   N6    the name allowlist narrowed to drop punctuation                                     R3 typographic punctuation accepted
+#   N7    the visibility rule dropped                                                         R3 a name that shows nothing (a space with marks)
 # MUTANT_ONLY="M0 M1" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -114,7 +113,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-models-json-lock.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 M6 M6b M6c M6d M6e M6f M7a M7b M7c M7d M7e"
+ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 A1 N1 N2 N3 N4 N5 N6 N7 L11 L12"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -130,7 +129,9 @@ run_mutant() {
   bash -n "${SMOKE}" || { echo "ERROR ${id}: the smoke does not parse" >&2; exit 1; }
   [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
   local out status=0
-  out="$(SKIP_BUILD=1 ./scripts/smoke-models-json-lock.sh 2>&1)" || status=$?
+  # MUTANT_ENV, set on the call, passes a mutant's own settings to the smoke (for example a shorter race).
+  # shellcheck disable=SC2086  # word splitting of the settings is wanted
+  out="$(env ${MUTANT_ENV:-} SKIP_BUILD=1 ./scripts/smoke-models-json-lock.sh 2>&1)" || status=$?
   if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
   if ! grep -Eq "^FAIL ${expected}" <<<"${out}"; then
     echo "SURVIVED ${id}: the smoke failed, but not with the expected check /^FAIL ${expected}/" >&2
@@ -257,11 +258,11 @@ run_mutant L8 "T-1.2 gateway: DELETE /admin/providers/enterprise-openai answers 
 
 mutate "${GATEWAY_INDEX}" '      const removed = removeIsolatedProvider(agentDir, providerId);' '      const removed = removeIsolatedProvider(agentDir, providerId);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);'
-run_mutant L9 "T-1.2 gateway: a CLI process holds the lock 1.5 s.*: /health took up to [0-9]+ ms, past the"
+run_mutant L9 "T-1.2 gateway: with no lock held, /health's median during back-to-back admin writes .*: /health's median during the writes was"
 
-mutate "${GATEWAY_INDEX}" '      const removed = removeIsolatedProvider(agentDir, providerId);' '      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+mutate "${GATEWAY_INDEX}" '      const removed = removeIsolatedProvider(agentDir, providerId);' '      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
       const removed = removeIsolatedProvider(agentDir, providerId);'
-run_mutant L10 "T-1.2 gateway: with no lock held, an admin write holds /health under [0-9]+ ms: /health took up to"
+run_mutant L10 "T-1.2 gateway: with no lock held, /health's median during back-to-back admin writes .*: /health's median during the writes was"
 
 mutate "${GATEWAY_INDEX}" 'modelsJsonRefusal(result.error, {' 'modelsJsonRefusal("", {'
 run_mutant P1 "T-1.2 gateway: POST /admin/providers/lmstudio answers a lock that can't be had"
@@ -281,41 +282,36 @@ run_mutant S6 "S-9 state file: a linked state file is neither read through nor w
 mutate "${STATE}" '  if (stateFileIsLink(path)) return { path, state:' '  if (false && stateFileIsLink(path)) return { path, state:'
 run_mutant S7 "S-9 state file: a linked state file is neither read through nor written over: the write over the link wasn't refused"
 
-mutate "${VALUES}" '[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]' '[\p{Cc}\p{Cs}\p{Co}\p{Zl}\p{Zp}]'
-run_mutant M6 "R3 a name holding a control, format, surrogate, private-use, separator or tag character is refused: case U\+061C"
+mutate "${VALUES}" 'const CONSOLE_ID = new RegExp(String.raw`^[!-~]+$`);' 'const CONSOLE_ID = new RegExp(String.raw`^[^ ]+$`, "u");'
+run_mutant A1 "R3 an id outside visible ASCII is refused: case gpt-4o and a variation selector supplement"
 
-mutate "${VALUES}" '[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]' '[\p{Cc}\p{Cf}\p{Cs}\p{Co}]'
-run_mutant M6b "R3 a name holding a control, format, surrogate, private-use, separator or tag character is refused: case U\+2028"
+mutate "${VALUES}" '    if (DEFAULT_IGNORABLE.test(character) || codeOf(character) === BRAILLE_BLANK) return' '    if (codeOf(character) === BRAILLE_BLANK) return'
+run_mutant N1 "R3 a name holding a character that shows nothing is refused .*: case a single U\+180B"
 
-mutate "${VALUES}" '  if (holdsRefusedCharacter(id)) return' '  if (holdsRefusedCharacter(id.slice(0, 0))) return'
-run_mutant M6c "R3 an id holding a control, format, surrogate, private-use, separator or tag character is refused: case U\+061C"
+mutate "${VALUES}" '      if (!test(VISIBLE, before) || isSelector(characters[index + 1])) return "a variation selector may only follow a visible character, once";' ''
+run_mutant N2 "R3 a variation selector is refused unless it stands once, straight after a visible character: case A and U\+FE0F 20 times"
 
-mutate "${VALUES}" '[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]' '[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]'
-run_mutant M6d "R3 a name holding a control, format, surrogate, private-use, separator or tag character is refused: case a lone surrogate"
+mutate "${VALUES}" '      if (marksInARow > CONSOLE_MODEL_NAME_MAX_MARKS) return' '      if (marksInARow < 0) return'
+run_mutant N3 "R3 a combining mark at the start, or more than 4 on one character, is refused: case a and 90 combining marks"
 
-mutate "${VALUES}" '[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]' '[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]'
-run_mutant M6e "R3 a name holding a control, format, surrogate, private-use, separator or tag character is refused: case U\+E000 private use"
+mutate "${VALUES}" '      if (!joinsAfter(before, characters[index - 2]) || !(test(LETTER, characters[index + 1]) || test(EMOJI, characters[index + 1]))) {' '      if (characters.length < 0) {'
+run_mutant N4 "R3 a zero-width non-joiner or joiner is refused unless it joins a letter or emoji to a letter or emoji: case a non-joiner at the start"
 
-mutate "${VALUES}" '(code >= TAG_FIRST && code <= TAG_LAST) || ' ''
-run_mutant M6f "R3 a name holding a control, format, surrogate, private-use, separator or tag character is refused: case U\+E0000"
+mutate "${VALUES}" '    if (!NAME_ALLOWED.test(character)) return' '    if (character.length < 0) return'
+run_mutant N5 "R3 a name holding a code point that isn't a letter, mark, digit, punctuation, symbol or space is refused: case U\+0000"
 
-mutate "${VALUES}" '|| BLANK_LOOKING.has(code);' '|| BLANK_LOOKING.has(code) || (code >= 0x2000 && code <= 0x206f);'
-run_mutant M7a "R3 typographic punctuation and names in other scripts are accepted"
+mutate "${VALUES}" '[\p{L}\p{M}\p{N}\p{P}\p{S} ]' '[\p{L}\p{M}\p{N}\p{S} ]'
+run_mutant N6 "R3 typographic punctuation is accepted in a name: case a right single quote"
 
-mutate "${VALUES}" '    if (isJoiner(code)) {
-      if (!joinable(characters[index - 1]) || !joinable(characters[index + 1])) return true;
-      continue;
-    }' '    if (isJoiner(code)) return true;'
-run_mutant M7b "R3 a zero-width non-joiner or joiner between two characters is accepted"
+mutate "${VALUES}" '  return visible ? undefined : "name must show at least one character";' '  return undefined;'
+run_mutant N7 "R3 a name that shows nothing is refused \(a space with marks\): case a space and a combining mark"
 
-mutate "${VALUES}" '      if (!joinable(characters[index - 1]) || !joinable(characters[index + 1])) return true;' '      void joinable;'
-run_mutant M7c "R3 a zero-width non-joiner or joiner at the start, at the end, beside another or beside a space is refused"
+# A slow retry also slows T-1.1's 20 races of 100 contended writes to many minutes, so these two run it once.
+mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(300);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L11 "T-1.2 a waiter takes the lock within 100 ms of another process releasing it \(median of 15\): the median from release to acquire was"
 
-mutate "${VALUES}" '    if (showsNothing(name)) return' '    if (name.length < 0 && showsNothing(name)) return'
-run_mutant M7d "R3 a name that shows nothing is refused .*: case only combining marks"
-
-mutate "${VALUES}" 'new Set([0x034f, 0x115f, 0x1160, 0x3164, 0xffa0, 0x2800])' 'new Set<number>([])'
-run_mutant M7e "R3 a name or id holding a blank-looking filler is refused"
+mutate "${FILE_LOCK}" '      sleepSync(5);' '      sleepSync(900);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant L12 "T-1.2 a waiter takes the lock within 100 ms of another process releasing it \(median of 15\): the median from release to acquire was"
 
 if anchors_only; then anchors_finish models-json-lock "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }

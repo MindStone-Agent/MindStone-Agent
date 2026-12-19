@@ -23,20 +23,30 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **Reset:** `mindstone reset --keep-pi-auth` puts `models.json` and `auth.json` back byte for byte at 0600, `models.json` under its lock. Each goes to a new file made at 0600 and renamed into place, so neither is readable by others even for a moment. The `pi-agent` folder they go into is made at 0700 first, whichever of the two were kept. Before, both came back with the default mode (0644, in a 0755 `pi-agent`, at the usual umask). The runtime folder itself keeps its usual mode, as before. A reset that keeps neither file makes neither folder.
   - **For the next slices of #500, nothing uses these yet:**
     - The provider model list state file (`<dataDir>/gateway/provider-models.json`, 0600) holds when each probed provider's list was last read, what a read added, and who added a model by id. It comes with its reader, writer and schema. Only its own fields are read or written. A provider id such as `constructor` finds only what was stored. A state file that is a link is neither read through nor written over.
-    - The plain-value rules for model ids and names the Console sends or a provider lists are in `provider/console-model-values.ts`: no leading `!`, no `$` anywhere, and only the add-by-id fields. An added id or display name may not hold:
-      - control, format, private-use or line and paragraph separator characters. Format characters include the bidi marks and overrides, the zero-width space and the soft hyphen;
-      - a lone half of a surrogate pair;
-      - tag characters, which can hide text after a visible name;
-      - characters that look blank: the Hangul fillers, the blank Braille pattern and the combining grapheme joiner.
+    - The plain-value rules for model ids and names the Console sends or a provider lists are in `provider/console-model-values.ts`: no leading `!`, no `$` anywhere, and only the add-by-id fields.
+      - **Ids:** an id the Console adds must be visible ASCII: letters, digits and ASCII punctuation. Every Ollama, Hugging Face and LM Studio id we know of is ASCII, and an id outside it could look exactly like another. Ids written to `models.json` any other way are unchanged.
+      - **Names:** a display name may hold letters, combining marks, digits, punctuation and symbols in any script, and the plain space. It is refused for:
+        - any other code point: controls, format characters, every other space (the no-break space included), line and paragraph separators, private-use, unassigned and noncharacter code points, and a lone half of a surrogate pair;
+        - characters that show nothing: the default-ignorable code points (the Hangul fillers, the variation selectors, the Mongolian free variation selectors and others) and the blank Braille pattern;
+        - U+FE0E or U+FE0F anywhere but once, straight after a visible character;
+        - a zero-width joiner or non-joiner anywhere but after a letter, a mark or an emoji and before a letter or an emoji;
+        - a combining mark at the start, or more than 4 on one character;
+        - nothing visible.
+      - **What this costs some text:** these are refused although real text uses them:
+        - script format characters: the Arabic number sign, the Syriac abbreviation mark, the Mongolian vowel separator, and the Egyptian hieroglyph and Kaithi format characters;
+        - a joiner at the end of a word: a Malayalam chillu, a Bengali khanda ta;
+        - subdivision flags (England, Scotland, Wales);
+        - ideographic and Mongolian variation selectors;
+        - the soft hyphen and the no-break space.
 
-      The zero-width non-joiner and joiner are the exception, so a Persian name or an emoji sequence (a family, a rainbow flag) is accepted. Each is allowed only between two characters it may stand beside: not at the start or the end, not beside a space, and not doubled. A name that shows nothing (only spaces, marks or blank-looking characters) is refused. Typographic punctuation (curly quotes, dashes, ellipses, bullets) and any script are accepted.
+        Typographic punctuation (curly quotes, dashes, ellipses, bullets) is accepted. So are Hindi and Sinhala joiners inside a word, the Persian non-joiner, and emoji sequences with skin tones, keycaps and flags.
     - The cross-process lock helper moved to `config/file-lock.ts`, and the old path still exports it.
-  - `npm run smoke:models-json-lock` checks the lock with two processes adding 50 ids each (all 100 kept in 20 of 20 runs). It also checks the stale and busy cases, and that each writer waits for a live holder. It checks `/health` at the gateway, with margins a heavily loaded machine doesn't cross:
-    - with no lock held, an admin write holds it under 500 ms;
-    - while a CLI process holds the lock, for no longer than the holder held it, plus 1 s;
-    - when the lock can't be had, for no longer than the 5 s wait, plus 1 s.
+  - `npm run smoke:models-json-lock` checks the lock with two processes adding 50 ids each (all 100 kept in 20 of 20 runs). It also checks the stale and busy cases, and that each writer waits for a live holder. It checks latency against the same run, using medians rather than a single time:
+    - over 15 rounds, the median time from one process releasing the lock to another taking it is under 100 ms;
+    - at the gateway, with no lock held, `/health`'s median during back-to-back admin writes is within 100 ms of its median with no writes;
+    - when the lock can't be had, `/health` is held for no longer than the 5 s wait plus 1 s.
 
-    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each character class by a named case. `npm run smoke:models-json-lock-mutation` removes each part in turn (48 mutants), and each must fail its own named check.
+    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (47 mutants), and each must fail its own named check.
 
 ### Fixed
 - **`npm run smoke:docker-stack` passes where Docker Compose is installed (#666).** It doesn't change the product. Two of its compose checks predated the sandbox's egress proxy (#308), which pins its DNS search domain and sits on the `sandbox` and `outbound` networks on purpose. The DNS check now expects exactly the gateway and the egress proxy to pin theirs, both to `.`, so it fails if either loses it or another service gains one. The network check now expects the egress proxy on `sandbox` and `outbound`. Both services' pins are also read from `deploy/docker/compose.yml` directly, so a machine without Compose checks them too. `compose.yml`'s comment on the `sandbox` network now names the egress proxy.

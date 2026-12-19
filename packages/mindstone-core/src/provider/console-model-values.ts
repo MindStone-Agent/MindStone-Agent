@@ -11,7 +11,8 @@ import { MODEL_ID_PATTERN } from "./local-models.js";
  *   and the escapes "$$" and "$!".
  * - R3: an add-by-id body holds only `id`, `name`, `contextWindow` and
  *   `readsImages`, each of its own type; any other field is refused by name. The
- *   result is built from those four alone, never from the body itself.
+ *   result is built from those four alone, never from the body itself. An id is
+ *   visible ASCII only; a name follows the name rule below.
  * - R10: a provider-reported id that fails R1 or R2 is skipped and counted, never
  *   written. Ids that fail MODEL_ID_PATTERN are dropped by the listing itself and
  *   are not counted here.
@@ -43,72 +44,90 @@ export const CONSOLE_MODEL_CONTEXT_WINDOW_MIN = 1_000;
 export const CONSOLE_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
 /** The longest display name, in characters. */
 export const CONSOLE_MODEL_NAME_MAX = 100;
+/** The most combining marks one character may carry in a name. */
+export const CONSOLE_MODEL_NAME_MAX_MARKS = 4;
 
-// The character rule for an added model's id and display name. The patterns are built from String.raw, so the
-// escapes stay escapes in this file. Refused outright:
-// - control, format, surrogate (a lone half of a pair), private-use, line separator and paragraph separator
-//   characters (Unicode categories Cc, Cf, Cs, Co, Zl and Zp): these include the bidi marks, embeddings, overrides
-//   and isolates, zero-width spaces, the soft hyphen and the invisible operators;
-// - the tag characters, U+E0000 to U+E007F, which can hide ASCII text after a visible name;
-// - characters that show nothing but aren't in those categories: the combining grapheme joiner (U+034F), the Hangul
-//   fillers (U+115F, U+1160, U+3164, U+FFA0) and the blank Braille pattern (U+2800).
-// The zero-width non-joiner and joiner (U+200C, U+200D) are format characters that some text needs: a Persian word,
-// an emoji sequence such as a family or a rainbow flag. Each is allowed only between two characters that may stand
-// beside it (not a space, not refused, not another joiner), so never at the start or the end, and never doubled.
-const REFUSED_CATEGORY = new RegExp(String.raw`[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}]`, "u");
-const WHITE_SPACE = new RegExp(String.raw`\p{White_Space}`, "u");
-const MARK = new RegExp(String.raw`\p{M}`, "u");
+// The patterns are built from String.raw, so the escapes stay escapes in this file.
+
+// An id the Console adds: visible ASCII only (U+0021 to U+007E, written here as the range "!" to "~"). Every real
+// Ollama, Hugging Face and LM Studio id is ASCII, and an id outside it could show exactly like another.
+const CONSOLE_ID = new RegExp(String.raw`^[!-~]+$`);
+
+// A name is checked against an allowlist, code point by code point:
+// - allowed: letters, marks, numbers, punctuation and symbols (categories L, M, N, P, S) and U+0020 SPACE. Nothing
+//   else: no other space, no control, format, surrogate, private-use, unassigned or noncharacter code point;
+// - always refused, even inside an allowed category: default-ignorable code points (which show nothing: the Hangul
+//   fillers, the variation selectors, the combining grapheme joiner, the Mongolian free variation selectors, the
+//   tag characters and others), and the blank Braille pattern (U+2800);
+// - placement-checked exceptions to that refusal:
+//   - the zero-width joiner and non-joiner (U+200D, U+200C) stand only after a letter, a mark that isn't a variation
+//     selector, an emoji, or a U+FE0F or skin-tone modifier that follows an emoji, and only before a letter or an
+//     emoji; never first, last or doubled. This keeps Hindi half forms and eyelash ra, Persian words and emoji
+//     sequences;
+//   - the variation selectors U+FE0E and U+FE0F stand only singly, straight after a letter, number, punctuation
+//     mark or symbol (so keycaps such as 1 and # with U+FE0F and U+20E3 pass);
+// - no mark at the start, and at most CONSOLE_MODEL_NAME_MAX_MARKS marks in a row after any one character;
+// - at least one letter, number, punctuation mark or symbol.
+const NAME_ALLOWED = new RegExp(String.raw`^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$`, "u");
+const DEFAULT_IGNORABLE = new RegExp(String.raw`^\p{Default_Ignorable_Code_Point}$`, "u");
+const LETTER = new RegExp(String.raw`^\p{L}$`, "u");
+const MARK = new RegExp(String.raw`^\p{M}$`, "u");
+const VISIBLE = new RegExp(String.raw`^[\p{L}\p{N}\p{P}\p{S}]$`, "u");
+const EMOJI = new RegExp(String.raw`^\p{Extended_Pictographic}$`, "u");
+const EMOJI_MODIFIER = new RegExp(String.raw`^\p{Emoji_Modifier}$`, "u");
 const ZERO_WIDTH_NON_JOINER = 0x200c;
 const ZERO_WIDTH_JOINER = 0x200d;
-const TAG_FIRST = 0xe0000;
-const TAG_LAST = 0xe007f;
-const BLANK_LOOKING: ReadonlySet<number> = new Set([0x034f, 0x115f, 0x1160, 0x3164, 0xffa0, 0x2800]);
+const TEXT_SELECTOR = 0xfe0e;
+const EMOJI_SELECTOR = 0xfe0f;
+const BRAILLE_BLANK = 0x2800;
 
-function isJoiner(code: number): boolean {
-  return code === ZERO_WIDTH_NON_JOINER || code === ZERO_WIDTH_JOINER;
-}
+const codeOf = (character: string | undefined): number => (character === undefined ? -1 : (character.codePointAt(0) ?? -1));
+const isJoiner = (character: string | undefined): boolean => codeOf(character) === ZERO_WIDTH_JOINER || codeOf(character) === ZERO_WIDTH_NON_JOINER;
+const isSelector = (character: string | undefined): boolean => codeOf(character) === TEXT_SELECTOR || codeOf(character) === EMOJI_SELECTOR;
+const test = (pattern: RegExp, character: string | undefined): boolean => character !== undefined && pattern.test(character);
 
-// A character refused wherever it stands (the joiners are judged by where they stand).
-function refusedOutright(character: string, code: number): boolean {
-  if (isJoiner(code)) return false;
-  return REFUSED_CATEGORY.test(character) || (code >= TAG_FIRST && code <= TAG_LAST) || BLANK_LOOKING.has(code);
-}
-
-// A character a joiner may stand beside: not a space, not refused, not another joiner. Marks are allowed, since an
-// emoji's presentation selector (U+FE0F) comes before the joiner in a sequence such as the rainbow flag.
-function joinable(character: string | undefined): boolean {
-  if (character === undefined) return false;
-  const code = character.codePointAt(0) ?? 0;
-  return !isJoiner(code) && !refusedOutright(character, code) && !WHITE_SPACE.test(character);
+// Whether a joiner may stand after `before` (with `beforeThat` ahead of it).
+function joinsAfter(before: string | undefined, beforeThat: string | undefined): boolean {
+  if (test(LETTER, before) || test(EMOJI, before)) return true;
+  if (test(MARK, before) && !isSelector(before)) return true;
+  return (codeOf(before) === EMOJI_SELECTOR || test(EMOJI_MODIFIER, before)) && test(EMOJI, beforeThat);
 }
 
 /**
- * Whether `text` holds a character the rule above refuses: a control, format, surrogate, private-use or separator
- * character, a tag character, a blank-looking filler, or a zero-width joiner or non-joiner that isn't between two
- * characters it may stand beside.
+ * Why a display name can't be written under the name rule above, or undefined when it can. The reason names the
+ * rule and never repeats the name.
  */
-export function holdsRefusedCharacter(text: string): boolean {
-  const characters = [...text];
+export function consoleModelNameProblem(name: string): string | undefined {
+  const characters = [...name];
+  let marksInARow = 0;
+  let visible = false;
   for (let index = 0; index < characters.length; index += 1) {
     const character = characters[index]!;
-    const code = character.codePointAt(0) ?? 0;
-    if (isJoiner(code)) {
-      if (!joinable(characters[index - 1]) || !joinable(characters[index + 1])) return true;
+    const before = characters[index - 1];
+    if (isJoiner(character)) {
+      if (!joinsAfter(before, characters[index - 2]) || !(test(LETTER, characters[index + 1]) || test(EMOJI, characters[index + 1]))) {
+        return "a zero-width joiner or non-joiner may only join two letters or emoji";
+      }
+      marksInARow = 0;
       continue;
     }
-    if (refusedOutright(character, code)) return true;
+    if (isSelector(character)) {
+      if (!test(VISIBLE, before) || isSelector(characters[index + 1])) return "a variation selector may only follow a visible character, once";
+      marksInARow += 1;
+      continue;
+    }
+    if (!NAME_ALLOWED.test(character)) return "name can hold only letters, marks, digits, punctuation, symbols and spaces";
+    if (DEFAULT_IGNORABLE.test(character) || codeOf(character) === BRAILLE_BLANK) return "name can't hold characters that show nothing";
+    if (MARK.test(character)) {
+      if (index === 0) return "name can't start with a combining mark";
+      marksInARow += 1;
+      if (marksInARow > CONSOLE_MODEL_NAME_MAX_MARKS) return `name can't stack more than ${CONSOLE_MODEL_NAME_MAX_MARKS} combining marks on one character`;
+      continue;
+    }
+    marksInARow = 0;
+    if (VISIBLE.test(character)) visible = true;
   }
-  return false;
-}
-
-/** Whether `text` shows nothing: no character but spaces, marks, joiners and refused or blank-looking characters. */
-export function showsNothing(text: string): boolean {
-  for (const character of text) {
-    const code = character.codePointAt(0) ?? 0;
-    if (isJoiner(code) || refusedOutright(character, code) || WHITE_SPACE.test(character) || MARK.test(character)) continue;
-    return false;
-  }
-  return true;
+  return visible ? undefined : "name must show at least one character";
 }
 
 // A field name that is safe to repeat in a refusal; any other is "an unknown field".
@@ -126,10 +145,10 @@ export function plainValueProblem(field: string, value: string): string | undefi
 
 /**
  * Checks an add-by-id body under R1 to R3 and the field table: `id` matches
- * MODEL_ID_PATTERN; `name` is 1 to 100 characters; each holds no character the
- * character rule refuses (holdsRefusedCharacter) and shows something (showsNothing);
- * `contextWindow` is a whole number from 1,000 to 10,000,000; `readsImages` is true
- * or false. Returns a new object with only those fields.
+ * MODEL_ID_PATTERN and is visible ASCII; `name` is 1 to 100 characters and passes
+ * the name rule (consoleModelNameProblem); `contextWindow` is a whole number from
+ * 1,000 to 10,000,000; `readsImages` is true or false. Returns a new object with
+ * only those fields.
  */
 export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "the body must be a JSON object" };
@@ -144,8 +163,7 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
   const id = record.id;
   if (typeof id !== "string") return { ok: false, field: "id", error: "id must be a string" };
   if (!MODEL_ID_PATTERN.test(id)) return { ok: false, field: "id", error: "id must be 1 to 200 characters with no spaces, control or bidi characters" };
-  if (holdsRefusedCharacter(id)) return { ok: false, field: "id", error: "id can't hold control, format, private-use, separator or blank-looking characters" };
-  if (showsNothing(id)) return { ok: false, field: "id", error: "id must show at least one character" };
+  if (!CONSOLE_ID.test(id)) return { ok: false, field: "id", error: "id: model ids are letters, digits and ASCII punctuation" };
   const idProblem = plainValueProblem("id", id);
   if (idProblem) return { ok: false, field: "id", error: idProblem };
   const values: ConsoleModelValues = { id };
@@ -155,8 +173,8 @@ export function checkConsoleModelValues(body: unknown): ConsoleModelValuesResult
     if (typeof name !== "string") return { ok: false, field: "name", error: "name must be a string" };
     const length = [...name].length;
     if (length < 1 || length > CONSOLE_MODEL_NAME_MAX || name.trim() === "") return { ok: false, field: "name", error: `name must be 1 to ${CONSOLE_MODEL_NAME_MAX} characters` };
-    if (holdsRefusedCharacter(name)) return { ok: false, field: "name", error: "name can't hold control, format, private-use, separator or blank-looking characters" };
-    if (showsNothing(name)) return { ok: false, field: "name", error: "name must show at least one character" };
+    const characterProblem = consoleModelNameProblem(name);
+    if (characterProblem) return { ok: false, field: "name", error: characterProblem.startsWith("name") ? characterProblem : `name: ${characterProblem}` };
     const nameProblem = plainValueProblem("name", name);
     if (nameProblem) return { ok: false, field: "name", error: nameProblem };
     values.name = name;
