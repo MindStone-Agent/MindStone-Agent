@@ -18,11 +18,24 @@ export const ENV_LOCAL_MAX_BYTES = 1024 * 1024;
  */
 const LOADER_ASSIGNMENT = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 
-/** An assignment command as bash reads it: only spaces and tabs separate words. */
-const COMMAND_ASSIGNMENT = /^(export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=/;
+/**
+ * The names scripts/env.sh exports itself before it sources env.local (its `export NAME=` lines, 8 to 30). Bash keeps
+ * the export flag when env.local assigns one of them without `export`, so such a line does reach the gateway.
+ * smoke-doctor-env-local.sh checks this list against scripts/env.sh. Names from our code, never from the file.
+ */
+export const ENV_SH_EXPORTED_NAMES: readonly string[] = Object.freeze([
+  "MINDSTONE_AGENT_ROOT", "MINDSTONE_AGENT_RUNTIME_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+  "PI_PACKAGE_DIR", "PI_SKIP_VERSION_CHECK", "PI_OFFLINE", "MINDSTONE_AGENT_DATA_DIR", "MINDSTONE_AGENT_TOKEN_DIR",
+  "MINDSTONE_AGENT_VECTOR_DIR", "MINDSTONE_AGENT_TRANSCRIPT_DIR", "MINDSTONE_AGENT_MEMORY_DIR",
+  "MINDSTONE_AGENT_JOURNAL_DIR", "MINDSTONE_AGENT_LOG_PATH", "MINDSTONE_AGENT_MEMORY_INDEX_PATH",
+  "MINDSTONE_AGENT_GATEWAY_HOST", "MINDSTONE_AGENT_GATEWAY_PORT",
+]);
 
-/** `export NAME [NAME...]` with no value, and at most a comment after it: it exports those names. */
-const BARE_EXPORT = /^export((?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)+)(?:[ \t]+(?:#.*)?)?$/;
+/** An assignment command as bash reads it: only spaces and tabs separate words. `declare -x` and `typeset -x` export. */
+const COMMAND_ASSIGNMENT = /^(export[ \t]+|declare[ \t]+-x[ \t]+|typeset[ \t]+-x[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=/;
+
+/** `export NAME [NAME...]` (or `declare -x`, `typeset -x`) with no value, and at most a comment: it exports them. */
+const BARE_EXPORT = /^(?:export|declare[ \t]+-x|typeset[ \t]+-x)((?:[ \t]+[A-Za-z_][A-Za-z0-9_]*)+)(?:[ \t]+(?:#.*)?)?$/;
 
 /** Characters JavaScript counts as white space (a BOM, a no-break space, a form feed, a CR, ...) that bash doesn't. */
 const NOT_A_BASH_SPACE = /[^\S \t]/;
@@ -35,8 +48,15 @@ const PARAMETER = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/;
 
 /** What the doctor reports about env.local: line numbers only (from 1), never anything read from the file. */
 export type EnvLocalScan = {
-  /** Lines where bash assigns a variable without exporting it, and the CLI's loader loads the same one. */
+  /**
+   * Lines where bash assigns a variable without exporting it, and the CLI's loader loads the same one. Empty when the
+   * reading stopped early (uncheckedFrom): a line past the stop could export them.
+   */
   unexportedLines: number[];
+  /** Lines that start a value spanning lines: the CLI's loader (the launchd service) reads only the first line. */
+  multilineLines: number[];
+  /** Whether every line ends in \r (Windows line endings): under scripts/env.sh every value then ends in a carriage return. */
+  crlf: boolean;
   /** Lines where a command starts with a character bash doesn't treat as a space. */
   badSpaceLines: number[];
   /** The first line the doctor doesn't read (shell syntax it doesn't model): nothing from there on is reported. */
@@ -132,15 +152,18 @@ function readValue(lines: string[], start: number, from: number): ValueEnd {
  * reported but that line's number.
  *
  * A line is reported when bash assigns a variable there without `export`, the CLI's loader would load the same one
- * from that line, and no `export` of it was read anywhere (bash keeps or adds the export flag either way). A line that
+ * from that line, no `export`, `declare -x` or `typeset -x` of it was read anywhere (bash keeps or adds the export flag
+ * either way), and it isn't one of the names scripts/env.sh exports itself (ENV_SH_EXPORTED_NAMES). When the reading
+ * stops early, no line is reported as unexported: a line past the stop could export it. A line that
  * starts with a character bash doesn't treat as a space is reported by its number; the reading goes on past it only
  * when it holds nothing that could span lines.
  */
 export function scanEnvLocal(text: string): EnvLocalScan {
   // Kept only here, to drop a line whose variable an `export` exports: never returned.
   const assignedAt: Array<{ line: number; name: string }> = [];
-  const exported = new Set<string>();
+  const exported = new Set<string>(ENV_SH_EXPORTED_NAMES);
   const badSpaceLines: number[] = [];
+  const multilineLines: number[] = [];
   let uncheckedFrom: number | undefined;
   let unclosedQuoteLine: number | undefined;
   // bash splits commands on \n; a \r is an ordinary character to it (so a CRLF file's blank line is the command "\r").
@@ -185,10 +208,15 @@ export function scanEnvLocal(text: string): EnvLocalScan {
     }
     if (assignment[1]) exported.add(assignment[2]!);
     else if (raw.replace(/\r$/, "").trim().match(LOADER_ASSIGNMENT)?.[1] === assignment[2]) assignedAt.push({ line: lineNumber, name: assignment[2]! });
+    if (value.end > index) multilineLines.push(lineNumber);
     index = value.end + 1;
   }
   return {
-    unexportedLines: assignedAt.filter((entry) => !exported.has(entry.name)).map((entry) => entry.line),
+    // Past a stop, a later line could export an earlier one (export, declare -x, ...): no claim then.
+    unexportedLines: uncheckedFrom !== undefined ? [] : assignedAt.filter((entry) => !exported.has(entry.name)).map((entry) => entry.line),
+    multilineLines,
+    // Saved with Windows line endings: every line ends in \r (the empty piece after a final \n aside).
+    crlf: ((ended) => ended.length > 0 && ended.every((line) => line.endsWith("\r")))(text.endsWith("\n") ? lines.slice(0, -1) : lines),
     badSpaceLines,
     ...(uncheckedFrom !== undefined ? { uncheckedFrom } : {}),
     ...(unclosedQuoteLine !== undefined ? { unclosedQuoteLine } : {}),

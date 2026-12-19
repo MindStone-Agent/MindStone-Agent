@@ -277,6 +277,27 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
           `Fix: close the quote in ${envLocal.path}`,
         );
       }
+      const multiline = envLocal.multilineLines;
+      if (multiline.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.multiline",
+          multiline.length === 1
+            ? `env.local line ${multiline[0]} starts a value that spans lines; the launchd service and the bare mindstone command read only its first line`
+            : `lines ${lineList(multiline)} of env.local start values that span lines; the launchd service and the bare mindstone command read only their first line`,
+          `Fix: put each value on one line in ${envLocal.path}`,
+        );
+      }
+      if (envLocal.crlf) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.crlf",
+          "env.local has Windows (CRLF) line endings; under scripts/env.sh every value ends in a carriage return",
+          `Fix: save it with Unix (LF) line endings: ${envLocal.path}`,
+        );
+      }
       const spaces = envLocal.badSpaceLines;
       if (spaces.length > 0) {
         check(

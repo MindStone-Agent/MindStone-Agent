@@ -153,17 +153,33 @@ CLOSED_CASES="dollarq contin heredocsubst readheredoc nesteddq paramsq array bac
 # Correct files the doctor mustn't call wrong: `export` later on the same line, and `set -a`. Both export every name.
 printf 'A_N641=VAL641-1\nexport A_N641\nB_N641=VAL641-2; export B_N641\n' >"${FIX}/exportlater"
 printf 'set -a\nA_N641=VAL641-1\nB_N641=VAL641-2\n' >"${FIX}/seta"
+# More correct files: `declare -x` and `typeset -x` export; an `export` past the line the doctor stops at; a name
+# scripts/env.sh exports itself before it reads env.local (its default value, so the doctor's other checks don't change).
+printf 'FAKEA_N641=VAL641-1\ndeclare -x FAKEA_N641\n' >"${FIX}/declarex"
+printf 'FAKED_N641=VAL641-1\ntypeset -x FAKED_N641\n' >"${FIX}/typesetx"
+printf 'FAKEB_N641=VAL641-1\nFAKEX_N641=$(true)\nexport FAKEB_N641\n' >"${FIX}/paststop"
+printf 'PI_SKIP_VERSION_CHECK=1\n' >"${FIX}/envshname"
+# A value that spans lines (the bare CLI and the launchd service read only its first line), and a CRLF file.
+printf 'export PEM_N641="-----BEGIN KEY-----\nIN641MULTILINE==\n-----END KEY-----"\n' >"${FIX}/multiline"
+printf 'export A_N641=VAL641-1\r\nB_N641=VAL641-2\r\n' >"${FIX}/crlf"
 # Over the 1 MiB cap: comment lines, 1 MiB and a byte.
 python3 -c 'import sys; data = ("# VAL641 filler line for the size cap\n" * 30000).encode()[:1048577]; data += b"#" * (1048577 - len(data)); open(sys.argv[1], "wb").write(data)' "${FIX}/large"
 
 # --- Expected env.local lines (severity|id|title), one per check, sorted ---
 L_ONE='warn|runtime.envLocal|env.local line 1 looks like an assignment without export; add export at the start of that line'
 L_PASS='pass|runtime.envLocal|Every assignment in env.local starts with "export"'
-E_MIXED='warn|runtime.envLocal|lines 8, 10, 11, 13 and 20 of env.local look like assignments without export; add export at the start of each'
+L_MULTI_OF="the launchd service and the bare mindstone command read only"
+E_MIXED="warn|runtime.envLocal|lines 8, 10, 11, 13 and 20 of env.local look like assignments without export; add export at the start of each
+warn|runtime.envLocal.multiline|lines 16, 20 and 23 of env.local start values that span lines; ${L_MULTI_OF} their first line"
+E_MULTILINE="${L_PASS:-pass|runtime.envLocal|Every assignment in env.local starts with \"export\"}
+warn|runtime.envLocal.multiline|env.local line 1 starts a value that spans lines; ${L_MULTI_OF} its first line"
+E_CRLF="warn|runtime.envLocal|env.local line 2 looks like an assignment without export; add export at the start of that line
+warn|runtime.envLocal.crlf|env.local has Windows (CRLF) line endings; under scripts/env.sh every value ends in a carriage return"
+E_PASTSTOP="warn|runtime.envLocal.unchecked|env.local line 2 onward not checked: the doctor doesn't read the shell syntax there; check by hand that each assignment from line 2 on starts with export"
 E_SPACES="${L_PASS}
 warn|runtime.envLocal.spaces|lines 1, 2, 3 and 5 of env.local have a character bash doesn't treat as a space; every scripts/env.sh start fails"
-E_CLOSED="${L_ONE}
-warn|runtime.envLocal.unchecked|env.local line 2 onward not checked: the doctor doesn't read the shell syntax there; check by hand that each assignment from line 2 on starts with export"
+# Line 1 isn't claimed: past the stop at line 2, a later line could export it.
+E_CLOSED="${E_PASTSTOP}"
 E_UNCLOSED="${L_ONE}
 warn|runtime.envLocal.unclosed|env.local line 2 opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails"
 E_EXPORTLATER="warn|runtime.envLocal.unchecked|env.local line 3 onward not checked: the doctor doesn't read the shell syntax there; check by hand that each assignment from line 3 on starts with export"
@@ -195,6 +211,74 @@ clean() {
   found="$(printf '%s' "$3" | LC_ALL=C sed "s|${TEMP}|<temp>|g" | LC_ALL=C grep -oE '[A-Za-z0-9_]*(N641|VAL641|IN641)[A-Za-z0-9_=-]*' | head -1 || true)"
   if [[ -z "${found}" ]]; then pass "$1" "nothing from env.local in $2"; else fail "$1" "nothing from env.local in $2 (found a fixture token of ${#found} characters)"; fi
 }
+# The template check (T1) and the other-checks check (T2), the main net (clean() is the second): every
+# runtime.envLocal* check, title AND detail, must match one fixed template, in which only digits, our own path, an
+# error code (E[A-Z0-9]+) and a byte count may vary; in JSON its keys must be exactly id, severity, title and detail.
+# Every other check must equal the same path's run with no env.local. It prints counts and check ids only, never a
+# title or a detail. Usage: node templates.mjs cli|json FILE ENV_LOCAL_PATH save|compare BASELINE_FILE
+cat >"${TEMP}/templates.mjs" <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+const [mode, file, envLocalPath, action, baselineFile] = process.argv.slice(2);
+const text = readFileSync(file, "utf8");
+let checks;
+if (mode === "cli") {
+  checks = [];
+  for (const line of text.replace(/\x1b\[[0-9;]*m/g, "").split("\n")) {
+    const head = line.match(/^(?:\S+ )?\[(pass|warn|fail|info)\] (.+?): (.*)$/);
+    if (head) checks.push({ severity: head[1], id: head[2], title: head[3] });
+    else if (line.startsWith("    ") && checks.length) {
+      const last = checks[checks.length - 1];
+      last.detail = last.detail === undefined ? line.slice(4) : `${last.detail}\n${line.slice(4)}`;
+    }
+  }
+} else {
+  const body = JSON.parse(text);
+  checks = (body.report ?? body).checks;
+}
+const P = envLocalPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const N = "(?:\\d+(?:, \\d+)* and \\d+|\\d+)";
+const ENVSH_DETAIL = `${P}: through scripts/env\\.sh \\(npm run mindstone, start-gateway\\.sh, the Docker entrypoint\\) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless MSA_ALLOW_HOST_PROVIDER_ENV=1 \\(docs/operations/ISOLATION\\.md\\)`;
+const MULTI = "the launchd service and the bare mindstone command read only";
+const templates = [
+  `warn\\|runtime\\.envLocal\\|env\\.local line \\d+ looks like an assignment without export; add export at the start of that line\\|${ENVSH_DETAIL}`,
+  `warn\\|runtime\\.envLocal\\|lines ${N} of env\\.local look like assignments without export; add export at the start of each\\|${ENVSH_DETAIL}`,
+  `pass\\|runtime\\.envLocal\\|Every assignment in env\\.local starts with "export"\\|${P}`,
+  `warn\\|runtime\\.envLocal\\.unchecked\\|env\\.local line (\\d+) onward not checked: the doctor doesn't read the shell syntax there; check by hand that each assignment from line \\1 on starts with export\\|${P}`,
+  `warn\\|runtime\\.envLocal\\.unclosed\\|env\\.local line \\d+ opens a quote that is never closed; bash stops there, so every scripts/env\\.sh start fails\\|Fix: close the quote in ${P}`,
+  `warn\\|runtime\\.envLocal\\.spaces\\|(?:env\\.local line \\d+ has|lines ${N} of env\\.local have) a character bash doesn't treat as a space; every scripts/env\\.sh start fails\\|Fix: replace it with a plain space or remove it \\(a byte order mark, a no-break space, a form feed, a carriage return\\) in ${P}`,
+  `warn\\|runtime\\.envLocal\\.multiline\\|(?:env\\.local line \\d+ starts a value that spans lines; ${MULTI} its first line|lines ${N} of env\\.local start values that span lines; ${MULTI} their first line)\\|Fix: put each value on one line in ${P}`,
+  `warn\\|runtime\\.envLocal\\.crlf\\|env\\.local has Windows \\(CRLF\\) line endings; under scripts/env\\.sh every value ends in a carriage return\\|Fix: save it with Unix \\(LF\\) line endings: ${P}`,
+  `warn\\|runtime\\.envLocal\\|env\\.local can't be read as a file\\|${P}: (?:E[A-Z0-9]+|not a regular file|unknown error)\\. Fix: make it a regular file the gateway's user can read, or remove it`,
+  `warn\\|runtime\\.envLocal\\|env\\.local is over 1 MiB, so the doctor doesn't read it\\|${P}: \\d+ bytes`,
+].map((source) => new RegExp(`^${source}$`));
+const envLocal = checks.filter((c) => String(c.id).startsWith("runtime.envLocal"));
+const offTemplate = envLocal.filter((c) => {
+  if (mode === "json" && Object.keys(c).sort().join(",") !== "detail,id,severity,title") return true;
+  return !templates.some((t) => t.test(`${c.severity}|${c.id}|${c.title}|${c.detail}`));
+});
+console.log(offTemplate.length === 0 ? `T1 ok ${envLocal.length}` : `T1 bad ${offTemplate.length} of ${envLocal.length} env.local line(s) match no template: ${offTemplate.map((c) => String(c.id).slice(0, 40)).join(", ")}`);
+const others = checks.filter((c) => !String(c.id).startsWith("runtime.envLocal")).map((c) => JSON.stringify([c.id, c.severity, c.title, c.detail ?? null]));
+if (action === "save") writeFileSync(baselineFile, JSON.stringify(others));
+else {
+  const base = JSON.parse(readFileSync(baselineFile, "utf8"));
+  const differ = [...others.filter((o) => !base.includes(o)), ...base.filter((b) => !others.includes(b))].map((o) => JSON.parse(o)[0]);
+  console.log(differ.length === 0 && others.length === base.length ? `T2 ok ${others.length}` : `T2 bad ${differ.length} other check(s) differ from the run with no env.local: ${[...new Set(differ)].join(", ").slice(0, 200)}`);
+}
+NODE
+# tcheck LABEL MODE FILE BASELINE: run the template and other-checks checks on one doctor output.
+# Its loop variable is local: bash scoping is dynamic, and a plain `id` here would overwrite the caller's.
+tcheck() {
+  local out line tid
+  out="$(node "${TEMP}/templates.mjs" "$2" "$3" "${ENV_LOCAL}" compare "$4" 2>&1 || true)"
+  for tid in T1 T2; do
+    line="$(grep -m1 "^${tid} " <<<"${out}" || true)"
+    case "${line}" in
+      "${tid} ok "*) pass "${tid}" "$1: ${line#"${tid} ok "} line(s) checked" ;;
+      "${tid} bad "*) fail "${tid}" "$1: ${line#"${tid} bad "}" ;;
+      *) crash "${tid}-$1" "the template check gave no verdict: $(tail -1 <<<"${out}" | cut -c1-120)" ;;
+    esac
+  done
+}
 reported() { grep -q "^Result: " <<<"$2" || crash "$1" "the doctor printed no result: $(grep -v '^$' <<<"$2" | tail -1 | cut -c1-160)"; }
 # doctor_cli WHERE VIA: run the doctor through scripts/env.sh ("envsh") or the bare CLI ("bare") on the current
 # env.local, with a 20 s limit; sets $cli_out and $cli_rc.
@@ -216,18 +300,32 @@ cli_case() {
     if [[ ${cli_rc} -eq 142 ]]; then fail "${id}" "${desc} (${via}: the doctor hung)"; continue; fi
     same "${id}" "${desc} (CLI, ${via})" "$(cli_lines "${cli_out}")" "${expected}"
     clean E10 "the CLI output (${fixture:-no file}, ${via})" "${cli_out}"
+    printf '%s\n' "${cli_out}" >"${TEMP}/cli.txt"
+    tcheck "CLI ${via}, ${fixture:-no file}" cli "${TEMP}/cli.txt" "${TEMP}/base-cli-${via}.json"
   done
 }
+
+# Baselines: each CLI path's run with no env.local (T2 compares every other check with these).
+for via in envsh bare; do
+  use ""
+  doctor_cli "baseline-${via}" "${via}"
+  printf '%s\n' "${cli_out}" >"${TEMP}/cli.txt"
+  node "${TEMP}/templates.mjs" cli "${TEMP}/cli.txt" "${ENV_LOCAL}" save "${TEMP}/base-cli-${via}.json" >/dev/null
+done
 
 # --- The CLI through scripts/env.sh and the bare CLI ---
 cli_case E1 "unexported lines are reported by number only" mixed "${E_MIXED}" envsh bare
 cli_case E5 "every assignment exported, with comments and blank lines: the line passes" exported "${L_PASS}" envsh
 cli_case E6 "no env.local: no env.local line" "" "" envsh bare
 cli_case E12 "lines that start with a character bash doesn't treat as a space are named by number" spaces "${E_SPACES}" bare
+# Through scripts/env.sh this file never reaches the doctor: bash itself stops on it, and bash's own error output
+# (which can quote the line, #686) is NOT checked by the template check or clean(). The doctor's part is checked: it
+# printed nothing at all.
 use spaces
 envsh_rc=0
 envsh_out="$(./scripts/mindstone doctor 2>&1)" || envsh_rc=$?
 if [[ ${envsh_rc} -ne 0 ]] && grep -q "command not found" <<<"${envsh_out}"; then pass E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E12 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
+same E12 "through scripts/env.sh the doctor printed no line of its own" "$(cli_lines "${envsh_out}")$(grep -c '^Result: ' <<<"${envsh_out}" | grep -v '^0$' || true)" ""
 for case in ${CLOSED_CASES}; do
   cli_case E14 "${case}: the doctor stops at line 2 and reports only line 1" "closed-${case}" "${E_CLOSED}" envsh bare
 done
@@ -236,18 +334,30 @@ use unclosed
 envsh_rc=0
 envsh_out="$(./scripts/mindstone doctor 2>&1)" || envsh_rc=$?
 if [[ ${envsh_rc} -ne 0 ]] && grep -q "unexpected EOF" <<<"${envsh_out}"; then pass E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; else fail E15 "the same file stops every start through scripts/env.sh (exit ${envsh_rc})"; fi
+# As for E12: bash's own error output on this path is excluded (#686); the doctor printed nothing.
+same E15 "through scripts/env.sh the doctor printed no line of its own" "$(cli_lines "${envsh_out}")$(grep -c '^Result: ' <<<"${envsh_out}" | grep -v '^0$' || true)" ""
 cli_case E16 "export later on the same line: no false claim, the doctor stops at line 3" exportlater "${E_EXPORTLATER}" envsh bare
 cli_case E16 "set -a: no false claim, the doctor stops at line 1" seta "${E_SETA}" envsh bare
+cli_case E16 "declare -x exports: no false claim" declarex "${L_PASS}" envsh bare
+cli_case E16 "typeset -x exports: no false claim" typesetx "${L_PASS}" envsh bare
+cli_case E16 "an export past the stop: no claim about line 1" paststop "${E_PASTSTOP}" envsh bare
+cli_case E16 "a name scripts/env.sh exports itself: no false claim" envshname "${L_PASS}" envsh bare
+cli_case E17 "a value that spans lines is reported by its first line" multiline "${E_MULTILINE}" envsh bare
+cli_case E18 "a CRLF file is reported, with no line number" crlf "${E_CRLF}" envsh bare
 cli_case E13 "an env.local over 1 MiB is reported and not read" large "${E_LARGE}" envsh bare
 rm -rf "${ENV_LOCAL}"; mkdir "${ENV_LOCAL}"
 doctor_cli cli-folder envsh
 same E11 "an env.local that is a folder can't be read as a file (CLI, envsh)" "$(cli_lines "${cli_out}")" "${E_NOTFILE}"
+printf '%s\n' "${cli_out}" >"${TEMP}/cli.txt"
+tcheck "CLI envsh, folder" cli "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json"
 if grep -qF "${ENV_LOCAL}: not a regular file" <<<"${cli_out}"; then pass E11 "the folder's line says why"; else fail E11 "the folder's line says why"; fi
 rmdir "${ENV_LOCAL}"; mkfifo "${ENV_LOCAL}"
 doctor_cli cli-fifo envsh
 if [[ ${cli_rc} -eq 142 ]]; then fail E11 "the doctor returns within 20 s when env.local is a FIFO (it hung)"; else
   pass E11 "the doctor returns within 20 s when env.local is a FIFO"
   same E11 "an env.local that is a FIFO can't be read as a file (CLI, envsh)" "$(cli_lines "${cli_out}")" "${E_NOTFILE}"
+  printf '%s\n' "${cli_out}" >"${TEMP}/cli.txt"
+  tcheck "CLI envsh, FIFO" cli "${TEMP}/cli.txt" "${TEMP}/base-cli-envsh.json"
 fi
 rm -f "${ENV_LOCAL}"
 
@@ -276,8 +386,18 @@ json_case() {
   if [[ "${out}" != "DONE" ]]; then crash "json-${fixture}" "the JSON doctor gave no report: $(cut -c1-120 <<<"${out}")"; return 0; fi
   same "${id}" "${desc} (JSON)" "$(json_lines "${TEMP}/report.json")" "${expected}"
   clean E10 "the JSON report (${fixture})" "$(cat "${TEMP}/report.json")"
+  tcheck "JSON, ${fixture}" json "${TEMP}/report.json" "${TEMP}/base-json.json"
 }
+use ""
+PROJECT_ROOT="${PROJECT_ROOT}" with_timeout 20 node "${TEMP}/report.mjs" "${TEMP}/report.json" >/dev/null 2>&1 || crash json-baseline "the JSON doctor gave no report with no env.local"
+node "${TEMP}/templates.mjs" json "${TEMP}/report.json" "${ENV_LOCAL}" save "${TEMP}/base-json.json" >/dev/null
 json_case E7 "unexported lines are reported by number only" mixed "${E_MIXED}"
+json_case E16 "declare -x" declarex "${L_PASS}"
+json_case E16 "typeset -x" typesetx "${L_PASS}"
+json_case E16 "an export past the stop" paststop "${E_PASTSTOP}"
+json_case E16 "a name scripts/env.sh exports itself" envshname "${L_PASS}"
+json_case E17 "a value that spans lines" multiline "${E_MULTILINE}"
+json_case E18 "a CRLF file" crlf "${E_CRLF}"
 json_case E12 "lines with a character bash doesn't treat as a space" spaces "${E_SPACES}"
 for case in ${CLOSED_CASES}; do json_case E14 "${case}: the doctor stops at line 2" "closed-${case}" "${E_CLOSED}"; done
 json_case E15 "a quote never closed" unclosed "${E_UNCLOSED}"
@@ -289,7 +409,7 @@ json_case E11 "an env.local that can't be read (mode 000)" - "${E_NOTFILE}"
 if grep -qF "${ENV_LOCAL}: EACCES" "${TEMP}/report.json"; then pass E11 "the unreadable file's line gives the error code"; else fail E11 "the unreadable file's line gives the error code"; fi
 chmod 600 "${ENV_LOCAL}"; rm -f "${ENV_LOCAL}"
 crlf="$(PROJECT_ROOT="${PROJECT_ROOT}" node "${TEMP}/report.mjs" crlf 2>&1 || true)"
-same E8 "CRLF: line 2 is unexported and the blank CRLF line 3 is named" "${crlf}" '{"unexportedLines":[2],"badSpaceLines":[3]}'
+same E8 "CRLF: line 2 is unexported and the blank CRLF line 3 is named" "${crlf}" '{"unexportedLines":[2],"multilineLines":[],"crlf":true,"badSpaceLines":[3]}'
 
 # --- The gateway's GET /admin/doctor (started through scripts/start-gateway.sh), the whole body searched ---
 python3 - <<'PY'
@@ -326,6 +446,7 @@ route_case() {
   if [[ "${route_state}" != "ok" ]]; then crash "route-${fixture}" "GET /admin/doctor gave no report"; return 0; fi
   same "${id}" "${desc} (GET /admin/doctor)" "$(json_lines "${TEMP}/route.json")" "${expected}"
   clean E10 "the body of GET /admin/doctor (${fixture})" "$(cat "${TEMP}/route.json")"
+  tcheck "route, ${fixture}" json "${TEMP}/route.json" "${TEMP}/base-route.json"
 }
 use exported
 ./scripts/start-gateway.sh >"${TEMP}/gateway.log" 2>&1 &
@@ -333,7 +454,14 @@ gateway_pid=$!
 up=0
 for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
 if [[ "${up}" == "1" ]]; then
+  use ""
+  route_doctor
+  if [[ "${route_state}" == "ok" ]]; then node "${TEMP}/templates.mjs" json "${TEMP}/route.json" "${ENV_LOCAL}" save "${TEMP}/base-route.json" >/dev/null
+  else crash route-baseline "GET /admin/doctor gave no report with no env.local"; fi
   route_case E9 "unexported lines are reported by number only" mixed "${E_MIXED}"
+  route_case E17 "a value that spans lines" multiline "${E_MULTILINE}"
+  route_case E18 "a CRLF file" crlf "${E_CRLF}"
+  route_case E16 "an export past the stop" paststop "${E_PASTSTOP}"
   route_case E12 "lines with a character bash doesn't treat as a space" spaces "${E_SPACES}"
   for case in ${CLOSED_CASES}; do route_case E14 "${case}: the doctor stops at line 2" "closed-${case}" "${E_CLOSED}"; done
   route_case E15 "a quote never closed" unclosed "${E_UNCLOSED}"
@@ -412,6 +540,11 @@ rule D4 envsh MINDSTONE_AGENT_GATEWAY_HOST "${H_LOCAL}" "through scripts/env.sh,
 rule D5 bare-openai OPENAI_API_KEY "${O_LOCAL}" "under the bare CLI, env.local's hosted key wins over the terminal's (the CLI removes the terminal's first)"
 rule D5 bare-openai-allow OPENAI_API_KEY "${O_ENV}" "with MSA_ALLOW_HOST_PROVIDER_ENV=1, the terminal's hosted key wins under the bare CLI"
 rm -f "${ENV_LOCAL}"
+
+# The doctor's list of names scripts/env.sh exports before it reads env.local is scripts/env.sh's own list.
+envsh_exports="$(awk '/source "\$\{MINDSTONE_AGENT_RUNTIME_DIR\}\/env.local"/{exit} /^export [A-Z_]+=/{sub(/^export /,""); sub(/=.*/,""); print}' scripts/env.sh | LC_ALL=C sort | tr '\n' ' ')"
+core_exports="$(PROJECT_ROOT="${PROJECT_ROOT}" node --input-type=module -e 'import { pathToFileURL } from "node:url"; const core = await import(pathToFileURL(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`).href); console.log([...(core.ENV_SH_EXPORTED_NAMES ?? [])].sort().join("\n"));' | LC_ALL=C sort | tr '\n' ' ')"
+if [[ -n "${envsh_exports// /}" && "${envsh_exports}" == "${core_exports}" ]]; then pass DOC2 "the doctor's list of names scripts/env.sh exports matches scripts/env.sh ($(wc -w <<<"${envsh_exports}" | tr -d ' ') names)"; else fail DOC2 "the doctor's list of names scripts/env.sh exports matches scripts/env.sh"; fi
 
 # The docs list every hosted key scripts/env.sh unsets before it reads env.local.
 missing=""

@@ -6,10 +6,13 @@
 # short is never a kill. Every mutant must build (one that doesn't compile is a failure of this check, never a kill).
 #
 # The groups: the doctor's rules (each killed by the check for that rule); its fail-closed stops (E14: each opener the
-# doctor doesn't read stops it at its line); four mutants that put text from env.local back into an output (the CLI's
+# doctor doesn't read stops it at its line); four mutants that put a whole fixture token back into an output (the CLI's
 # line, the JSON detail, a JSON-only field, a field only GET /admin/doctor adds), each killed by E10, which searches the
-# whole output; five that break the loaders themselves (bin/mindstone.js and scripts/env.sh) and one that drops a name
-# from the docs, so the checks of the rules docs/operations/ISOLATION.md states are shown able to fail too. One
+# whole output; three that put text from the file into a detail without a whole token (M1 a PEM header, M2 the first
+# five characters of each value, M3 the file lower-cased), each killed by the template check T1, and one that changes
+# another check when env.local is there, killed by T2; five that break the loaders themselves (bin/mindstone.js and
+# scripts/env.sh) and two that make the doctor's lists drift from scripts/env.sh or the docs (DOC1, DOC2), so the
+# checks of the rules docs/operations/ISOLATION.md states are shown able to fail too. One
 # mutant, whose expected id is "crash", makes the doctor throw: the suite passes only if that run is counted as a crash
 # and not a kill, though its log also holds a FAIL line (the proof that a crash is never counted as a kill). The
 # working tree is never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the
@@ -65,7 +68,20 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 never flags an unexported line|E1|packages/mindstone-core/src/doctor/env-local.ts|    else if (raw.replace(/\r$/, "").trim().match(LOADER_ASSIGNMENT)?.[1] === assignment[2]) assignedAt.push(|    else if (lineNumber < 0) assignedAt.push(
 flags exported lines too|E1|packages/mindstone-core/src/doctor/env-local.ts|    if (assignment[1]) exported.add(assignment[2]!);\n    else if (raw|    if (lineNumber < 0) exported.add(assignment[2]!);\n    if (raw
 a later export isn't read (a false claim on a correct file)|E16|packages/mindstone-core/src/doctor/env-local.ts|      for (const name of bare[1]!.trim().split(/[ \t]+/)) exported.add(name);|      void bare;
-"export" with no space after it counts as exported|E1|packages/mindstone-core/src/doctor/env-local.ts|const COMMAND_ASSIGNMENT = /^(export[ \t]+)?|const COMMAND_ASSIGNMENT = /^(export[ \t]*)?
+"export" with no space after it counts as exported|E1|packages/mindstone-core/src/doctor/env-local.ts|const COMMAND_ASSIGNMENT = /^(export[ \t]+{PIPE}|const COMMAND_ASSIGNMENT = /^(export[ \t]*{PIPE}
+declare -x isn't read as an export (a false claim)|E16|packages/mindstone-core/src/doctor/env-local.ts|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x{PIPE}typeset[ \t]+-x)|const BARE_EXPORT = /^(?:export{PIPE}typeset[ \t]+-x)
+typeset -x isn't read as an export (a false claim)|E16|packages/mindstone-core/src/doctor/env-local.ts|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x{PIPE}typeset[ \t]+-x)|const BARE_EXPORT = /^(?:export{PIPE}declare[ \t]+-x)
+the names scripts/env.sh exports aren't counted (a false claim)|E16|packages/mindstone-core/src/doctor/env-local.ts|  const exported = new Set<string>(ENV_SH_EXPORTED_NAMES);|  const exported = new Set<string>();
+lines before a stop are still claimed (a later line could export them)|E16|packages/mindstone-core/src/doctor/env-local.ts|    unexportedLines: uncheckedFrom !== undefined ? [] :|    unexportedLines: false ? [] :
+the doctor's list of names scripts/env.sh exports drifts from scripts/env.sh|DOC2|packages/mindstone-core/src/doctor/env-local.ts|  "MINDSTONE_AGENT_GATEWAY_HOST", "MINDSTONE_AGENT_GATEWAY_PORT",|  "MINDSTONE_AGENT_GATEWAY_PORT",
+a value that spans lines isn't found|E17|packages/mindstone-core/src/doctor/env-local.ts|    if (value.end > index) multilineLines.push(lineNumber);|    if (value.end > index + 99) multilineLines.push(lineNumber);
+the spans-lines warning isn't shown|E17|packages/mindstone-core/src/doctor/doctor.ts|      if (multiline.length > 0) {|      if (multiline.length > 99) {
+a CRLF file isn't found|E18|packages/mindstone-core/src/doctor/env-local.ts|ended.every((line) => line.endsWith("\r"))|ended.every((line) => line.endsWith("\t"))
+the CRLF warning isn't shown|E18|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.crlf) {|      if (envLocal.crlf && envLocal.path === "") {
+M1: the PEM header from the file in the detail (not a whole sentinel token)|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + (text.match(/-----BEGIN [^-]*-----/)?.[0] ?? ""), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
+M2: the first 5 characters of each value in the detail|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + text.split(String.fromCharCode(10)).map((line) => (line.split("=")[1] ?? "").slice(0, 5)).join(""), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
+M3: the whole file lower-cased in the detail|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + text.toLowerCase(), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
+another check changes when env.local is there|T2|packages/mindstone-core/src/doctor/doctor.ts|"runtime.dir", "Runtime directory exists", paths.runtimeDir);|"runtime.dir", "Runtime directory exists", paths.runtimeDir + (existsSync(join(paths.runtimeDir, "env.local")) ? " (env.local)" : ""));
 the line after a value is read as a command (a PEM key's lines)|E1|packages/mindstone-core/src/doctor/env-local.ts|    index = value.end + 1;|    index += 1;
 backslash escapes are ignored inside double quotes|E1|packages/mindstone-core/src/doctor/env-local.ts|        if (inner === "\\") {\n          at += 2;|        if (inner === "\\" && false) {\n          at += 2;
 backslash escapes are honored inside single quotes|E1|packages/mindstone-core/src/doctor/env-local.ts|      let close = line.indexOf("'", at + 1);|      let close = line.indexOf("\\'", at) >= 0 ? -1 : line.indexOf("'", at + 1);
@@ -74,7 +90,7 @@ leading spaces and tabs aren't skipped|E1|packages/mindstone-core/src/doctor/env
 JavaScript white space is skipped as bash's (a BOM, a no-break space)|E12|packages/mindstone-core/src/doctor/env-local.ts|    const rest = raw.replace(/^[ \t]+/, "");|    const rest = raw.replace(/^\s+/, "");
 a no-break space or form feed after export is accepted|E12|packages/mindstone-core/src/doctor/env-local.ts|(afterExport && NOT_A_BASH_SPACE.test(afterExport[1]!))|(afterExport && false)
 CRLF lines lose their carriage return before bash's view|E8|packages/mindstone-core/src/doctor/env-local.ts|  const lines = text.split(|  const lines = text.replaceAll(String.fromCharCode(13), "").split(
-a missing env.local gets a line|E6|packages/mindstone-core/src/doctor/env-local.ts|    if (code === "ENOENT") return { state: "absent", path };|    if (code === "ENOENT") return { state: "read", path, unexportedLines: [], badSpaceLines: [] };
+a missing env.local gets a line|E6|packages/mindstone-core/src/doctor/env-local.ts|    if (code === "ENOENT") return { state: "absent", path };|    if (code === "ENOENT") return { state: "read", path, unexportedLines: [], multilineLines: [], crlf: false, badSpaceLines: [] };
 env.local is opened blocking (a FIFO hangs the doctor)|E11|packages/mindstone-core/src/doctor/env-local.ts|    fd = openSync(path, constants.O_RDONLY {PIPE} (constants.O_NONBLOCK ?? 0));|    fd = openSync(path, constants.O_RDONLY);
 a file that isn't regular is read anyway|E11|packages/mindstone-core/src/doctor/env-local.ts|    if (!stat.isFile()) return { state: "unreadable", path, code: "not a regular file" };\n|
 the size cap is gone|E13|packages/mindstone-core/src/doctor/env-local.ts|    if (stat.size > ENV_LOCAL_MAX_BYTES) return|    if (stat.size > ENV_LOCAL_MAX_BYTES * 1024) return
