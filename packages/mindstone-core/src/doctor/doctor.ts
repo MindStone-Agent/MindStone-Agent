@@ -14,6 +14,7 @@ import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexS
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
+import { agentFolder } from "../paths/agent-folder.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
@@ -328,6 +329,15 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (index) {
       const unlisted = unlistedUserAgentFolders(paths.dataDir, new Set(index.agents.map((agent) => agent.id)));
       if (unlisted.length) check(checks, "warn", "multiUser.unlistedFolders", `${unlisted.length} folder(s) under the agents folder have a User agent's id but no agent in the index (left by a removal); remove them on the gateway host once nothing needs them`, unlisted.join(", "));
+      // A User agent (listed, or one whose removal hasn't finished) whose name the agents folder holds only in another
+      // case or spelling (agentFolder's "case_twin"): its store is refused and its removal can't finish until that
+      // entry is moved, and nothing else says so.
+      const agentsDir = join(paths.dataDir, "agents");
+      const twins = [...new Set([...index.agents.map((agent) => agent.id), ...index.removing.map((entry) => entry.id)])].filter((id) => {
+        const found = agentFolder(agentsDir, id);
+        return !found.ok && found.reason === "case_twin";
+      }).sort();
+      if (twins.length) check(checks, "warn", "multiUser.caseTwins", `${twins.length} User agent(s) have an entry of the same name in another case or spelling in the agents folder, so they can't be used or removed; move that entry on the gateway host`, twins.join(", "));
     }
     // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.
     if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(checks, "fail", "multiUser.testTurnPause", "MINDSTONE_TEST_TURN_PAUSE_FILE is set in the environment this doctor runs in: a test setting that pauses Users' agents' turns; unset it on the gateway host (the gateway says so in its log at start when it is set in its own environment)");

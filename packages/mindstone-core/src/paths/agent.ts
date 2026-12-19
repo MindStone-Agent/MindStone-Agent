@@ -157,8 +157,9 @@ const USER_AGENT_STORE_ENTRIES = [
 
 /**
  * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
- * yet counts by the nearest one that is); found in the agents folder by its exact name (agentFolder), so an entry that
- * differs only in case refuses it on every disk, whatever realpath returns there; and, when it exists, exactly
+ * yet counts by the nearest one that is); found in the agents folder by its exact name (agentFolder), so an entry whose
+ * name differs only in case, or that this disk treats as the same name (on macOS "ua-ß1" for "ua-ss1"), refuses it,
+ * whatever realpath returns there; and, when it exists, exactly
  * `<agentsDir>/<id>` once links are followed (realpathSync.native), so a link to another agent's folder is refused.
  * Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must be that entry itself, not a link; anything
  * below them isn't checked. Checked when the store is resolved: a link someone with write access to the host's data
@@ -168,8 +169,8 @@ const USER_AGENT_STORE_ENTRIES = [
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;
   const found = agentFolder(agentsDir, id);
-  // "missing": nothing of that name yet, in any case (not even a link). Another case in its place, or an agents
-  // folder that can't be listed, is refused.
+  // "missing": nothing of that name yet, in any case or spelling this disk treats as the same (not even a link).
+  // Another such entry in its place, or an agents folder that can't be listed, is refused.
   if (!found.ok) return found.reason === "missing";
   let root: string;
   try {

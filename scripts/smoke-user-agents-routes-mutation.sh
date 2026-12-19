@@ -47,14 +47,15 @@ run_smoke() {
 #   realpath), and its IDENTITY.md and USER.md opened with O_EXCL and O_NOFOLLOW: the id is only used when nothing of
 #   that name is in the agents folder in any case (U12c), so these only matter in a race with another writer to the
 #   host's data folder.
+# - the cleanup of a failed create checking that the folder it removes is a real folder whose parent is the agents
+#   folder: the folder was made by that create's own mkdir just before, so these only matter in a race. Its removal
+#   itself is mutated (U39, U39b).
 # - the realpath check in removeUserAgentFolder (the old U33c): a folder of another case is now refused by the exact-name
 #   lookup before it (U33f, U33g, U33h), whatever realpath returns, so with the lookup in place the realpath check alone
 #   is defense in depth (a folder swapped in between two system calls). Turned off alone it survives on a
 #   case-insensitive disk, which is the point: the removal no longer depends on realpath returning the stored case.
 # - the exact-name lookup in writeUserAgentIdentity: its folder is the one the store resolution already found by its
 #   exact name (storeStaysInPlace, mutated in smoke-agent-paths-mutation.sh), so it only matters in a race.
-# - removeFolderAndEntry finishing only when nothing of that name is left in any case: the folder removal before it never
-#   takes an entry of another case (U33f, U33g, U33h), and no removal here leaves one behind.
 # - the index read with O_NOFOLLOW: the lstat before it refuses a link first. U29 turns both off at once.
 # - the `gone` results under the index lock (PATCH and DELETE): a mutant that drops one can't compile, since the record
 #   is used right after. With Users' agents on, signed identity is always enforced (#394), and the identity check reads
@@ -82,7 +83,6 @@ run_smoke() {
 #   so the route never sends such a model to the writer; U38 tests the writer's own refusal.
 # - the approved memory folder's realpath check: each folder on the way is refused when it is a link (U20), so the
 #   realpath check only catches a link swapped in between two system calls.
-# - removing a half-made agent's folder when a later step fails: no step after mkdir fails in this smoke.
 # - the cap and the write in one synchronous section under the index lock: there is no await between them, so no
 #   single edit moves the cap "outside the lock"; U6 removes the lock itself (another process holding it).
 # - the PATCH and DELETE lookups under the lock by id only: ownership was checked just before (U2, U3), and an id is
@@ -146,6 +146,13 @@ U33b a removal follows a link in the agent's place|packages/mindstone-core/src/p
 U33f the folder lookup takes a name of another case for the agent's|packages/mindstone-core/src/paths/agent-folder.ts|  const exact = names.find((name) => name === id);|  const exact = names.find((name) => foldedName(name) === foldedName(id));|FAIL UR2: the folder lookup did not refuse a listing with the name in another case
 U33g the folder lookup's refusal of another case dropped|packages/mindstone-core/src/paths/agent-folder.ts|  if (names.some((name) => name !== exact && foldedName(name) === key)) return|  if (process.env.NEVER_MUT === "1" && names.some((name) => name !== exact && foldedName(name) === key)) return|FAIL UR2: the folder lookup did not refuse a listing with the name in another case
 U33h a removal looks its folder up only after the link branch|packages/mindstone-core/src/paths/user-agent-index.ts|  if (!agentFolder(agentsDir, id).ok) return false; // remove: before the lstat and the link branch\n  let stat;\n  try {\n    stat = lstatSync(agentRoot);\n  } catch {\n    return false;\n  }\n  if (!stat.isDirectory()) {\n    unlinkSync(agentRoot);\n    return true;\n  }|  let stat;\n  try {\n    stat = lstatSync(agentRoot);\n  } catch {\n    return false;\n  }\n  if (!stat.isDirectory()) {\n    unlinkSync(agentRoot);\n    return true;\n  }\n  if (!agentFolder(agentsDir, id).ok) return false; // remove: after the link branch|FAIL UR2: removing an agent folder removed a folder or a link of another case
+U33i the folder lookup doesn't ask the disk when no entry has the exact name|packages/mindstone-core/src/paths/agent-folder.ts|  try {\n    lstatSync(join(agentsDir, id));\n    return { ok: false, reason: "case_twin" };\n  } catch (error) {\n    return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };\n  }\n}|  void lstatSync;\n  return match;\n}|FAIL UR2: the agent's store or removal reached another entry this disk treats as its name
+U33j the folder lookup asks the disk for a name that isn't one name|packages/mindstone-core/src/paths/agent-folder.ts|  if (match.reason === "case_twin" {PIPE}{PIPE} !isOneName(id)) return match;|  if (match.reason === "case_twin" {PIPE}{PIPE} (process.env.NEVER_MUT === "1" && !isOneName(id))) return match;|FAIL UR2: the folder lookup did not take
+U39 a create that fails after its mkdir keeps its folder|packages/mindstone-core/src/paths/user-agent-index.ts|      removeNewAgentFolder(agentsDir, agentRoot);\n      throw error;|      void removeNewAgentFolder;\n      throw error;|FAIL UR2: a create that failed after its mkdir left its folder
+U39b a failed create's cleanup goes through the exact-name lookup|packages/mindstone-core/src/paths/user-agent-index.ts|      removeNewAgentFolder(agentsDir, agentRoot);\n      throw error;|      void removeNewAgentFolder;\n      removeUserAgentFolder(dataDir, id);\n      throw error;|FAIL UR2: a create that failed after its mkdir left its folder
+U43 the doctor doesn't name a User agent behind an entry of another case|packages/mindstone-core/src/doctor/doctor.ts|      if (twins.length) check(|      if (false) check(|FAIL GR11b: the doctor's line for a User agent behind an entry of another case
+U44 a removal an entry of another case blocks says to send it again|packages/mindstone-gateway/src/user-api.ts|  return !left.ok && left.reason === "case_twin" ? REMOVAL_BLOCKED_TEXT : REMOVAL_UNFINISHED_TEXT;|  void left;\n  void REMOVAL_BLOCKED_TEXT;\n  return REMOVAL_UNFINISHED_TEXT;|FAIL GR11b: a removal an entry of another case blocks says to send it again
+U45 a removal finishes with an entry of another case in its place|packages/mindstone-gateway/src/user-api.ts|  if (left.ok {PIPE}{PIPE} left.reason !== "missing") return false;|  if (left.ok) return false;|FAIL GR11b: a removal finished with an entry of another case in its place
 U12 a new id may be a config agent id|packages/mindstone-core/src/paths/user-agent-index.ts|  if (configAgentIds.some((key) => key.toLowerCase() === id)) return false;|  if (false) return false;|FAIL UR2: a new id took one already in use
 U12b a new id may be in the index|packages/mindstone-core/src/paths/user-agent-index.ts|  if (inIndex.has(id)) return false;|  if (false) return false;|FAIL UR2: a new id took one already in use
 U12c a new id may be in the agents folder|packages/mindstone-core/src/paths/user-agent-index.ts|  return !found.ok && found.reason === "missing";|  return true;|FAIL UR2: a new id took one already in use
@@ -272,11 +279,26 @@ anchors_only || echo "unmutated copy: smoke passes"
 # counted as killed; on a case-insensitive filesystem each must be killed by name. U33f and U33g are killed on every
 # disk, by UR2's check of the lookup's rule on a listing alone. The smoke's folders are under TMPDIR, as this probe is:
 # `ua-x` is made, and the disk is case-insensitive when `UA-X` then exists (a Linux casefold folder included).
+# FOLD_ONLY mutants (U33i: the folder lookup doesn't ask the disk when no entry has the exact name) are only observable
+# where the disk folds "ß" to "ss" (macOS APFS and Linux casefold do; ASCII case alone isn't enough): UR2's fold cases
+# are refused there by the disk alone, and the mutant is killed by what the store then reads and writes in the other
+# folder. The probe makes `ua-ß1` and checks for `ua-ss1`, as UR2's own probe does.
+# SENSITIVE_ONLY mutants (U39b: a failed create's cleanup goes through the exact-name lookup) are only observable where
+# a folder name's case matters: only there can an entry of another case sit beside the new folder, which is what makes
+# the lookup refuse the cleanup. Where case doesn't matter the two are one folder, so the lookup takes it.
 CASE_ONLY=" U33h "
+FOLD_ONLY=" U33i "
+SENSITIVE_ONLY=" U39b "
 mkdir "${WORK}/ua-x"
 CASE_INSENSITIVE=0
 [[ -e "${WORK}/UA-X" ]] && CASE_INSENSITIVE=1
 rmdir "${WORK}/ua-x"
+# "ua-" "ß" "1", the ß as its UTF-8 bytes.
+SHARP_S_NAME="ua-$(printf '\303\237')1"
+mkdir "${WORK}/${SHARP_S_NAME}"
+FOLDS_SS=0
+[[ -e "${WORK}/ua-ss1" ]] && FOLDS_SS=1
+rmdir "${WORK}/${SHARP_S_NAME}"
 not_applicable=()
 killed=0
 ran=0
@@ -290,6 +312,16 @@ while IFS='|' read -r name file find replace expect; do
   if ! anchors_only && [[ "${CASE_ONLY}" == *" ${name%% *} "* && "${CASE_INSENSITIVE}" -eq 0 ]]; then
     not_applicable+=("${name%% *}")
     echo "NOT APPLICABLE: ${name%% *} on a case-sensitive filesystem (folder names that differ only in case are different folders here)"
+    continue
+  fi
+  if ! anchors_only && [[ "${FOLD_ONLY}" == *" ${name%% *} "* && "${FOLDS_SS}" -eq 0 ]]; then
+    not_applicable+=("${name%% *}")
+    echo "NOT APPLICABLE: ${name%% *} on a filesystem that doesn't fold \"ß\" to \"ss\" (the two are different folders here)"
+    continue
+  fi
+  if ! anchors_only && [[ "${SENSITIVE_ONLY}" == *" ${name%% *} "* && "${CASE_INSENSITIVE}" -eq 1 ]]; then
+    not_applicable+=("${name%% *}")
+    echo "NOT APPLICABLE: ${name%% *} on a case-insensitive filesystem (an entry of another case can't sit beside the folder here)"
     continue
   fi
   ran=$((ran + 1))

@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -8,28 +8,47 @@ import { join } from "node:path";
  * casefold on), the path `<agentsDir>/ua-x` opens a folder stored as `UA-X`, and realpath doesn't say so everywhere:
  * macOS and Windows return the stored name, but Linux's realpath(3) returns the name as it was given, even in a
  * casefold folder. A folder listing (readdir) gives each entry's stored name on every filesystem, so the agent's entry
- * is found by its name there:
+ * is found by its name there, in three steps:
  *
- * - an entry named exactly `id` is the agent's;
- * - any other entry whose name is the same in another case (or in another Unicode normalization form, which such
- *   disks treat as the same name too) refuses the lookup ("case_twin"), whether or not the exact entry is there as
- *   well, so the folder a caller opens or removes can never be another one's, on any disk;
- * - with neither, there is nothing of that name, in any case ("missing").
+ * - an entry named exactly `id` (byte for byte) is the agent's, unless the next rule refuses it;
+ * - any other entry whose name is the same as `id` once both are put in one Unicode normalization form (NFC) and lower
+ *   case refuses the lookup ("case_twin"), whether or not the exact entry is there as well. This is the rule on the
+ *   listing alone (matchAgentFolderName): it covers ASCII case and normalization forms, so it holds even on a
+ *   case-sensitive disk that holds both names. It is not a disk's own folding: macOS (APFS) and Linux casefold also
+ *   treat "ß" as "ss", "ſ" as "s" and the ligatures "ﬀ", "ﬁ" and "ﬆ" as their letters, and Windows (NTFS) has its own
+ *   table ("ı" as "i"). No table here tries to match those;
+ * - with no entry named exactly `id` and no refusal from that rule, the disk itself is asked: `<agentsDir>/<id>` is
+ *   looked up without following a link (lstat). Anything found there is an entry stored under another name that this
+ *   disk treats as the same name, so the lookup refuses ("case_twin"). Nothing there is "missing"; any other error is
+ *   "unreadable". Only a single name is asked: "", ".", "..", and an `id` with "/", "\" or NUL in it are "missing".
+ *
+ * So the entry a caller opens or removes is the one named exactly `id`, or there is none: an entry that this disk
+ * opens under `id` but that is stored under another name is refused, whatever folding the disk does. Two limits: the
+ * listing and the lstat are two system calls, so an entry renamed between them can be missed (the host's data folder
+ * is the trust boundary); and on HFS+, which stores names in a decomposed form (NFD), an `id` whose NFC form differs
+ * from its NFD form is never listed exactly, so its folder is refused ("case_twin"): such a disk fails closed for it.
  *
  * A refusal is returned as a value, never thrown. The lookup is by name only: what the entry is (a folder, a link, a
  * file) and where it leads once links are followed stay the caller's to check, with its own lstat and realpath checks.
  * It is generic over (agentsDir, id), with no rule for one kind of agent in it, so any caller that keeps agents in one
- * folder by id can use it unchanged. An `id` with a "/" in it, ".", ".." or "" is never a listed entry, so it is
- * "missing".
+ * folder by id can use it unchanged. Each lookup lists the whole agents folder.
  */
 export type AgentFolderRefusal = "missing" | "case_twin" | "unreadable";
 
 /** The agent's entry by its exact name (`path` is `<agentsDir>/<id>`), or why there is none to use. */
 export type AgentFolderLookup = { ok: true; path: string } | { ok: false; reason: AgentFolderRefusal };
 
-/** A name as a disk that ignores case compares it: one normalization form, lower case. */
+/**
+ * A name in one normalization form (NFC), lower case: what the listing rule compares. It is not any disk's folding
+ * (see the top of this file); it only decides which listings the rule refuses on its own.
+ */
 function foldedName(name: string): string {
   return name.normalize("NFC").toLowerCase();
+}
+
+/** Whether `id` is one name in a folder: not "", "." or "..", and no "/", "\" or NUL in it. */
+function isOneName(id: string): boolean {
+  return id !== "" && id !== "." && id !== ".." && !/[\\/\u0000]/.test(id);
 }
 
 /** The lookup's rule on a folder listing alone (pure): the names readdir gave, and the id to find among them. */
@@ -55,5 +74,13 @@ export function agentFolder(agentsDir: string, id: string): AgentFolderLookup {
     return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
   const match = matchAgentFolderName(names, id);
-  return match.ok ? { ok: true, path: join(agentsDir, id) } : match;
+  if (match.ok) return { ok: true, path: join(agentsDir, id) };
+  if (match.reason === "case_twin" || !isOneName(id)) return match;
+  // No entry is named exactly `id`: ask the disk. An entry it finds is stored under another name it treats as `id`.
+  try {
+    lstatSync(join(agentsDir, id));
+    return { ok: false, reason: "case_twin" };
+  } catch (error) {
+    return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
+  }
 }

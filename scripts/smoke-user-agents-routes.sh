@@ -9,7 +9,10 @@ set -euo pipefail
 #       folder (a folder, a dangling link, another case); the doctor's list of folders with no record; an agent's
 #       folder found by its exact name (agentFolder): a listing with the name in another case refused, with or without
 #       the exact one (the rule alone, so it holds on every disk); removing an agent's folder never takes a folder or a
-#       link of another case
+#       link of another case; spellings this disk treats as the agent's name ("ß", "ẞ", "ſ", "ﬁ"; probed per pair) in
+#       its place: the store refused where the disk folds them, and on every disk that folder is never read, written
+#       into or removed; a name in another normalization form refused; a create that fails after its mkdir removes the
+#       folder it made, never an entry of another case
 #   UR3 the models a User may choose: routing.defaultModel alone with no list; a list's members the install can run;
 #       none (readably) with neither, or with a list that can't be read; never every model
 #   UR4 fields: names, etags, the cap setting and its validation
@@ -40,6 +43,9 @@ set -euo pipefail
 #       memory folder (never through a link), notes the decision in its own store, and indexes it there
 #   GR9 a version 1 index on disk: its agent is listed and answers after the first write makes the file version 2
 #   GR10 the audit log: ids only, never a name or a purpose
+#   GR11b a User agent whose name the agents folder holds only in another case: the doctor's multiUser.caseTwins line
+#       names it; a removal is a 404 with nothing removed; one already marked never finishes and never says to send
+#       it again; once the entry is back, the owner's retry finishes it
 #   Binds gateway port base+130 (serialize per smoke protocol); starts a local model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -231,6 +237,72 @@ console.log("UR1 ok");
   const casedFolderThere = existsSync(join(D, "agents", "UA-CASED1", "keep.txt"));
   if (!casedKept || !casedFolderThere || !casedLinkKept || !casedLinkThere) F("UR2", `removing an agent folder removed a folder or a link of another case (folder: ${casedKept && casedFolderThere ? "kept" : "taken"}, link: ${casedLinkKept && casedLinkThere ? "kept" : "taken"})`);
   if (readFileSync(join(D, "agents", "ua-fresh1", "IDENTITY.md"), "utf8") !== "# Renamed\n\nNew purpose\n") F("UR2", "IDENTITY.md was not written whole from the name and purpose");
+}
+{
+  // Spellings a disk may treat as the agent's name that the lookup's own listing rule doesn't (macOS APFS and Linux
+  // casefold fold "ß" and "ẞ" to "ss", "ſ" to "s", "ﬁ" to "fi"). The index lists the plain id and the folder in its
+  // place is the other spelling, holding another's file. Whether this disk folds each pair is probed the way the
+  // mutation suite's case probe is: the other spelling is made, and the disk folds it when the plain name then exists.
+  // Where it folds, the store is refused (store_outside); on every disk, the other folder is never read, written into or
+  // removed through the agent's store or its removal.
+  const FD = join(base, "fold-data");
+  const FP = { ...core.runtimePathsFromEnv(), dataDir: FD };
+  const on = { multiUser: { enabled: true } };
+  mkdirSync(join(FD, "agents"), { recursive: true });
+  const probe = join(base, "fold-probe");
+  mkdirSync(probe);
+  const pairs = [["ua-ss1", "ua-ß1"], ["ua-ss2", "ua-ẞ2"], ["ua-s1", "ua-ſ1"], ["ua-fi1", "ua-ﬁ1"]];
+  let folded = 0;
+  for (const [plain, other] of pairs) {
+    mkdirSync(join(probe, other));
+    const folds = existsSync(join(probe, plain));
+    if (folds) folded += 1;
+    core.updateUserAgentIndex(FD, (draft: { entries: unknown[] }) => { draft.entries.push(core.userAgentIndexEntry(record(plain))); return { result: undefined, write: true }; });
+    mkdirSync(join(FD, "agents", other));
+    writeFileSync(join(FD, "agents", other, "IDENTITY.md"), "# TWIN-SECRET\n");
+    const resolved = core.tryPathsForAgent(plain, { config: on, paths: FP });
+    // What a turn does with the store it resolved: read its identity, write its todos.
+    let readSecret = false;
+    if (resolved.ok) {
+      readSecret = String(core.loadUserAgentIdentity(plain, resolved.paths.agentRoot, "x").identity?.identityMarkdown ?? "").includes("TWIN-SECRET");
+      core.writeTodoItems({ sessionKey: "agent:fold:main", items: [{ text: "planted", status: "pending" }] }, resolved.paths);
+    }
+    const removed = core.removeUserAgentFolder(FD, plain);
+    const left = existsSync(join(FD, "agents", other)) ? readdirSync(join(FD, "agents", other)).join(",") : "(gone)";
+    const text = existsSync(join(FD, "agents", other, "IDENTITY.md")) ? readFileSync(join(FD, "agents", other, "IDENTITY.md"), "utf8") : "";
+    if (readSecret || left !== "IDENTITY.md" || text !== "# TWIN-SECRET\n") F("UR2", `the agent's store or removal reached another entry this disk treats as its name (${JSON.stringify(plain)} and ${JSON.stringify(other)}: secret read ${readSecret}, that folder now holds ${left}, removal said ${removed})`);
+    if (folds && (resolved.ok || resolved.error.code !== "store_outside")) F("UR2", `${JSON.stringify(other)} in the place of ${plain} was not refused on a disk that folds them (${resolved.ok ? resolved.paths.agentRoot : resolved.error.code})`);
+    if (folds && removed) F("UR2", `removing ${plain} reported a removal on a disk that folds it onto ${JSON.stringify(other)}`);
+  }
+  // A name in another normalization form (NFD in the folder, NFC asked): refused on every disk, by the listing rule.
+  mkdirSync(join(FD, "agents", "ua-é1"));
+  if (JSON.stringify(core.agentFolder(join(FD, "agents"), "ua-é1")) !== JSON.stringify({ ok: false, reason: "case_twin" })) F("UR2", `the folder lookup did not refuse a name in another normalization form: ${JSON.stringify(core.agentFolder(join(FD, "agents"), "ua-é1"))}`);
+  // Only a single name asks the disk: "", ".", ".." and a path are "missing", never the folder itself or its parent.
+  for (const id of ["", ".", "..", "x/..", "..\\x", "a\u0000b"]) {
+    if (JSON.stringify(core.agentFolder(join(FD, "agents"), id)) !== JSON.stringify({ ok: false, reason: "missing" })) F("UR2", `the folder lookup did not take ${JSON.stringify(id)} as missing: ${JSON.stringify(core.agentFolder(join(FD, "agents"), id))}`);
+  }
+  console.log(`UR2 fold cases: ${folded} of ${pairs.length} spellings fold on this disk`);
+}
+{
+  // A create that fails after its mkdir removes the folder it made, even when an entry of another case is there by then
+  // (the exact-name lookup refuses it), and never that entry. The failure is a later step that throws (reading `now`
+  // once the folder exists); on a disk where case matters the entry of another case is added at that moment too.
+  const CD = join(base, "cleanup-data");
+  mkdirSync(join(CD, "agents"), { recursive: true });
+  const newDir = join(CD, "agents", "ua-halfmade1");
+  let planted = false;
+  const input = {
+    ownerKey: "console:one", name: "Half", description: "", model: "stub/chat", rankedRecall: true, maxPerOwner: 5, configAgentIds: [], newId: () => "ua-halfmade1",
+    get now() {
+      if (!existsSync(newDir)) return undefined;
+      try { mkdirSync(join(CD, "agents", "UA-HALFMADE1")); writeFileSync(join(CD, "agents", "UA-HALFMADE1", "keep.txt"), "keep"); planted = true; } catch { /* the same folder where case doesn't matter */ }
+      throw new Error("a later step failed");
+    },
+  };
+  const thrown = throwsCode(() => core.createUserAgent(CD, input));
+  const names = readdirSync(join(CD, "agents")).filter((name) => name.toLowerCase().startsWith("ua-"));
+  if (thrown !== "a later step failed" || names.includes("ua-halfmade1") || (planted && (!names.includes("UA-HALFMADE1") || !existsSync(join(CD, "agents", "UA-HALFMADE1", "keep.txt"))))) F("UR2", `a create that failed after its mkdir left its folder, or took another (${thrown}; left: ${names.join(",")}; another case planted: ${planted})`);
+  if (core.readUserAgentIndex(CD).agents.length !== 0) F("UR2", "a create that failed after its mkdir was listed");
 }
 console.log("UR2 ok");
 
@@ -1206,6 +1278,34 @@ await group("GR11", async () => {
   if (!readFileSync(join(D, "gateway", "gateway.log"), "utf8").includes("MINDSTONE_TEST_TURN_PAUSE_FILE is set: a test setting that pauses")) F("GR11", "the gateway doesn't say at start that the test turn pause is set");
   const pauseLine = report.checks.find((c) => c.id === "multiUser.testTurnPause");
   if (!pauseLine || pauseLine.severity !== "fail") F("GR11", `the doctor doesn't fail while the test turn pause is set: ${JSON.stringify(pauseLine)}`);
+});
+
+await group("GR11b", async () => {
+  // A User agent whose name the agents folder holds only in another case (its folder renamed so, which every disk
+  // allows): the doctor names it; its store is refused, so a removal is the unknown id's 404 with nothing removed; a
+  // removal already marked never finishes while that entry is there and says it must be moved, never to send the
+  // removal again; once the entry is back under the agent's name, the owner's retry finishes it.
+  const twin = (await create("user-fourteen", { name: "Twin", model: "stub/chat" })).json.agent;
+  const root = join(D, "agents", twin.id);
+  const moved = join(D, "agents", twin.id.toUpperCase());
+  renameSync(root, moved);
+  writeFileSync(join(moved, "keep.txt"), "keep");
+  const lineFor = () => core.getMindStoneDoctorReport({ env: process.env }).checks.find((c) => c.id === "multiUser.caseTwins");
+  const listed = lineFor();
+  if (!listed || listed.severity !== "warn" || !String(listed.detail ?? "").split(", ").includes(twin.id)) F("GR11b", `the doctor's line for a User agent behind an entry of another case: ${JSON.stringify(listed)}`);
+  const refused = await remove("user-fourteen", twin.id, twin.etag);
+  if (refused.status !== 404 || refused.text !== unknownRoute || !existsSync(join(moved, "keep.txt"))) F("GR11b", `removing an agent behind an entry of another case: ${refused.status} ${refused.text}`);
+  // Marked removed, as a removal that started before the entry was moved leaves it: the owner's retry can't finish.
+  core.updateUserAgentIndex(D, (draft) => { draft.entries = draft.entries.map((e) => (e?.id === twin.id ? { ...e, removed: true, removedAt: new Date().toISOString() } : e)); return { result: undefined, write: true }; });
+  const blocked = await remove("user-fourteen", twin.id, undefined);
+  if (blocked.status !== 202 || blocked.json?.finished !== false || !existsSync(join(moved, "keep.txt")) || !JSON.stringify(indexFile().agents).includes(twin.id)) F("GR11b", `a removal finished with an entry of another case in its place: ${blocked.status} ${blocked.text}`);
+  if (/again/i.test(blocked.json?.error ?? "") || !/another case or spelling/.test(blocked.json?.error ?? "")) F("GR11b", `a removal an entry of another case blocks says to send it again: ${blocked.text}`);
+  const removingLine = lineFor();
+  if (!removingLine || !String(removingLine.detail ?? "").split(", ").includes(twin.id)) F("GR11b", `the doctor's line for a User agent behind an entry of another case (its removal unfinished): ${JSON.stringify(removingLine)}`);
+  renameSync(moved, root);
+  const finished = await remove("user-fourteen", twin.id, undefined);
+  if (finished.status !== 200 || existsSync(root) || JSON.stringify(indexFile().agents).includes(twin.id)) F("GR11b", `the owner's retry once the entry was back: ${finished.status} ${finished.text}`);
+  if (lineFor()) F("GR11b", "the doctor still names an agent whose removal finished");
 });
 
 await group("GR10", async () => {

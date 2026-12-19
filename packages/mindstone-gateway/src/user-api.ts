@@ -252,7 +252,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
    * The rest of a removal, once the record is marked removed (the first DELETE, or the owner's retry): its pending
    * proposals are withdrawn (rejected, with the reason), the background work already running in its store is waited
    * for, then its own folder is removed and, last, its entry. If work still runs, or the folder can't be removed, the
-   * agent stays removed for everyone and the answer says to send the removal again.
+   * agent stays removed for everyone and the answer says to send the removal again, or, when the agents folder holds
+   * its name only in another case or spelling, that the entry must be moved on the gateway host first.
    */
   const finishRemoval = async (agentId: string): Promise<void> => {
     // One removal of an agent at a time: a second request for the same agent waits for the first's outcome.
@@ -260,7 +261,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     if (running) {
       const finished = await running;
       audit({ action: "user_agent_removed", agentId, finished, joined: true });
-      return finished ? deps.sendJson(res, 200, { ok: true, removed: agentId }) : deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: REMOVAL_UNFINISHED_TEXT });
+      return finished ? deps.sendJson(res, 200, { ok: true, removed: agentId }) : deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: removalUnfinishedText(paths.dataDir, agentId) });
     }
     const work = (async () => {
       // The turns and background jobs already holding its store are waited for first; anything that starts now finds it gone.
@@ -281,7 +282,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     }
     audit({ action: "user_agent_removed", agentId, finished: outcome.finished, withdrawn: outcome.withdrawn });
     if (!outcome.finished) {
-      deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: REMOVAL_UNFINISHED_TEXT });
+      deps.sendJson(res, 202, { ok: true, removed: agentId, finished: false, error: removalUnfinishedText(paths.dataDir, agentId) });
       return;
     }
     deps.sendJson(res, 200, { ok: true, removed: agentId });
@@ -541,6 +542,15 @@ function approvalView(action: ProposedAction): Record<string, unknown> {
 const REMOVAL_DRAIN_MS = 30_000;
 
 const REMOVAL_UNFINISHED_TEXT = "The agent is removed, but its files couldn't all be removed yet. Send the removal again to finish it.";
+
+/** An unfinished removal whose name the agents folder holds only in another case or spelling: sending it again can't finish it. */
+const REMOVAL_BLOCKED_TEXT = "The agent is removed, but the agents folder on the gateway host has an entry of the same name in another case or spelling, so its files can't be removed. Ask your administrator to move that entry; the removal can finish after that.";
+
+/** What an unfinished removal's answer says: to send it again, unless an entry of another case or spelling blocks it (agentFolder). */
+function removalUnfinishedText(dataDir: string, agentId: string): string {
+  const left = agentFolder(join(dataDir, "agents"), agentId);
+  return !left.ok && left.reason === "case_twin" ? REMOVAL_BLOCKED_TEXT : REMOVAL_UNFINISHED_TEXT;
+}
 
 /** The removals running in this process, by agent id: a second request for one waits for it (whether it finished). */
 const removalsRunning = new Map<string, Promise<boolean>>();
