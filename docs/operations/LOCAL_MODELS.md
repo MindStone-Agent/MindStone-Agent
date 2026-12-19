@@ -357,7 +357,7 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   checked the same way (`mcp.secretOwner.<server>`, `tools.webSearch.secretOwner`), and so is each connector
   setting it refuses (`connector.secretOwner.<id>.<setting>`). A secret the upgrade step bound, or gave to a
   connector, is a warning (`secrets.boundAtUpgrade.<name>`, `secrets.adoptedAtUpgrade.<name>`), and so is a stored
-  secret whose name differs from its owner's only in case (`secrets.caseVariant.<name>`): it isn't used. The `secrets.ownership` line fails when the
+  secret whose name differs from its owner's only in case, or in letters this filesystem folds (`secrets.caseVariant.<name>`): it isn't used, and nothing is stored or removed under the owner's name while it is there (`409`, `reason: "name_folded"`). The `secrets.ownership` line fails when the
   doctor couldn't check (a stored secret, `models.json`, `auth.json` or the owner records it can't read, a secrets
   folder it can't list, or records of the wrong shape) and never reports that as clean; each stored secret it
   can't read is also its own failed line (`secrets.unreadable.<name>`), and so is a folder it can't list

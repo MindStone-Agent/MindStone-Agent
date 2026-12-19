@@ -264,6 +264,7 @@ JS
 checks_out="$(node scripts/smoke-stored-secret-owner-checks.mjs 2>&1)" || true
 grep -E "^FAIL\[" <<<"${checks_out}" | sed 's/^/FAIL unit: /' >&2 || true
 if grep -qE "^FAIL\[" <<<"${checks_out}" || ! grep -q "^CHECKS_DONE" <<<"${checks_out}"; then fail "unit checks (see above)"; else echo "ok: unit checks ($(grep -o 'count=[0-9]*' <<<"${checks_out}"))"; fi
+grep -E "^TWINS " <<<"${checks_out}" || echo "unit: no TWINS line"
 
 # 1. Store the secrets, with the owners above. A name that gives an owner takes no other one; an owner that isn't
 #    one of the four forms is refused. Two are written straight into the folder, as before the rule (no record).
@@ -301,7 +302,7 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 #    (its key and a header), a hosted provider, an MCP server, and the web search key.
 node --input-type=module <<'JS' || fail "registration (see above)"
 import fs from "node:fs";
-const { call, stub, at, fixFor, RULE, fail, done, stubLines } = await import(process.env.LIB);
+const { call, stub, at, fixFor, RULE, fail, done, stubLines, core } = await import(process.env.LIB);
 const others = ["provider-openai.key", "mcp-docs.token", "web-search-brave", "enterprise-azure.secret", "telegram-bot.token", "foo.secret", "old.secret", "rec.secret"];
 const modelsFile = `${process.env.PI_CODING_AGENT_DIR}/models.json`;
 const authFile = `${process.env.PI_CODING_AGENT_DIR}/auth.json`;
@@ -376,6 +377,59 @@ if (at("mcp-evil").length) fail("case: the server's address was asked with a mix
 const caseDoctor = (await call("GET", "/admin/doctor")).json?.report?.checks ?? [];
 if (!caseDoctor.some((check) => check.id === "secrets.caseVariant.MCP-Evil.token" && check.severity === "warn")) fail("case: the doctor doesn't name MCP-Evil.token");
 fs.rmSync(`${process.env.SECRETS_DIR}/MCP-Evil.token`);
+// Storing and removing decide by the exact name too. MCP-Twin.token, a mixed-case file from before the name allow-list,
+// is recorded as MCP server twin-other's. Where the filesystem folds names, mcp-twin.token opens that file, so storing or
+// removing mcp-twin.token is refused with 409 before anything is written, and the file, the folder and the records stay
+// as they were. Where it doesn't, the two are different files. On either disk twin-other never sends the value stored as
+// mcp-twin.token. FOLDING_DISK says which ran; the mutation check counts the twin mutants as not run where it is 0.
+// The web search setting naming a recorded name no file has is checked on every disk.
+{
+  const twinPath = `${process.env.SECRETS_DIR}/MCP-Twin.token`;
+  const heldValue = "sso-value-twin-held-0001";
+  const newValue = "sso-value-twin-new-0002";
+  fs.writeFileSync(twinPath, "sso-value-twin-placeholder-0000", { mode: 0o600 });
+  const folds = fs.existsSync(`${process.env.SECRETS_DIR}/mcp-twin.token`);
+  console.log(`twin: FOLDING_DISK=${folds ? 1 : 0}${folds ? "" : " (the 409 and disk-state checks need a filesystem that folds names: not run)"}`);
+  const held = await call("POST", "/admin/secrets/MCP-Twin.token", { value: heldValue, owner: "mcp:twin-other" });
+  if (held.status !== 200) fail(`twin: MCP-Twin.token couldn't be stored as twin-other's: ${held.status} ${held.text.slice(0, 200)}`);
+  const twinServer = await call("POST", "/admin/mcp/servers/twin-other", { url: `${stub}/mcp-twin-other/mcp`, secret: "MCP-Twin.token" });
+  if (twinServer.status !== 200) fail(`twin: MCP server twin-other with MCP-Twin.token was refused: ${twinServer.status} ${twinServer.text.slice(0, 200)}`);
+  const auditFile = `${process.env.MINDSTONE_AGENT_DATA_DIR}/admin/audit.jsonl`;
+  const lastAudit = () => JSON.parse(fs.readFileSync(auditFile, "utf8").trim().split("\n").pop() ?? "{}");
+  const stored = await call("POST", "/admin/secrets/mcp-twin.token", { value: newValue });
+  if (folds) {
+    if (stored.status !== 409 || stored.json?.ok !== false) fail(`twin: storing mcp-twin.token was not refused with 409: ${stored.status} ${stored.text.slice(0, 200)}`);
+    else if (lastAudit().reason !== "name_folded") fail(`twin: the refused store isn't audited as name_folded: ${JSON.stringify(lastAudit()).slice(0, 200)}`);
+    if (fs.readFileSync(twinPath, "utf8") !== heldValue) fail("twin: MCP-Twin.token no longer holds the value stored under its own name");
+    const listed = fs.readdirSync(process.env.SECRETS_DIR).filter((name) => name.toLowerCase() === "mcp-twin.token");
+    if (JSON.stringify(listed) !== JSON.stringify(["MCP-Twin.token"])) fail(`twin: the secrets folder changed: ${JSON.stringify(listed)}`);
+    const records = core.readSecretRecords(process.env.MINDSTONE_AGENT_DATA_DIR).records;
+    if (records.has("mcp-twin.token")) fail("twin: a record was written for mcp-twin.token, a name no file is stored under");
+    if (core.secretOwnerText(records.get("MCP-Twin.token")?.owner ?? { kind: "web-search" }) !== "mcp:twin-other") fail("twin: MCP-Twin.token's record no longer names MCP server twin-other");
+    const removed = await call("DELETE", "/admin/secrets/mcp-twin.token");
+    if (removed.status !== 409) fail(`twin: DELETE mcp-twin.token was not refused with 409: ${removed.status} ${removed.text.slice(0, 200)}`);
+    if (!fs.existsSync(twinPath) || fs.readFileSync(twinPath, "utf8") !== heldValue) fail("twin: DELETE mcp-twin.token removed MCP-Twin.token's file");
+  } else if (stored.status !== 200) {
+    fail(`twin: on a disk that doesn't fold names, storing mcp-twin.token beside MCP-Twin.token was refused: ${stored.status} ${stored.text.slice(0, 200)}`);
+  }
+  const twinFrom = stubLines().length;
+  await call("POST", "/admin/mcp/servers/twin-other/discover", {});
+  const twinSent = at("mcp-twin-other", twinFrom);
+  if (!twinSent.length) fail("twin: twin-other's address wasn't asked, so the next check couldn't fail");
+  if (twinSent.some((request) => JSON.stringify(request).includes(newValue))) fail("twin: MCP server twin-other sent the value stored as mcp-twin.token");
+  await call("DELETE", "/admin/mcp/servers/twin-other");
+  await call("DELETE", "/admin/secrets/MCP-Twin.token");
+  if (!folds) await call("DELETE", "/admin/secrets/mcp-twin.token");
+  if (fs.readdirSync(process.env.SECRETS_DIR).some((name) => name.toLowerCase() === "mcp-twin.token")) fail("twin: a twin file was left behind");
+  // The web search setting binds only a name a file is stored under exactly: ws-gone.secret is recorded as the web
+  // search tool's, but no file has that name, so naming it binds nothing (its use is refused at the read). Every disk.
+  core.recordSecretOwner(process.env.MINDSTONE_AGENT_DATA_DIR, "ws-gone.secret", { kind: "web-search" });
+  const wsGone = await call("PATCH", "/admin/config/tools", { web: { search: { provider: "brave", tokenFile: "secrets/ws-gone.secret" } } });
+  if (wsGone.status !== 200) fail(`twin: the web search key set to ws-gone.secret was refused: ${wsGone.status} ${wsGone.text.slice(0, 200)}`);
+  if (core.readSecretRecords(process.env.MINDSTONE_AGENT_DATA_DIR).records.get("ws-gone.secret")?.address) fail("twin: the web search setting bound ws-gone.secret, which no file is stored under");
+  await call("PATCH", "/admin/config/tools", { web: { search: null } });
+  core.recordSecretOwner(process.env.MINDSTONE_AGENT_DATA_DIR, "ws-gone.secret", undefined);
+}
 // The exact-name gate on every filesystem: on a case-sensitive one a mixed-case name is another file anyway, so the
 // gate shows where the name can't be checked at all. With the secrets folder searchable but not listable (0300), a
 // stored secret's file can still be opened by its path, but its name can't be confirmed exactly, so it isn't read:
@@ -1285,7 +1339,7 @@ const waitFor = async (test, ms = 15000) => { for (let t = 0; t < ms; t += 250) 
 await waitFor(() => status().includes("provider-openai.key"));
 await new Promise((r) => setTimeout(r, 1500));
 if (at("tg-unlist").length) fail(`connectors: Telegram with the folder unlistable: the stub got ${at("tg-unlist").length} request(s)`);
-if (!status().includes("names the stored secret provider-openai.key, which belongs to provider openai")) fail(`connectors: with the folder unlistable, Telegram's own check didn't refuse the hosted key: ${status().slice(0, 300)}`);
+if (!status().includes("names the stored secret provider-openai.key, whose name can't be confirmed (the stored secrets folder can't be listed)")) fail(`connectors: with the folder unlistable, Telegram's own check didn't refuse the hosted key: ${status().slice(0, 300)}`);
 done("with the secrets folder unlistable, a path inside it is still that secret: Telegram doesn't read the hosted key");
 JS
 stop_gateway

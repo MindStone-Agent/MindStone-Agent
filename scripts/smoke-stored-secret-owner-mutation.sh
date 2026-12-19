@@ -77,8 +77,17 @@
 #   UF a secrets folder that can't be listed drops the values read before
 #   UD the doctor doesn't name a stored secret that can't be read
 #   UL the doctor doesn't name a secrets folder that can't be listed
+#   Y2 storing a secret takes a name the filesystem folds onto another stored secret's as one nothing is stored under
+#   Y6 removing a secret takes such a name as one nothing is stored under
+#   Y3 a name the filesystem folds is reported as one nothing is stored under (storedSecretNameState)
+#   Y4 a connector reads a stored secret whose name can't be confirmed (the folder can't be listed)
+#   Y5 the upgrade step binds a name no file is stored under exactly
+#   Y7 the web search setting binds a name no file is stored under exactly
 # A mutant with a fourth argument must also not fail that check: for MO1 and MB4, nothing reaches the other address
-# or the proxy, which shows the outbound guard alone holds when the check before sending is gone.
+# or the proxy, which shows the outbound guard alone holds when the check before sending is gone. A fifth argument
+# lists more checks (one pattern a line) that must each fail too: Y2 and Y6 are killed only when the disk-state and
+# send checks fail as well as the status. A sixth, "folding", marks a mutant that only a filesystem which folds names
+# can show (the smoke prints FOLDING_DISK): where it prints FOLDING_DISK=0 the mutant is reported NOT RUN, never killed.
 # MUTANT_ONLY="S1 S4" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run, so the set can be split across several runs.
 set -euo pipefail
@@ -147,15 +156,16 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-stored-secret-owner.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL"
+ALL_IDS="S1 S2 S3 S4 S5 S6 S7 D1 E1 H1 M1 W1 P1 G1 X1 Y1 Y2 Y6 Y3 Y4 Y5 Y7 B1 RA RB RC RP BR BP BT BS BE BD BU BMS BMD BMC BW K1 A1 V1 CR CI CS CA CB CU CD MB1 MB2 MB3 RV1 RV4 RV5 RV6 RV7 RX RX2 RM3 RM4 RM1 RM5 RM6 RM8 RM11 RN1 RN2 EG SR MO1 MB4 UG UC UN UK UF UD UL"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
 selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
 killed=0
+notrun=0
 # $3 "smoke": the mutant is in the smoke itself; "pi": in the built Pi base (nothing built from source changes).
 run_mutant() {
-  local id="$1" expected="$2" where="${3:-source}" forbidden="${4:-}"
+  local id="$1" expected="$2" where="${3:-source}" forbidden="${4:-}" also="${5:-}" needs="${6:-}"
   if ! selected "${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   node --check "${PI_RESOLVER}" || { echo "ERROR ${id}: ${PI_RESOLVER} does not parse" >&2; exit 1; }
@@ -167,6 +177,17 @@ run_mutant() {
   fi
   local out status=0
   out="$(SKIP_BUILD=1 SMOKE_KEEP_GOING=1 ./scripts/smoke-stored-secret-owner.sh 2>&1)" || status=$?
+  if [[ "${needs}" == "folding" ]]; then
+    if grep -q "twin: FOLDING_DISK=0" <<<"${out}"; then
+      echo "NOT RUN ${id}: this filesystem doesn't fold names (FOLDING_DISK=0), so nothing here can show this mutant"
+      notrun=$((notrun + 1))
+      restore
+      build >/dev/null
+      [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
+      return 0
+    fi
+    grep -q "twin: FOLDING_DISK=1" <<<"${out}" || { echo "ERROR ${id}: the smoke printed no FOLDING_DISK line, so the twin checks didn't run" >&2; exit 1; }
+  fi
   if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
   # The smoke ends with its own summary line when it ran to the end; anything else (stopped, timed out) is no kill.
   if ! grep -q "== Stored secret ownership smoke test: [0-9]* failing check group(s) ==" <<<"${out}"; then echo "ERROR ${id}: the smoke did not run to its end (status ${status}): not a kill" >&2; tail -5 <<<"${out}" >&2; exit 1; fi
@@ -174,6 +195,17 @@ run_mutant() {
     echo "SURVIVED ${id}: the smoke failed, but not with the expected check /${expected}/" >&2
     grep -E "^FAIL" <<<"${out}" | head -20 >&2
     exit 1
+  fi
+  if [[ -n "${also}" ]]; then
+    local pattern
+    while IFS= read -r pattern; do
+      [[ -n "${pattern}" ]] || continue
+      if ! grep -Eq "${pattern}" <<<"${out}"; then
+        echo "SURVIVED-PARTLY ${id}: killed by /${expected}/, but /${pattern}/ didn't fail" >&2
+        grep -E "^FAIL" <<<"${out}" | head -20 >&2
+        exit 1
+      fi
+    done <<<"${also}"
   fi
   if [[ -n "${forbidden}" ]] && grep -Eq "${forbidden}" <<<"${out}"; then
     echo "SURVIVED-BEHIND ${id}: killed by its check, but /${forbidden}/ failed too: the outbound guard didn't hold" >&2
@@ -238,6 +270,24 @@ run_mutant X1 "enterprise-openai: embedding: the doctor's sample request doesn't
 mutate "${GATEWAY_INDEX}" '    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile())' '    if ((storedSecretNameExact(paths.dataDir, name) || name.length > 0) && lstatSync(secretPath).isFile())'
 # Killed on every filesystem by the unlistable-folder case (on a case-insensitive one the mixed-case case fails too).
 run_mutant Y1 "exact name: with the secrets folder unlistable, mcp-docs.token was read without its name being confirmed"
+
+# Each route's own check of the name, one at a time: a folded name taken as one nothing is stored under.
+mutate "${GATEWAY_INDEX}" '      const writeNameState = storedSecretNameState(paths.dataDir, name);' '      const writeNameState = [storedSecretNameState(paths.dataDir, name)].map((state) => (state === "folded" ? "missing" : state) as typeof state)[0]!;'
+run_mutant Y2 "twin: storing mcp-twin.token was not refused with 409" source "" "twin: MCP-Twin.token no longer holds the value stored under its own name
+twin: a record was written for mcp-twin.token, a name no file is stored under
+twin: MCP server twin-other sent the value stored as mcp-twin.token" folding
+mutate "${GATEWAY_INDEX}" '      const deleteNameState = storedSecretNameState(paths.dataDir, name);' '      const deleteNameState = [storedSecretNameState(paths.dataDir, name)].map((state) => (state === "folded" ? "missing" : state) as typeof state)[0]!;'
+run_mutant Y6 "twin: DELETE mcp-twin.token was not refused with 409" source "" "twin: DELETE mcp-twin.token removed MCP-Twin.token's file" folding
+mutate "${CORE_OWNERS}" '    lstatSync(join(dir, name));
+    return "folded";' '    lstatSync(join(dir, name));
+    return "missing";'
+run_mutant Y3 "FAIL unit: FAIL\\[twin state mcp-twin.token\\]" source "" "twin: storing mcp-twin.token was not refused with 409" folding
+mutate "${CORE_OWNERS}" '  if (unconfirmed !== undefined) return' '  if (unconfirmed !== undefined && where === "-") return'
+run_mutant Y4 "FAIL unit: FAIL\\[twin connector unlisted\\]" source "" "with the folder unlistable, Telegram's own check didn't refuse the hosted key"
+mutate "${CORE_OWNERS}" '    if (storedSecretNameState(options.dataDir, name) !== "exact") return;' '    if (storedSecretNameState(options.dataDir, name) !== "exact" && name === "-") return;'
+run_mutant Y5 "FAIL unit: FAIL\\[twin upgrade bind\\]"
+mutate "${GATEWAY_INDEX}" '(webSecretExact ? bindForRegistration(' '(webSecretExact || webSecret.length > 0 ? bindForRegistration('
+run_mutant Y7 "twin: the web search setting bound ws-gone.secret, which no file is stored under"
 
 mutate "${GATEWAY_INDEX}" '        assertSecretRecordsWritable(paths.dataDir);
       } catch (error) {
@@ -392,5 +442,9 @@ mutate "${DOCTOR}" '      if (index.folderUnreadable) {' '      if (index.folder
 run_mutant UL "unlistable \\(d\\): doctor: no failing line names the folder"
 
 if anchors_only; then anchors_finish stored-secret-owner "exactly once"; fi
-[[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
-echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="
+[[ "${TOTAL}" -gt 0 && "${killed}" -gt 0 && $((killed + notrun)) == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants killed, ${notrun} not run" >&2; exit 1; }
+if [[ "${notrun}" -gt 0 ]]; then
+  echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed; ${notrun} NOT RUN (this filesystem doesn't fold names) =="
+else
+  echo "== Stored secret ownership mutation check passed: ${killed} of ${TOTAL} mutants killed =="
+fi

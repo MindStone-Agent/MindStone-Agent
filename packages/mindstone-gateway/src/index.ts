@@ -85,7 +85,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
-import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress } from "@mindstone-agent/core";
+import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, storedSecretNameState, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -8349,7 +8349,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // secret ownership rule), checked whenever the search settings change.
       if (section === "tools" && changed.some((path) => path === "tools" || path === "tools.web" || path.startsWith("tools.web.search"))) {
         const webSecret = webSearchSecretName((next.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
-        const ownerRefusal = webSecret ? storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? bindForRegistration(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS) : undefined;
+        // Bound only under a name the folder lists exactly: a spelling no file has binds nothing (its use is refused).
+        const webSecretExact = webSecret !== undefined && storedSecretNameState(paths.dataDir, webSecret) === "exact";
+        const ownerRefusal = webSecret ? storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? (webSecretExact ? bindForRegistration(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS) : undefined) : undefined;
         if (webSecret && ownerRefusal) {
           refuse(422, { error: ownerRefusal, errors: [{ path: "tools.web.search.tokenFile", error: ownerRefusal }] }, { section, reason: "secret_owner", secret: webSecret });
           return;
@@ -8535,6 +8537,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(403, { error: "deleting a secret needs the advanced-settings permission" }, { reason: "advanced", secret: name });
         return;
       }
+      // Only a name the folder lists exactly is removed: one the filesystem folds onto another stored secret's name
+      // would remove that secret's file, and one that can't be confirmed (the folder can't be listed) isn't removed.
+      const deleteNameState = storedSecretNameState(paths.dataDir, name);
+      if (deleteNameState === "folded" || deleteNameState === "unlisted") {
+        const folded = deleteNameState === "folded";
+        refuse(409, { error: folded ? `no stored secret is named exactly ${name}; another one's name differs from it only in case or in letters the gateway host's filesystem treats as the same, and it is left as it is` : "the stored secrets folder can't be listed, so this name can't be confirmed; make the folder listable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
+        return;
+      }
       let entry: ReturnType<typeof lstatSync>;
       try {
         entry = lstatSync(target);
@@ -8605,6 +8615,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const hostCredentials = hostCredentialFiles(loadedSecretsConfig, configPath);
       if (hostCredentials.some((file) => pointsAtSameFile(file, target))) {
         refuse(422, { error: "this secret is a gateway credential and can only be changed on the gateway host" }, { reason: "host_only", secret: name });
+        return;
+      }
+      // Only a name the folder lists exactly, or one nothing is stored under, is written. A name the filesystem folds
+      // onto another stored secret's would write that secret's file while recording this name, and one that can't be
+      // confirmed (the folder can't be listed) isn't written. Refused before anything is written, for every caller.
+      const writeNameState = storedSecretNameState(paths.dataDir, name);
+      if (writeNameState === "folded" || writeNameState === "unlisted") {
+        const folded = writeNameState === "folded";
+        refuse(409, { error: folded ? `another stored secret's name differs from ${name} only in case or in letters the gateway host's filesystem treats as the same; remove or rename that one on the gateway host, then store this one` : "the stored secrets folder can't be listed, so this name can't be confirmed; make the folder listable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
         return;
       }
       // Replacing a secret, or writing one a connector is configured to read

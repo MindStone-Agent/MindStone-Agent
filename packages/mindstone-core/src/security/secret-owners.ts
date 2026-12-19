@@ -469,6 +469,9 @@ export function bindStoredSecretsAtUpgrade(options: {
   if (read.error) return bound;
   const bind = (name: string, address: string) => {
     if (read.records.get(name)?.address || bound.some((entry) => entry.name === name)) return;
+    // Only a name a file is stored under exactly: a setting's spelling that no file has (or that the disk folds onto
+    // another secret's name) binds nothing.
+    if (storedSecretNameState(options.dataDir, name) !== "exact") return;
     bindSecretAddress(options.dataDir, name, address, "upgrade");
     bound.push({ name, address: normalizeSecretAddress(address) });
   };
@@ -607,6 +610,7 @@ export function storedSecretNamesOfFile(dataDir: string, path: string): string[]
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     // The folder can't be listed: a path that resolves inside it is still that secret, never "not a stored secret".
+    // The name given is the path's own spelling, unconfirmed: connectorSecretRefusal refuses it (storedSecretNameState).
     const real = (() => {
       try {
         return realpathSync(path);
@@ -649,6 +653,10 @@ export function connectorSecretRefusal(dataDir: string, connectorId: string, set
   const where = `channels.${shownInMessage(connectorId, 64)}.${shownInMessage(setting, 64)}`;
   const read = readSecretRecords(dataDir);
   if (read.error) return `${where} names the stored secret ${shownInMessage(names[0]!, 64)}, and the recorded secret owners can't be read, so it isn't used: ${STORED_SECRET_OWNER_RULE}. Fix: make ${secretOwnerRecordsPath(dataDir)} readable by the gateway, then restart the gateway`;
+  // Each name must be one the folder lists exactly. When it can't be listed, the name is the path's own spelling,
+  // which can't be confirmed as the stored secret's, so the file isn't read.
+  const unconfirmed = names.find((name) => storedSecretNameState(dataDir, name) !== "exact");
+  if (unconfirmed !== undefined) return `${where} names the stored secret ${shownInMessage(unconfirmed, 64)}, whose name can't be confirmed (the stored secrets folder can't be listed), so it isn't read: ${STORED_SECRET_OWNER_RULE}. Fix: make ${join(dataDir, "secrets")} listable by the gateway, then restart the gateway`;
   const owners = ownersOf(read.records);
   for (const name of names) {
     const owner = storedSecretOwner(dataDir, name, owners);
@@ -672,17 +680,42 @@ export function connectorSecretRefusal(dataDir: string, connectorId: string, set
  * `mcp-a.token` would otherwise open `MCP-A.token`, a different secret that may have no owner.
  */
 export function storedSecretNameExact(dataDir: string, name: string): boolean {
+  return storedSecretNameState(dataDir, name) === "exact";
+}
+
+/**
+ * How the secrets folder answers for `name`, with the disk deciding (no table of which letters fold):
+ *   - `exact`: the folder lists an entry byte for byte equal to it;
+ *   - `missing`: nothing is stored under it (or the folder doesn't exist);
+ *   - `folded`: the folder lists no such entry, but the path opens one anyway: another stored secret's name that the
+ *     filesystem treats as the same (case, or letters such as `ſ`, `ﬁ`, `ß` on a case-insensitive disk);
+ *   - `unlisted`: the folder can't be listed, or the path can't be looked up, so the name can't be confirmed.
+ * Only `exact` and `missing` may decide what is read, written, removed, owned or bound under a name.
+ */
+export type StoredSecretNameState = "exact" | "missing" | "folded" | "unlisted";
+
+export function storedSecretNameState(dataDir: string, name: string): StoredSecretNameState {
+  const dir = join(dataDir, "secrets");
+  let entries: string[];
   try {
-    return readdirSync(join(dataDir, "secrets")).includes(name);
-  } catch {
-    return false;
+    entries = readdirSync(dir);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unlisted";
+  }
+  if (entries.includes(name)) return "exact";
+  try {
+    lstatSync(join(dir, name));
+    return "folded";
+  } catch (error) {
+    // Only "no such entry" is missing; any other answer can't rule out a folded name.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unlisted";
   }
 }
 
 /**
- * Stored secret names that differ only in case from a name that gives an owner (`MCP-A.token` beside the scheme
- * `mcp-a.token`): never used under that name (lookups are exact), and named by the doctor. Each with the owner its
- * lower-case form would give.
+ * Stored secret names that differ in case, or in letters the filesystem folds, from a name that gives an owner
+ * (`MCP-A.token` beside the scheme `mcp-a.token`, `web-ſearch-brave` beside `web-search-brave`): never used under
+ * that name (lookups are exact), and named by the doctor. Each with the owner the other name would give.
  */
 export function caseVariantSecretNames(dataDir: string): Array<{ name: string; like: string; owner: SecretOwner }> {
   let names: string[];
@@ -693,10 +726,17 @@ export function caseVariantSecretNames(dataDir: string): Array<{ name: string; l
   }
   const found: Array<{ name: string; like: string; owner: SecretOwner }> = [];
   for (const name of names.sort()) {
-    const like = name.toLowerCase();
-    if (like === name || secretOwnerFromName(name)) continue;
+    if (secretOwnerFromName(name)) continue;
+    // The candidate: compatibility forms replaced (NFKC: `ſ` to s, `ﬁ` to fi, the Kelvin sign to K), lower case, and
+    // `ß` as ss. An ASCII case variant is named on every filesystem, as before; any other candidate only when this
+    // disk opens a file under it, so the filesystem, not a table here, decides what folds.
+    const like = name.normalize("NFKC").toLowerCase().replace(/ß/g, "ss");
+    if (like === name) continue;
     const owner = secretOwnerFromName(like);
-    if (owner) found.push({ name, like, owner });
+    if (!owner) continue;
+    const asciiCase = name.toLowerCase() === like;
+    if (!asciiCase && storedSecretNameState(dataDir, like) !== "folded") continue;
+    found.push({ name, like, owner });
   }
   return found;
 }
@@ -769,7 +809,9 @@ export function storedSecretValueIndex(dataDir: string, skip: readonly string[] 
     for (const name of recorded.error ? [] : recorded.records.keys()) {
       const path = join(dir, name);
       if (name.includes("/") || name.startsWith(".") || valuesRead.has(path)) continue;
-      valuesRead.set(path, { dir, name, values: [] });
+      // Never listed: the disk may open another stored secret's file under this key's spelling, so what is read here
+      // is matched under a label no owner has (no record carries it and secretOwnerFromName parses none).
+      valuesRead.set(path, { dir, name: `${name} (name not confirmed)`, values: [] });
     }
     for (const [path, entry] of [...valuesRead]) {
       if (entry.dir !== dir || skipped.has(resolve(path))) continue;

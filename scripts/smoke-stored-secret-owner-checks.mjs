@@ -7,7 +7,10 @@
 //   - a recorded owner wins over the name; a name's owner can't be given away when storing; a bad owner is refused;
 //   - the value lookup: a copy of another owner's secret is found by name (never carrying the value), a copy the
 //     user also owns is allowed, a store that can't be read says so;
-//   - the fix texts pass the gateway's masking unchanged (so every refusal shows them whole).
+//   - the fix texts pass the gateway's masking unchanged (so every refusal shows them whole);
+//   - names the filesystem folds (twins: ASCII case, long s, the fi ligature, sharp s, the Kelvin sign): the name's
+//     state as the disk answers it, the doctor's line, the upgrade step and a connector binding or reading only an
+//     exact name, and a value read with the folder unlistable matched under a label no owner has.
 // Each check prints FAIL[name]: why on failure; the last line is CHECKS_DONE count=N.
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -162,6 +165,99 @@ check("names bounded", core.shownInMessage("n".repeat(1400)).length === 123 && c
     }
   }
   check("built-in provider APIs", JSON.stringify(Object.fromEntries(Object.entries(fromCatalog).sort())) === JSON.stringify(Object.fromEntries(Object.entries(core.BUILT_IN_PROVIDER_APIS).sort())), `BUILT_IN_PROVIDER_APIS differs from Pi's catalog: ${JSON.stringify(fromCatalog)}`);
+}
+// Names the filesystem folds (storedSecretNameState: the disk decides, no table of letters). Twins are made in a folder
+// on this runner's disk: the checks that need a disk which folds a pair run only where it does, and the TWINS line says
+// how many pairs this disk folds. The others run on every disk.
+{
+  const dataDir = mkdtempSync(join(tmpdir(), "secret-twins-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "secret-twins-agent-"));
+  const dir = join(dataDir, "secrets");
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    mkdirSync(join(dataDir, "admin"), { mode: 0o700 });
+    // [the name on disk, the owner's name beside it]: ASCII case, long s (U+017F), the fi ligature (U+FB01), sharp s
+    // (U+00DF) and the Kelvin sign (U+212A).
+    const twins = [["MCP-Twin.token", "mcp-twin.token"], ["web-ſearch-brave", "web-search-brave"], ["mcp-ﬁles.token", "mcp-files.token"], ["mcp-claß.token", "mcp-class.token"], ["Key-twin.key", "key-twin.key"]];
+    for (const [disk] of twins) writeFileSync(join(dir, disk), "twin-unit-value-0001", { mode: 0o600 });
+    const doctor = core.caseVariantSecretNames(dataDir);
+    let folded = 0;
+    for (const [disk, name] of twins) {
+      let opens = false;
+      try {
+        readFileSync(join(dir, name));
+        opens = true;
+      } catch {
+        // This disk doesn't fold the pair: they are two different names.
+      }
+      const state = core.storedSecretNameState(dataDir, name);
+      check(`twin exact ${name}`, core.storedSecretNameExact(dataDir, name) === false, `${name} reads as stored exactly beside ${disk}`);
+      check(`twin own ${disk}`, core.storedSecretNameState(dataDir, disk) === "exact", `${disk}, stored under that name, isn't exact`);
+      const named = doctor.some((variant) => variant.name === disk && variant.like === name);
+      // An ASCII case variant is named on every disk; any other pair only where this disk folds it.
+      const asciiCase = disk.toLowerCase() === name;
+      if (!opens) {
+        check(`twin missing ${name}`, state === "missing", `${name} is ${state} on a disk that doesn't fold it onto ${disk}`);
+        check(`twin doctor ${disk}`, named === asciiCase, `the doctor ${named ? "names" : "doesn't name"} ${disk} beside ${name} on a disk that doesn't fold them`);
+        continue;
+      }
+      folded += 1;
+      check(`twin state ${name}`, state === "folded", `${name} opens ${disk} but is reported ${state}`);
+      check(`twin doctor ${disk}`, named, `the doctor doesn't name ${disk} beside ${name}`);
+    }
+    // The upgrade step binds only a name a file is stored under exactly: an MCP server naming mcp-twin.token (no file
+    // has that name; on a folding disk it opens MCP-Twin.token) binds nothing. On every disk.
+    const bound = core.bindStoredSecretsAtUpgrade({ dataDir, agentDirs: [agentDir], mcpServers: [{ id: "twin", url: "https://twin.example/mcp", secret: "mcp-twin.token" }] });
+    check("twin upgrade bind", !bound.some((entry) => entry.name === "mcp-twin.token") && !core.readSecretRecords(dataDir).records.has("mcp-twin.token"), `the upgrade step bound mcp-twin.token, which no file is stored under: ${JSON.stringify(bound)}`);
+    // A connector's file in a folder that is searchable but can't be listed (0300): its name can't be confirmed, so
+    // the file isn't read, even under the connector's own name. On every disk.
+    writeFileSync(join(dir, "slack-bot.token"), "twin-unit-value-0002", { mode: 0o600 });
+    chmodSync(dir, 0o300);
+    let unlisted;
+    try {
+      unlisted = core.connectorSecretRefusal(dataDir, "slack", "tokenFile", join(dir, "slack-bot.token"));
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    check("twin connector unlisted", typeof unlisted === "string" && unlisted.includes("can't be confirmed"), `connector slack read secrets/slack-bot.token with the folder unlistable: ${unlisted}`);
+    // Where this disk folds names: a spelling that opens another connector's file is refused the same way.
+    rmSync(join(dir, "slack-bot.token"));
+    writeFileSync(join(dir, "Slack-Bot.token"), "twin-unit-value-0003", { mode: 0o600 });
+    core.recordSecretOwner(dataDir, "Slack-Bot.token", { kind: "connector", id: "telegram" });
+    let foldsSlack = false;
+    try {
+      readFileSync(join(dir, "slack-bot.token"));
+      foldsSlack = true;
+    } catch {
+      // Two different names here.
+    }
+    if (foldsSlack) {
+      chmodSync(dir, 0o300);
+      let twinRefusal;
+      try {
+        twinRefusal = core.connectorSecretRefusal(dataDir, "slack", "tokenFile", join(dir, "slack-bot.token"));
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      check("twin connector folded", typeof twinRefusal === "string" && twinRefusal.includes("can't be confirmed"), `connector slack read Slack-Bot.token through secrets/slack-bot.token with the folder unlistable: ${twinRefusal}`);
+    }
+    // A value read through a recorded name while the folder can't be listed is matched under a label no owner has.
+    writeFileSync(join(dir, "twin-label.secret"), "twin-unit-value-0004", { mode: 0o600 });
+    core.recordSecretOwner(dataDir, "twin-label.secret", { kind: "mcp", id: "twin" });
+    chmodSync(dir, 0o300);
+    let labelled;
+    try {
+      labelled = core.storedSecretValueIndex(dataDir).names.get("twin-unit-value-0004") ?? [];
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    check("twin unlisted label", labelled.length === 1 && labelled[0] !== "twin-label.secret" && core.secretOwnerFromName(labelled[0]) === undefined && !core.readSecretRecords(dataDir).records.has(labelled[0]), `a value read through a recorded name with the folder unlistable is matched as ${JSON.stringify(labelled)}`);
+    console.log(`TWINS folding=${folded}/${twins.length}`);
+  } finally {
+    chmodSync(dir, 0o700);
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
+  }
 }
 
 console.log(`CHECKS_DONE count=${count}`);
