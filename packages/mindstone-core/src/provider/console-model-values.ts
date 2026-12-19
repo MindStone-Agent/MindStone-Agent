@@ -106,7 +106,8 @@ function joinsBefore(after: string | undefined): boolean {
  * rule and never repeats the name.
  */
 export function consoleModelNameProblem(name: string): string | undefined {
-  // A name of only spaces (a tab or an ideographic space included) gets the space rule's answer.
+  // A name of only spaces (a tab or an ideographic space included) gets the space rule's answer. So does a name of
+  // only other whitespace, such as a newline or U+FEFF: refused either way, in the space rule's words (a known residual).
   if (name.trim() === "") return SPACE_RULE;
   const characters = [...name];
   for (let index = 0; index < characters.length; index += 1) {

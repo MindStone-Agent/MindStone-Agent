@@ -51,6 +51,11 @@
 #   MC2   a production caller passes the lock a sleep                                         T-1.2 clock test-only (a call passes a clock)
 #   RC1   the real path's sleep does nothing (the waiter spins)                               T-1.2 real clock busy (CPU)
 #   RC2   the wait's timeout never fires                                                      T-1.2 real clock busy (never ends)
+#   SL100 the lock's own sleep is 100 times too long (500 ms a try)                           T-1.2 real clock busy (tries)
+#   SL20  the lock's own sleep is 20 times too long (100 ms a try)                            T-1.2 real clock busy (tries)
+#   SLX   an extra real 100 ms sleep beside the injected one                                  T-1.2 real clock busy (tries)
+#   BYP   the retry's call site sleeps for real, bypassing the injected sleep                 T-1.2 retry trace (stopped by name)
+#   BW1   the busy-wait child crashes at its start (a mutant of the checks)                   T-1.2 real clock busy (a crash)
 #   L17   the gateway blocks 800 ms on the first admin write after an idle second             T-1.2 gateway isolated writes (median)
 #   X3    the gateway blocks 800 ms just after answering the first write after an idle second T-1.2 gateway isolated writes (median)
 #   WS1   a name of only spaces answered with the length rule                                 R3 a name of only spaces
@@ -131,7 +136,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-models-json-lock.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 A1 N1 N2 N4 N5 N6 J1 J2 SP1 SP2 L11 L12 L15 L16 L13 L14 X1 X2 R100 R80 JIT MC1 MC2 RC1 RC2 L17 X3 WS1"
+ALL_IDS="M0 M25a M25b M25c M25d L1 L2 L3 L4 L5 L6 L7 S1 S2 S3 S4 M1 M2 M2b M3 M10 W1 W2 W3 W4 W5 L7b L7c L8 L9 L10 P1 P2 P3 S5 S6 S7 A1 N1 N2 N4 N5 N6 J1 J2 SP1 SP2 L11 L12 L15 L16 L13 L14 X1 X2 R100 R80 JIT MC1 MC2 RC1 RC2 SL100 SL20 SLX BYP BW1 L17 X3 WS1"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -139,13 +144,18 @@ selected() { [[ " ${SELECTED} " == *" $1 "* ]]; }
 killed=0
 # A mutant is killed only when the smoke fails with the named check given for it ("^FAIL <name>"); any other failure
 # (another check, a crash, a build that fails) is not a kill.
+# $3 "checks": the mutant is in the smoke's checks (nothing built changes; the checks must still parse and differ).
 run_mutant() {
-  local id="$1" expected="$2"
+  local id="$1" expected="$2" where="${3:-source}"
   if ! selected "${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
   node --check "${CHECKS}" || { echo "ERROR ${id}: the checks don't parse" >&2; exit 1; }
   bash -n "${SMOKE}" || { echo "ERROR ${id}: the smoke does not parse" >&2; exit 1; }
-  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  if [[ "${where}" == "checks" ]]; then
+    ! cmp -s "${CHECKS}" "${BACKUP}/${CHECKS}" || { echo "ERROR ${id}: the mutant did not change the checks" >&2; exit 1; }
+  else
+    [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  fi
   local out status=0
   # MUTANT_ENV, set on the call, passes a mutant's own settings to the smoke (for example a shorter race).
   # shellcheck disable=SC2086  # word splitting of the settings is wanted
@@ -376,10 +386,31 @@ run_mutant MC2 "T-1.2 the lock's clock and sleep are test-only: no built call pa
 
 # The real-clock wiring: a sleep that does nothing (the waiter spins), and a timeout that never fires.
 mutate "${FILE_LOCK}" '  const sleep = clock?.sleep ?? sleepSync;' '  const sleep = clock?.sleep ?? ((ms: number) => void ms);'
-run_mutant RC1 "T-1.2 real clock: a lock that can't be had gives .*: the wait used [0-9]+ ms of CPU"
+run_mutant RC1 "T-1.2 real clock: a lock that can't be had times out .*: the wait used [0-9]+ ms of CPU"
 
 mutate "${FILE_LOCK}" '      if (now() > deadline) throw new FileLockTimeoutError(what);' '      if (now() < 0) throw new FileLockTimeoutError(what);'
-run_mutant RC2 "T-1.2 real clock: a lock that can't be had gives .*: the wait hadn't ended after"
+run_mutant RC2 "T-1.2 real clock: a lock that can't be had times out .*: the wait hadn't ended after"
+
+# The production sleep too long: 500 ms or 100 ms a try, or an extra real sleep beside the injected one. The
+# real-clock check counts the tries (only its `now` is passed), so each fails there.
+mutate "${FILE_LOCK}" '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);' '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms * 100);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant SL100 "T-1.2 real clock: a lock that can't be had times out .*: the waiter tried only [0-9]+ times"
+
+mutate "${FILE_LOCK}" '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);' '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms * 20);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant SL20 "T-1.2 real clock: a lock that can't be had times out .*: the waiter tried only [0-9]+ times"
+
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleep(LOCK_RETRY_MS);
+      sleepSync(LOCK_RETRY_MS * 20);'
+MUTANT_ENV="MODELS_LOCK_RACE_RUNS=1" run_mutant SLX "T-1.2 real clock: a lock that can't be had times out .*: the waiter tried only [0-9]+ times"
+
+# The retry's call site bypasses the injected sleep: the fake clock never moves; the trace stops it by name.
+mutate "${FILE_LOCK}" '      sleep(LOCK_RETRY_MS);' '      sleepSync(LOCK_RETRY_MS);'
+run_mutant BYP "T-1.2 retry trace \(withFileLock\): a fresh holder .*: the wait ended with Error: the wait read the clock [0-9]+ times without ending"
+
+# The busy-wait child crashes at its start: the check says it crashed, not that the wait never ended.
+mutate "${CHECKS}" '  mkdirSync(join(agentDir, "models.json.lock"), { recursive: true });
+  let clockReads = 0;' '  throw new Error("the busy-wait child crashes on purpose");'
+run_mutant BW1 "T-1.2 real clock: a lock that can't be had times out .*: the busy-wait child exited with code 1 before answering" checks
 
 # The gateway blocks 800 ms just after answering the first write after an idle second.
 mutate "${GATEWAY_INDEX}" '      sendJson(res, 200, { ok: true, providerId, removed: removed.removed });' '      sendJson(res, 200, { ok: true, providerId, removed: removed.removed });

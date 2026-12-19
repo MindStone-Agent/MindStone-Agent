@@ -39,13 +39,19 @@ const RACE_IDS = 50;
 //   past the 5 s wait; a holder whose lock is older than 2 s by the fake clock is broken on the first try past 2 s;
 //   no holder means no sleep. Through withFileLock and through withModelsFileLock alike. Any other retry (slower,
 //   faster, backing off, jittered) fails it on every run;
-// - the clock is test-only: a check reads the built core, gateway and CLI and fails if any call passes a clock to the
-//   lock outside the lock's own modules, or if those modules read the environment or export anything mutable;
-// - one real-clock check of the production wiring, with wide bounds: a lock another process holds 200 ms and releases
-//   is taken within 2 s of the release; a lock that can't be had gives the busy answer between 4 s and 8 s, sleeping
-//   between tries (under 0.5 s of CPU over the wait; a waiter that spins uses seconds). It runs in a child, killed
-//   after 12 s, so a wait that never ends fails it instead of hanging the run, and the checks after it that would
-//   wait on a lock that can't be had fail by name instead of hanging;
+//   The trace also counts the wait's clock reads and stops it by name past about twice what a whole wait makes, so
+//   a wait whose sleep isn't the one passed in fails instead of hanging;
+// - the scan of the built core, gateway, CLI and pi-adapter checks exactly this: no call to withFileLock or
+//   withModelsFileLock outside the lock's two modules passes a clock argument, in the call shapes it reads (a direct
+//   call by name; an alias, a spread or .call(...) would get past it); the lock's two modules don't read process.env
+//   or globalThis and declare no export let or export var; and the defaults are Date.now and the module's own sleep;
+// - one real-clock check of the production wiring, with wide bounds, passing only a counting `now` that reads
+//   Date.now, so the lock's own sleep is what runs: a lock another process holds 200 ms and releases is taken within
+//   2 s of the release, after at least 10 tries (a 5 ms retry makes about 30); a lock that can't be had times out with
+//   FileLockTimeoutError between 4 s and 8 s, after at least 100 tries (an average sleep of at most 50 ms), using
+//   under 0.5 s of CPU (a waiter that spins uses seconds). It runs in a child, killed after 12 s, so a wait that never
+//   ends fails it instead of hanging the run, and the checks after it that would wait on a lock that can't be had
+//   fail by name instead of hanging; a child that crashes is reported as a crash;
 // - event-loop latency at the gateway is checked only by: /health's median during back-to-back admin writes (at
 //   least WRITES, for at least WRITES_FOR_MS, 1 s) within WRITE_BLOCK_MEDIAN_MS, 100 ms, of its median over 2 s with
 //   no writes; ISOLATED_WRITES admin writes, each after more than 1.1 s with none, where the longest /health time in
@@ -70,6 +76,10 @@ const REAL_ACQUIRE_WITHIN_MS = 2_000;
 const REAL_BUSY_MIN_MS = 4_000;
 const REAL_BUSY_MAX_MS = 8_000;
 const REAL_BUSY_CPU_MAX_MS = 500;
+// The tries a real wait must make: over the 5 s busy wait, at least 100 (an average sleep of at most 50 ms; a 5 ms
+// retry makes several hundred); while a holder holds 200 ms, at least 10 (a 5 ms retry makes about 30).
+const REAL_BUSY_MIN_TRIES = 100;
+const REAL_ACQUIRE_MIN_TRIES = 10;
 const REAL_BUSY_KILL_MS = 12_000;
 // Left by the real-clock check when the lock's wait never ends, so the checks that would wait on a lock that can't
 // be had fail by name instead of hanging (the gateway checks read it too).
@@ -98,20 +108,24 @@ if (role === "writer") {
   process.exit(0);
 }
 if (role === "busywait") {
-  // A real-clock wait on a lock that can't be had (a folder where the lock file goes): one writer call, its answer,
-  // how long it took and the CPU it used, as one JSON line.
+  // A real-clock wait on a lock that can't be had (a folder where the lock file goes), through withModelsFileLock
+  // with only a counting `now` passed (it reads Date.now; the lock's own sleep stays), so the production sleep is
+  // what runs. One JSON line: how the wait ended, how long it took, the CPU it used, and how often it read the clock
+  // (once for its deadline, then once a try: a folder can't be read as a lock, so no try reads it for staleness).
   const [agentDir] = args;
   mkdirSync(join(agentDir, "models.json.lock"), { recursive: true });
+  let clockReads = 0;
   const started = Date.now();
   const cpu = process.cpuUsage();
-  let answer;
+  let ended;
   try {
-    answer = core.upsertIsolatedProvider(agentDir, "p", { name: "p", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "p-key", models: [{ id: "m1" }] });
+    core.withModelsFileLock(agentDir, () => undefined, { now: () => { clockReads += 1; return Date.now(); } });
+    ended = "the body ran";
   } catch (error) {
-    answer = { threw: error instanceof Error ? error.message : String(error) };
+    ended = error instanceof Error ? error.name : String(error);
   }
   const used = process.cpuUsage(cpu);
-  say(`done ${JSON.stringify({ error: answer.error, wrote: answer.wrote, threw: answer.threw, took: Date.now() - started, cpuMs: Math.round((used.user + used.system) / 1000) })}`);
+  say(`done ${JSON.stringify({ ended, tries: clockReads - 1, took: Date.now() - started, cpuMs: Math.round((used.user + used.system) / 1000) })}`);
   process.exit(0);
 }
 if (role === "holder") {
@@ -245,14 +259,30 @@ function child(argsList) {
   let stderr = "";
   proc.stderr.on("data", (chunk) => { stderr += chunk; });
   const exited = new Promise((done) => proc.on("exit", (code, signal) => done({ code, signal })));
-  // The first line starting with any of `prefixes` (a string or a list).
+  // "close" comes after the child's output has all been read, so a line it printed before exiting is never missed.
+  let closedWith;
+  const onClose = new Set();
+  proc.on("close", (code, signal) => {
+    closedWith = { code, signal };
+    for (const notify of [...onClose]) notify();
+  });
+  const exitedError = () => Object.assign(new Error(`the child exited with code ${closedWith.code}${closedWith.signal ? ` (${closedWith.signal})` : ""} (stderr: ${stderr.slice(0, 200)})`), { childExited: closedWith });
+  // The first line starting with any of `prefixes` (a string or a list). Rejects when the child exits first.
   const line = (prefixes, timeoutMs = 20_000) => {
     const list = [prefixes].flat();
     const found = lines.find((text) => list.some((prefix) => text.startsWith(prefix)));
     if (found) return Promise.resolve(found);
+    if (closedWith) return Promise.reject(exitedError());
     return new Promise((done, fail) => {
-      const timer = setTimeout(() => fail(new Error(`no "${list.join('" or "')}" line from the child in ${timeoutMs} ms (stderr: ${stderr.slice(0, 200)})`)), timeoutMs);
-      for (const prefix of list) waiters.push({ prefix, done: (text) => { clearTimeout(timer); for (const waiter of [...waiters]) if (list.includes(waiter.prefix)) waiters.splice(waiters.indexOf(waiter), 1); done(text); } });
+      const forget = () => {
+        clearTimeout(timer);
+        onClose.delete(closed);
+        for (const waiter of [...waiters]) if (list.includes(waiter.prefix)) waiters.splice(waiters.indexOf(waiter), 1);
+      };
+      const closed = () => { forget(); fail(exitedError()); };
+      const timer = setTimeout(() => { forget(); fail(new Error(`no "${list.join('" or "')}" line from the child in ${timeoutMs} ms (stderr: ${stderr.slice(0, 200)})`)); }, timeoutMs);
+      onClose.add(closed);
+      for (const prefix of list) waiters.push({ prefix, done: (text) => { forget(); done(text); } });
     });
   };
   return { proc, lines, line, exited, stderr: () => stderr };
@@ -398,8 +428,15 @@ if (role === "unit") {
     let fake = startedAt;
     const sleeps = [];
     let brokenAt;
+    let clockReads = 0;
     const clock = {
-      now: () => fake,
+      // A wait whose sleep bypasses the injected one leaves the fake clock still, and would loop for ever: past about
+      // twice the reads a whole wait makes (two a try), the trace stops it by name.
+      now: () => {
+        clockReads += 1;
+        if (clockReads > (4 * LOCK_WAIT_MS) / 5 + 10) throw new Error(`the wait read the clock ${clockReads} times without ending, with the fake clock at ${fake - startedAt} ms: its sleep isn't the one passed in`);
+        return fake;
+      },
       sleep: (ms) => {
         // A wait that never ends would loop here forever: past twice the wait's sleeps, the trace stops it.
         if (sleeps.length > (2 * LOCK_WAIT_MS) / 5) throw new Error(`the wait went on past ${sleeps.length} sleeps (${fake - startedAt} ms by the fake clock)`);
@@ -499,40 +536,53 @@ if (role === "unit") {
   });
 
   // One real-clock check of the production wiring, with wide bounds (it doesn't measure latency).
-  await check(`T-1.2 real clock: a lock another process holds 200 ms and releases is taken within ${REAL_ACQUIRE_WITHIN_MS} ms of the release`, async () => {
+  // The real clock with the lock's own sleep: only a counting `now` is passed (it reads Date.now), so the count of
+  // tries shows the production sleep's length. A file lock is read twice a try (staleness, then the deadline).
+  await check(`T-1.2 real clock: a lock another process holds 200 ms and releases is taken within ${REAL_ACQUIRE_WITHIN_MS} ms of the release, after at least ${REAL_ACQUIRE_MIN_TRIES} tries`, async () => {
     const missing = needs("withModelsFileLock");
     if (missing) return missing;
     const agentDir = freshDir("real-acquire");
     const held = await startHolder(agentDir, 200);
     if (held.why) return held.why;
     let acquiredAt = 0;
-    core.withModelsFileLock(agentDir, () => { acquiredAt = Date.now(); });
+    let clockReads = 0;
+    core.withModelsFileLock(agentDir, () => { acquiredAt = Date.now(); }, { now: () => { clockReads += 1; return Date.now(); } });
     const released = await held.holder.line("released");
     await held.holder.exited;
     const gap = acquiredAt - Number(released.split(" ")[1]);
-    console.log(`MEASURE T-1.2 real clock: taken ${gap} ms after the release`);
+    const tries = Math.floor((clockReads - 1) / 2);
+    console.log(`MEASURE T-1.2 real clock: taken ${gap} ms after the release, after ${tries} tries`);
     if (gap < 0) return `the lock was taken ${-gap} ms before the holder released it`;
-    return gap <= REAL_ACQUIRE_WITHIN_MS ? undefined : `the lock was taken ${gap} ms after the release`;
+    if (gap > REAL_ACQUIRE_WITHIN_MS) return `the lock was taken ${gap} ms after the release`;
+    return tries >= REAL_ACQUIRE_MIN_TRIES ? undefined : `the waiter tried only ${tries} times while the holder held the lock: its sleep is too long`;
   });
-  await check(`T-1.2 real clock: a lock that can't be had gives "${BUSY}" between ${REAL_BUSY_MIN_MS / 1000} s and ${REAL_BUSY_MAX_MS / 1000} s, sleeping between tries (under ${REAL_BUSY_CPU_MAX_MS} ms of CPU)`, async () => {
+  await check(`T-1.2 real clock: a lock that can't be had times out with FileLockTimeoutError between ${REAL_BUSY_MIN_MS / 1000} s and ${REAL_BUSY_MAX_MS / 1000} s, after at least ${REAL_BUSY_MIN_TRIES} tries, sleeping between them (under ${REAL_BUSY_CPU_MAX_MS} ms of CPU)`, async () => {
+    const missing = needs("withModelsFileLock");
+    if (missing) return missing;
     const agentDir = freshDir("real-busy");
     const waiter = child(["busywait", agentDir]);
     let timer;
+    let crashed;
     const outcome = await Promise.race([
       waiter.line("done", REAL_BUSY_KILL_MS + 1_000).then((line) => JSON.parse(line.slice(5))),
       new Promise((done) => { timer = setTimeout(() => done(undefined), REAL_BUSY_KILL_MS); }),
-    ]).catch(() => undefined);
+    ]).catch((error) => {
+      if (error?.childExited) crashed = error.childExited;
+      return undefined;
+    });
     clearTimeout(timer);
+    // A child that exits before its answer crashed: say so, and don't call it a wait that never ends.
+    if (crashed) return `the busy-wait child exited with code ${crashed.code}${crashed.signal ? ` (${crashed.signal})` : ""} before answering (stderr: ${waiter.stderr().trim().split("\n").at(-1)?.slice(0, 160) ?? ""})`;
     if (!outcome) {
       waiter.proc.kill("SIGKILL");
       writeFileSync(join(scratch, WAIT_NEVER_ENDS), "the real-clock check's wait never ended\n");
       return `the wait hadn't ended after ${REAL_BUSY_KILL_MS / 1000} s`;
     }
     await waiter.exited;
-    console.log(`MEASURE T-1.2 real clock: the busy answer after ${outcome.took} ms, ${outcome.cpuMs} ms of CPU`);
-    if (outcome.threw) return `the writer threw (${outcome.threw})`;
-    if (outcome.error !== BUSY) return `the answer was ${JSON.stringify(outcome.error)} (wrote ${outcome.wrote})`;
-    if (outcome.took < REAL_BUSY_MIN_MS || outcome.took > REAL_BUSY_MAX_MS) return `the busy answer came after ${outcome.took} ms`;
+    console.log(`MEASURE T-1.2 real clock: ${outcome.ended} after ${outcome.took} ms, ${outcome.tries} tries, ${outcome.cpuMs} ms of CPU`);
+    if (outcome.ended !== "FileLockTimeoutError") return `the wait ended with ${outcome.ended}, not FileLockTimeoutError`;
+    if (outcome.took < REAL_BUSY_MIN_MS || outcome.took > REAL_BUSY_MAX_MS) return `the wait gave up after ${outcome.took} ms`;
+    if (outcome.tries < REAL_BUSY_MIN_TRIES) return `the waiter tried only ${outcome.tries} times in ${outcome.took} ms: its sleep is too long (at most ${Math.floor(LOCK_WAIT_MS / REAL_BUSY_MIN_TRIES)} ms on average)`;
     return outcome.cpuMs < REAL_BUSY_CPU_MAX_MS ? undefined : `the wait used ${outcome.cpuMs} ms of CPU: it didn't sleep between tries`;
   });
   const waitNeverEnds = () => (existsSync(join(scratch, WAIT_NEVER_ENDS)) ? "not run: the lock's wait never ends (the real-clock check above), so this would hang" : undefined);

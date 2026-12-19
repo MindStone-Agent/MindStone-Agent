@@ -17,15 +17,22 @@
 #                                withFileLock and withModelsFileLock: every sleep is exactly 5 ms; a fresh holder
 #                                makes the waiter give up with FileLockTimeoutError on the first try past 5 s; a
 #                                lock older than 2 s by the fake clock is broken on the first try past 2 s; no
-#                                holder means no sleep. Any other retry fails it, on every run;
-#            test-only clock     the built core, gateway and CLI pass the lock no clock outside its own modules,
-#                                and those modules read no environment variable and export nothing mutable;
-#            real clock          with the real clock and wide bounds, to prove the production wiring (not to
-#                                measure latency): a lock another process holds 200 ms is taken within 2 s of its
-#                                release; a lock that can't be had gives the busy answer between 4 s and 8 s,
-#                                using under 0.5 s of CPU (a waiter that spins uses seconds). It runs in a child
-#                                killed after 12 s, so a wait that never ends fails it, and the later checks that
-#                                would wait on such a lock fail by name instead of hanging.
+#                                holder means no sleep. Any other retry fails it, on every run. It also counts the
+#                                clock reads and stops a wait past about twice what a whole wait makes, so a sleep
+#                                that bypasses the one passed in fails by name instead of hanging;
+#            test-only clock     the scan of the built core, gateway, CLI and pi-adapter checks exactly this: no call
+#                                to withFileLock or withModelsFileLock outside the lock's two modules passes a clock
+#                                argument, in the call shapes it reads (a direct call by name); those two modules
+#                                don't read process.env or globalThis and declare no export let or export var; and
+#                                the defaults are Date.now and the module's own sleep;
+#            real clock          with the real clock and the lock's own sleep (only a counting `now` that reads
+#                                Date.now is passed) and wide bounds, to prove the production wiring: a lock another
+#                                process holds 200 ms is taken within 2 s of its release, after at least 10 tries;
+#                                a lock that can't be had times out between 4 s and 8 s, after at least 100 tries
+#                                (an average sleep of at most 50 ms), using under 0.5 s of CPU (a waiter that spins
+#                                uses seconds). It runs in a child killed after 12 s, so a wait that never ends
+#                                fails it, and the later checks that would wait on such a lock fail by name instead
+#                                of hanging; a child that crashes is reported as a crash.
 #          Event-loop latency at the gateway is checked only by these three:
 #            no lock held        /health's median during back-to-back admin writes (at least 10, for at least 1 s)
 #                                is within 100 ms of its median over 2 s with no writes (a 400 ms block on every
