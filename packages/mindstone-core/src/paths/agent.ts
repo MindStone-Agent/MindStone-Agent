@@ -418,6 +418,41 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
 }
 
 /**
+ * Whether an id is lowercase ASCII (#674): every character is printable ASCII and none is a capital letter. A disk that
+ * ignores letter case folds more than ASCII case (APFS treats "ſ" as "s", "ß" as "ss" and "ﬁ" as "fi"), and no
+ * rule here can know every disk's folding, so a new id is held to the one set every disk stores as written.
+ */
+export function isLowercaseAsciiAgentId(id: string): boolean {
+  return /^[\x20-\x7e]+$/.test(id) && !/[A-Z]/.test(id);
+}
+
+const LOWERCASE_ASCII_RULE = "must be lowercase ASCII for a new id (no capital letters and no characters outside ASCII), so no disk can fold it into another agent's folder";
+
+/**
+ * A new agent id that isn't lowercase ASCII (isLowercaseAsciiAgentId): a key the write adds to `agents`, or a
+ * `routing.defaultAgentId` the write sets to an id that isn't already an `agents` key. New keys only: an id already in
+ * the config still loads and saves, and choosing an existing agent as the default never counts. Names no value.
+ */
+export function configAgentIdAsciiIssues(config: unknown, before?: unknown): string[] {
+  const issues: string[] = [];
+  const checkAll = before === undefined;
+  const had = (before as { agents?: unknown } | undefined)?.agents;
+  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const agents = (config as { agents?: unknown } | undefined)?.agents;
+  if (agents && typeof agents === "object" && !Array.isArray(agents)) {
+    if (Object.keys(agents).some((key) => !isLowercaseAsciiAgentId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${LOWERCASE_ASCII_RULE}`);
+    }
+  }
+  const defaultId = (config as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  if (typeof defaultId === "string" && !isLowercaseAsciiAgentId(defaultId) && (checkAll || (defaultId !== hadDefault && !Object.hasOwn(hadKeys, defaultId)))) {
+    issues.push(`routing.defaultAgentId ${LOWERCASE_ASCII_RULE}`);
+  }
+  return issues;
+}
+
+/**
  * The agent ids a config names that differ only in letter case (#674): each `agents` key, `default` (always an
  * agent's id) and `routing.defaultAgentId`, as pairs of the two spellings. On a disk that ignores letter case the two
  * share one folder (`agents/Default/` is `agents/default/`), so neither can be given files of its own.
