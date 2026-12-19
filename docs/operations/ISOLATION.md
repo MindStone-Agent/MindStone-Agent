@@ -113,27 +113,32 @@ So a key without `export` can work under one start and be missing under another.
 
 **How `scripts/env.sh` loads `env.local` (#686).** Nothing bash says while it reads the file reaches the terminal or a log. Bash's own message for a broken line quotes that line, value included, and a bare `declare`, `typeset`, `set`, `env` or `export -p` line, or `set -x`, prints every variable. So `scripts/env.sh`:
 
-1. **Checks the file first,** with the same reading `mindstone doctor` uses. Only fixed words and a line number come back to the shell. If a line has a character bash doesn't treat as a space, or opens a quote that is never closed, the start stops with "scripts/env.sh: env.local line N ..." and nothing from the file is loaded. The check reads only plain assignments, comments and blank lines up to the first line it doesn't read, so a line it names is one bash would always reach and stop on; the start exits with bash's own status for it (127 and 2).
+1. **Checks the file first,** with the same reading `mindstone doctor` uses. Only fixed words and a line number come back to the shell. If a line has a character bash doesn't treat as a space, or opens a quote that is never closed, the start stops with "scripts/env.sh: env.local line N ..." and nothing from the file is loaded. The check reads only plain assignments, comments and blank lines up to the first line it doesn't read, so bash reaches a line it names unless an earlier line stops it first (an unset variable, for example). The start exits 127 for the first and 2 for the second, the statuses bash gives for most such lines.
 2. **Stops on a file it can't read** (exit 1), with a message that holds no text from the file.
-3. **Sources the file with stdout and stderr both sent to `/dev/null`,** under `set -euo pipefail` as before, so bash stops at the same line it always did. If it stops, `scripts/env.sh` says so in one fixed line, and the start exits with bash's status (1 when bash 3.2 reports 0, which it does for an unset variable or a file that ends inside a block). When `mindstone doctor` doesn't read the shell syntax from some line on, the message names that line too. Bash's own message is never shown. An `exit` whose argument isn't a number gets a fixed line instead of bash's message, which would quote the argument.
+3. **Sources the file with stdout and stderr both sent to `/dev/null`,** under `set -euo pipefail` as before, so bash stops at the same line it always did. If it stops, `scripts/env.sh` says so in one fixed line, and the start exits with bash's status, or 1 when bash 3.2 reports 0 (it does for an unset variable, and for a file that ends inside a quote or a block: with no check to name the line first, such a file now exits 1 on bash 3.2, where it exited 2). When `mindstone doctor` doesn't read the shell syntax from some line on, the message names that line too. Bash's own message is never shown. An `exit` whose argument isn't a number bash takes (up to nine digits, with an optional sign) gets a fixed line instead of bash's message, which would quote the argument.
 4. **Cleans up after loading:** it turns `set -x` and `set -v` off, so a trace started in `env.local` doesn't trace the rest of the start, and stops bash from later reporting the end of a job the file started in the background, since that report quotes the job's command line.
+5. **Puts back what it changed in the shell that sources it:** that shell's own EXIT trap (which still runs when bash stops on the file), `set -x` and `set -v`, an `exit` function, its background jobs and its open file descriptors.
 
 The check in step 1 runs with `NODE_OPTIONS` cleared, so a debugger or preload flag meant for the gateway can't hold the start.
 
 What stays the same:
 - A file that loads today still loads, with the same values, here-documents, `$(...)`, `set -a` blocks and shell options included.
-- An `exit` with a number, or none, ends the start with that status and nothing printed.
+- An `exit` with a number, or none, ends the start with that status and nothing printed. A stop by a failing command, a `return` with a status or `( exit N )` keeps its status and now gets the fixed line.
 - With no `node`, or before the first build, the check in step 1 can't run: the file is still sourced with both streams hidden, and the message has no line number.
 
 What changes besides the output:
 - Anything the file prints is no longer shown. An `exec` of a program still replaces the start, but that program's output is hidden too.
 - An `exec` that only redirects (`exec >>log 2>&1`) no longer applies to the rest of the start: bash undoes it when the file ends. Redirect the start itself instead.
 - An EXIT trap the file sets is cleared when it ends.
+- While the file loads, a test of whether stdout or stderr is a terminal (`[ -t 1 ]`, `[ -t 2 ]`) sees none.
+- With stderr closed, a file that loads still loads, and a stop says nothing.
 
 What this doesn't cover:
 - A line that writes to `/dev/tty` reaches the terminal.
-- While the file loads, commands it runs inherit one saved copy of stderr (file descriptor 9), which `scripts/env.sh` uses for its own message. A command that writes to it on purpose, or `BASH_XTRACEFD=9` with `set -x`, reaches stderr.
-- An EXIT trap the file sets replaces `scripts/env.sh`'s, so if bash then stops, nothing is said.
+- While the file loads, commands it runs inherit saved copies of stderr and stdout (the first two of file descriptors 9 down to 3 the caller doesn't hold open), which `scripts/env.sh` uses for its own message and for the caller's EXIT trap. A command that writes to one on purpose, or `BASH_XTRACEFD` set to one with `set -x`, reaches the terminal.
+- An EXIT trap the file sets replaces `scripts/env.sh`'s. If bash then stops, that trap runs with the terminal's stderr, so its own errors can show, and nothing else is said.
+- A `node` that hangs holds the start: the check in step 1 has no time limit.
+- Commands the start runs afterwards can print a value the file set (an invalid `LC_ALL`, for example).
 - With `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line, which is fixed text.
 
 **Which value wins** when a name is both in `env.local` and set some other way:

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Each part of #686 (scripts/env.sh never prints text from env.local) is shown able to fail: each mutant below removes
 # or breaks one part, and npm run smoke:env-sh-env-local must then fail at the named check (S1: the cases sourced
-# straight through scripts/env.sh; S5: a checker whose answer isn't in the fixed shape; S7: NODE_OPTIONS). A mutant that makes the smoke
+# straight through scripts/env.sh; S5: a checker whose answer isn't in the fixed shape; S7: NODE_OPTIONS; S8: the caller's own state; S9: stderr
+# closed). A mutant that makes the smoke
 # fail some other way, or end without its last line (a crash), is not a kill.
 #
 # One mutant only matters on bash 3.2, which hands the EXIT trap a status of 0 for an unset variable, and one only on
@@ -65,12 +66,23 @@ the trap ends a stop with exit 0|S1:unbound|scripts/env.sh|  if [[ "${_msa_env_l
 no exit function: an exit in env.local gets a stop message and exit 1|S1:exit0|scripts/env.sh|  exit() {\n    local status=$?|  _msa_no_exit_function() {\n    local status=$?
 an exit with a word in it goes to bash's exit, which quotes it|S1:exitword|scripts/env.sh|    _msa_env_local_exit_status="bad"\n    builtin exit 1|    builtin exit "$@"
 a bare exit loses the status before it|S1:exitbare5|scripts/env.sh|    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status="${status}"; builtin exit "${status}"; fi|    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status=1; builtin exit 1; fi
-the trap passes any recorded exit to bash's exit|S1:exitword|scripts/env.sh|  if [[ "${_msa_env_local_exit_status}" =~ ^-?[0-9]+$ ]]; then\n    exec 9>&-|  if [[ -n "${_msa_env_local_exit_status}" ]]; then\n    exec 9>&-
+the trap passes any recorded exit to bash's exit|S1:exitword|scripts/env.sh|  if [[ "${_msa_env_local_exit_status}" =~ ^[-+]?[0-9]{1,9}$ ]]; then\n    _msa_env_local_restore_streams|  if [[ -n "${_msa_env_local_exit_status}" ]]; then\n    _msa_env_local_restore_streams
 set -x stays on after env.local turned it on|S1:setx|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } >/dev/null 2>&1|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
 [bash 4+] turning the trace off is itself traced to a BASH_XTRACEFD of stdout|S1:xtracefd1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } >/dev/null 2>&1|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } 2>/dev/null
-the saved copy of stderr isn't closed after the source|S1:good|scripts/env.sh|  unset -f exit\n  exec 9>&-|  unset -f exit
-the exit function is left defined after the source|S1:good|scripts/env.sh|  trap - EXIT\n  unset -f exit|  trap - EXIT
-a background job's end is still reported (its command line)|S1:bgjob|scripts/env.sh|  disown -a 2>/dev/null {PIPE}{PIPE} true\n|
+the saved copy of stderr isn't closed after the source|S1:good|scripts/env.sh|  [[ -z "${_msa_env_local_caller_exit}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_exit}"\n  _msa_env_local_close_saved|  [[ -z "${_msa_env_local_caller_exit}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_exit}"
+the exit function is left defined after the source|S1:good|scripts/env.sh|  unset -f exit\n  [[ -z "${_msa_env_local_caller_exit}" ]]|  [[ -z "${_msa_env_local_caller_exit}" ]]
+a background job's end is still reported (its command line)|S1:bgjob|scripts/env.sh|      *) disown "${_msa_env_local_job}" 2>/dev/null {PIPE}{PIPE} true ;;|      *) : ;;
+only the last job the file started is disowned|S1:bgjob2|scripts/env.sh|  for _msa_env_local_job in $(jobs -p 2>/dev/null); do|  for _msa_env_local_job in $(jobs -p 2>/dev/null {PIPE} tail -1); do
+the caller's own jobs are disowned too|S8|scripts/env.sh|      *" ${_msa_env_local_job} "*) ;;|      *" ${_msa_env_local_job} "*) disown "${_msa_env_local_job}" ;;
+the caller's EXIT trap isn't put back after the source|S8|scripts/env.sh|  trap - EXIT\n  [[ -z "${_msa_env_local_caller_trap}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_trap}"\n  unset -f exit|  trap - EXIT\n  unset -f exit
+the caller's EXIT trap doesn't run when bash stops|S8|scripts/env.sh|  _msa_env_local_close_saved\n  [[ -z "${caller_command}" ]] {PIPE}{PIPE} eval "${caller_command}"\n  builtin exit "${status}"|  _msa_env_local_close_saved\n  builtin exit "${status}"
+the caller's EXIT trap runs with stdout and stderr still hidden|S8|scripts/env.sh|  _msa_env_local_restore_streams\n  _msa_env_local_close_saved\n  [[ -z "${caller_command}" ]] {PIPE}{PIPE} eval "${caller_command}"\n  builtin exit "${status}"|  _msa_env_local_close_saved\n  [[ -z "${caller_command}" ]] {PIPE}{PIPE} eval "${caller_command}"\n  builtin exit "${status}"
+the caller's set -x isn't put back|S8|scripts/env.sh|  [[ "${_msa_env_local_restore_flags}" != *x* ]] {PIPE}{PIPE} set -x\n|
+the caller's exit function isn't put back|S8|scripts/env.sh|  [[ -z "${_msa_env_local_caller_exit}" ]] {PIPE}{PIPE} eval "${_msa_env_local_caller_exit}"\n|
+the saved copy of stderr always takes fd 9, even one the caller holds open|S8|scripts/env.sh|    if ! { true >&"${_msa_env_local_try}"; } 2>/dev/null; then|    if true; then
+stderr isn't checked before it is copied (closed stderr ends the start)|S9|scripts/env.sh|  if { :; } 3>&2; then _msa_env_local_stderr_open=1; fi|  _msa_env_local_stderr_open=1
+an exit with more digits than bash takes goes to bash's exit|S1:exithuge|scripts/env.sh|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]+$ ]]; then
+an exit with a plus sign isn't taken as a number|S1:exitplus|scripts/env.sh|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then|    if [[ $# -eq 1 && "$1" =~ ^-?[0-9]{1,9}$ ]]; then
 a line bash doesn't treat as spaced isn't refused first|S1:nbsp|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
 a quote never closed isn't refused first|S1:unclosed|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
 an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then

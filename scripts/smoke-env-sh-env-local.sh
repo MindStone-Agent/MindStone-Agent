@@ -105,6 +105,9 @@ fixture exitkey 'export FAKEKEY_N686=sk-N686-exitkey\nexit "$FAKEKEY_N686"\n'
 # A bare exit keeps the status before it; a negative number is a number.
 fixture exitbare5 'export FAKEKEY_N686=sk-N686-exitbare5\n(exit 5) || exit\n'
 fixture exitneg 'export FAKEKEY_N686=sk-N686-exitneg\nexit -1\n'
+fixture exitplus 'export FAKEKEY_N686=sk-N686-exitplus\nexit +3\n'
+# A number bash 3.2 can't take: its message would quote the digits.
+fixture exithuge 'export FAKEKEY_N686=sk-N686-exithuge\nexit 99999999999999999999\n'
 # exec of a program that prints: it replaces the start, with its output hidden. exec that only redirects: undone
 # when the source ends, so the start goes on with its own output.
 fixture execprint 'export FAKEKEY_N686=sk-N686-execprint\nexec /bin/sh -c "echo sk-N686-out; echo sk-N686-err >&2"\n'
@@ -114,11 +117,15 @@ fixture execredir 'exec >>"${MINDSTONE_AGENT_RUNTIME_DIR}/redir.log" 2>&1\nexpor
 fixture extglob 'shopt -s extglob\ncase x in @(x|y)) export FAKEKEY_N686=sk-N686-extglob ;; esac\n'
 fixture setefi 'set +e\nexport FAKEKEY_N686=sk-N686-setefi\nfi\n'
 fixture retfi 'export FAKEKEY_N686=sk-N686-retfi\nreturn 0\nfi\n'
-# bash stops at line 2, before line 3 where the checker stops reading: the message must not point past line 2.
+# bash stops at line 2, before line 3 where the checker stops reading. The message names line 3 only as the line from
+# which the doctor doesn't read the syntax, and says to check every variable, so it doesn't point past line 2.
 fixture unboundbefore 'export FAKEKEY_N686=sk-N686-ub\nexport A_N686="$UNSET_N686"\nset -a\nB_N686=1\nset +a\n'
 # A background job that is killed after the source ends: bash's report of it would quote its command line.
 fixture bgjob '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel --token=sk-N686-bg &\nexport FAKEKEY_N686=sk-N686-bgjob\n'
 : >"${FIX}/bgjob/wait-after"
+# Two such jobs: every job the file started is covered, not only the last.
+fixture bgjob2 '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-a --token=sk-N686-bg-a &\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-b --token=sk-N686-bg-b &\nexport FAKEKEY_N686=sk-N686-bgjob2\n'
+: >"${FIX}/bgjob2/wait-after"
 # set -v, then a line bash stops on: bash echoes env.sh's own trap line (fixed text), which is allowed for this case.
 fixture setvfail 'set -v\nexport FAKEKEY_N686=sk-N686-setvfail\nnot_a_command_N686 sk-N686-arg\n'
 # bash 4.1 and later send the trace to the fd named here (stdout); on bash 3.2 it is only a variable.
@@ -167,6 +174,8 @@ expect() {
     exitbare:*) printf '\n1\nstop' ;;
     exitbare5:*) printf '\n5\nstop' ;;
     exitneg:*) printf '\n255\nstop' ;;
+    exitplus:*) printf '\n3\nstop' ;;
+    exithuge:*) printf '%s\n1\nstop' "${M_BADEXIT}" ;;
     exectrue:*|execprint:*) printf '\n0\nstop' ;;
     execfalse:*) printf '\n1\nstop' ;;
     *) printf '\n0\ncont' ;;
@@ -193,7 +202,7 @@ expect_cont() {
     exportp) key="sk-N686-exportp" ;; envcmd) key="sk-N686-env" ;; echo) key="sk-N686-echo" ;;
     setx) key="sk-N686-setx" ;; setv) key="sk-N686-setv" ;; good) key="sk-N686-good" ;;
     extglob) key="sk-N686-extglob" ;; setefi) key="sk-N686-setefi" ;; retfi) key="sk-N686-retfi" ;;
-    bgjob) key="sk-N686-bgjob" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
@@ -203,7 +212,7 @@ expect_cont() {
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg execprint execredir extglob setefi retfi unboundbefore bgjob setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -276,10 +285,45 @@ out5=""; rc5=0
 out5="$(cd "${EVIL}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unbound" "${BASH_BIN}" -c 'source scripts/env.sh' 2>&1)" || rc5=$?
 if [[ "$(grep -c N686 <<<"${out5}" || true)" == "0" && "${out5}" == "$(m_stopped_nochecker)" && "${rc5}" == "1" ]]; then pass S5 "a verdict not in the fixed shape is ignored: no text from it is printed"; else fail S5 "a verdict not in the fixed shape reached the output, or the fallback message is wrong"; fi
 
-# S7: NODE_OPTIONS meant for the gateway (a debugger that waits) must not hold the start in the checker, or print.
+# S7: NODE_OPTIONS meant for the gateway must not reach the checker: a preload that prints would change the verdict
+# (and so the message) and its own output.
+printf 'process.stdout.write("PRELOAD-OUT "); process.stderr.write("PRELOAD-ERR\\n");\n' >"${TEMP}/preload.cjs"
 out7=""; rc7=0
-out7="$(NODE_OPTIONS=--inspect-brk MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/nbsp" perl -e 'alarm shift; exec @ARGV' 30 "${BASH_BIN}" -c 'source scripts/env.sh' 2>&1)" || rc7=$?
-if [[ "${rc7}" == "127" && "${out7}" == "${M_SPACES1}" ]]; then pass S7 "NODE_OPTIONS=--inspect-brk: the checker still runs, and nothing else is printed"; else fail S7 "NODE_OPTIONS=--inspect-brk: exit ${rc7} (142 is the 30 s limit), or other output"; fi
+out7="$(NODE_OPTIONS="--require ${TEMP}/preload.cjs" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/nbsp" perl -e 'alarm shift; exec @ARGV' 30 "${BASH_BIN}" -c 'source scripts/env.sh' 2>&1)" || rc7=$?
+if [[ "${rc7}" == "127" && "${out7}" == "${M_SPACES1}" ]]; then pass S7 "NODE_OPTIONS with a preload: the checker runs without it, and nothing else is printed"; else fail S7 "NODE_OPTIONS with a preload: exit ${rc7}, or the message or other output isn't as expected"; fi
+
+# S8: the shell that sources env.sh keeps its own state: its EXIT trap (which still runs, also when bash stops on the
+# file), a background job it started, an fd 9 it holds open, set -x, and an exit function of its own.
+caller='
+trap "echo CALLER-TRAP-RAN" EXIT
+(sleep 0.6; echo CALLER-BG-DONE) &
+exec 9>/dev/null
+exit() { builtin exit "$@"; }
+set -x
+source scripts/env.sh
+st="$-"
+set +x
+printf "CALLER fd9=%s trap=%s exitfn=%s xtrace=%s\n" "$( { : >&9; } 2>/dev/null && echo open || echo closed)" "$(trap -p EXIT | grep -c CALLER-TRAP-RAN)" "$(type -t exit)" "$([[ ${st} == *x* ]] && echo on || echo off)"
+wait
+'
+out8=""; rc8=0
+out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c "${caller}" 2>/dev/null)" || rc8=$?
+if [[ "${rc8}" == "0" && "$(grep '^CALLER ' <<<"${out8}")" == "CALLER fd9=open trap=1 exitfn=function xtrace=on" ]] && grep -q '^CALLER-BG-DONE$' <<<"${out8}" && [[ "$(tail -1 <<<"${out8}")" == "CALLER-TRAP-RAN" ]]; then pass S8 "a file that loads: the caller's trap, job, fd 9, set -x and exit function are all as they were"; else fail S8 "a file that loads: the caller's own state changed"; fi
+out8=""; rc8=0
+out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unbound" "${BASH_BIN}" -c "${caller}" 2>&1)" || rc8=$?
+# The caller's own background job may still print after the shell exits (it never reaches its wait), as it always
+# did: the order checked is the message, then the caller's trap.
+m8="$(grep -n -x -F "$(m_stopped)" <<<"${out8}" | head -1 | cut -d: -f1)"
+t8="$(grep -n -x 'CALLER-TRAP-RAN' <<<"${out8}" | head -1 | cut -d: -f1)"
+if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" && -n "${m8}" && -n "${t8}" && "${t8}" -gt "${m8}" ]]; then pass S8 "a file bash stops on: the message, then the caller's own trap runs, and no text from the file"; else fail S8 "a file bash stops on: the caller's trap didn't run after the message, or text from the file showed"; fi
+
+# S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
+out9=""; rc9=0
+out9="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "LOADED ${FAKEKEY_N686:+K}"' 2>&-)" || rc9=$?
+if [[ "${rc9}" == "0" && "${out9}" == "LOADED K" ]]; then pass S9 "stderr closed: the file still loads"; else fail S9 "stderr closed: exit ${rc9}, the file didn't load"; fi
+out9=""; rc9=0
+out9="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unbound" "${BASH_BIN}" -c 'source scripts/env.sh; echo LOADED' 2>&-)" || rc9=$?
+if [[ "${rc9}" == "1" && -z "${out9}" ]]; then pass S9 "stderr closed: a stop still stops, exit 1, nothing on stdout"; else fail S9 "stderr closed: a stop exit ${rc9}, or something on stdout"; fi
 
 # S6: a fuzz of broken files. Lines are drawn from fragments that break bash in different ways; each holds N686.
 FRAGS=(
@@ -312,6 +356,16 @@ FRAGS=(
   'readonly FAKE_N686_%d=sk-N686-%d'
   'unset UNSET_N686_%d; : "${UNSET_N686_%d:?sk-N686}"'
 )
+# Every line scripts/env.sh may print in the fuzz, exactly; anything else (bash's own errors from env.sh's lines start
+# "scripts/env.sh: " too, since the smoke sources it by that path) counts as other output.
+{
+  printf '%s\n' "$(m_stopped)" "$(m_stopped_nochecker)" "${M_BADEXIT}" "${M_UNREADABLE}"
+  for n in $(seq 1 10); do
+    m_stopped_unchecked "${n}"; printf '\n'
+    printf "scripts/env.sh: env.local line %s has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded.\n" "${n}"
+    printf 'scripts/env.sh: env.local line %s opens a quote that is never closed. Nothing from env.local was loaded.\n' "${n}"
+  done
+} >"${TEMP}/messages.txt"
 RANDOM=686
 fuzz_runs="${ENV_SH_SMOKE_FUZZ:-150}"
 fuzz_leaks=0
@@ -330,7 +384,7 @@ for i in $(seq 1 "${fuzz_runs}"); do
   out=""; rc=0
   out="$(MINDSTONE_AGENT_RUNTIME_DIR="${dir}" "${BASH_BIN}" -c 'source scripts/env.sh; echo CONT' 2>&1 </dev/null)" || rc=$?
   if grep -q N686 <<<"${out}"; then fuzz_leaks=$((fuzz_leaks + 1)); [[ "${fuzz_leaks}" -le 3 ]] && cp "${dir}/env.local" "${TEMP}/fuzz-leak-${i}.env.local"; fi
-  if [[ "$(grep -v -e '^scripts/env.sh: ' -e '^CONT$' <<<"${out}" | grep -c . || true)" != "0" ]]; then fuzz_other=$((fuzz_other + 1)); [[ "${fuzz_other}" -le 3 ]] && cp "${dir}/env.local" "${FUZZ_KEEP:-${TEMP}}/fuzz-other-${i}.env.local"; fi
+  if [[ "$(grep -v -x -F -f "${TEMP}/messages.txt" <<<"${out}" | grep -v -x 'CONT' | grep -c . || true)" != "0" ]]; then fuzz_other=$((fuzz_other + 1)); [[ "${fuzz_other}" -le 3 ]] && cp "${dir}/env.local" "${FUZZ_KEEP:-${TEMP}}/fuzz-other-${i}.env.local"; fi
   if [[ "${out}" == *CONT* ]]; then fuzz_cont=$((fuzz_cont + 1)); fi
 done
 if [[ "${fuzz_leaks}" == "0" ]]; then pass S6 "fuzz: ${fuzz_runs} broken files, no text from any reached the output (${fuzz_cont} loaded, $((fuzz_runs - fuzz_cont)) stopped)"; else fail S6 "fuzz: ${fuzz_leaks} of ${fuzz_runs} files leaked text"; fi
