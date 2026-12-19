@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Each part of #686 (scripts/env.sh never prints text from env.local) is shown able to fail: each mutant below removes
 # or breaks one part, and npm run smoke:env-sh-env-local must then fail at the named check (S1: the cases sourced
-# straight through scripts/env.sh; S5: a checker whose answer isn't in the fixed shape). A mutant that makes the smoke
+# straight through scripts/env.sh; S5: a checker whose answer isn't in the fixed shape; S7: NODE_OPTIONS). A mutant that makes the smoke
 # fail some other way, or end without its last line (a crash), is not a kill.
 #
-# One mutant only matters on bash 3.2, which hands the EXIT trap a status of 0 for an unset variable: on a newer bash
-# it is listed as not applicable, not as a kill. The working tree is never changed: mutants run in a temporary copy
+# One mutant only matters on bash 3.2, which hands the EXIT trap a status of 0 for an unset variable, and one only on
+# bash 4.1 and later, which have BASH_XTRACEFD: on the other bash each is listed as not applicable, not as a kill.
+# Each expectation names the case the mutant is aimed at (S1:CASE), so a failure of some other case isn't a kill. The working tree is never changed: mutants run in a temporary copy
 # that links node_modules and vendor; a TypeScript mutant is built there.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,9 +37,12 @@ run_smoke() {
   (cd "${WORK}/tree" && ENV_SH_SMOKE_BASH="${BASH_BIN}" ENV_SH_SMOKE_FUZZ=10 ./scripts/smoke-env-sh-env-local.sh </dev/null >"${WORK}/smoke.log" 2>&1) || return 1
   grep -q "^scripts/env.sh env.local smoke passed" "${WORK}/smoke.log"
 }
+# The expectation is a check id, or ID:CASE when the check runs per case: then a FAIL line of that id for that case
+# is needed, not any FAIL of the id.
+fail_pattern() { if [[ "$1" == *:* ]]; then printf '^FAIL %s: %s ' "${1%%:*}" "${1#*:}"; else printf '^FAIL %s: ' "$1"; fi; }
 verdict() {
   if ! grep -q '^scripts/env.sh env.local smoke failed: ' "${WORK}/smoke.log"; then echo crash; return; fi
-  grep -qE "^FAIL $1: " "${WORK}/smoke.log" && echo killed || echo other
+  grep -qE "$(fail_pattern "$1")" "${WORK}/smoke.log" && echo killed || echo other
 }
 restore() {
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
@@ -52,24 +56,29 @@ anchors_only || echo "unmutated copy: smoke passes"
 # name | the check that must fail | file | text to find (exactly once; \n is a line break, {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-env.local's stdout isn't hidden (a bare declare prints every variable)|S1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" 2>/dev/null
-env.local's stderr isn't hidden (bash's message quotes the line)|S1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null
-no trap: a stop while sourcing says nothing|S1|scripts/env.sh|  trap '{ _msa_env_local_status=$?; set +xv; } 2>/dev/null; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT\n|
-the trap is traced when env.local turned on set -x|S1|scripts/env.sh|  trap '{ _msa_env_local_status=$?; set +xv; } 2>/dev/null; _msa_env_local_stopped|  trap '_msa_env_local_status=$?; _msa_env_local_stopped
-the trap ends a stop with exit 0|S1|scripts/env.sh|  _msa_env_local_say_saved "bash stopped loading env.local (exit ${status}). Its message is hidden because it can print values. Run mindstone doctor|  builtin exit 0\n  _msa_env_local_say_saved "bash stopped loading env.local (exit ${status}). Its message is hidden because it can print values. Run mindstone doctor
-[bash 3.2] a status of 0 in the trap isn't turned into 1 (an unset variable exits 0)|S1|scripts/env.sh|  if ! [[ "${status}" =~ ^[0-9]+$ ]] {PIPE}{PIPE} [[ "${status}" -eq 0 ]]; then status=1; fi|  if ! [[ "${status}" =~ ^[0-9]+$ ]]; then status=1; fi
-no exit function: an exit in env.local gets a stop message and exit 1|S1|scripts/env.sh|  exit() { _msa_env_local_exit_status="${1:-$?}"; builtin exit "$@"; }\n|
-set -x stays on after env.local turned it on|S1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } 2>/dev/null|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
-the saved copy of stderr isn't closed after the source|S1|scripts/env.sh|  unset -f exit\n  exec 9>&-|  unset -f exit
-the exit function is left defined after the source|S1|scripts/env.sh|  trap - EXIT\n  unset -f exit|  trap - EXIT
-a line bash doesn't treat as spaced isn't refused first|S1|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
-a quote never closed isn't refused first|S1|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
-no bash -n: a file bash can't parse gets the stop message|S1|scripts/env.sh|  if ! "${BASH}" -n "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>&1; then|  if false; then
-an unreadable file isn't named as unreadable|S1|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then
+env.local's stdout isn't hidden (a bare declare prints every variable)|S1:declare|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" 2>/dev/null
+env.local's stderr isn't hidden (bash's message quotes the line)|S1:badcmd|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null
+no trap: a stop while sourcing says nothing|S1:unbound|scripts/env.sh|  trap '{ _msa_env_local_status=$?; set +xv; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT\n|
+the trap is traced when env.local turned on set -x|S1:setxfail|scripts/env.sh|  trap '{ _msa_env_local_status=$?; set +xv; } >/dev/null 2>&1; _msa_env_local_stopped|  trap '_msa_env_local_status=$?; _msa_env_local_stopped
+the trap ends a stop with exit 0|S1:unbound|scripts/env.sh|  if [[ "${_msa_env_local_exit_status}" == "bad" ]]; then|  builtin exit 0\n  if [[ "${_msa_env_local_exit_status}" == "bad" ]]; then
+[bash 3.2] a status of 0 in the trap isn't turned into 1 (an unset variable exits 0)|S1:unbound|scripts/env.sh|  if ! [[ "${status}" =~ ^[0-9]+$ ]] {PIPE}{PIPE} [[ "${status}" -eq 0 ]]; then status=1; fi|  if ! [[ "${status}" =~ ^[0-9]+$ ]]; then status=1; fi
+no exit function: an exit in env.local gets a stop message and exit 1|S1:exit0|scripts/env.sh|  exit() {\n    local status=$?|  _msa_no_exit_function() {\n    local status=$?
+an exit with a word in it goes to bash's exit, which quotes it|S1:exitword|scripts/env.sh|    _msa_env_local_exit_status="bad"\n    builtin exit 1|    builtin exit "$@"
+a bare exit loses the status before it|S1:exitbare5|scripts/env.sh|    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status="${status}"; builtin exit "${status}"; fi|    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status=1; builtin exit 1; fi
+the trap passes any recorded exit to bash's exit|S1:exitword|scripts/env.sh|  if [[ "${_msa_env_local_exit_status}" =~ ^-?[0-9]+$ ]]; then\n    exec 9>&-|  if [[ -n "${_msa_env_local_exit_status}" ]]; then\n    exec 9>&-
+set -x stays on after env.local turned it on|S1:setx|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } >/dev/null 2>&1|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
+[bash 4+] turning the trace off is itself traced to a BASH_XTRACEFD of stdout|S1:xtracefd1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } >/dev/null 2>&1|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null\n  { set +xv; } 2>/dev/null
+the saved copy of stderr isn't closed after the source|S1:good|scripts/env.sh|  unset -f exit\n  exec 9>&-|  unset -f exit
+the exit function is left defined after the source|S1:good|scripts/env.sh|  trap - EXIT\n  unset -f exit|  trap - EXIT
+a background job's end is still reported (its command line)|S1:bgjob|scripts/env.sh|  disown -a 2>/dev/null {PIPE}{PIPE} true\n|
+a line bash doesn't treat as spaced isn't refused first|S1:nbsp|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
+a quote never closed isn't refused first|S1:unclosed|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
+an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then
 the checker's answer is used whatever its shape|S5|scripts/env.sh|  if [[ "${verdict}" =~ ^(ok{PIPE}absent{PIPE}unreadable{PIPE}tooLarge{PIPE}(spaces{PIPE}unclosed{PIPE}unchecked)\ [1-9][0-9]{0,6})$ ]]; then|  if [[ -n "${verdict}" ]]; then
-the checker ignores a quote never closed|S1|packages/mindstone-core/src/doctor/env-local.ts|  if (status.unclosedQuoteLine !== undefined) stops.push(["unclosed", status.unclosedQuoteLine]);|
-the checker names the last line bash stops on, not the first|S1|packages/mindstone-core/src/doctor/env-local.ts|stops.sort((a, b) => a[1] - b[1])[0]!|stops.sort((a, b) => b[1] - a[1])[0]!
-the checker never names a stop line|S1|packages/mindstone-core/src/doctor/env-local.ts|  if (status.uncheckedFrom !== undefined) return `unchecked ${status.uncheckedFrom}`;|
+NODE_OPTIONS reaches the checker (a debugger flag holds the start)|S7|scripts/env.sh|    verdict="$(NODE_OPTIONS= node --input-type=module|    verdict="$(node --input-type=module
+the checker ignores a quote never closed|S1:unclosed|packages/mindstone-core/src/doctor/env-local.ts|  if (status.unclosedQuoteLine !== undefined) stops.push(["unclosed", status.unclosedQuoteLine]);|
+the checker names the last line bash stops on, not the first|S1:twostops|packages/mindstone-core/src/doctor/env-local.ts|stops.sort((a, b) => a[1] - b[1])[0]!|stops.sort((a, b) => b[1] - a[1])[0]!
+the checker never names a stop line|S1:space|packages/mindstone-core/src/doctor/env-local.ts|  if (status.uncheckedFrom !== undefined) return `unchecked ${status.uncheckedFrom}`;|
 EOT
 
 killed=0
@@ -91,7 +100,7 @@ open(path, "w").write(text.replace(find, replace))
 PY
   then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
   if anchors_only; then anchors_ok; continue; fi
-  if [[ "${name}" == "[bash 3.2]"* && "${BASH_MAJOR}" != "3" ]]; then
+  if [[ ( "${name}" == "[bash 3.2]"* && "${BASH_MAJOR}" != "3" ) || ( "${name}" == "[bash 4+]"* && "${BASH_MAJOR}" == "3" ) ]]; then
     not_applicable=$((not_applicable + 1))
     echo "not applicable on bash ${BASH_MAJOR}: ${name}"
     continue
@@ -109,7 +118,7 @@ PY
   result="$(verdict "${expect}")"
   if [[ "${result}" == "killed" ]]; then
     killed=$((killed + 1))
-    echo "killed: ${name} [$(grep -m1 -E "^FAIL ${expect}: " "${WORK}/smoke.log" | cut -c1-150)]"
+    echo "killed: ${name} [$(grep -m1 -E "$(fail_pattern "${expect}")" "${WORK}/smoke.log" | cut -c1-150)]"
   elif [[ "${result}" == "crash" ]]; then
     survived+=("${name} (crashed: a crash is never a kill)")
     echo "NOT KILLED (crashed): ${name}: $(tail -1 "${WORK}/smoke.log" | cut -c1-160)"

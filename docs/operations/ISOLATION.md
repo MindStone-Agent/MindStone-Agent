@@ -113,19 +113,28 @@ So a key without `export` can work under one start and be missing under another.
 
 **How `scripts/env.sh` loads `env.local` (#686).** Nothing bash says while it reads the file reaches the terminal or a log. Bash's own message for a broken line quotes that line, value included, and a bare `declare`, `typeset`, `set`, `env` or `export -p` line, or `set -x`, prints every variable. So `scripts/env.sh`:
 
-1. **Checks the file first,** with the same reading `mindstone doctor` uses. Only fixed words and a line number come back to the shell. If a line has a character bash doesn't treat as a space, or opens a quote that is never closed, the start stops (exit 1) with "scripts/env.sh: env.local line N ..." and nothing from the file is loaded.
-2. **Stops on a file it can't read** (exit 1) and on a file bash can't parse (`bash -n`, exit 2), with a message that holds no text from the file.
-3. **Sources the file with stdout and stderr both sent to `/dev/null`,** under `set -euo pipefail` as before, so bash stops at the same line it always did. If it stops, `scripts/env.sh` says so in one line: the exit status, and the line from which `mindstone doctor` doesn't read the shell syntax, if there is one. Bash's own message is never shown. The start stops with bash's status (1 when bash reports 0).
-4. **Turns `set -x` and `set -v` off** after loading, so a trace started in `env.local` doesn't trace the rest of the start.
+1. **Checks the file first,** with the same reading `mindstone doctor` uses. Only fixed words and a line number come back to the shell. If a line has a character bash doesn't treat as a space, or opens a quote that is never closed, the start stops with "scripts/env.sh: env.local line N ..." and nothing from the file is loaded. The check reads only plain assignments, comments and blank lines up to the first line it doesn't read, so a line it names is one bash would always reach and stop on; the start exits with bash's own status for it (127 and 2).
+2. **Stops on a file it can't read** (exit 1), with a message that holds no text from the file.
+3. **Sources the file with stdout and stderr both sent to `/dev/null`,** under `set -euo pipefail` as before, so bash stops at the same line it always did. If it stops, `scripts/env.sh` says so in one fixed line, and the start exits with bash's status (1 when bash 3.2 reports 0, which it does for an unset variable or a file that ends inside a block). When `mindstone doctor` doesn't read the shell syntax from some line on, the message names that line too. Bash's own message is never shown. An `exit` whose argument isn't a number gets a fixed line instead of bash's message, which would quote the argument.
+4. **Cleans up after loading:** it turns `set -x` and `set -v` off, so a trace started in `env.local` doesn't trace the rest of the start, and stops bash from later reporting the end of a job the file started in the background, since that report quotes the job's command line.
+
+The check in step 1 runs with `NODE_OPTIONS` cleared, so a debugger or preload flag meant for the gateway can't hold the start.
 
 What stays the same:
-- A file that loads today still loads, here-documents, `$(...)` and `set -a` blocks included; anything it prints is no longer shown.
-- An `exit` in `env.local` ends the start with its own status and nothing printed; `exec` replaces the start, as before.
+- A file that loads today still loads, with the same values, here-documents, `$(...)`, `set -a` blocks and shell options included.
+- An `exit` with a number, or none, ends the start with that status and nothing printed.
 - With no `node`, or before the first build, the check in step 1 can't run: the file is still sourced with both streams hidden, and the message has no line number.
+
+What changes besides the output:
+- Anything the file prints is no longer shown. An `exec` of a program still replaces the start, but that program's output is hidden too.
+- An `exec` that only redirects (`exec >>log 2>&1`) no longer applies to the rest of the start: bash undoes it when the file ends. Redirect the start itself instead.
+- An EXIT trap the file sets is cleared when it ends.
 
 What this doesn't cover:
 - A line that writes to `/dev/tty` reaches the terminal.
-- While the file loads, commands it runs inherit one saved copy of stderr (file descriptor 9), which `scripts/env.sh` uses for its own message; a command that writes to it on purpose reaches stderr.
+- While the file loads, commands it runs inherit one saved copy of stderr (file descriptor 9), which `scripts/env.sh` uses for its own message. A command that writes to it on purpose, or `BASH_XTRACEFD=9` with `set -x`, reaches stderr.
+- An EXIT trap the file sets replaces `scripts/env.sh`'s, so if bash then stops, nothing is said.
+- With `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line, which is fixed text.
 
 **Which value wins** when a name is both in `env.local` and set some other way:
 
