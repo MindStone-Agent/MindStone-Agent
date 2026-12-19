@@ -142,7 +142,7 @@ What this doesn't cover:
 - With `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line, which is fixed text.
 - An `exit` that skips the `exit` function `scripts/env.sh` defines while the file loads (`command exit`, or `exit` under `set -o posix`) gets the stop line, and `exit 0` then ends the start with 1.
 - On bash 3.2, a background command the file kills at once (`cmd & kill $!`) can run the stop handler in that child, so the stop line shows while the start goes on.
-- A file that makes one of `scripts/env.sh`'s own names readonly (they all start with `_msa_env_local_`).
+- A file that makes one of `scripts/env.sh`'s own names readonly (they all start with `_msa_env_local_`), or redefines the `exit` or `trap` stand-ins it defines while the file loads.
 
 **Which value wins** when a name is both in `env.local` and set some other way:
 

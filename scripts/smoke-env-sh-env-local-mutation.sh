@@ -5,8 +5,9 @@
 # closed). A mutant that makes the smoke
 # fail some other way, or end without its last line (a crash), is not a kill.
 #
-# Three mutants only matter on bash 3.2 (it hands the EXIT trap a status of 0 for an unset variable, splits a job list
-# by the file's IFS and holds a dead job's report until the next command), and one only on
+# Four mutants only matter on bash 3.2 (it hands the EXIT trap a status of 0 for an unset variable, splits a job list
+# by the file's IFS, holds a dead job's report until the next command, and undoes a command's own redirects before
+# the EXIT trap runs), and one only on
 # bash 4.1 and later, which have BASH_XTRACEFD: on the other bash each is listed as not applicable, not as a kill.
 # Each expectation names the case the mutant is aimed at (S1:CASE), so a failure of some other case isn't a kill. The working tree is never changed: mutants run in a temporary copy
 # that links node_modules and vendor; a TypeScript mutant is built there.
@@ -84,15 +85,18 @@ the saved copy of stderr always takes fd 9, even one the caller holds open|S8|sc
 stderr isn't checked before it is copied (closed stderr ends the start)|S9|scripts/env.sh|  if { :; } 3>&2; then _msa_env_local_stderr_open=1; fi|  _msa_env_local_stderr_open=1
 an exit with more digits than bash takes goes to bash's exit|S1:exithuge|scripts/env.sh|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]+$ ]]; then
 an exit with a plus sign isn't taken as a number|S1:exitplus|scripts/env.sh|    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then|    if [[ $# -eq 1 && "$1" =~ ^-?[0-9]{1,9}$ ]]; then
-[bash 3.2] the file's IFS splits the job list (bash 3.2 merges the PIDs)|S1:ifsjobs|scripts/env.sh|  while read -r _msa_env_local_j; do|  for _msa_env_local_j in ${_msa_env_local_pids}; do
+[bash 3.2] the file's IFS splits the job list (bash 3.2 merges the PIDs)|S1:ifsjobs|scripts/env.sh|  while [[ -n "${_msa_env_local_pids}" ]]; do|  for _msa_env_local_j in ${_msa_env_local_pids}; do disown "${_msa_env_local_j}" 2>/dev/null {PIPE}{PIPE} true; done; _msa_env_local_pids=""\n  while [[ -n "${_msa_env_local_pids}" ]]; do
 the stop handler doesn't disown the file's jobs before the caller's trap|S8|scripts/env.sh|set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1; _msa_env_local_stopped|set +xv; } >/dev/null 2>&1; _msa_env_local_stopped
 the caller's trap doesn't get the status the start ends with as $?|S8|scripts/env.sh|  ( builtin exit "$2" ) 2>/dev/null\n|
 the saved stdout copy isn't closed after the source|S1:good|scripts/env.sh|  [[ -z "${_msa_env_local_out_fd}" ]] {PIPE}{PIPE} eval "exec ${_msa_env_local_out_fd}>&-"\n|
 the caller's set -v isn't put back|S8|scripts/env.sh|  [[ "${_msa_env_local_restore_flags}" != *v* ]] {PIPE}{PIPE} set -v\n|
-[bash 3.2] the file's jobs are disowned only after the next command (bash 3.2 prints a held report)|S1:bgearly|scripts/env.sh|  { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1\n  trap - EXIT|  { set +xv; } >/dev/null 2>&1\n  trap - EXIT\n  eval ":"\n  _msa_env_local_disown_new
+[bash 3.2] the file's jobs are disowned only after the next command (bash 3.2 prints a held report)|S1:bgearly|scripts/env.sh|  { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1\n  _msa_env_local_restore_streams|  { set +xv; } >/dev/null 2>&1\n  _msa_env_local_restore_streams\n  eval ":"\n  _msa_env_local_disown_new
 the job loop uses plain names a file can make readonly|S1:rojobs|scripts/env.sh|  local _msa_env_local_j _msa_env_local_pids|  local job pids _msa_env_local_j _msa_env_local_pids
-the job loop assigns IFS (a readonly IFS stops it)|S1:roifs|scripts/env.sh|  while read -r _msa_env_local_j; do|  while IFS= read -r _msa_env_local_j; do
+the job loop assigns IFS (a readonly IFS stops it)|S1:roifs|scripts/env.sh|  local _msa_env_local_j _msa_env_local_pids|  local _msa_env_local_j _msa_env_local_pids\n  IFS=" "
 the exit function uses a plain name a file can make readonly|S1:roexit4|scripts/env.sh|    local _msa_env_local_rc=$?|    local rc=$? _msa_env_local_rc=$?
+the job loop reads each PID with read, which trims it by the file's IFS|S1:ifsdigit|scripts/env.sh|    [[ -n "${_msa_env_local_j}" ]] {PIPE}{PIPE} continue\n    case "${_msa_env_local_caller_jobs}" in|    read -r _msa_env_local_j <<<"${_msa_env_local_j}"\n    [[ -n "${_msa_env_local_j}" ]] {PIPE}{PIPE} continue\n    case "${_msa_env_local_caller_jobs}" in
+[bash 3.2] stdout and stderr are hidden only for the source command, not the whole source|S1:bgstop|scripts/env.sh|  [[ -z "${_msa_env_local_out_fd}" ]] {PIPE}{PIPE} exec 1>/dev/null\n  [[ -z "${_msa_env_local_fd}" ]] {PIPE}{PIPE} exec 2>/dev/null\n|
+the streams aren't put back after a source that loads|S1:good|scripts/env.sh|  { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1\n  _msa_env_local_restore_streams\n|  { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1\n
 a line bash doesn't treat as spaced isn't refused first|S1:nbsp|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
 a quote never closed isn't refused first|S1:unclosed|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
 an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then

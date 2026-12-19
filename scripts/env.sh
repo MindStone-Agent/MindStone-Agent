@@ -98,13 +98,16 @@ _msa_env_local_close_saved() {
 _msa_env_local_disown_new() {
   local _msa_env_local_j _msa_env_local_pids
   _msa_env_local_pids="$(jobs -p 2>/dev/null)" || _msa_env_local_pids=""
-  while read -r _msa_env_local_j; do
+  # Split on newlines by hand: `read` would trim a PID by the file's IFS (IFS=5 turns 12345 into 1234).
+  while [[ -n "${_msa_env_local_pids}" ]]; do
+    _msa_env_local_j="${_msa_env_local_pids%%$'\n'*}"
+    if [[ "${_msa_env_local_pids}" == *$'\n'* ]]; then _msa_env_local_pids="${_msa_env_local_pids#*$'\n'}"; else _msa_env_local_pids=""; fi
     [[ -n "${_msa_env_local_j}" ]] || continue
     case "${_msa_env_local_caller_jobs}" in
       *" ${_msa_env_local_j} "*) ;;
       *) disown "${_msa_env_local_j}" 2>/dev/null || true ;;
     esac
-  done <<<"${_msa_env_local_pids}"
+  done
 }
 # Puts stdout and stderr back from their saved copies, for the caller's own EXIT trap when bash stops on the file.
 _msa_env_local_restore_streams() {
@@ -230,9 +233,15 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   }
   # The trap's first step hides its own trace, so an env.local `set -x` can't trace the trap either.
   trap '{ _msa_env_local_status=$?; set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT
+  # Stdout and stderr are hidden for the whole source, not only for the source command: when bash stops, bash 3.2
+  # undoes a command's own redirects before the EXIT trap runs, and can print a held job report (which quotes the job's
+  # command line) in between. Each is hidden this way only when its saved copy exists to put it back from.
+  [[ -z "${_msa_env_local_out_fd}" ]] || exec 1>/dev/null
+  [[ -z "${_msa_env_local_fd}" ]] || exec 2>/dev/null
   # shellcheck disable=SC1091
   source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
   { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1
+  _msa_env_local_restore_streams
   trap - EXIT
   [[ -z "${_msa_env_local_caller_trap}" ]] || eval "${_msa_env_local_caller_trap}"
   unset -f exit
