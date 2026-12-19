@@ -1,4 +1,4 @@
-import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { type Stats, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { withFileLock } from "../channels/file-lock.js";
@@ -23,8 +23,8 @@ import { USER_AGENT_ID, USER_AGENT_ID_PREFIX, USER_AGENT_INDEX_VERSION, userAgen
  *   to be `<real agents folder>/<id>`, and its IDENTITY.md and USER.md are created with O_EXCL and O_NOFOLLOW.
  * - An agent's folder is found by its exact name in the agents folder (agentFolder, agent-folder.ts) before it is
  *   used, written into or removed: an entry stored under another name (another case, or a spelling this disk treats as
- *   the same name) is never taken for it. A create that fails after its mkdir removes the folder it made
- *   (removeNewAgentFolder).
+ *   the same name) is never taken for it. A create that fails after its mkdir and before its record is written removes the folder it
+ *   made (removeNewAgentFolder); a failed index write leaves it for the doctor.
  */
 
 /** Why a write to the agents folder was refused. The message names no path. */
@@ -277,7 +277,7 @@ export function userAgentNameKey(name: string): string {
 /**
  * Make a User agent (§4.3), under the index lock: the owner's cap and name are checked against the index as it is now,
  * then a free id is chosen, its folder made and confined, IDENTITY.md and USER.md created, and the record written
- * last, so an agent that is half made is never listed. A folder made here is removed again if anything after it fails.
+ * last, so an agent that is half made is never listed. A folder made here is removed again if anything fails before the record is written; a failed index write leaves it for the doctor (multiUser.unlistedFolders).
  */
 export function createUserAgent(dataDir: string, input: CreateUserAgentInput): CreateUserAgentResult {
   return updateUserAgentIndex(dataDir, (draft): { result: CreateUserAgentResult; write: boolean } => {
@@ -300,6 +300,7 @@ export function createUserAgent(dataDir: string, input: CreateUserAgentInput): C
     if (!id) throw new UserAgentStoreError("no_free_id");
     const agentRoot = join(agentsDir, id);
     mkdirSync(agentRoot, { mode: 0o700 });
+    const made = lstatSync(agentRoot);
     try {
       if (!agentFolder(agentsDir, id).ok || realpathSync.native(agentRoot) !== join(realpathSync.native(agentsDir), id)) throw new UserAgentStoreError("folder_unsafe");
       writeNewFile(join(agentRoot, "IDENTITY.md"), userAgentIdentityText(input.name, input.description));
@@ -309,7 +310,7 @@ export function createUserAgent(dataDir: string, input: CreateUserAgentInput): C
       draft.entries.push(userAgentIndexEntry(record));
       return { result: { ok: true, record }, write: true };
     } catch (error) {
-      removeNewAgentFolder(agentsDir, agentRoot);
+      removeNewAgentFolder(agentsDir, agentRoot, made);
       throw error;
     }
   });
@@ -319,12 +320,14 @@ export function createUserAgent(dataDir: string, input: CreateUserAgentInput): C
  * The cleanup of a create that failed after its mkdir: the folder made there is removed. The mkdir was not recursive,
  * so it proved that nothing of that exact name was there, and the folder is removed even when the exact-name lookup
  * would refuse it now (an entry of another case added since, say): removeUserAgentFolder would leave it. Still only a
- * real folder (lstat, never a link) whose parent, once links are followed, is the agents folder. Best effort: the
+ * real folder (lstat, never a link) that is the one the mkdir made (same inode and device) and whose parent, once links are followed, is the agents folder. Best effort: the
  * create's own error is what the caller gets.
  */
-function removeNewAgentFolder(agentsDir: string, agentRoot: string): void {
+function removeNewAgentFolder(agentsDir: string, agentRoot: string, made: Stats): void {
   try {
-    if (!lstatSync(agentRoot).isDirectory()) return;
+    // Only the folder this create's own mkdir made (same inode and device), never one put there since.
+    const now = lstatSync(agentRoot);
+    if (!(now.isDirectory() && now.ino === made.ino && now.dev === made.dev)) return;
     if (dirname(realpathSync.native(agentRoot)) !== realpathSync.native(agentsDir)) return;
     rmSync(agentRoot, { recursive: true, force: true });
   } catch {

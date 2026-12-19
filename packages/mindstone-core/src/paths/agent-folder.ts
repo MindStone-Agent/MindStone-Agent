@@ -19,7 +19,7 @@ import { join } from "node:path";
  *   table ("ı" as "i"). No table here tries to match those;
  * - with no entry named exactly `id` and no refusal from that rule, the disk itself is asked: `<agentsDir>/<id>` is
  *   looked up without following a link (lstat). Anything found there is an entry stored under another name that this
- *   disk treats as the same name, so the lookup refuses ("case_twin"). Nothing there is "missing"; any other error is
+ *   disk treats as the same name, so the lookup refuses ("case_twin"). Nothing there (ENOENT, or ENAMETOOLONG) is "missing"; any other error is
  *   "unreadable". Only a single name is asked: "", ".", "..", and an `id` with "/", "\" or NUL in it are "missing".
  *
  * So the entry a caller opens or removes is the one named exactly `id`, or there is none: an entry that this disk
@@ -31,7 +31,7 @@ import { join } from "node:path";
  * A refusal is returned as a value, never thrown. The lookup is by name only: what the entry is (a folder, a link, a
  * file) and where it leads once links are followed stay the caller's to check, with its own lstat and realpath checks.
  * It is generic over (agentsDir, id), with no rule for one kind of agent in it, so any caller that keeps agents in one
- * folder by id can use it unchanged. Each lookup lists the whole agents folder.
+ * folder by id can use it unchanged. Each lookup lists the whole agents folder; agentFolderIn does the same on a listing the caller already has.
  */
 export type AgentFolderRefusal = "missing" | "case_twin" | "unreadable";
 
@@ -64,7 +64,8 @@ export function matchAgentFolderName(names: readonly string[], id: string): { ok
 
 /**
  * Find the agent's entry in `agentsDir` by its exact name (the rules at the top of this file). An agents folder that
- * isn't there is "missing" (nothing of that name); one that can't be listed is "unreadable".
+ * isn't there is "missing" (nothing of that name); one that can't be listed is "unreadable". A caller that looks up
+ * several ids in one folder lists it once and uses agentFolderIn.
  */
 export function agentFolder(agentsDir: string, id: string): AgentFolderLookup {
   let names: string[];
@@ -73,6 +74,11 @@ export function agentFolder(agentsDir: string, id: string): AgentFolderLookup {
   } catch (error) {
     return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
+  return agentFolderIn(agentsDir, names, id);
+}
+
+/** The same lookup on a listing the caller already has (`names` is what readdirSync gave for `agentsDir`). */
+export function agentFolderIn(agentsDir: string, names: readonly string[], id: string): AgentFolderLookup {
   const match = matchAgentFolderName(names, id);
   if (match.ok) return { ok: true, path: join(agentsDir, id) };
   if (match.reason === "case_twin" || !isOneName(id)) return match;
@@ -81,6 +87,8 @@ export function agentFolder(agentsDir: string, id: string): AgentFolderLookup {
     lstatSync(join(agentsDir, id));
     return { ok: false, reason: "case_twin" };
   } catch (error) {
-    return { ok: false, reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
+    const code = (error as NodeJS.ErrnoException).code;
+    // ENAMETOOLONG: a name this disk can't store can't be stored under another spelling either.
+    return { ok: false, reason: code === "ENOENT" || code === "ENAMETOOLONG" ? "missing" : "unreadable" };
   }
 }

@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
@@ -14,7 +14,7 @@ import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexS
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
-import { agentFolder } from "../paths/agent-folder.js";
+import { agentFolderIn } from "../paths/agent-folder.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
@@ -333,10 +333,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       // case or spelling (agentFolder's "case_twin"): its store is refused and its removal can't finish until that
       // entry is moved, and nothing else says so.
       const agentsDir = join(paths.dataDir, "agents");
-      const twins = [...new Set([...index.agents.map((agent) => agent.id), ...index.removing.map((entry) => entry.id)])].filter((id) => {
-        const found = agentFolder(agentsDir, id);
-        return !found.ok && found.reason === "case_twin";
-      }).sort();
+      let names: string[] | undefined;
+      try { names = readdirSync(agentsDir); } catch { names = undefined; }
+      const twins = names === undefined ? [] : [...new Set([...index.agents.map((agent) => agent.id), ...index.removing.map((entry) => entry.id)])].filter((id) => { const f = agentFolderIn(agentsDir, names!, id); return !f.ok && f.reason === "case_twin"; }).sort();
       if (twins.length) check(checks, "warn", "multiUser.caseTwins", `${twins.length} User agent(s) have an entry of the same name in another case or spelling in the agents folder, so they can't be used or removed; move that entry on the gateway host`, twins.join(", "));
     }
     // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.

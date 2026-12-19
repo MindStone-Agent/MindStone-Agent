@@ -544,7 +544,7 @@ const REMOVAL_DRAIN_MS = 30_000;
 const REMOVAL_UNFINISHED_TEXT = "The agent is removed, but its files couldn't all be removed yet. Send the removal again to finish it.";
 
 /** An unfinished removal whose name the agents folder holds only in another case or spelling: sending it again can't finish it. */
-const REMOVAL_BLOCKED_TEXT = "The agent is removed, but the agents folder on the gateway host has an entry of the same name in another case or spelling, so its files can't be removed. Ask your administrator to move that entry; the removal can finish after that.";
+const REMOVAL_BLOCKED_TEXT = "The agent is removed, but the agents folder on the gateway host has an entry of the same name in another case or spelling, so its files can't be removed. Ask your administrator to move that entry, then send this removal once more to finish it (the gateway also finishes it when it next starts).";
 
 /** What an unfinished removal's answer says: to send it again, unless an entry of another case or spelling blocks it (agentFolder). */
 function removalUnfinishedText(dataDir: string, agentId: string): string {

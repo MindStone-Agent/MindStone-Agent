@@ -303,6 +303,13 @@ console.log("UR1 ok");
   const names = readdirSync(join(CD, "agents")).filter((name) => name.toLowerCase().startsWith("ua-"));
   if (thrown !== "a later step failed" || names.includes("ua-halfmade1") || (planted && (!names.includes("UA-HALFMADE1") || !existsSync(join(CD, "agents", "UA-HALFMADE1", "keep.txt"))))) F("UR2", `a create that failed after its mkdir left its folder, or took another (${thrown}; left: ${names.join(",")}; another case planted: ${planted})`);
   if (core.readUserAgentIndex(CD).agents.length !== 0) F("UR2", "a create that failed after its mkdir was listed");
+  // The cleanup also checks that the folder is the one its own mkdir made (same inode and device). That check can only
+  // matter in a race (the folder replaced between the mkdir and the cleanup), so no mutant is run for it.
+}
+{
+  // A name this disk can't store (longer than a folder name may be) is "missing": it can't be stored under another spelling either.
+  const long = core.agentFolder(join(D, "agents"), "ua-" + "a".repeat(300));
+  if (JSON.stringify(long) !== JSON.stringify({ ok: false, reason: "missing" })) F("UR2", `a name too long for this disk was not "missing": ${JSON.stringify(long)}`);
 }
 console.log("UR2 ok");
 
