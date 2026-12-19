@@ -93,16 +93,18 @@ _msa_env_local_close_saved() {
 # Disowns each job env.local started in the background (not the caller's own): the job keeps running, but bash no
 # longer reports how it ended, a report that quotes the job's command line. The PIDs are read one per line, so an IFS
 # the file set can't merge them.
+# Its names carry the env.sh prefix, and it assigns no IFS, so a name the file made readonly can't stop it. It runs
+# inside a hidden redirect straight after the source: bash 3.2 can print a held job report at the next command.
 _msa_env_local_disown_new() {
-  local job pids
-  pids="$(jobs -p 2>/dev/null)" || pids=""
-  while IFS= read -r job; do
-    [[ -n "${job}" ]] || continue
+  local _msa_env_local_j _msa_env_local_pids
+  _msa_env_local_pids="$(jobs -p 2>/dev/null)" || _msa_env_local_pids=""
+  while read -r _msa_env_local_j; do
+    [[ -n "${_msa_env_local_j}" ]] || continue
     case "${_msa_env_local_caller_jobs}" in
-      *" ${job} "*) ;;
-      *) disown "${job}" 2>/dev/null || true ;;
+      *" ${_msa_env_local_j} "*) ;;
+      *) disown "${_msa_env_local_j}" 2>/dev/null || true ;;
     esac
-  done <<<"${pids}"
+  done <<<"${_msa_env_local_pids}"
 }
 # Puts stdout and stderr back from their saved copies, for the caller's own EXIT trap when bash stops on the file.
 _msa_env_local_restore_streams() {
@@ -130,25 +132,24 @@ _msa_env_local_verdict() {
 # takes gets a fixed line instead of bash's message, which would quote the argument. The caller's own EXIT trap still
 # runs, after that line, as the start ends.
 _msa_env_local_stopped() {
-  local status="$1" caller_command=""
+  local _msa_env_local_st="$1" _msa_env_local_cmd=""
   # The shell is ending: nothing here may end it early.
   set +e
   trap - EXIT
-  _msa_env_local_disown_new
   # The caller's own EXIT trap would not run now (bash runs the EXIT trap once), so its command is run here, last.
   # `trap -p` gives it as `trap -- 'COMMAND' EXIT`; a stand-in `trap` takes the command from that.
   if [[ -n "${_msa_env_local_caller_trap}" ]]; then
-    trap() { caller_command="${@: -2:1}"; }
+    trap() { _msa_env_local_cmd="${@: -2:1}"; }
     eval "${_msa_env_local_caller_trap}"
     unset -f trap
   fi
   if [[ "${_msa_env_local_exit_status}" =~ ^[-+]?[0-9]{1,9}$ ]]; then
     _msa_env_local_restore_streams
     _msa_env_local_close_saved
-    _msa_env_local_run_caller_trap "${caller_command}" "${_msa_env_local_exit_status}"
+    _msa_env_local_run_caller_trap "${_msa_env_local_cmd}" "${_msa_env_local_exit_status}"
     builtin exit "${_msa_env_local_exit_status}"
   fi
-  if ! [[ "${status}" =~ ^[0-9]+$ ]] || [[ "${status}" -eq 0 ]]; then status=1; fi
+  if ! [[ "${_msa_env_local_st}" =~ ^[0-9]+$ ]] || [[ "${_msa_env_local_st}" -eq 0 ]]; then _msa_env_local_st=1; fi
   if [[ "${_msa_env_local_exit_status}" == "bad" ]]; then
     _msa_env_local_say_saved "env.local ran exit with something other than a number. Bash's message is hidden because it would quote it."
   else
@@ -163,8 +164,8 @@ _msa_env_local_stopped() {
   fi
   _msa_env_local_restore_streams
   _msa_env_local_close_saved
-  _msa_env_local_run_caller_trap "${caller_command}" "${status}"
-  builtin exit "${status}"
+  _msa_env_local_run_caller_trap "${_msa_env_local_cmd}" "${_msa_env_local_st}"
+  builtin exit "${_msa_env_local_st}"
 }
 # The caller's EXIT trap command, with $? set to the status the start ends with, as bash would give it.
 _msa_env_local_run_caller_trap() {
@@ -221,23 +222,22 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   done
   _msa_env_local_exit_status=""
   exit() {
-    local status=$?
-    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status="${status}"; builtin exit "${status}"; fi
+    local _msa_env_local_rc=$?
+    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status="${_msa_env_local_rc}"; builtin exit "${_msa_env_local_rc}"; fi
     if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then _msa_env_local_exit_status="$1"; builtin exit "$1"; fi
     _msa_env_local_exit_status="bad"
     builtin exit 1
   }
   # The trap's first step hides its own trace, so an env.local `set -x` can't trace the trap either.
-  trap '{ _msa_env_local_status=$?; set +xv; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT
+  trap '{ _msa_env_local_status=$?; set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT
   # shellcheck disable=SC1091
   source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
-  { set +xv; } >/dev/null 2>&1
+  { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1
   trap - EXIT
   [[ -z "${_msa_env_local_caller_trap}" ]] || eval "${_msa_env_local_caller_trap}"
   unset -f exit
   [[ -z "${_msa_env_local_caller_exit}" ]] || eval "${_msa_env_local_caller_exit}"
   _msa_env_local_close_saved
-  _msa_env_local_disown_new
   _msa_env_local_restore_flags="${_msa_env_local_caller_flags}"
   unset -v _msa_env_local_exit_status _msa_env_local_verdict_now _msa_env_local_status _msa_env_local_caller_trap \
     _msa_env_local_caller_flags _msa_env_local_caller_exit _msa_env_local_caller_jobs _msa_env_local_fd \

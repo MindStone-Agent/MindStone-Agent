@@ -129,6 +129,14 @@ fixture bgjob2 '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-a --token=sk-N686-
 # The same with an IFS that would merge a list of PIDs into one word.
 fixture ifsjobs 'IFS=:\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-a --token=sk-N686-ifs-a &\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel-b --token=sk-N686-ifs-b &\nexport FAKEKEY_N686=sk-N686-ifsjobs\n'
 : >"${FIX}/ifsjobs/wait-after"
+# A job that dies while the rest of the file runs builtins only: bash 3.2 holds its report and prints it at the next
+# command after the source, unless the job is disowned straight away inside the hidden redirect.
+fixture bgearly 'export FAKEKEY_N686=sk-N686-bgearly\nsh -c "sleep 0.05; kill -TERM \\$\\$" N686JOB &\ni=0; while [ $i -lt 200000 ]; do i=$((i+1)); done\n'
+# Names env.sh uses for its own work, made readonly by the file, and a readonly IFS: the file must still load, and an
+# exit must keep its status.
+fixture rojobs 'readonly job=x pids=x status=x caller_command=x rc=x\nexport FAKEKEY_N686=sk-N686-rojobs\n'
+fixture roifs 'readonly IFS\nexport FAKEKEY_N686=sk-N686-roifs\n'
+fixture roexit4 'readonly job=x pids=x status=x caller_command=x rc=x\nexport FAKEKEY_N686=sk-N686-roexit4\nexit 4\n'
 # For S8: a job like those, then a line bash stops on; and a deliberate exit 5.
 fixture bgfail '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel --token=sk-N686-bgfail &\nsleep 0.05\nexport A_N686="$UNSET_N686_BG"\n'
 fixture exit5 'export FAKEKEY_N686=sk-N686-exit5\nexit 5\n'
@@ -152,7 +160,7 @@ M_BADEXIT="scripts/env.sh: env.local ran exit with something other than a number
 # then. Newer bash hands it 2, bash's own status.
 BASH_MAJOR="$("${BASH_BIN}" -c 'echo "${BASH_VERSINFO[0]}"')"
 if [[ "${BASH_MAJOR}" == "3" ]]; then EOF_RC=1; else EOF_RC=2; fi
-TRAP_LINE='{ _msa_env_local_status=$?; set +xv; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"'
+TRAP_LINE='{ _msa_env_local_status=$?; set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"'
 M_UNREADABLE="scripts/env.sh: env.local can't be read by this user; check its owner and mode. Nothing from env.local was loaded."
 
 # The expected message and status with the checker, then without it (no node).
@@ -181,6 +189,7 @@ expect() {
     exitbare5:*) printf '\n5\nstop' ;;
     exitneg:*) printf '\n255\nstop' ;;
     exitplus:*) printf '\n3\nstop' ;;
+    roexit4:*) printf '\n4\nstop' ;;
     exithuge:*) printf '%s\n1\nstop' "${M_BADEXIT}" ;;
     exectrue:*|execprint:*) printf '\n0\nstop' ;;
     execfalse:*) printf '\n1\nstop' ;;
@@ -208,7 +217,8 @@ expect_cont() {
     exportp) key="sk-N686-exportp" ;; envcmd) key="sk-N686-env" ;; echo) key="sk-N686-echo" ;;
     setx) key="sk-N686-setx" ;; setv) key="sk-N686-setv" ;; good) key="sk-N686-good" ;;
     extglob) key="sk-N686-extglob" ;; setefi) key="sk-N686-setefi" ;; retfi) key="sk-N686-retfi" ;;
-    bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;;
+    bgearly) key="sk-N686-bgearly" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
@@ -218,7 +228,7 @@ expect_cont() {
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly rojobs roifs roexit4 setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
