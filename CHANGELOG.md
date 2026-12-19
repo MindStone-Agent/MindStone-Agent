@@ -75,7 +75,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
       - 5 admin writes that each follow an idle spell of more than 1.1 s: the longest `/health` time in each write's window, from its start to 1 s after its answer, must have a median under 100 ms past the median before the first write;
       - when the lock can't be had, `/health` held for no longer than the 5 s wait plus 1 s.
 
-    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (65 mutants), and each must fail its own named check.
+    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (70 mutants), and each must fail its own named check.
 
 ### Fixed
 - **`npm run smoke:provider-quota` no longer fails at random on a run id.** It doesn't change the product. The provider-quota smoke matches the provider and model names as whole words, so a run id that happens to contain them no longer fails it. A matcher self-test on made-up answers runs before the live checks, `npm run smoke:provider-quota-mutation` shows it kill a mutant that drops the word boundaries, and a failure now prints the matched text with its surroundings.
