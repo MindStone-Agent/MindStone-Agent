@@ -313,8 +313,8 @@ out8=""; rc8=0
 out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unbound" "${BASH_BIN}" -c "${caller}" 2>&1)" || rc8=$?
 # The caller's own background job may still print after the shell exits (it never reaches its wait), as it always
 # did: the order checked is the message, then the caller's trap.
-m8="$(grep -n -x -F "$(m_stopped)" <<<"${out8}" | head -1 | cut -d: -f1)"
-t8="$(grep -n -x 'CALLER-TRAP-RAN' <<<"${out8}" | head -1 | cut -d: -f1)"
+m8="$(grep -n -x -F "$(m_stopped)" <<<"${out8}" | head -1 | cut -d: -f1 || true)"
+t8="$(grep -n -x 'CALLER-TRAP-RAN' <<<"${out8}" | head -1 | cut -d: -f1 || true)"
 if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" && -n "${m8}" && -n "${t8}" && "${t8}" -gt "${m8}" ]]; then pass S8 "a file bash stops on: the message, then the caller's own trap runs, and no text from the file"; else fail S8 "a file bash stops on: the caller's trap didn't run after the message, or text from the file showed"; fi
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
