@@ -95,11 +95,16 @@ fixture good 'export FAKEKEY_N686=sk-N686-good\n'
 fixture heredoc 'export FAKEPEM_N686="$(cat <<EOF\n-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----\nEOF\n)"\n'
 fixture seta 'set -a\nFAKEA_N686=sk-N686-seta\nset +a\n'
 fixture multiline 'export FAKEML_N686="sk-N686-line1\nsk-N686-line2"\n'
+# set -x, then a line bash stops on: the trap must not be traced either.
+fixture setxfail 'set -x\nexport FAKEKEY_N686=sk-N686-setxfail\nnot_a_command_N686 sk-N686-arg\n'
+# Two lines bash stops on: the first is named.
+fixture twostops 'export A_N686=1\nexport\xc2\xa0B_N686=sk-N686-two\nexport C_N686="sk-N686-open\n'
 # A file this user can't read (mode 000). As root every file is readable, so the case is left out then.
 fixture unreadable 'export FAKEKEY_N686=sk-N686-unreadable\n'
 chmod 000 "${FIX}/unreadable/env.local"
 
 M_SPACES1="scripts/env.sh: env.local line 1 has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."
+M_SPACES2="scripts/env.sh: env.local line 2 has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."
 M_UNCLOSED1="scripts/env.sh: env.local line 1 opens a quote that is never closed. Nothing from env.local was loaded."
 M_UNCLOSED2="scripts/env.sh: env.local line 2 opens a quote that is never closed. Nothing from env.local was loaded."
 m_stopped_unchecked() { printf 'scripts/env.sh: bash stopped loading env.local at line %s or later (exit %s). Its message is hidden because it can print values. mindstone doctor doesn'"'"'t read the shell syntax from that line on; check those lines by hand (an unset variable is a common cause).' "$1" "$2"; }
@@ -128,6 +133,10 @@ expect() {
     falsecmd:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 2 1)" ;;
     falsecmd:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker 1)" ;;
     unreadable:*) printf '%s\n1\nstop' "${M_UNREADABLE}" ;;
+    setxfail:checker) printf '%s\n127\nstop' "$(m_stopped_unchecked 1 127)" ;;
+    setxfail:nochecker) printf '%s\n127\nstop' "$(m_stopped_nochecker 127)" ;;
+    twostops:checker) printf '%s\n1\nstop' "${M_SPACES2}" ;;
+    twostops:nochecker) printf '%s\n2\nstop' "${M_PARSE}" ;;
     exit0:*) printf '\n0\nstop' ;;
     exit3:*) printf '\n3\nstop' ;;
     exitbare:*) printf '\n1\nstop' ;;
@@ -164,7 +173,7 @@ expect_cont() {
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.

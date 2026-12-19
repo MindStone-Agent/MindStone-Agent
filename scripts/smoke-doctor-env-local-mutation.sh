@@ -12,9 +12,9 @@
 # five characters of each value, M3 the file lower-cased), each killed by the template check T1; two that put the file's
 # text, lower-cased, outside every check (M4 on the CLI's Summary line, M5 in the report's summary, which the route
 # spreads into its body), each needing both the whole-output check W and the fragment net F to fail ("W+F"); one that
-# changes another check when env.local is there, killed by T2; two that change what bash prints through scripts/env.sh
-# on a file it can't source (an ERR trap that prints each failing command, value included, killed by W and E10, which
-# now run on bash's line too; bash's own line printed twice, killed by B, the pinned-line check); five that break the
+# changes another check when env.local is there, killed by T2; two that change what scripts/env.sh prints when it
+# refuses a file (#686): one that prints the file with its refusal, killed by W and E10, which run on that line too;
+# one that prints the refusal twice, killed by B, the pinned-line check; five that break the
 # loaders themselves (bin/mindstone.js and
 # scripts/env.sh) and two that make the doctor's lists drift from scripts/env.sh or the docs (DOC1, DOC2), so the
 # checks of the rules docs/operations/ISOLATION.md states are shown able to fail too. One
@@ -91,8 +91,8 @@ a comment after a bare export ending in a CR stops the reading ("." in its comme
 the CRLF warning isn't shown|E18|packages/mindstone-core/src/doctor/doctor.ts|      if (envLocal.crLines > 0) {|      if (envLocal.crLines > 99) {
 a declare, typeset or local stop gets the generic reason|E16|packages/mindstone-core/src/doctor/env-local.ts|      if (LOADER_SKIPS.test(rest)) uncheckedReason = "declare";|      void LOADER_SKIPS;
 a local stop gets the generic reason|E16|packages/mindstone-core/src/doctor/env-local.ts|(?:declare{PIPE}typeset{PIPE}local)|(?:declare{PIPE}typeset)
-scripts/env.sh prints each failing command of env.local (an ERR trap, the round-4 reviewer's mutant)|W+E10|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"|  trap 'echo "${BASH_SOURCE[0]}: line ${LINENO}: failed: ${BASH_COMMAND}" >&2' ERR\n  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"
-scripts/env.sh prints bash's command-not-found line twice|B|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"|  ( source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ) 2>&1 {PIPE} grep -F "command not found" >&2 {PIPE}{PIPE} true\n  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"
+scripts/env.sh prints env.local when it refuses a line (a leak on the refusal path, #686)|W+E10|scripts/env.sh|      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|      cat "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >&2\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
+scripts/env.sh prints its refusal of a line twice|B|scripts/env.sh|      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|      _msa_env_local_say "env.local line 1 has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
 M4: the file's text lower-cased on the CLI's Summary line|W+F|packages/mindstone-cli/src/index.ts|`Summary: ${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail, ${report.summary.info} info`,|`Summary: ${report.summary.pass} pass, ${report.summary.warn} warn, ${report.summary.fail} fail, ${report.summary.info} info` + (() => { try { return " " + readFileSync(join(runtimePathsFromEnv().runtimeDir, "env.local"), "utf-8").toLowerCase().slice(0, 400); } catch { return ""; } })(),
 M5: the file's text lower-cased in the report's summary.note (the route spreads the report)|W+F|packages/mindstone-core/src/doctor/doctor.ts|  const summary = summarize(checks);\n  return { ok: summary.fail === 0, checks, summary };|  const summary = summarize(checks);\n  const m5 = envLocalExportStatus(paths.runtimeDir);\n  return { ok: summary.fail === 0, checks, summary: { ...summary, ...(m5.state === "read" ? { note: readFileSync(m5.path, "utf-8").toLowerCase() } : {}) } };
 M1: the PEM header from the file in the detail (not a whole sentinel token)|T1|packages/mindstone-core/src/doctor/env-local.ts|    return { state: "read", path, ...scanEnvLocal(readFileSync(fd, "utf-8")) };|    return ((text: string) => ({ state: "read" as const, path: path + (text.match(/-----BEGIN [^-]*-----/)?.[0] ?? ""), ...scanEnvLocal(text) }))(readFileSync(fd, "utf-8"));
@@ -134,7 +134,7 @@ text from env.local in a field only GET /admin/doctor adds|E10|packages/mindston
 the bare CLI lets env.local override the environment (a loader, not the doctor)|D3|packages/mindstone-cli/bin/mindstone.js|    if (process.env[key] !== undefined) continue;\n|
 the bare CLI doesn't give MINDSTONE_AGENT_GATEWAY_HOST a default first (a loader)|D4|packages/mindstone-cli/bin/mindstone.js|  setDefault("MINDSTONE_AGENT_GATEWAY_HOST", "127.0.0.1");\n|
 the bare CLI keeps the terminal's hosted provider keys (a loader)|D5|packages/mindstone-cli/bin/mindstone.js|      delete process.env[name];|      void name;
-scripts/env.sh exports every assignment (a loader, not the doctor)|D1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"|  set -a; source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local"; set +a
+scripts/env.sh exports every assignment (a loader, not the doctor)|D1|scripts/env.sh|  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null|  set -a; source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null; set +a
 scripts/env.sh keeps the terminal's OPENAI_API_KEY (a loader)|D1c|scripts/env.sh|  unset OPENAI_API_KEY {PIPE}{PIPE} true\n|
 the docs leave out a hosted key scripts/env.sh unsets|DOC1|docs/operations/ISOLATION.md|`GROQ_API_KEY`, |
 EOT
