@@ -58,7 +58,7 @@ chmod +x "${STUB_BIN}/node"
 # A PATH with no node at all, for the case where the checker can't run.
 NONODE_BIN="${TEMP}/nonode-bin"
 mkdir -p "${NONODE_BIN}"
-for tool in bash sh cat cut dirname mkdir tr grep sed printf env rm ls uname shasum sha256sum perl true false sleep kill; do
+for tool in bash sh cat cut dirname mkdir tr grep sed printf env rm ls uname shasum sha256sum perl true false sleep kill mktemp; do
   found="$(type -P "${tool}" 2>/dev/null || true)"
   if [[ -n "${found}" && "${found}" == /* ]]; then ln -sf "${found}" "${NONODE_BIN}/${tool}"; fi
 done
@@ -148,8 +148,7 @@ fixture jobs3 '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" t-a --token=sk-N686-j3a &\
 fixture lock9 'exec 9>"${MINDSTONE_AGENT_RUNTIME_DIR}/lock"\nexport FAKEKEY_N686=sk-N686-lock9\n'
 fixture close9 'exec 9>&-\nexport FAKEKEY_N686=sk-N686-close9\n'
 fixture close8 'exec 8>&-\nexport FAKEKEY_N686=sk-N686-close8\n'
-# A file that closes the saved copy of stderr (fd 59): it can't be put back, so stderr stays hidden and the start goes on
-# (documented).
+# A file that closes fd 59 (env.sh's saved copy of stderr in an earlier design): the start's streams are untouched.
 fixture close59 'exec 59>&-\nexport FAKEKEY_N686=sk-N686-close59\n'
 
 # Names env.sh uses for its own work, made readonly by the file, and a readonly IFS: the file must still load, and an
@@ -164,6 +163,8 @@ fixture exit5 'export FAKEKEY_N686=sk-N686-exit5\nexit 5\n'
 fixture setvfail 'set -v\nexport FAKEKEY_N686=sk-N686-setvfail\nnot_a_command_N686 sk-N686-arg\n'
 # bash 4.1 and later send the trace to the fd named here (stdout); on bash 3.2 it is only a variable.
 fixture xtracefd1 'BASH_XTRACEFD=1\nset -x\nexport FAKEKEY_N686=sk-N686-xtracefd1\n'
+# A file that sets its own EXIT trap that prints: it runs when the child ends, with the child's streams on /dev/null.
+fixture filetrap 'trap "echo sk-N686-trap-out; echo sk-N686-trap-err >&2" EXIT\nexport FAKEKEY_N686=sk-N686-filetrap\n'
 # A file this user can't read (mode 000). As root every file is readable, so the case is left out then.
 fixture unreadable 'export FAKEKEY_N686=sk-N686-unreadable\n'
 chmod 000 "${FIX}/unreadable/env.local"
@@ -175,47 +176,46 @@ M_UNCLOSED2="scripts/env.sh: env.local line 2 opens a quote that is never closed
 m_stopped_unchecked() { printf 'scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set; the doctor doesn'"'"'t read the shell syntax from line %s on, so check those lines by hand too.' "$1"; }
 m_stopped() { printf '%s' "scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set."; }
 m_stopped_nochecker() { printf '%s' "scripts/env.sh: bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set."; }
-M_BADEXIT="scripts/env.sh: env.local ran exit with something other than a number. Bash's message is hidden because it would quote it."
 # bash 3.2 hands the EXIT trap a status of 0 for a file that ends inside a quote or a block; scripts/env.sh exits 1
 # then. Newer bash hands it 2, bash's own status.
 BASH_MAJOR="$("${BASH_BIN}" -c 'echo "${BASH_VERSINFO[0]}"')"
-if [[ "${BASH_MAJOR}" == "3" ]]; then EOF_RC=1; else EOF_RC=2; fi
+EOF_RC=2
+# bash's own status for `exit` with a word or a number it can't take.
+if [[ "${BASH_MAJOR}" == "3" ]]; then BADEXIT_RC=255; else BADEXIT_RC=2; fi
+M_EARLY="scripts/env.sh: env.local ended its own load early (an exit or exec in the file, or the load was cut short). Nothing from env.local was loaded."
 TRAP_LINE='{ _msa_env_local_status=$?; set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"'
 M_UNREADABLE="scripts/env.sh: env.local can't be read by this user; check its owner and mode. Nothing from env.local was loaded."
 
 # The expected message and status with the checker, then without it (no node).
+# The stop line for a file the checker reads up to line N, or (no checker) the one without a line number.
+stopmsg() { if [[ "$1" == "checker" ]]; then m_stopped_unchecked "$2"; else m_stopped_nochecker; fi; }
 expect() {
-  case "$1:$2" in
+  local m="$2"
+  case "$1:$m" in
     nbsp:checker|bom:checker) printf '%s\n127\nstop' "${M_SPACES1}" ;;
     nbsp:nochecker|bom:nochecker) printf '%s\n127\nstop' "$(m_stopped_nochecker)" ;;
-    space:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 1)" ;;
+    space:*) printf '%s\n1\nstop' "$(stopmsg "$m" 1)" ;;
     unbound:checker|unboundlate:checker) printf '%s\n1\nstop' "$(m_stopped)" ;;
-    unboundbefore:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 3)" ;;
-    eofif:checker) printf '%s\n%s\nstop' "$(m_stopped_unchecked 1)" "${EOF_RC}" ;;
-    eofif:nochecker|unclosed:nochecker|unclosedlate:nochecker) printf '%s\n%s\nstop' "$(m_stopped_nochecker)" "${EOF_RC}" ;;
+    unbound:nochecker|unboundlate:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker)" ;;
+    unboundbefore:*) printf '%s\n1\nstop' "$(stopmsg "$m" 3)" ;;
+    eofif:*) printf '%s\n2\nstop' "$(stopmsg "$m" 1)" ;;
     unclosed:checker) printf '%s\n2\nstop' "${M_UNCLOSED1}" ;;
     unclosedlate:checker) printf '%s\n2\nstop' "${M_UNCLOSED2}" ;;
-    badcmd:checker) printf '%s\n127\nstop' "$(m_stopped_unchecked 2)" ;;
-    falsecmd:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 2)" ;;
-    setxfail:checker|setvfail:checker) printf '%s\n127\nstop' "$(m_stopped_unchecked 1)" ;;
+    unclosed:nochecker|unclosedlate:nochecker) printf '%s\n2\nstop' "$(m_stopped_nochecker)" ;;
+    badcmd:*) printf '%s\n127\nstop' "$(stopmsg "$m" 2)" ;;
+    falsecmd:*) printf '%s\n1\nstop' "$(stopmsg "$m" 2)" ;;
+    setxfail:*|setvfail:*) printf '%s\n127\nstop' "$(stopmsg "$m" 1)" ;;
     twostops:checker) printf '%s\n127\nstop' "${M_SPACES2}" ;;
-    twostops:nochecker|badcmd:nochecker|setxfail:nochecker|setvfail:nochecker) printf '%s\n127\nstop' "$(m_stopped_nochecker)" ;;
-    space:nochecker|unbound:nochecker|unboundlate:nochecker|unboundbefore:nochecker|falsecmd:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker)" ;;
-    exitword:*|exitkey:*) printf '%s\n1\nstop' "${M_BADEXIT}" ;;
+    twostops:nochecker) printf '%s\n127\nstop' "$(m_stopped_nochecker)" ;;
     unreadable:*) printf '%s\n1\nstop' "${M_UNREADABLE}" ;;
-    exit0:*) printf '\n0\nstop' ;;
-    exit3:*) printf '\n3\nstop' ;;
-    exitbare:*) printf '\n1\nstop' ;;
-    exitbare5:*) printf '\n5\nstop' ;;
-    exitneg:*) printf '\n255\nstop' ;;
-    exitplus:*) printf '\n3\nstop' ;;
-    roexit4:*) printf '\n4\nstop' ;;
-    bgstop:*) printf '\n3\nstop' ;;
-    bgstopfalse:checker) printf '%s\n1\nstop' "$(m_stopped_unchecked 2)" ;;
-    bgstopfalse:nochecker) printf '%s\n1\nstop' "$(m_stopped_nochecker)" ;;
-    exithuge:*) printf '%s\n1\nstop' "${M_BADEXIT}" ;;
-    exectrue:*|execprint:*) printf '\n0\nstop' ;;
-    execfalse:*) printf '\n1\nstop' ;;
+    # An exit in the file, with any status, and an exec, now stop the start with a fixed line.
+    exit0:*|exectrue:*|execprint:*) printf '%s\n1\nstop' "${M_EARLY}" ;;
+    exit3:*|bgstop:*|exitplus:*) printf '%s\n3\nstop' "$(stopmsg "$m" 2)" ;;
+    exitbare:*|execfalse:*|bgstopfalse:*) printf '%s\n1\nstop' "$(stopmsg "$m" 2)" ;;
+    exitbare5:*) printf '%s\n5\nstop' "$(stopmsg "$m" 2)" ;;
+    exitneg:*) printf '%s\n255\nstop' "$(stopmsg "$m" 2)" ;;
+    exitword:*|exitkey:*|exithuge:*) printf '%s\n%s\nstop' "$(stopmsg "$m" 2)" "${BADEXIT_RC}" ;;
+    roexit4:*) printf '%s\n4\nstop' "$(stopmsg "$m" 1)" ;;
     *) printf '\n0\ncont' ;;
   esac
 }
@@ -243,19 +243,18 @@ expect_cont() {
     extglob) key="sk-N686-extglob" ;; setefi) key="sk-N686-setefi" ;; retfi) key="sk-N686-retfi" ;;
     bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;;
     bgearly) key="sk-N686-bgearly" ;; ifsdigit) key="sk-N686-ifsdigit" ;; jobs3) key="sk-N686-jobs3" ;;
-    lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; filetrap) key="sk-N686-filetrap" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
     *) key="" ;;
   esac
   local fds="closed"
-  [[ "$1" != "lock9" ]] || fds="9,"
   printf 'CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=builtin xtrace=off verbose=off' \
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)" "${fds}"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 rojobs roifs roexit4 setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap rojobs roifs roexit4 setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -280,7 +279,6 @@ check() {
     if [[ "${where}" == sourced* ]]; then
       if [[ "$(grep '^CONT ' <<<"${out}" || true)" == "$(expect_cont "${case}")" ]]; then pass "${id}" "${case} ${where}: the file loaded (values match by hash) and env.sh left no fd, exit function or trace on"; else fail "${id}" "${case} ${where}: what loaded, or what env.sh left behind, isn't as expected"; fi
       local want_err=1
-      [[ "${case}" != "close59" ]] || want_err=0
       if [[ "$(grep -c '^CONT-STDERR$' <<<"${out}" || true)" == "${want_err}" ]]; then pass "${id}" "${case} ${where}: stderr after the load is $([[ ${want_err} == 1 ]] && echo "the start's own" || echo "hidden, as documented for a closed saved copy")"; else fail "${id}" "${case} ${where}: stderr after the load isn't what it should be"; fi
     else
       if grep -q '^STUB-NODE-RAN$' <<<"${out}"; then pass "${id}" "${case} ${where}: the start went on"; else fail "${id}" "${case} ${where}: the start didn't go on"; fi
@@ -363,10 +361,10 @@ m8="$(grep -n -x -F "$(m_stopped)" <<<"${out8}" | head -1 | cut -d: -f1 || true)
 t8="$(grep -n -x 'CALLER-TRAP-RAN rc=1' <<<"${out8}" | head -1 | cut -d: -f1 || true)"
 if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" && -n "${m8}" && -n "${t8}" && "${t8}" -gt "${m8}" ]]; then pass S8 "a file bash stops on: the message, then the caller's own trap runs, and no text from the file"; else fail S8 "a file bash stops on: the caller's trap didn't run after the message, or text from the file showed"; fi
 
-# The caller's trap gets the status the start ends with as $?: a deliberate exit 5 says nothing and ends with 5.
+# The caller's trap gets the status the start ends with as $?: a deliberate exit 5 gets the stop line and ends with 5.
 out8=""; rc8=0
 out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/exit5" "${BASH_BIN}" -c 'trap "echo CALLER-TRAP-RAN rc=\$?" EXIT; source scripts/env.sh; echo NOT-REACHED' 2>&1)" || rc8=$?
-if [[ "${rc8}" == "5" && "${out8}" == "CALLER-TRAP-RAN rc=5" ]]; then pass S8 "exit 5 in the file: nothing said, the caller's trap sees 5, the start ends with 5"; else fail S8 "exit 5 in the file: exit ${rc8}, or the caller's trap didn't see 5"; fi
+if [[ "${rc8}" == "5" && "${out8}" == "$(m_stopped_unchecked 2)"$'\n'"CALLER-TRAP-RAN rc=5" ]]; then pass S8 "exit 5 in the file: the stop line, then the caller's trap sees 5, and the start ends with 5"; else fail S8 "exit 5 in the file: exit ${rc8}, or not the stop line then the caller's trap with 5"; fi
 # A job the file started, then a stop, with a caller trap that runs a command in the foreground: bash must not report
 # the job (the report quotes its command line).
 out8=""; rc8=0
@@ -378,6 +376,87 @@ if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" ]] && gre
 out10=""; rc10=0
 out10="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/bgstopfalse" "${BASH_BIN}" -c 'exec 3>/dev/null 4>/dev/null 5>/dev/null 6>/dev/null 7>/dev/null 8>/dev/null 9>/dev/null; source scripts/env.sh' 2>&1)" || rc10=$?
 if [[ "${rc10}" == "1" && "${out10}" == "$(m_stopped_unchecked 2)" ]]; then pass S10 "caller holds fds 3 to 9: a job, then a stop: only the stop line"; else fail S10 "caller holds fds 3 to 9: exit ${rc10}, or text other than the stop line"; fi
+
+# S11: values arrive byte for byte (compared by sha256 only): a here-doc PEM, newlines, tabs, quotes and $, an empty
+# value, a value ending in spaces, and non-ASCII text. `unset` in the file removes a name env.sh exported, `export -n`
+# un-exports one, a non-exported MINDSTONE_ name reaches the sourcing shell, and SHLVL, _, PWD and BASH* never cross.
+mkdir -p "${FIX}/roundtrip"
+cat >"${FIX}/roundtrip/env.local" <<'RT'
+export RT_PEM_N686="$(cat <<EOF
+-----BEGIN FAKE N686-----
+sk-N686-pem-A
+sk-N686-pem-B
+-----END FAKE N686-----
+EOF
+)"
+export RT_MIX_N686=$'line1 sk-N686\nline2\ttab "dq" \'sq\' $notvar `bt` \\ end'
+export RT_EMPTY_N686=""
+export RT_SPACES_N686="sk-N686 trailing  "
+export RT_UTF_N686="sk-N686-é漢字🙂"
+unset MINDSTONE_AGENT_GATEWAY_HOST
+export -n MINDSTONE_AGENT_GATEWAY_PORT
+MINDSTONE_AGENT_CONFIG=/nonexistent/sk-N686-config.json
+cd /
+export BASH_ENV=/nonexistent/sk-N686-bashenv
+export SHLVL=99
+RT
+rt_expect() {
+  local pem mix
+  pem=$'-----BEGIN FAKE N686-----\nsk-N686-pem-A\nsk-N686-pem-B\n-----END FAKE N686-----'
+  mix=$'line1 sk-N686\nline2\ttab "dq" \'sq\' $notvar `bt` \\ end'
+  printf '%s %s %s %s %s %s' "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${mix}" | sha)" "$(printf '' | sha)" \
+    "$(printf '%s' "sk-N686 trailing  " | sha)" "$(printf '%s' "sk-N686-é漢字🙂" | sha)" "$(printf '%s' "/nonexistent/sk-N686-config.json" | sha)"
+}
+rt_after='
+h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
+printf "RT %s %s %s %s %s %s\n" "$(h "${RT_PEM_N686-}")" "$(h "${RT_MIX_N686-}")" "$(h "${RT_EMPTY_N686-UNSET}")" "$(h "${RT_SPACES_N686-}")" "$(h "${RT_UTF_N686-}")" "$(h "${MINDSTONE_AGENT_CONFIG-}")"
+printf "RTSTATE host=%s port=%s portexported=%s cfgexported=%s pwd=%s shlvl=%s bashenv=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${MINDSTONE_AGENT_GATEWAY_PORT-unset}" "$(declare -p MINDSTONE_AGENT_GATEWAY_PORT 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$(declare -p MINDSTONE_AGENT_CONFIG 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$([[ "$PWD" == "$_pwd0" ]] && echo same || echo changed)" "$([[ "$SHLVL" == "$_shlvl0" ]] && echo same || echo changed)" "${BASH_ENV-unset}"
+'
+out11=""; rc11=0
+out11="$(cd "${ROOT}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/roundtrip" "${BASH_BIN}" -c '_pwd0="$PWD"; _shlvl0="$SHLVL"; source scripts/env.sh; '"${rt_after}" 2>&1)" || rc11=$?
+if [[ "${rc11}" == "0" && "$(grep '^RT ' <<<"${out11}" | cut -d' ' -f2-)" == "$(rt_expect)" ]]; then pass S11 "the values arrive byte for byte (PEM, newlines, tabs, quotes, \$, empty, trailing spaces, non-ASCII), by hash"; else fail S11 "a value didn't arrive byte for byte (exit ${rc11})"; fi
+if [[ "$(grep '^RTSTATE ' <<<"${out11}")" == "RTSTATE host=unset port=19789 portexported=no cfgexported=no pwd=same shlvl=same bashenv=unset" ]]; then pass S11 "unset and export -n carry over; a non-exported MINDSTONE_ name arrives unexported; PWD, SHLVL and BASH_ENV don't cross"; else fail S11 "unset, export -n or the names that must not cross aren't as expected"; fi
+if [[ "$(grep -c N686 <<<"${out11}" || true)" == "0" ]]; then pass S11 "no text from the file in the output"; else fail S11 "text from the file in the output"; fi
+if [[ -z "$(ls -A "${FIX}/roundtrip" | grep '^\.env\.local\.load\.' || true)" ]]; then pass S11 "the private load file is gone"; else fail S11 "the private load file was left in the runtime folder"; fi
+
+# S12: a background subshell in the file (a token refresher, say) doesn't hold up the start; and a caller running under
+# bash -x sees no value from the file in its trace.
+mkdir -p "${FIX}/bgsub"
+printf '( sleep 4; : ) &\nexport FAKEKEY_N686=sk-N686-bgsub\n' >"${FIX}/bgsub/env.local"
+t0="$(date +%s)"
+out12="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/bgsub" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || true
+t1="$(date +%s)"
+if [[ "${out12}" == "CONT K" && $((t1 - t0)) -lt 3 ]]; then pass S12 "a background subshell in the file doesn't hold up the start ($((t1 - t0)) s)"; else fail S12 "a background subshell held up the start, or the file didn't load ($((t1 - t0)) s)"; fi
+out12="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -x -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || true
+if [[ "$(grep -c N686 <<<"${out12}" || true)" == "0" ]] && grep -q '^CONT K$' <<<"${out12}"; then pass S12 "a caller under bash -x: no value from the file in its trace"; else fail S12 "a caller under bash -x: a value from the file showed in its trace"; fi
+# Every case above leaves nothing but env.local in its runtime folder.
+left="$(find "${FIX}" -name '.env.local.load.*' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "${left}" == "0" ]]; then pass S12 "no private load file left in any runtime folder"; else fail S12 "${left} private load file(s) left behind"; fi
+
+# S13: what the child hands back is checked before any of it is taken in. A copy of env.sh whose child writes a line
+# with a bad name, or no END, must stop with the fixed line (and a count), take nothing in, and print no line's content.
+for kind in badline noend; do
+  W="${TEMP}/s13-${kind}"
+  mkdir -p "${W}/scripts" "${W}/packages/mindstone-core/dist/doctor"
+  cp packages/mindstone-core/dist/doctor/env-local.js "${W}/packages/mindstone-core/dist/doctor/env-local.js"
+  python3 - "${W}/scripts/env.sh" "${kind}" <<'PY'
+import sys
+src = open("scripts/env.sh").read()
+path, kind = sys.argv[1], sys.argv[2]
+if kind == "badline":
+    old = 'printf "END\\n"'
+    new = 'printf "x bad-name sk-N686-bad\\nEND\\n"'
+else:
+    old = 'printf "END\\n"'
+    new = ':'
+assert src.count(old) == 1, (kind, src.count(old))
+open(path, "w").write(src.replace(old, new))
+PY
+  out13=""; rc13=0
+  out13="$(cd "${W}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc13=$?
+  if [[ "${kind}" == "badline" ]]; then want="scripts/env.sh: 1 line(s) of what env.local's load handed back couldn't be read. Nothing from env.local was loaded."; else want="${M_EARLY}"; fi
+  if [[ "${rc13}" == "1" && "${out13}" == "${want}" ]]; then pass S13 "${kind}: the fixed line, exit 1, nothing taken in, no line's content"; else fail S13 "${kind}: exit ${rc13}, or not exactly the fixed line"; fi
+done
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
 out9=""; rc9=0
@@ -421,7 +500,7 @@ FRAGS=(
 # Every line scripts/env.sh may print in the fuzz, exactly; anything else (bash's own errors from env.sh's lines start
 # "scripts/env.sh: " too, since the smoke sources it by that path) counts as other output.
 {
-  printf '%s\n' "$(m_stopped)" "$(m_stopped_nochecker)" "${M_BADEXIT}" "${M_UNREADABLE}"
+  printf '%s\n' "$(m_stopped)" "$(m_stopped_nochecker)" "${M_EARLY}" "${M_UNREADABLE}"
   for n in $(seq 1 10); do
     m_stopped_unchecked "${n}"; printf '\n'
     printf "scripts/env.sh: env.local line %s has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded.\n" "${n}"

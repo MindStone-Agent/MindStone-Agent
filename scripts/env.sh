@@ -70,54 +70,14 @@ fi
 
 # env.local holds keys, so nothing bash says while it reads the file may reach the terminal or a log (#686): bash's
 # error for a broken line quotes that line, value included, and a bare `declare`, `set` or `export -p` line prints
-# every variable. The file is checked first by the same reading `mindstone doctor` uses, which gives back fixed words
-# and a line number only, then sourced with stdout and stderr both sent to /dev/null. If bash stops, the EXIT trap
-# says so in one fixed line, never with bash's text. What this changes in the shell that sources env.sh (its EXIT
-# trap, set -x and -v, an `exit` function, its background jobs and open file descriptors) is put back afterwards.
+# every variable. So the file is checked first by the same reading `mindstone doctor` uses (fixed words and a line
+# number only), then sourced in a child bash whose every stream is /dev/null. The child writes the environment it ends
+# with to a private file in the runtime folder (where env.local and its keys already are), one name per line in
+# `printf %q` form; this shell reads that in and deletes the file. Nothing in this shell (its file descriptors, traps,
+# jobs, options or functions) is touched by env.local.
+# The line goes to stderr; if stderr is closed, it is dropped without a message about that.
 _msa_env_local_say() {
-  printf 'scripts/env.sh: %s\n' "$1" >&2
-}
-# During the source, stderr is /dev/null, so the trap writes to a copy of stderr made just before the source, on a
-# file descriptor the caller doesn't hold open, and closed straight after. With stderr closed there is no copy, and
-# nothing is said.
-_msa_env_local_say_saved() {
-  [[ -n "${_msa_env_local_fd}" ]] || return 0
-  printf 'scripts/env.sh: %s\n' "$1" >&"${_msa_env_local_fd}" 2>/dev/null || true
-}
-_msa_env_local_close_saved() {
-  [[ -z "${_msa_env_local_fd}" ]] || eval "exec ${_msa_env_local_fd}>&-"
-  [[ -z "${_msa_env_local_out_fd}" ]] || eval "exec ${_msa_env_local_out_fd}>&-"
-  _msa_env_local_fd=""
-  _msa_env_local_out_fd=""
-}
-# Disowns each job env.local started in the background (not the caller's own): the job keeps running, but bash no
-# longer reports how it ended, a report that quotes the job's command line. The PIDs are read one per line, so an IFS
-# the file set can't merge them.
-# Its names carry the env.sh prefix, and it assigns no IFS, so a name the file made readonly can't stop it. It runs
-# inside a hidden redirect straight after the source: bash 3.2 can print a held job report at the next command.
-_msa_env_local_disown_new() {
-  local _msa_env_local_j _msa_env_local_pids
-  _msa_env_local_pids="$(jobs -p 2>/dev/null)" || _msa_env_local_pids=""
-  # Split on newlines by hand: `read` would trim a PID by the file's IFS (IFS=5 turns 12345 into 1234).
-  while [[ -n "${_msa_env_local_pids}" ]]; do
-    _msa_env_local_j="${_msa_env_local_pids%%$'\n'*}"
-    if [[ "${_msa_env_local_pids}" == *$'\n'* ]]; then _msa_env_local_pids="${_msa_env_local_pids#*$'\n'}"; else _msa_env_local_pids=""; fi
-    [[ -n "${_msa_env_local_j}" ]] || continue
-    case "${_msa_env_local_caller_jobs}" in
-      *" ${_msa_env_local_j} "*) ;;
-      *) disown "${_msa_env_local_j}" 2>/dev/null || true ;;
-    esac
-  done
-}
-# Puts stdout and stderr back from their saved copies, after the source and before the caller's own EXIT trap. A copy
-# the file closed can't be used: that stream then stays hidden, and the start goes on.
-_msa_env_local_restore_streams() {
-  if [[ -n "${_msa_env_local_out_fd}" ]] && { true >&"${_msa_env_local_out_fd}"; } 2>/dev/null; then
-    eval "exec 1>&${_msa_env_local_out_fd}"
-  fi
-  if [[ -n "${_msa_env_local_fd}" ]] && { true >&"${_msa_env_local_fd}"; } 2>/dev/null; then
-    eval "exec 2>&${_msa_env_local_fd}"
-  fi
+  printf 'scripts/env.sh: %s\n' "$1" >&2 2>/dev/null || true
 }
 
 # The checker's verdict ("spaces N", "unclosed N", "unchecked N", "ok", ...), or nothing when it can't run (the
@@ -134,63 +94,35 @@ _msa_env_local_verdict() {
   fi
 }
 
-# Runs when bash stops while it sources env.local. An `exit N` in env.local ends the start as it always did, with its
-# own status and nothing printed. Bash 3.2 hands this trap a status of 0 for an unset variable, so the `exit` the file
-# meant is told apart by the function below rather than by the status. An `exit` whose argument isn't a number bash
-# takes gets a fixed line instead of bash's message, which would quote the argument. The caller's own EXIT trap still
-# runs, after that line, as the start ends.
-_msa_env_local_stopped() {
-  local _msa_env_local_st="$1" _msa_env_local_cmd=""
-  # The shell is ending: nothing here may end it early.
-  set +e
-  trap - EXIT
-  # The caller's own EXIT trap would not run now (bash runs the EXIT trap once), so its command is run here, last.
-  # `trap -p` gives it as `trap -- 'COMMAND' EXIT`; a stand-in `trap` takes the command from that.
-  if [[ -n "${_msa_env_local_caller_trap}" ]]; then
-    trap() { _msa_env_local_cmd="${@: -2:1}"; }
-    eval "${_msa_env_local_caller_trap}"
-    unset -f trap
-  fi
-  if [[ "${_msa_env_local_exit_status}" =~ ^[-+]?[0-9]{1,9}$ ]]; then
-    _msa_env_local_restore_streams
-    _msa_env_local_close_saved
-    _msa_env_local_run_caller_trap "${_msa_env_local_cmd}" "${_msa_env_local_exit_status}"
-    builtin exit "${_msa_env_local_exit_status}"
-  fi
-  if ! [[ "${_msa_env_local_st}" =~ ^[0-9]+$ ]] || [[ "${_msa_env_local_st}" -eq 0 ]]; then _msa_env_local_st=1; fi
-  if [[ "${_msa_env_local_exit_status}" == "bad" ]]; then
-    _msa_env_local_say_saved "env.local ran exit with something other than a number. Bash's message is hidden because it would quote it."
-  else
-    case "${_msa_env_local_verdict_now}" in
-      unchecked\ *)
-        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set; the doctor doesn't read the shell syntax from line ${_msa_env_local_verdict_now#unchecked } on, so check those lines by hand too." ;;
-      "")
-        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set." ;;
-      *)
-        _msa_env_local_say_saved "bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set." ;;
+# The child: source env.local as this script always did (set -euo pipefail), with no stream, then write the names it
+# ends with. `x` lines are exported names; `v` lines are shell variables named MINDSTONE_*, MSA_* or PI_* that aren't
+# exported (the scripts that source env.sh read such names). The last line is END, so a file that ran `exit 0`, or an
+# `exec` that succeeded, is told apart from a load that finished.
+_msa_env_local_child='
+set -euo pipefail
+source "$1" </dev/null >/dev/null 2>/dev/null
+{ set +xv; } >/dev/null 2>&1
+unset IFS 2>/dev/null || true
+{
+  _msa_x=" "
+  for _msa_n in $(compgen -e); do
+    [[ "${_msa_n}" == _msa_* ]] && continue
+    _msa_x="${_msa_x}${_msa_n} "
+    printf "x %s %q\n" "${_msa_n}" "${!_msa_n}"
+  done
+  for _msa_n in $(compgen -v); do
+    case "${_msa_n}" in
+      MINDSTONE_*|MSA_*|PI_*) [[ "${_msa_x}" == *" ${_msa_n} "* ]] || printf "v %s %q\n" "${_msa_n}" "${!_msa_n}" ;;
     esac
-  fi
-  _msa_env_local_restore_streams
-  _msa_env_local_close_saved
-  _msa_env_local_run_caller_trap "${_msa_env_local_cmd}" "${_msa_env_local_st}"
-  builtin exit "${_msa_env_local_st}"
-}
-# The caller's EXIT trap command, with $? set to the status the start ends with, as bash would give it.
-_msa_env_local_run_caller_trap() {
-  [[ -n "$1" ]] || return 0
-  ( builtin exit "$2" ) 2>/dev/null
-  eval "$1"
-}
+  done
+  printf "END\n"
+} >"$2"
+'
 
 if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
-  # Whether stderr is open, asked before anything here opens a file: a closed fd 2 is the first one a new file or pipe
-  # would get. `{ :; } 3>&2` fails when it is closed (a temporary redirect, so it can't end the shell the way a failed
-  # exec would).
-  _msa_env_local_stderr_open=0
-  if { :; } 3>&2; then _msa_env_local_stderr_open=1; fi
   _msa_env_local_verdict_now="$(_msa_env_local_verdict)"
-  # The checker reads only plain assignments, comments and blank lines up to the first line it doesn't read, so a line
-  # it names here is one bash reaches unless an earlier assignment stops it first (an unset variable, a readonly name).
+  # The checker reads only plain assignments, comments and blank lines up to the first line it doesn't read, so bash
+  # reaches a line it names here unless an earlier line stops it first.
   case "${_msa_env_local_verdict_now}" in
     spaces\ *)
       _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces } has a character bash doesn't treat as a space (a byte order mark, a no-break space, a form feed or a carriage return). Replace it with a plain space. Nothing from env.local was loaded."
@@ -203,64 +135,98 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
     _msa_env_local_say "env.local can't be read by this user; check its owner and mode. Nothing from env.local was loaded."
     exit 1
   fi
-  # The caller's state the source and its cleanup touch, to put back afterwards.
-  _msa_env_local_caller_trap="$(trap -p EXIT)"
-  _msa_env_local_caller_flags="$-"
-  _msa_env_local_caller_exit="$(declare -f exit 2>/dev/null || true)"
-  _msa_env_local_caller_jobs=" $(jobs -p 2>/dev/null | tr '\n' ' ') "
-  # A free descriptor for the saved stderr, one the caller doesn't hold open, from 59 down to 50: high enough that a
-  # file using fd 9 for a lock, or a caller holding 3 to 9, doesn't meet it. With stderr closed there is nothing to
-  # copy, and nothing is said.
-  # Stdout is saved the same way, on the next free one, for the caller's own EXIT trap.
-  _msa_env_local_fd=""
-  _msa_env_local_out_fd=""
-  for _msa_env_local_try in 59 58 57 56 55 54 53 52 51 50; do
-    if ! { true >&"${_msa_env_local_try}"; } 2>/dev/null; then
-      if [[ -z "${_msa_env_local_fd}" ]]; then
-        [[ "${_msa_env_local_stderr_open}" == "1" ]] || break
-        eval "exec ${_msa_env_local_try}>&2"
-        _msa_env_local_fd="${_msa_env_local_try}"
-      elif { :; } 3>&1; then
-        eval "exec ${_msa_env_local_try}>&1"
-        _msa_env_local_out_fd="${_msa_env_local_try}"
-        break
+  _msa_env_local_dump="$(umask 077 && mktemp "${MINDSTONE_AGENT_RUNTIME_DIR}/.env.local.load.XXXXXX" 2>/dev/null)" || _msa_env_local_dump=""
+  if [[ -z "${_msa_env_local_dump}" ]]; then
+    _msa_env_local_say "can't make a private file in the runtime folder to load env.local through; check that it is writable. Nothing from env.local was loaded."
+    exit 1
+  fi
+  _msa_env_local_rc=0
+  "${BASH}" -c "${_msa_env_local_child}" _msa_env_local "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" "${_msa_env_local_dump}" \
+    </dev/null >/dev/null 2>/dev/null || _msa_env_local_rc=$?
+  # Reading what the child left, checking it and taking it in all run with stderr on /dev/null, so the values never pass
+  # through a trace, even for a caller running under `bash -x`. The lines to say are said afterwards.
+  _msa_env_local_result=""
+  {
+    _msa_env_local_lines=""
+    [[ ! -f "${_msa_env_local_dump}" ]] || _msa_env_local_lines="$(cat "${_msa_env_local_dump}")" || _msa_env_local_lines=""
+    rm -f "${_msa_env_local_dump}"
+    if [[ "${_msa_env_local_rc}" -eq 0 ]]; then
+      # Every line is checked before any is taken in: each must be `x NAME VALUE` or `v NAME VALUE` with a plain name,
+      # and the last must be END. A file that ran `exit` (with any status) or an `exec`, or a load that was cut short,
+      # has no END.
+      _msa_env_local_bad=0
+      _msa_env_local_end=0
+      while IFS= read -r _msa_env_local_line; do
+        if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi
+        if [[ "${_msa_env_local_line}" == "END" ]]; then _msa_env_local_end=1; continue; fi
+        _msa_env_local_kind="${_msa_env_local_line%% *}"
+        _msa_env_local_rest="${_msa_env_local_line#* }"
+        _msa_env_local_name="${_msa_env_local_rest%% *}"
+        if [[ "${_msa_env_local_kind}" != "x" && "${_msa_env_local_kind}" != "v" ]] \
+          || [[ "${_msa_env_local_line}" != *" "*" "* ]] \
+          || ! [[ "${_msa_env_local_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          _msa_env_local_bad=$((_msa_env_local_bad + 1))
+        fi
+      done <<<"${_msa_env_local_lines}"
+      if [[ "${_msa_env_local_end}" != "1" ]]; then
+        _msa_env_local_result="early"
+      elif [[ "${_msa_env_local_bad}" -ne 0 ]]; then
+        _msa_env_local_result="bad ${_msa_env_local_bad}"
       else
-        break
+        _msa_env_local_before=" $(compgen -e | tr '\n' ' ') "
+        _msa_env_local_after=" "
+        while IFS= read -r _msa_env_local_line; do
+          [[ "${_msa_env_local_line}" != "END" ]] || continue
+          _msa_env_local_kind="${_msa_env_local_line%% *}"
+          _msa_env_local_rest="${_msa_env_local_line#* }"
+          _msa_env_local_name="${_msa_env_local_rest%% *}"
+          _msa_env_local_value="${_msa_env_local_rest#* }"
+          case "${_msa_env_local_name}" in
+            SHLVL|_|PWD|OLDPWD|SHELLOPTS|BASHOPTS|BASH|BASH_*|PPID|UID|EUID) continue ;;
+          esac
+          case "${_msa_env_local_kind}" in
+            x)
+              _msa_env_local_after="${_msa_env_local_after}${_msa_env_local_name} "
+              eval "export ${_msa_env_local_name}=${_msa_env_local_value}" || true ;;
+            v)
+              if [[ "${_msa_env_local_before}" == *" ${_msa_env_local_name} "* ]]; then export -n "${_msa_env_local_name}" || true; fi
+              eval "${_msa_env_local_name}=${_msa_env_local_value}" || true ;;
+          esac
+        done <<<"${_msa_env_local_lines}"
+        # A name this shell exported that the child no longer has: env.local unset it.
+        for _msa_env_local_name in ${_msa_env_local_before}; do
+          case "${_msa_env_local_name}" in
+            SHLVL|_|PWD|OLDPWD|SHELLOPTS|BASHOPTS|BASH|BASH_*|PPID|UID|EUID|_msa_*) continue ;;
+          esac
+          [[ "${_msa_env_local_after}" == *" ${_msa_env_local_name} "* ]] && continue
+          [[ "${_msa_env_local_lines}" == *$'\n'"v ${_msa_env_local_name} "* || "${_msa_env_local_lines}" == "v ${_msa_env_local_name} "* ]] && continue
+          unset -v "${_msa_env_local_name}" || true
+        done
       fi
     fi
-  done
-  _msa_env_local_exit_status=""
-  exit() {
-    local _msa_env_local_rc=$?
-    if [[ $# -eq 0 ]]; then _msa_env_local_exit_status="${_msa_env_local_rc}"; builtin exit "${_msa_env_local_rc}"; fi
-    if [[ $# -eq 1 && "$1" =~ ^[-+]?[0-9]{1,9}$ ]]; then _msa_env_local_exit_status="$1"; builtin exit "$1"; fi
-    _msa_env_local_exit_status="bad"
-    builtin exit 1
-  }
-  # The trap's first step hides its own trace, so an env.local `set -x` can't trace the trap either.
-  trap '{ _msa_env_local_status=$?; set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1; _msa_env_local_stopped "${_msa_env_local_status}"' EXIT
-  # Stdout and stderr are hidden for the whole source, not only for the source command: when bash stops, bash 3.2
-  # undoes a command's own redirects before the EXIT trap runs, and can print a held job report (which quotes the job's
-  # command line) in between. Each is hidden this way only when its saved copy exists to put it back from.
-  [[ -z "${_msa_env_local_out_fd}" ]] || exec 1>/dev/null
-  [[ -z "${_msa_env_local_fd}" ]] || exec 2>/dev/null
-  # shellcheck disable=SC1091
-  source "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" >/dev/null 2>/dev/null
-  { set +xv; _msa_env_local_disown_new; } >/dev/null 2>&1
-  _msa_env_local_restore_streams
-  trap - EXIT
-  [[ -z "${_msa_env_local_caller_trap}" ]] || eval "${_msa_env_local_caller_trap}"
-  unset -f exit
-  [[ -z "${_msa_env_local_caller_exit}" ]] || eval "${_msa_env_local_caller_exit}"
-  _msa_env_local_close_saved
-  _msa_env_local_restore_flags="${_msa_env_local_caller_flags}"
-  unset -v _msa_env_local_exit_status _msa_env_local_verdict_now _msa_env_local_status _msa_env_local_caller_trap \
-    _msa_env_local_caller_flags _msa_env_local_caller_exit _msa_env_local_caller_jobs _msa_env_local_fd \
-    _msa_env_local_out_fd _msa_env_local_try _msa_env_local_stderr_open
-  # The caller's own trace settings, last, so the lines above aren't traced for it.
-  [[ "${_msa_env_local_restore_flags}" != *v* ]] || set -v
-  [[ "${_msa_env_local_restore_flags}" != *x* ]] || set -x
-  unset -v _msa_env_local_restore_flags
+  } 2>/dev/null
+  if [[ "${_msa_env_local_rc}" -ne 0 ]]; then
+    case "${_msa_env_local_verdict_now}" in
+      unchecked\ *)
+        _msa_env_local_say "bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set; the doctor doesn't read the shell syntax from line ${_msa_env_local_verdict_now#unchecked } on, so check those lines by hand too." ;;
+      "")
+        _msa_env_local_say "bash stopped loading env.local. Its message is hidden because it can print values. Build MindStone-Agent and run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set." ;;
+      *)
+        _msa_env_local_say "bash stopped loading env.local. Its message is hidden because it can print values. Run the bare doctor (node packages/mindstone-cli/bin/mindstone.js doctor), and check that every variable the file uses is set." ;;
+    esac
+    exit "${_msa_env_local_rc}"
+  fi
+  case "${_msa_env_local_result}" in
+    early)
+      _msa_env_local_say "env.local ended its own load early (an exit or exec in the file, or the load was cut short). Nothing from env.local was loaded."
+      exit 1 ;;
+    bad\ *)
+      _msa_env_local_say "${_msa_env_local_result#bad } line(s) of what env.local's load handed back couldn't be read. Nothing from env.local was loaded."
+      exit 1 ;;
+  esac
+  unset -v _msa_env_local_lines _msa_env_local_line _msa_env_local_kind _msa_env_local_rest _msa_env_local_name \
+    _msa_env_local_value _msa_env_local_before _msa_env_local_after _msa_env_local_rc _msa_env_local_dump \
+    _msa_env_local_verdict_now _msa_env_local_bad _msa_env_local_end _msa_env_local_result
 fi
-unset -f _msa_env_local_say _msa_env_local_say_saved _msa_env_local_close_saved _msa_env_local_restore_streams \
-  _msa_env_local_verdict _msa_env_local_stopped _msa_env_local_disown_new _msa_env_local_run_caller_trap
+unset -v _msa_env_local_child
+unset -f _msa_env_local_say _msa_env_local_verdict
