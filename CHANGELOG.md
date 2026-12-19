@@ -93,17 +93,18 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
     - An `exec` that only redirects (`exec >>log 2>&1`) no longer applies to the rest of the start; bash undoes it when the file ends. Redirect the start itself instead.
     - An EXIT trap the file sets is cleared when it ends.
     - While the file loads, a test of whether stdout or stderr is a terminal (`[ -t 1 ]`, `[ -t 2 ]`) sees none.
-    - With stderr closed, or with file descriptors 3 to 9 all held open by the caller, a file that loads still loads, and a stop says nothing.
+    - With stderr closed, or with file descriptors 50 to 59 all held open by the caller, a file that loads still loads, and a stop says nothing.
   - **Not covered:**
     - a line that writes to `/dev/tty`;
-    - a command in `env.local` that writes on purpose to the saved copies of stderr and stdout that `scripts/env.sh` keeps while the file loads (the first two of file descriptors 9 down to 3 the caller doesn't hold open), or sends bash's trace there with `BASH_XTRACEFD`;
-    - an EXIT trap the file sets, which replaces `scripts/env.sh`'s: if bash then stops, that trap runs with the terminal's stderr, so its own errors can show, and nothing else is said;
+    - a command in `env.local` that writes on purpose to the saved copies of stderr and stdout that `scripts/env.sh` keeps while the file loads (the first two of file descriptors 59 down to 50 the caller doesn't hold open), or sends bash's trace there with `BASH_XTRACEFD`;
+    - an EXIT trap the file sets, which replaces `scripts/env.sh`'s: if bash then stops, nothing is said (that trap's own output stays hidden unless no saved copy of stderr could be made);
     - a `node` that hangs: the check has no time limit, so it holds the start;
     - commands the start runs afterwards, which can print a value the file set (an invalid `LC_ALL`, for example);
-    - with `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line (fixed text);
+    - with `set -v` in the file and no saved copy of stderr, a stop also shows `scripts/env.sh`'s own trap line (fixed text);
+    - a file that closes one of the saved copies (file descriptors 50 to 59): that stream can't be put back, so it stays hidden for the rest of the start;
     - an `exit` that skips the `exit` function `scripts/env.sh` defines while the file loads (`command exit`, or `exit` under `set -o posix`): it gets the stop line, and `exit 0` then ends the start with 1;
     - on bash 3.2, a background command the file kills at once (`cmd & kill $!`) can run the stop handler in that child, so the stop line shows while the start goes on;
-    - a file that makes one of `scripts/env.sh`'s own names readonly (they all start with `_msa_env_local_`), or redefines the `exit` or `trap` stand-ins it defines while the file loads.
+    - a file that makes one of `scripts/env.sh`'s own names readonly (they all start with `_msa_env_local_`), or defines its own `exit`, `trap` or `builtin` function.
   - **Tests:** `npm run smoke:env-sh-env-local` runs fake files through `scripts/env.sh` directly, with no `node`, and through `scripts/mindstone`, `scripts/start-gateway.sh` and the Docker entrypoint, plus a fuzz of broken files. A run passes only when no text from the file appears in any output, the message and the exit status are exactly the expected ones, and a file that loads gives the expected values, compared by hash. `npm run smoke:env-sh-env-local-mutation` checks that each part of the change fails it, at the case it is aimed at, when removed.
 
 ## [0.3.13-beta] - 2026-12-16

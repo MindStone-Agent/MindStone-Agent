@@ -131,18 +131,19 @@ What changes besides the output:
 - An `exec` that only redirects (`exec >>log 2>&1`) no longer applies to the rest of the start: bash undoes it when the file ends. Redirect the start itself instead.
 - An EXIT trap the file sets is cleared when it ends.
 - While the file loads, a test of whether stdout or stderr is a terminal (`[ -t 1 ]`, `[ -t 2 ]`) sees none.
-- With stderr closed, or with file descriptors 3 to 9 all held open by the caller, a file that loads still loads, and a stop says nothing.
+- With stderr closed, or with file descriptors 50 to 59 all held open by the caller, a file that loads still loads, and a stop says nothing.
 
 What this doesn't cover:
 - A line that writes to `/dev/tty` reaches the terminal.
-- While the file loads, commands it runs inherit saved copies of stderr and stdout (the first two of file descriptors 9 down to 3 the caller doesn't hold open), which `scripts/env.sh` uses for its own message and for the caller's EXIT trap. A command that writes to one on purpose, or `BASH_XTRACEFD` set to one with `set -x`, reaches the terminal.
-- An EXIT trap the file sets replaces `scripts/env.sh`'s. If bash then stops, that trap runs with the terminal's stderr, so its own errors can show, and nothing else is said.
+- While the file loads, commands it runs inherit saved copies of stderr and stdout (the first two of file descriptors 59 down to 50 the caller doesn't hold open), which `scripts/env.sh` uses for its own message and for the caller's EXIT trap. A command that writes to one on purpose, or `BASH_XTRACEFD` set to one with `set -x`, reaches the terminal.
+- An EXIT trap the file sets replaces `scripts/env.sh`'s. If bash then stops, nothing is said; that trap's own output stays hidden unless no saved copy of stderr could be made.
 - A `node` that hangs holds the start: the check in step 1 has no time limit.
 - Commands the start runs afterwards can print a value the file set (an invalid `LC_ALL`, for example).
-- With `set -v` in the file, a stop also shows `scripts/env.sh`'s own trap line, which is fixed text.
+- With `set -v` in the file and no saved copy of stderr, a stop also shows `scripts/env.sh`'s own trap line, which is fixed text.
+- A file that closes one of the saved copies (file descriptors 50 to 59): that stream can't be put back, so it stays hidden for the rest of the start.
 - An `exit` that skips the `exit` function `scripts/env.sh` defines while the file loads (`command exit`, or `exit` under `set -o posix`) gets the stop line, and `exit 0` then ends the start with 1.
 - On bash 3.2, a background command the file kills at once (`cmd & kill $!`) can run the stop handler in that child, so the stop line shows while the start goes on.
-- A file that makes one of `scripts/env.sh`'s own names readonly (they all start with `_msa_env_local_`), or redefines the `exit` or `trap` stand-ins it defines while the file loads.
+- A file that makes one of `scripts/env.sh`'s own names readonly (they all start with `_msa_env_local_`), or defines its own `exit`, `trap` or `builtin` function.
 
 **Which value wins** when a name is both in `env.local` and set some other way:
 

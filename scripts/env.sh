@@ -109,10 +109,15 @@ _msa_env_local_disown_new() {
     esac
   done
 }
-# Puts stdout and stderr back from their saved copies, for the caller's own EXIT trap when bash stops on the file.
+# Puts stdout and stderr back from their saved copies, after the source and before the caller's own EXIT trap. A copy
+# the file closed can't be used: that stream then stays hidden, and the start goes on.
 _msa_env_local_restore_streams() {
-  [[ -z "${_msa_env_local_out_fd}" ]] || eval "exec 1>&${_msa_env_local_out_fd}"
-  [[ -z "${_msa_env_local_fd}" ]] || eval "exec 2>&${_msa_env_local_fd}"
+  if [[ -n "${_msa_env_local_out_fd}" ]] && { true >&"${_msa_env_local_out_fd}"; } 2>/dev/null; then
+    eval "exec 1>&${_msa_env_local_out_fd}"
+  fi
+  if [[ -n "${_msa_env_local_fd}" ]] && { true >&"${_msa_env_local_fd}"; } 2>/dev/null; then
+    eval "exec 2>&${_msa_env_local_fd}"
+  fi
 }
 
 # The checker's verdict ("spaces N", "unclosed N", "unchecked N", "ok", ...), or nothing when it can't run (the
@@ -203,12 +208,13 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   _msa_env_local_caller_flags="$-"
   _msa_env_local_caller_exit="$(declare -f exit 2>/dev/null || true)"
   _msa_env_local_caller_jobs=" $(jobs -p 2>/dev/null | tr '\n' ' ') "
-  # A free descriptor for the saved stderr, one the caller doesn't hold open. With stderr closed there is nothing to
+  # A free descriptor for the saved stderr, one the caller doesn't hold open, from 59 down to 50: high enough that a
+  # file using fd 9 for a lock, or a caller holding 3 to 9, doesn't meet it. With stderr closed there is nothing to
   # copy, and nothing is said.
   # Stdout is saved the same way, on the next free one, for the caller's own EXIT trap.
   _msa_env_local_fd=""
   _msa_env_local_out_fd=""
-  for _msa_env_local_try in 9 8 7 6 5 4 3; do
+  for _msa_env_local_try in 59 58 57 56 55 54 53 52 51 50; do
     if ! { true >&"${_msa_env_local_try}"; } 2>/dev/null; then
       if [[ -z "${_msa_env_local_fd}" ]]; then
         [[ "${_msa_env_local_stderr_open}" == "1" ]] || break

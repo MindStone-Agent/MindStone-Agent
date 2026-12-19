@@ -137,8 +137,21 @@ fixture bgearly 'export FAKEKEY_N686=sk-N686-bgearly\nsh -c "sleep 0.05; kill -T
 fixture bgstop 'export FAKEKEY_N686=sk-N686-bgstop\nsh -c "sleep 0.05; kill -TERM \\$\\$" N686JOB &\ni=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; exit 3\n'
 fixture bgstopfalse 'export FAKEKEY_N686=sk-N686-bgstopfalse\nsh -c "sleep 0.05; kill -TERM \\$\\$" N686JOB &\ni=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; false\n'
 # An IFS that is the last digit of the job's PID: `read` would trim that digit, and the disown would miss the job.
-fixture ifsdigit '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel --token=sk-N686-ifsd &\nIFS="${!: -1}"\nexport FAKEKEY_N686=sk-N686-ifsdigit\n'
+# `read` trims that digit only when it appears once in the PID, at the end, so the file starts jobs until it gets
+# such a PID (reaping the others).
+fixture ifsdigit 'while :; do /bin/sh -c "sleep 0.3; kill -9 \\$\\$" tunnel --token=sk-N686-ifsd & p=$!; d=${p: -1}; r=${p%%?}; case "$r" in *"$d"*) kill -9 "$p"; wait "$p" || true ;; *) break ;; esac; done\nIFS="$d"\nexport FAKEKEY_N686=sk-N686-ifsdigit\n'
 : >"${FIX}/ifsdigit/wait-after"
+# Three jobs: the PID list is split past its second line.
+fixture jobs3 '/bin/sh -c "sleep 0.3; kill -9 \\$\\$" t-a --token=sk-N686-j3a &\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" t-b --token=sk-N686-j3b &\n/bin/sh -c "sleep 0.3; kill -9 \\$\\$" t-c --token=sk-N686-j3c &\nexport FAKEKEY_N686=sk-N686-jobs3\n'
+: >"${FIX}/jobs3/wait-after"
+# A file that uses fd 9 for a lock, or closes fd 9 or 8: the start's own stdout and stderr must come back as they were.
+fixture lock9 'exec 9>"${MINDSTONE_AGENT_RUNTIME_DIR}/lock"\nexport FAKEKEY_N686=sk-N686-lock9\n'
+fixture close9 'exec 9>&-\nexport FAKEKEY_N686=sk-N686-close9\n'
+fixture close8 'exec 8>&-\nexport FAKEKEY_N686=sk-N686-close8\n'
+# A file that closes the saved copy of stderr (fd 59): it can't be put back, so stderr stays hidden and the start goes on
+# (documented).
+fixture close59 'exec 59>&-\nexport FAKEKEY_N686=sk-N686-close59\n'
+
 # Names env.sh uses for its own work, made readonly by the file, and a readonly IFS: the file must still load, and an
 # exit must keep its status.
 fixture rojobs 'readonly job=x pids=x status=x caller_command=x rc=x\nexport FAKEKEY_N686=sk-N686-rojobs\n'
@@ -210,12 +223,13 @@ expect() {
 # After scripts/env.sh, in the shell that sourced it: what loaded (by hash), and that it left nothing behind.
 AFTER='
 [[ ! -f "${MINDSTONE_AGENT_RUNTIME_DIR}/wait-after" ]] || sleep 0.8
+echo "CONT-STDERR" >&2
 st=""
 [[ "${FAKEKEY_N686:-}" == "" ]] || st+="K"
 h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
 printf "CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=%s xtrace=%s verbose=%s\n" \
   "$(h "${FAKEKEY_N686:-}")" "$(h "${FAKEPEM_N686:-}")" "$(h "${FAKEA_N686:-}")" "$(h "${FAKEML_N686:-}")" \
-  "$(o=""; for f in 3 4 5 6 7 8 9; do { : >&"$f"; } 2>/dev/null && o="${o}${f}"; done; echo "${o:-closed}")" "$(type -t exit)" \
+  "$(o=""; for f in 3 4 5 6 7 8 9 50 51 52 53 54 55 56 57 58 59; do { : >&"$f"; } 2>/dev/null && o="${o}${f},"; done; echo "${o:-closed}")" "$(type -t exit)" \
   "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)"
 '
 
@@ -228,17 +242,20 @@ expect_cont() {
     setx) key="sk-N686-setx" ;; setv) key="sk-N686-setv" ;; good) key="sk-N686-good" ;;
     extglob) key="sk-N686-extglob" ;; setefi) key="sk-N686-setefi" ;; retfi) key="sk-N686-retfi" ;;
     bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;;
-    bgearly) key="sk-N686-bgearly" ;; ifsdigit) key="sk-N686-ifsdigit" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    bgearly) key="sk-N686-bgearly" ;; ifsdigit) key="sk-N686-ifsdigit" ;; jobs3) key="sk-N686-jobs3" ;;
+    lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
     *) key="" ;;
   esac
-  printf 'CONT key=%s pem=%s seta=%s ml=%s fds=closed exit=builtin xtrace=off verbose=off' \
-    "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)"
+  local fds="closed"
+  [[ "$1" != "lock9" ]] || fds="9,"
+  printf 'CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=builtin xtrace=off verbose=off' \
+    "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)" "${fds}"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit rojobs roifs roexit4 setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 rojobs roifs roexit4 setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -257,11 +274,14 @@ check() {
   if [[ "${said}" == "${msg}" ]]; then pass "${id}" "${case} ${where}: scripts/env.sh says exactly what's expected$([[ -z "${msg}" ]] && echo ' (nothing)')"; else fail "${id}" "${case} ${where}: scripts/env.sh's message isn't the expected one"; fi
   if [[ "${rc}" == "${status}" ]]; then pass "${id}" "${case} ${where}: exit ${rc}"; else fail "${id}" "${case} ${where}: exit ${rc}, expected ${status}"; fi
   local others
-  others="$(grep -v -e '^scripts/env.sh: ' -e '^CONT ' -e '^STUB-NODE-RAN$' <<<"${out}" | { if [[ "${case}" == "setvfail" ]]; then grep -vxF -e "${TRAP_LINE}" || true; else cat; fi; } | grep -c . || true)"
+  others="$(grep -v -e '^scripts/env.sh: ' -e '^CONT ' -e '^CONT-STDERR$' -e '^STUB-NODE-RAN$' <<<"${out}" | { if [[ "${case}" == "setvfail" ]]; then grep -vxF -e "${TRAP_LINE}" || true; else cat; fi; } | grep -c . || true)"
   if [[ "${others}" == "0" ]]; then pass "${id}" "${case} ${where}: no other output"; else fail "${id}" "${case} ${where}: ${others} other output line(s)"; fi
   if [[ "${flow}" == "cont" ]]; then
     if [[ "${where}" == sourced* ]]; then
-      if [[ "$(grep '^CONT ' <<<"${out}" || true)" == "$(expect_cont "${case}")" ]]; then pass "${id}" "${case} ${where}: the file loaded (values match by hash) and env.sh left no fd 9, exit function or trace on"; else fail "${id}" "${case} ${where}: what loaded, or what env.sh left behind, isn't as expected"; fi
+      if [[ "$(grep '^CONT ' <<<"${out}" || true)" == "$(expect_cont "${case}")" ]]; then pass "${id}" "${case} ${where}: the file loaded (values match by hash) and env.sh left no fd, exit function or trace on"; else fail "${id}" "${case} ${where}: what loaded, or what env.sh left behind, isn't as expected"; fi
+      local want_err=1
+      [[ "${case}" != "close59" ]] || want_err=0
+      if [[ "$(grep -c '^CONT-STDERR$' <<<"${out}" || true)" == "${want_err}" ]]; then pass "${id}" "${case} ${where}: stderr after the load is $([[ ${want_err} == 1 ]] && echo "the start's own" || echo "hidden, as documented for a closed saved copy")"; else fail "${id}" "${case} ${where}: stderr after the load isn't what it should be"; fi
     else
       if grep -q '^STUB-NODE-RAN$' <<<"${out}"; then pass "${id}" "${case} ${where}: the start went on"; else fail "${id}" "${case} ${where}: the start didn't go on"; fi
     fi
@@ -352,6 +372,12 @@ if [[ "${rc8}" == "5" && "${out8}" == "CALLER-TRAP-RAN rc=5" ]]; then pass S8 "e
 out8=""; rc8=0
 out8="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/bgfail" "${BASH_BIN}" -c 'trap "sleep 0.8; echo CALLER-TRAP-RAN" EXIT; source scripts/env.sh' 2>&1)" || rc8=$?
 if [[ "${rc8}" == "1" && "$(grep -c N686 <<<"${out8}" || true)" == "0" ]] && grep -qx 'CALLER-TRAP-RAN' <<<"${out8}"; then pass S8 "a job, then a stop, then a caller trap that waits: no text from the file"; else fail S8 "a job, then a stop, then a caller trap that waits: exit ${rc8}, or text from the file showed"; fi
+
+# S10: a caller that holds fds 3 to 9 open: env.sh's saved copies go above them, so a job report on a stop stays
+# hidden (bash 3.2 prints it before the EXIT trap otherwise).
+out10=""; rc10=0
+out10="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/bgstopfalse" "${BASH_BIN}" -c 'exec 3>/dev/null 4>/dev/null 5>/dev/null 6>/dev/null 7>/dev/null 8>/dev/null 9>/dev/null; source scripts/env.sh' 2>&1)" || rc10=$?
+if [[ "${rc10}" == "1" && "${out10}" == "$(m_stopped_unchecked 2)" ]]; then pass S10 "caller holds fds 3 to 9: a job, then a stop: only the stop line"; else fail S10 "caller holds fds 3 to 9: exit ${rc10}, or text other than the stop line"; fi
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
 out9=""; rc9=0
