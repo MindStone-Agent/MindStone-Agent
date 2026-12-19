@@ -13,7 +13,17 @@ FILE="scripts/smoke-provider-quota-checks.mjs"
 BACKUP="$(mktemp "${TMPDIR:-/tmp}/mindstone-agent-provider-quota.XXXXXX")"
 cp -p "${FILE}" "${BACKUP}"
 BEFORE="$(shasum -a 256 "${FILE}")"
-restore() { cp "${BACKUP}" "${FILE}"; [[ "$(shasum -a 256 "${FILE}")" == "${BEFORE}" ]] || { echo "ERROR: file not put back" >&2; exit 1; }; rm -f "${BACKUP}"; }
+# A run that stops before its last line (an unbound variable, which bash 3.2 reports to an EXIT trap as status 0)
+# fails: only reaching the end sets `completed`.
+completed=""
+restore() {
+  local status=$?
+  cp "${BACKUP}" "${FILE}"
+  if [[ "$(shasum -a 256 "${FILE}" | cut -d' ' -f1)" != "$(printf '%s' "${BEFORE}" | cut -d' ' -f1)" ]]; then echo "ERROR: file not put back" >&2; status=1; fi
+  rm -f "${BACKUP}"
+  if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
+  exit "${status}"
+}
 if anchors_only; then trap 'rm -f "${BACKUP}"' EXIT; else trap restore EXIT; fi
 mutate() {
   FILE="${FILE}" OLD="$1" NEW="$2" python3 - <<'PY'
@@ -29,7 +39,11 @@ unit_phase() { env PHASE=unit node "${FILE}" 2>&1; }
 echo "== Provider-quota mutation check =="
 if ! anchors_only; then
   [[ -f packages/mindstone-core/dist/index.js ]] || { echo "ERROR: build first (npm run build:mindstone)" >&2; exit 1; }
-  unit_phase | grep -q "^CHECKS_DONE phase=unit" || { echo "the unit phase fails without a mutant" >&2; exit 1; }
+  control_rc=0
+  control="$(unit_phase)" || control_rc=$?
+  if [[ "${control_rc}" != 0 ]] || grep -q '^FAIL\[' <<<"${control}" || ! grep -q '^CHECKS_DONE phase=unit' <<<"${control}"; then
+    echo "the unit phase does not pass cleanly without a mutant (rc=${control_rc})" >&2; printf '%s\n' "${control}" | tail -5 >&2; exit 1
+  fi
   echo "-- unmutated: passes"
 fi
 run_mutant() {
@@ -45,4 +59,5 @@ run_mutant() {
 if anchors_only; then run_mutant() { anchors_edit "${FILE}" "$2" "$3"; anchors_mutant "$1"; }; fi
 run_mutant W1 '/\bstub\b|\bm1\b|\bweekly\b|\bsession limit\b|"kind"/i' '/stub|m1|weekly|session limit|"kind"/i'
 if anchors_only; then anchors_finish provider-quota "exactly once"; fi
+completed=1
 echo "PASS: every mutant killed"
