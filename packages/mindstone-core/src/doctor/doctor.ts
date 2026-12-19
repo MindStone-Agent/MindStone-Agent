@@ -51,6 +51,12 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
+
+/** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
+function lineList(lines: number[]): string {
+  return lines.length < 2 ? lines.join("") : `${lines.slice(0, -1).join(", ")} and ${lines[lines.length - 1]}`;
+}
 
 /**
  * Connectors that deliver every turn as a channel or thread turn, never as
@@ -235,6 +241,86 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const checks: MindStoneDoctorCheck[] = [];
 
   check(checks, existsSync(paths.runtimeDir) ? "pass" : "fail", "runtime.dir", "Runtime directory exists", paths.runtimeDir);
+  // env.local as the two loaders read it (#641): the launchd service and the bare `mindstone` command load every
+  // assignment; scripts/env.sh exports only `export` lines and names already exported. LINE NUMBERS ONLY: nothing
+  // read from the file (no name, no value) is ever put in a check. The path and error codes are ours. No env.local:
+  // no line.
+  {
+    const envLocal = envLocalExportStatus(paths.runtimeDir);
+    if (envLocal.state === "read") {
+      const unexported = envLocal.unexportedLines;
+      if (unexported.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal",
+          unexported.length === 1
+            ? `env.local line ${unexported[0]} looks like an assignment without export; add export at the start of that line`
+            : `lines ${lineList(unexported)} of env.local look like assignments without export; add export at the start of each`,
+          `${envLocal.path}: through scripts/env.sh (npm run mindstone, start-gateway.sh, the Docker entrypoint) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless MSA_ALLOW_HOST_PROVIDER_ENV=1 (docs/operations/ISOLATION.md)`,
+        );
+      } else if (envLocal.uncheckedFrom === undefined && envLocal.unclosedQuoteLine === undefined) {
+        check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
+      }
+      if (envLocal.uncheckedFrom !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unchecked",
+          envLocal.uncheckedReason === "declare"
+            ? `env.local line ${envLocal.uncheckedFrom} uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value. Lines before it may also need export, and lines after it are not checked.`
+            : `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand.`,
+          envLocal.path,
+        );
+      }
+      if (envLocal.unclosedQuoteLine !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unclosed",
+          `env.local line ${envLocal.unclosedQuoteLine} opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails`,
+          `Fix: close the quote in ${envLocal.path}`,
+        );
+      }
+      const multiline = envLocal.multilineLines;
+      if (multiline.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.multiline",
+          multiline.length === 1
+            ? `env.local line ${multiline[0]} starts a value that spans lines; the launchd service and the bare mindstone command read only its first line`
+            : `lines ${lineList(multiline)} of env.local start values that span lines; the launchd service and the bare mindstone command read only their first line`,
+          `Fix: put each value on one line in ${envLocal.path}`,
+        );
+      }
+      if (envLocal.crLines > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.crlf",
+          envLocal.crLines === 1
+            ? "1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh a value at the end of that line ends in a CR"
+            : `${envLocal.crLines} lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh a value at the end of such a line ends in a CR`,
+          `Fix: save it with Unix (LF) line endings: ${envLocal.path}`,
+        );
+      }
+      const spaces = envLocal.badSpaceLines;
+      if (spaces.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.spaces",
+          `${spaces.length === 1 ? `env.local line ${spaces[0]} has` : `lines ${lineList(spaces)} of env.local have`} a character bash doesn't treat as a space; every scripts/env.sh start fails`,
+          `Fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in ${envLocal.path}`,
+        );
+      }
+    } else if (envLocal.state === "unreadable") {
+      check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}. Fix: make it a regular file the gateway's user can read, or remove it`);
+    } else if (envLocal.state === "tooLarge") {
+      check(checks, "warn", "runtime.envLocal", `env.local is over ${ENV_LOCAL_MAX_BYTES / 1024 / 1024} MiB, so the doctor doesn't read it`, `${envLocal.path}: ${envLocal.bytes} bytes`);
+    }
+  }
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);

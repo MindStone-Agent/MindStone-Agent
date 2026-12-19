@@ -52,6 +52,17 @@ every character other than a letter or digit as `_`. A key entered with `mindsto
 `models.json` as a literal; a stored secret is used only by what stored it (the stored secret ownership rule:
 `POST /admin/secrets` in [API_REFERENCE.md](../gateway/API_REFERENCE.md)).
 
+On a native gateway, set the variable in `.runtime/env.local` as an `export` line, then restart the gateway:
+
+```bash
+export MINDSTONE_LOCAL_OLLAMA_API_KEY="..."
+```
+
+Without `export`, a gateway started through `scripts/env.sh` (`npm run mindstone`, `scripts/start-gateway.sh`, the
+Docker entrypoint) sees it only if the name is already in its environment, while the launchd service and the bare
+`mindstone` command always do; `mindstone doctor` reports such a line by its number (`runtime.envLocal`). See
+[How env.local is read](ISOLATION.md#how-envlocal-is-read).
+
 A local provider's key or header value that reads any other variable (`$NAME` or `${NAME}`) or runs a
 command (`!...`) is not used, with or without `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`: the provider shows as
 needing a key, its Test and turns fail with the rule and the fix, and the doctor names the entry
