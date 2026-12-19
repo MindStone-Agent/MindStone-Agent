@@ -48,7 +48,7 @@ const RACE_IDS = 50;
 // - one real-clock check of the production wiring, with wide bounds, passing only a counting `now` that reads
 //   Date.now, so the lock's own sleep is what runs: a lock another process holds 200 ms and releases is taken within
 //   2 s of the release, after at least 10 tries (a 5 ms retry makes about 30); a lock that can't be had times out with
-//   FileLockTimeoutError between 4 s and 8 s, after at least 100 tries (an average sleep of at most 50 ms), using
+//   FileLockTimeoutError between 4 s and 8 s, after at least 100 tries (an evenly spaced sleep of at most about 50 ms), using
 //   under 0.5 s of CPU (a waiter that spins uses seconds). It runs in a child, killed after 12 s, so a wait that never
 //   ends fails it instead of hanging the run, and the checks after it that would wait on a lock that can't be had
 //   fail by name instead of hanging; a child that crashes is reported as a crash;
@@ -76,7 +76,7 @@ const REAL_ACQUIRE_WITHIN_MS = 2_000;
 const REAL_BUSY_MIN_MS = 4_000;
 const REAL_BUSY_MAX_MS = 8_000;
 const REAL_BUSY_CPU_MAX_MS = 500;
-// The tries a real wait must make: over the 5 s busy wait, at least 100 (an average sleep of at most 50 ms; a 5 ms
+// The tries a real wait must make: over the 5 s busy wait, at least 100 (an evenly spaced sleep of at most about 50 ms; a 5 ms
 // retry makes several hundred); while a holder holds 200 ms, at least 10 (a 5 ms retry makes about 30).
 const REAL_BUSY_MIN_TRIES = 100;
 const REAL_ACQUIRE_MIN_TRIES = 10;

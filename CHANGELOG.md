@@ -61,7 +61,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
       It doesn't see an alias, a spread, `.call(...)` or an exported mutable object.
     - **The production wiring is checked once on the real clock, with wide bounds.** Only a counting `now` that reads `Date.now` is passed, so the lock's own sleep is what runs:
       - a lock another process holds 200 ms is taken within 2 s of its release, after at least 10 tries;
-      - a lock that can't be had times out between 4 s and 8 s, after at least 100 tries (an average sleep of at most 50 ms), using under 0.5 s of CPU.
+      - a lock that can't be had times out between 4 s and 8 s, after at least 100 tries (an evenly spaced sleep of at most about 50 ms), using under 0.5 s of CPU.
     - **The trace also counts clock reads,** so a wait whose sleep bypasses the one passed in fails by name instead of hanging.
     - **The median and lag checks on the retry were removed.** Event-loop latency at the gateway is now checked only by:
       - `/health`'s median during back-to-back admin writes, within 100 ms of its median with no writes;

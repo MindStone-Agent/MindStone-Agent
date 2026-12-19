@@ -29,7 +29,7 @@
 #                                Date.now is passed) and wide bounds, to prove the production wiring: a lock another
 #                                process holds 200 ms is taken within 2 s of its release, after at least 10 tries;
 #                                a lock that can't be had times out between 4 s and 8 s, after at least 100 tries
-#                                (an average sleep of at most 50 ms), using under 0.5 s of CPU (a waiter that spins
+#                                (an evenly spaced sleep of at most about 50 ms), using under 0.5 s of CPU (a waiter that spins
 #                                uses seconds). It runs in a child killed after 12 s, so a wait that never ends
 #                                fails it, and the later checks that would wait on such a lock fail by name instead
 #                                of hanging; a child that crashes is reported as a crash.
