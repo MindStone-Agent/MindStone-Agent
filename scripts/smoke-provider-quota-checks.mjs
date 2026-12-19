@@ -26,6 +26,18 @@ function check(name, ok, detail) {
   console.error(`FAIL[${name}]: ${detail}`);
 }
 
+// What a scoped (app) run's answer must never name: the provider, the model or the limit. Each term is a whole word,
+// because the answer also carries a run id of random base36 text, and "m1", "weekly" or "stub" turn up inside it by
+// chance. The unit phase's matcher self-test holds this pattern to both sides.
+const SCOPED_ANSWER_LEAK = /\bstub\b|\bm1\b|\bweekly\b|\bsession limit\b|"kind"/i;
+
+// The matched text with about 40 characters on each side, or "" when nothing matched.
+function leakContext(text, pattern = SCOPED_ANSWER_LEAK) {
+  const m = pattern.exec(text);
+  if (!m) return "";
+  return text.slice(Math.max(0, m.index - 40), m.index + m[0].length + 40);
+}
+
 function eq(name, got, want) {
   check(name, got === want, `expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
 }
@@ -118,6 +130,20 @@ async function request(path, body, headers = {}) {
 if (PHASE === "unit") {
   const core = await import("../packages/mindstone-core/dist/index.js");
   const { providerQuotaKind, providerQuotaText, PROVIDER_QUOTA_USER_TEXT, PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_HEADERS } = core;
+
+  // The scoped-answer matcher, on made-up bodies, before any live check. A run id is random base36 text, so the terms
+  // turn up inside it by chance; those must not match, and the same words standing alone must.
+  {
+    const realAnswer = JSON.stringify({ runId: "run_mjm1k2weeklyz_xstubq9", status: "failed", text: "The provider could not answer. Ask the Admin." });
+    for (const body of ["run_abcm1xyz", "run_qweeklyz9", "run_xstubq", realAnswer]) {
+      check(`matcher self-test: no match inside ${body.slice(0, 30)}`, !SCOPED_ANSWER_LEAK.test(body), `the leak matcher fired inside a run id: ...${leakContext(body)}...`);
+    }
+    for (const body of ["refused m1.", "provider stub said no", "your weekly limit", "hit the session limit", '{"kind":"quota"}']) {
+      check(`matcher self-test: matches ${body.slice(0, 30)}`, SCOPED_ANSWER_LEAK.test(body), `the leak matcher missed: ${body}`);
+    }
+    const long = `${"a".repeat(100)} stub ${"b".repeat(100)}`;
+    check("matcher self-test: context window", leakContext(long) === `${"a".repeat(39)} stub ${"b".repeat(39)}`, `the failure context was ${leakContext(long).length} characters`);
+  }
 
   // The captured Ollama Cloud answer, and the OpenAI error code: recognized, in each shape Pi composes its
   // failure text in. Pi hands a JSON body on as it is, or as the `error` object the OpenAI SDK keeps out of it,
@@ -231,7 +257,7 @@ if (PHASE === "surfaces") {
     observe("agent runs, app scope: the answer's fields", { status: scopedRun.status, fields: Object.keys(scopedRun.json ?? {}), text: scopedRun.text.slice(0, 400) });
     check("agent runs, app scope: no providerQuota", !("providerQuota" in (scopedRun.json ?? {})), "a scoped run's answer carried the refusal's own fields (which provider, model and limit)");
     check("agent runs, app scope: no entry or reason", !("entry" in (scopedRun.json ?? {})) && !("reason" in (scopedRun.json ?? {})), "a scoped run's answer carried the turn's entry or the failure's reason");
-    check("agent runs, app scope: no provider, model or limit", !/stub|m1|weekly|session limit|"kind"/i.test(scopedRun.text), `a scoped run's answer named the provider, the model or the limit: ${scopedRun.text.slice(0, 300)}`);
+    check("agent runs, app scope: no provider, model or limit", !SCOPED_ANSWER_LEAK.test(scopedRun.text), `a scoped run's answer named the provider, the model or the limit: ...${leakContext(scopedRun.text)}...`);
   }
 
   // The RPC answers the rpc shape: the code, the text, and the message and the turn's own event.
