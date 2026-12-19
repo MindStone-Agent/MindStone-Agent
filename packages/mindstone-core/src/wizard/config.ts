@@ -51,7 +51,7 @@ import { agentDelegationIssues } from "../config/agent-entry.js";
 import { modelAllowlistProblem } from "../config/model-allowlist.js";
 import { configAgentIdAsciiIssues, configAgentIdCaseTwinIssues, configReservedAgentIdIssues } from "../paths/agent.js";
 import { agentFolder } from "../paths/agent-folder.js";
-import { configAgentFolderSpellingIssues } from "../paths/agent-folder-path.js";
+import { agentFolderOfPath, configAgentFolderSpellingIssues } from "../paths/agent-folder-path.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
@@ -2153,10 +2153,18 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
     }
     return path;
   };
+  // A configured path into agents/ (setup's own `agents/<id>/...` included) opens only a folder found by its exact
+  // name (#674): one stored under another spelling is another folder, so nothing is written there.
+  const configured = (value: string): string => {
+    const path = resolvePathRelativeToConfig(value, configPath);
+    const found = agentFolderOfPath(agentsRoot, path);
+    if (found && !found.ok && found.reason !== "missing") throw new Error("the default agent's file names a folder in the agents folder stored under another spelling (or one that can't be read), so it would be another folder's");
+    return path;
+  };
   return {
     agentId,
-    identityPath: agent?.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : fromId("IDENTITY.md"),
-    userPath: agent?.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : fromId("USER.md"),
+    identityPath: agent?.identityPath ? configured(agent.identityPath) : fromId("IDENTITY.md"),
+    userPath: agent?.userPath ? configured(agent.userPath) : fromId("USER.md"),
   };
 }
 
