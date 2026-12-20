@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
+import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
+import { agentFileRefusalText, resolveAgentFile } from "./agent-file.js";
 import type { MindStoneConfig, MindStoneOnboardingIdentity, MindStoneOnboardingPreferences } from "../config/types.js";
 import { SETUP_AGENT_TITLE } from "../config/agent-name.js";
 import { getBuiltInMindStoneProfile } from "../profile/index.js";
@@ -244,13 +245,18 @@ export function synthesizeMindStoneIdentityActivation(
   const agent = config.agents?.[agentId];
   if (!agent) throw new Error(`Agent not configured: ${agentId}`);
 
-  const identityPath = agent.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : undefined;
-  const userPath = agent.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : undefined;
-  if (!identityPath) throw new Error(`Agent ${agentId} has no identityPath configured`);
+  // Both files through the one resolver (#674, agent-file.ts): an identity file whose folder in agents/ is another's
+  // (stored under another spelling, or reached through a link) is never read or written here.
+  const identityFile = resolveAgentFile({ configPath, agentId, agent, kind: "identity" });
+  const userFile = resolveAgentFile({ configPath, agentId, agent, kind: "user" });
+  if (!identityFile.ok && identityFile.reason === "unset") throw new Error(`Agent ${agentId} has no identityPath configured`);
+  if (!identityFile.ok) throw new Error(`Agent ${agentId}: ${agentFileRefusalText(agentId, "identity", identityFile.source)}`);
+  const identityPath = identityFile.path;
+  const userPath = userFile.ok || userFile.reason !== "unset" ? userFile.path : undefined;
 
-  const identityExists = existsSync(identityPath);
-  const userExists = userPath ? existsSync(userPath) : false;
-  const previousIdentity = identityExists ? readFileSync(identityPath, "utf-8") : "";
+  const identityExists = existsSync(identityFile.path);
+  const userExists = userFile.ok ? existsSync(userFile.path) : false;
+  const previousIdentity = identityExists ? readFileSync(identityFile.path, "utf-8") : "";
   const previousIdentityPending = identityExists ? isPendingIdentity(previousIdentity) : false;
   // A forming identity keeps the name it was given on the Agents page (#534).
   const name = (previousIdentityPending ? formingIdentityName(previousIdentity) : undefined) ?? synthesizeName(config, agentId);
@@ -307,10 +313,10 @@ export function synthesizeMindStoneIdentityActivation(
     };
   }
 
-  mkdirSync(dirname(identityPath), { recursive: true });
-  const backupPath = identityExists ? `${identityPath}.pre-activation-${safeTimestamp(now)}.bak` : undefined;
+  mkdirSync(dirname(identityFile.path), { recursive: true });
+  const backupPath = identityExists ? `${identityFile.path}.pre-activation-${safeTimestamp(now)}.bak` : undefined;
   if (backupPath) writeFileSync(backupPath, previousIdentity, "utf-8");
-  writeFileSync(identityPath, `${identityMarkdown.trimEnd()}\n`, "utf-8");
+  writeFileSync(identityFile.path, `${identityMarkdown.trimEnd()}\n`, "utf-8");
 
   return {
     ok: true,

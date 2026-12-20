@@ -51,7 +51,7 @@ import { agentDelegationIssues } from "../config/agent-entry.js";
 import { modelAllowlistProblem } from "../config/model-allowlist.js";
 import { configAgentIdAsciiIssues, configAgentIdCaseTwinIssues, configReservedAgentIdIssues } from "../paths/agent.js";
 import { agentFolder } from "../paths/agent-folder.js";
-import { agentFolderOfPath, configAgentFolderSpellingIssues } from "../paths/agent-folder-path.js";
+import { configAgentFolderSpellingIssues, resolveAgentFile, type AgentFileKind } from "../identity/agent-file.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
@@ -1723,8 +1723,8 @@ export async function runMindStoneConfigWizard(
     after = next;
   }
 
-  // An identity or user file this run sets (the agent id's default `agents/<id>/...` included) opens only a folder in
-  // agents/ found by its exact name (#674, agentFolder): never one stored under another spelling.
+  // An identity or user file this run sets (the agent id's default `agents/<id>/...` included) opens only folders in
+  // agents/ named as the disk stores them (#674, resolveAgentFile): never one stored under another spelling.
   const issues = [...validateMindStoneConfig(after, { before }), ...configAgentFolderSpellingIssues(after, before, configPath)];
   if (issues.length > 0) {
     await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
@@ -2153,19 +2153,16 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
     }
     return path;
   };
-  // A configured path into agents/ (setup's own `agents/<id>/...` included) opens only a folder found by its exact
-  // name (#674): one stored under another spelling is another folder, so nothing is written there.
-  const configured = (value: string): string => {
-    const path = resolvePathRelativeToConfig(value, configPath);
-    const found = agentFolderOfPath(agentsRoot, path);
-    if (found && !found.ok && found.reason !== "missing") throw new Error("the default agent's file names a folder in the agents folder stored under another spelling (or one that can't be read), so it would be another folder's");
-    return path;
+  // A configured file goes through the one resolver (#674, resolveAgentFile): every folder it names in agents/ (setup's
+  // own `agents/<id>/...` included) must be named as the disk stores it, so one stored under another spelling or
+  // reached through a link is another folder's, and nothing is written there.
+  const fileOf = (kind: AgentFileKind, file: string): string => {
+    const configured = resolveAgentFile({ configPath, agentId, agent, kind });
+    if (!configured.ok && configured.reason === "unset") return fromId(file);
+    if (!configured.ok) throw new Error("the default agent's file names a folder in the agents folder stored under another spelling, reached through a link, or that can't be read, so it would be another folder's");
+    return configured.path;
   };
-  return {
-    agentId,
-    identityPath: agent?.identityPath ? configured(agent.identityPath) : fromId("IDENTITY.md"),
-    userPath: agent?.userPath ? configured(agent.userPath) : fromId("USER.md"),
-  };
+  return { agentId, identityPath: fileOf("identity", "IDENTITY.md"), userPath: fileOf("user", "USER.md") };
 }
 
 function readFileIfExists(path: string): string | undefined {

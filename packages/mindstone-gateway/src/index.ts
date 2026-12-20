@@ -84,7 +84,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { configIdIssues, secretNameAllowed } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -386,6 +386,7 @@ import {
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
   agentFolder,
+  resolveAgentFile,
   buildIdentityFormationPrompt,
   formingIdentityName,
   isPendingMindStoneIdentity,
@@ -461,7 +462,6 @@ import {
   sanitizeRunnerStreamSubstrateEventPayload,
   writeAutoCompactHandoff,
   type MindStoneConfig,
-  resolvePathRelativeToConfig,
   type AgentRunResult,
   type AgentRunStreamEvent,
   type AgentRunner,
@@ -3249,25 +3249,17 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
   // An agent that already has a real identity isn't sent back to formation
   // (an install onboarded before this gateway recorded the marker).
   // Read the file where the scaffold writer puts it (the default path when
-  // identityPath is unset), not through the identity loader, which needs both
-  // files configured.
+  // identityPath is unset), through the one resolver (#674, core's
+  // resolveAgentFile), not the identity loader, which needs both files configured.
   // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
-  if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
-  const configFolder = dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json"));
-  const ownPath = config.agents[agentId]?.identityPath;
-  let resolvedIdentity: string | undefined;
-  if (ownPath) resolvedIdentity = isAbsolute(ownPath) ? ownPath : resolvePath(configFolder, ownPath);
-  else {
-    // The default file is in the agent's own folder, found by its exact name (#674, agentFolder): on a disk that folds
-    // names, `agents/<id>/` can open another agent's folder (one stored as "assistant" answers for "aſsistant"), whose
-    // pending identity this agent must never read. Such a twin forms nothing; a folder not there yet reads as pending.
-    const found = agentFolder(resolvePath(configFolder, "agents"), agentId);
-    if (!found.ok && found.reason !== "missing") return undefined;
-    if (found.ok) resolvedIdentity = join(found.path, "IDENTITY.md");
-  }
+  // Every folder the path names in agents/ is found by its exact name: on a disk that folds names, `agents/<id>/` (or
+  // a configured `agents/Assistant/...`) can open another agent's folder, whose pending identity this agent must never
+  // read. Such an agent forms nothing and claims no record; a folder not there yet reads as pending.
+  const identityFile = resolveAgentFile({ configPath: configPath ?? join(runtimePathsFromEnv().dataDir, "config.json"), agentId, agent: config.agents[agentId], kind: "identity", fallback: true });
+  if (!identityFile.ok) return undefined;
   let identity: string | undefined;
   try {
-    if (resolvedIdentity) identity = readFileSync(resolvedIdentity, "utf-8");
+    identity = readFileSync(identityFile.path, "utf-8");
   } catch {
     // Missing or unreadable: treated as pending.
   }
@@ -10226,10 +10218,12 @@ function adminUserFile(
   configPath: string,
 ): { ok: true; path: string; exists: boolean } | { ok: false; status: number; error: string } {
   const agentId = config?.routing?.defaultAgentId ?? "default";
-  const userPath = config?.agents?.[agentId]?.userPath;
-  if (!userPath) return { ok: false, status: 409, error: "the default agent has no USER.md set up yet; finish guided setup first" };
+  // Through the one resolver (#674, core's resolveAgentFile): a folder in agents/ it refuses is another's.
+  const userFile = resolveAgentFile({ configPath, agentId, agent: config?.agents?.[agentId], kind: "user" });
+  if (!userFile.ok && userFile.reason === "unset") return { ok: false, status: 409, error: "the default agent has no USER.md set up yet; finish guided setup first" };
   const outside = { ok: false as const, status: 409, error: "USER.md isn't a plain USER.md file in the agents folder next to the gateway's config, so it can't be read or changed here" };
-  const target = resolvePathRelativeToConfig(userPath, configPath);
+  if (!userFile.ok) return outside;
+  const target = userFile.path;
   if (basename(target) !== "USER.md") return outside;
   let root: string;
   let parent: string;

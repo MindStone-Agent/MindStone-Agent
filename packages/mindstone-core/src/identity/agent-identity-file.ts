@@ -12,11 +12,11 @@
  *   and nothing else; a pending file stays pending (the forming line is added when the title no longer says so).
  */
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { resolvePathRelativeToConfig } from "../config/load.js";
 import { AGENT_DESCRIPTION_REFUSED } from "../config/agent-description.js";
 import { agentFolder } from "../paths/agent-folder.js";
-import { agentFolderOfPath } from "../paths/agent-folder-path.js";
+import { resolveAgentFile } from "./agent-file.js";
 import { IDENTITY_FORMING_MARKER, isPendingMindStoneIdentity } from "./activation.js";
 
 /** The longest starter identity the Agents page takes, in characters. */
@@ -48,9 +48,8 @@ export type AgentFolderProblem = "outside_agents_folder" | "folder_missing";
  * followed, and the file itself is not a link (one to nothing included). Undefined when it may; otherwise why not: a
  * folder that doesn't exist (one inside the agents folder by name) is told apart from one that leads elsewhere.
  * - Real paths are the disk's own (realpathSync.native), so they carry each name as it is stored.
- * - The file's folder must be stored under the name the path gives it (the real folder's own name is the configured
- *   one), and the path's folder directly in the agents folder is found by its exact name (agentFolder): a path spelled
- *   in another case or form opens another folder on a disk that folds names, so it is refused as outside.
+ * The spelling of the path's folders is resolveAgentFile's to check (agent-file.ts), before this: a rename's path comes
+ * through it (agentIdentityTitlePath), and a new agent's folder is made here by its exact name.
  */
 export function agentFolderProblem(configPath: string, path: string): AgentFolderProblem | undefined {
   const root = agentsFolder(configPath);
@@ -61,14 +60,11 @@ export function agentFolderProblem(configPath: string, path: string): AgentFolde
   } catch {
     return within(root, dirname(path)) || dirname(path) === root ? "folder_missing" : "outside_agents_folder";
   }
-  const found = agentFolderOfPath(root, path);
-  if (found && !found.ok && found.reason !== "missing") return "outside_agents_folder";
   try {
     parent = realpathSync.native(dirname(path));
   } catch {
     return within(root, join(dirname(path), "x")) ? "folder_missing" : "outside_agents_folder";
   }
-  if (basename(parent) !== basename(dirname(path))) return "outside_agents_folder";
   if (isLink(path)) return "outside_agents_folder";
   return within(realRoot, join(parent, "x")) ? undefined : "outside_agents_folder";
 }
@@ -117,14 +113,23 @@ export function agentIdentityText(text: string): string {
 }
 
 /**
+ * Variation selectors a starter identity may not hold: U+FE00 to U+FE0E and U+E0100 to U+E01EF anywhere, and U+FE0F
+ * (the emoji presentation selector) at the start or straight after another selector. One U+FE0F after a character
+ * that is not itself a selector is kept, so an emoji written with it still works.
+ */
+const IDENTITY_SELECTOR_REFUSED = /[\uFE00-\uFE0E\u{E0100}-\u{E01EF}]|(?:^|[\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\uFE0F/u;
+
+/**
  * What is wrong with a starter identity's text (read as agentIdentityText gives it), or undefined: the description's
  * refused class (control, format and invisible characters, the letters that render as nothing, and a run of five or
- * more combining marks), except line breaks and tabs.
+ * more combining marks), except line breaks and tabs; and the variation selectors above. A line break or tab is read
+ * as a space, so combining marks on two lines never join into one run.
  */
 export function agentIdentityTextProblem(text: string): string | undefined {
   const value = agentIdentityText(text);
   if ([...value].length > AGENT_IDENTITY_TEXT_MAX_CHARS) return `is longer than ${AGENT_IDENTITY_TEXT_MAX_CHARS.toLocaleString("en-US")} characters`;
-  if (AGENT_DESCRIPTION_REFUSED.test(value.replace(/[\n\t]/g, ""))) return "has a control or invisible character (only line breaks and tabs are kept)";
+  if (AGENT_DESCRIPTION_REFUSED.test(value.replace(/[\n\t]/g, " "))) return "has a control or invisible character (only line breaks and tabs are kept)";
+  if (IDENTITY_SELECTOR_REFUSED.test(value)) return "has a control or invisible character (only line breaks and tabs are kept)";
   return undefined;
 }
 
@@ -134,9 +139,11 @@ export function agentIdentityTextProblem(text: string): string | undefined {
  */
 export function agentIdentityTitlePath(configPath: string, identityPath: unknown): { ok: true; path: string } | { ok: false; reason: IdentityTitleProblem } {
   if (typeof identityPath !== "string" || !identityPath.trim()) return { ok: false, reason: "no_identity_file" };
-  const path = resolvePathRelativeToConfig(identityPath, configPath);
-  const problem = agentFolderProblem(configPath, path);
-  return problem ? { ok: false, reason: problem } : { ok: true, path };
+  // Through the one resolver (agent-file.ts): a folder it refuses is another's, so nothing is written there.
+  const file = resolveAgentFile({ configPath, agent: { identityPath }, kind: "identity" });
+  if (!file.ok) return { ok: false, reason: file.reason === "unset" ? "no_identity_file" : "outside_agents_folder" };
+  const problem = agentFolderProblem(configPath, file.path);
+  return problem ? { ok: false, reason: problem } : { ok: true, path: file.path };
 }
 
 /** The text with its first `# ` title set to `# <name>` (one added at the top when it has none), nothing else changed. */

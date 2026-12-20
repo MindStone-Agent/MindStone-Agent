@@ -15,18 +15,15 @@
  */
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { join } from "node:path";
 import {
   ADMIN_AGENT_MODEL_NOTE,
   AGENT_NAME_RULE,
-  agentFolder,
   agentIdCaseTwin,
   agentPersonaId,
   agentSetting,
   discoverMindStonePersonas,
   hasUserAgentIdPrefix,
   isAgentModelAlias,
-  isConfigId,
   isPendingMindStoneIdentity,
   isPlaceholderAgentName,
   isReservedAgentId,
@@ -37,7 +34,7 @@ import {
   personasDirFromConfig,
   readAgentDescription,
   resolveAgentModelId,
-  resolvePathRelativeToConfig,
+  resolveAgentFile,
   type MindStoneConfig,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
@@ -167,8 +164,9 @@ function readText(path: string): string | undefined {
  * (`nameIsPlaceholder`), and its name is the Console's stand-in: "MindStone", or "MindStone (<id>)".
  */
 function nameOf(config: MindStoneConfig | undefined, configPath: string, id: string): { name: string; nameIsPlaceholder: boolean } {
-  const identityPath = config?.agents?.[id]?.identityPath;
-  const markdown = typeof identityPath === "string" && identityPath ? readText(resolvePathRelativeToConfig(identityPath, configPath)) : undefined;
+  // Through the one resolver (#674, core's resolveAgentFile): a file it refuses is another folder's and gives no name.
+  const file = resolveAgentFile({ configPath, agentId: id, agent: config?.agents?.[id], kind: "identity" });
+  const markdown = file.ok ? readText(file.path) : undefined;
   const title = markdown === undefined ? undefined : markdownTitle(markdown)?.replace(HIDDEN, "").trim();
   if (title && !isPlaceholderAgentName(markdown ?? "", title)) return { name: [...title].slice(0, NAME_MAX).join(""), nameIsPlaceholder: false };
   return { name: id === "default" ? "MindStone" : `MindStone (${id})`, nameIsPlaceholder: true };
@@ -176,20 +174,14 @@ function nameOf(config: MindStoneConfig | undefined, configPath: string, id: str
 
 /**
  * Where the agent's identity stands, read where identity formation reads it (its `identityPath`, else
- * `agents/<id>/IDENTITY.md` beside the config): "missing" with no file, "pending" while it is still setup's scaffold (or
- * empty), "formed" once it is the agent's own. The `agents/<id>/` folder is found by its exact name (agentFolder,
- * #674): one stored under another spelling is another agent's, so it reads as "missing".
+ * `agents/<id>/IDENTITY.md` beside the config, through the one resolver, core's resolveAgentFile): "missing" with no
+ * file, "pending" while it is still setup's scaffold (or empty), "formed" once it is the agent's own. A path whose
+ * folder in agents/ is stored under another spelling (#674) is another agent's, so it reads as "missing".
  */
 function identityOf(config: MindStoneConfig | undefined, configPath: string, id: string): AgentView["identity"] {
-  const own = config?.agents?.[id]?.identityPath;
-  let path: string | undefined;
-  if (typeof own === "string" && own) path = resolvePathRelativeToConfig(own, configPath);
-  else if (isConfigId(id)) {
-    const found = agentFolder(resolvePathRelativeToConfig("agents", configPath), id);
-    path = found.ok ? join(found.path, "IDENTITY.md") : undefined;
-  }
-  if (!path) return "missing";
-  const markdown = readText(path);
+  const file = resolveAgentFile({ configPath, agentId: id, agent: config?.agents?.[id], kind: "identity", fallback: true });
+  if (!file.ok) return "missing";
+  const markdown = readText(file.path);
   if (markdown === undefined) return "missing";
   return !markdown.trim() || isPendingMindStoneIdentity(markdown) ? "pending" : "formed";
 }

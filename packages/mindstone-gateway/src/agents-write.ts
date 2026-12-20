@@ -33,7 +33,7 @@ import {
   AGENT_IDENTITY_TEXT_MAX_CHARS,
   hasUserAgentIdPrefix,
   isReservedAgentId,
-  resolvePathRelativeToConfig,
+  resolveAgentFile,
   validateMindStoneConfig,
   writeAgentIdentityScaffold,
   writeAgentIdentityTitle,
@@ -155,6 +155,14 @@ function within(root: string, path: string): boolean {
 // --- Ids ---
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** The most `agent-<n>` ids a create tries for a name with no letters or digits. */
+const AGENT_N_MAX = 1000;
+const AGENTS_FOLDER_UNREADABLE_TEXT = "The agents folder on the gateway host can't be read, so a new agent's id can't be checked. Fix the folder on the host.";
+/** The create's note when the owner profile it would share can't be given to a new agent. */
+function noProfileText(connectorId: string): string {
+  return `The new agent has no owner profile (USER.md): ${connectorId.slice(0, 64)}'s USER.md path is outside its folder (an absolute path or one with ..) or names a folder in agents/ spelled another way. Set the new agent's userPath on the gateway host.`;
+}
+const NO_FREE_AGENT_N_TEXT = `No free agent-<n> id is left (up to agent-${AGENT_N_MAX}). Choose a name with letters or digits.`;
 
 /** A slug from a name: lower-case letters, digits and hyphens, at most 40 characters; undefined when the name gives none. */
 export function slugFromName(name: string): string | undefined {
@@ -173,7 +181,8 @@ export function slugFromName(name: string): string | undefined {
  * What a new id may not take: every config key and the default agent's id, lower-cased; and any id the agents folder
  * already has an entry for, found by the shared lookup on one listing of it (agentFolderIn): an entry of that exact
  * name, or one the disk opens under it although it is stored under another spelling (letter case, normalization form,
- * or a name the disk folds, such as "ſ" for "s").
+ * or a name the disk folds, such as "ſ" for "s"). An agents folder that is there but can't be listed refuses the create
+ * (`409 id_taken`): no new id can be checked against it.
  */
 function takenIds(config: MindStoneConfig, configPath: string): { has: (id: string) => boolean } {
   const taken = new Set(Object.keys(config.agents ?? {}).map((id) => id.toLowerCase()));
@@ -183,8 +192,9 @@ function takenIds(config: MindStoneConfig, configPath: string): { has: (id: stri
   let names: string[] = [];
   try {
     names = readdirSync(root);
-  } catch {
-    // No agents folder yet: no folder is taken.
+  } catch (error) {
+    // No agents folder yet: no folder is taken. Any other failure (no permission, `agents` a file) checks nothing.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") refuse(409, "id_taken", AGENTS_FOLDER_UNREADABLE_TEXT, "name");
   }
   // "missing" is the only answer that leaves the id free: an entry of it, a twin and an unreadable one all take it.
   return { has: (id) => taken.has(id.toLowerCase()) || (() => { const found = agentFolderIn(root, names, id); return found.ok || found.reason !== "missing"; })() };
@@ -199,10 +209,12 @@ export function deriveAgentId(name: string, taken: { has: (id: string) => boolea
     if (taken.has(slug)) refuse(409, "id_taken", `That name makes the id "${slug}", which another agent or a folder in agents/ already has. Choose another name.`, "name");
     return slug;
   }
-  for (let n = 1; ; n += 1) {
+  // Bounded, so a create never runs on without end (it holds the admin write lock).
+  for (let n = 1; n <= AGENT_N_MAX; n += 1) {
     const id = `agent-${n}`;
     if (!taken.has(id)) return id;
   }
+  refuse(409, "id_taken", NO_FREE_AGENT_N_TEXT, "name");
 }
 
 // --- Who may use it (routing.nonOwnerAgents) ---
@@ -565,11 +577,13 @@ function moveRemovedFiles(configPath: string, id: string, remaining: MindStoneCo
       }
     }
     if (movable) {
-      for (const entry of Object.values(remaining.agents ?? {})) {
-        for (const key of ["identityPath", "userPath"] as const) {
-          const value = (entry as unknown as Json | undefined)?.[key];
-          if (typeof value !== "string" || !value) continue;
-          const real = realOrParent(resolvePathRelativeToConfig(value, configPath));
+      for (const [other, entry] of Object.entries(remaining.agents ?? {})) {
+        for (const kind of ["identity", "user"] as const) {
+          // Where each remaining agent's file is (core's resolveAgentFile), whatever its verdict: a file in this
+          // folder keeps it, refused or not, compared by the disk's own real paths.
+          const file = resolveAgentFile({ configPath, agentId: other, agent: entry, kind });
+          if (!file.ok && file.reason === "unset") continue;
+          const real = realOrParent(file.path);
           if (real && (real === realFolder || within(realFolder, real))) movable = false;
         }
       }
@@ -658,8 +672,15 @@ async function create(body: Json, context: AdminAgentsContext, deps: AdminAgents
   const id = deriveAgentId(name, takenIds(current, context.configPath));
 
   const next = clone(current);
-  const connectorEntry = next.agents?.[connectorAgentId(next)] as unknown as Json | undefined;
-  const userPath = typeof connectorEntry?.userPath === "string" && connectorEntry.userPath ? connectorEntry.userPath : undefined;
+  const connectorId = connectorAgentId(next);
+  const connectorEntry = next.agents?.[connectorId] as unknown as Json | undefined;
+  // The owner profile a new agent shares is the connectors' agent's USER.md, judged by the one resolver (#674, core's
+  // resolveAgentFile). One outside that agent's folder (an absolute path, or one with ..) or in a folder in agents/ spelled
+  // another way is never written into a new agent: it gets no owner profile, and the answer's note says why.
+  const shared = resolveAgentFile({ configPath: context.configPath, agentId: connectorId, agent: connectorEntry, kind: "user" });
+  const sharable = shared.ok && !shared.outside;
+  const userPath = sharable && typeof connectorEntry?.userPath === "string" && connectorEntry.userPath ? connectorEntry.userPath : undefined;
+  const profileNote = sharable || (!shared.ok && shared.reason === "unset") ? undefined : noProfileText(connectorId);
   next.agents = {
     ...(next.agents ?? {}),
     [id]: {
@@ -707,7 +728,7 @@ async function create(body: Json, context: AdminAgentsContext, deps: AdminAgents
   const after = await buildAgentViews(contextWith(context, next), deps);
   return {
     status: 201,
-    body: { ok: true, agent: viewFor(after.views, id), ...(note ? { note } : {}) },
+    body: { ok: true, agent: viewFor(after.views, id), ...(note || profileNote ? { note: [profileNote, note].filter(Boolean).join(" ") } : {}) },
     audit: { action: "agent_created", agentId: id, model, access, talks: talks !== false, identityMode: (identity as Json).mode, ...(persona ? { persona } : {}), ...(touched.length ? { touched } : {}) },
   };
 }

@@ -1,7 +1,6 @@
 export * from "./paths/runtime.js";
 export * from "./paths/agent.js";
 export * from "./paths/agent-folder.js";
-export * from "./paths/agent-folder-path.js";
 export * from "./identity/index.js";
 export * from "./config/index.js";
 export * from "./transcript/index.js";

@@ -48,6 +48,7 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { agentFileProblems } from "../identity/agent-file.js";
 import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
 
 /** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
@@ -452,6 +453,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (identity.error) {
       check(checks, "warn", `agent.${identity.agentId}.load`, `Identity loads for ${identity.agentId}`, identity.error);
     }
+  }
+  // Each agent's configured files as the one resolver judges them (#674, agentFileProblems): one refused (a folder in
+  // agents/ spelled another way) is not used; one outside the agent's folder still loads, but no new agent gets it.
+  {
+    const byAgent = new Map<string, string[]>();
+    for (const problem of agentFileProblems(config, loadedConfig.path)) byAgent.set(problem.agentId, [...(byAgent.get(problem.agentId) ?? []), problem.text]);
+    for (const [agentId, texts] of byAgent) check(checks, "warn", `agent.${agentId}.files`, `Identity and user file paths for ${agentId}`, texts.join("; "));
   }
 
   const sessionMode = config?.session?.mode ?? "single";
