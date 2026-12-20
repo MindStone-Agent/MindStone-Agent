@@ -70,7 +70,7 @@ the installer's title is not matched|R11|packages/mindstone-core/src/identity/ac
 hidden characters are kept in a name|R11|packages/mindstone-gateway/src/agents-api.ts|markdownTitle(markdown)?.replace(HIDDEN, "").trim()|markdownTitle(markdown)?.trim()
 a name is not cut at 80 characters|R11|packages/mindstone-gateway/src/agents-api.ts|[...title].slice(0, NAME_MAX).join("")|title
 an empty identity file reads as formed|R11|packages/mindstone-gateway/src/agents-api.ts|  return !markdown.trim() {PIPE}{PIPE} isPendingMindStoneIdentity(markdown) ? "pending" : "formed";|  return isPendingMindStoneIdentity(markdown) ? "pending" : "formed";
-an identity path is built from an id that isn't one folder name|R11|packages/mindstone-gateway/src/agents-api.ts|  else if (isConfigId(id)) {|  else if (id) {
+an identity path is built from an id that isn't one folder name|R11|packages/mindstone-core/src/identity/agent-file.ts|  } else if (params.fallback && isConfigId(params.agentId)) {|  } else if (params.fallback && params.agentId) {
 the ua- filter matches ua- and UA- only (not a mixed case)|R6|packages/mindstone-gateway/src/agents-api.ts|!Array.isArray(entry) && !hasUserAgentIdPrefix(id);|!Array.isArray(entry) && !/^(ua{PIPE}UA)-/.test(id);
 the default agent id options is refused in lower case only|R5|packages/mindstone-core/src/paths/agent.ts|isReservedRouteId(defaultId) && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)|defaultId === "options" && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)
 an existing default agent id options blocks every save|R5|packages/mindstone-core/src/paths/agent.ts|isReservedRouteId(defaultId) && (checkAll {PIPE}{PIPE} defaultId !== hadDefault)|isReservedRouteId(defaultId) && (true)

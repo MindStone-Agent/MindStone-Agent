@@ -23,6 +23,11 @@ echo "== Agents write API mutation check =="
 MARKER="${WORK}/started"
 : >"${MARKER}"
 
+# The W18 and W19 mutants: "an unreadable agents folder doesn't refuse a create" leaves the loop's bound in place (the
+# create is then refused by the bound, with the wrong sentence); "the agent-<n> ids have no bound" leaves the up-front
+# refusal in place and is reached through W19's 1,000 taken folders; "a create in an unreadable agents folder can run
+# without end" drops both, so the create never answers: the smoke's 10 s client timeout reads that as FAIL W18, and
+# the smoke kills that gateway by its PID and waits for its port to free before it starts another.
 # name | the check that must fail (its id) | file | text to find (exactly once; \n is a line break; {PIPE} is a "|")
 # | replacement. A mutant with two edits in one file separates them with {AND} in both the find and the replacement.
 MUTANTS=""
@@ -140,9 +145,31 @@ a failed undo replaces the save's error|W8|packages/mindstone-gateway/src/agents
 real paths keep the caller's spelling|W16b|packages/mindstone-gateway/src/agents-write.ts|    return realpathSync.native(path);{AND}      return join(realpathSync.native(dirname(path)),|    return realpathSync(path);{AND}      return join(realpathSync(dirname(path)),
 a removal bypasses the folder lookup|W16b|packages/mindstone-gateway/src/agents-write.ts|  const found = agentFolder(root, id);\n  const folder = found.ok ? found.path : join(root, id);|  const found = Object.assign(agentFolder(root, id), { ok: (() => { try { lstatSync(join(root, id)); return true; } catch { return false; } })() });\n  const folder = join(root, id);
 a removal bypasses the folder lookup (Unicode forms)|W16c|packages/mindstone-gateway/src/agents-write.ts|  const found = agentFolder(root, id);\n  const folder = found.ok ? found.path : join(root, id);|  const found = Object.assign(agentFolder(root, id), { ok: (() => { try { lstatSync(join(root, id)); return true; } catch { return false; } })() });\n  const folder = join(root, id);
-the formation read bypasses the folder lookup|W16b|packages/mindstone-gateway/src/index.ts|    const found = agentFolder(resolvePath(configFolder, "agents"), agentId);|    const found = Object.assign(agentFolder(resolvePath(configFolder, "agents"), agentId), { ok: true, path: join(resolvePath(configFolder, "agents"), agentId) });
-the view's identity bypasses the folder lookup|W16b|packages/mindstone-gateway/src/agents-api.ts|    const found = agentFolder(resolvePathRelativeToConfig("agents", configPath), id);|    const found = Object.assign(agentFolder(resolvePathRelativeToConfig("agents", configPath), id), { ok: true, path: join(resolvePathRelativeToConfig("agents", configPath), id) });
-a rename writes through a folder spelled another way|W16b|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (found && !found.ok && found.reason !== "missing") return "outside_agents_folder";{AND}  if (basename(parent) !== basename(dirname(path))) return "outside_agents_folder";|  void found;{AND}  void basename;
+the formation read takes a path the resolver refuses|W17|packages/mindstone-gateway/src/index.ts|  if (!identityFile.ok) return undefined;|  if (!identityFile.ok && identityFile.reason === "unset") return undefined;
+the view's identity reads a path the resolver refuses|W16b|packages/mindstone-gateway/src/agents-api.ts|  if (!file.ok) return "missing";|  if (!file.ok && file.reason === "unset") return "missing";
+the view's name reads a path the resolver refuses|W16b|packages/mindstone-gateway/src/agents-api.ts|  const markdown = file.ok ? readText(file.path) : undefined;|  const markdown = file.ok {PIPE}{PIPE} file.reason !== "unset" ? readText(file.path) : undefined;
+the identity loader reads a path the resolver refuses|W16b|packages/mindstone-core/src/identity/load.ts|  const identityExists = identityFile.ok ? existsSync(identityFile.path) : false;{AND}  if (!identityFile.ok {PIPE}{PIPE} !identityExists) {|  const identityExists = "path" in identityFile ? existsSync(identityFile.path) : false;{AND}  if (!("path" in identityFile) {PIPE}{PIPE} !identityExists) {
+activation writes a file the resolver refuses|W17|packages/mindstone-core/src/identity/activation.ts|  if (!identityFile.ok) throw new Error(|  if (!identityFile.ok && Date.now() < 0) throw new Error(
+a rename takes a path the resolver refuses|W17|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (!file.ok) return { ok: false, reason: file.reason === "unset" ? "no_identity_file" : "outside_agents_folder" };|  if (!file.ok && file.reason === "unset") return { ok: false, reason: "no_identity_file" };
+a folder below agents/ stored under another spelling is taken|W17|packages/mindstone-core/src/identity/agent-file.ts|      if (!found.ok) return found.reason === "missing" ? undefined : found.reason;|      if (!found.ok) return undefined;
+only the first folder below agents/ is looked up by its exact name|W16b|packages/mindstone-core/src/identity/agent-file.ts|    for (const name of rel.split(sep).slice(0, -1)) {|    for (const name of rel.split(sep).slice(0, -1).slice(0, 1)) {
+a path into the agents folder by another spelling or a link is taken|W17|packages/mindstone-core/src/identity/agent-file.ts|      return stored.every((name, at) => name === tail[at]) && named[named.length - stored.length - 1] === basename(root) ? undefined : "case_twin";|      return undefined;
+the disk's own folding is not asked|W16b|packages/mindstone-core/src/paths/agent-folder.ts|    lstatSync(join(agentsDir, id));\n    return { ok: false, reason: "case_twin" };|    return { ok: false, reason: "missing" };
+the doctor doesn't name an agent's refused or outside file|W21|packages/mindstone-core/src/doctor/doctor.ts|    for (const [agentId, texts] of byAgent) check(|    for (const [agentId, texts] of byAgent) if (Date.now() < 0) check(
+a new agent is given an owner profile outside its folder|W21|packages/mindstone-gateway/src/agents-write.ts|  const sharable = shared.ok && !shared.outside;|  const sharable = shared.ok;
+combining marks on two lines join into one run|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|\t]/g, " "))) return "has a control|\t]/g, ""))) return "has a control
+a starter text may hold variation selectors|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (IDENTITY_SELECTOR_REFUSED.test(value)) return|  if (IDENTITY_SELECTOR_REFUSED.test(value) && Date.now() < 0) return
+a second emoji selector in a row is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|]{PIPE}(?:^{PIPE}[\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\uFE0F/u;|]/u;
+a description's text presentation selector is refused|W4|packages/mindstone-core/src/config/agent-description.ts|\u034F\u115F|\u034F\uFE0E\u115F
+an unreadable agents folder doesn't refuse a create|W18|packages/mindstone-gateway/src/agents-write.ts|    if ((error as NodeJS.ErrnoException).code !== "ENOENT") refuse(409, "id_taken", AGENTS_FOLDER_UNREADABLE_TEXT, "name");|    void error;
+the agent-<n> ids have no bound|W19|packages/mindstone-gateway/src/agents-write.ts|  for (let n = 1; n <= AGENT_N_MAX; n += 1) {|  for (let n = 1; ; n += 1) {
+a create in an unreadable agents folder can run without end|W18|packages/mindstone-gateway/src/agents-write.ts|    if ((error as NodeJS.ErrnoException).code !== "ENOENT") refuse(409, "id_taken", AGENTS_FOLDER_UNREADABLE_TEXT, "name");{AND}  for (let n = 1; n <= AGENT_N_MAX; n += 1) {|    void error;{AND}  for (let n = 1; ; n += 1) {
+the admin USER.md route resolves userPath itself|W20|packages/mindstone-gateway/src/index.ts|  const target = userFile.path;|  const target = resolvePath(dirname(configPath), String(config?.agents?.[agentId]?.userPath));
+the formation read resolves identityPath under a name of its own|W20|packages/mindstone-gateway/src/index.ts|    identity = readFileSync(identityFile.path, "utf-8");|    const own = config.agents[agentId]?.identityPath;\n    identity = readFileSync(own ? resolvePath(dirname(configPath ?? ""), own) : identityFile.path, "utf-8");
+a removal reads another agent's setting by a computed key|W20|packages/mindstone-gateway/src/agents-write.ts|          const file = resolveAgentFile({ configPath, agentId: other, agent: entry, kind });|          const file = resolveAgentFile({ configPath, agentId: other, agent: { [kind === "identity" ? "identityPath" : "userPath"]: (entry as unknown as Json)[kind === "identity" ? "identityPath" : "userPath"] }, kind });
+the path check misses a path call given the setting (R1)|W20|scripts/check-agent-file-paths.mjs|    if (args.some((text) => SETTING.test(text))) findings.push(|    if (Date.now() < 0) findings.push(
+the path check misses a name holding the setting (R2)|W20|scripts/check-agent-file-paths.mjs|    for (const alias of aliases) {|    for (const alias of []) {
+the path check misses the setting read by a computed key (R3)|W20|scripts/check-agent-file-paths.mjs|    if (SETTING_STRING.test(entry.trimmed)) findings.push(|    if (Date.now() < 0) findings.push(
 EOT
 
 # One helper for the table (scripts written to the work folder, never run from stdin):
@@ -187,6 +214,14 @@ if (command === "parse") {
     if (m.finds.length !== m.replaces.length) { problems.push(`${m.name}: the find and replacement have different numbers of edits`); continue; }
     const result = applied(m, readFileSync(join(b, m.file), "utf8"));
     if (result.error) { problems.push(`${m.name}: ${result.error}`); continue; }
+    if (/\.(mjs|cjs|js)$/.test(m.file)) {
+      // A script mutant: node's own parser on the mutated copy.
+      const scratch = join(process.env.MUTANT_PARSE_DIR, `parse-${m.index}${m.file.slice(m.file.lastIndexOf("."))}`);
+      writeFileSync(scratch, result.text);
+      const checked = require("node:child_process").spawnSync(process.execPath, ["--check", scratch], { encoding: "utf8" });
+      if (checked.status !== 0) problems.push(`${m.name}: does not parse (node --check): ${(checked.stderr || "").split("\n").find(Boolean) ?? ""}`);
+      continue;
+    }
     if (!m.file.endsWith(".ts")) continue;
     const out = ts.transpileModule(result.text, { reportDiagnostics: true, fileName: m.file, compilerOptions: { module: ts.ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022 } });
     const errors = (out.diagnostics ?? []).filter((d) => d.category === ts.DiagnosticCategory.Error);
@@ -232,7 +267,8 @@ node "${WORK}/mutants.cjs" parse "${WORK}/mutants.txt" "${WORK}/mutants.jsonl"
 # The parse sweep: every mutant's edits apply exactly once and the result parses as TypeScript. And the smoke parses.
 bash -n "${PROJECT_ROOT}/scripts/smoke-agents-write-api.sh" || { echo "the smoke does not parse (bash -n)"; exit 1; }
 # In anchors-only mode the loop below names each stale anchor by its mutant, so the sweep would only stop it early.
-anchors_only || node "${WORK}/mutants.cjs" sweep "${WORK}/mutants.jsonl" "${PROJECT_ROOT}" || { echo "the parse sweep failed"; exit 1; }
+mkdir -p "${WORK}/parse"
+anchors_only || MUTANT_PARSE_DIR="${WORK}/parse" node "${WORK}/mutants.cjs" sweep "${WORK}/mutants.jsonl" "${PROJECT_ROOT}" || { echo "the parse sweep failed"; exit 1; }
 # Which mutants run: all, or the filter's. A filter that matches nothing fails.
 node "${WORK}/mutants.cjs" select "${WORK}/mutants.jsonl" "${WORK}/selected.jsonl" || exit 1
 
@@ -282,6 +318,11 @@ while IFS= read -r row; do
     echo "NOT APPLICABLE: ${name} on a case-sensitive filesystem"
     continue
   fi
+  # W18 needs an agents folder that can't be listed at mode 000, which root lists anyway (the smoke says N/A there).
+  if ! anchors_only && [[ "${expect}" == "W18" && "$(id -u)" == 0 ]]; then
+    echo "NOT APPLICABLE: ${name} when running as root"
+    continue
+  fi
   if ! anchors_only && [[ "${expect}" == "W16c" && -z "${form_insensitive}" ]]; then
     echo "NOT APPLICABLE: ${name} on a filesystem that keeps Unicode forms apart"
     continue
@@ -289,6 +330,7 @@ while IFS= read -r row; do
   total=$((total + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   rsync -a "${PROJECT_ROOT}/docs/" "${WORK}/tree/docs/"
+  rsync -a "${PROJECT_ROOT}/scripts/" "${WORK}/tree/scripts/"
   if ! node "${WORK}/mutants.cjs" apply "${row}" "${WORK}/tree"; then
     anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); echo "BROKEN: ${name} (text not found once)"; continue
   fi

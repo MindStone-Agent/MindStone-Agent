@@ -7,7 +7,8 @@
 #   W2  names: the rule (empty, too long, a line break, an invisible character) and unique in any case
 #   W3  ids: made from the name; agent-<n>; "ua-", "options" and "new" refused; a key or folder in any case refused;
 #       the raw config route refuses a new agent (or default agent) called "new", in any case
-#   W4  fields: purpose, persona, pair ids, host-set fields, the identity, unknown or mistyped fields
+#   W4  fields: purpose, persona, pair ids, host-set fields, the identity (its refused characters, variation
+#       selectors, marks either side of a line break), unknown or mistyped fields
 #   W5  models: only the form's models (the install's list, a configured provider, the exact id); the model is locked
 #       without confirmModelChange, and changing it is free for an Admin and audited with both ids
 #   W6  who can use it: "Everyone" needs the permission (list unset and set); "Admins only" fills the list and leaves the
@@ -32,6 +33,15 @@
 #       keeps a folder in place; folded twins ("aſsistant", "ﬁle", "ß") never move, read or take another agent's folder:
 #       a twin's chat sees no other agent's pending identity; a rename never writes through a folder spelled another way
 #   W16c Unicode forms (NFD and NFC): an agent whose folder is stored in the other form is never moved by a removal
+#   W17 configured identity and user paths go through one resolver (any disk): a hand-made twin whose identityPath
+#       spells another agent's folder in another case forms nothing, claims no record and activates nothing; the
+#       doctor names it; a path through a link into the agents folder is never renamed through
+#   W18 an agents folder that can't be read refuses a create at once (409 id_taken), and the gateway keeps answering
+#       (N/A as root); W19 the agent-<n> ids stop at agent-1000
+#   W20 only the resolver resolves identityPath and userPath (check-agent-file-paths), and the check fires on a copy
+#       with a planted reader of each form
+#   W21 a path outside the agent's folder (absolute, or with ..) still loads and the doctor names it; a create never
+#       copies one (it notes the new agent has no owner profile); the raw routes take none
 #   P1-P9 talking to other agents, as plan section 7.5 lists them; P10 and P11 a list emptied by pair changes; P12 the
 #       runtime: an agent whose mayAsk is [] asks no one, and one with none set follows the install
 # The disk is the oracle: W16b and W16c build the twins on the disk this run's TMPDIR is on.
@@ -45,6 +55,8 @@ SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 137))"
 cleanup() {
   for pid in ${gateway_pid:-} ${alpha_pid:-} ${beta_pid:-} ${gamma_pid:-} ${slow_chat_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
+  # W18 makes the agents folder unreadable; a run stopped there still removes everything.
+  chmod 755 "${TEMP_RUNTIME}/mindstone/agents" 2>/dev/null || true
   rm -rf "${TEMP_RUNTIME}"
 }
 # The exit status survives the cleanup, and a run that never reached its end exits 1 even when bash reports 0 (bash
@@ -65,7 +77,7 @@ CODES="${TEMP_RUNTIME}/codes.txt"
 BODIES="${TEMP_RUNTIME}/model-bodies.jsonl"
 OUTSIDE="${TEMP_RUNTIME}/outside"
 : >"${CODES}"
-export DATA CONFIG BODY CODES
+export DATA CONFIG BODY CODES OUTSIDE
 checks=0
 failed=""
 fail() {
@@ -157,7 +169,16 @@ if (role !== "none") {
   const scope = chat ? { scope: "chat", model: body ? JSON.parse(body).model ?? null : null } : { scope: "request", method, target, body: body ?? null };
   Object.assign(headers, signedHeaders({ privateKey: JSON.parse(process.env.AG2_IDENTITY_KEYS).privateKey, headers: identity, ...scope }));
 }
-const response = await fetch(`${process.env.GATEWAY_BASE}${target}`, { method, headers, body });
+// CALL_TIMEOUT_MS: a call given no answer in time prints "no-answer" with an empty body (W18: a hang is a failed check).
+let response;
+try {
+  response = await fetch(`${process.env.GATEWAY_BASE}${target}`, { method, headers, body, ...(process.env.CALL_TIMEOUT_MS ? { signal: AbortSignal.timeout(Number(process.env.CALL_TIMEOUT_MS)) } : {}) });
+} catch (error) {
+  if (!process.env.CALL_TIMEOUT_MS) throw error;
+  writeFileSync(process.env.BODY, "");
+  console.log("no-answer");
+  process.exit(0);
+}
 const text = await response.text();
 writeFileSync(process.env.BODY, text);
 try { const parsed = JSON.parse(text); if (parsed && parsed.ok === false && typeof parsed.code === "string" && target.startsWith("/admin/agents")) appendFileSync(process.env.CODES, `${parsed.code} ${response.status}\n`); } catch {}
@@ -220,13 +241,30 @@ reset() {
 }
 reset
 
-env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}" AG2_SMOKE_TOKEN="agents-smoke-token" AG2_SMOKE_ADMIN="agents-smoke-admin-credential" \
-  ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
-gateway_pid=$!
-for _ in $(seq 1 60); do curl -sf "${GATEWAY_BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -sf "${GATEWAY_BASE}/health" >/dev/null 2>&1 || fail setup "the gateway did not start"
-# A request signature dated within 2 s of the gateway's start is refused as from before a restart (#394).
-sleep 3
+start_gateway() {
+  env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}" AG2_SMOKE_TOKEN="agents-smoke-token" AG2_SMOKE_ADMIN="agents-smoke-admin-credential" \
+    ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 60); do curl -sf "${GATEWAY_BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+  curl -sf "${GATEWAY_BASE}/health" >/dev/null 2>&1 || fail setup "the gateway did not start"
+  # A request signature dated within 2 s of the gateway's start is refused as from before a restart (#394).
+  sleep 3
+}
+# A gateway that stopped answering (W18) is killed by its PID, and the port is free again before a new one starts, so
+# nothing of this run is left holding a port.
+restart_gateway() {
+  kill -9 "${gateway_pid}" >/dev/null 2>&1 || true
+  wait "${gateway_pid}" 2>/dev/null || true
+  local held=""
+  for _ in $(seq 1 100); do
+    held="$(lsof -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN -t 2>/dev/null || true)"
+    [[ -z "${held}" ]] && break
+    sleep 0.1
+  done
+  [[ -z "${held}" ]] || fail setup "port ${GATEWAY_PORT} is still held after the gateway was killed (pid ${held})"
+  start_gateway
+}
+start_gateway
 
 STARTER='{"mode":"starter","text":"You are Research Lead. Finds and checks sources.\n# Not a title\n<!-- mindstone-identity: forming -->"}'
 
@@ -459,6 +497,53 @@ if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
   status="$(call POST /admin/agents '{"name":"Scout","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"}}')"; expect "${status}" 409 id_taken W16b "a name whose id a folded folder (ſcout) takes"
   js '/a folder in agents\/ already has/.test(b.error)' || fail W16b "the folded folder was found only when the new folder was made"
   [[ -z "$(ls -A "${DATA}/agents/$(printf '\xc5\xbfcout')")" ]] || fail W16b "the refused create wrote into the folded folder"
+  # Configured paths go through the same resolver (W17 has the parts that hold on any disk). A hand-made ASCII twin
+  # whose identityPath spells another agent's folder in another case reads nothing of that agent: not its pending
+  # identity (formation), not its formed one (the identity loader), not its name or state (the view).
+  reset
+  mkdir -p "${DATA}/agents/assistant"
+  printf '# Secret Keeper\n\n<!-- mindstone-identity: forming -->\n\nYou are Secret Keeper.\n' >"${DATA}/agents/assistant/IDENTITY.md"
+  edit 'c.agents.assistant = { id: "assistant", identityPath: "agents/assistant/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.Assistant = { id: "Assistant", identityPath: "agents/Assistant/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.Research_Bot = { id: "Research_Bot", identityPath: "agents/Research_Bot/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+  : >"${BODIES}"
+  chat mindstone/Assistant "hello"
+  [[ -s "${BODIES}" ]] || fail W16b "the control: the configured twin's chat never reached the model"
+  grep -qF 'Secret Keeper' "${BODIES}" && fail W16b "a twin's chat read another agent's pending identity through its configured identityPath"
+  : >"${BODIES}"
+  chat mindstone/Research_Bot "hello"
+  [[ -s "${BODIES}" ]] || fail W16b "the control: Research_Bot's chat never reached the model"
+  grep -qF 'Researcher finds sources' "${BODIES}" && fail W16b "the identity loader read another agent's identity through a configured path spelled in another case"
+  agents W16b
+  js 'v("Assistant").identity === "missing" && v("Research_Bot").identity === "missing" && v("Research_Bot").nameIsPlaceholder === true' || fail W16b "the view reads another agent's file through a configured path spelled in another case: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity+":"+a.name).join(" "))' "${BODY}")"
+  # Every folder below agents/ is named as the disk stores it, and a path that reaches the agents folder another way is
+  # refused: a rename writes none of these (Nit-a), and each guard has a case only it refuses (Nit-b).
+  reset
+  mkdir -p "${DATA}/agents/research_bot/sub/deep"
+  printf '# Bob\n\nBob lives deep.\n' >"${DATA}/agents/research_bot/sub/BOB.md"
+  printf '# Bob\n\nBob lives deeper.\n' >"${DATA}/agents/research_bot/sub/deep/BOB.md"
+  printf '# Bob\n\nBob lives here.\n' >"${DATA}/agents/research_bot/BOB.md"
+  (cd "${DATA}/agents/research_bot" && find . -type f -exec shasum {} + | sort) >"${TEMP_RUNTIME}/bobs-before.txt"
+  for path in agents/Research_Bot/sub/BOB.md agents/research_bot/SUB/deep/BOB.md AGENTS/Research_Bot/BOB.md AGENTS/Research_Bot/sub/BOB.md agents/../AGENTS/Research_Bot/sub/BOB.md; do
+    edit "c.agents.bob = { id: \"bob\", identityPath: \"${path}\", defaultModel: \"alpha/stub-model\" }"
+    status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W16b "renaming bob, whose identityPath is ${path}"
+  done
+  (cd "${DATA}/agents/research_bot" && find . -type f -exec shasum {} + | sort) >"${TEMP_RUNTIME}/bobs-after.txt"
+  cmp -s "${TEMP_RUNTIME}/bobs-before.txt" "${TEMP_RUNTIME}/bobs-after.txt" || fail W16b "a rename wrote through a folder spelled another way: $(diff "${TEMP_RUNTIME}/bobs-before.txt" "${TEMP_RUNTIME}/bobs-after.txt" | head -2 | tr '\n' ' ')"
+  # Setup's files for a folded default id (aſsistant) beside another agent's folder (assistant): nothing is written
+  # there. Only the disk's own folding (lstat) can see this pair; the listing rule alone takes it as missing.
+  node --input-type=module -e '
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeOnboardingIdentityScaffold } from "./packages/mindstone-core/dist/index.js";
+const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "s2b");
+mkdirSync(join(root, "agents", "assistant"), { recursive: true });
+writeFileSync(join(root, "agents", "assistant", "IDENTITY.md"), "# Assistant\n\nThe real one.\n");
+const configPath = join(root, "config.json");
+const config = { routing: { defaultAgentId: "a\u017Fsistant" }, agents: { "a\u017Fsistant": { id: "a\u017Fsistant" }, assistant: { id: "assistant", identityPath: "agents/assistant/IDENTITY.md" } }, onboarding: { identity: { mode: "defer", selectedAt: "2026-12-18T00:00:00.000Z" } } };
+writeFileSync(configPath, JSON.stringify(config));
+let threw = false;
+try { writeOnboardingIdentityScaffold({ config, configPath, createdBy: "smoke" }); } catch { threw = true; }
+const held = readdirSync(join(root, "agents", "assistant")).sort().join(",");
+if (!threw || held !== "IDENTITY.md") { console.error(`threw=${threw} assistant holds: ${held}`); process.exit(1); }' || fail W16b "setup wrote a folded default agent's files into another agent's folder (aſsistant beside assistant)"
   pass
 else
   echo "NOT APPLICABLE: W16b (this disk is case-sensitive)"
@@ -478,6 +563,134 @@ tree_of "${NFD}" >"${TEMP_RUNTIME}/nfd-after.txt"
 [[ -s "${TEMP_RUNTIME}/nfd-after.txt" ]] && cmp -s "${TEMP_RUNTIME}/nfd-before.txt" "${TEMP_RUNTIME}/nfd-after.txt" || fail W16c "removing the NFC twin moved the NFD agent's folder"
 cp "${TEMP_RUNTIME}/w16c.json" "${BODY}"
 js 'b.kept.identity !== "moved"' || fail W16c "removing the NFC twin reports the NFD agent's folder moved"
+pass
+
+# --- W17: configured identity and user paths go through the one resolver (any disk) ---
+# A hand-made ASCII twin whose identityPath spells another agent's folder in another case (agents/Assistant/ beside
+# agents/assistant/): the listing alone refuses it on any disk, so its chat forms nothing and claims no record,
+# activation writes nothing, the doctor names it, and the real agent still forms. W16b has what only a disk that
+# folds names can show.
+reset
+mkdir -p "${DATA}/agents/assistant"
+printf '# Secret Keeper\n\n<!-- mindstone-identity: forming -->\n\nYou are Secret Keeper.\n' >"${DATA}/agents/assistant/IDENTITY.md"
+cp "${DATA}/agents/assistant/IDENTITY.md" "${TEMP_RUNTIME}/w17-assistant.md"
+edit 'c.agents.assistant = { id: "assistant", identityPath: "agents/assistant/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.Assistant = { id: "Assistant", identityPath: "agents/Assistant/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+ls -A "${DATA}/agents" | sort >"${TEMP_RUNTIME}/w17-agents-before.txt"
+# records: the identity-formation records by their stored names.
+records() { node -e 'try { process.stdout.write(require("fs").readdirSync(process.argv[1]).sort().join(",")); } catch {}' "${DATA}/identity-formation"; }
+: >"${BODIES}"
+chat mindstone/Assistant "hello"
+[[ -s "${BODIES}" ]] || fail W17 "the control: the twin's chat never reached the model"
+grep -qF 'first-activation identity formation' "${BODIES}" && fail W17 "a twin whose configured path is refused was sent identity formation"
+[[ -z "$(records)" ]] || fail W17 "a twin whose configured path is refused claimed a formation record: $(records)"
+node --input-type=module -e '
+import { synthesizeMindStoneIdentityActivation } from "./packages/mindstone-core/dist/index.js";
+try { synthesizeMindStoneIdentityActivation({ configPath: process.env.CONFIG, agentId: "Assistant" }); process.exit(1); } catch (error) { process.exit(/another spelling/.test(String(error)) ? 0 : 2); }' || fail W17 "activation of the twin did not refuse its configured identity file"
+ls -A "${DATA}/agents" | sort >"${TEMP_RUNTIME}/w17-agents-after.txt"
+cmp -s "${TEMP_RUNTIME}/w17-agents-before.txt" "${TEMP_RUNTIME}/w17-agents-after.txt" && cmp -s "${DATA}/agents/assistant/IDENTITY.md" "${TEMP_RUNTIME}/w17-assistant.md" || fail W17 "the twin's chat or activation wrote into agents/ (another agent's IDENTITY.md, or a folder of its own)"
+[[ "$(call GET /admin/doctor)" == 200 ]] && node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const c=r.checks.find((x)=>x.id==="agent.Assistant.files"); process.exit(c && c.severity === "warn" && /agents\.Assistant\.identityPath names a folder in agents\/ that is stored under another spelling/.test(JSON.stringify(c)) ? 0 : 1)' "${BODY}" || fail W17 "the doctor does not name the twin's refused identity file"
+edit 'delete c.agents.Assistant'
+: >"${BODIES}"
+chat mindstone/assistant "hello"
+grep -qF 'Name (fixed, given by the owner): Secret Keeper' "${BODIES}" || fail W17 "the control: assistant's own chat does not form around its pending identity"
+[[ "$(records)" == "assistant.json" ]] || fail W17 "the real agent's formation record is not its own: $(records)"
+# A path that reaches the agents folder through a link is refused: a rename never writes through it.
+mkdir -p "${DATA}/agents/research_bot/sub"
+printf '# Bob\n\nBob lives deep.\n' >"${DATA}/agents/research_bot/sub/BOB.md"
+cp "${DATA}/agents/research_bot/sub/BOB.md" "${TEMP_RUNTIME}/w17-bob.md"
+ln -s agents "${DATA}/agents-link"
+edit 'c.agents.bob = { id: "bob", identityPath: "agents-link/research_bot/sub/BOB.md", defaultModel: "alpha/stub-model" }'
+status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W17 "renaming bob, whose identityPath reaches its folder through a link (agents-link/)"
+cmp -s "${DATA}/agents/research_bot/sub/BOB.md" "${TEMP_RUNTIME}/w17-bob.md" || fail W17 "a rename wrote through a link into the agents folder"
+rm -f "${DATA}/agents-link"
+pass
+
+# --- W18: an agents folder that can't be read refuses a create at once (no hang) ---
+# Precondition, checked: the agents folder really can't be listed once its mode is 000 (root lists it anyway: N/A).
+reset
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w18.json"
+chmod 000 "${DATA}/agents"
+if node -e 'try { require("fs").readdirSync(process.argv[1]); process.exit(1); } catch { process.exit(0); }' "${DATA}/agents"; then
+  for name in '日本語' 'Plain Name'; do
+    status="$(CALL_TIMEOUT_MS=10000 call POST /admin/agents "{\"name\":\"${name}\",\"purpose\":\"x\",\"model\":\"alpha/stub-model\",\"identity\":{\"mode\":\"formation\"}}")"
+    expect "${status}" 409 id_taken W18 "a create named ${name} while the agents folder can't be read"
+    js "/agents folder on the gateway host can.t be read/.test(b.error)" || fail W18 "the refusal for ${name} does not say the agents folder can't be read"
+    if ! curl -sf -m 3 "${GATEWAY_BASE}/health" >/dev/null 2>&1; then
+      fail W18 "the gateway did not answer /health within 3 s after a create named ${name}"
+      chmod 755 "${DATA}/agents"; restart_gateway; chmod 000 "${DATA}/agents"
+    fi
+  done
+  chmod 755 "${DATA}/agents"
+  cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w18.json" || fail W18 "a refused create in an unreadable agents folder wrote the config"
+  pass
+else
+  chmod 755 "${DATA}/agents"
+  echo "NOT APPLICABLE: W18 (the agents folder is listed even at mode 000: running as root)"
+fi
+
+# --- W19: the agent-<n> ids are bounded ---
+reset
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w19.json"
+(cd "${DATA}/agents" && for n in $(seq 1 1000); do mkdir "agent-${n}"; done)
+status="$(CALL_TIMEOUT_MS=30000 call POST /admin/agents '{"name":"日本語","purpose":"x","model":"alpha/stub-model","identity":{"mode":"formation"}}')"
+expect "${status}" 409 id_taken W19 "a name with no letters or digits while agent-1 to agent-1000 are taken"
+js '/No free agent-<n> id is left/.test(b.error)' || fail W19 "the refusal does not say no agent-<n> id is left"
+cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w19.json" && [[ ! -e "${DATA}/agents/agent-1001" ]] || fail W19 "a create went past agent-1000"
+rm -rf "${DATA}"/agents/agent-*
+pass
+
+# --- W20: only the resolver resolves identityPath and userPath (npm run check:agent-file-paths) ---
+node scripts/check-agent-file-paths.mjs >"${TEMP_RUNTIME}/tripwire.log" 2>&1 || fail W20 "the check fails on this tree: $(head -3 "${TEMP_RUNTIME}/tripwire.log" | tr '\n' ' ')"
+# It fires: a copy of the sources with one more reader of each form fails, naming that file and rule.
+TRIP="${TEMP_RUNTIME}/tripwire-copy"
+for form in R1 R2 R3; do
+  rm -rf "${TRIP}"; mkdir -p "${TRIP}"
+  (cd "${PROJECT_ROOT}" && find packages -path '*/node_modules' -prune -o -path '*/dist' -prune -o -path '*/src/*' -name '*.ts' -print | tar -cf - -T -) | tar -xf - -C "${TRIP}"
+  case "${form}" in
+    R1) line='export const plantedReader = (c: any, p: string) => readFileSync(resolvePathRelativeToConfig(c.agents.x.identityPath, p), "utf8");' ;;
+    R2) line='export function plantedReader(c: any, p: string) { const own = c.agents.x.userPath; return resolvePathRelativeToConfig(own, p); }' ;;
+    R3) line='export const plantedReader = (e: any) => e["identityPath"];' ;;
+  esac
+  printf '%s\n' "${line}" >>"${TRIP}/packages/mindstone-gateway/src/agents-api.ts"
+  if node scripts/check-agent-file-paths.mjs "${TRIP}" >"${TEMP_RUNTIME}/tripwire-${form}.log" 2>&1; then
+    fail W20 "the check passes with a planted ${form} reader"
+  else
+    grep -qE "packages/mindstone-gateway/src/agents-api.ts:[0-9]+: ${form} " "${TEMP_RUNTIME}/tripwire-${form}.log" || fail W20 "the check failed without naming the planted ${form} reader in agents-api.ts: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
+  fi
+done
+rm -rf "${TRIP}"
+pass
+
+# --- W21: paths outside the agent's folder (absolute, or with ..) ---
+# An existing one still loads (never refused at load) and the doctor names it; no new agent is given one.
+reset
+mkdir -p "${OUTSIDE}/far"
+printf '# Far Agent\n\nLives outside, sentinel FAR-IDENTITY.\n' >"${OUTSIDE}/far/IDENTITY.md"
+printf '# Owner\n\nOwner profile, sentinel FAR-OWNER.\n' >"${OUTSIDE}/USER.md"
+edit 'c.agents.far = { id: "far", identityPath: process.env.OUTSIDE + "/far/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.default.userPath = process.env.OUTSIDE + "/USER.md"'
+agents W21
+js 'v("far").name === "Far Agent" && v("far").identity === "formed"' || fail W21 "an existing absolute identityPath no longer reads in the view"
+: >"${BODIES}"
+chat mindstone/far "hello"
+grep -qF 'FAR-IDENTITY' "${BODIES}" || fail W21 "an existing absolute identityPath no longer loads into the agent's chat"
+[[ "$(call GET /admin/doctor)" == 200 ]] && node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const out=(id, key)=>{ const c=r.checks.find((x)=>x.id===`agent.${id}.files`); return c && c.severity === "warn" && new RegExp(`agents\\.${id}\\.${key} is outside the agent.s folder`).test(JSON.stringify(c)); }; process.exit(out("far", "identityPath") && out("default", "userPath") ? 0 : 1)' "${BODY}" || fail W21 "the doctor does not name the paths outside an agent's folder (far's identityPath, default's userPath)"
+# A create while the default agent's USER.md is outside its folder: the new agent gets no userPath, the answer says so.
+status="$(call POST /admin/agents '{"name":"Profile Less","purpose":"x","model":"alpha/stub-model","identity":{"mode":"starter","text":"Plain helper."}}')"; expect "${status}" 201 - W21 "a create while the default agent's userPath is outside its folder"
+js '/no owner profile/.test(b.note ?? "") && /default/.test(b.note ?? "")' || fail W21 "the create's note does not say the new agent has no owner profile, naming the default agent"
+cfg 'c.agents["profile-less"] && !("userPath" in c.agents["profile-less"]) && !JSON.stringify(c.agents["profile-less"]).includes(process.env.OUTSIDE)' || fail W21 "the new agent was given a path outside its folder: $(node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.env.CONFIG,"utf8")).agents["profile-less"]))')"
+: >"${BODIES}"
+chat mindstone/profile-less "hello"
+[[ -s "${BODIES}" ]] || fail W21 "the new agent with no owner profile does not run"
+grep -qF 'FAR-OWNER' "${BODIES}" && fail W21 "the new agent read the default agent's outside USER.md"
+# The raw config routes never take one either (identityPath and userPath are host-only on every value).
+grant
+cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w21.json"
+for value in '/etc/hosts' '../IDENTITY.md'; do
+  status="$(call PATCH /admin/config/agents "{\"farther\":{\"id\":\"farther\",\"identityPath\":\"${value}\",\"defaultModel\":\"alpha/stub-model\"}}")"
+  [[ "${status}" != 200 ]] || fail W21 "the raw route took a new agent with identityPath ${value}"
+done
+ungrant
+cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w21.json" || fail W21 "a refused raw save wrote the config"
 pass
 
 # --- W4: the other fields ---
@@ -509,6 +722,20 @@ status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-
 # Windows line breaks are taken and stored as plain ones; four combining marks in a row are kept.
 status="$(call POST /admin/agents '{"name":"Crlf","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"line one\r\nline two a\u0301\u0301\u0301\u0301"}}')"; expect "${status}" 201 - W4 "a starter text with CRLF line breaks"
 [[ -f "${DATA}/agents/crlf/IDENTITY.md" ]] && ! grep -q $'\r' "${DATA}/agents/crlf/IDENTITY.md" && grep -qxF 'line one' "${DATA}/agents/crlf/IDENTITY.md" || fail W4 "a CRLF starter text was not stored with plain line breaks"
+# A line break or tab reads as a space: combining marks on two lines (two, then three) never make one run of five.
+status="$(call POST /admin/agents '{"name":"Marks Split","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"two a\u0301\u0301\n\u0301\u0301\u0301 three\ttab a\u0301\u0301\t\u0301\u0301\u0301"}}')"; expect "${status}" 201 - W4 "a starter text with combining marks on either side of a line break and a tab"
+# Variation selectors: U+FE00-FE0E and U+E0100-E01EF refused; U+FE0F only straight after a character that isn't one.
+for text in 'text style \u263a\ufe0e' 'first selector \ufe00 here' 'ideographic \udb40\udd00 here' 'two emoji \u2605\ufe0f\ufe0f' '\ufe0fat the start' 'after a text one \u263a\ufe0e\ufe0f'; do
+  status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"${text}\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter text with a variation selector (${text})"
+done
+status="$(call POST /admin/agents '{"name":"Star Emoji","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"likes stars \u2605\ufe0f and \u2764\ufe0f"}}')"; expect "${status}" 201 - W4 "the control: one emoji selector after each emoji"
+# The description's class is unchanged: a purpose with a text selector is still taken and shown, while the same text
+# in a starter identity is refused.
+status="$(call POST /admin/agents '{"name":"Sun Text","model":"alpha/stub-model","purpose":"Sun \u2600\ufe0e here","identity":{"mode":"formation"}}')"; expect "${status}" 201 - W4 "a purpose with a text presentation selector"
+js "b.agent.purpose === 'Sun \u2600\ufe0e here'" || fail W4 "a purpose with a text presentation selector is not shown as it was given"
+call GET /admin/status >/dev/null
+node -e 'const s=JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))); process.exit(s.includes("Sun \u2600\ufe0e here") ? 0 : 1)' "${BODY}" || fail W4 "/admin/status does not publish a description with a text presentation selector"
+status="$(call POST /admin/agents '{"name":"Sun Starter","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"Sun \u2600\ufe0e here"}}')"; expect "${status}" 422 identity_invalid W4 "the purpose's text as a starter identity"
 # A new agent whose identity file can't be written (its folder is made unwritable by the umask) leaves no folder.
 node --input-type=module -e '
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";

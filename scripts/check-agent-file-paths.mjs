@@ -1,0 +1,126 @@
+#!/usr/bin/env node
+// One resolver for an agent's identity and user files (#674): only packages/mindstone-core/src/identity/agent-file.ts
+// (resolveAgentFile) turns an agent's `identityPath` or `userPath` into a path. This check fails, naming the file and
+// line, when any other TypeScript source under packages/*/src does it itself. Three rules, on code lines (comments are
+// skipped):
+//   R1  a path call (resolvePathRelativeToConfig, resolvePath, resolve, join, relative, dirname, basename, isAbsolute,
+//       a node:fs read, write, stat, link or remove, realpathSync, realOrParent, readText) whose arguments, on that
+//       line, name identityPath or userPath;
+//   R2  a name given the value of `.identityPath` or `.userPath` (`const own = entry.identityPath`, or a
+//       destructuring `{ identityPath: own }`) that a path call in the same file is then given;
+//   R3  the setting's name as a string ("identityPath", 'userPath'), the way a computed key (`entry[key]`) reads it.
+// The resolver's own file is the only one allowed to do any of this; EXCEPTIONS lists each other line that names a
+// setting as text without reading it, with its reason. Usage: node scripts/check-agent-file-paths.mjs [<repo root>]
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(process.argv[2] ?? join(fileURLToPath(new URL(".", import.meta.url)), ".."));
+const RESOLVER = "packages/mindstone-core/src/identity/agent-file.ts";
+/** Lines that name a setting as text and resolve nothing: file, the exact line (trimmed), and why. */
+const EXCEPTIONS = [
+  {
+    file: "packages/mindstone-gateway/src/agents-write.ts",
+    line: 'const HOST_SET_FIELDS = ["identityPath", "userPath"];',
+    why: "the field names a request body may not carry (refused with host_only); nothing is read from the config",
+  },
+  {
+    file: "packages/mindstone-core/src/wizard/config.ts",
+    line: '}): Promise<Pick<MindStoneOnboardingResult, "identityPath" | "userPath" | "identityCreated" | "userCreated">> {',
+    why: "a type: the fields of setup's result, paths already resolved through resolveAgentFile",
+  },
+];
+
+const SETTING = /\b(identityPath|userPath)\b/;
+const SETTING_STRING = /(["'`])(identityPath|userPath)\1/;
+const PATH_CALL = /(^|[^.\w]|\b(?:path|fs)\.)(resolvePathRelativeToConfig|resolvePath|resolve|join|relative|dirname|basename|isAbsolute|existsSync|readFileSync|writeFileSync|appendFileSync|openSync|lstatSync|statSync|realpathSync(?:\.native)?|readlinkSync|mkdirSync|rmSync|renameSync|unlinkSync|copyFileSync|realOrParent|readText)\s*\(/g;
+const ALIAS = [
+  // The value itself: a property chain that ends in the setting (`config?.agents?.[id]?.identityPath`), not a call given it.
+  /\b(?:const|let|var)\s+(\w+)\s*(?::[^=]+)?=\s*[\w$?.[\]"'`]*\.(?:identityPath|userPath)\b(?![\w(])/g,
+  /\b(?:identityPath|userPath)\s*:\s*(\w+)\s*[,}]/g,
+];
+
+/** Every .ts file under packages/<package>/src, tests and built output left out. */
+function sources() {
+  const files = [];
+  const walk = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) {
+        if (name !== "node_modules" && name !== "dist") walk(path);
+      } else if (name.endsWith(".ts") && !name.endsWith(".d.ts") && !/\.test\.ts$/.test(name)) files.push(path);
+    }
+  };
+  for (const pkg of readdirSync(join(root, "packages"))) {
+    const src = join(root, "packages", pkg, "src");
+    try {
+      if (statSync(src).isDirectory()) walk(src);
+    } catch {
+      // A package with no src folder.
+    }
+  }
+  return files;
+}
+
+/** The text inside each path call's parentheses on a line (to its closing one, or the line's end). */
+function callArguments(line) {
+  const found = [];
+  for (const match of line.matchAll(PATH_CALL)) {
+    let depth = 1;
+    let at = match.index + match[0].length;
+    const start = at;
+    for (; at < line.length && depth > 0; at += 1) {
+      if (line[at] === "(") depth += 1;
+      else if (line[at] === ")") depth -= 1;
+    }
+    found.push(line.slice(start, at));
+  }
+  return found;
+}
+
+/** Code lines only: a line comment, a block comment line and a JSDoc line are skipped. */
+function codeLines(text) {
+  return text.split("\n").map((line, index) => ({ number: index + 1, line, trimmed: line.trim() }))
+    .filter(({ trimmed }) => trimmed && !trimmed.startsWith("//") && !trimmed.startsWith("*") && !trimmed.startsWith("/*"));
+}
+
+const files = sources();
+if (files.length === 0) {
+  console.error(`check-agent-file-paths: no TypeScript sources under ${join(root, "packages")}; nothing was checked`);
+  process.exit(1);
+}
+const findings = [];
+let resolverSeen = false;
+for (const path of files) {
+  const file = relative(root, path).split("\\").join("/");
+  if (file === RESOLVER) {
+    resolverSeen = true;
+    continue;
+  }
+  const lines = codeLines(readFileSync(path, "utf8"));
+  const excepted = ({ trimmed }) => EXCEPTIONS.some((entry) => entry.file === file && entry.line === trimmed);
+  const aliases = new Set();
+  for (const entry of lines) {
+    // A name that is the setting's own is R1's already.
+    for (const pattern of ALIAS) for (const match of entry.trimmed.matchAll(pattern)) if (!SETTING.test(match[1])) aliases.add(match[1]);
+  }
+  for (const entry of lines) {
+    if (excepted(entry)) continue;
+    const args = callArguments(entry.trimmed);
+    if (args.some((text) => SETTING.test(text))) findings.push(`${file}:${entry.number}: R1 a path call is given identityPath or userPath: ${entry.trimmed.slice(0, 160)}`);
+    for (const alias of aliases) {
+      if (args.some((text) => new RegExp(`\\b${alias}\\b`).test(text))) findings.push(`${file}:${entry.number}: R2 a path call is given ${alias}, which holds identityPath or userPath: ${entry.trimmed.slice(0, 160)}`);
+    }
+    if (SETTING_STRING.test(entry.trimmed)) findings.push(`${file}:${entry.number}: R3 the setting's name as a string (a computed read): ${entry.trimmed.slice(0, 160)}`);
+  }
+}
+if (!resolverSeen) {
+  console.error(`check-agent-file-paths: the resolver (${RESOLVER}) is not in the tree, so nothing resolves these files`);
+  process.exit(1);
+}
+if (findings.length > 0) {
+  console.error(`check-agent-file-paths: ${findings.length} place(s) resolve an agent's identityPath or userPath outside ${RESOLVER}; use resolveAgentFile:`);
+  for (const finding of findings) console.error(`  ${finding}`);
+  process.exit(1);
+}
+console.log(`PASS: check-agent-file-paths: ${files.length} source files; only ${RESOLVER} resolves identityPath and userPath`);
