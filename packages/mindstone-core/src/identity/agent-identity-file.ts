@@ -50,7 +50,8 @@ export type AgentFolderProblem = "outside_agents_folder" | "folder_missing";
  * /tmp on macOS, or an agents folder that is a link) is the host's layout and is followed. Undefined when it may;
  * otherwise why not: a folder that doesn't exist (one inside the agents folder by name) is told apart from one that
  * leads elsewhere.
- * - Real paths are the disk's own (realpathSync.native), so they carry each name as it is stored.
+ * - Real paths (realpathSync.native) follow links. They are not a check of spelling: macOS gives each name as stored,
+ *   but Linux's realpath(3) keeps the case a name is given in, even in a casefold folder.
  * The spelling of the path's folders is resolveAgentFile's to check (agent-file.ts), before this: a rename's path comes
  * through it (agentIdentityTitlePath), and a new agent's folder is made here by its exact name.
  */

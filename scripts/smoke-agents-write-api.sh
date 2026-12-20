@@ -33,19 +33,22 @@
 #   W16b only on a disk that ignores case (NOT APPLICABLE elsewhere): another agent's path spelled in another case
 #       keeps a folder in place; folded twins ("aſsistant", "ﬁle", "ß") never move, read or take another agent's folder:
 #       a twin's chat sees no other agent's pending identity; a rename never writes through a folder spelled another way
+#   W16d only on a disk that ignores case: a folder is told by the disk's identity of it, not a real path's spelling
+#       (Linux's realpath keeps the given case): a removal leaves a folder another agent's path spells in another case,
+#       and a path that spells the agents folder Agents, or a folder below it through a link named agents, is refused
 #   W16c Unicode forms (NFD and NFC): an agent whose folder is stored in the other form is never moved by a removal
 #   W17 configured identity and user paths go through one resolver (any disk): a hand-made twin whose identityPath
 #       spells another agent's folder in another case forms nothing, claims no record and activates nothing; the
-#       doctor names it; a path through a link into the agents folder is never renamed through
-#   W18 an agents folder that can't be read refuses a create at once (409 id_taken), and the gateway keeps answering
-#       (N/A as root); W19 the agent-<n> ids stop at agent-1000
+#       doctor names it; a path through a link into the agents folder is never renamed or read through
+#   W18 an agents folder that can't be read refuses a create at once (409 id_taken), and the gateway keeps answering;
+#       a rename through a folder below it that can't be listed is refused (N/A as root); W19 the agent-<n> ids stop at agent-1000
 #   W20 only the resolver resolves identityPath and userPath (check-agent-file-paths), and the check fires on a copy
 #       with a planted reader of each form
 #   W21 a path outside the agent's folder (absolute, or with ..) still loads and the doctor names it; a create never
 #       copies one (it notes the new agent has no owner profile); the raw routes take none
 #   P1-P9 talking to other agents, as plan section 7.5 lists them; P10 and P11 a list emptied by pair changes; P12 the
 #       runtime: an agent whose mayAsk is [] asks no one, and one with none set follows the install
-# The disk is the oracle: W16b and W16c build the twins on the disk this run's TMPDIR is on.
+# The disk is the oracle: W16b, W16c and W16d build the twins on the disk this run's TMPDIR is on.
 # Binds the gateway on port base+137 and the stubs on base+138, base+139 and base+145. Failures print "FAIL <id>: ...".
 # AG2_CONTINUE=1 records every failing check and goes on (the mutation check reads which ones failed). Synthetic keys only.
 set -euo pipefail
@@ -450,8 +453,7 @@ enc() { node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$1"
 # tree_of <folders in agents/>: each file's hash; a folder that has gone lists nothing (never a stop).
 tree_of() { (cd "${DATA}/agents" && find "$@" -type f -exec shasum {} + 2>/dev/null | sort) || true; }
 if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
-  # Another agent's identityPath spells this agent's folder in another case: real paths are the disk's own, so the
-  # folder is seen to hold that file, and the removal leaves it.
+  # Another agent's identityPath spells this agent's folder in another case (its removal is W16d).
   reset
   printf '# Bob\n\nBob lives here.\n' >"${DATA}/agents/research_bot/BOB.md"
   edit 'c.agents.bob = { id: "bob", identityPath: "agents/Research_Bot/BOB.md", defaultModel: "alpha/stub-model" }'
@@ -459,9 +461,6 @@ if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
   cp "${DATA}/agents/research_bot/BOB.md" "${TEMP_RUNTIME}/bob-before.md"
   status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W16b "renaming an agent whose path spells its folder in another case"
   cmp -s "${DATA}/agents/research_bot/BOB.md" "${TEMP_RUNTIME}/bob-before.md" || fail W16b "a rename wrote through a folder spelled in another case"
-  status="$(remove research_bot)"; expect "${status}" 200 - W16b "removing research_bot while bob's path names its folder as Research_Bot"
-  js 'b.kept.identity === "left"' || fail W16b "a folder holding another agent's file (named in another case) is not reported left"
-  [[ -f "${DATA}/agents/research_bot/BOB.md" && -f "${DATA}/agents/research_bot/IDENTITY.md" ]] || fail W16b "removing research_bot moved bob's file (its path spells the folder Research_Bot)"
   # Folded twins: each pair is two agents the config tells apart, whose folder names this disk folds into one. The
   # real agent has its folder (and a pending identity); the twin has none of its own.
   reset
@@ -519,11 +518,11 @@ if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
   # refused: a rename writes none of these (Nit-a), and each guard has a case only it refuses (Nit-b).
   reset
   mkdir -p "${DATA}/agents/research_bot/sub/deep"
-  printf '# Bob\n\nBob lives deep.\n' >"${DATA}/agents/research_bot/sub/BOB.md"
-  printf '# Bob\n\nBob lives deeper.\n' >"${DATA}/agents/research_bot/sub/deep/BOB.md"
-  printf '# Bob\n\nBob lives here.\n' >"${DATA}/agents/research_bot/BOB.md"
+  printf '# Bob\n\nBob lives deep.\n' >"${DATA}/agents/research_bot/sub/IDENTITY.md"
+  printf '# Bob\n\nBob lives deeper.\n' >"${DATA}/agents/research_bot/sub/deep/IDENTITY.md"
   (cd "${DATA}/agents/research_bot" && find . -type f -exec shasum {} + | sort) >"${TEMP_RUNTIME}/bobs-before.txt"
-  for path in agents/Research_Bot/sub/BOB.md agents/research_bot/SUB/deep/BOB.md AGENTS/Research_Bot/BOB.md AGENTS/Research_Bot/sub/BOB.md agents/../AGENTS/Research_Bot/sub/BOB.md; do
+  # Each an IDENTITY.md, so only the spelling refuses it (a rename writes no other file, W8).
+  for path in agents/Research_Bot/sub/IDENTITY.md agents/research_bot/SUB/deep/IDENTITY.md AGENTS/Research_Bot/IDENTITY.md AGENTS/Research_Bot/sub/IDENTITY.md agents/../AGENTS/Research_Bot/sub/IDENTITY.md; do
     edit "c.agents.bob = { id: \"bob\", identityPath: \"${path}\", defaultModel: \"alpha/stub-model\" }"
     status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W16b "renaming bob, whose identityPath is ${path}"
   done
@@ -548,6 +547,38 @@ if (!threw || held !== "IDENTITY.md") { console.error(`threw=${threw} assistant 
   pass
 else
   echo "NOT APPLICABLE: W16b (this disk is case-sensitive)"
+fi
+
+# --- W16d: on a disk that ignores case, a folder is told by the disk's identity of it, never by a real path's spelling ---
+# Linux's realpath(3) keeps the case a name is given in, even in a casefold folder (macOS gives each name as stored), so
+# there a real path can name a folder another way. These hold on any disk that ignores case; the mutation check runs
+# their mutants only where realpath keeps the given spelling.
+if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
+  # Another agent's identityPath spells this agent's folder in another case: the folder is seen to hold that file, and
+  # the removal leaves it.
+  reset
+  printf '# Bob\n\nBob lives here.\n' >"${DATA}/agents/research_bot/BOB.md"
+  edit 'c.agents.bob = { id: "bob", identityPath: "agents/Research_Bot/BOB.md", defaultModel: "alpha/stub-model" }'
+  status="$(remove research_bot)"; expect "${status}" 200 - W16d "removing research_bot while bob's path names its folder as Research_Bot"
+  js 'b.kept.identity === "left"' || fail W16d "a folder holding another agent's file (named in another case) is not reported left"
+  [[ -f "${DATA}/agents/research_bot/BOB.md" && -f "${DATA}/agents/research_bot/IDENTITY.md" ]] || fail W16d "removing research_bot moved bob's file (its path spells the folder Research_Bot)"
+  # A path that spells the agents folder itself in another case reaches it another way: the view reads nothing there.
+  reset
+  printf '# Bob\n\nBob lives here.\n' >"${DATA}/agents/research_bot/BOB.md"
+  edit 'c.agents.bob = { id: "bob", identityPath: "Agents/research_bot/BOB.md", defaultModel: "alpha/stub-model" }'
+  agents W16d
+  js 'v("bob").identity === "missing"' || fail W16d "the view reads bob's file through a path that spells the agents folder Agents: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
+  # A link named agents outside the config folder leads to the agents folder: a folder below it named in another case
+  # through that link is refused (each folder is looked up by its exact name, whatever realpath gives).
+  mkdir -p "${OUTSIDE}/far"
+  ln -s "${DATA}/agents" "${OUTSIDE}/far/agents"
+  TEMP_OUTSIDE="${OUTSIDE}" edit 'c.agents.bob = { id: "bob", identityPath: process.env.TEMP_OUTSIDE + "/far/agents/Research_Bot/BOB.md", defaultModel: "alpha/stub-model" }'
+  agents W16d
+  js 'v("bob").identity === "missing"' || fail W16d "the view reads bob's file through a link named agents and a folder named in another case: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
+  rm -f "${OUTSIDE}/far/agents"
+  pass
+else
+  echo "NOT APPLICABLE: W16d (this disk is case-sensitive)"
 fi
 
 # --- W16c: Unicode forms: a folder stored in the other form is another agent's, on any disk ---
@@ -603,10 +634,14 @@ ln -s agents "${DATA}/agents-link"
 edit 'c.agents.bob = { id: "bob", identityPath: "agents-link/research_bot/sub/BOB.md", defaultModel: "alpha/stub-model" }'
 status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W17 "renaming bob, whose identityPath reaches its folder through a link (agents-link/)"
 cmp -s "${DATA}/agents/research_bot/sub/BOB.md" "${TEMP_RUNTIME}/w17-bob.md" || fail W17 "a rename wrote through a link into the agents folder"
+# The resolver alone refuses it to a reader: the view reads nothing through the link.
+agents W17
+js 'v("bob").identity === "missing"' || fail W17 "the view reads bob's identity through a link into the agents folder: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
 rm -f "${DATA}/agents-link"
 pass
 
-# --- W18: an agents folder that can't be read refuses a create at once (no hang) ---
+# --- W18: an agents folder that can't be read refuses a create at once (no hang); a rename never goes through a folder
+# below it that can't be listed ---
 # Precondition, checked: the agents folder really can't be listed once its mode is 000 (root lists it anyway: N/A).
 reset
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w18.json"
@@ -623,6 +658,16 @@ if node -e 'try { require("fs").readdirSync(process.argv[1]); process.exit(1); }
   done
   chmod 755 "${DATA}/agents"
   cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w18.json" || fail W18 "a refused create in an unreadable agents folder wrote the config"
+  # A folder below agents/ that can't be listed (mode 311): the resolver refuses a path through it, and so does a
+  # rename, though the file can still be opened there.
+  mkdir -p "${DATA}/agents/research_bot/sub"
+  printf '# Bob\n\nBob lives deep.\n' >"${DATA}/agents/research_bot/sub/IDENTITY.md"
+  cp "${DATA}/agents/research_bot/sub/IDENTITY.md" "${TEMP_RUNTIME}/w18-bob.md"
+  edit 'c.agents.bob = { id: "bob", identityPath: "agents/research_bot/sub/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+  chmod 311 "${DATA}/agents/research_bot"
+  status="$(patch bob '{"name":"Robert"}')"; expect "${status}" 422 identity_host_set W18 "renaming bob, whose identityPath goes through a folder that can't be listed"
+  chmod 755 "${DATA}/agents/research_bot"
+  cmp -s "${DATA}/agents/research_bot/sub/IDENTITY.md" "${TEMP_RUNTIME}/w18-bob.md" || fail W18 "a rename wrote through a folder that can't be listed"
   pass
 else
   chmod 755 "${DATA}/agents"

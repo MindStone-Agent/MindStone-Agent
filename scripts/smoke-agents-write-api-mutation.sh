@@ -76,8 +76,8 @@ the agent connectors answer as is removed|W10|packages/mindstone-gateway/src/age
 the default agent is not refused as default|W10|packages/mindstone-gateway/src/agents-write.ts|  if (id === "default") refuse(409, "is_default"|  if (Date.now() < 0) refuse(409, "is_default"
 an emptied list is removed|W10|packages/mindstone-gateway/src/agents-write.ts|  return list.filter((entry) => entry !== id);|  const kept = list.filter((entry) => entry !== id);\n  return kept.length ? kept : JSON.parse("{}").none;
 mayAsk lists keep a removed agent|W10|packages/mindstone-gateway/src/agents-write.ts|    if (isObject(own) && isNames(own.mayAsk)) own.mayAsk = known(config, withoutId(own.mayAsk, id));|    void own;
-a folder holding another agent's file is moved|W10|packages/mindstone-gateway/src/agents-write.ts|          if (real && (real === realFolder {PIPE}{PIPE} within(realFolder, real))) movable = false;|          if (real && Date.now() < 0) movable = false;
-a linked folder is moved|W10|packages/mindstone-gateway/src/agents-write.ts|    let movable = stat.isDirectory() && !stat.isSymbolicLink();{AND}        movable = within(realRoot, realFolder) && dirname(realFolder) === realRoot;|    let movable = true;{AND}        movable = Boolean(realRoot);
+a folder holding another agent's file is moved|W10|packages/mindstone-gateway/src/agents-write.ts|          if (isInFolder(folder, file.path)) movable = false;|          if (isInFolder(folder, file.path) && Date.now() < 0) movable = false;
+a linked folder is moved|W10|packages/mindstone-gateway/src/agents-write.ts|    let movable = stat.isDirectory() && !stat.isSymbolicLink();{AND}        movable = within(realRoot, realFolder) && dirname(realFolder) === realRoot && diskIdentity(folder) !== undefined;|    let movable = true;{AND}        movable = Boolean(realRoot);
 the formation record is not moved|W10|packages/mindstone-gateway/src/agents-write.ts|      renameSync(markerPath, join(destination, "identity-formation.json"));|      void markerPath;
 a removal is not recorded|W10|packages/mindstone-gateway/src/agents-write.ts|  const recordNote = writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt }]);|  const recordNote = removedAt ? undefined : "";
 a remade agent stays recorded as removed|W10|packages/mindstone-gateway/src/agents-write.ts|  const note = removed.some((entry) => entry.id === id) ? writeRemovedAgents(|  const note = Date.now() < 0 ? writeRemovedAgents(
@@ -142,7 +142,9 @@ a starter text may hold the letters that render as nothing|W4|packages/mindstone
 a CRLF starter text is refused|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  const value = agentIdentityText(text);|  const value = text;
 a failed identity write leaves the new folder|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|    rmSync(folder, { recursive: true, force: true });|    void folder;
 a failed undo replaces the save's error|W8|packages/mindstone-gateway/src/agents-write.ts|      try {\n        undoRename();\n      } catch (undoError) {|      try {\n        undoRename();\n      } finally {\n        void 0;\n      }\n      try {\n        void 0;\n      } catch (undoError) {
-real paths keep the caller's spelling|W16b|packages/mindstone-gateway/src/agents-write.ts|    return realpathSync.native(path);{AND}      return join(realpathSync.native(dirname(path)),|    return realpathSync(path);{AND}      return join(realpathSync(dirname(path)),
+a removal tells the folder by a real path's spelling|W16d|packages/mindstone-gateway/src/agents-write.ts|    if (diskIdentity(at) === identity) return true;|    if (at === realpathSync.native(folder)) return true;
+a folder below agents/ reached another way is not looked up by its exact name|W16d|packages/mindstone-core/src/identity/agent-file.ts|        const found = agentFolder(parent, name);\n        if (!found.ok) return found.reason === "unreadable" ? "unreadable" : "case_twin";\n        parent = found.path;|        parent = join(parent, name);
+the agents folder is found by a real path's spelling|W16d|packages/mindstone-core/src/identity/agent-file.ts|      for (let at = real; folderIdentity(at) !== rootIdentity; at = dirname(at), depth += 1) {|      for (let at = real; at !== realpathSync.native(root); at = dirname(at), depth += 1) {
 a removal bypasses the folder lookup|W16b|packages/mindstone-gateway/src/agents-write.ts|  const found = agentFolder(root, id);\n  const folder = found.ok ? found.path : join(root, id);|  const found = Object.assign(agentFolder(root, id), { ok: (() => { try { lstatSync(join(root, id)); return true; } catch { return false; } })() });\n  const folder = join(root, id);
 a removal bypasses the folder lookup (Unicode forms)|W16c|packages/mindstone-gateway/src/agents-write.ts|  const found = agentFolder(root, id);\n  const folder = found.ok ? found.path : join(root, id);|  const found = Object.assign(agentFolder(root, id), { ok: (() => { try { lstatSync(join(root, id)); return true; } catch { return false; } })() });\n  const folder = join(root, id);
 the formation read takes a path the resolver refuses|W17|packages/mindstone-gateway/src/index.ts|  if (!identityFile.ok) return undefined;|  if (!identityFile.ok && identityFile.reason === "unset") return undefined;
@@ -150,10 +152,10 @@ the view's identity reads a path the resolver refuses|W16b|packages/mindstone-ga
 the view's name reads a path the resolver refuses|W16b|packages/mindstone-gateway/src/agents-api.ts|  const markdown = file.ok ? readText(file.path) : undefined;|  const markdown = file.ok {PIPE}{PIPE} file.reason !== "unset" ? readText(file.path) : undefined;
 the identity loader reads a path the resolver refuses|W16b|packages/mindstone-core/src/identity/load.ts|  const identityExists = identityFile.ok ? existsSync(identityFile.path) : false;{AND}  if (!identityFile.ok {PIPE}{PIPE} !identityExists) {|  const identityExists = "path" in identityFile ? existsSync(identityFile.path) : false;{AND}  if (!("path" in identityFile) {PIPE}{PIPE} !identityExists) {
 activation writes a file the resolver refuses|W17|packages/mindstone-core/src/identity/activation.ts|  if (!identityFile.ok) throw new Error(|  if (!identityFile.ok && Date.now() < 0) throw new Error(
-a rename takes a path the resolver refuses|W17|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (!file.ok) return { ok: false, reason: file.reason === "unset" ? "no_identity_file" : "outside_agents_folder" };|  if (!file.ok && file.reason === "unset") return { ok: false, reason: "no_identity_file" };
+a rename takes a path the resolver refuses|W18|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (!file.ok) return { ok: false, reason: file.reason === "unset" ? "no_identity_file" : "outside_agents_folder" };|  if (!file.ok && file.reason === "unset") return { ok: false, reason: "no_identity_file" };
 a folder below agents/ stored under another spelling is taken|W17|packages/mindstone-core/src/identity/agent-file.ts|      if (!found.ok) return found.reason === "missing" ? undefined : found.reason;|      if (!found.ok) return undefined;
-only the first folder below agents/ is looked up by its exact name|W16b|packages/mindstone-core/src/identity/agent-file.ts|    for (const name of rel.split(sep).slice(0, -1)) {|    for (const name of rel.split(sep).slice(0, -1).slice(0, 1)) {
-a path into the agents folder by another spelling or a link is taken|W17|packages/mindstone-core/src/identity/agent-file.ts|      return stored.every((name, at) => name === tail[at]) && named[named.length - stored.length - 1] === basename(root) ? undefined : "case_twin";|      return undefined;
+only the first folder below agents/ is looked up by its exact name|W18|packages/mindstone-core/src/identity/agent-file.ts|    for (const name of rel.split(sep).slice(0, -1)) {|    for (const name of rel.split(sep).slice(0, -1).slice(0, 1)) {
+a path into the agents folder by another spelling or a link is taken|W17|packages/mindstone-core/src/identity/agent-file.ts|      return below.every((name, at) => name === tail[at]) && named[named.length - below.length - 1] === basename(root) ? undefined : "case_twin";|      return undefined;
 the disk's own folding is not asked|W16b|packages/mindstone-core/src/paths/agent-folder.ts|    lstatSync(join(agentsDir, id));\n    return { ok: false, reason: "case_twin" };|    return { ok: false, reason: "missing" };
 the doctor doesn't name an agent's refused or outside file|W21|packages/mindstone-core/src/doctor/doctor.ts|    for (const [agentId, texts] of byAgent) check(|    for (const [agentId, texts] of byAgent) if (Date.now() < 0) check(
 a new agent is given an owner profile outside its folder|W21|packages/mindstone-gateway/src/agents-write.ts|  const sharable = shared.ok && !shared.outside;|  const sharable = shared.ok;
@@ -213,7 +215,7 @@ if (command === "parse") {
   for (const m of rows(a)) {
     if (names.has(m.name)) problems.push(`two mutants are named "${m.name}"`);
     names.add(m.name);
-    if (!/^(W\d+[bc]?|P\d+)$/.test(m.expect)) problems.push(`${m.name}: its check "${m.expect}" is not a check id`);
+    if (!/^(W\d+[bcd]?|P\d+)$/.test(m.expect)) problems.push(`${m.name}: its check "${m.expect}" is not a check id`);
     if (m.finds.length !== m.replaces.length) { problems.push(`${m.name}: the find and replacement have different numbers of edits`); continue; }
     const result = applied(m, readFileSync(join(b, m.file), "utf8"));
     if (result.error) { problems.push(`${m.name}: ${result.error}`); continue; }
@@ -305,11 +307,15 @@ survived=()
 broken=()
 # The W16b mutants (another agent's folder spelled in another letter case, or a name the disk folds) can only show on a
 # disk that ignores case (CASE_ONLY); the W16c mutants (a folder stored in another Unicode form) only on one that ignores
-# the form (APFS does; ext4 doesn't). The probes are this run's own folder, on the smoke's TMPDIR: where a mutant can't
-# show, it is NOT APPLICABLE, left out of the count, and never counted as killed.
+# the form (APFS does; ext4 doesn't); the W16d mutants (a folder told by a real path's spelling) only on a disk that
+# ignores case and whose realpath keeps the case a name is given in (Linux casefold does; macOS gives the stored name,
+# so there the spelling and the folder agree). The probes are this run's own folder, on the smoke's TMPDIR: where a
+# mutant can't show, it is NOT APPLICABLE, left out of the count, and never counted as killed.
 : >"${WORK}/case-probe"
 case_insensitive=""
 [[ -e "${WORK}/CASE-PROBE" ]] && case_insensitive=1
+spelling_kept=""
+[[ -n "${case_insensitive}" ]] && node -e 'process.exit(require("fs").realpathSync.native(process.argv[1]).endsWith("CASE-PROBE") ? 0 : 1)' "${WORK}/CASE-PROBE" && spelling_kept=1
 : >"${WORK}/$(printf 'cafe\xcc\x81')"
 form_insensitive=""
 [[ -e "${WORK}/$(printf 'caf\xc3\xa9')" ]] && form_insensitive=1
@@ -324,6 +330,10 @@ while IFS= read -r row; do
   # W18 needs an agents folder that can't be listed at mode 000, which root lists anyway (the smoke says N/A there).
   if ! anchors_only && [[ "${expect}" == "W18" && "$(id -u)" == 0 ]]; then
     echo "NOT APPLICABLE: ${name} when running as root"
+    continue
+  fi
+  if ! anchors_only && [[ "${expect}" == "W16d" && -z "${spelling_kept}" ]]; then
+    echo "NOT APPLICABLE: ${name} where the disk is case-sensitive or its realpath gives each name as stored"
     continue
   fi
   if ! anchors_only && [[ "${expect}" == "W16c" && -z "${form_insensitive}" ]]; then
@@ -354,7 +364,7 @@ while IFS= read -r row; do
     echo "killed: ${name} [FAIL ${expect}] ($(grep -m1 "^FAIL ${expect}: " "${WORK}/smoke.log" | cut -c1-140))"
   else
     survived+=("${name} (the smoke failed, but not on: ${expect})")
-    echo "SURVIVED: ${name} (failed on: $(grep -oE '^FAIL (W[0-9]+[bc]?|P[0-9]+)' "${WORK}/smoke.log" | sort -u | tr '\n' ' '))"
+    echo "SURVIVED: ${name} (failed on: $(grep -oE '^FAIL (W[0-9]+[bcd]?|P[0-9]+)' "${WORK}/smoke.log" | sort -u | tr '\n' ' '))"
   fi
 done <"${WORK}/selected.jsonl"
 if anchors_only; then anchors_finish agents-write-api "exactly once"; fi

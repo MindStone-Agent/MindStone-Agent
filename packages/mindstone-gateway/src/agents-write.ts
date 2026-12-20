@@ -15,7 +15,7 @@
  * - Talking to other agents is written as the agents' own `delegation.askable` and `delegation.mayAsk` (free, as on the
  *   raw route), never as `routing.delegation.*`.
  */
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
@@ -522,19 +522,38 @@ function writeRemovedAgents(dataDir: string, entries: RemovedAgent[]): string | 
 
 // --- Moving a removed agent's files ---
 
-/**
- * The real path of a file, or of its folder when the file doesn't exist; undefined when neither resolves. The disk's
- * own (realpathSync.native): each name as it is stored, so a path spelled in another case reads as the folder it opens.
- */
-function realOrParent(path: string): string | undefined {
+/** A file's or folder's identity on its disk (device and inode, links followed); undefined when it can't be read. */
+function diskIdentity(path: string): string | undefined {
   try {
-    return realpathSync.native(path);
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a file (or, when it doesn't exist, the folder it would be in) is `folder` or anywhere below it, once links
+ * are followed; true when the folder can't be read (so nothing is moved). Decided by the disk's own identity of each folder above it (device
+ * and inode), never by spelling: Linux's realpath(3) keeps the case a name is given in, even in a casefold folder, so
+ * another agent's path spelled in another case has a real path that names this folder another way.
+ */
+function isInFolder(folder: string, path: string): boolean {
+  const identity = diskIdentity(folder);
+  if (identity === undefined) return true;
+  let real: string;
+  try {
+    real = realpathSync.native(path);
   } catch {
     try {
-      return join(realpathSync.native(dirname(path)), path.split(/[\\/]/).pop() ?? "");
+      real = realpathSync.native(dirname(path));
     } catch {
-      return undefined;
+      return false;
     }
+  }
+  for (let at = real; ; at = dirname(at)) {
+    if (diskIdentity(at) === identity) return true;
+    if (dirname(at) === at) return false;
   }
 }
 
@@ -543,8 +562,9 @@ function realOrParent(path: string): string | undefined {
  * that folder, found by its exact name on disk (agentFolder), only when it is a real folder directly in the agents
  * folder once links are followed, and holds no other agent's identity or user file), and its identity-formation record
  * (also by its exact name). An entry the disk opens under the id but stores under another spelling is another
- * folder's: it stays, and so does a file anywhere else, whoever's path names it. Real paths are the disk's own
- * (realpathSync.native), so another agent's path spelled in another case is still seen to be in the folder.
+ * folder's: it stays, and so does a file anywhere else, whoever's path names it. Whether another agent's file is in
+ * the folder is decided by the disk's identity of the folder (isInFolder), so its path spelled in another case is still
+ * seen to be in it.
  */
 function moveRemovedFiles(configPath: string, id: string, remaining: MindStoneConfig, markerPath: string): { identity: "moved" | "left" | "none"; note?: string } {
   const root = agentsFolder(configPath);
@@ -566,12 +586,11 @@ function moveRemovedFiles(configPath: string, id: string, remaining: MindStoneCo
   }
   if (stat) {
     let movable = stat.isDirectory() && !stat.isSymbolicLink();
-    let realFolder = "";
     if (movable) {
       try {
         const realRoot = realpathSync.native(root);
-        realFolder = realpathSync.native(folder);
-        movable = within(realRoot, realFolder) && dirname(realFolder) === realRoot;
+        const realFolder = realpathSync.native(folder);
+        movable = within(realRoot, realFolder) && dirname(realFolder) === realRoot && diskIdentity(folder) !== undefined;
       } catch {
         movable = false;
       }
@@ -580,11 +599,10 @@ function moveRemovedFiles(configPath: string, id: string, remaining: MindStoneCo
       for (const [other, entry] of Object.entries(remaining.agents ?? {})) {
         for (const kind of ["identity", "user"] as const) {
           // Where each remaining agent's file is (core's resolveAgentFile), whatever its verdict: a file in this
-          // folder keeps it, refused or not, compared by the disk's own real paths.
+          // folder keeps it, refused or not, compared by the folder's identity on the disk.
           const file = resolveAgentFile({ configPath, agentId: other, agent: entry, kind });
           if (!file.ok && file.reason === "unset") continue;
-          const real = realOrParent(file.path);
-          if (real && (real === realFolder || within(realFolder, real))) movable = false;
+          if (isInFolder(folder, file.path)) movable = false;
         }
       }
     }

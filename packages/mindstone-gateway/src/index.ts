@@ -10228,8 +10228,8 @@ function adminUserFile(
   let root: string;
   let parent: string;
   try {
-    // The disk's own real paths (realpathSync.native, #674): each name as it is stored, so the by-name check below
-    // also refuses a folder spelled in another letter case or form, which a disk that folds names would open.
+    // Real paths, links followed (realpathSync.native). A folder spelled in another letter case or form is the
+    // resolver's to refuse (above): Linux's realpath(3) keeps the case a name is given in, even in a casefold folder.
     root = realpathSync.native(join(dirname(configPath), "agents"));
     parent = realpathSync.native(dirname(target));
     // The agents folder itself is a real folder next to the config, not a link to one elsewhere.

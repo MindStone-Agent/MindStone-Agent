@@ -18,7 +18,7 @@
  *
  * A refusal never fails a config load: the agent runs without that file, and the doctor names it.
  */
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolvePathRelativeToConfig } from "../config/load.js";
 import { agentFolder } from "../paths/agent-folder.js";
@@ -69,9 +69,12 @@ function inside(root: string, path: string): string | undefined {
  * undefined when it does (or never reaches the agents folder), otherwise why not.
  * - Inside `agentsDir` by name: each folder below it is looked up by its exact name in the one above (agentFolder).
  *   A folder not there yet ends the walk: nothing below it exists to be another's.
- * - Otherwise, when its deepest folder that exists is in the agents folder once links are followed (the disk's own
- *   real paths, realpathSync.native): the folders from the agents folder down must be named as stored, and the agents
- *   folder itself `agents`. Another letter case, a link, or a climb back into it is refused.
+ * - Otherwise, when its deepest folder that exists is in the agents folder once links are followed: the folders from
+ *   the agents folder down must be named as stored (each found by its exact name, as above), the path must name them
+ *   so, and the agents folder itself `agents`. Another letter case, a link, or a climb back into it is refused.
+ *   Which folder of the real path is the agents folder is decided by the disk's own identity of each (folderIdentity),
+ *   never by spelling: Linux's realpath(3) keeps the case a name is given in, even in a casefold folder, so a real
+ *   path there can spell the agents folder, or a folder below it, in another case.
  */
 export function agentPathSpelling(agentsDir: string, path: string): AgentFileRefusal | undefined {
   const root = resolve(agentsDir);
@@ -86,12 +89,8 @@ export function agentPathSpelling(agentsDir: string, path: string): AgentFileRef
     }
     return undefined;
   }
-  let realRoot: string;
-  try {
-    realRoot = realpathSync.native(root);
-  } catch {
-    return undefined;
-  }
+  const rootIdentity = folderIdentity(root);
+  if (rootIdentity === undefined) return undefined;
   for (let folder = dirname(target); ; folder = dirname(folder)) {
     let real: string | undefined;
     try {
@@ -100,13 +99,36 @@ export function agentPathSpelling(agentsDir: string, path: string): AgentFileRef
       real = undefined;
     }
     if (real !== undefined) {
-      if (real !== realRoot && inside(realRoot, real) === undefined) return undefined;
-      const stored = real === realRoot ? [] : relative(realRoot, real).split(sep);
+      // How many folders below the agents folder the real path is, found by identity; none: it isn't in it.
+      let depth = 0;
+      for (let at = real; folderIdentity(at) !== rootIdentity; at = dirname(at), depth += 1) {
+        if (dirname(at) === at) return undefined;
+      }
+      const below = depth === 0 ? [] : real.split(sep).slice(-depth);
+      let parent = root;
+      for (const name of below) {
+        const found = agentFolder(parent, name);
+        if (!found.ok) return found.reason === "unreadable" ? "unreadable" : "case_twin";
+        parent = found.path;
+      }
       const named = folder.split(sep);
-      const tail = named.slice(named.length - stored.length);
-      return stored.every((name, at) => name === tail[at]) && named[named.length - stored.length - 1] === basename(root) ? undefined : "case_twin";
+      const tail = named.slice(named.length - below.length);
+      return below.every((name, at) => name === tail[at]) && named[named.length - below.length - 1] === basename(root) ? undefined : "case_twin";
     }
     if (dirname(folder) === folder) return undefined;
+  }
+}
+
+/**
+ * A folder's identity on its disk (device and inode, links followed), however its path is spelled; undefined when it
+ * can't be read.
+ */
+function folderIdentity(path: string): string | undefined {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return undefined;
   }
 }
 
