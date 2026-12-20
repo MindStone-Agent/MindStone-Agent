@@ -56,7 +56,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **`env.local` now runs in its own bash, so a few things in it no longer reach the start (#686).** Exported values reach the start as before. What changes:
   - Functions, arrays, `cd` and shell options (`set -a`, `set +e`, `shopt`) set in `env.local` stay inside it. A plain variable without `export` stays inside it too, unless its name starts with `MINDSTONE_`, `MSA_` or `PI_`; a gateway never saw such a variable anyway.
   - An `exit` in `env.local`, with any status, or an `exec`, now stops the start with a fixed line. `exit 0` ends the start with 1, and any other status ends it with that status.
-  - Anything the file prints is no longer shown, and a test of whether it runs in a terminal (`[ -t 1 ]`) sees none.
+  - Anything the file prints is no longer shown, and a test of whether it runs in a terminal (`[ -t 1 ]`) sees none. The file reads no input, sees no positional parameters (`$1`), and doesn't see names `scripts/env.sh` sets without exporting them (`SCRIPT_DIR`, for example).
   - A background job the file starts keeps running, but the start doesn't wait for it and never reports how it ended.
 
 ### Fixed
@@ -89,8 +89,8 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
     - It checks the file first, with the reading `mindstone doctor` uses. A line with a character bash doesn't treat as a space, or a quote never closed, stops the start with "scripts/env.sh: env.local line N ..." and loads nothing. The check reads only plain assignments, comments and blank lines up to the first line it doesn't read, so bash reaches a line it names unless an earlier line stops it first. The start exits 127 for the first and 2 for the second, the statuses bash gives for most such lines.
     - A file this user can't read stops the start (exit 1) with a message that names no text.
     - It then runs the file in a separate bash, under `set -euo pipefail` as before, with that bash's input and output all on `/dev/null`. If bash stops there, `scripts/env.sh` says so in one fixed line and the start exits with bash's status. The line points to the bare doctor (`node packages/mindstone-cli/bin/mindstone.js doctor`), since `npm run mindstone -- doctor` goes through `scripts/env.sh` and would stop the same way.
-    - When the file loads, the separate bash hands back the variables it ends with, through a private file in the runtime folder (mode 600, beside `env.local`) that is deleted straight away: every exported name, and names starting with `MINDSTONE_`, `MSA_` or `PI_` that aren't exported. Each name is checked before anything is taken in, and a list that doesn't read cleanly stops the start with a fixed line and a count. Values arrive byte for byte. An `unset` or `export -n` in the file carries over; `SHLVL`, `PWD` and names starting with `BASH` don't.
-    - Nothing the file does reaches the shell that sources `scripts/env.sh`: its open files, traps, background jobs, shell options and functions stay as they were, and the values are never traced, even under `bash -x`.
+    - When the file loads, the separate bash hands back the variables it ends with, through a private file in the runtime folder (mode 600, beside `env.local`) that is deleted straight away: every exported name, and names starting with `MINDSTONE_`, `MSA_` or `PI_` that aren't exported. The list is raw bytes, with no quoting, and nothing in it is evaluated: each value is assigned as it is. Each name is checked against an explicit list of letters, digits and `_` (so the check doesn't depend on the locale) before anything is taken in, and a list that doesn't read cleanly stops the start with a fixed line and a count. Values arrive byte for byte. An `unset` or `export -n` in the file carries over; `SHLVL`, `PWD` and names starting with `BASH` don't.
+    - Nothing the file does reaches the shell that sources `scripts/env.sh`: its open files, traps, background jobs, shell options and functions stay as they were, and the values are never traced, even under `bash -x` with `BASH_XTRACEFD`.
     - The check runs with `NODE_OPTIONS` cleared, so a debugger flag meant for the gateway can't hold the start.
   - **What a gateway sees doesn't change:** only exported names ever reached it, and they still do. What changes in how a file behaves is under Changed.
   - **Not covered:**
@@ -98,7 +98,8 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
     - a file that does something deliberate and unusual to `scripts/env.sh` itself, such as making one of its `_msa_env_local_` names readonly, or defining functions named like the commands it runs;
     - a `node` that hangs: the check has no time limit, so it holds the start;
     - commands the start runs afterwards, which can print a value the file set (an invalid `LC_ALL`, for example);
-    - a start killed while the file loads, which can leave the private load file in the runtime folder.
+    - a start killed while the file loads, which can leave the private load file in the runtime folder;
+    - a name that is readonly in the shell that sources `scripts/env.sh`: it keeps that shell's value, and the file can't change it there.
   - **Tests:** `npm run smoke:env-sh-env-local` runs fake files through `scripts/env.sh` directly, with no `node`, and through `scripts/mindstone`, `scripts/start-gateway.sh` and the Docker entrypoint, plus a fuzz of broken files, on bash 3.2 and 5.2. A run passes only when no text from the file appears in any output, the message and the exit status are exactly the expected ones, and a file that loads gives the expected values, compared by hash. `npm run smoke:env-sh-env-local-mutation` checks that each part of the change fails it, at the case it is aimed at, when removed.
 
 ## [0.3.13-beta] - 2026-12-16

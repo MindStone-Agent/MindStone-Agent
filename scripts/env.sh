@@ -89,34 +89,45 @@ _msa_env_local_verdict() {
   if [[ -f "${checker}" ]] && command -v node >/dev/null 2>&1; then
     verdict="$(NODE_OPTIONS= node --input-type=module -e 'const { pathToFileURL } = await import("node:url"); const m = await import(pathToFileURL(process.argv[1]).href); process.stdout.write(m.envLocalShellVerdict(process.argv[2]));' "${checker}" "${MINDSTONE_AGENT_RUNTIME_DIR}" 2>/dev/null </dev/null)" || verdict=""
   fi
-  if [[ "${verdict}" =~ ^(ok|absent|unreadable|tooLarge|(spaces|unclosed|unchecked)\ [1-9][0-9]{0,6})$ ]]; then
+  if [[ "${verdict}" =~ ^(ok|absent|unreadable|tooLarge|(spaces|unclosed|unchecked)\ [123456789][0123456789]{0,6})$ ]]; then
     printf '%s' "${verdict}"
   fi
 }
 
-# The child: source env.local as this script always did (set -euo pipefail), with no stream, then write the names it
-# ends with. `x` lines are exported names; `v` lines are shell variables named MINDSTONE_*, MSA_* or PI_* that aren't
-# exported (the scripts that source env.sh read such names). The last line is END, so a file that ran `exit 0`, or an
-# `exec` that succeeded, is told apart from a load that finished.
+# The child: source env.local as this script always did (set -euo pipefail), run with every stream on /dev/null (so
+# the file prints nothing, and a trap it sets prints nothing when the child ends), then write the names it
+# ends with as NUL-separated records of raw bytes (kind, name, value), so no quoting and no eval are involved:
+#   x NAME VALUE  an exported name          e NAME   exported, with no value
+#   v NAME VALUE  a non-exported MINDSTONE_*, MSA_* or PI_* shell variable (the scripts that source env.sh read these)
+#   u NAME        a name this shell exported that the file unset
+#   n NAME        a name this shell exported that the file un-exported
+# The last record is END. The two paths are kept in readonly names and the positional parameters cleared before the
+# source, so a `set --` or `shift` in the file can't move the list elsewhere; `>|` writes it even under `set -C`.
 _msa_env_local_child='
 set -euo pipefail
-source "$1" </dev/null >/dev/null 2>/dev/null
+readonly _msa_f="$1" _msa_d="$2"
+set --
+_msa_before=" $(compgen -e | tr "\n" " ") "
+source "${_msa_f}"
 { set +xv; } >/dev/null 2>&1
 unset IFS 2>/dev/null || true
+_msa_now=" $(compgen -e | tr "\n" " ") "
 {
-  _msa_x=" "
-  for _msa_n in $(compgen -e); do
+  for _msa_n in ${_msa_now}; do
     [[ "${_msa_n}" == _msa_* ]] && continue
-    _msa_x="${_msa_x}${_msa_n} "
-    printf "x %s %q\n" "${_msa_n}" "${!_msa_n}"
+    if [[ -n "${!_msa_n+set}" ]]; then printf "x\0%s\0%s\0" "${_msa_n}" "${!_msa_n}"; else printf "e\0%s\0\0" "${_msa_n}"; fi
   done
   for _msa_n in $(compgen -v); do
     case "${_msa_n}" in
-      MINDSTONE_*|MSA_*|PI_*) [[ "${_msa_x}" == *" ${_msa_n} "* ]] || printf "v %s %q\n" "${_msa_n}" "${!_msa_n}" ;;
+      MINDSTONE_*|MSA_*|PI_*) [[ "${_msa_now}" == *" ${_msa_n} "* ]] || printf "v\0%s\0%s\0" "${_msa_n}" "${!_msa_n-}" ;;
     esac
   done
-  printf "END\n"
-} >"$2"
+  for _msa_n in ${_msa_before}; do
+    [[ "${_msa_now}" == *" ${_msa_n} "* ]] && continue
+    if declare -p "${_msa_n}" >/dev/null 2>&1; then printf "n\0%s\0\0" "${_msa_n}"; else printf "u\0%s\0\0" "${_msa_n}"; fi
+  done
+  printf "END\0\0\0"
+} >|"${_msa_d}"
 '
 
 if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
@@ -135,7 +146,10 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
     _msa_env_local_say "env.local can't be read by this user; check its owner and mode. Nothing from env.local was loaded."
     exit 1
   fi
-  _msa_env_local_dump="$(umask 077 && mktemp "${MINDSTONE_AGENT_RUNTIME_DIR}/.env.local.load.XXXXXX" 2>/dev/null)" || _msa_env_local_dump=""
+  # mktemp makes the file mode 600, whatever the umask.
+  _msa_env_local_dump="$(mktemp "${MINDSTONE_AGENT_RUNTIME_DIR}/.env.local.load.XXXXXX" 2>/dev/null)" || _msa_env_local_dump=""
+  # Absolute, so a `cd` in the file can't send the list elsewhere.
+  [[ -z "${_msa_env_local_dump}" || "${_msa_env_local_dump}" == /* ]] || _msa_env_local_dump="${PWD}/${_msa_env_local_dump}"
   if [[ -z "${_msa_env_local_dump}" ]]; then
     _msa_env_local_say "can't make a private file in the runtime folder to load env.local through; check that it is writable. Nothing from env.local was loaded."
     exit 1
@@ -143,67 +157,79 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   _msa_env_local_rc=0
   "${BASH}" -c "${_msa_env_local_child}" _msa_env_local "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" "${_msa_env_local_dump}" \
     </dev/null >/dev/null 2>/dev/null || _msa_env_local_rc=$?
-  # Reading what the child left, checking it and taking it in all run with stderr on /dev/null, so the values never pass
-  # through a trace, even for a caller running under `bash -x`. The lines to say are said afterwards.
+  # Reading what the child left, checking it and taking it in all run with stderr on /dev/null and with this shell's
+  # own trace off, so the values never pass through a trace, even under `bash -x` with BASH_XTRACEFD. Nothing is
+  # evaluated: each value is assigned as it is. The lines to say are said afterwards.
   _msa_env_local_result=""
   {
-    _msa_env_local_lines=""
-    [[ ! -f "${_msa_env_local_dump}" ]] || _msa_env_local_lines="$(cat "${_msa_env_local_dump}")" || _msa_env_local_lines=""
+    _msa_env_local_traced=0
+    [[ "$-" != *x* ]] || { _msa_env_local_traced=1; set +x; }
+    _msa_env_local_kinds=()
+    _msa_env_local_names=()
+    _msa_env_local_values=()
+    _msa_env_local_bad=0
+    _msa_env_local_end=0
+    if [[ "${_msa_env_local_rc}" -eq 0 && -f "${_msa_env_local_dump}" ]]; then
+      # Every record is read and checked before any is taken in: a known kind, a plain name, and END last. A file that
+      # ran `exit` (with any status) or an `exec`, or a list cut short, has no END.
+      while IFS= read -r -d '' _msa_env_local_kind; do
+        IFS= read -r -d '' _msa_env_local_name || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
+        IFS= read -r -d '' _msa_env_local_value || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
+        if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi
+        if [[ "${_msa_env_local_kind}" == "END" ]]; then _msa_env_local_end=1; continue; fi
+        case "${_msa_env_local_kind}" in x|e|v|u|n) ;; *) _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;; esac
+        # Explicit letters, no ranges: a range like A-Z doesn't match I or i in a Turkish locale.
+        case "${_msa_env_local_name}" in
+          ""|[0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
+            _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;;
+        esac
+        _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"
+        _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"
+        _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"
+      done <"${_msa_env_local_dump}"
+    fi
     rm -f "${_msa_env_local_dump}"
     if [[ "${_msa_env_local_rc}" -eq 0 ]]; then
-      # Every line is checked before any is taken in: each must be `x NAME VALUE` or `v NAME VALUE` with a plain name,
-      # and the last must be END. A file that ran `exit` (with any status) or an `exec`, or a load that was cut short,
-      # has no END.
-      _msa_env_local_bad=0
-      _msa_env_local_end=0
-      while IFS= read -r _msa_env_local_line; do
-        if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi
-        if [[ "${_msa_env_local_line}" == "END" ]]; then _msa_env_local_end=1; continue; fi
-        _msa_env_local_kind="${_msa_env_local_line%% *}"
-        _msa_env_local_rest="${_msa_env_local_line#* }"
-        _msa_env_local_name="${_msa_env_local_rest%% *}"
-        if [[ "${_msa_env_local_kind}" != "x" && "${_msa_env_local_kind}" != "v" ]] \
-          || [[ "${_msa_env_local_line}" != *" "*" "* ]] \
-          || ! [[ "${_msa_env_local_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-          _msa_env_local_bad=$((_msa_env_local_bad + 1))
-        fi
-      done <<<"${_msa_env_local_lines}"
       if [[ "${_msa_env_local_end}" != "1" ]]; then
         _msa_env_local_result="early"
       elif [[ "${_msa_env_local_bad}" -ne 0 ]]; then
         _msa_env_local_result="bad ${_msa_env_local_bad}"
       else
-        _msa_env_local_before=" $(compgen -e | tr '\n' ' ') "
-        _msa_env_local_after=" "
+        # A name that is readonly in this shell is left as it is: assigning to it would end this shell. The readonly names
+        # come from `readonly -p`, one line each (a line that only continues a value adds a name that matches nothing).
+        _msa_env_local_ro=" "
         while IFS= read -r _msa_env_local_line; do
-          [[ "${_msa_env_local_line}" != "END" ]] || continue
-          _msa_env_local_kind="${_msa_env_local_line%% *}"
-          _msa_env_local_rest="${_msa_env_local_line#* }"
-          _msa_env_local_name="${_msa_env_local_rest%% *}"
-          _msa_env_local_value="${_msa_env_local_rest#* }"
-          case "${_msa_env_local_name}" in
-            SHLVL|_|PWD|OLDPWD|SHELLOPTS|BASHOPTS|BASH|BASH_*|PPID|UID|EUID) continue ;;
+          case "${_msa_env_local_line}" in
+            "declare -"*" "*|"readonly "*)
+              _msa_env_local_line="${_msa_env_local_line#* }"
+              [[ "${_msa_env_local_line}" != -* ]] || _msa_env_local_line="${_msa_env_local_line#* }"
+              _msa_env_local_ro="${_msa_env_local_ro}${_msa_env_local_line%%=*} " ;;
           esac
-          case "${_msa_env_local_kind}" in
-            x)
-              _msa_env_local_after="${_msa_env_local_after}${_msa_env_local_name} "
-              eval "export ${_msa_env_local_name}=${_msa_env_local_value}" || true ;;
-            v)
-              if [[ "${_msa_env_local_before}" == *" ${_msa_env_local_name} "* ]]; then export -n "${_msa_env_local_name}" || true; fi
-              eval "${_msa_env_local_name}=${_msa_env_local_value}" || true ;;
-          esac
-        done <<<"${_msa_env_local_lines}"
-        # A name this shell exported that the child no longer has: env.local unset it.
-        for _msa_env_local_name in ${_msa_env_local_before}; do
+        done <<<"$(readonly -p 2>/dev/null)"
+        _msa_env_local_i=0
+        while [[ "${_msa_env_local_i}" -lt "${#_msa_env_local_names[@]}" ]]; do
+          _msa_env_local_kind="${_msa_env_local_kinds[${_msa_env_local_i}]}"
+          _msa_env_local_name="${_msa_env_local_names[${_msa_env_local_i}]}"
+          _msa_env_local_value="${_msa_env_local_values[${_msa_env_local_i}]}"
+          _msa_env_local_i=$((_msa_env_local_i + 1))
           case "${_msa_env_local_name}" in
             SHLVL|_|PWD|OLDPWD|SHELLOPTS|BASHOPTS|BASH|BASH_*|PPID|UID|EUID|_msa_*) continue ;;
           esac
-          [[ "${_msa_env_local_after}" == *" ${_msa_env_local_name} "* ]] && continue
-          [[ "${_msa_env_local_lines}" == *$'\n'"v ${_msa_env_local_name} "* || "${_msa_env_local_lines}" == "v ${_msa_env_local_name} "* ]] && continue
-          unset -v "${_msa_env_local_name}" || true
+          [[ "${_msa_env_local_ro}" != *" ${_msa_env_local_name} "* ]] || continue
+          case "${_msa_env_local_kind}" in
+            x) export "${_msa_env_local_name}=${_msa_env_local_value}" || true ;;
+            e) export "${_msa_env_local_name}" || true ;;
+            v)
+              # Assigned through export, then un-exported: no eval, and no process substitution (which POSIX mode lacks).
+              export "${_msa_env_local_name}=${_msa_env_local_value}" || true
+              export -n "${_msa_env_local_name}" || true ;;
+            u) unset -v "${_msa_env_local_name}" || true ;;
+            n) export -n "${_msa_env_local_name}" || true ;;
+          esac
         done
       fi
     fi
+    [[ "${_msa_env_local_traced}" != "1" ]] || set -x
   } 2>/dev/null
   if [[ "${_msa_env_local_rc}" -ne 0 ]]; then
     case "${_msa_env_local_verdict_now}" in
@@ -224,9 +250,10 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
       _msa_env_local_say "${_msa_env_local_result#bad } line(s) of what env.local's load handed back couldn't be read. Nothing from env.local was loaded."
       exit 1 ;;
   esac
-  unset -v _msa_env_local_lines _msa_env_local_line _msa_env_local_kind _msa_env_local_rest _msa_env_local_name \
-    _msa_env_local_value _msa_env_local_before _msa_env_local_after _msa_env_local_rc _msa_env_local_dump \
-    _msa_env_local_verdict_now _msa_env_local_bad _msa_env_local_end _msa_env_local_result
+  unset -v _msa_env_local_kind _msa_env_local_name _msa_env_local_value _msa_env_local_kinds _msa_env_local_names \
+    _msa_env_local_values _msa_env_local_i _msa_env_local_rc _msa_env_local_dump _msa_env_local_verdict_now \
+    _msa_env_local_bad _msa_env_local_end _msa_env_local_result _msa_env_local_traced _msa_env_local_ro \
+    _msa_env_local_line
 fi
 unset -v _msa_env_local_child
 unset -f _msa_env_local_say _msa_env_local_verdict

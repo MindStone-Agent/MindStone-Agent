@@ -165,6 +165,11 @@ fixture setvfail 'set -v\nexport FAKEKEY_N686=sk-N686-setvfail\nnot_a_command_N6
 fixture xtracefd1 'BASH_XTRACEFD=1\nset -x\nexport FAKEKEY_N686=sk-N686-xtracefd1\n'
 # A file that sets its own EXIT trap that prints: it runs when the child ends, with the child's streams on /dev/null.
 fixture filetrap 'trap "echo sk-N686-trap-out; echo sk-N686-trap-err >&2" EXIT\nexport FAKEKEY_N686=sk-N686-filetrap\n'
+# A file that moves its own positional parameters, turns on noclobber, or holds values with a tilde: the load list
+# must still go to its own file, be written, and carry each value as it is.
+fixture setdash 'export FAKEKEY_N686=sk-N686-setdash\nset -- one two three\nshift\n'
+fixture noclob 'set -C\nexport FAKEKEY_N686=sk-N686-noclob\n'
+fixture tilde 'export FAKEKEY_N686="~/keys/sk-N686-tilde"\n'
 # A file this user can't read (mode 000). As root every file is readable, so the case is left out then.
 fixture unreadable 'export FAKEKEY_N686=sk-N686-unreadable\n'
 chmod 000 "${FIX}/unreadable/env.local"
@@ -243,7 +248,8 @@ expect_cont() {
     extglob) key="sk-N686-extglob" ;; setefi) key="sk-N686-setefi" ;; retfi) key="sk-N686-retfi" ;;
     bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;;
     bgearly) key="sk-N686-bgearly" ;; ifsdigit) key="sk-N686-ifsdigit" ;; jobs3) key="sk-N686-jobs3" ;;
-    lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; filetrap) key="sk-N686-filetrap" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; filetrap) key="sk-N686-filetrap" ;;
+    setdash) key="sk-N686-setdash" ;; noclob) key="sk-N686-noclob" ;; tilde) key="~/keys/sk-N686-tilde" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
@@ -254,7 +260,7 @@ expect_cont() {
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)" "${fds}"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap rojobs roifs roexit4 setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap setdash noclob tilde rojobs roifs roexit4 setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -393,6 +399,7 @@ export RT_MIX_N686=$'line1 sk-N686\nline2\ttab "dq" \'sq\' $notvar `bt` \\ end'
 export RT_EMPTY_N686=""
 export RT_SPACES_N686="sk-N686 trailing  "
 export RT_UTF_N686="sk-N686-é漢字🙂"
+RT_ALLB_N686=""; for i in $(seq 1 255); do RT_ALLB_N686="${RT_ALLB_N686}$(printf "\\$(printf '%03o' "$i")")"; done; RT_ALLB_N686="${RT_ALLB_N686}sk-N686"; export RT_ALLB_N686
 unset MINDSTONE_AGENT_GATEWAY_HOST
 export -n MINDSTONE_AGENT_GATEWAY_PORT
 MINDSTONE_AGENT_CONFIG=/nonexistent/sk-N686-config.json
@@ -406,15 +413,18 @@ rt_expect() {
   mix=$'line1 sk-N686\nline2\ttab "dq" \'sq\' $notvar `bt` \\ end'
   printf '%s %s %s %s %s %s' "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${mix}" | sha)" "$(printf '' | sha)" \
     "$(printf '%s' "sk-N686 trailing  " | sha)" "$(printf '%s' "sk-N686-é漢字🙂" | sha)" "$(printf '%s' "/nonexistent/sk-N686-config.json" | sha)"
+  local RT_ALLB_N686="" i
+  for i in $(seq 1 255); do RT_ALLB_N686="${RT_ALLB_N686}$(printf "\\$(printf '%03o' "$i")")"; done
+  printf ' %s' "$(printf '%s' "${RT_ALLB_N686}sk-N686" | sha)"
 }
 rt_after='
 h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
-printf "RT %s %s %s %s %s %s\n" "$(h "${RT_PEM_N686-}")" "$(h "${RT_MIX_N686-}")" "$(h "${RT_EMPTY_N686-UNSET}")" "$(h "${RT_SPACES_N686-}")" "$(h "${RT_UTF_N686-}")" "$(h "${MINDSTONE_AGENT_CONFIG-}")"
+printf "RT %s %s %s %s %s %s %s\n" "$(h "${RT_PEM_N686-}")" "$(h "${RT_MIX_N686-}")" "$(h "${RT_EMPTY_N686-UNSET}")" "$(h "${RT_SPACES_N686-}")" "$(h "${RT_UTF_N686-}")" "$(h "${MINDSTONE_AGENT_CONFIG-}")" "$(h "${RT_ALLB_N686-}")"
 printf "RTSTATE host=%s port=%s portexported=%s cfgexported=%s pwd=%s shlvl=%s bashenv=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${MINDSTONE_AGENT_GATEWAY_PORT-unset}" "$(declare -p MINDSTONE_AGENT_GATEWAY_PORT 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$(declare -p MINDSTONE_AGENT_CONFIG 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$([[ "$PWD" == "$_pwd0" ]] && echo same || echo changed)" "$([[ "$SHLVL" == "$_shlvl0" ]] && echo same || echo changed)" "${BASH_ENV-unset}"
 '
 out11=""; rc11=0
 out11="$(cd "${ROOT}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/roundtrip" "${BASH_BIN}" -c '_pwd0="$PWD"; _shlvl0="$SHLVL"; source scripts/env.sh; '"${rt_after}" 2>&1)" || rc11=$?
-if [[ "${rc11}" == "0" && "$(grep '^RT ' <<<"${out11}" | cut -d' ' -f2-)" == "$(rt_expect)" ]]; then pass S11 "the values arrive byte for byte (PEM, newlines, tabs, quotes, \$, empty, trailing spaces, non-ASCII), by hash"; else fail S11 "a value didn't arrive byte for byte (exit ${rc11})"; fi
+if [[ "${rc11}" == "0" && "$(grep '^RT ' <<<"${out11}" | cut -d' ' -f2-)" == "$(rt_expect)" ]]; then pass S11 "the values arrive byte for byte (PEM, newlines, tabs, quotes, \$, empty, trailing spaces, non-ASCII, every byte 1 to 255 but the newline), by hash"; else fail S11 "a value didn't arrive byte for byte (exit ${rc11})"; fi
 if [[ "$(grep '^RTSTATE ' <<<"${out11}")" == "RTSTATE host=unset port=19789 portexported=no cfgexported=no pwd=same shlvl=same bashenv=unset" ]]; then pass S11 "unset and export -n carry over; a non-exported MINDSTONE_ name arrives unexported; PWD, SHLVL and BASH_ENV don't cross"; else fail S11 "unset, export -n or the names that must not cross aren't as expected"; fi
 if [[ "$(grep -c N686 <<<"${out11}" || true)" == "0" ]]; then pass S11 "no text from the file in the output"; else fail S11 "text from the file in the output"; fi
 if [[ -z "$(ls -A "${FIX}/roundtrip" | grep '^\.env\.local\.load\.' || true)" ]]; then pass S11 "the private load file is gone"; else fail S11 "the private load file was left in the runtime folder"; fi
@@ -439,23 +449,83 @@ for kind in badline noend; do
   W="${TEMP}/s13-${kind}"
   mkdir -p "${W}/scripts" "${W}/packages/mindstone-core/dist/doctor"
   cp packages/mindstone-core/dist/doctor/env-local.js "${W}/packages/mindstone-core/dist/doctor/env-local.js"
-  python3 - "${W}/scripts/env.sh" "${kind}" <<'PY'
+  # A copy of env.sh without the child's END record to change can't be tested this way: that is a failure by name.
+  if ! python3 - "${W}/scripts/env.sh" "${kind}" <<'PY'
 import sys
 src = open("scripts/env.sh").read()
 path, kind = sys.argv[1], sys.argv[2]
+old = 'printf "END\\0\\0\\0"'
 if kind == "badline":
-    old = 'printf "END\\n"'
-    new = 'printf "x bad-name sk-N686-bad\\nEND\\n"'
+    new = 'printf "x\\0bad-name\\0sk-N686-bad\\0END\\0\\0\\0"'
 else:
-    old = 'printf "END\\n"'
     new = ':'
-assert src.count(old) == 1, (kind, src.count(old))
+if src.count(old) != 1:
+    sys.exit(1)
 open(path, "w").write(src.replace(old, new))
 PY
+  then fail S13 "${kind}: this env.sh has no child list to corrupt"; continue; fi
   out13=""; rc13=0
   out13="$(cd "${W}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc13=$?
   if [[ "${kind}" == "badline" ]]; then want="scripts/env.sh: 1 line(s) of what env.local's load handed back couldn't be read. Nothing from env.local was loaded."; else want="${M_EARLY}"; fi
   if [[ "${rc13}" == "1" && "${out13}" == "${want}" ]]; then pass S13 "${kind}: the fixed line, exit 1, nothing taken in, no line's content"; else fail S13 "${kind}: exit ${rc13}, or not exactly the fixed line"; fi
+done
+
+# S14: the private load file is mode 600 even under the caller's umask 000 (the file records it while it loads).
+mkdir -p "${FIX}/perm"
+printf 'ls -l "$MINDSTONE_AGENT_RUNTIME_DIR"/.env.local.load.* >"$MINDSTONE_AGENT_RUNTIME_DIR/perm.txt" 2>&1\nexport FAKEKEY_N686=sk-N686-perm\n' >"${FIX}/perm/env.local"
+(umask 000; MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/perm" "${BASH_BIN}" -c 'source scripts/env.sh' >/dev/null 2>&1) || true
+if [[ "$(cut -c1-10 "${FIX}/perm/perm.txt" 2>/dev/null)" == "-rw-------" ]]; then pass S14 "the private load file is mode 600 under umask 000"; else fail S14 "the private load file isn't mode 600 under umask 000"; fi
+
+# S15: the child is the same bash as the shell that sources env.sh, not whatever `bash` PATH finds.
+mkdir -p "${TEMP}/badbash"
+printf '#!/bin/sh\nexit 99\n' >"${TEMP}/badbash/bash"
+chmod +x "${TEMP}/badbash/bash"
+out15=""; rc15=0
+out15="$(PATH="${TEMP}/badbash:${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc15=$?
+if [[ "${rc15}" == "0" && "${out15}" == "CONT K" ]]; then pass S15 "a bash on PATH that fails doesn't matter: the child is \$BASH"; else fail S15 "the child isn't \$BASH (exit ${rc15})"; fi
+
+# S16 (bash 4.1 and later): a caller tracing to its own fd with BASH_XTRACEFD sees no value from the file.
+if [[ "${BASH_MAJOR}" != "3" ]]; then
+  (MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'exec 7>"$1"; BASH_XTRACEFD=7; set -x; source scripts/env.sh' _ "${TEMP}/xtrace.txt" >/dev/null 2>&1) || true
+  if [[ -s "${TEMP}/xtrace.txt" && "$(grep -c N686 "${TEMP}/xtrace.txt" || true)" == "0" ]]; then pass S16 "a caller with BASH_XTRACEFD: no value from the file in its trace"; else fail S16 "a caller with BASH_XTRACEFD: a value from the file in its trace, or no trace written"; fi
+else
+  echo "(bash 3.2 has no BASH_XTRACEFD: S16 is left out)"
+fi
+
+# S17: a Turkish locale, where a range like A-Z leaves out I and i, still loads a file (when this machine has it).
+tr_locale="$(locale -a 2>/dev/null | grep -i -m1 '^tr_TR\.utf' || true)"
+if [[ -n "${tr_locale}" ]]; then
+  out17=""; rc17=0
+  out17="$(LC_ALL="${tr_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${MINDSTONE_AGENT_DATA_DIR:+D}"' 2>&1)" || rc17=$?
+  if [[ "${rc17}" == "0" && "${out17}" == "CONT K D" ]]; then pass S17 "LC_ALL=${tr_locale}: the file loads"; else fail S17 "LC_ALL=${tr_locale}: exit ${rc17}, the file didn't load"; fi
+else
+  echo "(no tr_TR UTF-8 locale on this machine: S17 is left out)"
+fi
+
+# S18: a caller with an IFS of its own, and an exported array of its own: an unset in the file still carries, and the
+# caller's array is left alone.
+mkdir -p "${FIX}/unsethost"
+printf 'unset MINDSTONE_AGENT_GATEWAY_HOST\nexport FAKEKEY_N686=sk-N686-unsethost\n' >"${FIX}/unsethost/env.local"
+out18=""
+out18="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unsethost" "${BASH_BIN}" -c 'IFS=,; export CALLER_ARR; CALLER_ARR=(a b); source scripts/env.sh; printf "host=%s arr=%s key=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${CALLER_ARR[1]-gone}" "${FAKEKEY_N686:+K}"' 2>&1)" || true
+if [[ "${out18}" == "host=unset arr=b key=K" ]]; then pass S18 "caller IFS=, and an exported array: the unset carries, the array stays"; else fail S18 "caller IFS=, or an exported array: not as expected"; fi
+
+# S19: a relative runtime folder and a `cd` in the file: the load list still lands in, and is read from, its own file.
+mkdir -p "${FIX}/cdrel"
+printf 'cd /\nexport FAKEKEY_N686=sk-N686-cdrel\n' >"${FIX}/cdrel/env.local"
+out19=""; rc19=0
+out19="$(cd "${FIX}" && MINDSTONE_AGENT_RUNTIME_DIR=cdrel "${BASH_BIN}" -c 'source "$1"; echo "CONT ${FAKEKEY_N686:+K}"' _ "${ROOT}/scripts/env.sh" 2>&1)" || rc19=$?
+if [[ "${rc19}" == "0" && "${out19}" == "CONT K" && -z "$(ls -A "${FIX}/cdrel" | grep '^\.env\.local\.load\.' || true)" ]]; then pass S19 "a relative runtime folder and a cd in the file: the file loads, no load file left"; else fail S19 "a relative runtime folder and a cd in the file: exit ${rc19}, or not loaded"; fi
+
+# S20: a caller with readonly exported names (one the file leaves alone, one it sets), in normal and POSIX mode: the
+# file loads, and each readonly name keeps the caller's value.
+mkdir -p "${FIX}/rocaller"
+printf 'export ROX_N686=sk-N686-new\nexport FAKEKEY_N686=sk-N686-rocaller\n' >"${FIX}/rocaller/env.local"
+for mode in normal posix; do
+  flag=""; [[ "${mode}" == "posix" ]] && flag="--posix"
+  out20=""; rc20=0
+  out20="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rocaller" "${BASH_BIN}" ${flag} -c 'export ROX_N686=old ROY_N686=keep; readonly ROX_N686 ROY_N686; . scripts/env.sh; echo "CONT ${ROX_N686} ${ROY_N686} ${FAKEKEY_N686:+K}"' 2>&1)" || rc20=$?
+  if [[ "${rc20}" == "0" && "${out20}" == "CONT old keep K" ]]; then pass S20 "${mode} mode, readonly exported names in the caller: the file loads, they keep their values"; else fail S20 "${mode} mode, readonly exported names in the caller: exit ${rc20}, or not as expected"; fi
 done
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).

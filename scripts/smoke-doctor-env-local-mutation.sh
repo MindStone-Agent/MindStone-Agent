@@ -134,7 +134,7 @@ text from env.local in a field only GET /admin/doctor adds|E10|packages/mindston
 the bare CLI lets env.local override the environment (a loader, not the doctor)|D3|packages/mindstone-cli/bin/mindstone.js|    if (process.env[key] !== undefined) continue;\n|
 the bare CLI doesn't give MINDSTONE_AGENT_GATEWAY_HOST a default first (a loader)|D4|packages/mindstone-cli/bin/mindstone.js|  setDefault("MINDSTONE_AGENT_GATEWAY_HOST", "127.0.0.1");\n|
 the bare CLI keeps the terminal's hosted provider keys (a loader)|D5|packages/mindstone-cli/bin/mindstone.js|      delete process.env[name];|      void name;
-scripts/env.sh exports every assignment (a loader, not the doctor)|D1|scripts/env.sh|source "$1" </dev/null >/dev/null 2>/dev/null|set -a; source "$1" </dev/null >/dev/null 2>/dev/null; set +a
+scripts/env.sh exports every assignment (a loader, not the doctor)|D1|scripts/env.sh|source "${_msa_f}"\n{ set +xv; }|set -a; source "${_msa_f}"; set +a\n{ set +xv; }
 scripts/env.sh keeps the terminal's OPENAI_API_KEY (a loader)|D1c|scripts/env.sh|  unset OPENAI_API_KEY {PIPE}{PIPE} true\n|
 the docs leave out a hosted key scripts/env.sh unsets|DOC1|docs/operations/ISOLATION.md|`GROQ_API_KEY`, |
 EOT
