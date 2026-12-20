@@ -512,6 +512,11 @@ if [[ -n "${tr_locale}" ]]; then
   out17=""; rc17=0
   out17="$(LC_ALL="${tr_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${MINDSTONE_AGENT_DATA_DIR:+D}"' 2>&1)" || rc17=$?
   if [[ "${rc17}" == "0" && "${out17}" == "CONT K D" ]]; then pass S17 "LC_ALL=${tr_locale}: the file loads"; else fail S17 "LC_ALL=${tr_locale}: exit ${rc17}, the file didn't load"; fi
+  # A caller that made LC_ALL readonly keeps its Turkish locale for the read too (the names are read in the C locale
+  # otherwise), so only the explicit letter list keeps names with I and i readable there.
+  out17=""; rc17=0
+  out17="$(LC_ALL="${tr_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'set -euo pipefail; readonly LC_ALL; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${MINDSTONE_AGENT_DATA_DIR:+D}"' 2>&1)" || rc17=$?
+  if [[ "${rc17}" == "0" && "${out17}" == "CONT K D" ]]; then pass S17 "readonly LC_ALL=${tr_locale}: the file loads"; else fail S17 "readonly LC_ALL=${tr_locale}: exit ${rc17}, the file didn't load"; fi
 else
   echo "(no tr_TR UTF-8 locale on this machine: S17 is left out)"
 fi

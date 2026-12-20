@@ -8,10 +8,12 @@
 # caller's BASH_ENV, a caller's OPTIND). A mutant that makes the smoke
 # fail some other way, or end without its last line (a crash), is not a kill.
 #
-# Five mutants only matter on bash 4.1 and later (BASH_XTRACEFD, reading in a multibyte locale, and a missing locale's warning), and one only
-# where bash 4 or later runs in a
-# Turkish UTF-8 locale this machine has (glibc's ranges leave out I and i there): elsewhere each is listed as not
-# applicable, not as a kill.
+# Some rows can only be judged in some places, and elsewhere are reported NOT RUN with the reason, never as a kill or
+# a survivor: five only matter on bash 4.1 and later (BASH_XTRACEFD, reading in a multibyte locale, and a missing
+# locale's warning); one needs bash 4 or later and a Turkish UTF-8 locale (glibc's regex ranges leave out I and i
+# there, which reaches the name check only for a caller whose readonly LC_ALL keeps that locale); three need an
+# ISO-8859-1 locale (where a non-ASCII letter is a valid bash name). Removing `{ set +xv; }` alone is not a row: the
+# next line unsets BASH_XTRACEFD, so a trace left on goes to the child's stderr (/dev/null); the row removes both.
 # Each expectation names the case the mutant is aimed at (S1:CASE), so a failure of some other case isn't a kill. The working tree is never changed: mutants run in a temporary copy
 # that links node_modules and vendor; a TypeScript mutant is built there.
 set -euo pipefail
@@ -64,7 +66,7 @@ MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 the child itself runs with the start's own stdout and stderr (a trap the file set prints at the child's end)|S1:filetrap|scripts/env.sh|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null
 the child isn't $BASH but whatever bash PATH finds|S15|scripts/env.sh|{ BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}"|{ BASH_ENV= bash "${_msa_env_local_args[@]}"
-[bash 4+] the child leaves a file's set -x on while it writes its list (BASH_XTRACEFD=1 puts trace lines in it)|S1:xtracefd1|scripts/env.sh|{ set +xv; } >/dev/null 2>&1\nunset IFS|unset IFS
+[bash 4+] the child leaves a file's set -x on, and its BASH_XTRACEFD set, while it writes its list (BASH_XTRACEFD=1 puts trace lines in it)|S1:xtracefd1|scripts/env.sh|{ set +xv; } >/dev/null 2>&1\nunset IFS BASH_XTRACEFD|unset IFS
 a readonly IFS stops the child|S1:roifs|scripts/env.sh|unset IFS BASH_XTRACEFD 2>/dev/null {PIPE}{PIPE} true|unset IFS BASH_XTRACEFD
 the child writes its list to "$2", which a `set --` in the file moves|S1:setdash|scripts/env.sh|} >{PIPE}"${_msa_d}"|} >{PIPE}"$2"
 the child's list can't be written under the file's set -C|S1:noclob|scripts/env.sh|} >{PIPE}"${_msa_d}"|} >"${_msa_d}"
@@ -72,7 +74,7 @@ the load file's path is left relative (a cd in the file loses it)|S19|scripts/en
 a stop in the child is taken as a load|S1:unbound|scripts/env.sh|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?;|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} true;
 a load with no END is taken in (an exit 0 in the file no longer stops the start)|S1:exit0|scripts/env.sh|      if [[ "${_msa_env_local_end}" != "1" ]]; then\n        _msa_env_local_result="early"|      if false; then\n        _msa_env_local_result="early"
 a record that doesn't parse is taken in anyway|S13|scripts/env.sh|      elif [[ "${_msa_env_local_bad}" -ne 0 ]]; then|      elif false; then
-[tr_TR] the name check uses ranges, which leave out I and i in a Turkish locale|S17|scripts/env.sh|      ""{PIPE}[0123456789]*{PIPE}*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)\n        _msa_env_local_bad|      *)\n        [[ "${_msa_env_local_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && { _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"; _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"; _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"; continue; }\n        _msa_env_local_bad
+[tr_TR] the name check uses a range regex, which leaves out I and i for a caller that keeps a Turkish LC_ALL (readonly)|S17|scripts/env.sh|      ""{PIPE}[0123456789]*{PIPE}*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)\n        _msa_env_local_bad|      *)\n        [[ "${_msa_env_local_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && { _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"; _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"; _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"; continue; }\n        _msa_env_local_bad
 nothing is taken in after a load|S1:good|scripts/env.sh|            x) export "${_msa_env_local_name}=${_msa_env_local_value}" {PIPE}{PIPE} true ;;|            x) : ;;
 an unset in the file doesn't reach the start|S11|scripts/env.sh|            u) unset -v "${_msa_env_local_name}" {PIPE}{PIPE} true ;;|            u) : ;;
 an export -n in the file doesn't reach the start|S11|scripts/env.sh|            n) export -n "${_msa_env_local_name}" {PIPE}{PIPE} true ;;|            n) : ;;
@@ -86,7 +88,7 @@ the private load file is left in the runtime folder|S11|scripts/env.sh|    rm -f
 a name readonly in the sourcing shell is assigned anyway (that ends the shell)|S20|scripts/env.sh|          [[ "${_msa_env_local_ro}" != *" ${_msa_env_local_name} "* ]] {PIPE}{PIPE} continue\n|
 [bash 4+] the child keeps a caller's exported BASH_XTRACEFD (the file's set -x traces into it)|S23|scripts/env.sh|unset BASH_XTRACEFD 2>/dev/null {PIPE}{PIPE} true\n_msa_nl=|_msa_nl=
 [bash 4+] the records are read in the caller's locale (a lone multibyte lead byte swallows the NUL after it)|S22|scripts/env.sh|  local LC_ALL=C\n|
-the child hands back names that aren't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|    _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n    [[ "${_msa_arr}"|    [[ "${_msa_arr}"
+[ISO-8859-1] the child hands back names that aren't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|    _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n    [[ "${_msa_arr}"|    [[ "${_msa_arr}"
 the child hands back a non-exported MSA_ array as its first element|S1:msaarr|scripts/env.sh|        case "$(declare -p "${_msa_n}" 2>/dev/null)" in "declare -a"*{PIPE}"declare -A"*) continue ;; esac\n|
 IFS and the prompt names cross over (the caller's exported IFS is unset)|S18|scripts/env.sh|BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}IFS{PIPE}PS1{PIPE}PS2{PIPE}PS4{PIPE}OPTIND|BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}OPTIND
 the child builds its name lists with tr (a PATH the file sets breaks them)|S24|scripts/env.sh|_msa_now="${_msa_nl}$(compgen -e)${_msa_nl}"|_msa_now=" $(compgen -e {PIPE} tr "\n" " ") "
@@ -111,8 +113,8 @@ a caller's readonly IFS isn't caught before the read|S29|scripts/env.sh|    if (
 the readonly list is read with the caller's IFS (a letter in it hides a readonly name)|S29|scripts/env.sh|      while IFS= read -r _msa_env_local_line; do|      while read -r _msa_env_local_line; do
 a caller's readonly BASH_ENV is emptied anyway (that ends the shell)|S31|scripts/env.sh|    if [[ "${_msa_env_local_ro}" == *" BASH_ENV "* ]]; then|    if false; then
 the caller's exported OPTIND is reassigned|S32|scripts/env.sh|PS4{PIPE}OPTIND{PIPE}OPTARG{PIPE}OPTERR{PIPE}_msa_*) continue ;;|PS4{PIPE}_msa_*) continue ;;
-the child hands back a non-exported MSA_ name that isn't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|        _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n|
-the child hands back an unset of a name that isn't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|  for _msa_n in ${_msa_before}; do\n    _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n|  for _msa_n in ${_msa_before}; do\n
+[ISO-8859-1] the child hands back a non-exported MSA_ name that isn't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|        _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n|
+[ISO-8859-1] the child hands back an unset of a name that isn't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|  for _msa_n in ${_msa_before}; do\n    _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n|  for _msa_n in ${_msa_before}; do\n
 [bash 4+] the values are taken in with stderr shown (bash's warning for a missing locale quotes the value)|S28|scripts/env.sh|  } 2>/dev/null\n  if [[ "${_msa_env_local_rc}" -ne 0 ]]; then|  }\n  if [[ "${_msa_env_local_rc}" -ne 0 ]]; then
 EOT
 
@@ -135,10 +137,20 @@ open(path, "w").write(text.replace(find, replace))
 PY
   then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
   if anchors_only; then anchors_ok; continue; fi
-  if [[ ( "${name}" == "[bash 3.2]"* && "${BASH_MAJOR}" != "3" ) || ( "${name}" == "[bash 4+]"* && "${BASH_MAJOR}" == "3" ) \
-    || ( "${name}" == "[tr_TR]"* && ( "${BASH_MAJOR}" == "3" || -z "$(locale -a 2>/dev/null | grep -i -m1 '^tr_TR\.utf' || true)" ) ) ]]; then
+  # A row that can't be judged here is reported NOT RUN with its reason, never as a kill or a survivor.
+  not_run=""
+  case "${name}" in
+    "[bash 3.2]"*) [[ "${BASH_MAJOR}" == "3" ]] || not_run="it needs bash 3.2; this is bash ${BASH_MAJOR}" ;;
+    "[bash 4+]"*) [[ "${BASH_MAJOR}" != "3" ]] || not_run="it needs bash 4.1 or later; this is bash 3.2" ;;
+    "[tr_TR]"*)
+      if [[ "${BASH_MAJOR}" == "3" ]]; then not_run="it needs bash 4 or later; this is bash 3.2"
+      elif [[ -z "$(locale -a 2>/dev/null | grep -i -m1 '^tr_TR\.utf' || true)" ]]; then not_run="this machine has no tr_TR UTF-8 locale, so S17 is left out"; fi ;;
+    "[ISO-8859-1]"*)
+      [[ -n "$(locale -a 2>/dev/null | grep -i -m1 -E '\.(iso8859-1|iso88591)$' || true)" ]] || not_run="this machine has no ISO-8859-1 locale, so S27 is left out" ;;
+  esac
+  if [[ -n "${not_run}" ]]; then
     not_applicable=$((not_applicable + 1))
-    echo "not applicable on bash ${BASH_MAJOR}: ${name}"
+    echo "NOT RUN (${not_run}): ${name}"
     continue
   fi
   if [[ "${file}" == *.ts || "${dist_dirty}" == "1" ]]; then
@@ -171,4 +183,4 @@ if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
   echo "scripts/env.sh env.local mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
   exit 1
 fi
-echo "scripts/env.sh env.local mutation check passed: all ${killed} mutants killed by name$([[ ${not_applicable} -gt 0 ]] && echo ", ${not_applicable} not applicable on bash ${BASH_MAJOR}")."
+echo "scripts/env.sh env.local mutation check passed: all ${killed} mutants killed by name on bash ${BASH_MAJOR}$([[ ${not_applicable} -gt 0 ]] && echo ", ${not_applicable} not run here (each NOT RUN line above gives the reason)")."
