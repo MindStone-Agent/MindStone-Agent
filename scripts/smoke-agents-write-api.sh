@@ -544,6 +544,15 @@ let threw = false;
 try { writeOnboardingIdentityScaffold({ config, configPath, createdBy: "smoke" }); } catch { threw = true; }
 const held = readdirSync(join(root, "agents", "assistant")).sort().join(",");
 if (!threw || held !== "IDENTITY.md") { console.error(`threw=${threw} assistant holds: ${held}`); process.exit(1); }' || fail W16b "setup wrote a folded default agent's files into another agent's folder (aſsistant beside assistant)"
+  # Another agent's path names a link in the folder, spelling the folder in another case: only the folders the path
+  # names show it is in the folder (the link's real path is elsewhere), and each is told by the disk's identity of it.
+  reset
+  printf '# Pointed\n' >"${OUTSIDE}/POINTED.md"
+  ln -s "${OUTSIDE}/POINTED.md" "${DATA}/agents/research_bot/pointer.md"
+  edit 'c.agents.bob = { id: "bob", identityPath: "agents/Research_Bot/pointer.md", defaultModel: "alpha/stub-model" }'
+  status="$(remove research_bot)"; expect "${status}" 200 - W16b "removing research_bot while bob's path names a link in it as Research_Bot/pointer.md"
+  js 'b.kept.identity === "left"' || fail W16b "a folder holding another agent's link (its path spells the folder in another case) is not reported left"
+  [[ -L "${DATA}/agents/research_bot/pointer.md" ]] || fail W16b "removing research_bot moved another agent's link (its path spells the folder Research_Bot)"
   pass
 else
   echo "NOT APPLICABLE: W16b (this disk is case-sensitive)"
@@ -576,6 +585,16 @@ if [[ -e "${TEMP_RUNTIME}/CASE-PROBE" ]]; then
   agents W16d
   js 'v("bob").identity === "missing"' || fail W16d "the view reads bob's file through a link named agents and a folder named in another case: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
   rm -f "${OUTSIDE}/far/agents"
+  # Another agent's path goes through a link elsewhere whose text spells the folder in another case: only the real
+  # path shows it is in the folder, and there each folder is told by the disk's identity, not by how it is spelled.
+  reset
+  mkdir -p "${DATA}/agents/research_bot/deep"
+  printf '# Deep\n' >"${DATA}/agents/research_bot/deep/DEEP.md"
+  ln -s "${DATA}/agents/Research_Bot/deep" "${OUTSIDE}/into"
+  TEMP_OUTSIDE="${OUTSIDE}" edit 'c.agents.bob = { id: "bob", identityPath: process.env.TEMP_OUTSIDE + "/into/DEEP.md", defaultModel: "alpha/stub-model" }'
+  status="$(remove research_bot)"; expect "${status}" 200 - W16d "removing research_bot while bob's path reaches it through a link spelled Research_Bot"
+  js 'b.kept.identity === "left"' || fail W16d "a folder another agent's path reaches through a link spelled in another case is not reported left"
+  [[ -f "${DATA}/agents/research_bot/deep/DEEP.md" ]] || fail W16d "removing research_bot moved bob's file (reached through a link spelled Research_Bot)"
   pass
 else
   echo "NOT APPLICABLE: W16d (this disk is case-sensitive)"
