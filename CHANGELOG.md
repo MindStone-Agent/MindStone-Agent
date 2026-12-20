@@ -102,7 +102,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
     - a start killed while the file loads, which can leave the private load file in the runtime folder (or in that temporary folder);
     - a name that is readonly in the shell that sources `scripts/env.sh`: it keeps that shell's value, and the file can't change it there;
     - a caller with a readonly `LC_ALL` set to a multibyte locale: a value that ends in an incomplete character can stop the load with the fixed line;
-    - a caller with a readonly `BASH_ENV`: it can't be emptied, so its startup file runs in the separate bash too;
+    - a caller with a readonly, exported `BASH_ENV`: it can't be emptied, so its startup file runs in the separate bash too;
     - a caller with `shopt -s nocasematch`: the names that don't cross are then matched without regard to case, so a name such as `Pwd` or `bash_x` set in the file doesn't reach the start.
   - **Tests:** `npm run smoke:env-sh-env-local` runs fake files through `scripts/env.sh` directly, with no `node`, and through `scripts/mindstone`, `scripts/start-gateway.sh` and the Docker entrypoint, plus a fuzz of broken files, on bash 3.2 and 5.2. A run passes only when no text from the file appears in any output, the message and the exit status are exactly the expected ones, and a file that loads gives the expected values, compared by hash. `npm run smoke:env-sh-env-local-mutation` checks that each part of the change fails it, at the case it is aimed at, when removed.
 

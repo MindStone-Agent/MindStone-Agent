@@ -135,7 +135,7 @@ What this doesn't cover:
 - A start killed while the file loads can leave the private load file in the runtime folder (or in that temporary folder).
 - A name that is readonly in the shell that sources `scripts/env.sh` keeps that shell's value; the file can't change it there.
 - In a caller with a readonly `LC_ALL` set to a multibyte locale, a value that ends in an incomplete character can stop the load with the fixed line.
-- A caller's readonly `BASH_ENV` can't be emptied, so its startup file runs in the separate bash too.
+- A caller's readonly, exported `BASH_ENV` can't be emptied, so its startup file runs in the separate bash too.
 - In a caller with `shopt -s nocasematch`, the names that don't cross are matched without regard to case, so a name such as `Pwd` or `bash_x` set in the file doesn't reach the start.
 
 **Which value wins** when a name is both in `env.local` and set some other way:

@@ -227,7 +227,7 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   _msa_env_local_rc=0
   if [[ -z "${_msa_env_local_result}" ]]; then
     # The child starts with BASH_ENV empty, so a startup file the caller exported doesn't run in it. A readonly BASH_ENV
-    # can't be emptied (the assignment would end this shell), so the child runs with it then. Each call is in a group
+    # can't be emptied (the assignment would end this shell), so the child runs with it then (if it is exported). Each call is in a group
     # with stderr on /dev/null, so a child killed by a signal leaves no report from this shell either.
     _msa_env_local_args=(-c "${_msa_env_local_child}" "${0}" "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" "${_msa_env_local_dump}")
     if [[ "${_msa_env_local_ro}" == *" BASH_ENV "* ]]; then

@@ -615,12 +615,13 @@ out29=""; rc29=0
 out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29" "${BASH_BIN}" -c 'set -euo pipefail; readonly IFS; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
 left29="$(ls -A "${FIX}/ro29" | grep -c '^\.env\.local\.load\.' || true)"
 if [[ "${rc29}" == "1" && "${out29}" == "${M_ROIFS}" && "${left29}" == "0" ]]; then pass S29 "a caller with a readonly IFS: the fixed line, exit 1, no load file left"; else fail S29 "a caller with a readonly IFS: exit ${rc29}, not the fixed line, or ${left29} load file(s) left"; fi
-# A caller whose IFS holds the last letter of a readonly name it holds: the name is still seen as readonly.
+# A caller whose IFS holds the last letter of a readonly name it holds, a letter found nowhere else in the line
+# (`read` without `IFS=` would drop it): the name is still seen as readonly.
 mkdir -p "${FIX}/ro29b"
-printf 'export ROBAR_N686R=sk-N686-ro29b\nexport FAKEKEY_N686=sk-N686-ro29b\n' >"${FIX}/ro29b/env.local"
+printf 'export ROFOO_N686Q=sk-N686-ro29b\nexport FAKEKEY_N686=sk-N686-ro29b\n' >"${FIX}/ro29b/env.local"
 out29=""; rc29=0
-out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29b" "${BASH_BIN}" -c 'set -euo pipefail; readonly ROBAR_N686R; IFS=R; source scripts/env.sh; echo "CONT ${ROBAR_N686R-unset} ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
-if [[ "${rc29}" == "0" && "${out29}" == "CONT unset K" ]]; then pass S29 "a caller with IFS=R and a readonly name ending in R: the file loads, the name keeps the caller's value"; else fail S29 "a caller with IFS=R and a readonly name ending in R: exit ${rc29}, or not as expected"; fi
+out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29b" "${BASH_BIN}" -c 'set -euo pipefail; readonly ROFOO_N686Q; IFS=Q; source scripts/env.sh; echo "CONT ${ROFOO_N686Q-unset} ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
+if [[ "${rc29}" == "0" && "${out29}" == "CONT unset K" ]]; then pass S29 "a caller with IFS=Q and a readonly name ending in Q: the file loads, the name keeps the caller's value"; else fail S29 "a caller with IFS=Q and a readonly name ending in Q: exit ${rc29}, or not as expected"; fi
 
 # S30: a runtime folder this user can't write to (env.local only has to be readable) still loads, through a private
 # file in mktemp's own folder that is gone afterwards. The file records the load file's path while it loads.
