@@ -69,7 +69,8 @@ export function agentFolderProblem(configPath: string, path: string): AgentFolde
   } catch {
     return within(root, join(dirname(path), "x")) ? "folder_missing" : "outside_agents_folder";
   }
-  // A link (or another spelling) below the agents folder: the path names one folder and the disk opens another.
+  // A link below the agents folder: the path names one folder and the disk opens another. (Another spelling shows
+  // here only where realpath gives stored names; resolveAgentFile refuses it on every disk.)
   if (relative(root, dirname(path)) !== relative(realRoot, parent)) return "outside_agents_folder";
   if (isLink(path)) return "outside_agents_folder";
   // Only a file in a folder below agents/: the agents folder's own files are no agent's identity.

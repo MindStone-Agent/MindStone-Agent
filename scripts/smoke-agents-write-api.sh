@@ -60,7 +60,7 @@ GATEWAY_PORT="$((SMOKE_PORT_BASE + 137))"
 cleanup() {
   for pid in ${gateway_pid:-} ${alpha_pid:-} ${beta_pid:-} ${gamma_pid:-} ${slow_chat_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
   # W18 makes the agents folder unreadable; a run stopped there still removes everything.
-  chmod 755 "${TEMP_RUNTIME}/mindstone/agents" 2>/dev/null || true
+  chmod 755 "${TEMP_RUNTIME}/mindstone/agents" "${TEMP_RUNTIME}/mindstone/agents/research_bot" 2>/dev/null || true
   rm -rf "${TEMP_RUNTIME}"
 }
 # The exit status survives the cleanup, and a run that never reached its end exits 1 even when bash reports 0 (bash
@@ -638,6 +638,14 @@ cmp -s "${DATA}/agents/research_bot/sub/BOB.md" "${TEMP_RUNTIME}/w17-bob.md" || 
 agents W17
 js 'v("bob").identity === "missing"' || fail W17 "the view reads bob's identity through a link into the agents folder: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
 rm -f "${DATA}/agents-link"
+# A real folder named agents elsewhere, holding a link of another name (alias) to an agent's folder: the folder below
+# the agents folder is research_bot, not alias, so the view reads nothing through it.
+mkdir -p "${OUTSIDE}/x/agents"
+ln -s "${DATA}/agents/research_bot" "${OUTSIDE}/x/agents/alias"
+TEMP_OUTSIDE="${OUTSIDE}" edit 'c.agents.bob = { id: "bob", identityPath: process.env.TEMP_OUTSIDE + "/x/agents/alias/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+agents W17
+js 'v("bob").identity === "missing"' || fail W17 "the view reads another agent's identity through a link of another name in a folder named agents: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.agents.map((a)=>a.id+":"+a.identity).join(" "))' "${BODY}")"
+rm -f "${OUTSIDE}/x/agents/alias"
 pass
 
 # --- W18: an agents folder that can't be read refuses a create at once (no hang); a rename never goes through a folder
@@ -1071,6 +1079,24 @@ edit 'c.agents.holder = { id: "holder", identityPath: "agents/holder/IDENTITY.md
 status="$(remove holder)"; expect "${status}" 200 - W10 "removing an agent whose folder holds another agent's file"
 js 'b.kept.identity === "left" && typeof b.note === "string"' || fail W10 "a folder holding another agent's file is not reported left"
 [[ -f "${DATA}/agents/holder/guest.md" && -f "${DATA}/agents/holder/IDENTITY.md" ]] || fail W10 "a folder holding another agent's file was moved"
+# Another agent's path names a link in the folder to a file elsewhere: the folder is still seen to hold it.
+mkdir -p "${DATA}/agents/porter" "${OUTSIDE}/pointed"
+printf '# Porter\n' >"${DATA}/agents/porter/IDENTITY.md"
+printf '# Pointed\n' >"${OUTSIDE}/pointed/IDENTITY.md"
+ln -s "${OUTSIDE}/pointed/IDENTITY.md" "${DATA}/agents/porter/pointer.md"
+edit 'c.agents.porter = { id: "porter", identityPath: "agents/porter/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.pointed = { id: "pointed", identityPath: "agents/porter/pointer.md", defaultModel: "alpha/stub-model" }'
+status="$(remove porter)"; expect "${status}" 200 - W10 "removing an agent whose folder holds another agent's link to a file elsewhere"
+js 'b.kept.identity === "left"' || fail W10 "a folder holding another agent's link (to a file elsewhere) is not reported left"
+[[ -L "${DATA}/agents/porter/pointer.md" && -f "${DATA}/agents/porter/IDENTITY.md" ]] || fail W10 "a folder holding another agent's link was moved"
+# Another agent's path goes through a link elsewhere into a folder inside it: the folder is still seen to hold its file.
+mkdir -p "${DATA}/agents/inner/deep"
+printf '# Inner\n' >"${DATA}/agents/inner/IDENTITY.md"
+printf '# Outer\n' >"${DATA}/agents/inner/deep/OUTER.md"
+ln -s "${DATA}/agents/inner/deep" "${OUTSIDE}/into"
+TEMP_OUTSIDE="${OUTSIDE}" edit 'c.agents.inner = { id: "inner", identityPath: "agents/inner/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.outer = { id: "outer", identityPath: process.env.TEMP_OUTSIDE + "/into/OUTER.md", defaultModel: "alpha/stub-model" }'
+status="$(remove inner)"; expect "${status}" 200 - W10 "removing an agent whose folder another agent's path reaches through a link elsewhere"
+js 'b.kept.identity === "left"' || fail W10 "a folder another agent's path reaches through a link elsewhere is not reported left"
+[[ -f "${DATA}/agents/inner/deep/OUTER.md" && -f "${DATA}/agents/inner/IDENTITY.md" ]] || fail W10 "a folder another agent's path reaches through a link elsewhere was moved"
 cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-before.md"
 status="$(remove sharer)"; expect "${status}" 200 - W10 "removing an agent that shares the default agent's file"
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-before.md" && [[ -d "${DATA}/agents/default" ]] || fail W10 "removing a sharer touched agents/default/"

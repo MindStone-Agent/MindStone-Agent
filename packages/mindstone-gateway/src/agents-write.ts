@@ -17,7 +17,7 @@
  */
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   agentDescriptionProblem,
   agentFolder,
@@ -533,14 +533,21 @@ function diskIdentity(path: string): string | undefined {
 }
 
 /**
- * Whether a file (or, when it doesn't exist, the folder it would be in) is `folder` or anywhere below it, once links
- * are followed; true when the folder can't be read (so nothing is moved). Decided by the disk's own identity of each folder above it (device
- * and inode), never by spelling: Linux's realpath(3) keeps the case a name is given in, even in a casefold folder, so
- * another agent's path spelled in another case has a real path that names this folder another way.
+ * Whether a file is `folder` or anywhere below it; true when the folder can't be read (so nothing is moved). Decided by
+ * the disk's own identity of each folder (device and inode), never by spelling: Linux's realpath(3) keeps the case a
+ * name is given in, even in a casefold folder. Two walks, either one enough:
+ * - the folders the path itself names, each looked up as named (links followed): a link in the folder to a file or a
+ *   folder elsewhere, or a folder in it that can't be searched, is still in it;
+ * - the path's real path once links are followed (or its folder's, when the file doesn't exist): a link elsewhere
+ *   into the folder is in it.
  */
 function isInFolder(folder: string, path: string): boolean {
   const identity = diskIdentity(folder);
   if (identity === undefined) return true;
+  for (let at = resolve(path); ; at = dirname(at)) {
+    if (diskIdentity(at) === identity) return true;
+    if (dirname(at) === at) break;
+  }
   let real: string;
   try {
     real = realpathSync.native(path);
