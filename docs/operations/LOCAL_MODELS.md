@@ -54,7 +54,7 @@ Docker entrypoint) sees it only if the name is already in its environment, while
 [How env.local is read](ISOLATION.md#how-envlocal-is-read).
 
 `scripts/env.sh` runs `env.local` in its own bash (#686). Only exported names, and names starting with `MINDSTONE_`,
-`MSA_` or `PI_`, reach the start. Functions, arrays, `cd` and shell options set in the file stay inside it. An `exit`
+`MSA_` or `PI_`, reach the start. Functions, arrays, `cd`, `umask` and shell options set in the file stay inside it. An `exit`
 in it stops the start with a fixed line. Nothing it prints is shown, and it sees no terminal.
 
 A local provider's key or header value that reads any other variable (`$NAME` or `${NAME}`) or runs a

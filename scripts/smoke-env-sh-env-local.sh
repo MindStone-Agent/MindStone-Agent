@@ -174,6 +174,12 @@ fixture tilde 'export FAKEKEY_N686="~/keys/sk-N686-tilde"\n'
 fixture posparams 'export FAKEKEY_N686="sk-N686-pos-${1-none}-${#}"\n'
 # A non-exported MSA_ array: it stays in the file (not handed back as its first element).
 fixture msaarr 'MSA_ARR_N686=(sk-N686-a sk-N686-b)\nexport FAKEKEY_N686=sk-N686-msaarr\n'
+# An exported array: it isn't handed back (not even as its first element).
+fixture xarr 'export ARRX_N686=(sk-N686-xa sk-N686-xb)\nexport FAKEKEY_N686=sk-N686-xarr\n'
+# A file that kills its own bash with a signal: the fixed stop line and bash's status, and no job report.
+fixture segv 'export FAKEKEY_N686=sk-N686-segv\nkill -SEGV $$\n'
+# A file that reads $0: it sees the sourcing shell's $0, as it did when it was sourced there.
+fixture zero 'export FAKEKEY_N686="sk-N686-zero-${0##*/}"\n'
 # A file this user can't read (mode 000). As root every file is readable, so the case is left out then.
 fixture unreadable 'export FAKEKEY_N686=sk-N686-unreadable\n'
 chmod 000 "${FIX}/unreadable/env.local"
@@ -225,6 +231,7 @@ expect() {
     exitneg:*) printf '%s\n255\nstop' "$(stopmsg "$m" 2)" ;;
     exitword:*|exitkey:*|exithuge:*) printf '%s\n%s\nstop' "$(stopmsg "$m" 2)" "${BADEXIT_RC}" ;;
     roexit4:*) printf '%s\n4\nstop' "$(stopmsg "$m" 1)" ;;
+    segv:*) printf '%s\n139\nstop' "$(stopmsg "$m" 2)" ;;
     *) printf '\n0\ncont' ;;
   esac
 }
@@ -239,7 +246,7 @@ h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum
 printf "CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=%s xtrace=%s verbose=%s arr=%s\n" \
   "$(h "${FAKEKEY_N686:-}")" "$(h "${FAKEPEM_N686:-}")" "$(h "${FAKEA_N686:-}")" "$(h "${FAKEML_N686:-}")" \
   "$(o=""; for f in 3 4 5 6 7 8 9 50 51 52 53 54 55 56 57 58 59; do { : >&"$f"; } 2>/dev/null && o="${o}${f},"; done; echo "${o:-closed}")" "$(type -t exit)" \
-  "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)" "${MSA_ARR_N686+crossed}"
+  "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)" "${MSA_ARR_N686+crossed}${ARRX_N686+xcrossed}"
 '
 
 # What the CONT line must say for each file that loads.
@@ -253,7 +260,7 @@ expect_cont() {
     bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;;
     bgearly) key="sk-N686-bgearly" ;; ifsdigit) key="sk-N686-ifsdigit" ;; jobs3) key="sk-N686-jobs3" ;;
     lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; filetrap) key="sk-N686-filetrap" ;;
-    setdash) key="sk-N686-setdash" ;; posparams) key="sk-N686-pos-none-0" ;; msaarr) key="sk-N686-msaarr" ;; noclob) key="sk-N686-noclob" ;; tilde) key="~/keys/sk-N686-tilde" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    setdash) key="sk-N686-setdash" ;; posparams) key="sk-N686-pos-none-0" ;; xarr) key="sk-N686-xarr" ;; zero) key="sk-N686-zero-${BASH_BIN##*/}" ;; msaarr) key="sk-N686-msaarr" ;; noclob) key="sk-N686-noclob" ;; tilde) key="~/keys/sk-N686-tilde" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
@@ -264,7 +271,7 @@ expect_cont() {
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)" "${fds}"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap setdash noclob tilde posparams msaarr rojobs roifs roexit4 setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap setdash noclob tilde posparams msaarr rojobs roifs roexit4 setvfail xtracefd1 xarr segv zero"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -424,12 +431,12 @@ rt_expect() {
 rt_after='
 h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
 printf "RT %s %s %s %s %s %s %s\n" "$(h "${RT_PEM_N686-}")" "$(h "${RT_MIX_N686-}")" "$(h "${RT_EMPTY_N686-UNSET}")" "$(h "${RT_SPACES_N686-}")" "$(h "${RT_UTF_N686-}")" "$(h "${MINDSTONE_AGENT_CONFIG-}")" "$(h "${RT_ALLB_N686-}")"
-printf "RTSTATE host=%s port=%s portexported=%s cfgexported=%s pwd=%s shlvl=%s bashenv=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${MINDSTONE_AGENT_GATEWAY_PORT-unset}" "$(declare -p MINDSTONE_AGENT_GATEWAY_PORT 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$(declare -p MINDSTONE_AGENT_CONFIG 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$([[ "$PWD" == "$_pwd0" ]] && echo same || echo changed)" "$([[ "$SHLVL" == "$_shlvl0" ]] && echo same || echo changed)" "${BASH_ENV-unset}"
+printf "RTSTATE host=%s port=%s portexported=%s cfgexported=%s pwd=%s shlvl=%s bashenv=%s lcall=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${MINDSTONE_AGENT_GATEWAY_PORT-unset}" "$(declare -p MINDSTONE_AGENT_GATEWAY_PORT 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$(declare -p MINDSTONE_AGENT_CONFIG 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$([[ "$PWD" == "$_pwd0" ]] && echo same || echo changed)" "$([[ "$SHLVL" == "$_shlvl0" ]] && echo same || echo changed)" "${BASH_ENV-unset}" "$([[ "${LC_ALL-unset}" == "$_lc0" ]] && echo same || echo changed)"
 '
 out11=""; rc11=0
-out11="$(cd "${ROOT}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/roundtrip" "${BASH_BIN}" -c '_pwd0="$PWD"; _shlvl0="$SHLVL"; source scripts/env.sh; '"${rt_after}" 2>&1)" || rc11=$?
+out11="$(cd "${ROOT}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/roundtrip" "${BASH_BIN}" -c '_pwd0="$PWD"; _shlvl0="$SHLVL"; _lc0="${LC_ALL-unset}"; source scripts/env.sh; '"${rt_after}" 2>&1)" || rc11=$?
 if [[ "${rc11}" == "0" && "$(grep '^RT ' <<<"${out11}" | cut -d' ' -f2-)" == "$(rt_expect)" ]]; then pass S11 "the values arrive byte for byte (PEM, newlines, tabs, quotes, \$, empty, trailing spaces, non-ASCII, every byte 1 to 255 but the newline), by hash"; else fail S11 "a value didn't arrive byte for byte (exit ${rc11})"; fi
-if [[ "$(grep '^RTSTATE ' <<<"${out11}")" == "RTSTATE host=unset port=19789 portexported=no cfgexported=no pwd=same shlvl=same bashenv=unset" ]]; then pass S11 "unset and export -n carry over; a non-exported MINDSTONE_ name arrives unexported; PWD, SHLVL and BASH_ENV don't cross"; else fail S11 "unset, export -n or the names that must not cross aren't as expected"; fi
+if [[ "$(grep '^RTSTATE ' <<<"${out11}")" == "RTSTATE host=unset port=19789 portexported=no cfgexported=no pwd=same shlvl=same bashenv=unset lcall=same" ]]; then pass S11 "unset and export -n carry over; a non-exported MINDSTONE_ name arrives unexported; PWD, SHLVL and BASH_ENV don't cross; the caller's LC_ALL is unchanged"; else fail S11 "unset, export -n or the names that must not cross aren't as expected"; fi
 if [[ "$(grep -c N686 <<<"${out11}" || true)" == "0" ]]; then pass S11 "no text from the file in the output"; else fail S11 "text from the file in the output"; fi
 if [[ -z "$(ls -A "${FIX}/roundtrip" | grep '^\.env\.local\.load\.' || true)" ]]; then pass S11 "the private load file is gone"; else fail S11 "the private load file was left in the runtime folder"; fi
 
@@ -579,9 +586,62 @@ if [[ -n "${iso_locale}" ]]; then
   out27=""; rc27=0
   out27="$(env "$(printf 'caf\351')=1" LC_ALL="${iso_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc27=$?
   if [[ "${rc27}" == "0" && "${out27}" == "CONT K" ]]; then pass S27 "LC_ALL=${iso_locale} and a non-ASCII name in the environment: the file loads"; else fail S27 "LC_ALL=${iso_locale} and a non-ASCII name in the environment: exit ${rc27}"; fi
+  mkdir -p "${FIX}/iso27"
+  printf 'MSA_caf\351_N686=sk-N686-v\nunset caf\351\nexport FAKEKEY_N686=sk-N686-iso27\n' >"${FIX}/iso27/env.local"
+  out27=""; rc27=0
+  out27="$(env "$(printf 'caf\351')=1" LC_ALL="${iso_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/iso27" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc27=$?
+  if [[ "${rc27}" == "0" && "${out27}" == "CONT K" ]]; then pass S27 "LC_ALL=${iso_locale}: a file that sets a non-ASCII MSA_ name and unsets a non-ASCII name still loads"; else fail S27 "LC_ALL=${iso_locale}: a file that sets a non-ASCII MSA_ name or unsets a non-ASCII name: exit ${rc27}"; fi
 else
   echo "(no ISO-8859-1 locale on this machine: S27 is left out)"
 fi
+
+# S28: a file that sets LC_ALL to a locale this machine doesn't have: bash's warning, which quotes the value, isn't shown.
+mkdir -p "${FIX}/badloc"
+printf 'export LC_ALL=sk-N686-badloc\nexport FAKEKEY_N686=sk-N686-badloc\n' >"${FIX}/badloc/env.local"
+out28=""; rc28=0
+out28="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/badloc" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${LC_ALL:+L}"' 2>&1)" || rc28=$?
+if [[ "${rc28}" == "0" && "${out28}" == "CONT K L" ]]; then pass S28 "a file that sets LC_ALL to a missing locale: it loads, and no warning with the value is shown"; else fail S28 "a file that sets LC_ALL to a missing locale: exit ${rc28}, or other output"; fi
+
+# S29: a caller that made LC_ALL readonly loads the file; one that made IFS readonly stops with a fixed line. Either
+# way no private load file is left behind.
+M_ROIFS="scripts/env.sh: this shell's IFS is readonly, so what env.local's load handed back can't be read unchanged. Nothing from env.local was loaded."
+mkdir -p "${FIX}/ro29"
+printf 'export FAKEKEY_N686=sk-N686-ro29\n' >"${FIX}/ro29/env.local"
+out29=""; rc29=0
+out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29" "${BASH_BIN}" -c 'set -euo pipefail; export LC_ALL=C; readonly LC_ALL; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
+left29="$(ls -A "${FIX}/ro29" | grep -c '^\.env\.local\.load\.' || true)"
+if [[ "${rc29}" == "0" && "${out29}" == "CONT K" && "${left29}" == "0" ]]; then pass S29 "a caller with a readonly LC_ALL: the file loads, no load file left"; else fail S29 "a caller with a readonly LC_ALL: exit ${rc29}, not loaded, or ${left29} load file(s) left"; fi
+out29=""; rc29=0
+out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29" "${BASH_BIN}" -c 'set -euo pipefail; readonly IFS; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
+left29="$(ls -A "${FIX}/ro29" | grep -c '^\.env\.local\.load\.' || true)"
+if [[ "${rc29}" == "1" && "${out29}" == "${M_ROIFS}" && "${left29}" == "0" ]]; then pass S29 "a caller with a readonly IFS: the fixed line, exit 1, no load file left"; else fail S29 "a caller with a readonly IFS: exit ${rc29}, not the fixed line, or ${left29} load file(s) left"; fi
+
+# S30: a runtime folder this user can't write to (env.local only has to be readable) still loads, through a private
+# file in TMPDIR that is gone afterwards.
+if [[ "$(id -u)" != "0" ]]; then
+  mkdir -p "${FIX}/rofolder" "${TEMP}/tmp30"
+  printf 'export FAKEKEY_N686=sk-N686-rofolder\n' >"${FIX}/rofolder/env.local"
+  (MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rofolder" "${BASH_BIN}" -c 'source scripts/env.sh' >/dev/null 2>&1) || true
+  chmod 555 "${FIX}/rofolder"
+  out30=""; rc30=0
+  out30="$(TMPDIR="${TEMP}/tmp30" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rofolder" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc30=$?
+  chmod 755 "${FIX}/rofolder"
+  if [[ "${rc30}" == "0" && "${out30}" == "CONT K" && -z "$(ls -A "${TEMP}/tmp30")" ]]; then pass S30 "a runtime folder that can't be written to: the file loads, no load file left in TMPDIR"; else fail S30 "a runtime folder that can't be written to: exit ${rc30}, not loaded, or a load file left in TMPDIR"; fi
+else
+  echo "(running as root: S30 is left out)"
+fi
+
+# S31: a startup file the caller exports in BASH_ENV doesn't run in the child: a key it sets, which env.sh unset,
+# doesn't come back.
+printf 'export OPENAI_API_KEY=sk-N686-bashenv\n' >"${TEMP}/bashenv31.sh"
+out31=""; rc31=0
+out31="$(env -u MSA_ALLOW_HOST_PROVIDER_ENV BASH_ENV="${TEMP}/bashenv31.sh" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${OPENAI_API_KEY:+back}"' 2>&1)" || rc31=$?
+if [[ "${rc31}" == "0" && "${out31}" == "CONT K " ]]; then pass S31 "a caller's BASH_ENV doesn't run in the child: a hosted key env.sh unset stays unset"; else fail S31 "a caller's BASH_ENV ran in the child, or the file didn't load (exit ${rc31})"; fi
+
+# S32: the caller's exported OPTIND is left as it is.
+out32=""; rc32=0
+out32="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'OPTIND=3; export OPTIND; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${OPTIND}"' 2>&1)" || rc32=$?
+if [[ "${rc32}" == "0" && "${out32}" == "CONT K 3" ]]; then pass S32 "the caller's exported OPTIND is kept"; else fail S32 "the caller's exported OPTIND changed, or the file didn't load (exit ${rc32})"; fi
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
 out9=""; rc9=0
