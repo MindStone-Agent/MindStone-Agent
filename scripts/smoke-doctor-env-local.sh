@@ -467,12 +467,19 @@ tcheck() {
 }
 reported() { grep -q "^Result: " <<<"$2" || crash "$1" "the doctor printed no result: $(grep -v '^$' <<<"$2" | tail -1 | cut -c1-160)"; }
 # doctor_cli WHERE VIA: run the doctor through scripts/env.sh ("envsh") or the bare CLI ("bare") on the current
-# env.local, with a 20 s limit; sets $cli_out and $cli_rc.
+# env.local, with a 20 s limit; sets $cli_out and $cli_rc. When scripts/env.sh refuses the file (its own line and no
+# result), it sets $cli_refused instead: scripts/env.sh refuses by the doctor's own reading (#686), so a misreading
+# stops the start there, and the caller names that as its own failure.
 doctor_cli() {
   cli_rc=0
+  cli_refused=0
   if [[ "$2" == "envsh" ]]; then cli_out="$(with_timeout 20 ./scripts/mindstone doctor 2>&1)" || cli_rc=$?
   else cli_out="$(with_timeout 20 node packages/mindstone-cli/bin/mindstone.js doctor 2>&1)" || cli_rc=$?; fi
   if [[ ${cli_rc} -eq 142 ]]; then cli_out=""; return 0; fi
+  if [[ "$2" == "envsh" ]] && ! grep -q "^Result: " <<<"${cli_out}" && grep -q '^scripts/env.sh: ' <<<"${cli_out}"; then
+    cli_refused=1
+    return 0
+  fi
   reported "$1" "${cli_out}"
 }
 use() { rm -rf "${ENV_LOCAL}"; [[ -z "$1" ]] || cp "${FIX}/$1" "${ENV_LOCAL}"; }
@@ -484,6 +491,7 @@ cli_case() {
   for via in "$@"; do
     doctor_cli "cli-${fixture:-none}-${via}" "${via}"
     if [[ ${cli_rc} -eq 142 ]]; then fail "${id}" "${desc} (${via}: the doctor hung)"; continue; fi
+    if [[ "${cli_refused}" == "1" ]]; then fail "${id}" "${desc} (${via}: scripts/env.sh refused the file, so the doctor never ran)"; continue; fi
     same "${id}" "${desc} (CLI, ${via})" "$(cli_lines "${cli_out}")" "${expected}"
     clean E10 "the CLI output (${fixture:-no file}, ${via})" "${cli_out}"
     printf '%s\n' "${cli_out}" >"${TEMP}/cli.txt"
@@ -495,6 +503,7 @@ cli_case() {
 for via in envsh bare; do
   use ""
   doctor_cli "baseline-${via}" "${via}"
+  [[ "${cli_refused}" != "1" ]] || crash "baseline-${via}" "scripts/env.sh refused a run with no env.local"
   printf '%s\n' "${cli_out}" >"${TEMP}/cli.txt"
   node "${TEMP}/templates.mjs" cli "${TEMP}/cli.txt" "${ENV_LOCAL}" save "${TEMP}/base-cli-${via}.json" >/dev/null
 done
@@ -694,6 +703,10 @@ if [[ "${up}" == "1" ]]; then
   route_case E11 "an env.local that is a FIFO" - "${E_NOTFILE}"
   if curl -sf --max-time 5 "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1; then pass E11 "the gateway still answers after a doctor with a FIFO"; else fail E11 "the gateway still answers after a doctor with a FIFO"; fi
   rm -f "${ENV_LOCAL}"
+elif grep -q '^scripts/env.sh: ' "${TEMP}/gateway.log"; then
+  # scripts/env.sh refuses a file by the doctor's own reading (#686): a misreading of the file the gateway starts with
+  # stops it there. That is the file's reading failing, by name, not a crash.
+  fail E5 "every assignment exported: the gateway didn't start, since scripts/env.sh refused the file, so the route checks didn't run"
 else
   crash gateway "the gateway did not start: $(tail -3 "${TEMP}/gateway.log" | tr '\n' ' ' | cut -c1-200)"
 fi

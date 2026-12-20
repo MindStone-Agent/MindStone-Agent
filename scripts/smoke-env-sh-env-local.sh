@@ -413,6 +413,7 @@ export RT_UTF_N686="sk-N686-é漢字🙂"
 RT_ALLB_N686=""; for i in $(seq 1 255); do RT_ALLB_N686="${RT_ALLB_N686}$(printf "\\$(printf '%03o' "$i")")"; done; RT_ALLB_N686="${RT_ALLB_N686}sk-N686"; export RT_ALLB_N686
 unset MINDSTONE_AGENT_GATEWAY_HOST
 export -n MINDSTONE_AGENT_GATEWAY_PORT
+export -n RT_EXPN_N686
 MINDSTONE_AGENT_CONFIG=/nonexistent/sk-N686-config.json
 cd /
 export BASH_ENV=/nonexistent/sk-N686-bashenv
@@ -431,12 +432,12 @@ rt_expect() {
 rt_after='
 h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
 printf "RT %s %s %s %s %s %s %s\n" "$(h "${RT_PEM_N686-}")" "$(h "${RT_MIX_N686-}")" "$(h "${RT_EMPTY_N686-UNSET}")" "$(h "${RT_SPACES_N686-}")" "$(h "${RT_UTF_N686-}")" "$(h "${MINDSTONE_AGENT_CONFIG-}")" "$(h "${RT_ALLB_N686-}")"
-printf "RTSTATE host=%s port=%s portexported=%s cfgexported=%s pwd=%s shlvl=%s bashenv=%s lcall=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${MINDSTONE_AGENT_GATEWAY_PORT-unset}" "$(declare -p MINDSTONE_AGENT_GATEWAY_PORT 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$(declare -p MINDSTONE_AGENT_CONFIG 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$([[ "$PWD" == "$_pwd0" ]] && echo same || echo changed)" "$([[ "$SHLVL" == "$_shlvl0" ]] && echo same || echo changed)" "${BASH_ENV-unset}" "$([[ "${LC_ALL-unset}" == "$_lc0" ]] && echo same || echo changed)"
+printf "RTSTATE host=%s port=%s portexported=%s cfgexported=%s pwd=%s shlvl=%s bashenv=%s lcall=%s expn=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${MINDSTONE_AGENT_GATEWAY_PORT-unset}" "$(declare -p MINDSTONE_AGENT_GATEWAY_PORT 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$(declare -p MINDSTONE_AGENT_CONFIG 2>/dev/null | grep -q -- "-x" && echo yes || echo no)" "$([[ "$PWD" == "$_pwd0" ]] && echo same || echo changed)" "$([[ "$SHLVL" == "$_shlvl0" ]] && echo same || echo changed)" "${BASH_ENV-unset}" "$([[ "${LC_ALL-unset}" == "$_lc0" ]] && echo same || echo changed)" "$(declare -p RT_EXPN_N686 2>/dev/null | grep -q -- "-x" && echo exported || echo "${RT_EXPN_N686-unset}")"
 '
 out11=""; rc11=0
-out11="$(cd "${ROOT}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/roundtrip" "${BASH_BIN}" -c '_pwd0="$PWD"; _shlvl0="$SHLVL"; _lc0="${LC_ALL-unset}"; source scripts/env.sh; '"${rt_after}" 2>&1)" || rc11=$?
+out11="$(cd "${ROOT}" && RT_EXPN_N686=keep MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/roundtrip" "${BASH_BIN}" -c '_pwd0="$PWD"; _shlvl0="$SHLVL"; _lc0="${LC_ALL-unset}"; source scripts/env.sh; '"${rt_after}" 2>&1)" || rc11=$?
 if [[ "${rc11}" == "0" && "$(grep '^RT ' <<<"${out11}" | cut -d' ' -f2-)" == "$(rt_expect)" ]]; then pass S11 "the values arrive byte for byte (PEM, newlines, tabs, quotes, \$, empty, trailing spaces, non-ASCII, every byte 1 to 255 but the newline), by hash"; else fail S11 "a value didn't arrive byte for byte (exit ${rc11})"; fi
-if [[ "$(grep '^RTSTATE ' <<<"${out11}")" == "RTSTATE host=unset port=19789 portexported=no cfgexported=no pwd=same shlvl=same bashenv=unset lcall=same" ]]; then pass S11 "unset and export -n carry over; a non-exported MINDSTONE_ name arrives unexported; PWD, SHLVL and BASH_ENV don't cross; the caller's LC_ALL is unchanged"; else fail S11 "unset, export -n or the names that must not cross aren't as expected"; fi
+if [[ "$(grep '^RTSTATE ' <<<"${out11}")" == "RTSTATE host=unset port=19789 portexported=no cfgexported=no pwd=same shlvl=same bashenv=unset lcall=same expn=keep" ]]; then pass S11 "unset and export -n carry over (also for a name with no MINDSTONE_ prefix); a non-exported MINDSTONE_ name arrives unexported; PWD, SHLVL and BASH_ENV don't cross; the caller's LC_ALL is unchanged"; else fail S11 "unset, export -n or the names that must not cross aren't as expected"; fi
 if [[ "$(grep -c N686 <<<"${out11}" || true)" == "0" ]]; then pass S11 "no text from the file in the output"; else fail S11 "text from the file in the output"; fi
 if [[ -z "$(ls -A "${FIX}/roundtrip" | grep '^\.env\.local\.load\.' || true)" ]]; then pass S11 "the private load file is gone"; else fail S11 "the private load file was left in the runtime folder"; fi
 

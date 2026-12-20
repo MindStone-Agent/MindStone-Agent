@@ -89,7 +89,7 @@ a name readonly in the sourcing shell is assigned anyway (that ends the shell)|S
 the child hands back names that aren't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|    _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n    [[ "${_msa_arr}"|    [[ "${_msa_arr}"
 the child hands back a non-exported MSA_ array as its first element|S1:msaarr|scripts/env.sh|        case "$(declare -p "${_msa_n}" 2>/dev/null)" in "declare -a"*{PIPE}"declare -A"*) continue ;; esac\n|
 IFS and the prompt names cross over (the caller's exported IFS is unset)|S18|scripts/env.sh|BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}IFS{PIPE}PS1{PIPE}PS2{PIPE}PS4{PIPE}OPTIND|BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}OPTIND
-the child builds its name lists with tr (a PATH the file sets breaks them)|S24|scripts/env.sh|_msa_before="${_msa_nl}$(compgen -e)${_msa_nl}"|_msa_before=" $(compgen -e {PIPE} tr "\n" " ") "
+the child builds its name lists with tr (a PATH the file sets breaks them)|S24|scripts/env.sh|_msa_now="${_msa_nl}$(compgen -e)${_msa_nl}"|_msa_now=" $(compgen -e {PIPE} tr "\n" " ") "
 the file sees the child's positional parameters|S1:posparams|scripts/env.sh|readonly _msa_f="$1" _msa_d="$2"\nset --\n|readonly _msa_f="$1" _msa_d="$2"\n
 the child reads the start's input|S25|scripts/env.sh|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" >/dev/null
 a record after END is taken in|S13|scripts/env.sh|    if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi\n|
