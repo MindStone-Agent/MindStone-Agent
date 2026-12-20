@@ -900,9 +900,36 @@ status="$(IFM="${BEFORE_TAG}" call PATCH /admin/agents/research_bot '{"name":"Se
 call GET /admin/config >/dev/null
 node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).etag === process.argv[2] ? 0 : 1)' "${BODY}" "${CONFIG_TAG}" || fail W7 "a rename changed the config's etag"
 status="$(IFM="${BEFORE_TAG}" call PATCH /admin/agents/research_bot '{"purpose":"x"}')"; expect "${status}" 412 stale W7 "the etag from before the rename"
+# Two changes with one etag share the config the dispatcher read before the lock, and the second takes the lock only
+# after the first has saved: compared under the lock, the second is 412; compared with the copy read before it, 200.
+# This one needs no timing.
+node --input-type=module -e '
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildAgentViews } from "./packages/mindstone-gateway/dist/agents-api.js";
+import { handleAdminAgentsWrite } from "./packages/mindstone-gateway/dist/agents-write.js";
+const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "w7");
+mkdirSync(join(root, "agents", "rb"), { recursive: true });
+writeFileSync(join(root, "agents", "rb", "IDENTITY.md"), "# Rb\n\nKept.\n");
+const configPath = join(root, "config.json");
+const config = { agents: { default: { id: "default" }, rb: { id: "rb", identityPath: "agents/rb/IDENTITY.md" } } };
+writeFileSync(configPath, JSON.stringify(config));
+let chain = Promise.resolve();
+const deps = {
+  sendJson: (res, status) => { res.status = status; }, modelListing: async () => ({ providers: [], models: [] }), running: () => false, configUnreadableText: "x",
+  readBody: async (req) => req.body,
+  writeLock: (work) => { const run = chain.then(work); chain = run.then(() => undefined, () => undefined); return run; },
+  readConfig: () => ({ config: JSON.parse(readFileSync(configPath, "utf8")) }),
+  writeConfig: (next) => writeFileSync(configPath, JSON.stringify(next)),
+  advancedSettings: () => false, audit: () => {}, personaProblem: () => () => undefined, formationMarkerPath: (id) => join(root, id + ".json"),
+};
+const context = { config, configError: false, configPath, paths: { dataDir: root, piAgentDir: join(root, "pi") } };
+const etag = (await buildAgentViews(context, deps)).views.find((v) => v.id === "rb").etag;
+const answers = [{}, {}];
+await Promise.all(answers.map((res, n) => handleAdminAgentsWrite({ method: "PATCH", headers: { "if-match": etag }, body: { purpose: `Change ${n}` } }, res, new URL("http://x/admin/agents/rb"), context, deps)));
+process.exit(answers.map((res) => res.status).join(" ") === "200 412" ? 0 : 1);' || fail W7 "two changes with one etag, both read before the lock, were not answered 200 then 412"
 # Five changes sent at once with the same etag: the etag is compared under the lock with the config as it is then, so
-# exactly one goes through and the others see it changed (412). Each request read the config before the lock, so one
-# compared with that copy would let all five through.
+# exactly one goes through and the others see it changed (412). This one sees a mistake only when the requests overlap.
 TAG="$(etag research_bot)"
 race_pids=()
 for n in 1 2 3 4 5; do (BODY="${TEMP_RUNTIME}/race-${n}.json" IFM="${TAG}" node "${TEMP_RUNTIME}/call.mjs" PATCH /admin/agents/research_bot "{\"purpose\":\"Racer ${n}\"}" >"${TEMP_RUNTIME}/race-${n}.status") & race_pids+=($!); done
