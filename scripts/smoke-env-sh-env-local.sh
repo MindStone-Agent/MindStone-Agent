@@ -615,18 +615,25 @@ out29=""; rc29=0
 out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29" "${BASH_BIN}" -c 'set -euo pipefail; readonly IFS; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
 left29="$(ls -A "${FIX}/ro29" | grep -c '^\.env\.local\.load\.' || true)"
 if [[ "${rc29}" == "1" && "${out29}" == "${M_ROIFS}" && "${left29}" == "0" ]]; then pass S29 "a caller with a readonly IFS: the fixed line, exit 1, no load file left"; else fail S29 "a caller with a readonly IFS: exit ${rc29}, not the fixed line, or ${left29} load file(s) left"; fi
+# A caller whose IFS holds the last letter of a readonly name it holds: the name is still seen as readonly.
+mkdir -p "${FIX}/ro29b"
+printf 'export ROBAR_N686R=sk-N686-ro29b\nexport FAKEKEY_N686=sk-N686-ro29b\n' >"${FIX}/ro29b/env.local"
+out29=""; rc29=0
+out29="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/ro29b" "${BASH_BIN}" -c 'set -euo pipefail; readonly ROBAR_N686R; IFS=R; source scripts/env.sh; echo "CONT ${ROBAR_N686R-unset} ${FAKEKEY_N686:+K}"' 2>&1)" || rc29=$?
+if [[ "${rc29}" == "0" && "${out29}" == "CONT unset K" ]]; then pass S29 "a caller with IFS=R and a readonly name ending in R: the file loads, the name keeps the caller's value"; else fail S29 "a caller with IFS=R and a readonly name ending in R: exit ${rc29}, or not as expected"; fi
 
 # S30: a runtime folder this user can't write to (env.local only has to be readable) still loads, through a private
-# file in TMPDIR that is gone afterwards.
+# file in mktemp's own folder that is gone afterwards. The file records the load file's path while it loads.
 if [[ "$(id -u)" != "0" ]]; then
   mkdir -p "${FIX}/rofolder" "${TEMP}/tmp30"
-  printf 'export FAKEKEY_N686=sk-N686-rofolder\n' >"${FIX}/rofolder/env.local"
-  (MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rofolder" "${BASH_BIN}" -c 'source scripts/env.sh' >/dev/null 2>&1) || true
+  printf 'printf "%%s\\n" "${_msa_d}" >"${S30_MARK}"\nexport FAKEKEY_N686=sk-N686-rofolder\n' >"${FIX}/rofolder/env.local"
+  (S30_MARK="${TEMP}/mark30-warm" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rofolder" "${BASH_BIN}" -c 'export S30_MARK; source scripts/env.sh' >/dev/null 2>&1) || true
   chmod 555 "${FIX}/rofolder"
   out30=""; rc30=0
-  out30="$(TMPDIR="${TEMP}/tmp30" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rofolder" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc30=$?
+  out30="$(S30_MARK="${TEMP}/mark30" TMPDIR="${TEMP}/tmp30" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rofolder" "${BASH_BIN}" -c 'export S30_MARK; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc30=$?
   chmod 755 "${FIX}/rofolder"
-  if [[ "${rc30}" == "0" && "${out30}" == "CONT K" && -z "$(ls -A "${TEMP}/tmp30")" ]]; then pass S30 "a runtime folder that can't be written to: the file loads, no load file left in TMPDIR"; else fail S30 "a runtime folder that can't be written to: exit ${rc30}, not loaded, or a load file left in TMPDIR"; fi
+  load30="$(cat "${TEMP}/mark30" 2>/dev/null || true)"
+  if [[ "${rc30}" == "0" && "${out30}" == "CONT K" && -n "${load30}" && "${load30}" != "${FIX}/rofolder/"* && ! -e "${load30}" ]]; then pass S30 "a runtime folder that can't be written to: the file loads through a load file outside it, which is gone afterwards"; else fail S30 "a runtime folder that can't be written to: exit ${rc30}, not loaded, or its load file [${load30}] is in the folder or left behind"; fi
 else
   echo "(running as root: S30 is left out)"
 fi
@@ -637,6 +644,14 @@ printf 'export OPENAI_API_KEY=sk-N686-bashenv\n' >"${TEMP}/bashenv31.sh"
 out31=""; rc31=0
 out31="$(env -u MSA_ALLOW_HOST_PROVIDER_ENV BASH_ENV="${TEMP}/bashenv31.sh" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${OPENAI_API_KEY:+back}"' 2>&1)" || rc31=$?
 if [[ "${rc31}" == "0" && "${out31}" == "CONT K " ]]; then pass S31 "a caller's BASH_ENV doesn't run in the child: a hosted key env.sh unset stays unset"; else fail S31 "a caller's BASH_ENV ran in the child, or the file didn't load (exit ${rc31})"; fi
+# A caller with a readonly BASH_ENV still loads (its startup file then runs in the child too, as documented), and a
+# caller's exported ENV is left as it is.
+out31=""; rc31=0
+out31="$(env -u MSA_ALLOW_HOST_PROVIDER_ENV BASH_ENV="${TEMP}/bashenv31.sh" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'readonly BASH_ENV; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc31=$?
+if [[ "${rc31}" == "0" && "${out31}" == "CONT K" ]]; then pass S31 "a caller with a readonly BASH_ENV: the file loads"; else fail S31 "a caller with a readonly BASH_ENV: exit ${rc31}, or not loaded"; fi
+out31=""; rc31=0
+out31="$(ENV=/nonexistent/env31 MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'export ENV; source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${ENV-unset}"' 2>&1)" || rc31=$?
+if [[ "${rc31}" == "0" && "${out31}" == "CONT K /nonexistent/env31" ]]; then pass S31 "a caller's exported ENV is left as it is"; else fail S31 "a caller's exported ENV changed, or the file didn't load (exit ${rc31})"; fi
 
 # S32: the caller's exported OPTIND is left as it is.
 out32=""; rc32=0

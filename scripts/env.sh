@@ -105,9 +105,9 @@ _msa_env_local_verdict() {
 # The last record is END. The two paths are kept in readonly names and the positional parameters cleared before the
 # source, so a `set --` or `shift` in the file can't move the list elsewhere; `>|` writes it even under `set -C`. The
 # lists are built with builtins only, so a PATH the file sets can't break them. A name that isn't plain ASCII, and an
-# array (exported or not), aren't handed back. The child starts with BASH_ENV and ENV empty, so a startup file the
-# caller exported can't put back keys this script unset, and its $0 is this shell's $0, as it was when the file was
-# sourced here.
+# array (exported or not), aren't handed back. The child starts with BASH_ENV empty, so a startup file the caller
+# exported can't put back keys this script unset (a non-interactive bash never reads ENV), and its $0 is this shell's
+# $0, as it was when the file was sourced here.
 _msa_env_local_child='
 set -euo pipefail
 readonly _msa_f="$1" _msa_d="$2"
@@ -150,11 +150,12 @@ _msa_arr="${_msa_nl}$(compgen -A arrayvar)${_msa_nl}"
 
 # Reads every record the child wrote (from stdin) and checks it, before any is taken in: a known kind, a plain name,
 # and END last. A file that ran `exit` (with any status) or an `exec`, or a list cut short, has no END. It runs in the
-# C locale: in a multibyte locale bash would take a value's last byte and the NUL after it for one character. A caller
-# that made LC_ALL readonly keeps its own locale here (assigning to it would end this shell); in a multibyte locale
-# that can make a record unreadable, and the load then stops with the fixed line.
+# C locale: in a multibyte locale bash would take a value's last byte and the NUL after it for one character. It is
+# called as a condition (`|| true`), so where the caller made LC_ALL readonly, the failed `local` doesn't end this shell
+# and the read keeps the caller's locale; in a multibyte locale that can make a record unreadable, and the load then
+# stops with the fixed line.
 _msa_env_local_read() {
-  if [[ "${_msa_env_local_ro}" != *" LC_ALL "* ]]; then local LC_ALL=C; fi
+  local LC_ALL=C
   while IFS= read -r -d '' _msa_env_local_kind; do
     IFS= read -r -d '' _msa_env_local_name || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
     IFS= read -r -d '' _msa_env_local_value || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
@@ -189,51 +190,63 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
     exit 1
   fi
   # mktemp makes the file mode 600, whatever the umask. A runtime folder this user can't write to (env.local only has
-  # to be readable) falls back to mktemp's own folder (TMPDIR, or /tmp).
+  # to be readable) falls back to mktemp's own default folder (TMPDIR or /tmp on Linux, the per-user temporary folder
+  # on macOS).
   _msa_env_local_dump="$(mktemp "${MINDSTONE_AGENT_RUNTIME_DIR}/.env.local.load.XXXXXX" 2>/dev/null)" \
     || _msa_env_local_dump="$(mktemp 2>/dev/null)" || _msa_env_local_dump=""
   # Absolute, so a `cd` in the file can't send the list elsewhere.
   [[ -z "${_msa_env_local_dump}" || "${_msa_env_local_dump}" == /* ]] || _msa_env_local_dump="${PWD}/${_msa_env_local_dump}"
   if [[ -z "${_msa_env_local_dump}" ]]; then
-    _msa_env_local_say "can't make a private file to load env.local through, in the runtime folder or in TMPDIR; check that one of them is writable. Nothing from env.local was loaded."
+    _msa_env_local_say "can't make a private file to load env.local through, in the runtime folder or in the temporary folder; check that one of them is writable. Nothing from env.local was loaded."
     exit 1
   fi
-  _msa_env_local_rc=0
-  # In a group with stderr on /dev/null, so a child killed by a signal leaves no report from this shell either.
-  { BASH_ENV= ENV= "${BASH}" -c "${_msa_env_local_child}" "${0}" "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" \
-      "${_msa_env_local_dump}" </dev/null >/dev/null 2>/dev/null || _msa_env_local_rc=$?; } 2>/dev/null
-  # Reading what the child left, checking it and taking it in all run with stderr on /dev/null and with this shell's
-  # own trace off, so the values never pass through a trace, even under `bash -x` with BASH_XTRACEFD. Nothing is
-  # evaluated: each value is assigned as it is. The lines to say are said afterwards.
+  # From here to the end of the take-in, this shell's own trace is off and stderr is on /dev/null, so the values never
+  # pass through a trace, even under `bash -x` with BASH_XTRACEFD. The lines to say are said afterwards.
   _msa_env_local_result=""
   {
     _msa_env_local_traced=0
     [[ "$-" != *x* ]] || { _msa_env_local_traced=1; set +x; }
+    # A readonly IFS can't be cleared to read the values back, and would trim them, so nothing is loaded then. The test
+    # assigns IFS in a subshell only.
+    if ( IFS= ) 2>/dev/null; then
+      # The names that are readonly in this shell, from `readonly -p`, one line each (a line that only continues a
+      # value adds a name that matches nothing).
+      _msa_env_local_ro=" "
+      while IFS= read -r _msa_env_local_line; do
+        case "${_msa_env_local_line}" in
+          "declare -"*" "*|"readonly "*)
+            _msa_env_local_line="${_msa_env_local_line#* }"
+            [[ "${_msa_env_local_line}" != -* ]] || _msa_env_local_line="${_msa_env_local_line#* }"
+            _msa_env_local_ro="${_msa_env_local_ro}${_msa_env_local_line%%=*} " ;;
+        esac
+      done <<<"$(readonly -p 2>/dev/null)"
+    else
+      _msa_env_local_result="roifs"
+    fi
+  } 2>/dev/null
+  _msa_env_local_rc=0
+  if [[ -z "${_msa_env_local_result}" ]]; then
+    # The child starts with BASH_ENV empty, so a startup file the caller exported doesn't run in it. A readonly BASH_ENV
+    # can't be emptied (the assignment would end this shell), so the child runs with it then. Each call is in a group
+    # with stderr on /dev/null, so a child killed by a signal leaves no report from this shell either.
+    _msa_env_local_args=(-c "${_msa_env_local_child}" "${0}" "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" "${_msa_env_local_dump}")
+    if [[ "${_msa_env_local_ro}" == *" BASH_ENV "* ]]; then
+      { "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null || _msa_env_local_rc=$?; } 2>/dev/null
+    else
+      { BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null || _msa_env_local_rc=$?; } 2>/dev/null
+    fi
+  fi
+  # Reading what the child left, checking it and taking it in. Nothing is evaluated: each value is assigned as it is.
+  {
     _msa_env_local_kinds=()
     _msa_env_local_names=()
     _msa_env_local_values=()
     _msa_env_local_bad=0
     _msa_env_local_end=0
-    # The names that are readonly in this shell, from `readonly -p`, one line each (a line that only continues a value
-    # adds a name that matches nothing). Read without `IFS=`, which would end this shell if IFS were readonly; a single
-    # name keeps the whole line whatever IFS is.
-    _msa_env_local_ro=" "
-    while read -r _msa_env_local_line; do
-      case "${_msa_env_local_line}" in
-        "declare -"*" "*|"readonly "*)
-          _msa_env_local_line="${_msa_env_local_line#* }"
-          [[ "${_msa_env_local_line}" != -* ]] || _msa_env_local_line="${_msa_env_local_line#* }"
-          _msa_env_local_ro="${_msa_env_local_ro}${_msa_env_local_line%%=*} " ;;
-      esac
-    done <<<"$(readonly -p 2>/dev/null)"
     # Read as a condition (`|| true`), so a failure while reading can't end this shell under `set -e` before the file is
-    # deleted. A readonly IFS can't be cleared for the read, and would trim the values, so nothing is read then.
-    if [[ "${_msa_env_local_rc}" -eq 0 && -f "${_msa_env_local_dump}" ]]; then
-      if [[ "${_msa_env_local_ro}" == *" IFS "* ]]; then
-        _msa_env_local_result="roifs"
-      else
-        _msa_env_local_read <"${_msa_env_local_dump}" || true
-      fi
+    # deleted.
+    if [[ "${_msa_env_local_rc}" -eq 0 && -z "${_msa_env_local_result}" && -f "${_msa_env_local_dump}" ]]; then
+      _msa_env_local_read <"${_msa_env_local_dump}" || true
     fi
     rm -f "${_msa_env_local_dump}"
     if [[ "${_msa_env_local_rc}" -eq 0 && -z "${_msa_env_local_result}" ]]; then
@@ -293,7 +306,7 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   unset -v _msa_env_local_kind _msa_env_local_name _msa_env_local_value _msa_env_local_kinds _msa_env_local_names \
     _msa_env_local_values _msa_env_local_i _msa_env_local_rc _msa_env_local_dump _msa_env_local_verdict_now \
     _msa_env_local_bad _msa_env_local_end _msa_env_local_result _msa_env_local_traced _msa_env_local_ro \
-    _msa_env_local_line
+    _msa_env_local_line _msa_env_local_args
 fi
 unset -v _msa_env_local_child
 unset -f _msa_env_local_say _msa_env_local_verdict _msa_env_local_read
