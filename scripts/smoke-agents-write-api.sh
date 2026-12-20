@@ -15,7 +15,8 @@
 #       others as they were; the same access is no change; the default agent's access is fixed
 #   W7  etags: strong If-Match required; a stale one refused; a rename changes the agent's etag, not the config's
 #   W8  rename: the title line only; a pending file stays pending under its new name; /admin/status shows it; a file set
-#       on the host (outside agents/, through a link, or none) is refused
+#       on the host (outside agents/, through a link, a link anywhere below agents/, a file that isn't an agent's
+#       IDENTITY.md, or none) is refused
 #   W9  identity at create: starter (formed) or formation (pending, with the forming line); the formation prompt seeds
 #       the given name, never the onboarding name seed; activation keeps the name; a named title alone is formed
 #   W10 remove: refusals (default, the connectors' agent, a running turn); every list cleared and kept as []; the
@@ -687,7 +688,10 @@ grant
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-before-w21.json"
 for value in '/etc/hosts' '../IDENTITY.md'; do
   status="$(call PATCH /admin/config/agents "{\"farther\":{\"id\":\"farther\",\"identityPath\":\"${value}\",\"defaultModel\":\"alpha/stub-model\"}}")"
-  [[ "${status}" != 200 ]] || fail W21 "the raw route took a new agent with identityPath ${value}"
+  [[ "${status}" == 422 ]] || fail W21 "the raw route answered ${status}, not 422, to a new agent with identityPath ${value}"
+  # The raw routes name the code in the audit line (reason) and the setting in the body's errors.
+  js '(b.errors ?? []).some((e) => e.path === "agents.farther.identityPath")' || fail W21 "the raw route's refusal of identityPath ${value} does not name agents.farther.identityPath"
+  tail -n 1 "${AUDIT}" | node -e 'const e=JSON.parse(require("fs").readFileSync(0,"utf8")); process.exit(e.action === "refused" && e.status === 422 && e.reason === "host_only" && (e.paths ?? []).includes("agents.farther.identityPath") ? 0 : 1)' || fail W21 "the raw route's refusal of identityPath ${value} is not audited as host_only: $(tail -n 1 "${AUDIT}" | head -c 300)"
 done
 ungrant
 cmp -s "${CONFIG}" "${TEMP_RUNTIME}/config-before-w21.json" || fail W21 "a refused raw save wrote the config"
@@ -724,10 +728,14 @@ status="$(call POST /admin/agents '{"name":"Crlf","model":"alpha/stub-model","pu
 [[ -f "${DATA}/agents/crlf/IDENTITY.md" ]] && ! grep -q $'\r' "${DATA}/agents/crlf/IDENTITY.md" && grep -qxF 'line one' "${DATA}/agents/crlf/IDENTITY.md" || fail W4 "a CRLF starter text was not stored with plain line breaks"
 # A line break or tab reads as a space: combining marks on two lines (two, then three) never make one run of five.
 status="$(call POST /admin/agents '{"name":"Marks Split","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"two a\u0301\u0301\n\u0301\u0301\u0301 three\ttab a\u0301\u0301\t\u0301\u0301\u0301"}}')"; expect "${status}" 201 - W4 "a starter text with combining marks on either side of a line break and a tab"
-# Variation selectors: U+FE00-FE0E and U+E0100-E01EF refused; U+FE0F only straight after a character that isn't one.
-for text in 'text style \u263a\ufe0e' 'first selector \ufe00 here' 'ideographic \udb40\udd00 here' 'two emoji \u2605\ufe0f\ufe0f' '\ufe0fat the start' 'after a text one \u263a\ufe0e\ufe0f'; do
-  status="$(call POST /admin/agents "{\"name\":\"Fielder\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"${text}\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter text with a variation selector (${text})"
+# Variation selectors: U+180B-180D, U+180F, U+FE00-FE0E and U+E0100-E01EF refused; U+FE0F only straight after a
+# character that isn't one. Each row has a name of its own, so a text taken reads 201, never a 409 for the name.
+row=0
+for text in 'text style \u263a\ufe0e' 'first selector \ufe00 here' 'ideographic \udb40\udd00 here' 'two emoji \u2605\ufe0f\ufe0f' '\ufe0fat the start' 'after a text one \u263a\ufe0e\ufe0f' 'mongolian \u180b here' 'mongolian four \u180f here' 'mongolian then emoji \u180b\ufe0f'; do
+  row=$((row + 1))
+  status="$(call POST /admin/agents "{\"name\":\"Selector ${row}\",\"model\":\"alpha/stub-model\",\"purpose\":\"x\",\"identity\":{\"mode\":\"starter\",\"text\":\"${text}\"}}")"; expect "${status}" 422 identity_invalid W4 "a starter text with a variation selector (${text})"
 done
+status="$(call POST /admin/agents '{"name":"Letter Selector","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"one selector after a letter a\ufe0f"}}')"; expect "${status}" 201 - W4 "the control: one emoji selector after a letter"
 status="$(call POST /admin/agents '{"name":"Star Emoji","model":"alpha/stub-model","purpose":"x","identity":{"mode":"starter","text":"likes stars \u2605\ufe0f and \u2764\ufe0f"}}')"; expect "${status}" 201 - W4 "the control: one emoji selector after each emoji"
 # The description's class is unchanged: a purpose with a text selector is still taken and shown, while the same text
 # in a starter identity is refused.
@@ -858,6 +866,34 @@ js 'b.error === "This agent\u0027s identity file is set on the gateway host; ren
 status="$(patch linked '{"name":"Moved"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent whose file is a link out of agents/"
 status="$(patch folderlink '{"name":"Moved"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent whose folder is a link out of agents/"
 cmp -s "${OUTSIDE}/IDENTITY.md" "${TEMP_RUNTIME}/outside-before.md" && [[ "$(cat "${OUTSIDE}/fl/IDENTITY.md")" == "# Folder link" ]] || fail W8 "a refused rename changed a host-set file"
+# A link anywhere between agents/ and the file is refused: agents/bob-link is a link to another agent's folder, and
+# agents/own/sub one folder down is a link to a third. Neither of those agents' IDENTITY.md changes.
+mkdir -p "${DATA}/agents/assistant" "${DATA}/agents/own"
+printf '# Assistant\n\nThe real one.\n' >"${DATA}/agents/assistant/IDENTITY.md"
+ln -s research_bot "${DATA}/agents/bob-link"
+ln -s "${DATA}/agents/assistant" "${DATA}/agents/own/sub"
+cp "${DATA}/agents/research_bot/IDENTITY.md" "${TEMP_RUNTIME}/w8-rb.md"
+cp "${DATA}/agents/assistant/IDENTITY.md" "${TEMP_RUNTIME}/w8-assistant.md"
+edit 'c.agents.bob = { id: "bob", identityPath: "agents/bob-link/IDENTITY.md", defaultModel: "alpha/stub-model" }; c.agents.own = { id: "own", identityPath: "agents/own/sub/IDENTITY.md", defaultModel: "alpha/stub-model" }'
+status="$(patch bob '{"name":"Linked Bob"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent whose identityPath goes through agents/bob-link, a link to another agent's folder"
+status="$(patch own '{"name":"Linked Own"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent whose identityPath goes through agents/own/sub, a link one folder down"
+cmp -s "${DATA}/agents/research_bot/IDENTITY.md" "${TEMP_RUNTIME}/w8-rb.md" && cmp -s "${DATA}/agents/assistant/IDENTITY.md" "${TEMP_RUNTIME}/w8-assistant.md" || fail W8 "a rename wrote through a link inside agents/ into another agent's IDENTITY.md"
+cp "${TEMP_RUNTIME}/w8-rb.md" "${DATA}/agents/research_bot/IDENTITY.md"
+edit 'delete c.agents.bob; delete c.agents.own'
+rm -rf "${DATA}/agents/bob-link" "${DATA}/agents/own" "${DATA}/agents/assistant"
+# A title goes only into an IDENTITY.md in a folder below agents/: a host-set path to any other file is refused, and
+# the file is left byte for byte.
+printf '{"version":2,"agents":[]}\n' >"${DATA}/agents/INDEX.JSON"
+printf '# Not an agent\n\nA file in the agents folder itself.\n' >"${DATA}/agents/IDENTITY.md"
+for path in agents/INDEX.JSON agents/default/USER.md agents/IDENTITY.md; do
+  cp "${DATA}/${path}" "${TEMP_RUNTIME}/w8-file-before"
+  edit "c.agents.odd = { id: \"odd\", identityPath: \"${path}\", defaultModel: \"alpha/stub-model\" }"
+  status="$(patch odd '{"name":"Odd One"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent whose identityPath is ${path}, not an IDENTITY.md in a folder below agents/"
+  cmp -s "${DATA}/${path}" "${TEMP_RUNTIME}/w8-file-before" || fail W8 "a rename wrote a title into ${path}"
+  cp "${TEMP_RUNTIME}/w8-file-before" "${DATA}/${path}"
+done
+edit 'delete c.agents.odd'
+rm -f "${DATA}/agents/INDEX.JSON" "${DATA}/agents/IDENTITY.md"
 status="$(patch handmade '{"name":"Crafted"}')"; expect "${status}" 422 identity_host_set W8 "renaming an agent with no identity file set"
 js '/has no identity file set; set agents\.handmade\.identityPath on the gateway host/.test(b.error)' || fail W8 "the no-identity-file refusal doesn't say so"
 edit 'c.agents.nofolder = { id: "nofolder", identityPath: "agents/nofolder/IDENTITY.md", defaultModel: "alpha/stub-model" }'

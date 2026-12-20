@@ -159,7 +159,7 @@ the doctor doesn't name an agent's refused or outside file|W21|packages/mindston
 a new agent is given an owner profile outside its folder|W21|packages/mindstone-gateway/src/agents-write.ts|  const sharable = shared.ok && !shared.outside;|  const sharable = shared.ok;
 combining marks on two lines join into one run|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|\t]/g, " "))) return "has a control|\t]/g, ""))) return "has a control
 a starter text may hold variation selectors|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (IDENTITY_SELECTOR_REFUSED.test(value)) return|  if (IDENTITY_SELECTOR_REFUSED.test(value) && Date.now() < 0) return
-a second emoji selector in a row is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|]{PIPE}(?:^{PIPE}[\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\uFE0F/u;|]/u;
+a second emoji selector in a row is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|]{PIPE}(?:^{PIPE}[\u180B-\u180D\u180F\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\uFE0F/u;|]/u;
 a description's text presentation selector is refused|W4|packages/mindstone-core/src/config/agent-description.ts|\u034F\u115F|\u034F\uFE0E\u115F
 an unreadable agents folder doesn't refuse a create|W18|packages/mindstone-gateway/src/agents-write.ts|    if ((error as NodeJS.ErrnoException).code !== "ENOENT") refuse(409, "id_taken", AGENTS_FOLDER_UNREADABLE_TEXT, "name");|    void error;
 the agent-<n> ids have no bound|W19|packages/mindstone-gateway/src/agents-write.ts|  for (let n = 1; n <= AGENT_N_MAX; n += 1) {|  for (let n = 1; n > 0; n += 1) {
@@ -170,6 +170,9 @@ a removal reads another agent's setting by a computed key|W20|packages/mindstone
 the path check misses a path call given the setting (R1)|W20|scripts/check-agent-file-paths.mjs|    if (args.some((text) => SETTING.test(text))) findings.push(|    if (Date.now() < 0) findings.push(
 the path check misses a name holding the setting (R2)|W20|scripts/check-agent-file-paths.mjs|    for (const alias of aliases) {|    for (const alias of []) {
 the path check misses the setting read by a computed key (R3)|W20|scripts/check-agent-file-paths.mjs|    if (SETTING_STRING.test(entry.trimmed)) findings.push(|    if (Date.now() < 0) findings.push(
+a rename writes through a link inside the agents folder|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (relative(root, dirname(path)) !== relative(realRoot, parent)) return "outside_agents_folder";|  if (relative(root, dirname(path)) !== relative(realRoot, parent) && Date.now() < 0) return "outside_agents_folder";
+a rename writes a title into a file that is not an agent's IDENTITY.md|W8|packages/mindstone-core/src/identity/agent-identity-file.ts|  if (basename(file.path) !== "IDENTITY.md") return { ok: false, reason: "outside_agents_folder" };{AND}  if (relative(realRoot, parent) === "") return "outside_agents_folder";|  if (basename(file.path) !== "IDENTITY.md" && Date.now() < 0) return { ok: false, reason: "outside_agents_folder" };{AND}  if (relative(realRoot, parent) === "" && Date.now() < 0) return "outside_agents_folder";
+a Mongolian variation selector is taken|W4|packages/mindstone-core/src/identity/agent-identity-file.ts|/[\u180B-\u180D\u180F\uFE00-\uFE0E{AND}[\u180B-\u180D\u180F\uFE00-\uFE0F|/[\uFE00-\uFE0E{AND}[\uFE00-\uFE0F
 EOT
 
 # One helper for the table (scripts written to the work folder, never run from stdin):
