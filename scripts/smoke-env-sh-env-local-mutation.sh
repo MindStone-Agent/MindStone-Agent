@@ -12,7 +12,8 @@
 # a survivor: five only matter on bash 4.1 and later (BASH_XTRACEFD, reading in a multibyte locale, and a missing
 # locale's warning); one needs bash 4 or later and a Turkish UTF-8 locale (glibc's regex ranges leave out I and i
 # there, which reaches the name check only for a caller whose readonly LC_ALL keeps that locale); three need an
-# ISO-8859-1 locale (where a non-ASCII letter is a valid bash name). Removing `{ set +xv; }` alone is not a row: the
+# ISO-8859-1 locale (where a non-ASCII letter is a valid bash name); two need a user other than root (an unreadable
+# file, a runtime folder that can't be written to). Removing `{ set +xv; }` alone is not a row: the
 # next line unsets BASH_XTRACEFD, so a trace left on goes to the child's stderr (/dev/null); the row removes both.
 # Each expectation names the case the mutant is aimed at (S1:CASE), so a failure of some other case isn't a kill. The working tree is never changed: mutants run in a temporary copy
 # that links node_modules and vendor; a TypeScript mutant is built there.
@@ -97,7 +98,7 @@ the child reads the start's input|S25|scripts/env.sh|BASH_ENV= "${BASH}" "${_msa
 a record after END is taken in|S13|scripts/env.sh|    if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi\n|
 a line bash doesn't treat as spaced isn't refused first|S1:nbsp|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
 a quote never closed isn't refused first|S1:unclosed|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
-an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then
+[non-root] an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then
 the checker's answer is used whatever its shape|S5|scripts/env.sh|  if [[ "${verdict}" =~ ^(ok{PIPE}absent{PIPE}unreadable{PIPE}tooLarge{PIPE}(spaces{PIPE}unclosed{PIPE}unchecked)\ [123456789][0123456789]{0,6})$ ]]; then|  if [[ -n "${verdict}" ]]; then
 NODE_OPTIONS reaches the checker (a preload prints and changes the verdict)|S7|scripts/env.sh|    verdict="$(NODE_OPTIONS= node --input-type=module|    verdict="$(node --input-type=module
 the checker ignores a quote never closed|S1:unclosed|packages/mindstone-core/src/doctor/env-local.ts|  if (status.unclosedQuoteLine !== undefined) stops.push(["unclosed", status.unclosedQuoteLine]);|
@@ -107,7 +108,7 @@ a caller's exported BASH_ENV runs in the child (a key env.sh unset comes back)|S
 the file sees the child's own $0, not the sourcing shell's|S1:zero|scripts/env.sh|-c "${_msa_env_local_child}" "${0}" "${MINDSTONE|-c "${_msa_env_local_child}" _msa_env_local "${MINDSTONE
 the child hands back an exported array as its first element|S1:xarr|scripts/env.sh|    [[ "${_msa_arr}" == *"${_msa_nl}${_msa_n}${_msa_nl}"* ]] && continue\n|
 a child killed by a signal leaves this shell's job report|S1:segv|scripts/env.sh|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?; } 2>/dev/null|BASH_ENV= "${BASH}" "${_msa_env_local_args[@]}" </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?; }
-a runtime folder that can't be written to stops the start (no private file in TMPDIR instead)|S30|scripts/env.sh|    {PIPE}{PIPE} _msa_env_local_dump="$(mktemp 2>/dev/null)" {PIPE}{PIPE}|    {PIPE}{PIPE}
+[non-root] a runtime folder that can't be written to stops the start (no private file in TMPDIR instead)|S30|scripts/env.sh|    {PIPE}{PIPE} _msa_env_local_dump="$(mktemp 2>/dev/null)" {PIPE}{PIPE}|    {PIPE}{PIPE}
 the records aren't read as a condition (a caller's readonly LC_ALL ends the shell and leaves the load file)|S29|scripts/env.sh|_msa_env_local_read <"${_msa_env_local_dump}" {PIPE}{PIPE} true|_msa_env_local_read <"${_msa_env_local_dump}"
 a caller's readonly IFS isn't caught before the read|S29|scripts/env.sh|    if ( IFS= ) 2>/dev/null; then|    if true; then
 the readonly list is read with the caller's IFS (a letter in it hides a readonly name)|S29|scripts/env.sh|      while IFS= read -r _msa_env_local_line; do|      while read -r _msa_env_local_line; do
@@ -147,6 +148,7 @@ PY
       elif [[ -z "$(locale -a 2>/dev/null | grep -i -m1 '^tr_TR\.utf' || true)" ]]; then not_run="this machine has no tr_TR UTF-8 locale, so S17 is left out"; fi ;;
     "[ISO-8859-1]"*)
       [[ -n "$(locale -a 2>/dev/null | grep -i -m1 -E '\.(iso8859-1|iso88591)$' || true)" ]] || not_run="this machine has no ISO-8859-1 locale, so S27 is left out" ;;
+    "[non-root]"*) [[ "$(id -u)" != "0" ]] || not_run="this runs as root, which reads and writes past any mode, so the smoke leaves the case out" ;;
   esac
   if [[ -n "${not_run}" ]]; then
     not_applicable=$((not_applicable + 1))
