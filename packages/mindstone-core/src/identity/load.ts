@@ -28,7 +28,7 @@ export function loadMindStoneIdentity(
   configPath: string,
 ): LoadedMindStoneIdentity {
   // Both files through the one resolver (#674, agent-file.ts): a file whose folder in agents/ is another's (stored
-  // under another spelling, or reached through a link) is neither read nor counted as there.
+  // under another spelling, or reached from outside agents/ through a link) is neither read nor counted as there.
   const identityFile = resolveAgentFile({ configPath, agentId, agent: agentConfig, kind: "identity" });
   const userFile = resolveAgentFile({ configPath, agentId, agent: agentConfig, kind: "user" });
   const identityPath = identityFile.ok || identityFile.reason !== "unset" ? identityFile.path : undefined;

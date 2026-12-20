@@ -1,16 +1,18 @@
 #!/usr/bin/env node
-// One resolver for an agent's identity and user files (#674): only packages/mindstone-core/src/identity/agent-file.ts
-// (resolveAgentFile) turns an agent's `identityPath` or `userPath` into a path. This check fails, naming the file and
-// line, when any other TypeScript source under packages/*/src does it itself. Three rules, on code lines (comments are
-// skipped):
-//   R1  a path call (resolvePathRelativeToConfig, resolvePath, resolve, join, relative, dirname, basename, isAbsolute,
-//       a node:fs read, write, stat, link or remove, realpathSync, realOrParent, readText) whose arguments, on that
-//       line, name identityPath or userPath;
-//   R2  a name given the value of `.identityPath` or `.userPath` (`const own = entry.identityPath`, or a
-//       destructuring `{ identityPath: own }`) that a path call in the same file is then given;
-//   R3  the setting's name as a string ("identityPath", 'userPath'), the way a computed key (`entry[key]`) reads it.
-// The resolver's own file is the only one allowed to do any of this; EXCEPTIONS lists each other line that names a
-// setting as text without reading it, with its reason. Usage: node scripts/check-agent-file-paths.mjs [<repo root>]
+// One resolver for an agent's identity and user files (#674): packages/mindstone-core/src/identity/agent-file.ts
+// (resolveAgentFile) is meant to be the only place that turns an agent's `identityPath` or `userPath` into a path.
+// This check is a tripwire for the common shape of another place doing it, not a proof that none does: it fails,
+// naming the file and line, when a TypeScript source under packages/*/src (other than the resolver's) matches one of
+// three rules, on code lines only (comments are skipped):
+//   R1  a call named in PATH_CALL below (resolvePathRelativeToConfig, resolvePath, resolve, join, relative, dirname,
+//       basename, isAbsolute, the listed synchronous node:fs calls, realOrParent, readText) whose arguments, on that
+//       same line, name identityPath or userPath;
+//   R2  one of the two alias forms, `const own = <chain>.identityPath` (or let, var) and `{ identityPath: own }`,
+//       whose name a call R1 lists is then given, on one line, anywhere in the same file;
+//   R3  the setting's name as a string ("identityPath", 'userPath', or in backquotes), as a computed key reads it.
+// It does not follow a value through a local helper, a call split over lines, a ternary, another destructuring shape
+// or a loop, and it does not know the asynchronous, promise or stream fs calls. EXCEPTIONS lists each other line that
+// names a setting as text without reading it, with its reason. Usage: node scripts/check-agent-file-paths.mjs [<root>]
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,4 +125,4 @@ if (findings.length > 0) {
   for (const finding of findings) console.error(`  ${finding}`);
   process.exit(1);
 }
-console.log(`PASS: check-agent-file-paths: ${files.length} source files; only ${RESOLVER} resolves identityPath and userPath`);
+console.log(`PASS: check-agent-file-paths: ${files.length} source files; none but ${RESOLVER} matches R1, R2 or R3 (a tripwire, not a proof)`);

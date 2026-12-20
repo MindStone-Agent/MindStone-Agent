@@ -2155,11 +2155,11 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
   };
   // A configured file goes through the one resolver (#674, resolveAgentFile): every folder it names in agents/ (setup's
   // own `agents/<id>/...` included) must be named as the disk stores it, so one stored under another spelling or
-  // reached through a link is another folder's, and nothing is written there.
+  // reached from outside agents/ through a link is another folder's, and nothing is written there.
   const fileOf = (kind: AgentFileKind, file: string): string => {
     const configured = resolveAgentFile({ configPath, agentId, agent, kind });
     if (!configured.ok && configured.reason === "unset") return fromId(file);
-    if (!configured.ok) throw new Error("the default agent's file names a folder in the agents folder stored under another spelling, reached through a link, or that can't be read, so it would be another folder's");
+    if (!configured.ok) throw new Error("the default agent's file names a folder in the agents folder stored under another spelling, reached from outside it through a link, or that can't be read, so it would be another folder's");
     return configured.path;
   };
   return { agentId, identityPath: fileOf("identity", "IDENTITY.md"), userPath: fileOf("user", "USER.md") };

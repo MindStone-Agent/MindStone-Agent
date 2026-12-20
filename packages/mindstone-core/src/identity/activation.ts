@@ -246,7 +246,7 @@ export function synthesizeMindStoneIdentityActivation(
   if (!agent) throw new Error(`Agent not configured: ${agentId}`);
 
   // Both files through the one resolver (#674, agent-file.ts): an identity file whose folder in agents/ is another's
-  // (stored under another spelling, or reached through a link) is never read or written here.
+  // (stored under another spelling, or reached from outside agents/ through a link) is never read or written here.
   const identityFile = resolveAgentFile({ configPath, agentId, agent, kind: "identity" });
   const userFile = resolveAgentFile({ configPath, agentId, agent, kind: "user" });
   if (!identityFile.ok && identityFile.reason === "unset") throw new Error(`Agent ${agentId} has no identityPath configured`);

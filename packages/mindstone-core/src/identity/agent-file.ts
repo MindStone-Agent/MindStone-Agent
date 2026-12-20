@@ -30,7 +30,10 @@ export type AgentFileKind = "identity" | "user";
 const SETTING = { identity: "identityPath", user: "userPath" } as const;
 const DEFAULT_FILE = { identity: "IDENTITY.md", user: "USER.md" } as const;
 
-/** Why a file's path is refused: a folder stored under another spelling (or reached through a link), or one that can't be listed. */
+/**
+ * Why a file's path is refused: a folder stored under another spelling, or the agents folder reached from outside it (a
+ * link or another name), or a folder that can't be listed. A link inside `agents/` named exactly is followed.
+ */
 export type AgentFileRefusal = "case_twin" | "unreadable";
 
 export type AgentFile =
@@ -133,7 +136,7 @@ export function resolveAgentFile(params: { configPath: string; agentId?: string;
 /** The sentence for a refused file, naming the setting (or the default file) and the agent. */
 export function agentFileRefusalText(agentId: string, kind: AgentFileKind, source: "configured" | "default"): string {
   const what = source === "configured" ? `agents.${agentId.slice(0, 64)}.${SETTING[kind]}` : `agents/${agentId.slice(0, 64)}/${DEFAULT_FILE[kind]}`;
-  return `${what} names a folder in agents/ that is stored under another spelling (another letter case or form), is reached through a link, or can't be read, so the file isn't used; use the folder's own name`;
+  return `${what} names a folder in agents/ that is stored under another spelling (another letter case or form), reaches agents/ from outside it (through a link or another name), or can't be read, so the file isn't used; use the folder's own name`;
 }
 
 /** Each configured file of each agent that the doctor names: one refused, or one outside the agent's folder. */
@@ -156,8 +159,8 @@ export function agentFileProblems(config: unknown, configPath: string): { agentI
 
 /**
  * An `identityPath` or `userPath` a write sets that resolveAgentFile refuses (a folder in `agents/` stored under another
- * spelling, reached through a link, or one that can't be listed): that path would open another folder's files. Only a
- * value the write sets or changes counts.
+ * spelling, reached from outside `agents/` through a link, or one that can't be listed): that path would open another
+ * folder's files. Only a value the write sets or changes counts.
  */
 export function configAgentFolderSpellingIssues(config: unknown, before: unknown, configPath: string): string[] {
   const agents = (config as { agents?: unknown } | undefined)?.agents;

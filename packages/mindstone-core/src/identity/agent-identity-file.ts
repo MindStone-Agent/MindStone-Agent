@@ -2,17 +2,17 @@
  * An agent's IDENTITY.md as the Agents page writes it (#534): the title writer a rename uses (shared with renaming from
  * chat, #543), and the file a new agent starts with.
  *
- * - Only a file inside `<config folder>/agents/` is ever written, found with every link followed (realpath), and never
- *   through a link: a host-set identity file elsewhere is the gateway host's to change. (Agent ids that differ only in
- *   letter case are refused before this: see core's agentIdCaseTwins.) Its folder is found by its exact name on disk
- *   (agentFolder, #674): one stored under another spelling (letter case, normalization form, or a name the disk folds)
- *   is another folder, never written.
+ * - Only an agent's IDENTITY.md in a folder below `<config folder>/agents/` is ever written, and never through a link:
+ *   neither the file nor any folder between `agents/` and it may be one. A host-set identity file elsewhere is the
+ *   gateway host's to change. (Agent ids that differ only in letter case are refused before this: see core's
+ *   agentIdCaseTwins.) Its folder is found by its exact name on disk (agentFolder, #674): one stored under another
+ *   spelling (letter case, normalization form, or a name the disk folds) is another folder, never written.
  * - Writes are atomic: the new text goes to a file beside it, which then replaces it.
  * - The title is the agent's name (the first `# ` line, as the identity loader reads it). A rename changes that line
  *   and nothing else; a pending file stays pending (the forming line is added when the title no longer says so).
  */
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { resolvePathRelativeToConfig } from "../config/load.js";
 import { AGENT_DESCRIPTION_REFUSED } from "../config/agent-description.js";
 import { agentFolder } from "../paths/agent-folder.js";
@@ -44,9 +44,12 @@ function within(root: string, path: string): boolean {
 export type AgentFolderProblem = "outside_agents_folder" | "folder_missing";
 
 /**
- * Whether a file may be written by the Agents page: it resolves inside the agents folder once every link on the way is
- * followed, and the file itself is not a link (one to nothing included). Undefined when it may; otherwise why not: a
- * folder that doesn't exist (one inside the agents folder by name) is told apart from one that leads elsewhere.
+ * Whether a file may be written by the Agents page: it is in a folder below the agents folder, reached with no link
+ * between the agents folder and it (the path below `agents/` names the same folders as the disk's real path does), and
+ * the file itself is not a link (one to nothing included). A link at or above the agents folder (a config folder under
+ * /tmp on macOS, or an agents folder that is a link) is the host's layout and is followed. Undefined when it may;
+ * otherwise why not: a folder that doesn't exist (one inside the agents folder by name) is told apart from one that
+ * leads elsewhere.
  * - Real paths are the disk's own (realpathSync.native), so they carry each name as it is stored.
  * The spelling of the path's folders is resolveAgentFile's to check (agent-file.ts), before this: a rename's path comes
  * through it (agentIdentityTitlePath), and a new agent's folder is made here by its exact name.
@@ -65,7 +68,11 @@ export function agentFolderProblem(configPath: string, path: string): AgentFolde
   } catch {
     return within(root, join(dirname(path), "x")) ? "folder_missing" : "outside_agents_folder";
   }
+  // A link (or another spelling) below the agents folder: the path names one folder and the disk opens another.
+  if (relative(root, dirname(path)) !== relative(realRoot, parent)) return "outside_agents_folder";
   if (isLink(path)) return "outside_agents_folder";
+  // Only a file in a folder below agents/: the agents folder's own files are no agent's identity.
+  if (relative(realRoot, parent) === "") return "outside_agents_folder";
   return within(realRoot, join(parent, "x")) ? undefined : "outside_agents_folder";
 }
 
@@ -113,11 +120,11 @@ export function agentIdentityText(text: string): string {
 }
 
 /**
- * Variation selectors a starter identity may not hold: U+FE00 to U+FE0E and U+E0100 to U+E01EF anywhere, and U+FE0F
- * (the emoji presentation selector) at the start or straight after another selector. One U+FE0F after a character
- * that is not itself a selector is kept, so an emoji written with it still works.
+ * Variation selectors a starter identity may not hold: the Mongolian ones (U+180B to U+180D, U+180F), U+FE00 to U+FE0E
+ * and U+E0100 to U+E01EF anywhere, and U+FE0F (the emoji presentation selector) at the start or straight after another
+ * selector. One U+FE0F after a character that is not itself a selector is kept, so an emoji written with it still works.
  */
-const IDENTITY_SELECTOR_REFUSED = /[\uFE00-\uFE0E\u{E0100}-\u{E01EF}]|(?:^|[\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\uFE0F/u;
+const IDENTITY_SELECTOR_REFUSED = /[\u180B-\u180D\u180F\uFE00-\uFE0E\u{E0100}-\u{E01EF}]|(?:^|[\u180B-\u180D\u180F\uFE00-\uFE0F\u{E0100}-\u{E01EF}])\uFE0F/u;
 
 /**
  * What is wrong with a starter identity's text (read as agentIdentityText gives it), or undefined: the description's
@@ -135,13 +142,15 @@ export function agentIdentityTextProblem(text: string): string | undefined {
 
 /**
  * Where a rename would write, or why it can't: the agent's `identityPath` must be set (the name is read only through
- * it) and name a file inside the agents folder exactly as the disk has it (agentFolderProblem).
+ * it) and name an `IDENTITY.md` in a folder below the agents folder, exactly as the disk has it (agentFolderProblem).
  */
 export function agentIdentityTitlePath(configPath: string, identityPath: unknown): { ok: true; path: string } | { ok: false; reason: IdentityTitleProblem } {
   if (typeof identityPath !== "string" || !identityPath.trim()) return { ok: false, reason: "no_identity_file" };
   // Through the one resolver (agent-file.ts): a folder it refuses is another's, so nothing is written there.
   const file = resolveAgentFile({ configPath, agent: { identityPath }, kind: "identity" });
   if (!file.ok) return { ok: false, reason: file.reason === "unset" ? "no_identity_file" : "outside_agents_folder" };
+  // A title goes only into an identity file: any other file a host-set path names (a USER.md, an index) is not one.
+  if (basename(file.path) !== "IDENTITY.md") return { ok: false, reason: "outside_agents_folder" };
   const problem = agentFolderProblem(configPath, file.path);
   return problem ? { ok: false, reason: problem } : { ok: true, path: file.path };
 }
