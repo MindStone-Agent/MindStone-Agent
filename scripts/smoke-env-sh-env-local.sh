@@ -170,6 +170,10 @@ fixture filetrap 'trap "echo sk-N686-trap-out; echo sk-N686-trap-err >&2" EXIT\n
 fixture setdash 'export FAKEKEY_N686=sk-N686-setdash\nset -- one two three\nshift\n'
 fixture noclob 'set -C\nexport FAKEKEY_N686=sk-N686-noclob\n'
 fixture tilde 'export FAKEKEY_N686="~/keys/sk-N686-tilde"\n'
+# A file that reads its positional parameters: it sees none.
+fixture posparams 'export FAKEKEY_N686="sk-N686-pos-${1-none}-${#}"\n'
+# A non-exported MSA_ array: it stays in the file (not handed back as its first element).
+fixture msaarr 'MSA_ARR_N686=(sk-N686-a sk-N686-b)\nexport FAKEKEY_N686=sk-N686-msaarr\n'
 # A file this user can't read (mode 000). As root every file is readable, so the case is left out then.
 fixture unreadable 'export FAKEKEY_N686=sk-N686-unreadable\n'
 chmod 000 "${FIX}/unreadable/env.local"
@@ -232,10 +236,10 @@ echo "CONT-STDERR" >&2
 st=""
 [[ "${FAKEKEY_N686:-}" == "" ]] || st+="K"
 h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }
-printf "CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=%s xtrace=%s verbose=%s\n" \
+printf "CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=%s xtrace=%s verbose=%s arr=%s\n" \
   "$(h "${FAKEKEY_N686:-}")" "$(h "${FAKEPEM_N686:-}")" "$(h "${FAKEA_N686:-}")" "$(h "${FAKEML_N686:-}")" \
   "$(o=""; for f in 3 4 5 6 7 8 9 50 51 52 53 54 55 56 57 58 59; do { : >&"$f"; } 2>/dev/null && o="${o}${f},"; done; echo "${o:-closed}")" "$(type -t exit)" \
-  "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)"
+  "$([[ $- == *x* ]] && echo on || echo off)" "$([[ $- == *v* ]] && echo on || echo off)" "${MSA_ARR_N686+crossed}"
 '
 
 # What the CONT line must say for each file that loads.
@@ -249,18 +253,18 @@ expect_cont() {
     bgjob) key="sk-N686-bgjob" ;; bgjob2) key="sk-N686-bgjob2" ;; ifsjobs) key="sk-N686-ifsjobs" ;;
     bgearly) key="sk-N686-bgearly" ;; ifsdigit) key="sk-N686-ifsdigit" ;; jobs3) key="sk-N686-jobs3" ;;
     lock9) key="sk-N686-lock9" ;; close9) key="sk-N686-close9" ;; close8) key="sk-N686-close8" ;; close59) key="sk-N686-close59" ;; filetrap) key="sk-N686-filetrap" ;;
-    setdash) key="sk-N686-setdash" ;; noclob) key="sk-N686-noclob" ;; tilde) key="~/keys/sk-N686-tilde" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
+    setdash) key="sk-N686-setdash" ;; posparams) key="sk-N686-pos-none-0" ;; msaarr) key="sk-N686-msaarr" ;; noclob) key="sk-N686-noclob" ;; tilde) key="~/keys/sk-N686-tilde" ;; rojobs) key="sk-N686-rojobs" ;; roifs) key="sk-N686-roifs" ;; execredir) key="sk-N686-execredir" ;; xtracefd1) key="sk-N686-xtracefd1" ;;
     heredoc) key=""; pem="$(printf -- '-----BEGIN FAKE N686-----\nsk-N686-pem-line\n-----END FAKE N686-----')" ;;
     seta) key=""; seta="sk-N686-seta" ;;
     multiline) key=""; ml="$(printf 'sk-N686-line1\nsk-N686-line2')" ;;
     *) key="" ;;
   esac
   local fds="closed"
-  printf 'CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=builtin xtrace=off verbose=off' \
+  printf 'CONT key=%s pem=%s seta=%s ml=%s fds=%s exit=builtin xtrace=off verbose=off arr=' \
     "$(printf '%s' "${key}" | sha)" "$(printf '%s' "${pem}" | sha)" "$(printf '%s' "${seta}" | sha)" "$(printf '%s' "${ml}" | sha)" "${fds}"
 }
 
-CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap setdash noclob tilde rojobs roifs roexit4 setvfail xtracefd1"
+CASES="nbsp bom space unbound unboundlate declare typeset setcmd exportp envcmd echo setx setv eofif unclosed unclosedlate badcmd falsecmd setxfail twostops exit0 exit3 exitbare exectrue execfalse good heredoc seta multiline exitword exitkey exitbare5 exitneg exitplus exithuge execprint execredir extglob setefi retfi unboundbefore bgjob bgjob2 ifsjobs bgearly bgstop bgstopfalse ifsdigit jobs3 lock9 close9 close8 close59 filetrap setdash noclob tilde posparams msaarr rojobs roifs roexit4 setvfail xtracefd1"
 if [[ "$(id -u)" != "0" ]]; then CASES="${CASES} unreadable"; else echo "(running as root: the unreadable-file case is left out)"; fi
 
 # check ID CASE WHERE OUT RC MODE: the leak check, the message, the status, and (for a start that goes on) the CONT line.
@@ -445,7 +449,7 @@ if [[ "${left}" == "0" ]]; then pass S12 "no private load file left in any runti
 
 # S13: what the child hands back is checked before any of it is taken in. A copy of env.sh whose child writes a line
 # with a bad name, or no END, must stop with the fixed line (and a count), take nothing in, and print no line's content.
-for kind in badline noend; do
+for kind in badline noend afterend; do
   W="${TEMP}/s13-${kind}"
   mkdir -p "${W}/scripts" "${W}/packages/mindstone-core/dist/doctor"
   cp packages/mindstone-core/dist/doctor/env-local.js "${W}/packages/mindstone-core/dist/doctor/env-local.js"
@@ -457,6 +461,8 @@ path, kind = sys.argv[1], sys.argv[2]
 old = 'printf "END\\0\\0\\0"'
 if kind == "badline":
     new = 'printf "x\\0bad-name\\0sk-N686-bad\\0END\\0\\0\\0"'
+elif kind == "afterend":
+    new = 'printf "END\\0\\0\\0x\\0EXTRA_N686\\0sk-N686-extra\\0"'
 else:
     new = ':'
 if src.count(old) != 1:
@@ -466,7 +472,7 @@ PY
   then fail S13 "${kind}: this env.sh has no child list to corrupt"; continue; fi
   out13=""; rc13=0
   out13="$(cd "${W}" && MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc13=$?
-  if [[ "${kind}" == "badline" ]]; then want="scripts/env.sh: 1 line(s) of what env.local's load handed back couldn't be read. Nothing from env.local was loaded."; else want="${M_EARLY}"; fi
+  if [[ "${kind}" == "badline" || "${kind}" == "afterend" ]]; then want="scripts/env.sh: 1 line(s) of what env.local's load handed back couldn't be read. Nothing from env.local was loaded."; else want="${M_EARLY}"; fi
   if [[ "${rc13}" == "1" && "${out13}" == "${want}" ]]; then pass S13 "${kind}: the fixed line, exit 1, nothing taken in, no line's content"; else fail S13 "${kind}: exit ${rc13}, or not exactly the fixed line"; fi
 done
 
@@ -507,8 +513,8 @@ fi
 mkdir -p "${FIX}/unsethost"
 printf 'unset MINDSTONE_AGENT_GATEWAY_HOST\nexport FAKEKEY_N686=sk-N686-unsethost\n' >"${FIX}/unsethost/env.local"
 out18=""
-out18="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unsethost" "${BASH_BIN}" -c 'IFS=,; export CALLER_ARR; CALLER_ARR=(a b); source scripts/env.sh; printf "host=%s arr=%s key=%s\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${CALLER_ARR[1]-gone}" "${FAKEKEY_N686:+K}"' 2>&1)" || true
-if [[ "${out18}" == "host=unset arr=b key=K" ]]; then pass S18 "caller IFS=, and an exported array: the unset carries, the array stays"; else fail S18 "caller IFS=, or an exported array: not as expected"; fi
+out18="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/unsethost" "${BASH_BIN}" -c 'export IFS=,; export CALLER_ARR; CALLER_ARR=(a b); source scripts/env.sh; printf "host=%s arr=%s key=%s ifs=[%s]\n" "${MINDSTONE_AGENT_GATEWAY_HOST-unset}" "${CALLER_ARR[1]-gone}" "${FAKEKEY_N686:+K}" "${IFS}"' 2>&1)" || true
+if [[ "${out18}" == "host=unset arr=b key=K ifs=[,]" ]]; then pass S18 "caller exports IFS=, and an array: the unset carries, the array and IFS stay"; else fail S18 "caller exports IFS=, or an array: not as expected"; fi
 
 # S19: a relative runtime folder and a `cd` in the file: the load list still lands in, and is read from, its own file.
 mkdir -p "${FIX}/cdrel"
@@ -527,6 +533,55 @@ for mode in normal posix; do
   out20="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/rocaller" "${BASH_BIN}" ${flag} -c 'export ROX_N686=old ROY_N686=keep; readonly ROX_N686 ROY_N686; . scripts/env.sh; echo "CONT ${ROX_N686} ${ROY_N686} ${FAKEKEY_N686:+K}"' 2>&1)" || rc20=$?
   if [[ "${rc20}" == "0" && "${out20}" == "CONT old keep K" ]]; then pass S20 "${mode} mode, readonly exported names in the caller: the file loads, they keep their values"; else fail S20 "${mode} mode, readonly exported names in the caller: exit ${rc20}, or not as expected"; fi
 done
+
+# S22: a value that ends in an incomplete multibyte character (Latin-1 é in a UTF-8 locale), in the file and in the
+# caller's own environment: the file loads and the values arrive byte for byte (bash 4 and later read the byte and the
+# NUL after it as one character outside the C locale).
+utf_locale="$(locale -a 2>/dev/null | grep -i -m1 -E '^(C|en_US)\.utf-?8$' || true)"
+if [[ -n "${utf_locale}" ]]; then
+  mkdir -p "${FIX}/mbend"
+  printf 'export MB_N686="sk-N686-caf\351"\nexport MB2_N686=sk-N686-second\n' >"${FIX}/mbend/env.local"
+  out22=""; rc22=0
+  out22="$(CALLER_MB_N686="$(printf 'sk-N686-caller\351')" LC_ALL="${utf_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/mbend" "${BASH_BIN}" -c 'export CALLER_MB_N686; h() { if command -v sha256sum >/dev/null 2>&1; then printf "%s" "$1" | sha256sum | cut -d" " -f1; else printf "%s" "$1" | shasum -a 256 | cut -d" " -f1; fi; }; source scripts/env.sh; echo "MB $(h "${MB_N686-}") $(h "${MB2_N686-}") $(h "${CALLER_MB_N686-}")"' 2>&1)" || rc22=$?
+  want22="MB $(printf 'sk-N686-caf\351' | sha) $(printf 'sk-N686-second' | sha) $(printf 'sk-N686-caller\351' | sha)"
+  if [[ "${rc22}" == "0" && "${out22}" == "${want22}" ]]; then pass S22 "LC_ALL=${utf_locale}: a value ending in a lone Latin-1 byte loads byte for byte, in the file and in the caller"; else fail S22 "LC_ALL=${utf_locale}: a value ending in a lone Latin-1 byte didn't load byte for byte (exit ${rc22})"; fi
+else
+  echo "(no UTF-8 locale on this machine: S22 is left out)"
+fi
+
+# S23 (bash 4.1 and later): the caller exports BASH_XTRACEFD to its own fd, and the file turns on set -x: the file's
+# trace doesn't reach that fd.
+if [[ "${BASH_MAJOR}" != "3" ]]; then
+  : >"${TEMP}/xtrace23.txt"
+  (MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/setx" "${BASH_BIN}" -c 'exec 7>"$1"; export BASH_XTRACEFD=7; source scripts/env.sh' _ "${TEMP}/xtrace23.txt" >/dev/null 2>&1) || true
+  if [[ "$(grep -c N686 "${TEMP}/xtrace23.txt" || true)" == "0" ]]; then pass S23 "a caller's exported BASH_XTRACEFD: the file's own set -x traces nothing to it"; else fail S23 "a caller's exported BASH_XTRACEFD: the file's trace reached it, values included"; fi
+else
+  echo "(bash 3.2 has no BASH_XTRACEFD: S23 is left out)"
+fi
+
+# S24: a file that sets PATH to a folder without the usual commands still loads.
+mkdir -p "${FIX}/pathless"
+printf 'export PATH=/nonexistent-pathless-bin\nexport FAKEKEY_N686=sk-N686-pathless\n' >"${FIX}/pathless/env.local"
+out24=""; rc24=0
+out24="$(MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/pathless" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K} ${PATH}"' 2>&1)" || rc24=$?
+if [[ "${rc24}" == "0" && "${out24}" == "CONT K /nonexistent-pathless-bin" ]]; then pass S24 "a file that sets a PATH without the usual commands still loads"; else fail S24 "a file that sets a PATH without the usual commands: exit ${rc24}, not loaded"; fi
+
+# S25: the file reads no input: text piped into the start doesn't reach it.
+mkdir -p "${FIX}/stdin"
+printf 'read -r _line || true\nexport FAKEKEY_N686="got-${_line-}"\n' >"${FIX}/stdin/env.local"
+out25=""; rc25=0
+out25="$(printf 'piped-text\n' | MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/stdin" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686-unset}"' 2>&1)" || rc25=$?
+if [[ "${rc25}" == "0" && "${out25}" == "CONT got-" ]]; then pass S25 "the file reads no input: piped text doesn't reach it"; else fail S25 "the file read the start's input (exit ${rc25})"; fi
+
+# S27: in a single-byte locale, a non-ASCII name in the caller's environment doesn't stop the load.
+iso_locale="$(locale -a 2>/dev/null | grep -i -m1 -E '\.(iso8859-1|iso88591)$' || true)"
+if [[ -n "${iso_locale}" ]]; then
+  out27=""; rc27=0
+  out27="$(env "$(printf 'caf\351')=1" LC_ALL="${iso_locale}" MINDSTONE_AGENT_RUNTIME_DIR="${FIX}/good" "${BASH_BIN}" -c 'source scripts/env.sh; echo "CONT ${FAKEKEY_N686:+K}"' 2>&1)" || rc27=$?
+  if [[ "${rc27}" == "0" && "${out27}" == "CONT K" ]]; then pass S27 "LC_ALL=${iso_locale} and a non-ASCII name in the environment: the file loads"; else fail S27 "LC_ALL=${iso_locale} and a non-ASCII name in the environment: exit ${rc27}"; fi
+else
+  echo "(no ISO-8859-1 locale on this machine: S27 is left out)"
+fi
 
 # S9: with stderr closed, a file that loads still loads, and one bash stops on still stops (with nothing to say it on).
 out9=""; rc9=0

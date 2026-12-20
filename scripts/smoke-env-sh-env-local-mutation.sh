@@ -6,7 +6,8 @@
 # $BASH, a caller's BASH_XTRACEFD, a Turkish locale, a caller's IFS and arrays, a relative runtime folder). A mutant that makes the smoke
 # fail some other way, or end without its last line (a crash), is not a kill.
 #
-# Two mutants only matter on bash 4.1 and later, which have BASH_XTRACEFD, and one only where bash 4 or later runs in a
+# Four mutants only matter on bash 4.1 and later (BASH_XTRACEFD, and reading in a multibyte locale), and one only
+# where bash 4 or later runs in a
 # Turkish UTF-8 locale this machine has (glibc's ranges leave out I and i there): elsewhere each is listed as not
 # applicable, not as a kill.
 # Each expectation names the case the mutant is aimed at (S1:CASE), so a failure of some other case isn't a kill. The working tree is never changed: mutants run in a temporary copy
@@ -62,25 +63,34 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 the child itself runs with the start's own stdout and stderr (a trap the file set prints at the child's end)|S1:filetrap|scripts/env.sh|    </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?|    </dev/null {PIPE}{PIPE} _msa_env_local_rc=$?
 the child isn't $BASH but whatever bash PATH finds|S15|scripts/env.sh|  "${BASH}" -c "${_msa_env_local_child}"|  bash -c "${_msa_env_local_child}"
 [bash 4+] the child leaves a file's set -x on while it writes its list (BASH_XTRACEFD=1 puts trace lines in it)|S1:xtracefd1|scripts/env.sh|{ set +xv; } >/dev/null 2>&1\nunset IFS|unset IFS
-a readonly IFS stops the child|S1:roifs|scripts/env.sh|unset IFS 2>/dev/null {PIPE}{PIPE} true|unset IFS
+a readonly IFS stops the child|S1:roifs|scripts/env.sh|unset IFS BASH_XTRACEFD 2>/dev/null {PIPE}{PIPE} true|unset IFS BASH_XTRACEFD
 the child writes its list to "$2", which a `set --` in the file moves|S1:setdash|scripts/env.sh|} >{PIPE}"${_msa_d}"|} >{PIPE}"$2"
 the child's list can't be written under the file's set -C|S1:noclob|scripts/env.sh|} >{PIPE}"${_msa_d}"|} >"${_msa_d}"
 the load file's path is left relative (a cd in the file loses it)|S19|scripts/env.sh|  [[ -z "${_msa_env_local_dump}" {PIPE}{PIPE} "${_msa_env_local_dump}" == /* ]] {PIPE}{PIPE} _msa_env_local_dump="${PWD}/${_msa_env_local_dump}"\n|
 a stop in the child is taken as a load|S1:unbound|scripts/env.sh|    </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?|    </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} true
 a load with no END is taken in (an exit 0 in the file no longer stops the start)|S1:exit0|scripts/env.sh|      if [[ "${_msa_env_local_end}" != "1" ]]; then\n        _msa_env_local_result="early"|      if false; then\n        _msa_env_local_result="early"
 a record that doesn't parse is taken in anyway|S13|scripts/env.sh|      elif [[ "${_msa_env_local_bad}" -ne 0 ]]; then|      elif false; then
-[tr_TR] the name check uses ranges, which leave out I and i in a Turkish locale|S17|scripts/env.sh|          ""{PIPE}[0123456789]*{PIPE}*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)|          *)\n            [[ "${_msa_env_local_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && { _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"; _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"; _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"; continue; }\n            _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;;\n          ""{PIPE}[0123456789]*{PIPE}*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
+[tr_TR] the name check uses ranges, which leave out I and i in a Turkish locale|S17|scripts/env.sh|      ""{PIPE}[0123456789]*{PIPE}*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)\n        _msa_env_local_bad|      *)\n        [[ "${_msa_env_local_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && { _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"; _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"; _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"; continue; }\n        _msa_env_local_bad
 nothing is taken in after a load|S1:good|scripts/env.sh|            x) export "${_msa_env_local_name}=${_msa_env_local_value}" {PIPE}{PIPE} true ;;|            x) : ;;
 an unset in the file doesn't reach the start|S11|scripts/env.sh|            u) unset -v "${_msa_env_local_name}" {PIPE}{PIPE} true ;;|            u) : ;;
 an export -n in the file doesn't reach the start|S11|scripts/env.sh|            n) export -n "${_msa_env_local_name}" {PIPE}{PIPE} true ;;|            n) : ;;
-the child doesn't hand back non-exported MINDSTONE_, MSA_ and PI_ names|S11|scripts/env.sh|      MINDSTONE_*{PIPE}MSA_*{PIPE}PI_*) [[|      MINDSTONE_NEVER_*) [[
+the child doesn't hand back non-exported MINDSTONE_, MSA_ and PI_ names|S11|scripts/env.sh|      MINDSTONE_*{PIPE}MSA_*{PIPE}PI_*)\n|      MINDSTONE_NEVER_*)\n
 the child records an un-export as an unset (a caller's array is dropped, export -n HOME unsets HOME)|S11|scripts/env.sh|    if declare -p "${_msa_n}" >/dev/null 2>&1; then printf "n\0%s\0\0" "${_msa_n}"; else printf "u\0%s\0\0" "${_msa_n}"; fi|    printf "u\0%s\0\0" "${_msa_n}"
-SHLVL, _, PWD and BASH* cross over from the file|S11|scripts/env.sh|          case "${_msa_env_local_name}" in\n            SHLVL{PIPE}_{PIPE}PWD{PIPE}OLDPWD{PIPE}SHELLOPTS{PIPE}BASHOPTS{PIPE}BASH{PIPE}BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}_msa_*) continue ;;\n          esac|
-each value is read with IFS, which trims its trailing spaces|S11|scripts/env.sh|        IFS= read -r -d '' _msa_env_local_value {PIPE}{PIPE} {|        read -r -d '' _msa_env_local_value {PIPE}{PIPE} {
+SHLVL, _, PWD and BASH* cross over from the file|S11|scripts/env.sh|            SHLVL{PIPE}_{PIPE}PWD{PIPE}OLDPWD{PIPE}SHELLOPTS{PIPE}BASHOPTS{PIPE}BASH{PIPE}BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}IFS{PIPE}PS1{PIPE}PS2{PIPE}PS4{PIPE}_msa_*) continue ;;|            _msa_*) continue ;;
+each value is read with IFS, which trims its trailing spaces|S11|scripts/env.sh|    IFS= read -r -d '' _msa_env_local_value {PIPE}{PIPE} {|    read -r -d '' _msa_env_local_value {PIPE}{PIPE} {
 [bash 4+] this shell's own trace stays on while the values are taken in (a caller's BASH_XTRACEFD gets them)|S16|scripts/env.sh|    [[ "$-" != *x* ]] {PIPE}{PIPE} { _msa_env_local_traced=1; set +x; }|    [[ "$-" != *x* ]] {PIPE}{PIPE} { _msa_env_local_traced=1; }
 the caller's own trace isn't turned back on after the load|S8|scripts/env.sh|    [[ "${_msa_env_local_traced}" != "1" ]] {PIPE}{PIPE} set -x\n|
 the private load file is left in the runtime folder|S11|scripts/env.sh|    rm -f "${_msa_env_local_dump}"\n|
 a name readonly in the sourcing shell is assigned anyway (that ends the shell)|S20|scripts/env.sh|          [[ "${_msa_env_local_ro}" != *" ${_msa_env_local_name} "* ]] {PIPE}{PIPE} continue\n|
+[bash 4+] the child keeps a caller's exported BASH_XTRACEFD (the file's set -x traces into it)|S23|scripts/env.sh|unset BASH_XTRACEFD 2>/dev/null {PIPE}{PIPE} true\n_msa_nl=|_msa_nl=
+[bash 4+] the records are read in the caller's locale (a lone multibyte lead byte swallows the NUL after it)|S22|scripts/env.sh|  local LC_ALL=C\n|
+the child hands back names that aren't plain ASCII (the parent then refuses the whole load)|S27|scripts/env.sh|    _msa_plain "${_msa_n}" {PIPE}{PIPE} continue\n    if [[ -n "${!_msa_n+set}" ]]|    if [[ -n "${!_msa_n+set}" ]]
+the child hands back a non-exported MSA_ array as its first element|S1:msaarr|scripts/env.sh|        case "$(declare -p "${_msa_n}" 2>/dev/null)" in "declare -a"*{PIPE}"declare -A"*) continue ;; esac\n|
+IFS and the prompt names cross over (the caller's exported IFS is unset)|S18|scripts/env.sh|BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}IFS{PIPE}PS1{PIPE}PS2{PIPE}PS4{PIPE}_msa_*) continue ;;|BASH_*{PIPE}PPID{PIPE}UID{PIPE}EUID{PIPE}_msa_*) continue ;;
+the child builds its name lists with tr (a PATH the file sets breaks them)|S24|scripts/env.sh|_msa_before="${_msa_nl}$(compgen -e)${_msa_nl}"|_msa_before=" $(compgen -e {PIPE} tr "\n" " ") "
+the file sees the child's positional parameters|S1:posparams|scripts/env.sh|readonly _msa_f="$1" _msa_d="$2"\nset --\n|readonly _msa_f="$1" _msa_d="$2"\n
+the child reads the start's input|S25|scripts/env.sh|    </dev/null >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?|    >/dev/null 2>/dev/null {PIPE}{PIPE} _msa_env_local_rc=$?
+a record after END is taken in|S13|scripts/env.sh|    if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi\n|
 a line bash doesn't treat as spaced isn't refused first|S1:nbsp|scripts/env.sh|    spaces\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }|    spaces-never\ *)\n      _msa_env_local_say "env.local line ${_msa_env_local_verdict_now#spaces }
 a quote never closed isn't refused first|S1:unclosed|scripts/env.sh|    unclosed\ *)\n      _msa_env_local_say|    unclosed-never\ *)\n      _msa_env_local_say
 an unreadable file isn't named as unreadable|S1:unreadable|scripts/env.sh|  if [[ ! -r "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then|  if false; then

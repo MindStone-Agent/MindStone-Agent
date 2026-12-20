@@ -72,8 +72,8 @@ fi
 # error for a broken line quotes that line, value included, and a bare `declare`, `set` or `export -p` line prints
 # every variable. So the file is checked first by the same reading `mindstone doctor` uses (fixed words and a line
 # number only), then sourced in a child bash whose every stream is /dev/null. The child writes the environment it ends
-# with to a private file in the runtime folder (where env.local and its keys already are), one name per line in
-# `printf %q` form; this shell reads that in and deletes the file. Nothing in this shell (its file descriptors, traps,
+# with to a private file in the runtime folder (where env.local and its keys already are), as NUL-separated raw bytes;
+# this shell reads that in, with nothing evaluated, and deletes the file. Nothing in this shell (its file descriptors, traps,
 # jobs, options or functions) is touched by env.local.
 # The line goes to stderr; if stderr is closed, it is dropped without a message about that.
 _msa_env_local_say() {
@@ -95,40 +95,76 @@ _msa_env_local_verdict() {
 }
 
 # The child: source env.local as this script always did (set -euo pipefail), run with every stream on /dev/null (so
-# the file prints nothing, and a trap it sets prints nothing when the child ends), then write the names it
+# the file prints nothing, and a trap it sets prints nothing when the child ends), with no BASH_XTRACEFD (so a trace
+# the file turns on can't reach a descriptor the caller opened), then write the names it
 # ends with as NUL-separated records of raw bytes (kind, name, value), so no quoting and no eval are involved:
 #   x NAME VALUE  an exported name          e NAME   exported, with no value
 #   v NAME VALUE  a non-exported MINDSTONE_*, MSA_* or PI_* shell variable (the scripts that source env.sh read these)
 #   u NAME        a name this shell exported that the file unset
 #   n NAME        a name this shell exported that the file un-exported
 # The last record is END. The two paths are kept in readonly names and the positional parameters cleared before the
-# source, so a `set --` or `shift` in the file can't move the list elsewhere; `>|` writes it even under `set -C`.
+# source, so a `set --` or `shift` in the file can't move the list elsewhere; `>|` writes it even under `set -C`. The
+# lists are built with builtins only, so a PATH the file sets can't break them. A name that isn't plain ASCII, and an
+# array, aren't handed back.
 _msa_env_local_child='
 set -euo pipefail
 readonly _msa_f="$1" _msa_d="$2"
 set --
-_msa_before=" $(compgen -e | tr "\n" " ") "
+unset BASH_XTRACEFD 2>/dev/null || true
+_msa_nl=$'\''\n'\''
+_msa_plain() {
+  case "$1" in ""|[0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) return 1 ;; esac
+}
+_msa_before="${_msa_nl}$(compgen -e)${_msa_nl}"
 source "${_msa_f}"
 { set +xv; } >/dev/null 2>&1
-unset IFS 2>/dev/null || true
-_msa_now=" $(compgen -e | tr "\n" " ") "
+unset IFS BASH_XTRACEFD 2>/dev/null || true
+_msa_now="${_msa_nl}$(compgen -e)${_msa_nl}"
 {
   for _msa_n in ${_msa_now}; do
     [[ "${_msa_n}" == _msa_* ]] && continue
+    _msa_plain "${_msa_n}" || continue
     if [[ -n "${!_msa_n+set}" ]]; then printf "x\0%s\0%s\0" "${_msa_n}" "${!_msa_n}"; else printf "e\0%s\0\0" "${_msa_n}"; fi
   done
   for _msa_n in $(compgen -v); do
     case "${_msa_n}" in
-      MINDSTONE_*|MSA_*|PI_*) [[ "${_msa_now}" == *" ${_msa_n} "* ]] || printf "v\0%s\0%s\0" "${_msa_n}" "${!_msa_n-}" ;;
+      MINDSTONE_*|MSA_*|PI_*)
+        _msa_plain "${_msa_n}" || continue
+        [[ "${_msa_now}" == *"${_msa_nl}${_msa_n}${_msa_nl}"* ]] && continue
+        case "$(declare -p "${_msa_n}" 2>/dev/null)" in "declare -a"*|"declare -A"*) continue ;; esac
+        printf "v\0%s\0%s\0" "${_msa_n}" "${!_msa_n-}" ;;
     esac
   done
   for _msa_n in ${_msa_before}; do
-    [[ "${_msa_now}" == *" ${_msa_n} "* ]] && continue
+    _msa_plain "${_msa_n}" || continue
+    [[ "${_msa_now}" == *"${_msa_nl}${_msa_n}${_msa_nl}"* ]] && continue
     if declare -p "${_msa_n}" >/dev/null 2>&1; then printf "n\0%s\0\0" "${_msa_n}"; else printf "u\0%s\0\0" "${_msa_n}"; fi
   done
   printf "END\0\0\0"
 } >|"${_msa_d}"
 '
+
+# Reads every record the child wrote and checks it, before any is taken in: a known kind, a plain name, and END last.
+# A file that ran `exit` (with any status) or an `exec`, or a list cut short, has no END. It runs in the C locale: in a
+# multibyte locale bash would take a value's last byte and the NUL after it for one character.
+_msa_env_local_read() {
+  local LC_ALL=C
+  while IFS= read -r -d '' _msa_env_local_kind; do
+    IFS= read -r -d '' _msa_env_local_name || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
+    IFS= read -r -d '' _msa_env_local_value || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
+    if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi
+    if [[ "${_msa_env_local_kind}" == "END" ]]; then _msa_env_local_end=1; continue; fi
+    case "${_msa_env_local_kind}" in x|e|v|u|n) ;; *) _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;; esac
+    # Explicit letters, no ranges: a range like A-Z doesn't match I or i in a Turkish locale.
+    case "${_msa_env_local_name}" in
+      ""|[0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
+        _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;;
+    esac
+    _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"
+    _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"
+    _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"
+  done <"${_msa_env_local_dump}"
+}
 
 if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
   _msa_env_local_verdict_now="$(_msa_env_local_verdict)"
@@ -169,25 +205,7 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
     _msa_env_local_values=()
     _msa_env_local_bad=0
     _msa_env_local_end=0
-    if [[ "${_msa_env_local_rc}" -eq 0 && -f "${_msa_env_local_dump}" ]]; then
-      # Every record is read and checked before any is taken in: a known kind, a plain name, and END last. A file that
-      # ran `exit` (with any status) or an `exec`, or a list cut short, has no END.
-      while IFS= read -r -d '' _msa_env_local_kind; do
-        IFS= read -r -d '' _msa_env_local_name || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
-        IFS= read -r -d '' _msa_env_local_value || { _msa_env_local_bad=$((_msa_env_local_bad + 1)); break; }
-        if [[ "${_msa_env_local_end}" == "1" ]]; then _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue; fi
-        if [[ "${_msa_env_local_kind}" == "END" ]]; then _msa_env_local_end=1; continue; fi
-        case "${_msa_env_local_kind}" in x|e|v|u|n) ;; *) _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;; esac
-        # Explicit letters, no ranges: a range like A-Z doesn't match I or i in a Turkish locale.
-        case "${_msa_env_local_name}" in
-          ""|[0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
-            _msa_env_local_bad=$((_msa_env_local_bad + 1)); continue ;;
-        esac
-        _msa_env_local_kinds[${#_msa_env_local_kinds[@]}]="${_msa_env_local_kind}"
-        _msa_env_local_names[${#_msa_env_local_names[@]}]="${_msa_env_local_name}"
-        _msa_env_local_values[${#_msa_env_local_values[@]}]="${_msa_env_local_value}"
-      done <"${_msa_env_local_dump}"
-    fi
+    if [[ "${_msa_env_local_rc}" -eq 0 && -f "${_msa_env_local_dump}" ]]; then _msa_env_local_read; fi
     rm -f "${_msa_env_local_dump}"
     if [[ "${_msa_env_local_rc}" -eq 0 ]]; then
       if [[ "${_msa_env_local_end}" != "1" ]]; then
@@ -213,7 +231,7 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
           _msa_env_local_value="${_msa_env_local_values[${_msa_env_local_i}]}"
           _msa_env_local_i=$((_msa_env_local_i + 1))
           case "${_msa_env_local_name}" in
-            SHLVL|_|PWD|OLDPWD|SHELLOPTS|BASHOPTS|BASH|BASH_*|PPID|UID|EUID|_msa_*) continue ;;
+            SHLVL|_|PWD|OLDPWD|SHELLOPTS|BASHOPTS|BASH|BASH_*|PPID|UID|EUID|IFS|PS1|PS2|PS4|_msa_*) continue ;;
           esac
           [[ "${_msa_env_local_ro}" != *" ${_msa_env_local_name} "* ]] || continue
           case "${_msa_env_local_kind}" in
@@ -256,4 +274,4 @@ if [[ -f "${MINDSTONE_AGENT_RUNTIME_DIR}/env.local" ]]; then
     _msa_env_local_line
 fi
 unset -v _msa_env_local_child
-unset -f _msa_env_local_say _msa_env_local_verdict
+unset -f _msa_env_local_say _msa_env_local_verdict _msa_env_local_read
