@@ -151,6 +151,8 @@
     "smoke:doctor": "./scripts/smoke-doctor.sh",
     "smoke:doctor-env-local": "./scripts/smoke-doctor-env-local.sh",
     "smoke:doctor-env-local-mutation": "./scripts/smoke-doctor-env-local-mutation.sh",
+    "smoke:env-sh-env-local": "./scripts/smoke-env-sh-env-local.sh",
+    "smoke:env-sh-env-local-mutation": "./scripts/smoke-env-sh-env-local-mutation.sh",
     "smoke:decision": "./scripts/smoke-decision.sh",
     "smoke:recall-relevance": "./scripts/smoke-recall-relevance.sh",
     "smoke:reset": "./scripts/smoke-reset.sh",
