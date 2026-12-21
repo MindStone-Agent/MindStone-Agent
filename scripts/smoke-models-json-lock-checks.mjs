@@ -1219,8 +1219,9 @@ if (role === "gateway") {
   const admin = { authorization: `Bearer ${SMOKE_GW_TOKEN}`, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "content-type": "application/json" };
   const enabled = await fetch(`${base}/admin/permissions/advanced`, { method: "POST", headers: admin, body: JSON.stringify({ enabled: true, confirm: "enable advanced settings" }) });
   if (!enabled.ok) { console.log(`FAIL gateway setup: advanced settings answered ${enabled.status}`); process.exit(1); }
-  // A stored secret for the enterprise registration (a synthetic value; it is never printed or sent anywhere).
-  const stored = await fetch(`${base}/admin/secrets/lock.key`, { method: "POST", headers: admin, body: JSON.stringify({ value: "models-lock-smoke-synthetic-key" }) });
+  // A stored secret for the enterprise registration (a synthetic value; it is never printed or sent anywhere). It is
+  // stored under the enterprise provider's own name, since a stored secret is used only by what stored it (#640).
+  const stored = await fetch(`${base}/admin/secrets/enterprise-openai.secret`, { method: "POST", headers: admin, body: JSON.stringify({ value: "models-lock-smoke-synthetic-key" }) });
   if (!stored.ok) { console.log(`FAIL gateway setup: storing a secret answered ${stored.status}`); process.exit(1); }
 
   // /health every 20 ms until stop(); each sample is one request's time. A request that fails (a connection reset
@@ -1284,7 +1285,7 @@ if (role === "gateway") {
   const routes = {
     "DELETE /admin/providers/enterprise-openai": () => send("DELETE", "/admin/providers/enterprise-openai"),
     "POST /admin/providers/lmstudio": () => send("POST", "/admin/providers/lmstudio", { baseUrl: "http://127.0.0.1:9/v1", models: ["m1"] }),
-    "POST /admin/providers/enterprise/enterprise-openai": () => send("POST", "/admin/providers/enterprise/enterprise-openai", { baseUrl: "https://llm.example.com/v1", secret: "lock.key", models: ["m1"] }),
+    "POST /admin/providers/enterprise/enterprise-openai": () => send("POST", "/admin/providers/enterprise/enterprise-openai", { baseUrl: "https://llm.example.com/v1", secret: "enterprise-openai.secret", models: ["m1"] }),
   };
   const removeEnterprise = routes["DELETE /admin/providers/enterprise-openai"];
   const max = (list) => Math.round(Math.max(...list));
