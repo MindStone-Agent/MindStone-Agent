@@ -528,7 +528,7 @@ function resolveIdentifier(ctx: ConnectorContext, plainKey: string, envKey: stri
 
 function resolveRef(ctx: ConnectorContext, envKey: string, fileKey: string, label: string): string {
   const ref = connectorCredentialRefFromChannelConfig({ tokenEnv: ctx.channelConfig[envKey], tokenFile: ctx.channelConfig[fileKey] });
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "teams", fileSetting: fileKey }) : undefined;
   if (!resolved?.present) throw new ConnectorConfigError(`Teams ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present && resolved.error ? `: ${resolved.error}` : ""}`);
   return resolved.value;
 }

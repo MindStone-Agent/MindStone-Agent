@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { enterpriseProviderOrigins } from "@mindstone-agent/core";
+import { clearSinkRefusals, installEgressGuard } from "./egress-guard.js";
 
 /**
  * Keeps an enterprise endpoint's key and headers at the address the admin
@@ -52,6 +53,7 @@ function guardedOrigins(): Set<string> {
 /** Forget the cached origins: called after the gateway writes models.json or auth.json. */
 export function invalidateEnterpriseOrigins(): void {
   for (const entry of agentDirs.values()) entry.stamp = "";
+  clearSinkRefusals();
 }
 
 export function guardEnterpriseEndpoints(agentDir: string): void {
@@ -62,6 +64,8 @@ export function guardEnterpriseEndpoints(agentDir: string): void {
   // agent's bash tool included: the gateway, and the CLI's chat and TUI (whatever
   // constructs PiMindStoneProvider or PiSessionExecutor). scripts/pi-agent never loads it.
   process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS = "true";
+  // Every class that runs Pi installs the outbound guard too, so the CLI's chat and TUI are covered like the gateway.
+  installEgressGuard();
   const dir = resolve(agentDir);
   if (!agentDirs.has(dir)) agentDirs.set(dir, { stamp: "", origins: new Set() });
   const original = globalThis.fetch as typeof fetch & { [GUARDED]?: true };

@@ -55,21 +55,29 @@ import {
 
 const runtime = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone`;
 
-// Credential refs: env wins, file fallback, empty/missing fail visibly, preview masks.
+// Credential refs: env wins, file fallback, empty/missing fail visibly, preview masks. A file that is a stored secret
+// is read only by the connector that owns it (the stored secret ownership rule): loopback's is recorded as its own.
+const loopback = { connectorId: "loopback" };
 process.env.CONNECTOR_SMOKE_TOKEN = "tok-abcdef-123456";
-const fromEnv = resolveConnectorCredential({ tokenEnv: "CONNECTOR_SMOKE_TOKEN" });
+const fromEnv = resolveConnectorCredential({ tokenEnv: "CONNECTOR_SMOKE_TOKEN" }, loopback);
 assert.ok(fromEnv.present && fromEnv.source === "env" && fromEnv.value === "tok-abcdef-123456");
 mkdirSync(`${runtime}/secrets`, { recursive: true });
 writeFileSync(`${runtime}/secrets/loopback.token`, "file-secret-value\n");
 chmodSync(`${runtime}/secrets/loopback.token`, 0o600);
-const fromFile = resolveConnectorCredential({ tokenFile: "secrets/loopback.token" });
+const unowned = resolveConnectorCredential({ tokenFile: "secrets/loopback.token" }, loopback);
+assert.ok(!unowned.present && unowned.error.includes("stored secret ownership rule"), "a stored secret with no owner must not be read");
+mkdirSync(`${runtime}/admin`, { recursive: true });
+writeFileSync(`${runtime}/admin/secret-owners.json`, JSON.stringify({ owners: { "loopback.token": { owner: "connector:loopback" } } }));
+const fromFile = resolveConnectorCredential({ tokenFile: "secrets/loopback.token" }, loopback);
 assert.ok(fromFile.present && fromFile.source === "file" && fromFile.value === "file-secret-value" && !fromFile.warning);
+const otherConnector = resolveConnectorCredential({ tokenFile: "secrets/loopback.token" }, { connectorId: "telegram" });
+assert.ok(!otherConnector.present && otherConnector.error.includes("belongs to connector loopback"), "another connector's stored secret must not be read");
 chmodSync(`${runtime}/secrets/loopback.token`, 0o644);
-const loose = resolveConnectorCredential({ tokenFile: "secrets/loopback.token" });
+const loose = resolveConnectorCredential({ tokenFile: "secrets/loopback.token" }, loopback);
 assert.ok(loose.present && loose.warning?.includes("chmod 600"), "world-readable secret file must warn");
-const missing = resolveConnectorCredential({ tokenEnv: "CONNECTOR_SMOKE_TOKEN_MISSING" });
+const missing = resolveConnectorCredential({ tokenEnv: "CONNECTOR_SMOKE_TOKEN_MISSING" }, loopback);
 assert.ok(!missing.present && missing.error);
-assert.ok(!resolveConnectorCredential(undefined).present);
+assert.ok(!resolveConnectorCredential(undefined, loopback).present);
 const masked = maskCredential("tok-abcdef-123456");
 assert.ok(!masked.includes("abcdef"), "mask must not reveal the secret body");
 
