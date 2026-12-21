@@ -159,6 +159,7 @@ tree_hash() {
 cat >"${TEMP_RUNTIME}/fixture.sh" <<'SH'
 mkdir -p "${DATA}/agents/default" "${DATA}/agents/alpha" "${DATA}/agents/beta" "${DATA}/agents/scout" "${DATA}/agents/delta" "${DATA}/agents/gamma" "${DATA}/agents/hollow" "${DATA}/personas/wren" "${DATA}/admin"
 printf '# MindStone Agent\n\nHollow has no name of its own yet.\n' >"${DATA}/agents/hollow/IDENTITY.md"
+mkdir -p "${DATA}/agents/veil"; printf '# Veil\357\270\200\n\nA title from before the rule refused variation selectors.\n' >"${DATA}/agents/veil/IDENTITY.md"
 printf '# MindStone Agent\n\nSet up by smoke-admin on 2026-12-18T00:00:00.000Z.\n\nThe first chat with the owner forms the rest.\n' >"${DATA}/agents/default/IDENTITY.md"
 printf '# Alpha\n\nAlpha keeps notes.\n' >"${DATA}/agents/alpha/IDENTITY.md"
 printf '# Researcher\n\nResearcher finds sources.\n' >"${DATA}/agents/beta/IDENTITY.md"
@@ -176,7 +177,7 @@ c.memory = { ...(c.memory ?? {}), autoRecall: false };
 c.onboarding = { identity: { mode: "defer" } };
 delete c.multiUser;
 const agent = (id, extra = {}) => ({ id, identityPath: `agents/${id}/IDENTITY.md`, ...extra });
-c.agents = { default: agent("default", { userPath: "agents/default/USER.md" }), alpha: agent("alpha"), beta: agent("beta"), scout: agent("scout", { description: "Finds trails." }), delta: agent("delta"), gamma: agent("gamma"), hollow: agent("hollow") };'
+c.agents = { default: agent("default", { userPath: "agents/default/USER.md" }), alpha: agent("alpha"), beta: agent("beta"), scout: agent("scout", { description: "Finds trails." }), delta: agent("delta"), gamma: agent("gamma"), hollow: agent("hollow"), veil: agent("veil") };'
 edit "${BASE_EDIT}"
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-base.json"
 
@@ -228,7 +229,7 @@ for (const reply of ['Sure. ```mindstone-name-proposal {"name":"Wren"}```\nDone.
 if (core.extractActionProposals(core.AGENT_RENAME_PROPOSAL_INSTRUCTIONS).rename) bad("R10", "the rename instruction, echoed back, became a proposal");
 
 // R11 (propose): the name rule, each refused with no card and the note naming the rule.
-const refusedNames = ["", "x".repeat(61), "A\nB", "A\u202EB", "MindStone Agent", "mindstone agent identity pending", "Default MindStone Agent", "Wre\u0301\u0302\u0303\u0304\u0305n", "Wr\u17B4en", "\u17B5", "\u0301", "\u0301\u0302", "\uFF2DindStone Agent", "\uFF2D\uFF49\uFF4E\uFF44\uFF33\uFF54\uFF4F\uFF4E\uFF45 \uFF21\uFF47\uFF45\uFF4E\uFF54"];
+const refusedNames = ["", "x".repeat(61), "A\nB", "A\u202EB", "MindStone Agent", "mindstone agent identity pending", "Default MindStone Agent", "Wre\u0301\u0302\u0303\u0304\u0305n", "Wr\u17B4en", "\u17B5", "\u0301", "\u0301\u0302", "\u0301 \u0302", "\u0301\u00A0\u0302", "\u0301\u3000\u0302", "Wren\uFE00", "Wren\u180B", "Wren\u{E0100}", "Wren\uFE0F", "Wren \u2764\uFE0F\uFE0F", "\uFF2DindStone Agent", "\uFF2D\uFF49\uFF4E\uFF44\uFF33\uFF54\uFF4F\uFF4E\uFF45 \uFF21\uFF47\uFF45\uFF4E\uFF54"];
 for (const name of refusedNames) {
   const f = fixture(`r11-${refusedNames.indexOf(name)}`, "Researcher");
   const out = propose(f, block(JSON.stringify({ name })));
@@ -241,6 +242,12 @@ for (const name of refusedNames) {
   const f = fixture("r11-ok", "Researcher");
   const out = propose(f, block('{"name":"  Wren  "}'));
   if (out.proposals.length !== 1 || out.proposals[0].rename?.to !== "Wren") bad("R11", `control: a good name, trimmed, is recorded: ${JSON.stringify(out.proposals)}`);
+}
+// A single emoji presentation selector straight after an emoji, and an accent on a letter, are plain text.
+for (const name of ["Wren \u2764\uFE0F", "Caf\u0065\u0301"]) {
+  const f = fixture(`r11-allowed-${name.length}`, "Researcher");
+  const out = propose(f, block(JSON.stringify({ name })));
+  if (out.proposals.length !== 1 || out.proposals[0].rename?.to !== name) bad("R11", `an allowed name was refused: ${JSON.stringify(name)}: ${JSON.stringify(out.text)}`);
 }
 
 // R15: a reply that is only a copied runtime note, with nothing recorded, ends without it.
@@ -332,6 +339,26 @@ for (const note of [core.RENAME_WAITING_NOTE, core.RENAME_PROPOSALS_NOT_FROM_THI
   const neither = structuredClone(set);
   delete neither.cases[0].proposals;
   if (!validateEvalSet(neither).some((e) => /tools must be/.test(e))) bad("E1", "a case with neither tools nor proposals was taken");
+}
+// R6 (the CLI's own turn, core): an App Engine run (a scoped turn) gets no rename instruction and records no name
+// change; the same turn unscoped is the control. Its own runtime, so nothing lands in the gateway legs' approvals.
+{
+  const dir = join(work, "core-turn");
+  mkdirSync(join(dir, "mindstone", "agents", "beta"), { recursive: true });
+  writeFileSync(join(dir, "mindstone", "agents", "beta", "IDENTITY.md"), "# Researcher\n\nBody.\n");
+  const configPath = join(dir, "mindstone", "config.json");
+  const config = { routing: { mode: "mock" }, agents: { beta: { id: "beta", identityPath: "agents/beta/IDENTITY.md" } } };
+  writeFileSync(configPath, JSON.stringify(config));
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = dir;
+  let prompt = "";
+  const echo = { id: "echo", listModels: () => [], async completeChat(request) { prompt = request.messages.map((m) => m.text ?? "").join("\n"); return { role: "assistant", text: [...request.messages].reverse().find((m) => m.role === "user")?.text ?? "", model: request.model }; } };
+  const base = { agentId: "beta", config, configPath, provider: echo, model: { id: "m", provider: "echo", contextWindowTokens: 4096 }, source: { substrate: "unit", channel: "t", chatType: "direct", senderId: "x" }, message: block('{"name":"Wren"}') };
+  const renames = () => new core.ApprovalStore().pending().filter((a) => a.kind === "agent_rename").length;
+  await core.runMindStoneChatTurn({ ...base, sessionKey: "unit:scoped", scope: { appId: "app-1" } });
+  if (prompt.includes("# Proposing a name change")) bad("R6", "a scoped core turn (an App Engine run) got the rename instruction");
+  if (renames() !== 0) bad("R6", "a scoped core turn (an App Engine run) recorded a name change");
+  await core.runMindStoneChatTurn({ ...base, sessionKey: "unit:owner" });
+  if (!prompt.includes("# Proposing a name change") || renames() !== 1) bad("R6", `control: an unscoped core owner turn gets the instruction and records the card (${renames()})`);
 }
 for (const line of fails) console.log(line);
 console.log("CHECKS DONE");
@@ -621,13 +648,32 @@ CARD="$(card_for main)"
 [[ -n "${CARD}" && "$(approve "${CARD}")" == 200 ]] || fail R10 "approving the alias's name change failed: $(head -c 300 "${BODY}")"
 [[ "$(title main)" == "# Magpie" ]] || fail R10 "main's file is $(title main), not # Magpie"
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-r10.md" || fail R10 "the alias's name change wrote default's file"
-# The alias's agent removed after the proposal: the card's agent is gone (409 agent_gone), never another agent's.
+# The alias moved since the proposal (routing.defaultAgentId now names other; the page won't remove the agent
+# connectors answer as, so this is how main is let go): the card stays with main, the agent it was proposed for.
+mkdir -p "${DATA}/agents/other"; printf '# Otter\n\nOther answers.\n' >"${DATA}/agents/other/IDENTITY.md"
 CONV="conv-r10e" chat admin mindstone/default "$(block '{"name":"Raven"}')" || fail R10 "the second alias turn failed"
+CARD="$(card_for main)"
+edit 'c.agents.other = { id: "other", identityPath: "agents/other/IDENTITY.md" }; c.routing.defaultAgentId = "other";'
+status="$(approve "${CARD}")"
+[[ "${status}" == 200 ]] && js 'b.result.agentId === "main"' || fail R10 "a card whose alias moved, its agent still there, answered ${status}, not 200 for main: $(head -c 300 "${BODY}")"
+[[ "$(title main)" == "# Raven" && "$(title other)" == "# Otter" ]] || fail R10 "a moved alias's card did not rename main only: main $(title main), other $(title other)"
+# ... and with main then removed: 409 agent_gone, nothing written.
+edit 'c.routing.defaultAgentId = "main";'
+CONV="conv-r10f" chat admin mindstone/default "$(block '{"name":"Rook"}')" || fail R10 "the third alias turn failed"
+CARD="$(card_for main)"
+edit 'c.routing.defaultAgentId = "other"; delete c.agents.main;'
+status="$(approve "${CARD}")"
+[[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a card whose alias moved and whose agent was removed answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
+[[ "$(title main)" == "# Raven" && "$(title other)" == "# Otter" ]] || fail R10 "a card whose agent was removed wrote a file: main $(title main), other $(title other)"
+reject "${CARD}" >/dev/null
+# The alias's agent removed with the alias unchanged: no agent for the turn, 409 agent_gone.
+edit 'c.agents.main = { id: "main", identityPath: "agents/main/IDENTITY.md" }; c.routing.defaultAgentId = "main"; delete c.agents.other;'
+CONV="conv-r10g" chat admin mindstone/default "$(block '{"name":"Rook"}')" || fail R10 "the fourth alias turn failed"
 CARD="$(card_for main)"
 edit 'delete c.agents.main'
 status="$(approve "${CARD}")"
 [[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a card whose alias's agent was removed answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
-[[ "$(title main)" == "# Magpie" ]] || fail R10 "a card whose alias's agent was removed wrote main's file"
+[[ "$(title main)" == "# Raven" ]] || fail R10 "a card whose alias's agent was removed wrote main's file"
 reject "${CARD}" >/dev/null
 cp "${TEMP_RUNTIME}/config-base.json" "${CONFIG}"
 pass
@@ -648,6 +694,9 @@ status="$(approve "${CARD}")"
 [[ "${status}" == 409 ]] && js 'b.code === "name_taken"' || fail R11 "\"alpha\" beside an agent named Alpha answered ${status}, not 409 name_taken"
 [[ "$(title delta)" == "# Delta" ]] || fail R11 "a taken name was written"
 reject "${CARD}" >/dev/null
+# An existing name the rule now refuses never blocks a save: the same name sent again with a purpose change is 200.
+status="$(IFM="$(etag veil)" call PATCH /admin/agents/veil '{"purpose":"Keeps watch.","name":"Veil\ufe00"}')"
+[[ "${status}" == 200 ]] || fail R11 "a save re-sending an existing name the rule now refuses answered ${status}, not 200: $(head -c 300 "${BODY}")"
 status="$(IFM="$(etag delta)" call PATCH /admin/agents/delta '{"name":"Default MindStone Agent"}')"
 [[ "${status}" == 422 ]] && js 'b.code === "name_invalid"' || fail R11 "a page rename to Default MindStone Agent answered ${status}, not 422 name_invalid"
 CONV="conv-r11d" chat admin mindstone/delta "$(block '{"name":"Default MindStone Agent"}')" || fail R11 "the turn failed"

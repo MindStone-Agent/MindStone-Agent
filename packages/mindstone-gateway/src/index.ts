@@ -8918,19 +8918,25 @@ export async function approveAdminCard(input: {
 
 /**
  * An approved name change's write (#543): the target is the card's own agent (`action.agentId`, set by the gateway when
- * it was proposed, through core's renameTargetOf), which must still be one the Agents page lists (`agent_gone`) and the
- * one the card names (`rename_mismatch`: a card edited by hand). Then the page's rename (renameConfiguredAgent), bound
- * to the name it was proposed against (`name_changed`). Nothing else is written.
+ * it was proposed, through core's renameTargetOf, so a turn on `default` names its alias's agent). Then the page's rename
+ * (renameConfiguredAgent), which checks the agent is still listed (`agent_gone`) and binds it to the name it was
+ * proposed against (`name_changed`). Nothing else is written.
+ * - No agent for the turn now (the agent, or the alias's agent with no default of its own, removed): `agent_gone`.
+ * - The alias moved since the proposal (routing.defaultAgentId names another agent now, and `default` has no entry of its
+ *   own): the card stays with the agent it was proposed for, `rename.agentId`. Still listed, it is renamed, bound to its
+ *   name as always; removed, it is `agent_gone`. Never the alias's new agent.
+ * - Otherwise a card naming another agent than its turn resolves to was edited by hand: `rename_mismatch`.
  */
 function approvedRename(action: ProposedAction, config: MindStoneConfig | undefined, configPath: string, paths: MindStoneRuntimePaths): { undo: () => void } {
   const rename = action.rename!;
-  // The card's own agent, `default`'s alias resolved as when it was proposed. None (the agent, or the alias's agent,
-  // removed or no longer the default) is agent_gone; the rename checks again that it is listed.
-  const target = renameTargetOf(config, action.agentId ?? "default");
+  const turnAgent = action.agentId ?? "default";
+  const target = renameTargetOf(config, turnAgent);
   if (target === undefined) throw new ApprovalActionError(AGENT_GONE_TEXT, "agent_gone", 409);
-  if (rename.agentId !== target) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
+  const aliasMoved = turnAgent === "default" && target !== "default" && target !== rename.agentId;
+  const renamed = aliasMoved ? rename.agentId : target;
+  if (rename.agentId !== renamed) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
   try {
-    return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, target, rename.to, { expectedName: rename.from, expectedIsPlaceholder: rename.fromIsPlaceholder === true });
+    return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, renamed, rename.to, { expectedName: rename.from, expectedIsPlaceholder: rename.fromIsPlaceholder === true });
   } catch (error) {
     const refusal = refusalOf(error);
     if (!refusal) throw error;

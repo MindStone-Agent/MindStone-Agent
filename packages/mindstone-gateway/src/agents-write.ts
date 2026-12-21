@@ -481,21 +481,22 @@ const NAME_CHANGED_TEXT = (name: string) => `This agent was renamed to ${name} a
 export const AGENT_GONE_TEXT = "This agent isn't on the Agents page any more, so its name can't be changed. Reject this card.";
 
 /**
- * The checks a rename of a configured agent takes, read now (the page's PATCH and an approved name change, #543): the
- * name rule (`name_invalid`); with `expectedName`, the agent is still one the page lists (`agent_gone`) and its name is
- * still that one, the stand-in counted, and with `expectedIsPlaceholder` still the stand-in or not as it was
- * (`name_changed`); unique among the agents in any case (`name_taken`); not one of
- * a case-twin pair (`case_twin`); an identity file the page may write (`identity_host_set`). Returns the trimmed name, or
- * undefined when it is already the agent's own (nothing to write).
+ * The checks a rename of a configured agent takes, read now (the page's PATCH and an approved name change, #543): with
+ * `expectedName`, the agent is still one the page lists (`agent_gone`) and its name is still that one, the stand-in
+ * counted, and with `expectedIsPlaceholder` still the stand-in or not as it was (`name_changed`). Then, unless the name
+ * is the agent's own name now (no change, never refused), the name rule (`name_invalid`); unique among the agents in
+ * any case (`name_taken`); not one of a case-twin pair (`case_twin`); an identity file the page may write
+ * (`identity_host_set`). Returns the trimmed name, or undefined when it is already the agent's own (nothing to write).
  */
 function checkConfiguredRename(context: AdminAgentsContext, config: MindStoneConfig, id: string, value: unknown, options: { expectedName?: string; expectedIsPlaceholder?: boolean } = {}): string | undefined {
-  const name = checkName(value);
   if (options.expectedName !== undefined && (!listedAgentIds(config).includes(id) || isReservedAgentId(id))) refuse(409, "agent_gone", AGENT_GONE_TEXT);
   const names = listedAgentIds(config).map((other) => ({ id: other, ...nameOf(config, context.configPath, other) }));
   const current = names.find((entry) => entry.id === id) ?? { id, ...nameOf(config, context.configPath, id) };
   // Bound to the name and to whether it is the stand-in: a page rename to the stand-in's exact text is still a change.
   if (options.expectedName !== undefined && (current.name !== options.expectedName || (options.expectedIsPlaceholder !== undefined && current.nameIsPlaceholder !== options.expectedIsPlaceholder))) refuse(409, "name_changed", NAME_CHANGED_TEXT(current.name), "name");
-  if (name === current.name && !current.nameIsPlaceholder) return undefined;
+  // The agent's own name sent again is no change, whatever rule it predates: an existing name never blocks a save.
+  if (typeof value === "string" && value.trim() === current.name && !current.nameIsPlaceholder) return undefined;
+  const name = checkName(value);
   if (nameTaken(names, name, id)) refuse(409, "name_taken", NAME_TAKEN_TEXT, "name");
   const twin = agentIdCaseTwin(config, id);
   if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");
