@@ -108,7 +108,7 @@ import {
   type TurnCaller,
 } from "./user-agents.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
-import { AGENT_GONE_TEXT, handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
+import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
 import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
@@ -8917,24 +8917,18 @@ export async function approveAdminCard(input: {
 }
 
 /**
- * An approved name change's write (#543): the target is the card's own agent (`action.agentId`, set by the gateway when
- * it was proposed, through core's renameTargetOf, so a turn on `default` names its alias's agent). Then the page's rename
- * (renameConfiguredAgent), which checks the agent is still listed (`agent_gone`) and binds it to the name it was
- * proposed against (`name_changed`). Nothing else is written.
- * - No agent for the turn now (the agent, or the alias's agent with no default of its own, removed): `agent_gone`.
- * - The alias moved since the proposal (routing.defaultAgentId names another agent now, and `default` has no entry of its
- *   own): the card stays with the agent it was proposed for, `rename.agentId`. Still listed, it is renamed, bound to its
- *   name as always; removed, it is `agent_gone`. Never the alias's new agent.
- * - Otherwise a card naming another agent than its turn resolves to was edited by hand: `rename_mismatch`.
+ * An approved name change's write (#543): the agent the card was proposed for (`rename.agentId`, set by the gateway at
+ * propose time, `default`'s alias resolved then), and only that agent. The approve never resolves the alias again: the
+ * page's rename (renameConfiguredAgent) checks the agent is still listed (`agent_gone`) and binds it to the name, and
+ * whether that was the stand-in, it was proposed against (`name_changed`). Nothing else is written.
+ * One static check: a card on another agent's turn (not `default`) must name that agent, else `rename_mismatch` (a card
+ * edited by hand). A card on a `default` turn may name any agent, since the alias it resolved to then isn't read again.
  */
 function approvedRename(action: ProposedAction, config: MindStoneConfig | undefined, configPath: string, paths: MindStoneRuntimePaths): { undo: () => void } {
   const rename = action.rename!;
   const turnAgent = action.agentId ?? "default";
-  const target = renameTargetOf(config, turnAgent);
-  if (target === undefined) throw new ApprovalActionError(AGENT_GONE_TEXT, "agent_gone", 409);
-  const aliasMoved = turnAgent === "default" && target !== "default" && target !== rename.agentId;
-  const renamed = aliasMoved ? rename.agentId : target;
-  if (rename.agentId !== renamed) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
+  if (turnAgent !== "default" && rename.agentId !== turnAgent) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
+  const renamed = rename.agentId;
   try {
     return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, renamed, rename.to, { expectedName: rename.from, expectedIsPlaceholder: rename.fromIsPlaceholder === true });
   } catch (error) {

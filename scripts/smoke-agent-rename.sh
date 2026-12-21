@@ -159,6 +159,7 @@ tree_hash() {
 cat >"${TEMP_RUNTIME}/fixture.sh" <<'SH'
 mkdir -p "${DATA}/agents/default" "${DATA}/agents/alpha" "${DATA}/agents/beta" "${DATA}/agents/scout" "${DATA}/agents/delta" "${DATA}/agents/gamma" "${DATA}/agents/hollow" "${DATA}/personas/wren" "${DATA}/admin"
 printf '# MindStone Agent\n\nHollow has no name of its own yet.\n' >"${DATA}/agents/hollow/IDENTITY.md"
+mkdir -p "${DATA}/agents/smiley"; printf '# Wren \360\237\230\200\n\nSmiley.\n' >"${DATA}/agents/smiley/IDENTITY.md"
 mkdir -p "${DATA}/agents/veil"; printf '# Veil\357\270\200\n\nA title from before the rule refused variation selectors.\n' >"${DATA}/agents/veil/IDENTITY.md"
 printf '# MindStone Agent\n\nSet up by smoke-admin on 2026-12-18T00:00:00.000Z.\n\nThe first chat with the owner forms the rest.\n' >"${DATA}/agents/default/IDENTITY.md"
 printf '# Alpha\n\nAlpha keeps notes.\n' >"${DATA}/agents/alpha/IDENTITY.md"
@@ -177,7 +178,7 @@ c.memory = { ...(c.memory ?? {}), autoRecall: false };
 c.onboarding = { identity: { mode: "defer" } };
 delete c.multiUser;
 const agent = (id, extra = {}) => ({ id, identityPath: `agents/${id}/IDENTITY.md`, ...extra });
-c.agents = { default: agent("default", { userPath: "agents/default/USER.md" }), alpha: agent("alpha"), beta: agent("beta"), scout: agent("scout", { description: "Finds trails." }), delta: agent("delta"), gamma: agent("gamma"), hollow: agent("hollow"), veil: agent("veil") };'
+c.agents = { default: agent("default", { userPath: "agents/default/USER.md" }), alpha: agent("alpha"), beta: agent("beta"), scout: agent("scout", { description: "Finds trails." }), delta: agent("delta"), gamma: agent("gamma"), hollow: agent("hollow"), veil: agent("veil"), smiley: agent("smiley") };'
 edit "${BASE_EDIT}"
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-base.json"
 
@@ -638,42 +639,41 @@ status="$(approve "${CARD}")"
 [[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a removed agent's card answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
 [[ "$(title gamma)" == "# Gamma" ]] || fail R10 "a removed agent's file was written"
 reject "${CARD}" >/dev/null
-# default's alias: with routing.defaultAgentId main and no default entry, a turn on default renames main's file only.
-mkdir -p "${DATA}/agents/main"; printf '# Mainstay\n\nMain answers.\n' >"${DATA}/agents/main/IDENTITY.md"
+# default's alias, resolved when the agent proposes: with routing.defaultAgentId main and no default entry, a turn on
+# default proposes for main, and the approve renames main's file only.
+mkdir -p "${DATA}/agents/main" "${DATA}/agents/other"
+printf '# Mainstay\n\nMain answers.\n' >"${DATA}/agents/main/IDENTITY.md"; printf '# Otter\n\nOther answers.\n' >"${DATA}/agents/other/IDENTITY.md"
 cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-r10.md"
-edit 'c.agents.gamma = { id: "gamma", identityPath: "agents/gamma/IDENTITY.md" }; c.agents.main = { id: "main", identityPath: "agents/main/IDENTITY.md" }; c.routing.defaultAgentId = "main"; delete c.agents.default;'
+ALIAS='c.agents.gamma = { id: "gamma", identityPath: "agents/gamma/IDENTITY.md" }; c.agents.main = { id: "main", identityPath: "agents/main/IDENTITY.md" }; c.agents.other = { id: "other", identityPath: "agents/other/IDENTITY.md" }; c.routing.defaultAgentId = "main"; delete c.agents.default;'
+edit "${ALIAS}"
 CONV="conv-r10d" chat admin mindstone/default "$(block '{"name":"Magpie"}')" || fail R10 "the alias turn failed"
 CARD="$(card_for main)"
 [[ -n "${CARD}" ]] || fail R10 "a turn on default did not propose for its alias main: $(pending_renames)"
 [[ -n "${CARD}" && "$(approve "${CARD}")" == 200 ]] || fail R10 "approving the alias's name change failed: $(head -c 300 "${BODY}")"
 [[ "$(title main)" == "# Magpie" ]] || fail R10 "main's file is $(title main), not # Magpie"
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-r10.md" || fail R10 "the alias's name change wrote default's file"
-# The alias moved since the proposal (routing.defaultAgentId now names other; the page won't remove the agent
-# connectors answer as, so this is how main is let go): the card stays with main, the agent it was proposed for.
-mkdir -p "${DATA}/agents/other"; printf '# Otter\n\nOther answers.\n' >"${DATA}/agents/other/IDENTITY.md"
-CONV="conv-r10e" chat admin mindstone/default "$(block '{"name":"Raven"}')" || fail R10 "the second alias turn failed"
-CARD="$(card_for main)"
-edit 'c.agents.other = { id: "other", identityPath: "agents/other/IDENTITY.md" }; c.routing.defaultAgentId = "other";'
-status="$(approve "${CARD}")"
-[[ "${status}" == 200 ]] && js 'b.result.agentId === "main"' || fail R10 "a card whose alias moved, its agent still there, answered ${status}, not 200 for main: $(head -c 300 "${BODY}")"
-[[ "$(title main)" == "# Raven" && "$(title other)" == "# Otter" ]] || fail R10 "a moved alias's card did not rename main only: main $(title main), other $(title other)"
-# ... and with main then removed: 409 agent_gone, nothing written.
-edit 'c.routing.defaultAgentId = "main";'
-CONV="conv-r10f" chat admin mindstone/default "$(block '{"name":"Rook"}')" || fail R10 "the third alias turn failed"
+# The approve renames the agent the card was proposed for and never resolves the alias again, whatever the alias says
+# now: moved to other, unset, an id that isn't an agent, default with no entry, or default given an entry of its own.
+n=0
+for setting in 'c.routing.defaultAgentId = "other";' 'delete c.routing.defaultAgentId;' 'c.routing.defaultAgentId = "ghost";' 'c.routing.defaultAgentId = "default";' 'c.agents.default = { id: "default", identityPath: "agents/default/IDENTITY.md" };'; do
+  n=$((n + 1)); name="$(echo Raven Rook Curlew Dunlin Godwit | cut -d' ' -f${n})"
+  edit "${ALIAS}"
+  CONV="conv-r10a${n}" chat admin mindstone/default "$(block "{\"name\":\"${name}\"}")" || fail R10 "the alias turn failed (${setting})"
+  CARD="$(card_for main)"
+  edit "${setting}"
+  status="$(approve "${CARD}")"
+  [[ "${status}" == 200 ]] && js 'b.result.agentId === "main"' || fail R10 "with ${setting} after the proposal, the approve answered ${status}, not 200 for main: $(head -c 300 "${BODY}")"
+  [[ "$(title main)" == "# ${name}" && "$(title other)" == "# Otter" ]] || fail R10 "with ${setting} after the proposal, main is $(title main) and other $(title other), not # ${name} and # Otter"
+  cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-r10.md" || fail R10 "with ${setting} after the proposal, default's file changed"
+done
+# The agent the card was proposed for removed: 409 agent_gone, nothing written.
+edit "${ALIAS}"
+CONV="conv-r10g" chat admin mindstone/default "$(block '{"name":"Lapwing"}')" || fail R10 "the last alias turn failed"
 CARD="$(card_for main)"
 edit 'c.routing.defaultAgentId = "other"; delete c.agents.main;'
 status="$(approve "${CARD}")"
-[[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a card whose alias moved and whose agent was removed answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
-[[ "$(title main)" == "# Raven" && "$(title other)" == "# Otter" ]] || fail R10 "a card whose agent was removed wrote a file: main $(title main), other $(title other)"
-reject "${CARD}" >/dev/null
-# The alias's agent removed with the alias unchanged: no agent for the turn, 409 agent_gone.
-edit 'c.agents.main = { id: "main", identityPath: "agents/main/IDENTITY.md" }; c.routing.defaultAgentId = "main"; delete c.agents.other;'
-CONV="conv-r10g" chat admin mindstone/default "$(block '{"name":"Rook"}')" || fail R10 "the fourth alias turn failed"
-CARD="$(card_for main)"
-edit 'delete c.agents.main'
-status="$(approve "${CARD}")"
-[[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a card whose alias's agent was removed answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
-[[ "$(title main)" == "# Raven" ]] || fail R10 "a card whose alias's agent was removed wrote main's file"
+[[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a card whose agent was removed answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
+[[ "$(title main)" == "# Godwit" && "$(title other)" == "# Otter" ]] || fail R10 "a card whose agent was removed wrote a file: main $(title main), other $(title other)"
 reject "${CARD}" >/dev/null
 cp "${TEMP_RUNTIME}/config-base.json" "${CONFIG}"
 pass
@@ -693,6 +693,15 @@ CARD="$(card_for delta)"
 status="$(approve "${CARD}")"
 [[ "${status}" == 409 ]] && js 'b.code === "name_taken"' || fail R11 "\"alpha\" beside an agent named Alpha answered ${status}, not 409 name_taken"
 [[ "$(title delta)" == "# Delta" ]] || fail R11 "a taken name was written"
+reject "${CARD}" >/dev/null
+# Names are compared without the emoji presentation selector: beside "Wren <emoji>", "wren <emoji><U+FE0F>" is taken.
+status="$(IFM="$(etag delta)" call PATCH /admin/agents/delta '{"name":"wren \ud83d\ude00\ufe0f"}')"
+[[ "${status}" == 409 ]] && js 'b.code === "name_taken"' || fail R11 "a page rename to the emoji name with U+FE0F beside the same name without it answered ${status}, not 409 name_taken"
+CONV="conv-r11e" chat admin mindstone/delta "$(block '{"name":"wren \ud83d\ude00\ufe0f"}')" || fail R11 "proposing failed"
+CARD="$(card_for delta)"
+status="$(approve "${CARD}")"
+[[ "${status}" == 409 ]] && js 'b.code === "name_taken"' || fail R11 "approving the emoji name with U+FE0F beside the same name without it answered ${status}, not 409 name_taken"
+[[ "$(title delta)" == "# Delta" ]] || fail R11 "a name taken but for U+FE0F was written"
 reject "${CARD}" >/dev/null
 # An existing name the rule now refuses never blocks a save: the same name sent again with a purpose change is 200.
 status="$(IFM="$(etag veil)" call PATCH /admin/agents/veil '{"purpose":"Keeps watch.","name":"Veil\ufe00"}')"

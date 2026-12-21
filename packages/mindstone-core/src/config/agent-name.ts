@@ -11,7 +11,8 @@ const NAME_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}͏ᅟᅠㅤﾠ⠀]|\p{M}{5,
 /**
  * Characters that draw nothing (#543 review), by their Unicode property, not a list: every default-ignorable code point
  * (variation selectors, the Khmer inherent vowels, fillers...), so no name can look exactly like another's. The one
- * exception is a single U+FE0F (emoji presentation) straight after an emoji, so "Wren \u2764\uFE0F" still works.
+ * exception is a single U+FE0F (emoji presentation) straight after an emoji, so "Wren \u2764\uFE0F" still works; names
+ * are compared without it (agentNameKey), so it can't make a second agent look like the first either.
  */
 const NAME_INVISIBLE = /(?<!\p{Extended_Pictographic})\uFE0F|(?!\uFE0F)\p{Default_Ignorable_Code_Point}/u;
 /**
@@ -41,9 +42,13 @@ export function agentNameProblem(value: unknown): string | undefined {
   return undefined;
 }
 
-/** Names compared as a person reads them: trimmed, compatibility forms folded, any case. */
+/**
+ * Names compared as a person reads them: trimmed, compatibility forms folded, the emoji presentation selector (U+FE0F,
+ * which the rule allows after an emoji and draws nothing of its own) left out, any case. So "Wren \u{1F600}" and
+ * "Wren \u{1F600}\uFE0F" are one name (#543 review).
+ */
 export function agentNameKey(name: string): string {
-  return name.trim().normalize("NFKC").toLowerCase();
+  return name.trim().normalize("NFKC").replace(/\uFE0F/g, "").toLowerCase();
 }
 
 /** The model note a User's New agent form shows (`/user/agents/options`). */
