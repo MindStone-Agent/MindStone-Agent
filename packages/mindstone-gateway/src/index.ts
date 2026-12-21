@@ -37,6 +37,7 @@ import {
   effectivePermissions,
   ifMatchSatisfied,
   isAdvancedChange,
+  rawModelErrors,
   jsonDepth,
   MAX_PATCH_DEPTH,
   maskConfig,
@@ -49,8 +50,9 @@ import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
+import { installEgressGuard } from "./egress-guard.js";
 import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
-import { providerKeySourceHookProblem } from "./provider-key-sources.js";
+import { keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -83,7 +85,8 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { configIdIssues, secretNameAllowed } from "@mindstone-agent/core";
+import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, storedSecretNameState, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
@@ -106,7 +109,9 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { handleAdminAgentsRequest, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
+import { handleAdminAgentsRequest, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
+import { handleAdminAgentsWrite, type AdminAgentsWriteDeps } from "./agents-write.js";
+import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -385,7 +390,10 @@ import {
   displayEmbeddingUrl,
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
+  agentFolder,
+  resolveAgentFile,
   buildIdentityFormationPrompt,
+  formingIdentityName,
   isPendingMindStoneIdentity,
   writeOnboardingIdentityScaffold,
   getBuiltInMindStoneProfile,
@@ -459,7 +467,6 @@ import {
   sanitizeRunnerStreamSubstrateEventPayload,
   writeAutoCompactHandoff,
   type MindStoneConfig,
-  resolvePathRelativeToConfig,
   type AgentRunResult,
   type AgentRunStreamEvent,
   type AgentRunner,
@@ -881,7 +888,9 @@ function resultStopReason(result: { raw?: unknown }): string | undefined {
 function routingFailureMessage(body: unknown, audience: RouteAudience): string {
   if (!modelCallFailed(body)) return "MindStone routing failed";
   const detail = typeof (body as { error?: unknown }).error === "string" ? (body as { error: string }).error : "";
-  return audience === "owner" ? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
+  // A key refusal the gateway built (its rule and fix, names bounded) is shown whole; anything else (a provider's or an
+  // input's words) keeps its cap.
+  return audience === "owner" ? keyRefusalText(detail, 1500) ?? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
 }
 
 /** True for a route result whose model call the provider refused because the account is out of quota (#582). */
@@ -1517,17 +1526,42 @@ function auditStoredFile(paths: MindStoneRuntimePaths, meta: { id: string; name:
 }
 
 /** The MCP extension for an owner turn: the allowed tools, with each call audited (never its arguments or result). */
+/**
+ * An MCP server's token as each call reads it: the guards of every stored-secret read, owned by the server, and
+ * sent only to the address it was entered for (the stored secret ownership rule). The config is read at each call.
+ */
+export function mcpTokenReader(paths: MindStoneRuntimePaths): (name: string, serverId: string, url: string) => { value: string } | { error: string } {
+  return (name, serverId, url) => {
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return { error: "the config can't be read" };
+    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: url, requireBound: true });
+    return "error" in read ? { error: String(read.error) } : { value: read.value };
+  };
+}
+
+/**
+ * The web search key as each search and the doctor's probe read it: the guards of every stored-secret read, owned by
+ * the web search tool, and sent only to Brave's address (the stored secret ownership rule). The config is read each time.
+ */
+export function webSearchKeyReader(paths: MindStoneRuntimePaths): (name: string) => { value: string } | { error: string } {
+  return (name) => {
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return { error: "the config can't be read" };
+    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });
+    return "error" in read ? { error: String(read.error) } : { value: read.value };
+  };
+}
+
 export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTurnInfo): MindStonePiExtensionFactory {
   return mcpExtensionFactory({
     paths,
     allowPrivateHosts: process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1",
     // The same guards as when the admin named the secret, applied again at each call:
     // the config may have changed since, so it is read now.
-    readSecret: (name) => {
-      const configPath = resolveConfigPath(process.env, paths);
-      const loaded = readGatewayConfigFile(configPath);
-      if (loaded.error) return undefined;
-      const read = readProviderSecret(name, loaded.config, configPath, paths);
+    readSecret: (name, serverId, url) => {
+      const read = mcpTokenReader(paths)(name, serverId, url);
       return "error" in read ? undefined : read.value;
     },
     onCall: (event) => {
@@ -3260,6 +3294,17 @@ function identityFormationMarker(agentId: string): string {
 }
 
 /**
+ * The agent's formation record by its exact name (#674, agentFolder): encodeURIComponent keeps ASCII letter case, so
+ * on a disk that ignores case `Helper.json` answers for `helper.json`. "ok": this agent's own record is there;
+ * "missing": none; "twin": an entry stored under another spelling (or one that can't be listed), another agent's.
+ */
+function identityFormationMarkerState(agentId: string): "ok" | "missing" | "twin" {
+  const marker = identityFormationMarker(agentId);
+  const found = agentFolder(dirname(marker), basename(marker));
+  return found.ok ? "ok" : found.reason === "missing" ? "missing" : "twin";
+}
+
+/**
  * The identity-formation prompt for this turn (#102), when: setup has
  * finished (onboarding.identity is set), the agent is a configured one, its
  * IDENTITY.md is still the pending scaffold (or the initializer placeholder,
@@ -3269,24 +3314,30 @@ function identityFormationMarker(agentId: string): string {
 function pendingIdentityFormation(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string, sessionKey: string, paths: AgentPaths): MindStoneIdentityFormationPrompt | undefined {
   if (!config?.onboarding?.identity) return undefined;
   if (!config.agents || !Object.hasOwn(config.agents, agentId)) return undefined;
-  if (existsSync(identityFormationMarker(agentId))) return undefined;
+  // Formation runs only with no record of it in any spelling: another agent's record (a twin) leaves this one unformed.
+  if (identityFormationMarkerState(agentId) !== "missing") return undefined;
   // An agent that already has a real identity isn't sent back to formation
   // (an install onboarded before this gateway recorded the marker).
   // Read the file where the scaffold writer puts it (the default path when
-  // identityPath is unset), not through the identity loader, which needs both
-  // files configured.
+  // identityPath is unset), through the one resolver (#674, core's
+  // resolveAgentFile), not the identity loader, which needs both files configured.
   // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
-  if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
-  const identityPath = config.agents[agentId]?.identityPath ?? `agents/${agentId}/IDENTITY.md`;
-  const resolvedIdentity = isAbsolute(identityPath) ? identityPath : resolvePath(dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json")), identityPath);
+  // Every folder the path names in agents/ is found by its exact name: on a disk that folds names, `agents/<id>/` (or
+  // a configured `agents/Assistant/...`) can open another agent's folder, whose pending identity this agent must never
+  // read. Such an agent forms nothing and claims no record; a folder not there yet reads as pending.
+  const identityFile = resolveAgentFile({ configPath: configPath ?? join(runtimePathsFromEnv().dataDir, "config.json"), agentId, agent: config.agents[agentId], kind: "identity", fallback: true });
+  if (!identityFile.ok) return undefined;
   let identity: string | undefined;
   try {
-    identity = readFileSync(resolvedIdentity, "utf-8");
+    identity = readFileSync(identityFile.path, "utf-8");
   } catch {
     // Missing or unreadable: treated as pending.
   }
   if (identity?.trim() && !isPendingMindStoneIdentity(identity)) return undefined;
-  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey, { paths }), config });
+  // An agent given a name on the Agents page (#534) forms around that name and its purpose.
+  const givenName = identity ? formingIdentityName(identity) : undefined;
+  const purpose = givenName ? readAgentDescription(config.agents[agentId]?.description).description : undefined;
+  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey, { paths }), config, ...(givenName ? { givenName, purpose } : {}) });
 }
 
 /**
@@ -3304,8 +3355,9 @@ function claimIdentityFormation(agentId: string, sessionKey: string): boolean {
   }
 }
 
-/** A formation turn that didn't complete gives the claim back, so the next conversation starts it. */
+/** A formation turn that didn't complete gives the claim back, so the next conversation starts it. Only its own record. */
 function releaseIdentityFormation(agentId: string): void {
+  if (identityFormationMarkerState(agentId) !== "ok") return;
   try {
     unlinkSync(identityFormationMarker(agentId));
   } catch {
@@ -4032,15 +4084,8 @@ async function runConfiguredRouteUncounted(input: {
         surface: classificationSurface,
         runId: run.id,
         delegateChild,
-        readSecret: (name) => {
-          // Read at call time with the same guards as a provider key: the config may have changed since.
-          const paths = runtimePathsFromEnv();
-          const configPath = resolveConfigPath(process.env, paths);
-          const loaded = readGatewayConfigFile(configPath);
-          if (loaded.error) return { error: "the config can't be read" };
-          const read = readProviderSecret(name, loaded.config, configPath, paths);
-          return "error" in read ? { error: String(read.error) } : { value: read.value };
-        },
+        // Read at call time with the same guards as a provider key: the config may have changed since.
+        readSecret: (name) => webSearchKeyReader(runtimePathsFromEnv())(name),
       })),
       // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
       ...agentSaveToolsForTurn({
@@ -4771,7 +4816,9 @@ async function runConfiguredRouteUncounted(input: {
     if (quotaKind) {
       return refuseQuotaTurn({ input, agentPaths, source, runId: run.id, providerId: provider.id, modelId: model.id, kind: quotaKind });
     }
-    const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
+    // A key refusal the gateway built is kept whole (routingFailureMessage gives the owner up to 1500 characters of
+    // it); a provider's words keep their cap.
+    const text = modelFailed ? keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
     if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
@@ -5423,6 +5470,8 @@ async function adminModelListing(config: MindStoneConfig | undefined, agentDir: 
       configured: provider.authStatus?.configured === true,
       modelCount: provider.modelCount,
       availableModelCount: provider.availableModelCount,
+      // Refused under the stored secret ownership rule or at the network: unavailable, with the reason (Admins only).
+      ...(provider.refused ? { refused: provider.refused } : {}),
     }));
     return { models, providers };
   } catch {
@@ -5438,7 +5487,35 @@ function adminAgentsDeps(): AdminAgentsDeps {
     // Best effort, as a removal is: a turn of this agent, or a delegated child of it, running now.
     running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
     configUnreadableText: CONFIG_UNREADABLE,
+    refused: (req, event) => appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: forwardedUser(req).userId ?? null, target: "agents", action: "refused", ...event }),
+    // The write routes (#674), with the admin API's lock, config writer, permission and audit, for this request's user.
+    write: (req, res, url, context) => handleAdminAgentsWrite(req, res, url, context, adminAgentsWriteDeps(req, context)),
   };
+}
+
+// The admin write lock is bound in admin-write-lock.ts, never here, so the write smoke holds the lock these routes run under.
+function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext): AdminAgentsWriteDeps {
+  const userId = forwardedUser(req).userId;
+  return adminAgentsWriteDepsWithLock({
+    sendJson,
+    modelListing: (config, agentDir) => adminModelListing(config, agentDir),
+    running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
+    configUnreadableText: CONFIG_UNREADABLE,
+    readBody: readAdminBody,
+    readConfig: () => {
+      const loaded = readGatewayConfigFile(context.configPath);
+      return { config: loaded.config, ...(loaded.error ? { error: loaded.error } : {}) };
+    },
+    writeConfig: (next) => {
+      // Through a symlinked config to its target, as every admin write (#75 review).
+      const target = realConfigPath(context.configPath);
+      writeFileAtomic(target, `${JSON.stringify(next, null, 2)}\n`, fileMode(target, 0o600));
+    },
+    advancedSettings: () => readAdminPermissions(context.paths.dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),
+    personaProblem: agentPersonaProblem,
+    formationMarkerPath: identityFormationMarker,
+  });
 }
 
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
@@ -5832,13 +5909,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // gateway's own validation state (validated, or a refusal it holds), else "not checked yet".
       withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
       // The web search provider (#342), capped like the others.
-      withTimeout(probeWebSearch(gateConfig.config, (name) => {
-        const configPath = resolveConfigPath(process.env, paths);
-        const loaded = readGatewayConfigFile(configPath);
-        if (loaded.error) return { error: "the config can't be read" };
-        const read = readProviderSecret(name, loaded.config, configPath, paths);
-        return "error" in read ? { error: String(read.error) } : { value: read.value };
-      }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
+      withTimeout(probeWebSearch(gateConfig.config, webSearchKeyReader(paths)), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
@@ -5852,7 +5923,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       mcpStoredSecretRefusals = readMcpRegistry(paths).servers
         .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
         .filter((server) => {
-          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths);
+          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths, { kind: "mcp", id: server.id });
           return "error" in read && read.reason === "host_only";
         })
         .map((server) => server.id);
@@ -7180,9 +7251,16 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       const refuseConnectorToken = () =>
         refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: providerId });
+      // The key is bound to the one address the provider sends to (the stored secret ownership rule). A provider whose
+      // models send to several (a model's own baseUrl set on the gateway host) is refused: it is changed there.
+      const sendAddresses = providerSendAddresses(agentDir, providerId);
+      if (sendAddresses.length !== 1) {
+        refuse(409, { error: `${providerId} sends to more than one address (${sendAddresses.map((address) => shownInMessage(address)).join(", ")}), set on the gateway host; change it there` }, { reason: "host_settings", provider: providerId });
+        return;
+      }
       // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
       // not a connector's token file).
-      const read = readProviderSecret(secret, loaded.config, configPath, paths);
+      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
@@ -7217,6 +7295,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const before = readPiAuth(`${agentDir}/auth.json`);
         return !before.error && hostedAuthSummary(Object.hasOwn(before.data, providerId) ? before.data[providerId] : undefined, info.env) === "signed in (OAuth)";
       })();
+      // The stored secret is bound to the provider's address (the stored secret ownership rule), before it is written.
+      const bindRefusal = bindForRegistration(paths.dataDir, secret, { kind: "provider", id: providerId }, providerSendAddress(agentDir, providerId));
+      if (bindRefusal) {
+        refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: providerId, secret });
+        return;
+      }
       let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
       try {
         change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value), undefined, undefined, { replaceSignIn: providerId === "anthropic" });
@@ -7284,7 +7368,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       let bearer: string | undefined;
       if (server.secret) {
-        const read = readProviderSecret(server.secret, loaded.config, configPath, paths);
+        const read = readProviderSecret(server.secret, loaded.config, configPath, paths, { kind: "mcp", id: server.id }, { address: server.url, requireBound: true });
         if ("error" in read) {
           refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: server.secret });
           return undefined;
@@ -7338,7 +7422,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // `secret`: a stored secret's name replaces the saved one, null removes it, and left out the saved one is kept (#643).
         if (body.secret !== undefined && body.secret !== null && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret, or null to remove it", "invalid");
         if (typeof body.secret === "string") {
-          const read = readProviderSecret(body.secret, loaded.config, configPath, paths);
+          const read = readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });
           if ("error" in read) {
             refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: body.secret });
             return;
@@ -7362,7 +7446,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           // since, or now hold a gateway credential.
           const kept = body.secret === undefined ? secret : undefined;
           if (kept) {
-            const read = readProviderSecret(kept, loaded.config, configPath, paths);
+            const read = readProviderSecret(kept, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });
             if ("error" in read) {
               refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: kept });
               return;
@@ -7376,6 +7460,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
             addedBy: existing?.addedBy ?? userId,
             tools: sameAddress ? existing!.tools : [],
           };
+          // Its token is bound to this address (the stored secret ownership rule), before the server is written. The
+          // name is checked again here, inside the lock: it was read under its exact name before the lock was taken,
+          // and the folder may have changed since.
+          if (typeof body.secret === "string" && storedSecretNameState(paths.dataDir, body.secret) !== "exact") throw new McpRegistryError(`no stored secret named ${body.secret}`, "no_secret", 400);
+          const bindRefusal = typeof body.secret === "string" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;
+          if (bindRefusal) throw new McpRegistryError(bindRefusal, "secret_address", 422);
           writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
           appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), ...(existing?.secret && !entry.secret ? { secretRemoved: existing.secret } : {}), toolsKept: entry.tools.length });
           sendJson(res, 200, { ok: true, server: mcpAdminView({ servers: [entry] }).servers[0] });
@@ -7509,11 +7599,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
       return;
     }
+    // Where this registration sends its secrets, as the provider will be written (the stored secret ownership rule).
+    const enterpriseAddress = requestAddress(info.providerId, info.api, parsed.baseUrl, Object.fromEntries(Object.entries(parsed.env).filter(([, value]) => typeof value === "string")), "secret" in parsed.key ? "(a stored key)" : parsed.key.placeholder);
     // Every secret is read now, with the same guards as a local provider's
     // key: never a gateway credential, never a connector's token, never a link.
     const secretValues = new Map<string, { value: string; path: string }>();
     for (const name of enterpriseSecretNames(parsed)) {
-      const read = readProviderSecret(name, loaded.config, configPath, paths);
+      const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: info.providerId }, { address: enterpriseAddress, requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: info.providerId, secret: name });
         return;
@@ -7551,16 +7643,27 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ? Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, literalConfigValue(typeof value === "string" ? value : secretValue(value.secret))]))
       : undefined;
     const keySources = enterpriseSecretNames(parsed).map((name) => `secret:${name}`);
+    // Its stored secrets are bound to this address before anything is sent, the model listing included.
+    const preBound = await bindBeforeSending(paths.dataDir, enterpriseSecretNames(parsed), { kind: "provider", id: info.providerId }, enterpriseAddress);
+    if ("refusal" in preBound) {
+      refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: info.providerId, secret: preBound.name, host: parsed.host, listed: false });
+      return;
+    }
+    const boundHere = preBound.bound;
     let models = parsed.models;
     if (!models) {
-      const probe = await probeOpenAiCompatibleModels({
+      // The listing sends a key or header value only when it isn't another owner's stored secret (probeProviderModels).
+      const probe = await probeProviderModels({
+        providerId: info.providerId,
         baseUrl: parsed.baseUrl,
-        apiKey: secretValue((parsed.key as { secret: string }).secret),
-        headers: parsed.headers ? Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, typeof value === "string" ? value : secretValue(value.secret)])) : undefined,
+        key: { secret: secretValue((parsed.key as { secret: string }).secret) },
+        ...(parsed.headers ? { headers: Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, typeof value === "string" ? value : secretValue(value.secret)])) } : {}),
         followRedirects: false,
+        dataDir: paths.dataDir,
         timeoutMs: 5_000,
       });
       if (!probe.ok) {
+        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));
         refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: info.providerId, host: parsed.host, keySources });
         return;
       }
@@ -7569,17 +7672,20 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const registeredModels = models;
     await withAdminWriteLock(async () => {
       if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
         refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
         return;
       }
       const current = readIsolatedModelsConfig(agentDir);
       if (current.error) {
+        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
         refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: info.providerId });
         return;
       }
       const existing = Object.hasOwn(current.config.providers, info.providerId) ? current.config.providers[info.providerId] : undefined;
-      if (existing && (existing.authHeader !== undefined || existing.modelOverrides)) {
-        refuse(409, { error: `${info.name} has settings made on the gateway host (overrides); change it there` }, { reason: "host_settings", provider: info.providerId });
+      if (existing && (existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
+        refuse(409, { error: `${info.name} has settings made on the gateway host (overrides or a model's own address); change it there` }, { reason: "host_settings", provider: info.providerId });
         return;
       }
       let previous: Awaited<ReturnType<typeof piProviderCredential>>;
@@ -7603,6 +7709,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       };
       if (serviceAccountKey) writePrivateFile(keyFilePath, serviceAccountKey);
       invalidateEnterpriseOrigins();
+      // Its stored secrets are bound to this address, before anything is written.
+      for (const name of enterpriseSecretNames(parsed)) {
+        const bindRefusal = bindForRegistration(paths.dataDir, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
+        if (bindRefusal) {
+          refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name, host: parsed.host, listed: !parsed.models });
+          return;
+        }
+      }
       // auth.json first: without its entry the provider isn't written, so it
       // never runs on the gateway host's own cloud credentials.
       try {
@@ -7690,7 +7804,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     if (result.ok) {
       sendJson(res, 200, { ok: true, providerId, model: result.model, latencyMs: result.latencyMs, reply: maskInlineSecrets(result.reply) });
     } else {
-      sendJson(res, 200, { ok: false, providerId, model: result.model ?? `${providerId}/${modelId}`, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), error: maskInlineSecrets(result.error).slice(0, 500) });
+      sendJson(res, 200, { ok: false, providerId, model: result.model ?? `${providerId}/${modelId}`, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), error: keyRefusalText(result.error, 1500) ?? maskInlineSecrets(result.error).slice(0, 500) });
     }
     return;
   }
@@ -7772,7 +7886,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     if (parsed.secret) {
       // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
       // not a connector's token).
-      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths);
+      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId }, { address: parsed.baseUrl, requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;
@@ -7805,10 +7919,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // re-registration; they must not follow it to a URL chosen here.
     const agentDirForCheck = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const existing = readIsolatedModelsConfig(agentDirForCheck).config.providers[preset.providerId];
-    if (existing && (existing.headers || existing.authHeader !== undefined || existing.modelOverrides)) {
-      refuse(409, { error: `${preset.name} has settings made on the gateway host (headers or overrides); change it there` }, { reason: "host_settings", provider: presetId });
+    if (existing && (existing.headers || existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+      refuse(409, { error: `${preset.name} has settings made on the gateway host (headers, overrides or a model's own address); change it there` }, { reason: "host_settings", provider: presetId });
       return;
     }
+    // The stored secret is bound to this address before anything is sent, the model listing included.
+    const preBound = parsed.secret ? await bindBeforeSending(paths.dataDir, [parsed.secret], { kind: "provider", id: preset.providerId }, parsed.baseUrl) : { bound: [] as Array<{ name: string; boundAt: string }> };
+    if ("refusal" in preBound) {
+      refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: false });
+      return;
+    }
+    const boundHere = preBound.bound;
     let models = parsed.models;
     let notChatModels: string[] = [];
     // What Ollama says each model does with images (#228): with vision, registered with image input, so
@@ -7817,8 +7938,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let textOnlyModels = new Set<string>();
     if (!models) {
       // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
-      const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), timeoutMs: 5_000 });
+      const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), dataDir: paths.dataDir, timeoutMs: 5_000 });
       if (!probe.ok) {
+        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));
         // The key was sent to the URL, so the attempt is audited too.
         refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
         return;
@@ -7843,10 +7965,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       // The permission is read again at write time: it may have been revoked while the probe ran.
       if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+        unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
         refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: presetId });
         return;
       }
       const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+      // The stored secret is bound to this address (the stored secret ownership rule), before anything is written.
+      const bindRefusal = parsed.secret ? bindForRegistration(paths.dataDir, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
+      if (bindRefusal) {
+        refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: !parsed.models });
+        return;
+      }
       const result = upsertIsolatedProvider(agentDir, preset.providerId, {
         name: preset.name,
         baseUrl: parsed.baseUrl,
@@ -7856,6 +7985,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // An earlier registration may have stored the models left out now; they go too.
       }, { removeModelIds: notChatModels });
       if (result.error) {
+        unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
         refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: presetId });
         return;
       }
@@ -8217,7 +8347,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     teamsTestTimes.push(now);
     const secrets = new Set<string>();
     const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
-    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "teams" }) : undefined;
     if (resolved?.present) secrets.add(resolved.value);
     const ctx: ConnectorContext = {
       config: loaded.config,
@@ -8309,6 +8439,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
+      // The web search key (tools.web.search.tokenFile) is a stored secret the web search tool owns (the stored
+      // secret ownership rule), checked whenever the search settings change.
+      if (section === "tools" && changed.some((path) => path === "tools" || path === "tools.web" || path.startsWith("tools.web.search"))) {
+        const webSecret = webSearchSecretName((next.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+        // Bound only under a name the folder lists exactly: a spelling no file has binds nothing (its use is refused).
+        const webSecretExact = webSecret !== undefined && storedSecretNameState(paths.dataDir, webSecret) === "exact";
+        const ownerRefusal = webSecret ? storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? (webSecretExact ? bindForRegistration(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS) : undefined) : undefined;
+        if (webSecret && ownerRefusal) {
+          refuse(422, { error: ownerRefusal, errors: [{ path: "tools.web.search.tokenFile", error: ownerRefusal }] }, { section, reason: "secret_owner", secret: webSecret });
+          return;
+        }
+      }
       // Data classification (#324): every change needs the advanced-settings permission, checked
       // first so the validator below answers only those who may write. The block is then checked as
       // the gateway will read it: one that doesn't validate is refused while it would be on, so an
@@ -8341,18 +8483,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         // An agent's own persona (#534) must be one on the gateway that loads; one already in the file
         // never blocks an unrelated change.
-        const personasDir = personasDirFromConfig(current);
-        const personaErrors = agentPersonaErrors(current.agents, merged, (personaId) => {
-          const loaded = loadMindStonePersona(personasDir, personaId);
-          // The folder's own name, letter case included, so macOS and Linux read the same persona.
-          const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
-          if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
-          if (loaded.ok) return undefined;
-          // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
-          return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
-            ? "it doesn't load (the Personas page shows why)"
-            : "there is no persona with that id";
-        });
+        const personaErrors = agentPersonaErrors(current.agents, merged, agentPersonaProblem(current as MindStoneConfig));
         if (personaErrors.length > 0) {
           refuse(422, { error: personaErrors[0]!.error, errors: personaErrors }, { section, reason: "invalid", paths: personaErrors.map((entry) => entry.path) });
           return;
@@ -8367,6 +8498,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
+      }
+      // An agent runs only on a model from the Admin's list (#534): a model change here is checked as on the Agents
+      // page, with or without the advanced-settings permission. A model already stored isn't checked again.
+      if (section === "agents" || section === "routing") {
+        const modelErrors = rawModelErrors(current as MindStoneConfig, next);
+        if (modelErrors.length > 0) {
+          refuse(422, { error: modelErrors[0]!.error, code: "model_not_allowed", errors: modelErrors }, { section, reason: "model_not_allowed", paths: modelErrors.map((entry) => entry.path) });
+          return;
+        }
       }
       // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
       // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
@@ -8489,6 +8629,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(403, { error: "deleting a secret needs the advanced-settings permission" }, { reason: "advanced", secret: name });
         return;
       }
+      // Only a name the folder lists exactly is removed: one the filesystem folds onto another stored secret's name
+      // would remove that secret's file, and one that can't be confirmed (the folder can't be listed) isn't removed.
+      const deleteNameState = storedSecretNameState(paths.dataDir, name);
+      if (deleteNameState === "folded" || deleteNameState === "unlisted") {
+        const folded = deleteNameState === "folded";
+        refuse(409, { error: folded ? `no stored secret is named exactly ${name}; another one's name differs from it only in case or in letters the gateway host's filesystem treats as the same, and it is left as it is` : "the stored secrets folder can't be listed or searched, so this name can't be confirmed; make the folder listable and searchable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
+        return;
+      }
       let entry: ReturnType<typeof lstatSync>;
       try {
         entry = lstatSync(target);
@@ -8504,8 +8652,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "this secret name isn't a file; change it on the gateway host" }, { reason: "not_a_file", secret: name });
         return;
       }
+      try {
+        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can't be read" }, { reason: "records_unreadable", secret: name });
+        return;
+      }
       const usedBy = connectorsReading(config, configPath, paths, target);
       unlinkSync(target);
+      recordSecretOwner(paths.dataDir, name, undefined);
       appendAdminAudit(paths.dataDir, { userId, action: "secret_deleted", secret: name, usedBy });
       sendJson(res, 200, { ok: true, name, usedBy });
     });
@@ -8530,6 +8685,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const value = body.value;
+    // The stored secret ownership rule: the owner recorded with the value this request supplies. A name that gives
+    // an owner (secretOwnerFromName) takes only that one; any other name takes `owner` if given, else none.
+    const ownerChoice = ownerToRecord(name, body.owner);
+    if ("error" in ownerChoice) {
+      refuse(422, { error: ownerChoice.error }, { reason: "secret_owner", secret: name });
+      return;
+    }
     await withAdminWriteLock(() => {
       const secretsDir = `${paths.dataDir}/secrets`;
       const target = resolvePath(secretsDir, name);
@@ -8547,6 +8709,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "this secret is a gateway credential and can only be changed on the gateway host" }, { reason: "host_only", secret: name });
         return;
       }
+      // Only a name the folder lists exactly, or one nothing is stored under, is written. A name the filesystem folds
+      // onto another stored secret's would write that secret's file while recording this name, and one that can't be
+      // confirmed (the folder can't be listed) isn't written. Refused before anything is written, for every caller.
+      const writeNameState = storedSecretNameState(paths.dataDir, name);
+      if (writeNameState === "folded" || writeNameState === "unlisted") {
+        const folded = writeNameState === "folded";
+        refuse(409, { error: folded ? `another stored secret's name differs from ${name} only in case or in letters the gateway host's filesystem treats as the same; remove or rename that one on the gateway host, then store this one` : "the stored secrets folder can't be listed or searched, so this name can't be confirmed; make the folder listable and searchable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
+        return;
+      }
       // Replacing a secret, or writing one a connector is configured to read
       // (its token file), needs the permission: either one changes who the
       // agent talks to (#75 review).
@@ -8555,6 +8726,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const targetExists = pathEntryExists(target);
       if ((targetExists || connectorFiles.all.some((file) => pointsAtSameFile(file, target))) && !permitted) {
         refuse(403, { error: "replacing a secret or setting a connector's token needs the advanced-settings permission" }, { reason: "advanced", secret: name });
+        return;
+      }
+      // A records file that can't be read is never overwritten: nothing is stored until it is fixed on the host.
+      try {
+        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can't be read" }, { reason: "records_unreadable", secret: name });
         return;
       }
       mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
@@ -8604,9 +8782,22 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return;
         }
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "secret_stored", secret: name });
+      // The record for the value this request supplies: its owner (a replaced secret keeps its recorded owner unless
+      // one is given or its name gives one), and no address, so the next registration binds it afresh.
+      try {
+        recordSecretOwner(paths.dataDir, name, ownerChoice.owner ?? (targetExists ? "keep" : "none"));
+      } catch {
+        appendAdminAudit(paths.dataDir, { userId, action: "failed", status: 500, reason: "owner_not_recorded", secret: name });
+        sendJson(res, 500, { ok: false, error: "the secret was stored, but its owner couldn't be recorded, so nothing can use it; store it again" });
+        return;
+      }
+      // The web search key has one address (Brave's), so it is bound to it as it is stored.
+      const recordedOwner = ownerChoice.owner ?? (targetExists ? storedSecretOwner(paths.dataDir, name) : undefined);
+      if (recordedOwner?.kind === "web-search") bindForRegistration(paths.dataDir, name, recordedOwner, WEB_SEARCH_KEY_ADDRESS);
+      const ownerText = ownerChoice.owner ? secretOwnerText(ownerChoice.owner) : undefined;
+      appendAdminAudit(paths.dataDir, { userId, action: "secret_stored", secret: name, ...(ownerText ? { owner: ownerText } : {}) });
       // The value is never echoed. Reference it from config as tokenFile: "secrets/<name>".
-      sendJson(res, 200, { ok: true, name, tokenFile: `secrets/${name}` });
+      sendJson(res, 200, { ok: true, name, tokenFile: `secrets/${name}`, ...(ownerText ? { owner: ownerText } : {}) });
     });
     return;
   }
@@ -8703,12 +8894,23 @@ function hostOnlyConfigChange(path: string, current: unknown, next: unknown): bo
   return location(configValueAt(current, path)) || location(configValueAt(next, path));
 }
 
-/** Admin writes run one at a time, so each reads the config and permission it writes against. */
-let adminWriteChain: Promise<void> = Promise.resolve();
-function withAdminWriteLock<T>(work: () => T | Promise<T>): Promise<T> {
-  const run = adminWriteChain.then(work);
-  adminWriteChain = run.then(() => undefined, () => undefined);
-  return run;
+/**
+ * Why an agent's own persona (#534) can't be used, or undefined when it can: one on the gateway that loads, named
+ * exactly as its folder is. Shared by the raw agents save and the Agents page.
+ */
+function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: string) => string | undefined {
+  const personasDir = personasDirFromConfig(config);
+  return (personaId) => {
+    const loaded = loadMindStonePersona(personasDir, personaId);
+    // The folder's own name, letter case included, so macOS and Linux read the same persona.
+    const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
+    if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
+    if (loaded.ok) return undefined;
+    // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
+    return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
+      ? "it doesn't load (the Personas page shows why)"
+      : "there is no persona with that id";
+  };
 }
 
 function realConfigPath(configPath: string): string {
@@ -8947,16 +9149,71 @@ const TEAMS_TEST_LIMIT = 5;
 const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
+ * Binds a stored secret to the address a registration sends it to (the stored secret ownership rule), under the
+ * admin write lock and before anything is written: the refusal text when it is bound elsewhere, or the records can't
+ * be written. A secret not yet bound is bound to this address; one bound to it already stays as it is.
+ */
+/**
+ * Binds a registration's stored secrets to the address it sends them to, under the admin write lock, before anything
+ * is sent (its model listing included) or written (the stored secret ownership rule): of two registrations at once,
+ * the second is refused before it sends anything. Gives the refusal and the secret it names, or the names this call
+ * bound, which unbindRegistration takes back when the registration doesn't complete.
+ */
+async function bindBeforeSending(dataDir: string, names: readonly string[], user: SecretOwner, address: string): Promise<{ refusal: string; name: string } | { bound: Array<{ name: string; boundAt: string }> }> {
+  return withAdminWriteLock(() => {
+    const before = readSecretRecords(dataDir).records;
+    const bound: Array<{ name: string; boundAt: string }> = [];
+    for (const name of names) {
+      const refusal = bindForRegistration(dataDir, name, user, address);
+      if (refusal) {
+        unbindRegistration(dataDir, bound, address);
+        return { refusal, name };
+      }
+      // Only a binding this call made is taken back, and only while it carries this call's stamp.
+      const boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt;
+      if (!before.get(name)?.address && boundAt) bound.push({ name, boundAt });
+    }
+    return { bound };
+  });
+}
+
+/** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */
+function unbindRegistration(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): void {
+  for (const { name, boundAt } of bound) {
+    try {
+      unbindSecretAddress(dataDir, name, address, boundAt);
+    } catch {
+      // The records can't be read: the binding stays, and the next registration's answer says why.
+    }
+  }
+}
+
+function bindForRegistration(dataDir: string, name: string, user: SecretOwner, address: string): string | undefined {
+  const refusal = storedSecretAddressRefusal(dataDir, name, user, address, { requireBound: false });
+  if (refusal) return refusal;
+  try {
+    bindSecretAddress(dataDir, name, address, "registration");
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : "the stored secret couldn't be bound to this address";
+  }
+}
+
+/**
  * A stored secret for a model provider, an MCP server or the web search key,
  * with the guards every such read gets: a regular file (not a link), not a
- * gateway credential (its file, or a value carrying one), and not a connector's
- * token file. Every route that reads a stored secret as a key goes through it.
+ * gateway credential (its file, or a value carrying one), not a connector's
+ * token file, and owned by `user`, the one that will send it (the stored secret
+ * ownership rule, secret-owners.ts). Every route that reads a stored secret as a
+ * key goes through it.
  */
 function readProviderSecret(
   name: string,
   config: MindStoneConfig | undefined,
   configPath: string,
   paths: MindStoneRuntimePaths,
+  user: SecretOwner,
+  binding?: { address: string; requireBound: boolean },
 ): { value: string; path: string } | { status: number; error: string; reason: string } {
   const secretPath = resolvePath(`${paths.dataDir}/secrets`, name);
   if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
@@ -8967,14 +9224,21 @@ function readProviderSecret(
   }
   let value = "";
   try {
-    if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
+    // Exactly this name, case included: on a case-insensitive filesystem another name could open a different file.
+    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
   } catch {
     // Missing: handled below.
   }
-  if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
+  if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first (names are matched exactly, case included)`, reason: "no_secret" };
   if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.
+  const ownerRefusal = storedSecretUseRefusal(paths.dataDir, name, user);
+  if (ownerRefusal) return { status: 422, error: ownerRefusal, reason: "secret_owner" };
+  // ...and sent only to the address it was entered for (at a use, also refused while it is bound to none).
+  const addressRefusal = binding ? storedSecretAddressRefusal(paths.dataDir, name, user, binding.address, { requireBound: binding.requireBound }) : undefined;
+  if (addressRefusal) return { status: 422, error: addressRefusal, reason: "secret_address" };
   return { value, path: secretPath };
 }
 
@@ -10191,18 +10455,22 @@ function adminUserFile(
   configPath: string,
 ): { ok: true; path: string; exists: boolean } | { ok: false; status: number; error: string } {
   const agentId = config?.routing?.defaultAgentId ?? "default";
-  const userPath = config?.agents?.[agentId]?.userPath;
-  if (!userPath) return { ok: false, status: 409, error: "the default agent has no USER.md set up yet; finish guided setup first" };
+  // Through the one resolver (#674, core's resolveAgentFile): a folder in agents/ it refuses is another's.
+  const userFile = resolveAgentFile({ configPath, agentId, agent: config?.agents?.[agentId], kind: "user" });
+  if (!userFile.ok && userFile.reason === "unset") return { ok: false, status: 409, error: "the default agent has no USER.md set up yet; finish guided setup first" };
   const outside = { ok: false as const, status: 409, error: "USER.md isn't a plain USER.md file in the agents folder next to the gateway's config, so it can't be read or changed here" };
-  const target = resolvePathRelativeToConfig(userPath, configPath);
+  if (!userFile.ok) return outside;
+  const target = userFile.path;
   if (basename(target) !== "USER.md") return outside;
   let root: string;
   let parent: string;
   try {
-    root = realpathSync(join(dirname(configPath), "agents"));
-    parent = realpathSync(dirname(target));
+    // Real paths, links followed (realpathSync.native). A folder spelled in another letter case or form is the
+    // resolver's to refuse (above): Linux's realpath(3) keeps the case a name is given in, even in a casefold folder.
+    root = realpathSync.native(join(dirname(configPath), "agents"));
+    parent = realpathSync.native(dirname(target));
     // The agents folder itself is a real folder next to the config, not a link to one elsewhere.
-    if (root !== join(realpathSync(dirname(configPath)), "agents")) return outside;
+    if (root !== join(realpathSync.native(dirname(configPath)), "agents")) return outside;
   } catch {
     return { ok: false, status: 409, error: "USER.md's folder doesn't exist yet; finish guided setup first" };
   }
@@ -12537,11 +12805,12 @@ async function startOneConnector(
     const paths = runtimePathsFromEnv();
     const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
     if (problem) throw new ConnectorConfigError(`credential refused: a credential setting names ${problem}`);
+    if (connectorId === "synapse") await bindSynapseTokenAtStart(channelConfig, paths);
   }
   const ref = connectorCredentialRefFromChannelConfig(channelConfig);
   let credential: string | undefined;
   if (ref) {
-    const resolved = resolveConnectorCredential(ref);
+    const resolved = resolveConnectorCredential(ref, { connectorId });
     if (!resolved.present) throw new ConnectorConfigError(`credential unresolved: ${resolved.error}`);
     credential = resolved.value;
   }
@@ -12785,6 +13054,68 @@ async function providerKeyRunsCommand(agentDir: string, providerId: string): Pro
 }
 type IsolatedProviderConfigShape = { apiKey?: unknown; headers?: Record<string, unknown>; models?: unknown[]; modelOverrides?: Record<string, unknown> };
 
+/**
+ * The stored secret ownership rule's upgrade step (bindStoredSecretsAtUpgrade in core), once per install, under the
+ * admin write lock: the secrets in use when the rule arrives are bound to the addresses they are sent to then. A
+ * failure is logged and leaves them unbound, so their uses are refused until each is registered again.
+ */
+async function bindStoredSecretsInUseAtStart(): Promise<void> {
+  try {
+    const paths = runtimePathsFromEnv();
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return;
+    const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+    let mcpServers: Array<{ id: string; url: string; secret?: string }> = [];
+    try {
+      mcpServers = readMcpRegistry(paths).servers;
+    } catch {
+      mcpServers = [];
+    }
+    const webSecret = webSearchSecretName((loaded.config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+    const connectors = connectorFilesForUpgrade(loaded.config, paths);
+    const bound = await withAdminWriteLock(() => bindStoredSecretsAtUpgrade({ dataDir: paths.dataDir, agentDirs: [agentDir], mcpServers, ...(webSecret ? { webSearchSecret: webSecret } : {}), connectors, skip: hostCredentialFiles(loaded.config, configPath) }));
+    if (bound.length) console.warn(`[mindstone] stored secrets bound or adopted by the stored secret ownership rule's upgrade step: ${bound.map((entry) => `${entry.name}${entry.adoptedBy ? ` (adopted by connector ${entry.adoptedBy})` : ""}${entry.address ? ` -> ${entry.address}` : ""}`).join(", ")}`);
+  } catch (error) {
+    console.warn(`[mindstone] the stored secret ownership rule's upgrade step didn't finish: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Each configured connector's credential files (every `…File` setting, resolved as the connectors resolve them) and,
+ * for Synapse, its address (baseUrl): what the upgrade step adopts and binds.
+ */
+function connectorFilesForUpgrade(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): Array<{ id: string; files: string[]; address?: string }> {
+  const out: Array<{ id: string; files: string[]; address?: string }> = [];
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    const settings = section as Record<string, unknown>;
+    const files = Object.entries(settings)
+      .filter(([key, value]) => /File$/.test(key) && typeof value === "string" && value.trim())
+      .map(([, value]) => resolveConnectorSecretPath(value as string, paths));
+    const baseUrl = id === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+    if (files.length) out.push({ id, files, ...(baseUrl ? { address: baseUrl } : {}) });
+  }
+  return out;
+}
+
+/**
+ * Synapse's settings are set on the gateway host (no admin registration), so its start is where its stored token is
+ * bound to the address it is sent to, its baseUrl (the stored secret ownership rule): a token Synapse owns that isn't
+ * bound yet is bound here. One bound to another address isn't bound again; readSynapseToken refuses it.
+ */
+async function bindSynapseTokenAtStart(channelConfig: Record<string, unknown>, paths: MindStoneRuntimePaths): Promise<void> {
+  const tokenFile = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const baseUrl = typeof channelConfig.baseUrl === "string" ? channelConfig.baseUrl.trim() : "";
+  if (!tokenFile || !baseUrl) return;
+  const file = resolveConnectorSecretPath(tokenFile, paths);
+  await withAdminWriteLock(() => {
+    const names = storedSecretNamesOfFile(paths.dataDir, file);
+    if (names.length === 0 || connectorSecretRefusal(paths.dataDir, "synapse", "tokenFile", file, { address: baseUrl, requireBound: false })) return;
+    for (const name of names) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");
+  }).catch((error: unknown) => console.warn(`[mindstone] Synapse's token couldn't be bound to its address: ${error instanceof Error ? error.message : String(error)}`));
+}
+
 /** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */
 async function recordOllamaCapabilitiesAtStart(): Promise<void> {
   try {
@@ -12810,6 +13141,8 @@ async function recordOllamaCapabilitiesAtStart(): Promise<void> {
 export async function startGateway(options: GatewayOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const host = options.host ?? process.env.MINDSTONE_AGENT_GATEWAY_HOST ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT ?? "19789");
+  // Every request this process sends goes through the outbound guard (the stored secret ownership rule's sink).
+  installEgressGuard();
   // Enterprise endpoints never follow a redirect with their key (#126).
   {
     const paths = runtimePathsFromEnv();
@@ -12857,6 +13190,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   server.on("upgrade", (req, socket) => {
     handleGatewayUpgrade(req, socket as Socket);
   });
+  // The stored secret ownership rule's one-time upgrade step, before the first request: each stored secret in use and
+  // not yet bound to an address is bound to the one it is sent to now (the doctor names them).
+  await bindStoredSecretsInUseAtStart();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {

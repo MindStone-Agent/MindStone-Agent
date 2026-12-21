@@ -1,8 +1,11 @@
-import { webToolsSettings } from "../tools/web-config.js";
+import { webSearchSecretName, webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, secretOwnerRecordsPath, storedSecretOwner, storedSecretUseRefusal, storedSecretValueIndex } from "../security/secret-owners.js";
+import { readMcpRegistry } from "../mcp/registry.js";
+import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -12,7 +15,7 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
-import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
 import { agentFolderIn } from "../paths/agent-folder.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
@@ -50,6 +53,7 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { agentFileProblems } from "../identity/agent-file.js";
 import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
 
 /** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
@@ -391,6 +395,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
   // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
   {
+    // Agent ids that differ only in letter case (#674): on a disk that ignores case they share one folder.
+    const twins = agentIdCaseTwins(config);
+    if (twins.length > 0) check(checks, "warn", "config.agentIds.caseTwins", `Agent ids that differ only in letter case share one folder on a disk that ignores case: ${twins.map(([a, b]) => `"${a}" and "${b}"`).join("; ")}. The Agents page won't rename or remove either; rename one on the gateway host`);
     const reserved = reservedConfigAgentIdCount(config);
     const on = multiUserEnabled(config);
     if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case, which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
@@ -467,6 +474,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (identity.error) {
       check(checks, "warn", `agent.${identity.agentId}.load`, `Identity loads for ${identity.agentId}`, identity.error);
     }
+  }
+  // Each agent's configured files as the one resolver judges them (#674, agentFileProblems): one refused (a folder in
+  // agents/ spelled another way) is not used; one outside the agent's folder still loads, but no new agent gets it.
+  {
+    const byAgent = new Map<string, string[]>();
+    for (const problem of agentFileProblems(config, loadedConfig.path)) byAgent.set(problem.agentId, [...(byAgent.get(problem.agentId) ?? []), problem.text]);
+    for (const [agentId, texts] of byAgent) check(checks, "warn", `agent.${agentId}.files`, `Identity and user file paths for ${agentId}`, texts.join("; "));
   }
 
   const sessionMode = config?.session?.mode ?? "single";
@@ -807,6 +821,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+    // The Agents page writes this list the first time an agent is made "Admins only" (#534), so an agent added by hand
+    // after that is hidden from regular users until it is listed: name each one, so the Admin can tell.
+    const adminsOnly = Object.keys(config?.agents ?? {}).filter((id) => id !== "default" && !nonOwnerAgents.includes(id));
+    if (adminsOnly.length > 0) {
+      check(checks, "info", "routing.nonOwnerAgents.adminsOnly", "Agents only admins can address", `${adminsOnly.join(", ")}; add an id to routing.nonOwnerAgents (Everyone on the Agents page) to open it to regular users`);
+    }
   }
 
   // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list
@@ -1162,6 +1182,114 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       );
     }
   }
+  // The stored secret ownership rule: a provider value that is a copy of a stored secret the provider doesn't own
+  // (named, never the value), an MCP server or the web search tool naming another owner's secret, and anything that
+  // couldn't be checked, said so: an unreadable store or file is never reported as clean.
+  {
+    const skip = gatewayCredentialFiles(config, configPath);
+    const found = findCrossOwnerSecretCopies(keySourceDirs, paths.dataDir, { skip });
+    const records = readSecretOwnerRecords(paths.dataDir);
+    const couldNot = [
+      ...found.readProblems,
+      ...(found.unchecked.length ? [`${found.unchecked.length} provider value${found.unchecked.length === 1 ? "" : "s"} not checked and not used (${[...new Set(found.unchecked.map((entry) => entry.error))].join("; ")})`] : []),
+      ...found.unreadableFiles.map((file) => `${file} can't be read`),
+      ...(records.error ? [`${records.error} (${secretOwnerRecordsPath(paths.dataDir)}), so every request carrying a stored value is refused until they can`] : []),
+    ];
+    // Each stored secret that can't be read, by name with its owner: only the settings that use it are held back.
+    {
+      const index = storedSecretValueIndex(paths.dataDir, skip);
+      const owners = records.error ? undefined : records.records;
+      for (const name of index.unreadable) {
+        const owner = owners ? storedSecretOwner(paths.dataDir, name, owners) : undefined;
+        check(
+          checks,
+          "fail",
+          `secrets.unreadable.${printableKeySourceText(name)}`,
+          `The stored secret ${shownInMessage(name, 64)} can't be read; ${owner ? `${describeSecretOwner(owner)}'s settings that use it aren't used` : "nothing that uses it is used"}`,
+          `${join(paths.dataDir, "secrets", name)}; its owner's settings are held back as a whole, since the gateway can't tell which of the owner's values is this secret's, and a copy of it in another owner's settings isn't recognized until it can be read; a value of it read before stays matched by the outbound guard until the gateway restarts. Fix: make the file readable by the gateway (or remove it), then run the doctor again`,
+        );
+      }
+      if (index.folderUnreadable) {
+        check(
+          checks,
+          "fail",
+          "secrets.folder",
+          `The stored secrets folder ${join(paths.dataDir, "secrets")} can't be listed`,
+          "only the stored values read before are matched by the outbound guard, until the gateway restarts; settings that read a stored secret from it fail to read it. Fix: make the folder readable by the gateway, then run the doctor again",
+        );
+      }
+    }
+    const usedIds = new Set<string>();
+    const lineId = (base: string) => {
+      let id = base;
+      for (let count = 2; usedIds.has(id); count += 1) id = `${base} (${count})`;
+      usedIds.add(id);
+      return id;
+    };
+    for (const entry of found.entries) {
+      const shownId = printableKeySourceText(entry.providerId);
+      const user = { kind: "provider" as const, id: entry.providerId };
+      const whose = entry.copy.owner ? `belongs to ${describeSecretOwner(entry.copy.owner)}` : "has no owner";
+      const mismatch = entry.copy.addressMismatch;
+      check(
+        checks,
+        "fail",
+        lineId(`provider.secretOwner.${shownId}`),
+        mismatch
+          ? `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${mismatch.boundTo ? `was entered for ${shownInMessage(mismatch.boundTo)}` : "isn't bound to an address yet"}; not sent to ${shownInMessage(mismatch.sentTo)}`
+          : `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds a copy of the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${whose}; not used`,
+        `${entry.file} in ${printableKeySourceText(entry.dir)}; ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`,
+      );
+    }
+    let mcpServers: Array<{ id: string; url: string; secret?: string }> = [];
+    try {
+      mcpServers = readMcpRegistry(paths).servers;
+    } catch {
+      couldNot.push("the MCP server list can't be read");
+    }
+    for (const server of mcpServers) {
+      if (typeof server.secret !== "string" || !server.secret) continue;
+      const user = { kind: "mcp" as const, id: server.id };
+      const refusal = storedSecretUseRefusal(paths.dataDir, server.secret, user) ?? storedSecretAddressRefusal(paths.dataDir, server.secret, user, server.url, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.${printableKeySourceText(server.id)}`), `MCP server ${shownInMessage(server.id, 64)}: its token, the stored secret ${shownInMessage(server.secret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    const webSecret = webSearchSecretName((config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+    if (webSecret) {
+      const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? storedSecretAddressRefusal(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key, the stored secret ${shownInMessage(webSecret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    // Each connector's credential files: a stored secret is read only by the connector that owns it, and Synapse's
+    // (the one connector address not pinned) only at the address it was entered for.
+    for (const [connectorId, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+      if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+      const settings = section as Record<string, unknown>;
+      const baseUrl = connectorId === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+      for (const [setting, value] of Object.entries(settings)) {
+        if (!/File$/.test(setting) || typeof value !== "string" || !value.trim()) continue;
+        const refusal = connectorSecretRefusal(paths.dataDir, connectorId, setting, resolveConnectorSecretPath(value, paths), baseUrl ? { address: baseUrl } : {});
+        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.${printableKeySourceText(connectorId)}.${printableKeySourceText(setting)}`), `Connector ${shownInMessage(connectorId, 64)}: its ${shownInMessage(setting, 64)} isn't read`, printableKeySourceText(refusal));
+      }
+    }
+    // Secrets the upgrade step gave to the connector whose settings named them, when they had no owner: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (!record.adopted || record.owner?.kind !== "connector") continue;
+      check(checks, "warn", `secrets.adoptedAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)}, which had no owner, was given to connector ${shownInMessage(record.owner.id, 64)} when the stored secret ownership rule arrived, because its settings named it`, "only that connector reads it; if it isn't that connector's token, store the right one in the connector's own setting");
+    }
+    // Secrets the upgrade step bound to the address they were sent to when the rule arrived: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (record.boundBy !== "upgrade" || !record.address) continue;
+      check(checks, "warn", `secrets.boundAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)} was bound to ${shownInMessage(record.address)} when the stored secret ownership rule arrived`, "it is sent only there; if that isn't the address it was entered for, enter the key again in its owner's own setting");
+    }
+    for (const variant of caseVariantSecretNames(paths.dataDir)) {
+      check(checks, "warn", lineId(`secrets.caseVariant.${printableKeySourceText(variant.name)}`), `The stored secret ${printableKeySourceText(variant.name)} differs from ${printableKeySourceText(variant.like)} (${describeSecretOwner(variant.owner)}'s name) only in case or in letters this filesystem folds; it isn't used`, "stored secret names are matched exactly, byte for byte, and a secret isn't stored or removed under a name this filesystem folds onto another. Fix: remove it, or enter the key again in its owner's own setting");
+    }
+    if (couldNot.length) {
+      check(checks, "fail", "secrets.ownership", "The stored secret ownership rule couldn't be checked; nothing here is known to be clean", `${couldNot.map((item) => printableKeySourceText(item)).join("; ")}. Fix: make them readable by the gateway (or remove what can't be read), then run the doctor again`);
+    } else if (usedIds.size === 0) {
+      check(checks, "pass", "secrets.ownership", "Every stored secret in use is used by its owner");
+    }
+  }
+
   for (const serverId of options.mcpStoredSecretRefusals ?? []) {
     check(
       checks,

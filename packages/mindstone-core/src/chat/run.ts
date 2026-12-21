@@ -249,6 +249,14 @@ export function buildIdentityFormationPrompt(input: {
   agentId: string;
   entries: TranscriptEntry[];
   config?: MindStoneConfig;
+  /**
+   * The name the agent was given on the Agents page (#534), read from its forming IDENTITY.md (core's
+   * formingIdentityName). With it, the prompt seeds that name and the agent's purpose in place of the onboarding
+   * naming seeds, states the name as fixed, and never invites a new one.
+   */
+  givenName?: string;
+  /** The agent's purpose (`agents.<id>.description`), seeded with `givenName`. */
+  purpose?: string;
 }): { enabled: boolean; promptText: string; mode?: string } | undefined {
   const onboarding = input.config?.onboarding;
   if (!onboarding) return undefined;
@@ -260,12 +268,17 @@ export function buildIdentityFormationPrompt(input: {
   const profile = seedValue(onboarding.profile?.label) ?? input.config?.agents?.[input.agentId]?.profileId ?? "MindStone agent";
   const projectContext = seedValue(onboarding.preferences?.projectContext);
   const mode = onboarding.identity?.mode ?? "defer";
-  const candidateName = seedValue(onboarding.identity?.candidateName);
-  const identityDirection = seedValue(onboarding.identity?.identityDirection);
-  const namingNotes = seedValue(onboarding.identity?.namingNotes);
+  const givenName = seedValue(input.givenName);
+  // A name given on the Agents page replaces the onboarding naming seeds, which were written for the first agent.
+  const candidateName = givenName ? undefined : seedValue(onboarding.identity?.candidateName);
+  const identityDirection = givenName ? undefined : seedValue(onboarding.identity?.identityDirection);
+  const namingNotes = givenName ? undefined : seedValue(onboarding.identity?.namingNotes);
+  const purpose = givenName ? seedValue(input.purpose) : undefined;
 
   const seedLines = [
     `- Agent id: ${input.agentId}`,
+    givenName ? `- Name (fixed, given by the owner): ${givenName}` : undefined,
+    purpose ? `- Purpose: ${purpose}` : undefined,
     `- Base profile: ${profile}`,
     `- Identity emergence mode: ${mode}`,
     projectContext ? `- User/project context: ${projectContext}` : undefined,
@@ -273,6 +286,13 @@ export function buildIdentityFormationPrompt(input: {
     identityDirection ? `- Identity direction seed: ${identityDirection}` : undefined,
     namingNotes ? `- Naming notes: ${namingNotes}` : undefined,
   ].filter((line): line is string => Boolean(line));
+  const namingLines = givenName
+    ? [`- Your name is ${givenName}. It is fixed: do not offer other names or ask the user to name you.`]
+    : [
+      "- Also ask about naming/voice naturally, but do not make naming the center of the response.",
+      "- If the onboarding seed already gives enough signal, you may offer 1–3 tentative candidate names, but do not treat any name as final until the user approves it.",
+      "- If there is a candidate name seed, treat it as a seed, not final, unless the user clearly approved it.",
+    ];
 
   return {
     enabled: true,
@@ -307,9 +327,7 @@ export function buildIdentityFormationPrompt(input: {
       "  6. Anything I should not do — boundaries, annoyances, privacy concerns, approval rules?",
       "  7. What would make me feel genuinely helpful to you day-to-day?",
       "",
-      "- Also ask about naming/voice naturally, but do not make naming the center of the response.",
-      "- If the onboarding seed already gives enough signal, you may offer 1–3 tentative candidate names, but do not treat any name as final until the user approves it.",
-      "- If there is a candidate name seed, treat it as a seed, not final, unless the user clearly approved it.",
+      ...namingLines,
       "- If the user asks your name or you are continuing after a provider-identity mistake, explicitly correct course: you should answer as the MindStone companion, not default to the underlying model identity.",
       "- Make clear that after the user answers, you'll put a working persona up for their approval (the persona proposal format is in your instructions).",
       "- Do not write or claim to have written IDENTITY.md, USER.md, memory, or config. Durable identity changes require explicit user approval in a later step.",
