@@ -182,7 +182,9 @@ nothing_sent "R3 a gateway credential as the app id"
 # An app id from a ref that holds no credential, only text that isn't a GUID: no earlier check refuses it, so this
 # reaches the GUID rule itself (#574): from a variable, from a file, and a GUID with text after it (#620 review).
 # Test answers that the app id isn't a GUID, and nothing goes out as client_id.
+# Recorded as connector teams' (the stored secret ownership rule): a file with no owner is refused before the GUID rule.
 (umask 077; printf '%s\n' "${REFS_APP_ID_NOT_GUID}" >"${DATA}/secrets/teams-app-id.secret")
+node -e 'const fs = require("fs"); const file = `${process.argv[1]}/admin/secret-owners.json`; let data = { owners: {} }; try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch {} data.owners = data.owners ?? {}; data.owners["teams-app-id.secret"] = { owner: "connector:teams", storedAt: new Date().toISOString() }; fs.mkdirSync(`${process.argv[1]}/admin`, { recursive: true }); fs.writeFileSync(file, JSON.stringify(data, null, 2));' "${DATA}"
 for ref in '{"appIdEnv":"REFS_APP_ID_NOT_GUID"}' '{"appIdFile":"secrets/teams-app-id.secret"}' '{"appIdEnv":"REFS_APP_ID_GUID_PLUS"}'; do
   set_teams "$(node -e 'const t = JSON.parse(process.argv[1]); delete t.appId; console.log(JSON.stringify({ ...t, ...JSON.parse(process.argv[2]) }))' "$(teams_json true "${appid_extra}")" "${ref}")"
   : >"${REQUESTS}"

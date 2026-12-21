@@ -54,7 +54,8 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 STUB="http://127.0.0.1:${STUB_PORT}"
 BODY="${TEMP_RUNTIME}/body.json"
 STUB_LOG="${TEMP_RUNTIME}/stub.log"
-# Two synthetic tokens, stored as two secrets.
+# Two synthetic tokens, stored as two secrets, both MCP server carry's (the stored secret ownership rule): the first by
+# its name, the second (and a third, below) recorded as carry's when stored.
 TOKEN_A="carry-smoke-first-0643"
 TOKEN_B="carry-smoke-second-0643"
 
@@ -153,7 +154,7 @@ if (bad.length) { console.error(bad.join("; ")); process.exit(1); }' "${AUDIT}" 
 
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "[setup] granting advanced settings"
 expect "$(post /admin/secrets/mcp-carry.token '{"value":"'"${TOKEN_A}"'"}')" 200 "[setup] storing the first token"
-expect "$(post /admin/secrets/mcp-carry2.token '{"value":"'"${TOKEN_B}"'"}')" 200 "[setup] storing the second token"
+expect "$(post /admin/secrets/carry-second.secret '{"value":"'"${TOKEN_B}"'","owner":"mcp:carry"}')" 200 "[setup] storing the second token"
 URL="${STUB}/mcp"
 
 # Saved with a secret: the stub gets its token.
@@ -177,17 +178,17 @@ stored "${URL}" mcp-carry.token "[address] a refused new address leaves the serv
 audited 2 mcp_server_changed mcp-carry.token - "[audit] a refused save is not audited as a save"
 
 # A new name replaces the saved one.
-expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry2.token"}')" 200 "[replace] saving with another secret"
-is server.secret mcp-carry2.token "[replace] the answer names the new secret"
-stored "${URL}" mcp-carry2.token "[replace] a new secret replaces the saved one"
-audited 3 mcp_server_changed mcp-carry2.token - "[audit] replacing the secret is audited with the new one"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"carry-second.secret"}')" 200 "[replace] saving with another secret"
+is server.secret carry-second.secret "[replace] the answer names the new secret"
+stored "${URL}" carry-second.secret "[replace] a new secret replaces the saved one"
+audited 3 mcp_server_changed carry-second.secret - "[audit] replacing the secret is audited with the new one"
 discover_sends "${HASH_B}" "[replace] discover sends the new token, not the old one"
 
 # null removes it.
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":null}')" 200 "[remove] saving with secret null"
 is server.secret undefined "[remove] the answer names no secret after secret null"
 stored "${URL}" undefined "[remove] secret null removes the saved secret"
-audited 4 mcp_server_changed - mcp-carry2.token "[audit] removing the secret is audited with the name removed"
+audited 4 mcp_server_changed - carry-second.secret "[audit] removing the secret is audited with the name removed"
 discover_sends none "[remove] after secret null, discover sends no Authorization"
 
 # With none saved, a save without "secret" keeps none.
@@ -200,13 +201,13 @@ OTHER="${STUB}/other"
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry.token"}')" 200 "[setup] saving the first secret again"
 audited 6 mcp_server_changed mcp-carry.token - "[audit] saving the first secret again is audited"
 # (b) A new address with a name, while one is saved: the name is saved.
-expect "$(post /admin/mcp/servers/carry '{"url":"'"${OTHER}"'","secret":"mcp-carry2.token"}')" 200 "[address-name] a new address with a secret name, while one is saved"
-stored "${OTHER}" mcp-carry2.token "[address-name] a new address with a secret name saves that secret"
-audited 7 mcp_server_changed mcp-carry2.token - "[audit] a new address with a secret name is audited with it"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${OTHER}"'","secret":"carry-second.secret"}')" 200 "[address-name] a new address with a secret name, while one is saved"
+stored "${OTHER}" carry-second.secret "[address-name] a new address with a secret name saves that secret"
+audited 7 mcp_server_changed carry-second.secret - "[audit] a new address with a secret name is audited with it"
 # (a) A new address with null, while one is saved: the secret is removed.
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":null}')" 200 "[address-null] a new address with secret null, while one is saved"
 stored "${URL}" undefined "[address-null] a new address with secret null removes the saved secret"
-audited 8 mcp_server_changed - mcp-carry2.token "[address-null] a new address with secret null is audited with the name removed"
+audited 8 mcp_server_changed - carry-second.secret "[address-null] a new address with secret null is audited with the name removed"
 # (c) A new address without "secret", while none is saved: nothing to keep, so it is saved without one.
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${OTHER}"'"}')" 200 "[address-none] a new address without secret, while none is saved"
 stored "${OTHER}" undefined "[address-none] a new address without secret, while none is saved, has none"
@@ -224,17 +225,17 @@ audited 10 mcp_server_changed mcp-carry.token - "[audit] refused secrets are not
 discover_sends "${HASH_A}" "[refuse-type] after refused secrets, discover still sends the saved token"
 
 # A kept secret is checked again, with the refusal naming it would get: one deleted since it was saved...
-expect "$(post /admin/secrets/mcp-carry3.token '{"value":"carry-smoke-third-0643"}')" 200 "[setup] storing a third token"
-expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry3.token"}')" 200 "[setup] saving the third secret"
-audited 11 mcp_server_changed mcp-carry3.token - "[audit] saving the third secret is audited"
-expect "$(curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/secrets/mcp-carry3.token")" 200 "[setup] deleting the third secret"
-expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry3.token"}')" 400 "[setup] naming a deleted secret"
+expect "$(post /admin/secrets/carry-third.secret '{"value":"carry-smoke-third-0643","owner":"mcp:carry"}')" 200 "[setup] storing a third token"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"carry-third.secret"}')" 200 "[setup] saving the third secret"
+audited 11 mcp_server_changed carry-third.secret - "[audit] saving the third secret is audited"
+expect "$(curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/secrets/carry-third.secret")" 200 "[setup] deleting the third secret"
+expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"carry-third.secret"}')" 400 "[setup] naming a deleted secret"
 cp "${BODY}" "${TEMP_RUNTIME}/named.json"
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'"}')" 400 "[keep-check] keeping a secret deleted since it was saved"
 cmp -s "${BODY}" "${TEMP_RUNTIME}/named.json" || { echo "FAIL [keep-check] keeping a deleted secret is not refused as naming it is: $(head -c 300 "${BODY}") vs $(head -c 300 "${TEMP_RUNTIME}/named.json")" >&2; exit 1; }
-tail -1 "${AUDIT}" | grep -q '"action":"refused".*"reason":"no_secret".*"secret":"mcp-carry3.token"' || { echo "FAIL [keep-check] the refusal is not audited with its reason and secret: $(tail -1 "${AUDIT}" | head -c 300)" >&2; exit 1; }
-stored "${URL}" mcp-carry3.token "[keep-check] a refused keep leaves the server as it was"
-audited 11 mcp_server_changed mcp-carry3.token - "[audit] a refused keep is not audited as a save"
+tail -1 "${AUDIT}" | grep -q '"action":"refused".*"reason":"no_secret".*"secret":"carry-third.secret"' || { echo "FAIL [keep-check] the refusal is not audited with its reason and secret: $(tail -1 "${AUDIT}" | head -c 300)" >&2; exit 1; }
+stored "${URL}" carry-third.secret "[keep-check] a refused keep leaves the server as it was"
+audited 11 mcp_server_changed carry-third.secret - "[audit] a refused keep is not audited as a save"
 # ...and one that holds the gateway's admin token by now.
 expect "$(post /admin/mcp/servers/carry '{"url":"'"${URL}"'","secret":"mcp-carry.token"}')" 200 "[setup] saving the first secret once more"
 audited 12 mcp_server_changed mcp-carry.token - "[audit] saving the first secret once more is audited"

@@ -1,8 +1,11 @@
-import { webToolsSettings } from "../tools/web-config.js";
+import { webSearchSecretName, webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, secretOwnerRecordsPath, storedSecretOwner, storedSecretUseRefusal, storedSecretValueIndex } from "../security/secret-owners.js";
+import { readMcpRegistry } from "../mcp/registry.js";
+import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -48,6 +51,12 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
+
+/** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
+function lineList(lines: number[]): string {
+  return lines.length < 2 ? lines.join("") : `${lines.slice(0, -1).join(", ")} and ${lines[lines.length - 1]}`;
+}
 
 /**
  * Connectors that deliver every turn as a channel or thread turn, never as
@@ -232,6 +241,86 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const checks: MindStoneDoctorCheck[] = [];
 
   check(checks, existsSync(paths.runtimeDir) ? "pass" : "fail", "runtime.dir", "Runtime directory exists", paths.runtimeDir);
+  // env.local as the two loaders read it (#641): the launchd service and the bare `mindstone` command load every
+  // assignment; scripts/env.sh exports only `export` lines and names already exported. LINE NUMBERS ONLY: nothing
+  // read from the file (no name, no value) is ever put in a check. The path and error codes are ours. No env.local:
+  // no line.
+  {
+    const envLocal = envLocalExportStatus(paths.runtimeDir);
+    if (envLocal.state === "read") {
+      const unexported = envLocal.unexportedLines;
+      if (unexported.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal",
+          unexported.length === 1
+            ? `env.local line ${unexported[0]} looks like an assignment without export; add export at the start of that line`
+            : `lines ${lineList(unexported)} of env.local look like assignments without export; add export at the start of each`,
+          `${envLocal.path}: through scripts/env.sh (npm run mindstone, start-gateway.sh, the Docker entrypoint) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless MSA_ALLOW_HOST_PROVIDER_ENV=1 (docs/operations/ISOLATION.md)`,
+        );
+      } else if (envLocal.uncheckedFrom === undefined && envLocal.unclosedQuoteLine === undefined) {
+        check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
+      }
+      if (envLocal.uncheckedFrom !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unchecked",
+          envLocal.uncheckedReason === "declare"
+            ? `env.local line ${envLocal.uncheckedFrom} uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value. Lines before it may also need export, and lines after it are not checked.`
+            : `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand.`,
+          envLocal.path,
+        );
+      }
+      if (envLocal.unclosedQuoteLine !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unclosed",
+          `env.local line ${envLocal.unclosedQuoteLine} opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails`,
+          `Fix: close the quote in ${envLocal.path}`,
+        );
+      }
+      const multiline = envLocal.multilineLines;
+      if (multiline.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.multiline",
+          multiline.length === 1
+            ? `env.local line ${multiline[0]} starts a value that spans lines; the launchd service and the bare mindstone command read only its first line`
+            : `lines ${lineList(multiline)} of env.local start values that span lines; the launchd service and the bare mindstone command read only their first line`,
+          `Fix: put each value on one line in ${envLocal.path}`,
+        );
+      }
+      if (envLocal.crLines > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.crlf",
+          envLocal.crLines === 1
+            ? "1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh a value at the end of that line ends in a CR"
+            : `${envLocal.crLines} lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh a value at the end of such a line ends in a CR`,
+          `Fix: save it with Unix (LF) line endings: ${envLocal.path}`,
+        );
+      }
+      const spaces = envLocal.badSpaceLines;
+      if (spaces.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.spaces",
+          `${spaces.length === 1 ? `env.local line ${spaces[0]} has` : `lines ${lineList(spaces)} of env.local have`} a character bash doesn't treat as a space; every scripts/env.sh start fails`,
+          `Fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in ${envLocal.path}`,
+        );
+      }
+    } else if (envLocal.state === "unreadable") {
+      check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}. Fix: make it a regular file the gateway's user can read, or remove it`);
+    } else if (envLocal.state === "tooLarge") {
+      check(checks, "warn", "runtime.envLocal", `env.local is over ${ENV_LOCAL_MAX_BYTES / 1024 / 1024} MiB, so the doctor doesn't read it`, `${envLocal.path}: ${envLocal.bytes} bytes`);
+    }
+  }
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);
@@ -1058,6 +1147,114 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       );
     }
   }
+  // The stored secret ownership rule: a provider value that is a copy of a stored secret the provider doesn't own
+  // (named, never the value), an MCP server or the web search tool naming another owner's secret, and anything that
+  // couldn't be checked, said so: an unreadable store or file is never reported as clean.
+  {
+    const skip = gatewayCredentialFiles(config, configPath);
+    const found = findCrossOwnerSecretCopies(keySourceDirs, paths.dataDir, { skip });
+    const records = readSecretOwnerRecords(paths.dataDir);
+    const couldNot = [
+      ...found.readProblems,
+      ...(found.unchecked.length ? [`${found.unchecked.length} provider value${found.unchecked.length === 1 ? "" : "s"} not checked and not used (${[...new Set(found.unchecked.map((entry) => entry.error))].join("; ")})`] : []),
+      ...found.unreadableFiles.map((file) => `${file} can't be read`),
+      ...(records.error ? [`${records.error} (${secretOwnerRecordsPath(paths.dataDir)}), so every request carrying a stored value is refused until they can`] : []),
+    ];
+    // Each stored secret that can't be read, by name with its owner: only the settings that use it are held back.
+    {
+      const index = storedSecretValueIndex(paths.dataDir, skip);
+      const owners = records.error ? undefined : records.records;
+      for (const name of index.unreadable) {
+        const owner = owners ? storedSecretOwner(paths.dataDir, name, owners) : undefined;
+        check(
+          checks,
+          "fail",
+          `secrets.unreadable.${printableKeySourceText(name)}`,
+          `The stored secret ${shownInMessage(name, 64)} can't be read; ${owner ? `${describeSecretOwner(owner)}'s settings that use it aren't used` : "nothing that uses it is used"}`,
+          `${join(paths.dataDir, "secrets", name)}; its owner's settings are held back as a whole, since the gateway can't tell which of the owner's values is this secret's, and a copy of it in another owner's settings isn't recognized until it can be read; a value of it read before stays matched by the outbound guard until the gateway restarts. Fix: make the file readable by the gateway (or remove it), then run the doctor again`,
+        );
+      }
+      if (index.folderUnreadable) {
+        check(
+          checks,
+          "fail",
+          "secrets.folder",
+          `The stored secrets folder ${join(paths.dataDir, "secrets")} can't be listed`,
+          "only the stored values read before are matched by the outbound guard, until the gateway restarts; settings that read a stored secret from it fail to read it. Fix: make the folder readable by the gateway, then run the doctor again",
+        );
+      }
+    }
+    const usedIds = new Set<string>();
+    const lineId = (base: string) => {
+      let id = base;
+      for (let count = 2; usedIds.has(id); count += 1) id = `${base} (${count})`;
+      usedIds.add(id);
+      return id;
+    };
+    for (const entry of found.entries) {
+      const shownId = printableKeySourceText(entry.providerId);
+      const user = { kind: "provider" as const, id: entry.providerId };
+      const whose = entry.copy.owner ? `belongs to ${describeSecretOwner(entry.copy.owner)}` : "has no owner";
+      const mismatch = entry.copy.addressMismatch;
+      check(
+        checks,
+        "fail",
+        lineId(`provider.secretOwner.${shownId}`),
+        mismatch
+          ? `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${mismatch.boundTo ? `was entered for ${shownInMessage(mismatch.boundTo)}` : "isn't bound to an address yet"}; not sent to ${shownInMessage(mismatch.sentTo)}`
+          : `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds a copy of the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${whose}; not used`,
+        `${entry.file} in ${printableKeySourceText(entry.dir)}; ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`,
+      );
+    }
+    let mcpServers: Array<{ id: string; url: string; secret?: string }> = [];
+    try {
+      mcpServers = readMcpRegistry(paths).servers;
+    } catch {
+      couldNot.push("the MCP server list can't be read");
+    }
+    for (const server of mcpServers) {
+      if (typeof server.secret !== "string" || !server.secret) continue;
+      const user = { kind: "mcp" as const, id: server.id };
+      const refusal = storedSecretUseRefusal(paths.dataDir, server.secret, user) ?? storedSecretAddressRefusal(paths.dataDir, server.secret, user, server.url, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.${printableKeySourceText(server.id)}`), `MCP server ${shownInMessage(server.id, 64)}: its token, the stored secret ${shownInMessage(server.secret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    const webSecret = webSearchSecretName((config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+    if (webSecret) {
+      const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? storedSecretAddressRefusal(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key, the stored secret ${shownInMessage(webSecret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    // Each connector's credential files: a stored secret is read only by the connector that owns it, and Synapse's
+    // (the one connector address not pinned) only at the address it was entered for.
+    for (const [connectorId, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+      if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+      const settings = section as Record<string, unknown>;
+      const baseUrl = connectorId === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+      for (const [setting, value] of Object.entries(settings)) {
+        if (!/File$/.test(setting) || typeof value !== "string" || !value.trim()) continue;
+        const refusal = connectorSecretRefusal(paths.dataDir, connectorId, setting, resolveConnectorSecretPath(value, paths), baseUrl ? { address: baseUrl } : {});
+        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.${printableKeySourceText(connectorId)}.${printableKeySourceText(setting)}`), `Connector ${shownInMessage(connectorId, 64)}: its ${shownInMessage(setting, 64)} isn't read`, printableKeySourceText(refusal));
+      }
+    }
+    // Secrets the upgrade step gave to the connector whose settings named them, when they had no owner: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (!record.adopted || record.owner?.kind !== "connector") continue;
+      check(checks, "warn", `secrets.adoptedAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)}, which had no owner, was given to connector ${shownInMessage(record.owner.id, 64)} when the stored secret ownership rule arrived, because its settings named it`, "only that connector reads it; if it isn't that connector's token, store the right one in the connector's own setting");
+    }
+    // Secrets the upgrade step bound to the address they were sent to when the rule arrived: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (record.boundBy !== "upgrade" || !record.address) continue;
+      check(checks, "warn", `secrets.boundAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)} was bound to ${shownInMessage(record.address)} when the stored secret ownership rule arrived`, "it is sent only there; if that isn't the address it was entered for, enter the key again in its owner's own setting");
+    }
+    for (const variant of caseVariantSecretNames(paths.dataDir)) {
+      check(checks, "warn", lineId(`secrets.caseVariant.${printableKeySourceText(variant.name)}`), `The stored secret ${printableKeySourceText(variant.name)} differs from ${printableKeySourceText(variant.like)} (${describeSecretOwner(variant.owner)}'s name) only in case or in letters this filesystem folds; it isn't used`, "stored secret names are matched exactly, byte for byte, and a secret isn't stored or removed under a name this filesystem folds onto another. Fix: remove it, or enter the key again in its owner's own setting");
+    }
+    if (couldNot.length) {
+      check(checks, "fail", "secrets.ownership", "The stored secret ownership rule couldn't be checked; nothing here is known to be clean", `${couldNot.map((item) => printableKeySourceText(item)).join("; ")}. Fix: make them readable by the gateway (or remove what can't be read), then run the doctor again`);
+    } else if (usedIds.size === 0) {
+      check(checks, "pass", "secrets.ownership", "Every stored secret in use is used by its owner");
+    }
+  }
+
   for (const serverId of options.mcpStoredSecretRefusals ?? []) {
     check(
       checks,

@@ -224,7 +224,9 @@ const admin = { ...service, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-min
 const problems = [];
 const fail = (message) => { problems.push(message); console.error(`FAIL ${message}`); };
 const own = (id) => (id === "ollama-cloud" ? "OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY" : `MINDSTONE_LOCAL_${id.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`);
-const fix = (id) => `rename the variable to ${own(id)}`;
+// The fix is core's own text (providerKeyFix, the one shared string), so the smoke keeps no copy of its own.
+const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const fix = (id) => core.providerKeyFix(id);
 const unescape = (text) => text.replace(/\\"/g, '"');
 
 const modelsAnswer = await (await fetch(`${base}/admin/models`, { headers: admin })).json();
@@ -269,6 +271,9 @@ ADMIN_AUTH=(-H "Authorization: Bearer ${SMOKE_GW_TOKEN}" -H "x-mindstone-admin-t
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 STUB="http://127.0.0.1:${STUB_PORT}"
 curl -s "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
+# Core's fix texts, as they appear inside a JSON answer (providerKeyFix: the one shared string).
+FIX_LOCAL_OPENAI="$(node --input-type=module -e 'const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`); process.stdout.write(JSON.stringify(core.providerKeyFix("local-openai")).slice(1, -1));')"
+FIX_OLLAMA_CLOUD="$(node --input-type=module -e 'const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`); process.stdout.write(JSON.stringify(core.providerKeyFix("ollama-cloud")).slice(1, -1));')"
 REFUSED_ENVS=(ANTHROPIC_API_KEY OPENAI_API_KEY EMBEDDER_API_KEY FOO_API_KEY '${ANTHROPIC_API_KEY}' "!printf lpk-sentinel-command-7731; touch ${CMD_MARKER}" MINDSTONE_LOCAL_LMSTUDIO_API_KEY)
 models_before="$(shasum -a 256 "${PI_CODING_AGENT_DIR}/models.json")"
 index=0
@@ -279,7 +284,7 @@ for name in "${REFUSED_ENVS[@]}"; do
     answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "${body}")"
     echo "registration env ${index}${models:+ (models)}: $(tr -d '\n' <<<"${answer}" | cut -c1-140)"
     [[ "${answer}" == *"(400)" ]] || fail "registration: env ${index} (${name}) was not refused with 400: ${answer}"
-    [[ "${answer}" == *"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"* && "${answer}" == *"rename the variable"* ]] || fail "registration: env ${index}'s refusal doesn't give the rule and the fix: ${answer}"
+    [[ "${answer}" == *"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY"* && "${answer}" == *"${FIX_LOCAL_OPENAI}"* ]] || fail "registration: env ${index}'s refusal doesn't give the rule and the fix: ${answer}"
     [[ "${answer}" != *"lpk-sentinel"* ]] || fail "registration: env ${index}'s answer echoes a value"
   done
   ! grep -q "/reg-${index}/" "${STUB_LOG}" || fail "registration: env ${index} (${name}) reached the address given"
@@ -293,7 +298,7 @@ for name in "${CLOUD_REFUSED_ENVS[@]}"; do
     answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/ollama-cloud" -d "${body}")"
     echo "registration ollama-cloud env ${name:0:24}${models:+ (models)}: $(tr -d '\n' <<<"${answer}" | cut -c1-140)"
     [[ "${answer}" == *"(400)" ]] || fail "registration: ollama-cloud env ${name} was not refused with 400: ${answer}"
-    [[ "${answer}" == *"OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY"* && "${answer}" == *"rename the variable"* ]] || fail "registration: ollama-cloud env ${name}'s refusal doesn't give the rule and the fix: ${answer}"
+    [[ "${answer}" == *"OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY"* && "${answer}" == *"${FIX_OLLAMA_CLOUD}"* ]] || fail "registration: ollama-cloud env ${name}'s refusal doesn't give the rule and the fix: ${answer}"
     [[ "${answer}" != *"lpk-sentinel"* ]] || fail "registration: ollama-cloud env ${name}'s answer echoes a value"
   done
 done
@@ -311,9 +316,10 @@ done
 
 # 2. Registration with an allowed source: a stored secret, then the provider's own variable. The listing
 #    gets exactly that value.
-answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/lpk.key" -d "{\"value\":\"${SMOKE_SECRET_VALUE}\"}")"
+# Stored under lmstudio's own name: a stored secret is used only by what stored it (the stored secret ownership rule).
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/lmstudio.key" -d "{\"value\":\"${SMOKE_SECRET_VALUE}\"}")"
 [[ "${answer}" == *"(200)" ]] || fail "storing the secret: ${answer}"
-answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/lmstudio" -d "{\"secret\":\"lpk.key\",\"baseUrl\":\"${STUB}/good-secret/v1\"}")"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/lmstudio" -d "{\"secret\":\"lmstudio.key\",\"baseUrl\":\"${STUB}/good-secret/v1\"}")"
 echo "registration with a stored secret: $(tr -d '\n' <<<"${answer}" | cut -c1-140)"
 [[ "${answer}" == *"(200)" ]] || fail "registration: a stored secret was refused: ${answer}"
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"env\":\"MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY\",\"baseUrl\":\"${STUB}/good-env/v1\"}")"

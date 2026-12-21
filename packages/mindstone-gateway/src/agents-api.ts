@@ -42,7 +42,7 @@ import { canonicalAgentId, delegateAgentsForTurn } from "./delegate.js";
 /** Pi's models and providers as the admin routes show them (the gateway's adminModelListing). */
 export type AdminModelListing = {
   models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image">; allowed: boolean }>;
-  providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }>;
+  providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number; refused?: string }>;
   error?: string;
 };
 
