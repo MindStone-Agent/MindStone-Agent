@@ -13,7 +13,11 @@
 #       without confirmModelChange, and changing it is free for an Admin and audited with both ids
 #   W6  who can use it: "Everyone" needs the permission (list unset and set); "Admins only" fills the list and leaves the
 #       others as they were; the same access is no change; the default agent's access is fixed
-#   W7  etags: strong If-Match required; a stale one refused; a rename changes the agent's etag, not the config's
+#   W7  etags: strong If-Match required; a stale one refused; a rename changes the agent's etag, not the config's; the
+#       etag is compared under the lock (two changes in process); the lock: five changes in process, built with the
+#       gateway's own lock binding (admin-write-lock.ts) and held inside the read-check-write section until all five
+#       reach it, and a check of index.ts's text: the write route hands the routes the deps that binding builds, and
+#       index.ts has no admin write lock of its own (a text check, not a proof about what runs)
 #   W8  rename: the title line only; a pending file stays pending under its new name; /admin/status shows it; a file set
 #       on the host (outside agents/, through a link, a link anywhere below agents/, a file that isn't an agent's
 #       IDENTITY.md, or none) is refused
@@ -928,8 +932,71 @@ const etag = (await buildAgentViews(context, deps)).views.find((v) => v.id === "
 const answers = [{}, {}];
 await Promise.all(answers.map((res, n) => handleAdminAgentsWrite({ method: "PATCH", headers: { "if-match": etag }, body: { purpose: `Change ${n}` } }, res, new URL("http://x/admin/agents/rb"), context, deps)));
 process.exit(answers.map((res) => res.status).join(" ") === "200 412" ? 0 : 1);' || fail W7 "two changes with one etag, both read before the lock, were not answered 200 then 412"
-# Five changes sent at once with the same etag: the etag is compared under the lock with the config as it is then, so
-# exactly one goes through and the others see it changed (412). This one sees a mistake only when the requests overlap.
+# The lock, in process: five changes with one etag, on deps built by admin-write-lock.ts (the binding the gateway's
+# routes get their lock from), with only the model listing replaced. The listing is awaited between the config read and
+# the write, so it holds each change there until five are held or 300 ms pass with no new one. Under the lock only one
+# change is ever inside, so it waits 300 ms and goes on, and the others follow one at a time; without it, all five are
+# held together and released at once. Either way the run ends, and the answers and the most held at once tell which.
+node --input-type=module -e '
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildAgentViews } from "./packages/mindstone-gateway/dist/agents-api.js";
+import { handleAdminAgentsWrite } from "./packages/mindstone-gateway/dist/agents-write.js";
+import { adminAgentsWriteDepsWithLock } from "./packages/mindstone-gateway/dist/admin-write-lock.js";
+const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "w7-lock");
+mkdirSync(join(root, "agents", "rb"), { recursive: true });
+writeFileSync(join(root, "agents", "rb", "IDENTITY.md"), "# Rb\n\nKept.\n");
+const configPath = join(root, "config.json");
+const config = { agents: { default: { id: "default" }, rb: { id: "rb", identityPath: "agents/rb/IDENTITY.md" } } };
+writeFileSync(configPath, JSON.stringify(config));
+const listing = { providers: [], models: [] };
+let waiting = [];
+let timer;
+let mostHeld = 0;
+const release = () => { clearTimeout(timer); const go = waiting; waiting = []; for (const resume of go) resume(); };
+const barrier = () => new Promise((resolve) => {
+  waiting.push(() => resolve(listing));
+  mostHeld = Math.max(mostHeld, waiting.length);
+  clearTimeout(timer);
+  if (waiting.length >= 5) release(); else timer = setTimeout(release, 300);
+});
+const deps = adminAgentsWriteDepsWithLock({
+  sendJson: (res, status) => { res.status = status; }, modelListing: barrier, running: () => false, configUnreadableText: "x",
+  readBody: async (req) => req.body,
+  readConfig: () => ({ config: JSON.parse(readFileSync(configPath, "utf8")) }),
+  writeConfig: (next) => writeFileSync(configPath, JSON.stringify(next)),
+  advancedSettings: () => false, audit: () => {}, personaProblem: () => () => undefined, formationMarkerPath: (id) => join(root, id + ".json"),
+});
+const context = { config, configError: false, configPath, paths: { dataDir: root, piAgentDir: join(root, "pi") } };
+const etag = (await buildAgentViews(context, { modelListing: async () => listing, running: () => false })).views.find((v) => v.id === "rb").etag;
+const answers = [{}, {}, {}, {}, {}];
+await Promise.all(answers.map((res, n) => handleAdminAgentsWrite({ method: "PATCH", headers: { "if-match": etag }, body: { purpose: `Racer ${n}` } }, res, new URL("http://x/admin/agents/rb"), context, deps)));
+const statuses = answers.map((res) => res.status).sort().join(" ");
+if (statuses !== "200 412 412 412 412" || mostHeld !== 1) {
+  console.error(`answered ${statuses}; at most ${mostHeld} held at once inside the write`);
+  process.exit(1);
+}' || fail W7 "five changes with one etag, held inside the write until all five arrive, were not run one at a time (one 200, four 412, one held at once)"
+# A check of index.ts's text (not of what runs): it imports the binding and the lock from admin-write-lock.ts and keeps
+# no lock of its own, builds the write routes' deps by returning the binding, names the handler and the deps builder
+# only at their import or definition and the one write route, and names writeLock nowhere else (the one other
+# writeLock in index.ts is the Ollama capability check's, which takes the same lock).
+node -e '
+const src = require("fs").readFileSync("packages/mindstone-gateway/src/index.ts", "utf8");
+const problems = [];
+if (!/^import \{[^}]*\badminAgentsWriteDepsWithLock\b[^}]*\} from "\.\/admin-write-lock\.js";$/m.test(src)) problems.push("index.ts does not import adminAgentsWriteDepsWithLock from admin-write-lock.js");
+const body = /\nfunction adminAgentsWriteDeps\(req: IncomingMessage, context: AdminAgentsContext\): AdminAgentsWriteDeps \{\n([\s\S]*?)\n\}\n/.exec(src);
+if (!body) problems.push("index.ts has no adminAgentsWriteDeps function");
+else if (!/^  const userId = forwardedUser\(req\)\.userId;\n  return adminAgentsWriteDepsWithLock\(\{\n[\s\S]*\n  \}\);$/.test(body[1])) problems.push("adminAgentsWriteDeps does not return adminAgentsWriteDepsWithLock({ ... }) as built");
+const count = (re) => (src.match(re) || []).length;
+if (count(/\bhandleAdminAgentsWrite\b/g) !== 2) problems.push("handleAdminAgentsWrite is named other than at its import and the one write route");
+if (count(/\badminAgentsWriteDeps\b/g) !== 2) problems.push("adminAgentsWriteDeps is named other than at its definition and the one write route");
+if (!/^    write: \(req, res, url, context\) => handleAdminAgentsWrite\(req, res, url, context, adminAgentsWriteDeps\(req, context\)\),$/m.test(src)) problems.push("the write route is not handleAdminAgentsWrite(..., adminAgentsWriteDeps(req, context))");
+if (!/^import \{[^}]*\bwithAdminWriteLock\b[^}]*\} from "\.\/admin-write-lock\.js";$/m.test(src) || /adminWriteChain|function withAdminWriteLock/.test(src)) problems.push("index.ts has an admin write lock of its own, not the one in admin-write-lock.ts");
+const locks = src.split("writeLock").length - 1;
+if (locks !== 1 || !src.includes("      writeLock: withAdminWriteLock,\n      log: (line) => console.log(line),")) problems.push(`index.ts names writeLock ${locks} times, not only in the Ollama capability check`);
+if (problems.length) { console.error(problems.join("\n")); process.exit(1); }' || fail W7 "index.ts's text does not hand the write routes the deps admin-write-lock.ts builds, or keeps a lock of its own"
+# Five changes sent at once over HTTP with the same etag: one goes through and the others are refused (412). An extra
+# end-to-end check; the requests may or may not overlap, so it is not what shows the lock holds (the two checks above do).
 TAG="$(etag research_bot)"
 race_pids=()
 for n in 1 2 3 4 5; do (BODY="${TEMP_RUNTIME}/race-${n}.json" IFM="${TAG}" node "${TEMP_RUNTIME}/call.mjs" PATCH /admin/agents/research_bot "{\"purpose\":\"Racer ${n}\"}" >"${TEMP_RUNTIME}/race-${n}.status") & race_pids+=($!); done
