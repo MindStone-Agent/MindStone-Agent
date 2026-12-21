@@ -339,7 +339,8 @@ run_checks "${TEMP_RUNTIME}/units.mjs"
 pass
 
 # ===================== R8 (in process): the approve runs under the admin write lock =====================
-# The built gateway's own approve (approveAdminCard) and the Agents page's PATCH handler, with the gateway's own lock.
+# The built gateway's own approve (approveAdminCard) and the Agents page's PATCH handler, with the gateway's own lock
+# (admin-write-lock.ts, the one index.ts imports).
 cat >"${TEMP_RUNTIME}/lock.mjs" <<'JS'
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -352,6 +353,7 @@ const core = await import(`${root}/packages/mindstone-core/dist/index.js`);
 const gateway = await import(`${root}/packages/mindstone-gateway/dist/index.js`);
 const { buildAgentViews } = await import(`${root}/packages/mindstone-gateway/dist/agents-api.js`);
 const { handleAdminAgentsWrite } = await import(`${root}/packages/mindstone-gateway/dist/agents-write.js`);
+const { withAdminWriteLock } = await import(`${root}/packages/mindstone-gateway/dist/admin-write-lock.js`);
 const configPath = join(work, "config.json");
 const identity = join(work, "agents", "rb", "IDENTITY.md");
 const paths = { ...core.runtimePathsFromEnv(), dataDir: work, memoryDir: join(work, "memory") };
@@ -372,7 +374,7 @@ const deps = {
   running: () => false,
   configUnreadableText: "x",
   readBody: async (req) => req.body,
-  writeLock: gateway.withAdminWriteLock,
+  writeLock: withAdminWriteLock,
   readConfig: () => ({ config: JSON.parse(readFileSync(configPath, "utf8")) }),
   writeConfig: (next) => writeFileSync(configPath, JSON.stringify(next)),
   advancedSettings: () => false,

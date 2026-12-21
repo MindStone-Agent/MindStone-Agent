@@ -109,6 +109,7 @@ import {
 } from "./user-agents.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
+import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
 import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
@@ -5473,15 +5474,15 @@ function adminAgentsDeps(): AdminAgentsDeps {
   };
 }
 
+// The admin write lock is bound in admin-write-lock.ts, never here, so the write smoke holds the lock these routes run under.
 function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext): AdminAgentsWriteDeps {
   const userId = forwardedUser(req).userId;
-  return {
+  return adminAgentsWriteDepsWithLock({
     sendJson,
     modelListing: (config, agentDir) => adminModelListing(config, agentDir),
     running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
     configUnreadableText: CONFIG_UNREADABLE,
     readBody: readAdminBody,
-    writeLock: withAdminWriteLock,
     readConfig: () => {
       const loaded = readGatewayConfigFile(context.configPath);
       return { config: loaded.config, ...(loaded.error ? { error: loaded.error } : {}) };
@@ -5495,7 +5496,7 @@ function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext)
     audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),
     personaProblem: agentPersonaProblem,
     formationMarkerPath: identityFormationMarker,
-  };
+  });
 }
 
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
@@ -8934,17 +8935,6 @@ function approvedRename(action: ProposedAction, config: MindStoneConfig | undefi
     if (!refusal) throw error;
     throw new ApprovalActionError(refusal.error, refusal.code as ApprovalActionError["code"], refusal.status);
   }
-}
-
-/**
- * Admin writes run one at a time, so each reads the config and permission it writes against. Exported for the
- * in-process lock check of an approved name change against a page rename (scripts/smoke-agent-rename.sh, #543).
- */
-let adminWriteChain: Promise<void> = Promise.resolve();
-export function withAdminWriteLock<T>(work: () => T | Promise<T>): Promise<T> {
-  const run = adminWriteChain.then(work);
-  adminWriteChain = run.then(() => undefined, () => undefined);
-  return run;
 }
 
 function realConfigPath(configPath: string): string {
