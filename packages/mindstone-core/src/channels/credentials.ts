@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { connectorSecretRefusal } from "../security/secret-owners.js";
 
 /**
  * Connector credential handling (issue #16): config carries REFS, never raw
@@ -36,9 +37,14 @@ export function resolveConnectorSecretPath(file: string, paths: MindStoneRuntime
   return isAbsolute(trimmed) ? trimmed : resolve(paths.dataDir, trimmed);
 }
 
+/**
+ * A connector's credential: from its env var, else its file. A file that is a stored secret is read only when it
+ * belongs to this connector (the stored secret ownership rule, connectorSecretRefusal): `connectorId` and `fileSetting`
+ * (the setting that names the file, `tokenFile` by default) say whose read it is.
+ */
 export function resolveConnectorCredential(
   ref: ConnectorCredentialRef | undefined,
-  options: { env?: NodeJS.ProcessEnv; paths?: MindStoneRuntimePaths } = {},
+  options: { connectorId: string; fileSetting?: string; env?: NodeJS.ProcessEnv; paths?: MindStoneRuntimePaths },
 ): ResolvedConnectorCredential {
   if (!ref?.tokenEnv && !ref?.tokenFile) return { present: false, error: "no credential ref configured (tokenEnv or tokenFile)" };
   const env = options.env ?? process.env;
@@ -53,6 +59,8 @@ export function resolveConnectorCredential(
     const paths = options.paths ?? runtimePathsFromEnv(env);
     const path = resolveConnectorSecretPath(ref.tokenFile, paths);
     if (!existsSync(path)) return { present: false, error: `secret file not found: ${path}` };
+    const refusal = connectorSecretRefusal(paths.dataDir, options.connectorId, options.fileSetting ?? "tokenFile", path);
+    if (refusal) return { present: false, error: refusal };
     const value = readFileSync(path, "utf-8").trim();
     if (!value) return { present: false, error: `secret file is empty: ${path}` };
     const mode = statSync(path).mode & 0o777;

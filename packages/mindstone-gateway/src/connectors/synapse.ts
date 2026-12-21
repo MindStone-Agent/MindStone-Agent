@@ -13,6 +13,7 @@ import {
   CONNECTOR_NO_ANSWER_REPLY,
   readConnectorRuntimeStatus,
   registerConnector,
+  connectorSecretRefusal,
   resolveConnectorSecretPath,
   runtimePathsFromEnv,
   writeConnectorRuntimeStatus,
@@ -370,9 +371,14 @@ export type SynapseTokenResult = { ok: true; token: string; path: string } | { o
  * the contents. On Windows, POSIX mode bits don't describe access, so the
  * mode check is skipped there.
  */
-export function readSynapseToken(tokenFile: string, platform: NodeJS.Platform = process.platform): SynapseTokenResult {
-  const path = resolveConnectorSecretPath(tokenFile, runtimePathsFromEnv());
+export function readSynapseToken(tokenFile: string, platform: NodeJS.Platform = process.platform, baseUrl?: string): SynapseTokenResult {
+  const paths = runtimePathsFromEnv();
+  const path = resolveConnectorSecretPath(tokenFile, paths);
   if (!existsSync(path)) return { ok: false, error: `token file not found: ${path}` };
+  // A token file that is a stored secret is read only if Synapse owns it and, with the baseUrl, only if it is bound
+  // to that address (the stored secret ownership rule; Synapse's address is the one connector address not pinned).
+  const refusal = connectorSecretRefusal(paths.dataDir, "synapse", "tokenFile", path, baseUrl === undefined ? {} : { address: baseUrl });
+  if (refusal) return { ok: false, error: refusal };
   let stat;
   try {
     stat = statSync(path);
@@ -1514,7 +1520,7 @@ function startPoller(params: {
   const runOnce = async () => {
     if (authProblem) {
       // Pick up a fixed or rotated token without a restart.
-      const reread = readSynapseToken(config.tokenFile);
+      const reread = readSynapseToken(config.tokenFile, process.platform, config.baseUrl);
       if (!reread.ok) {
         onAuthFailure(reread.error);
         return;
@@ -1697,7 +1703,7 @@ async function postSynapseReply(ctx: ConnectorContext, message: ConnectorOutboun
     log(`a reply to ${message.inReplyToMessageId} was not posted: it already got the no-answer reply when the connector stopped`);
     return [];
   }
-  const token = readSynapseToken(config.tokenFile);
+  const token = readSynapseToken(config.tokenFile, process.platform, config.baseUrl);
   if (!token.ok) throw new Error(token.error);
   rememberToken(token.token);
 
@@ -1784,7 +1790,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
     }
     const config = parsed.config;
     for (const warning of parsed.warnings) log(warning);
-    const token = readSynapseToken(config.tokenFile);
+    const token = readSynapseToken(config.tokenFile, process.platform, config.baseUrl);
     if (!token.ok) {
       log(`not started: ${token.error}`);
       throw new Error(token.error);
@@ -1839,7 +1845,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
   async probe(ctx) {
     const parsed = parseSynapseConfig(ctx.channelConfig);
     if (!parsed.ok) return { ok: false, detail: parsed.errors.join("; ") };
-    const token = readSynapseToken(parsed.config.tokenFile);
+    const token = readSynapseToken(parsed.config.tokenFile, process.platform, parsed.config.baseUrl);
     if (!token.ok) return { ok: false, detail: token.error };
     rememberToken(token.token);
     try {

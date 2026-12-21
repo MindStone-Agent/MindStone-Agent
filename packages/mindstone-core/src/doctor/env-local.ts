@@ -287,3 +287,27 @@ export function envLocalExportStatus(runtimeDir: string): EnvLocalExportStatus {
     closeSync(fd);
   }
 }
+
+/**
+ * What scripts/env.sh needs before it sources `<runtimeDir>/env.local` (#686), from the same reading the doctor
+ * uses: one line of fixed words and at most one line number, never text from the file.
+ * - `spaces N`: line N has a character bash doesn't treat as a space; bash always stops there.
+ * - `unclosed N`: line N opens a quote that is never closed; bash always stops there.
+ * - `unchecked N`: the doctor doesn't read the shell syntax from line N on. That may be valid bash (a here-document,
+ *   `$(...)`, `set -a`), so scripts/env.sh still sources the file and uses N only in its message if bash stops.
+ * - `ok`, `absent`, `unreadable`, `tooLarge`: nothing to point at.
+ * The first line bash stops on wins when there are both.
+ */
+export function envLocalShellVerdict(runtimeDir: string): string {
+  const status = envLocalExportStatus(runtimeDir);
+  if (status.state !== "read") return status.state;
+  const stops: Array<[string, number]> = [];
+  if (status.badSpaceLines.length > 0) stops.push(["spaces", Math.min(...status.badSpaceLines)]);
+  if (status.unclosedQuoteLine !== undefined) stops.push(["unclosed", status.unclosedQuoteLine]);
+  if (stops.length > 0) {
+    const [kind, line] = stops.sort((a, b) => a[1] - b[1])[0]!;
+    return `${kind} ${line}`;
+  }
+  if (status.uncheckedFrom !== undefined) return `unchecked ${status.uncheckedFrom}`;
+  return "ok";
+}

@@ -190,7 +190,7 @@ mutate "${GATEWAY_INDEX}" '{ replaceSignIn: providerId === "anthropic" }' '{ rep
 run_mutant M12 "replace\.ok"
 
 # The route reads the secret through readProviderSecret (#503): M13 skips it, and every check in it, for anthropic.
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths);' '      const read = providerId === "anthropic" ? { value: readFileSync(resolvePath(`${paths.dataDir}/secrets`, secret), "utf-8").trim(), path: "" } : readProviderSecret(secret, loaded.config, configPath, paths);'
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });' '      const read = providerId === "anthropic" ? { value: readFileSync(resolvePath(`${paths.dataDir}/secrets`, secret), "utf-8").trim(), path: "" } : readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });'
 run_mutant M13 "replace\.refused\.gatewayCredentialInside"
 
 # M14: readProviderSecret's shared check back to a whole-value compare (holdsGatewayCredential, imported for it).
