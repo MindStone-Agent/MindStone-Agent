@@ -1,8 +1,8 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type { MindStoneAgentConfig, LoadedMindStoneConfig } from "../config/index.js";
-import { resolvePathRelativeToConfig } from "../config/load.js";
 import type { MindStoneIdentity } from "./types.js";
+import { agentFileRefusalText, resolveAgentFile } from "./agent-file.js";
 
 export type LoadedMindStoneIdentity = {
   agentId: string;
@@ -27,26 +27,34 @@ export function loadMindStoneIdentity(
   agentConfig: MindStoneAgentConfig,
   configPath: string,
 ): LoadedMindStoneIdentity {
-  const identityPath = agentConfig.identityPath
-    ? resolvePathRelativeToConfig(agentConfig.identityPath, configPath)
-    : undefined;
-  const userPath = agentConfig.userPath ? resolvePathRelativeToConfig(agentConfig.userPath, configPath) : undefined;
-  const identityExists = identityPath ? existsSync(identityPath) : false;
-  const userExists = userPath ? existsSync(userPath) : false;
+  // Both files through the one resolver (#674, agent-file.ts): a file whose folder in agents/ is another's (stored
+  // under another spelling, or reached from outside agents/ through a link) is neither read nor counted as there.
+  const identityFile = resolveAgentFile({ configPath, agentId, agent: agentConfig, kind: "identity" });
+  const userFile = resolveAgentFile({ configPath, agentId, agent: agentConfig, kind: "user" });
+  const identityPath = identityFile.ok || identityFile.reason !== "unset" ? identityFile.path : undefined;
+  const userPath = userFile.ok || userFile.reason !== "unset" ? userFile.path : undefined;
+  const refusals = [
+    !identityFile.ok && identityFile.reason !== "unset" ? agentFileRefusalText(agentId, "identity", identityFile.source) : undefined,
+    !userFile.ok && userFile.reason !== "unset" ? agentFileRefusalText(agentId, "user", userFile.source) : undefined,
+  ].filter((text): text is string => Boolean(text));
+  const refused = refusals.length ? { error: refusals.join("; ") } : {};
+  const identityExists = identityFile.ok ? existsSync(identityFile.path) : false;
+  const userExists = userFile.ok ? existsSync(userFile.path) : false;
 
-  if (!identityPath || !identityExists) {
-    return { agentId, identityPath, userPath, identityExists, userExists };
+  if (!identityFile.ok || !identityExists) {
+    return { agentId, identityPath, userPath, identityExists, userExists, ...refused };
   }
 
   try {
-    const identityMarkdown = readFileSync(identityPath, "utf-8");
-    const userMarkdown = userPath && userExists ? readFileSync(userPath, "utf-8") : undefined;
+    const identityMarkdown = readFileSync(identityFile.path, "utf-8");
+    const userMarkdown = userFile.ok && userExists ? readFileSync(userFile.path, "utf-8") : undefined;
     return {
       agentId,
       identityPath,
       userPath,
       identityExists,
       userExists,
+      ...refused,
       identity: {
         agentId,
         name: extractMarkdownTitle(identityMarkdown) ?? agentConfig.id,

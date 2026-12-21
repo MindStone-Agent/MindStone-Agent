@@ -22,7 +22,9 @@ export type MindStoneAgentConfig = {
   /**
    * One line of display text (at most 160 characters) that a client can show
    * under the agent's name. Everyone who can see the agent in a client's menu
-   * can read it, so nothing private belongs here. It is never put in a prompt.
+   * can read it, so nothing private belongs here. Other agents read it in the
+   * delegate tool's list, and an agent made on the Agents page to form its
+   * identity is given it in its first formation prompt (#674).
    * Checked by readAgentDescription.
    */
   description?: string;
