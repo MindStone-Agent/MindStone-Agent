@@ -653,9 +653,9 @@ CARD="$(card_for main)"
 [[ "$(title main)" == "# Magpie" ]] || fail R10 "main's file is $(title main), not # Magpie"
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-r10.md" || fail R10 "the alias's name change wrote default's file"
 # The approve renames the agent the card was proposed for and never resolves the alias again, whatever the alias says
-# now: moved to other, unset, an id that isn't an agent, default with no entry, or default given an entry of its own.
+# now: unset, moved to other, an id that isn't an agent, default with no entry, or default given an entry of its own.
 n=0
-for setting in 'c.routing.defaultAgentId = "other";' 'delete c.routing.defaultAgentId;' 'c.routing.defaultAgentId = "ghost";' 'c.routing.defaultAgentId = "default";' 'c.agents.default = { id: "default", identityPath: "agents/default/IDENTITY.md" };'; do
+for setting in 'delete c.routing.defaultAgentId;' 'c.routing.defaultAgentId = "other";' 'c.routing.defaultAgentId = "ghost";' 'c.routing.defaultAgentId = "default";' 'c.agents.default = { id: "default", identityPath: "agents/default/IDENTITY.md" };'; do
   n=$((n + 1)); name="$(echo Raven Rook Curlew Dunlin Godwit | cut -d' ' -f${n})"
   edit "${ALIAS}"
   CONV="conv-r10a${n}" chat admin mindstone/default "$(block "{\"name\":\"${name}\"}")" || fail R10 "the alias turn failed (${setting})"
