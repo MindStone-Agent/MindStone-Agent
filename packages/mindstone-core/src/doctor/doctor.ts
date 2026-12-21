@@ -7,6 +7,7 @@ import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretName
 import { readMcpRegistry } from "../mcp/registry.js";
 import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
+import { readRemovedAgentsRecord, removedAgentsPath } from "../config/removed-agents.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
@@ -393,6 +394,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
   // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
   {
+    // The record of removed agents (#675): one that can't be read means removed agents answer as unknown ones. The
+    // path only, never what the file holds.
+    const removedRecord = readRemovedAgentsRecord(paths.dataDir);
+    if (!removedRecord.ok) check(checks, "warn", "agents.removedRecord", "The record of removed agents can't be read, so a chat that still names a removed agent is answered as for an unknown agent. Fix: remove the file or restore it from a backup", removedAgentsPath(paths.dataDir));
     // Agent ids that differ only in letter case (#674): on a disk that ignores case they share one folder.
     const twins = agentIdCaseTwins(config);
     if (twins.length > 0) check(checks, "warn", "config.agentIds.caseTwins", `Agent ids that differ only in letter case share one folder on a disk that ignores case: ${twins.map(([a, b]) => `"${a}" and "${b}"`).join("; ")}. The Agents page won't rename or remove either; rename one on the gateway host`);
