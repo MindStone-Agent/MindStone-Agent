@@ -108,7 +108,7 @@ import {
   type TurnCaller,
 } from "./user-agents.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
-import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
+import { AGENT_GONE_TEXT, handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
 import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
@@ -8924,12 +8924,13 @@ export async function approveAdminCard(input: {
  */
 function approvedRename(action: ProposedAction, config: MindStoneConfig | undefined, configPath: string, paths: MindStoneRuntimePaths): { undo: () => void } {
   const rename = action.rename!;
-  // The card's own agent, `default`'s alias resolved as when it was proposed; whether it is still listed is the rename's
-  // own check (agent_gone), so it is decided in one place.
-  const target = renameTargetOf(config, action.agentId ?? "default") ?? action.agentId ?? "default";
+  // The card's own agent, `default`'s alias resolved as when it was proposed. None (the agent, or the alias's agent,
+  // removed or no longer the default) is agent_gone; the rename checks again that it is listed.
+  const target = renameTargetOf(config, action.agentId ?? "default");
+  if (target === undefined) throw new ApprovalActionError(AGENT_GONE_TEXT, "agent_gone", 409);
   if (rename.agentId !== target) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
   try {
-    return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, target, rename.to, { expectedName: rename.from });
+    return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, target, rename.to, { expectedName: rename.from, expectedIsPlaceholder: rename.fromIsPlaceholder === true });
   } catch (error) {
     const refusal = refusalOf(error);
     if (!refusal) throw error;

@@ -157,7 +157,8 @@ tree_hash() {
 
 # --- The fixture ---
 cat >"${TEMP_RUNTIME}/fixture.sh" <<'SH'
-mkdir -p "${DATA}/agents/default" "${DATA}/agents/alpha" "${DATA}/agents/beta" "${DATA}/agents/scout" "${DATA}/agents/delta" "${DATA}/agents/gamma" "${DATA}/personas/wren" "${DATA}/admin"
+mkdir -p "${DATA}/agents/default" "${DATA}/agents/alpha" "${DATA}/agents/beta" "${DATA}/agents/scout" "${DATA}/agents/delta" "${DATA}/agents/gamma" "${DATA}/agents/hollow" "${DATA}/personas/wren" "${DATA}/admin"
+printf '# MindStone Agent\n\nHollow has no name of its own yet.\n' >"${DATA}/agents/hollow/IDENTITY.md"
 printf '# MindStone Agent\n\nSet up by smoke-admin on 2026-12-18T00:00:00.000Z.\n\nThe first chat with the owner forms the rest.\n' >"${DATA}/agents/default/IDENTITY.md"
 printf '# Alpha\n\nAlpha keeps notes.\n' >"${DATA}/agents/alpha/IDENTITY.md"
 printf '# Researcher\n\nResearcher finds sources.\n' >"${DATA}/agents/beta/IDENTITY.md"
@@ -175,7 +176,7 @@ c.memory = { ...(c.memory ?? {}), autoRecall: false };
 c.onboarding = { identity: { mode: "defer" } };
 delete c.multiUser;
 const agent = (id, extra = {}) => ({ id, identityPath: `agents/${id}/IDENTITY.md`, ...extra });
-c.agents = { default: agent("default", { userPath: "agents/default/USER.md" }), alpha: agent("alpha"), beta: agent("beta"), scout: agent("scout", { description: "Finds trails." }), delta: agent("delta"), gamma: agent("gamma") };'
+c.agents = { default: agent("default", { userPath: "agents/default/USER.md" }), alpha: agent("alpha"), beta: agent("beta"), scout: agent("scout", { description: "Finds trails." }), delta: agent("delta"), gamma: agent("gamma"), hollow: agent("hollow") };'
 edit "${BASE_EDIT}"
 cp "${CONFIG}" "${TEMP_RUNTIME}/config-base.json"
 
@@ -227,7 +228,7 @@ for (const reply of ['Sure. ```mindstone-name-proposal {"name":"Wren"}```\nDone.
 if (core.extractActionProposals(core.AGENT_RENAME_PROPOSAL_INSTRUCTIONS).rename) bad("R10", "the rename instruction, echoed back, became a proposal");
 
 // R11 (propose): the name rule, each refused with no card and the note naming the rule.
-const refusedNames = ["", "x".repeat(61), "A\nB", "A\u202EB", "MindStone Agent", "mindstone agent identity pending", "Default MindStone Agent", "Wre\u0301\u0302\u0303\u0304\u0305n"];
+const refusedNames = ["", "x".repeat(61), "A\nB", "A\u202EB", "MindStone Agent", "mindstone agent identity pending", "Default MindStone Agent", "Wre\u0301\u0302\u0303\u0304\u0305n", "Wr\u17B4en", "\u17B5", "\u0301", "\u0301\u0302", "\uFF2DindStone Agent", "\uFF2D\uFF49\uFF4E\uFF44\uFF33\uFF54\uFF4F\uFF4E\uFF45 \uFF21\uFF47\uFF45\uFF4E\uFF54"];
 for (const name of refusedNames) {
   const f = fixture(`r11-${refusedNames.indexOf(name)}`, "Researcher");
   const out = propose(f, block(JSON.stringify({ name })));
@@ -488,6 +489,16 @@ status="$(approve "${CARD}")"
 [[ "$(title beta)" == "# Analyst" ]] || fail R8 "the file is $(title beta), not the page's name"
 [[ "$(card_for beta)" == "${CARD}" ]] || fail R8 "the refused card is not pending"
 reject "${CARD}" >/dev/null
+# Bound to whether the name was the stand-in too: a page rename to the stand-in's exact text is still a change.
+CONV="conv-r8s" chat admin mindstone/hollow "$(block '{"name":"Pelican"}')" || fail R8 "proposing on an agent with no name of its own failed"
+CARD="$(card_for hollow)"
+[[ "$(call GET "/admin/approvals/${CARD}")" == 200 ]] && js 'b.action.rename.from === "MindStone (hollow)" && b.action.rename.fromIsPlaceholder === true' || fail R8 "the card is not from the stand-in"
+status="$(IFM="$(etag hollow)" call PATCH /admin/agents/hollow '{"name":"MindStone (hollow)"}')"
+[[ "${status}" == 200 ]] || fail R8 "the page rename to the stand-in's text answered ${status}"
+status="$(approve "${CARD}")"
+[[ "${status}" == 409 ]] && js 'b.code === "name_changed"' || fail R8 "approving after a page rename to the stand-in's own text answered ${status}, not 409 name_changed"
+[[ "$(title hollow)" == "# MindStone (hollow)" ]] || fail R8 "the file is $(title hollow), not the page's name"
+reject "${CARD}" >/dev/null
 CONV="conv-r8b" chat admin mindstone/beta "$(block '{"name":"Kite"}')" || fail R8 "proposing failed"
 CARD="$(card_for beta)"
 TAG="$(etag beta)"
@@ -558,8 +569,8 @@ for scope in app-1 ""; do
   [[ "${status}" == 200 ]] || fail R6 "an App Engine run (${scope:-unscoped}) answered ${status}"
   [[ -n "${scope}" && -n "$(card_for gamma)" ]] && fail R6 "an App Engine run scoped to an app recorded a name change"
 done
-# The unscoped owner run may propose (it is the owner's); clear what it recorded.
-[[ -n "$(card_for gamma)" ]] && reject "$(card_for gamma)" >/dev/null
+# Every App Engine run carries a scope (it always names its agent): none records a name change.
+[[ -z "$(card_for gamma)" ]] || fail R6 "an App Engine run recorded a name change: $(pending_renames)"
 CONV="conv-r6b" chat admin mindstone/gamma "$(block '{"name":"Grebe"}')" || fail R6 "proposing failed"
 CARD="$(card_for gamma)"
 cp "${DATA}/agents/gamma/IDENTITY.md" "${TEMP_RUNTIME}/gamma-r6.md"
@@ -610,6 +621,14 @@ CARD="$(card_for main)"
 [[ -n "${CARD}" && "$(approve "${CARD}")" == 200 ]] || fail R10 "approving the alias's name change failed: $(head -c 300 "${BODY}")"
 [[ "$(title main)" == "# Magpie" ]] || fail R10 "main's file is $(title main), not # Magpie"
 cmp -s "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/default-r10.md" || fail R10 "the alias's name change wrote default's file"
+# The alias's agent removed after the proposal: the card's agent is gone (409 agent_gone), never another agent's.
+CONV="conv-r10e" chat admin mindstone/default "$(block '{"name":"Raven"}')" || fail R10 "the second alias turn failed"
+CARD="$(card_for main)"
+edit 'delete c.agents.main'
+status="$(approve "${CARD}")"
+[[ "${status}" == 409 ]] && js 'b.code === "agent_gone"' || fail R10 "a card whose alias's agent was removed answered ${status}, not 409 agent_gone: $(head -c 300 "${BODY}")"
+[[ "$(title main)" == "# Magpie" ]] || fail R10 "a card whose alias's agent was removed wrote main's file"
+reject "${CARD}" >/dev/null
 cp "${TEMP_RUNTIME}/config-base.json" "${CONFIG}"
 pass
 

@@ -8,6 +8,10 @@ export const AGENT_NAME_RULE = `1 to ${AGENT_NAME_MAX_CHARS} characters of plain
 
 /** What a name may not hold: line breaks and other control characters, format (zero-width, bidi) and invisible characters. */
 const NAME_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}͏ᅟᅠㅤﾠ⠀]|\p{M}{5,}/u;
+/** The Khmer inherent vowels (U+17B4, U+17B5): letters that draw nothing (#543 review). */
+const NAME_INVISIBLE_VOWELS = /[\u17B4\u17B5]/u;
+/** A name of combining marks alone: they draw on nothing, so the name shows as nothing, or a dotted circle (#543 review). */
+const NAME_ONLY_MARKS = /^\p{M}+$/u;
 
 /**
  * The titles setup gives an agent before it has a name of its own: "MindStone Agent", "MindStone Agent Identity
@@ -20,10 +24,13 @@ export const SETUP_AGENT_TITLE = /^(?:default )?mindstone agent(?: identity pend
 export function agentNameProblem(value: unknown): string | undefined {
   if (typeof value !== "string") return `The name must be text: ${AGENT_NAME_RULE}.`;
   if (NAME_REFUSED.test(value)) return `The name has a line break or a character that isn't plain text: ${AGENT_NAME_RULE}.`;
+  if (NAME_INVISIBLE_VOWELS.test(value)) return `The name has a character that isn't plain text: ${AGENT_NAME_RULE}.`;
+  if (NAME_ONLY_MARKS.test(value.trim())) return `The name is only combining marks, which show nothing on their own: ${AGENT_NAME_RULE}.`;
   const length = [...value.trim()].length;
   if (length === 0) return `The name is empty: ${AGENT_NAME_RULE}.`;
   if (length > AGENT_NAME_MAX_CHARS) return `The name is ${length} characters: ${AGENT_NAME_RULE}.`;
-  if (SETUP_AGENT_TITLE.test(value.trim())) return "That name is the one setup gives an agent before it has a name of its own. Choose another name.";
+  // Read in its compatibility form too, so "MindStone Agent" written with full-width letters is setup's title as well.
+  if (SETUP_AGENT_TITLE.test(value.trim().normalize("NFKC"))) return "That name is the one setup gives an agent before it has a name of its own. Choose another name.";
   return undefined;
 }
 

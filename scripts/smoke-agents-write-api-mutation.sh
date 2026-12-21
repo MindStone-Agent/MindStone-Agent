@@ -128,7 +128,7 @@ a case twin is removed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (
 a case twin is renamed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");|  if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin), "name");
 the doctor doesn't name case twins|W16|packages/mindstone-core/src/doctor/doctor.ts|    if (twins.length > 0) check(|    if (Date.now() < 0) check(
 a rewritten list keeps a removed agent's id|W13|packages/mindstone-gateway/src/agents-write.ts|  return list.filter((entry) => ids.has(entry));|  return [...list];
-setup's title is taken as a name|W2|packages/mindstone-core/src/config/agent-name.ts|  if (SETUP_AGENT_TITLE.test(value.trim())) return|  if (Date.now() < 0) return
+setup's title is taken as a name|W2|packages/mindstone-core/src/config/agent-name.ts|  if (SETUP_AGENT_TITLE.test(value.trim().normalize("NFKC"))) return|  if (Date.now() < 0) return
 a record that can't be written fails the removal|W10|packages/mindstone-gateway/src/agents-write.ts|    return "The record of removed agents (admin/removed-agents.json) couldn't be written.";|    throw new Error("record");
 a body that doesn't parse is not audited|W12|packages/mindstone-gateway/src/agents-write.ts|    deps.audit({ action: "refused", status: 400,|    void ({ action: "refused", status: 400,
 a 405 is not audited|W12|packages/mindstone-gateway/src/agents-api.ts|    deps.refused?.(req, { status: 405,|    if (Date.now() < 0) deps.refused?.(req, { status: 405,

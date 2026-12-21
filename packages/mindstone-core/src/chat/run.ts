@@ -716,7 +716,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         // With this install's ids, so a proposal never copies the example's (#160).
         // A name change (#543) only for an agent the Agents page can rename: an owner turn of any other gets no instruction.
         ownerInstructions: ownerContext
-          ? [personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)), ...(agentRenameTarget(input.config, input.configPath, input.agentId) ? [AGENT_RENAME_PROPOSAL_INSTRUCTIONS] : [])].join("\n\n")
+          ? [personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)), ...(!input.scope && agentRenameTarget(input.config, input.configPath, input.agentId) ? [AGENT_RENAME_PROPOSAL_INSTRUCTIONS] : [])].join("\n\n")
           : undefined,
         memoryRecall: {
           enabled: isAutoRecallEnabled(input.config),
@@ -963,8 +963,9 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     // Only the owner's turns may propose a persona (#105).
     allowPersona: ownerContext,
     allowSkill: ownerContext,
-    // The agent's own name change (#543): the owner's turns, for an agent the Agents page lists.
-    allowRename: ownerContext,
+    // The agent's own name change (#543): the owner's unscoped turns (never an App Engine run), for an agent the Agents
+    // page lists.
+    allowRename: ownerContext && !input.scope,
     currentName: () => agentRenameTarget(input.config, input.configPath, input.agentId),
     componentCatalog: () => personaComponentCatalogFromConfig(input.config),
     approvalsNote: ownerContext ? input.approvalsNote : undefined,
