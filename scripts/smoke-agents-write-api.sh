@@ -16,7 +16,8 @@
 #   W7  etags: strong If-Match required; a stale one refused; a rename changes the agent's etag, not the config's; the
 #       etag is compared under the lock (two changes in process); the lock: five changes in process, built with the
 #       gateway's own lock binding (admin-write-lock.ts) and held inside the read-check-write section until all five
-#       reach it, and a text check that index.ts builds the write routes' deps only through that binding
+#       reach it, and a check of index.ts's text: the write route hands the routes the deps that binding builds, and
+#       index.ts has no admin write lock of its own (a text check, not a proof about what runs)
 #   W8  rename: the title line only; a pending file stays pending under its new name; /admin/status shows it; a file set
 #       on the host (outside agents/, through a link, a link anywhere below agents/, a file that isn't an agent's
 #       IDENTITY.md, or none) is refused
@@ -975,9 +976,10 @@ if (statuses !== "200 412 412 412 412" || mostHeld !== 1) {
   console.error(`answered ${statuses}; at most ${mostHeld} held at once inside the write`);
   process.exit(1);
 }' || fail W7 "five changes with one etag, held inside the write until all five arrive, were not run one at a time (one 200, four 412, one held at once)"
-# The gateway's write routes get their deps, and so their lock, only from admin-write-lock.ts: index.ts imports the
-# binding, builds the deps by returning it, hands those deps to the routes as built, and names writeLock nowhere else
-# (the one other writeLock in index.ts is the Ollama capability check's, which takes the same lock).
+# A check of index.ts's text (not of what runs): it imports the binding and the lock from admin-write-lock.ts and keeps
+# no lock of its own, builds the write routes' deps by returning the binding, names the handler and the deps builder
+# only at their import or definition and the one write route, and names writeLock nowhere else (the one other
+# writeLock in index.ts is the Ollama capability check's, which takes the same lock).
 node -e '
 const src = require("fs").readFileSync("packages/mindstone-gateway/src/index.ts", "utf8");
 const problems = [];
@@ -985,11 +987,14 @@ if (!/^import \{[^}]*\badminAgentsWriteDepsWithLock\b[^}]*\} from "\.\/admin-wri
 const body = /\nfunction adminAgentsWriteDeps\(req: IncomingMessage, context: AdminAgentsContext\): AdminAgentsWriteDeps \{\n([\s\S]*?)\n\}\n/.exec(src);
 if (!body) problems.push("index.ts has no adminAgentsWriteDeps function");
 else if (!/^  const userId = forwardedUser\(req\)\.userId;\n  return adminAgentsWriteDepsWithLock\(\{\n[\s\S]*\n  \}\);$/.test(body[1])) problems.push("adminAgentsWriteDeps does not return adminAgentsWriteDepsWithLock({ ... }) as built");
-const calls = src.split("handleAdminAgentsWrite(").length - 1;
-if (calls !== 1 || !src.includes("handleAdminAgentsWrite(req, res, url, context, adminAgentsWriteDeps(req, context))")) problems.push(`the write routes are not handed adminAgentsWriteDeps(req, context) as built (${calls} calls)`);
+const count = (re) => (src.match(re) || []).length;
+if (count(/\bhandleAdminAgentsWrite\b/g) !== 2) problems.push("handleAdminAgentsWrite is named other than at its import and the one write route");
+if (count(/\badminAgentsWriteDeps\b/g) !== 2) problems.push("adminAgentsWriteDeps is named other than at its definition and the one write route");
+if (!/^    write: \(req, res, url, context\) => handleAdminAgentsWrite\(req, res, url, context, adminAgentsWriteDeps\(req, context\)\),$/m.test(src)) problems.push("the write route is not handleAdminAgentsWrite(..., adminAgentsWriteDeps(req, context))");
+if (!/^import \{[^}]*\bwithAdminWriteLock\b[^}]*\} from "\.\/admin-write-lock\.js";$/m.test(src) || /adminWriteChain|function withAdminWriteLock/.test(src)) problems.push("index.ts has an admin write lock of its own, not the one in admin-write-lock.ts");
 const locks = src.split("writeLock").length - 1;
 if (locks !== 1 || !src.includes("      writeLock: withAdminWriteLock,\n      log: (line) => console.log(line),")) problems.push(`index.ts names writeLock ${locks} times, not only in the Ollama capability check`);
-if (problems.length) { console.error(problems.join("\n")); process.exit(1); }' || fail W7 "index.ts does not build the write routes' deps only through admin-write-lock.ts"
+if (problems.length) { console.error(problems.join("\n")); process.exit(1); }' || fail W7 "index.ts's text does not hand the write routes the deps admin-write-lock.ts builds, or keeps a lock of its own"
 # Five changes sent at once over HTTP with the same etag: one goes through and the others are refused (412). An extra
 # end-to-end check; the requests may or may not overlap, so it is not what shows the lock holds (the two checks above do).
 TAG="$(etag research_bot)"
