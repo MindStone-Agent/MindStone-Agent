@@ -15,7 +15,7 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
-import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
@@ -51,6 +51,7 @@ import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../
 import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
 import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { agentFileProblems } from "../identity/agent-file.js";
 import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
 
 /** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
@@ -392,6 +393,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
   // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
   {
+    // Agent ids that differ only in letter case (#674): on a disk that ignores case they share one folder.
+    const twins = agentIdCaseTwins(config);
+    if (twins.length > 0) check(checks, "warn", "config.agentIds.caseTwins", `Agent ids that differ only in letter case share one folder on a disk that ignores case: ${twins.map(([a, b]) => `"${a}" and "${b}"`).join("; ")}. The Agents page won't rename or remove either; rename one on the gateway host`);
     const reserved = reservedConfigAgentIdCount(config);
     const on = multiUserEnabled(config);
     if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case, which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
@@ -452,6 +456,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (identity.error) {
       check(checks, "warn", `agent.${identity.agentId}.load`, `Identity loads for ${identity.agentId}`, identity.error);
     }
+  }
+  // Each agent's configured files as the one resolver judges them (#674, agentFileProblems): one refused (a folder in
+  // agents/ spelled another way) is not used; one outside the agent's folder still loads, but no new agent gets it.
+  {
+    const byAgent = new Map<string, string[]>();
+    for (const problem of agentFileProblems(config, loadedConfig.path)) byAgent.set(problem.agentId, [...(byAgent.get(problem.agentId) ?? []), problem.text]);
+    for (const [agentId, texts] of byAgent) check(checks, "warn", `agent.${agentId}.files`, `Identity and user file paths for ${agentId}`, texts.join("; "));
   }
 
   const sessionMode = config?.session?.mode ?? "single";
@@ -792,6 +803,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+    // The Agents page writes this list the first time an agent is made "Admins only" (#534), so an agent added by hand
+    // after that is hidden from regular users until it is listed: name each one, so the Admin can tell.
+    const adminsOnly = Object.keys(config?.agents ?? {}).filter((id) => id !== "default" && !nonOwnerAgents.includes(id));
+    if (adminsOnly.length > 0) {
+      check(checks, "info", "routing.nonOwnerAgents.adminsOnly", "Agents only admins can address", `${adminsOnly.join(", ")}; add an id to routing.nonOwnerAgents (Everyone on the Agents page) to open it to regular users`);
+    }
   }
 
   // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list
