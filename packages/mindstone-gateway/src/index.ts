@@ -2149,10 +2149,10 @@ function removedAgentFor(config: MindStoneConfig | undefined, namedId: string | 
  * never the user, sender, session or message.
  */
 const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector", "delegate"]);
-function logAgentRemoved(surface: string, agentId: string, connectorId?: string): void {
+function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required"): void {
   const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
   const connector = listed === "connector" && connectorId && getConnector(connectorId as Parameters<typeof getConnector>[0]) ? ` ${connectorId}` : "";
-  console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
+  console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn${hold ? ` (${hold})` : ""} named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
 }
 
 /**
@@ -12373,7 +12373,11 @@ async function handleConnectorInbound(params: {
       updatedAt: new Date().toISOString(),
     });
     if (!trigger.respond) return;
-    logAgentRemoved("connector", agentId, connectorId);
+    // Nothing is stored for a refused turn: a connector whose replies wait for approval sends no notice and holds no
+    // draft, since a draft would be written to the approval queue and the removed agent's session.
+    const heldForApproval = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    logAgentRemoved("connector", agentId, connectorId, heldForApproval ? "reply not sent: approval_required" : undefined);
+    if (heldForApproval) return;
     await deliverConnectorReply({
       connectorId,
       ctx,
@@ -12384,8 +12388,9 @@ async function handleConnectorInbound(params: {
       agentId,
       source: connectorTranscriptSource({ connectorId, message }),
       store,
-      ownerTurn: isConnectorOwnerTurn({ config: ctx.config, connectorId, message }),
-      toolsAllowed: isConnectorToolSender({ config: ctx.config, connectorId, message }),
+      // The gateway's own notice, never a tool turn's post (a connector may trust those as context later).
+      ownerTurn: false,
+      toolsAllowed: false,
       replyText: removedAgentRefusal(connectorRemoved).text,
     });
     return;

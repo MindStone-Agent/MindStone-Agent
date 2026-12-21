@@ -300,6 +300,12 @@ await removeAgent(TITLE);
   check("T12", direct.json?.error?.message === TEXT("Victim"), `the direct caller's message is not the named text: ${direct.raw.slice(0, 200)}`);
   await nothingStored("T1c", before, "the direct caller's request", "openai-chat-completions", VICTIM);
 
+  // T1d: the owner's own client naming the agent in metadata.agentId (unsigned, so it is kept), with another model.
+  before = mark();
+  const byMetadata = await call("POST", "/v1/chat/completions", { as: "direct", body: { model: "mindstone/default", messages: [{ role: "user", content: "are you there?" }], metadata: { agentId: VICTIM } } });
+  check("T1d", byMetadata.status === 410 && byMetadata.json?.error?.code === "agent_removed" && byMetadata.json?.error?.message === TEXT("Victim"), `an owner's request naming a removed agent in metadata.agentId: ${byMetadata.status} ${byMetadata.raw.slice(0, 300)}`);
+  await nothingStored("T1d", before, "the owner's metadata.agentId request", "openai-chat-completions", VICTIM);
+
   // T1e: a User's request that fails its own identity check (no user id) gets that answer, not the notice.
   const noUser = await chat("mindstone/victim", "are you there?", { as: "user", noUser: true });
   check("T1e", noUser.status === 400 && noUser.json?.error?.code === "missing_user" && !noUser.raw.includes("was removed"), `a User's request with no user id: ${noUser.status} ${noUser.raw.slice(0, 300)}`);
@@ -415,6 +421,19 @@ const BAD_SHOWN = `${BAD_NAME.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").slice
   const doctor = await call("GET", "/admin/doctor");
   const item = doctor.json?.report?.checks?.find((entry) => entry.id === "agents.removedRecord");
   check("T9", item?.severity === "warn" && String(item?.detail ?? "").includes("removed-agents.json") && !doctor.raw.includes("VICTIM-RECORD-SENTINEL"), `the doctor did not warn about the unreadable record by its path alone: ${JSON.stringify(item)}`);
+  // A record larger than 1 MiB is read as one that can't be read, even when it is a valid list naming the agent.
+  const big = [{ id: VICTIM, name: "Victim", removedAt: "2026-12-01T00:00:00.000Z", usersCouldAsk: true }];
+  for (let n = 0; JSON.stringify(big).length <= 1.1 * 1024 * 1024; n += 1) big.push({ id: `filler-${n}`, name: "x".repeat(200), removedAt: "2026-12-01T00:00:00.000Z" });
+  writeFileSync(RECORD_FILE, JSON.stringify(big));
+  const bigLogBefore = logText().length;
+  for (const n of [1, 2]) {
+    const stubBig = stubRequests().length;
+    const user = await chat("mindstone/victim", `hello big ${n}`, { as: "user", conv: `c-t9-big-${n}` });
+    check("T9", user.status === 200 && replyText(user) === "STUB-TOOL-TURNS-OK" && stubRequests().length === stubBig + 1, `with a record over 1 MiB, a User's mindstone/victim was not answered as an unknown id (${n}): ${user.status} ${user.raw.slice(0, 200)}`);
+  }
+  await sleep(300);
+  const bigWarned = count(logText().slice(bigLogBefore), "[mindstone] the record of removed agents (admin/removed-agents.json) can't be read: it is larger than 1 MiB;");
+  check("T9", bigWarned === 1, `the record over 1 MiB was logged ${bigWarned} time(s) over two turns, not once`);
   writeFileSync(RECORD_FILE, kept);
 }
 
@@ -452,19 +471,24 @@ const BAD_SHOWN = `${BAD_NAME.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").slice
   check("T7", results.some((text) => text.includes(sentence)) && !results.some((text) => text.includes("did not answer")), `the tool result is not the removed-agent sentence: ${JSON.stringify(results).slice(0, 300)}`);
   check("T12", results.some((text) => text.includes("Victim (victim) was removed.")), `the delegate tool did not name the agent: ${JSON.stringify(results).slice(0, 300)}`);
   check("T7", !stubRequests().some((entry) => String(entry.trigger ?? "").startsWith("C-ECHO after")), "the removed agent's child turn asked a model");
-  const childFiles = [...snapshot().keys()].filter((path) => !before.files.has(path) && path.includes("mindstone-delegate"));
+  // Session files are named by their session key in base64url; a delegated child's key holds ":mindstone-delegate:".
+  const sessionOf = (path) => { try { return Buffer.from(path.split("/").pop().replace(/\.jsonl$/, ""), "base64url").toString("utf8"); } catch { return ""; } };
+  const newSessions = [...snapshot().keys()].filter((path) => !before.files.has(path)).map(sessionOf);
+  check("T7", newSessions.some((key) => key.includes("c-p-after")), `control: no new session file reads as the asking conversation's, so the child check proves nothing: ${JSON.stringify(newSessions)}`);
+  const childFiles = newSessions.filter((key) => key.includes(":mindstone-delegate:"));
   check("T7", childFiles.length === 0, `a child session was written: ${childFiles.join(", ")}`);
   const lines = count(logText().slice(before.log), refusalLine("delegate", VICTIM));
   check("T11", lines === 1, `the delegate refusal has ${lines} log line(s), not 1`);
 }
 
 // --- T6: a connector whose routing.defaultAgentId names a removed agent ---
-async function restartWithConnectorAgent(agentId) {
+async function restartWithConnectorAgent(agentId, beforeStart) {
   grant();
   const set = await call("PATCH", "/admin/config/routing", { body: { defaultAgentId: agentId } });
   ungrant();
   if (set.status !== 200) fail("setup", `setting routing.defaultAgentId to ${agentId} answered ${set.status}: ${set.raw.slice(0, 300)}`);
   await stopGateway();
+  if (beforeStart) editConfig(beforeStart);
   const since = Date.now();
   await startGateway();
   const ready = await waitFor(() => {
@@ -489,6 +513,7 @@ const outboxLines = () => (existsSync(OUTBOX) ? readFileSync(OUTBOX, "utf8").spl
   const replies = outboxLines().slice(sent);
   const to = (id) => replies.filter((reply) => reply.inReplyToMessageId === id);
   check("T6", to("r1").length === 1 && to("r2").length === 1 && to("r3").length === 0 && replies.length === 2, `the connector's replies: ${JSON.stringify(replies).slice(0, 400)}`);
+  check("T6", replies.every((reply) => reply.metadata?.toolTurn !== true), `the notice is marked as a tool turn's post: ${JSON.stringify(replies.map((reply) => reply.metadata))}`);
   check("T12", to("r1")[0]?.text === TEXT("Victim") && to("r2")[0]?.text === TEXT("Victim"), `the connector's replies are not the named text: ${JSON.stringify(replies.map((reply) => reply.text))}`);
   const changes = snapshotChange(before.files, snapshot());
   check("T6", changes.length === 0, `the connector stored something: ${changes.slice(0, 4).join("; ")}`);
@@ -499,8 +524,27 @@ const outboxLines = () => (existsSync(OUTBOX) ? readFileSync(OUTBOX, "utf8").spl
   const lines = count(logText().slice(before.log), refusalLine("connector loopback", VICTIM));
   check("T11", lines === 2, `the connector's two refused replies have ${lines} log line(s), not 2`);
 
+  // T6 under approval_required: no notice is sent and no draft is held, so nothing reaches the approval queue.
+  await restartWithConnectorAgent(VICTIM, (c) => { c.channels.loopback.sendPolicy = "approval_required"; });
+  const approvalsDir = join(DATA, "approvals");
+  const approvalsState = () => filesUnder(approvalsDir).map((file) => `${relative(DATA, file)} ${createHash("sha256").update(readFileSync(file)).digest("hex")}`).sort().join("\n");
+  const heldBefore = mark();
+  const heldApprovals = approvalsState();
+  const heldSent = outboxLines().length;
+  const heldLine = `[mindstone] agent_removed: a connector loopback turn (reply not sent: approval_required) named a removed agent (${VICTIM}) and was refused; nothing was stored.`;
+  appendFileSync(INBOX, `${JSON.stringify({ messageId: "r5", text: "hello while held", senderId: "owner", chatId: "dm-owner", chatType: "direct" })}\n`);
+  await waitFor(() => logText().slice(heldBefore.log).includes("agent_removed: a connector loopback turn"), 15000);
+  await sleep(1500);
+  check("T6", outboxLines().length === heldSent, `under approval_required the connector sent a reply: ${JSON.stringify(outboxLines().slice(heldSent)).slice(0, 300)}`);
+  check("T6", approvalsState() === heldApprovals, "under approval_required the approval queue changed");
+  const heldChanges = snapshotChange(heldBefore.files, snapshot());
+  check("T6", heldChanges.length === 0, `under approval_required the connector stored something: ${heldChanges.slice(0, 4).join("; ")}`);
+  check("T6", stubRequests().length === heldBefore.stub, "under approval_required the connector asked a model");
+  const heldLog = logText().slice(heldBefore.log);
+  check("T6", count(heldLog, heldLine) === 1 && count(heldLog, "agent_removed: a connector") === 1, `under approval_required the log does not have exactly one line naming the hold: ${heldLog.split("\n").filter((line) => line.includes("agent_removed")).join(" | ").slice(0, 300)}`);
+
   // T12b at the connector: the unsafe name, bounded, on one line.
-  await restartWithConnectorAgent("badname");
+  await restartWithConnectorAgent("badname", (c) => { delete c.channels.loopback.sendPolicy; });
   const sentBad = outboxLines().length;
   appendFileSync(INBOX, `${JSON.stringify({ messageId: "r4", text: "hello again", senderId: "owner", chatId: "dm-owner", chatType: "direct" })}\n`);
   await waitFor(() => outboxLines().length >= sentBad + 1, 15000);

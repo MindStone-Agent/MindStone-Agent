@@ -6,7 +6,7 @@
  * by the gateway (atomically, mode 0600). `usersCouldAsk` says whether Users (not Admins) could use the agent just
  * before it was removed; an entry written without it reads as false.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { shownInMessage } from "../security/shown.js";
 import { AGENT_NAME_MAX_CHARS } from "./agent-name.js";
@@ -14,6 +14,9 @@ import type { MindStoneConfig } from "./types.js";
 
 /** The code of the refusal a turn naming a removed agent gets, on every entry point. */
 export const AGENT_REMOVED_CODE = "agent_removed";
+
+/** The largest record read (1 MiB): a larger one is read as one that can't be read. */
+export const REMOVED_AGENTS_MAX_BYTES = 1024 * 1024;
 
 export type RemovedAgentEntry = { id: string; name?: string; removedAt?: string; usersCouldAsk?: boolean };
 
@@ -26,13 +29,14 @@ export function removedAgentsPath(dataDir: string): string {
 }
 
 /**
- * The record of removed agents. A missing file is a record with no entries. A file that can't be read, isn't JSON or
- * isn't a list is `ok: false`, with a reason that never quotes the file. Entries without a string `id` are left out,
- * and a `name` that isn't a string is dropped.
+ * The record of removed agents. A missing file is a record with no entries. A file that can't be read, isn't JSON,
+ * isn't a list, or is larger than 1 MiB is `ok: false`, with a reason that never quotes the file. Entries without a
+ * string `id` are left out, and a `name` that isn't a string is dropped.
  */
 export function readRemovedAgentsRecord(dataDir: string): RemovedAgentsRecord {
   let text: string;
   try {
+    if (statSync(removedAgentsPath(dataDir)).size > REMOVED_AGENTS_MAX_BYTES) return { ok: false, error: "it is larger than 1 MiB" };
     text = readFileSync(removedAgentsPath(dataDir), "utf-8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
