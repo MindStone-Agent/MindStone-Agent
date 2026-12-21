@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Drift check for the one shared rule and fix text of a pinned provider's key (core's PROVIDER_KEY_TEXTS, which
 // the doctor and every refusal use): docs/operations/LOCAL_MODELS.md quotes each template exactly, as a quoted line
-// ("> <template>"), and its table fills <id>, <preset> and <VARIABLE> as core does; the CHANGELOG's Unreleased
-// section quotes both fixes exactly. Reads the built core (npm run build:mindstone first).
+// ("> <template>"), and its table fills <id>, <preset> and <VARIABLE> as core does; the CHANGELOG's entries
+// (Unreleased or a released section) quote both fixes exactly. Reads the built core (npm run build:mindstone first).
 //   node scripts/check-local-provider-key-fix-docs.mjs             checks the files
 //   node scripts/check-local-provider-key-fix-docs.mjs --selftest  also shows each check failing on a changed copy
 // Prints one line per check; exit 1 when one fails. Ends with "doc check passed." only when it reached its end.
@@ -15,12 +15,11 @@ const core = await import(pathToFileURL(join(ROOT, "packages/mindstone-core/dist
 const texts = core.PROVIDER_KEY_TEXTS;
 const PINNED = Object.values(core.LOCAL_PROVIDER_PRESETS).map((preset) => preset.providerId);
 
-/** The Unreleased section of a CHANGELOG text. */
-function unreleased(changelog) {
+/** The entries of a CHANGELOG text: Unreleased and every released section, so a release that moves an entry
+ * out of Unreleased keeps the check green. */
+function entries(changelog) {
   const start = changelog.indexOf("## [Unreleased]");
-  if (start < 0) return "";
-  const next = changelog.indexOf("\n## [", start + 1);
-  return changelog.slice(start, next < 0 ? undefined : next);
+  return start < 0 ? "" : changelog.slice(start);
 }
 
 /** The checks over the two texts: each { name, ok }. */
@@ -38,8 +37,8 @@ function checks(doc, changelog) {
     // The filled text the doctor gives is the template with exactly these three filled (no other placeholder left).
     results.push({ name: `filled fix for ${providerId} has no placeholder left`, ok: !/<(id|preset|VARIABLE)>/.test(core.providerKeyFix(providerId)) && core.providerKeyFix(providerId) === filled(core.isLocalProviderId(providerId) ? texts.localFix : texts.cloudFix) });
   }
-  const notes = unreleased(changelog);
-  for (const key of ["localFix", "cloudFix"]) results.push({ name: `CHANGELOG Unreleased quotes ${key}`, ok: notes.includes(texts[key]) });
+  const notes = entries(changelog);
+  for (const key of ["localFix", "cloudFix"]) results.push({ name: `CHANGELOG quotes ${key}`, ok: notes.includes(texts[key]) });
   return results;
 }
 
