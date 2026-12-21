@@ -2024,7 +2024,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
     // The guards live in core, shared with the admin API (#84).
     const check = checkApprovable(store, action.id);
     const { repair } = check;
-    if (!hasOption(argv, "--yes")) {
+    // A name change (#543) is approved only on the Approvals page, under the gateway's lock: the approve below refuses it
+    // (no_rename_writer), so it isn't asked about first.
+    if (!hasOption(argv, "--yes") && action.kind !== "agent_rename") {
       if (!input.isTTY || !output.isTTY) throw new Error("Refusing non-interactive approve without --yes");
       const prompter = makeTerminalPrompter();
       try {
@@ -2098,6 +2100,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         ? `${gold("Approved")} — private knowledge base ${result.kbId} written and ingested for persona ${result.personaId} (${ingested.entryCount} entries; ${kbVectorsLine(ingested.vectors)}).\n`
         : `${gold("Approved")} — private knowledge base ${result.kbId} written for persona ${result.personaId}, but the ingest failed: ${ingested.error}. Run: mindstone kb ingest --persona ${result.personaId} ${result.kbId}\n`);
       if (result.note) output.write(`Warning: ${result.note}.\n`);
+    } else if (result.kind === "agent_rename") {
+      // Not reached from here (the CLI passes no rename writer); said in full should that change.
+      output.write(`${gold("Approved")}: agent ${result.agentId} is now named ${printable(result.name)}.\n`);
     } else if (result.kind === "sandbox_egress") {
       output.write(result.added
         ? `${gold("Approved")} — the sandbox may now reach ${result.domain} (added to sandbox.egress.allow). A running Gateway with the egress proxy (the Docker stack) hands it on within seconds.\n`

@@ -125,7 +125,7 @@ the switch reads an emptied list as set in config|P10|packages/mindstone-gateway
 the delegate rule reads an empty mayAsk as anyone|P12|packages/mindstone-gateway/src/delegate.ts|askable(id) && (!mayAsk {PIPE}{PIPE} mayAsk.has(id));|askable(id) && (!mayAsk {PIPE}{PIPE} mayAsk.size === 0 {PIPE}{PIPE} mayAsk.has(id));
 the raw route takes a case twin|W16|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configAgentIdCaseTwinIssues(config, options.before));|  void configAgentIdCaseTwinIssues;
 a case twin is removed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin));|  if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin));
-a case twin is renamed|W16|packages/mindstone-gateway/src/agents-write.ts|      if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");|      if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin), "name");
+a case twin is renamed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");|  if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin), "name");
 the doctor doesn't name case twins|W16|packages/mindstone-core/src/doctor/doctor.ts|    if (twins.length > 0) check(|    if (Date.now() < 0) check(
 a rewritten list keeps a removed agent's id|W13|packages/mindstone-gateway/src/agents-write.ts|  return list.filter((entry) => ids.has(entry));|  return [...list];
 setup's title is taken as a name|W2|packages/mindstone-core/src/config/agent-name.ts|  if (SETUP_AGENT_TITLE.test(value.trim())) return|  if (Date.now() < 0) return

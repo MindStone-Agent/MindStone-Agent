@@ -10,10 +10,11 @@ export const AGENT_NAME_RULE = `1 to ${AGENT_NAME_MAX_CHARS} characters of plain
 const NAME_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}͏ᅟᅠㅤﾠ⠀]|\p{M}{5,}/u;
 
 /**
- * The titles setup gives an agent before it has a name of its own: "MindStone Agent" and "MindStone Agent Identity
- * Pending", in any case. An agent named so would read as having no name yet, so no agent may be given one.
+ * The titles setup gives an agent before it has a name of its own: "MindStone Agent", "MindStone Agent Identity
+ * Pending" and the installer's "Default MindStone Agent", in any case (the Console reads all three as no name yet, #543).
+ * An agent named so would read as having no name yet, so no agent may be given one.
  */
-export const SETUP_AGENT_TITLE = /^mindstone agent(?: identity pending)?$/i;
+export const SETUP_AGENT_TITLE = /^(?:default )?mindstone agent(?: identity pending)?$/i;
 
 /** Why a name can't be used, in words a person can act on, or undefined when it can. */
 export function agentNameProblem(value: unknown): string | undefined {

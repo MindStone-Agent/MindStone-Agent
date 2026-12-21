@@ -30,6 +30,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - Tested by `npm run smoke:agents-write-api` (stub providers only) and `npm run smoke:agents-write-api-mutation`, whose every mutant is killed by the check named for it.
 - **The Agents page's read routes audit a method they don't take (#674).** `GET /admin/agents` and `GET /admin/agents/options` still write nothing; a request to either with a method it doesn't take (`405`) is now audited as `refused`.
 
+### Added
+- **Rename the agent from chat (#543).** When the owner gives the agent a name in chat, the agent proposes it as a name change (a `mindstone-name-proposal` block holding only the name), never as a persona. It becomes an `agent_rename` card on the Approvals page for the conversation's own agent. Approving it writes the agent's IDENTITY.md title through the Agents page's rename, with the page's checks, under the same lock as the page's writes, and writes nothing else; a pending identity stays pending, so formation still runs under the new name. The approve is refused when the agent's name changed after the proposal (`409 name_changed`), the name is taken, or the agent is gone. Rejecting it changes nothing. Only the owner's chat turns propose one; a User's own agent can't yet, and its reply says so. `mindstone approvals approve` refuses a name change: approve it on the Approvals page. The persona instructions and the first-chat formation prompt now say a name is never carried by a persona. A persona made earlier just to carry a name stays until an Admin removes it on the Personas page. Tested by `npm run smoke:agent-rename` (stub models only) and `npm run smoke:agent-rename-mutation`; the stub eval set `scripts/eval-sets/agent-rename.json` is for a live-model run.
+
+### Fixed
+- **A page or chat rename to "Default MindStone Agent" is now refused (#543).** Such a name reads as the setup placeholder, so the Console showed the agent as having no name. The name rule now refuses it in any case, beside "MindStone Agent" and "MindStone Agent Identity Pending".
+
 ## [0.3.14-beta] - 2026-12-21
 
 Tested with **MindStone Console 0.2.11-beta**.
