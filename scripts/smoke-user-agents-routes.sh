@@ -36,6 +36,10 @@ set -euo pipefail
 #       with the install's list (routing.availableModels), a model outside it refused (another case or a padded id
 #       included: compared exactly) and one in it accepted; an agent alias is never offered (UR3);
 #       no routing.defaultModel and no list refuses creation readably
+#   GR4c a mindstone/ id is never a User agent's model: on mock routing, with the install's list holding a model, an id
+#       that names no agent yet (mindstone/later-agent) and a configured agent's alias, neither id is offered and a
+#       create with either is refused with its own sentence; an Admin then makes Later Agent (id later-agent), and no
+#       User agent's stored model is mindstone/later-agent
 #   GR5 links: an index.json link and an agents folder link refuse creation, with nothing written through them
 #   GR6 removing an agent while it answers is refused; afterwards its folder and record are gone and its id is a 404
 #   GR7 an Admin owns a ua- agent: only that Admin reaches it; the install caller has no User agents
@@ -926,6 +930,37 @@ await group("GR4", async () => {
   if (none.status !== 503 || none.json?.code !== "no_models" || !none.json.error.includes("routing.defaultModel") || !none.json.error.includes("administrator")) F("GR4", `no default model and no list: ${none.status} ${none.text}`);
   if (noneOptions.canCreate !== false || noneOptions.models.length !== 0 || noneOptions.code !== "no_models") F("GR4", `options with no model: ${JSON.stringify(noneOptions)}`);
   if (core.readUserAgentIndex(D).agents.some((x) => x.name === "None")) F("GR4", "an agent with no model was made");
+});
+
+await group("GR4c", async () => {
+  // A mindstone/ id is never a User agent's model, even one that names no agent yet: on mock routing (where the install
+  // runs any model), with the install's list holding a model, an id that names no configured agent, and the alias of a
+  // configured one. An Admin then makes the agent that id names, and no User agent has it as its model.
+  const LATER = "mindstone/later-agent";
+  editConfig((c) => { c.routing.mode = "mock"; c.routing.availableModels = ["stub/chat", LATER, "mindstone/default"]; });
+  const options = (await call("GET", "/user/agents/options", as("user-later"))).json;
+  const later = await create("user-later", { name: "Later", model: LATER });
+  const alias = await create("user-later", { name: "Alias", model: "mindstone/default" });
+  const control = await create("user-later", { name: "Plain", model: "stub/chat" });
+  const admin = await call("POST", "/admin/agents", as("boss", "admin"), { name: "Later Agent", model: "stub/chat", identity: { mode: "formation" } });
+  const afterOptions = (await call("GET", "/user/agents/options", as("user-later"))).json;
+  const afterLater = await create("user-later", { name: "Later again", model: LATER });
+  const stored = indexFile().agents.filter((entry) => entry?.model === LATER).map((entry) => entry.id);
+  // Put back: the Admin agent removed, the install's list and the routing mode as they were.
+  const adminEtag = (await call("GET", "/admin/agents", as("boss", "admin"))).json?.agents?.find((a) => a.id === "later-agent")?.etag;
+  const removed = adminEtag ? await call("DELETE", "/admin/agents/later-agent", { ...as("boss", "admin"), "if-match": adminEtag }) : undefined;
+  editConfig((c) => { c.routing.mode = "pi-session"; delete c.routing.availableModels; });
+  const NOT_A_MODEL = "An id starting mindstone/ names an agent, not a model. Choose one of the models listed.";
+  const offered = options?.models?.map((m) => m.id) ?? [];
+  if (offered.includes(LATER)) F("GR4c", `the options offer mindstone/later-agent, an id that names no agent yet: ${JSON.stringify(offered)}`);
+  if (later.status !== 422 || later.json?.code !== "model_not_allowed" || later.json?.field !== "model" || later.json?.error !== NOT_A_MODEL) F("GR4c", `creating an agent on mindstone/later-agent: ${later.status} ${later.text.slice(0, 200)}`);
+  if (offered.join() !== "stub/chat") F("GR4c", `the options offer a configured agent's alias, or not the model: ${JSON.stringify(offered)}`);
+  if (alias.status !== 422 || alias.json?.code !== "model_not_allowed" || alias.json?.error !== NOT_A_MODEL) F("GR4c", `creating an agent on mindstone/default: ${alias.status} ${alias.text.slice(0, 200)}`);
+  if (control.status !== 201 || control.json?.agent?.model?.id !== "stub/chat") F("GR4c", `control: creating an agent on the listed model: ${control.status} ${control.text.slice(0, 200)}`);
+  if (admin.status !== 201 || admin.json?.agent?.id !== "later-agent") F("GR4c", `control: the Admin making Later Agent: ${admin.status} ${admin.text.slice(0, 200)}`);
+  if (stored.length) F("GR4c", `a User agent's stored model is mindstone/later-agent once an Admin agent has that id: ${stored.join(", ")}`);
+  if ((afterOptions?.models ?? []).some((m) => m.id === LATER) || afterLater.status !== 422 || afterLater.json?.error !== NOT_A_MODEL) F("GR4c", `with Later Agent made: ${JSON.stringify(afterOptions?.models)} ${afterLater.status} ${afterLater.text.slice(0, 200)}`);
+  if (removed?.status !== 200 || JSON.parse(readFileSync(process.env.CONFIG, "utf8")).agents?.["later-agent"]) F("GR4c", `control: removing Later Agent: ${removed?.status} ${removed?.text?.slice(0, 200)}`);
 });
 
 await group("GR4b", async () => {

@@ -38,7 +38,9 @@ run_smoke() {
 
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
-# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
+# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill). A mutant with more
+# than one edit in its file separates them with {AND} in both the text to find and the replacement; each edit's text is
+# found exactly once in the file as the edits before it left it.
 #
 # Not here, with reasons (each is defense in depth behind a check that is mutated here, and stays):
 # - the agents folder's realpath check alone: an agents folder that is a link is refused by its lstat first; the
@@ -116,7 +118,7 @@ U7 a model outside the choices accepted|packages/mindstone-gateway/src/user-api.
 U8 a list that can't be read allows the default|packages/mindstone-gateway/src/user-api.ts|  if (allowlist.kind === "invalid") return { ok: false, code: "model_list_invalid", error: MODEL_LIST_INVALID_TEXT };|  if (false) return { ok: false, code: "model_list_invalid", error: MODEL_LIST_INVALID_TEXT };|FAIL UR3: a list that can't be read
 U9 with no list, any model accepted|packages/mindstone-gateway/src/user-api.ts|!choices.models.includes(body.model)) return refuse(422,|!(installModelAllowlist(config).kind === "unset" {PIPE}{PIPE} choices.models.includes(body.model))) return refuse(422,|FAIL GR4: a model outside the choices
 U9b no model offered reads as choices|packages/mindstone-gateway/src/user-api.ts|  return models.length ? { ok: true, models } : { ok: false, code: "no_models", error: NO_MODELS_TEXT };|  return { ok: true, models };|FAIL UR3: no routing.defaultModel
-U9c an agent alias offered as a model|packages/mindstone-gateway/src/user-api.ts|  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !isAgentModelAlias(model, config));|  const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : [];|FAIL UR3: an agent alias as the default
+U9c an agent alias offered as a model|packages/mindstone-gateway/src/user-api.ts|  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !namesAnAgent(model));|  const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : [];|FAIL UR3: an agent alias as the default
 U9d a model the install can't run offered|packages/mindstone-gateway/src/user-api.ts|  for (const model of candidates) if (isRecordModelId(model) && (await available(model))) models.push(model);|  for (const model of candidates) if (isRecordModelId(model)) models.push(model);|FAIL UR3: a list's choices
 U9e the creation refusal with no model dropped|packages/mindstone-gateway/src/user-api.ts|    if (!choices.ok) return refuse(503, { error: choices.error, code: choices.code, field: "model" });|    if (!choices.ok) return refuse(422, { error: modelNotAllowedText([]), code: "model_not_allowed", field: "model" });|FAIL GR3b: creates with a model no record can keep
 U10 the model changed by PATCH not refused|packages/mindstone-gateway/src/user-api.ts|    if (Object.hasOwn(body, "model")) return refuse(403,|    if (false) return refuse(403,|FAIL GR4: changing the model
@@ -223,7 +225,9 @@ SG3 a chat-scope signature accepted on the /user routes|packages/mindstone-gatew
 C1 the caller chosen by the raw role header|packages/mindstone-gateway/src/index.ts|    callerOf: (req) => turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)),|    callerOf: (req) => turnCallerOf(forwardedUser(req), req.headers["x-mindstone-user-role"] !== undefined),|FAIL UR6: raw headers with nothing recorded
 C2 the gate's role read from the raw header|packages/mindstone-gateway/src/index.ts|    userRoleOf: (req) => forwardedUser(req).userRole,|    userRoleOf: (req) => (typeof req.headers["x-mindstone-user-role"] === "string" ? req.headers["x-mindstone-user-role"] : undefined),|FAIL UR6: raw headers with nothing recorded gave the gate
 A546 the install's list of models read as unset|packages/mindstone-gateway/src/user-api.ts|  return modelAllowlist(config);|  return { kind: "unset" };|FAIL GR4: with the install's list
-U9f an agent alias in the install's list offered|packages/mindstone-gateway/src/user-api.ts|  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !isAgentModelAlias(model, config));|  const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback && !isAgentModelAlias(fallback, config) ? [fallback] : [];|FAIL UR3: an agent alias in the install's list
+U9f an agent alias in the install's list offered|packages/mindstone-gateway/src/user-api.ts|  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !namesAnAgent(model));|  const candidates = allowlist.kind === "list" ? [...allowlist.ids] : fallback && !namesAnAgent(fallback) ? [fallback] : [];|FAIL UR3: an agent alias in the install's list
+U9g a User agent may take a mindstone/ id|packages/mindstone-gateway/src/user-api.ts|  createUserAgent,\n  isAutoRecallEnabled,{AND}.filter((model) => !namesAnAgent(model));{AND}    if (typeof body.model === "string" && namesAnAgent(body.model)) return refuse(422,|  createUserAgent,\n  isAgentModelAlias,\n  isAutoRecallEnabled,{AND}.filter((model) => !isAgentModelAlias(model, config));{AND}    if (process.env.NEVER_MUT === "1" && typeof body.model === "string" && namesAnAgent(body.model)) return refuse(422,|FAIL GR4c: the options offer mindstone/later-agent
+U9h a create with a mindstone/ id not refused with its own sentence|packages/mindstone-gateway/src/user-api.ts|    if (typeof body.model === "string" && namesAnAgent(body.model)) return refuse(422,|    if (process.env.NEVER_MUT === "1" && typeof body.model === "string" && namesAnAgent(body.model)) return refuse(422,|FAIL GR4c: creating an agent on mindstone/later-agent
 K9 a chat-scope signature accepted on /user/agents/<id> paths|packages/mindstone-gateway/src/identity-signature.ts|  return { chat: turn {PIPE}{PIPE} models, request: !turn };|  return { chat: turn {PIPE}{PIPE} models {PIPE}{PIPE} pathname.startsWith("/user/agents/"), request: !turn };|FAIL GR0: a chat-scope signature (user) on GET /user/agents/options
 K9b a chat-scope signature accepted on POST /user/agents|packages/mindstone-gateway/src/identity-signature.ts|  return { chat: turn {PIPE}{PIPE} models, request: !turn };|  return { chat: turn {PIPE}{PIPE} models {PIPE}{PIPE} (method === "POST" && pathname === "/user/agents"), request: !turn };|FAIL GR0: a chat-scope signature (user) on POST /user/agents
 K11 a signature that doesn't verify accepted on /user/agents/<id> paths|packages/mindstone-gateway/src/identity-signature.ts|  if (!verified) return { ok: false, code: "identity_signature_invalid" };|  if (!verified && !input.target.startsWith("/user/agents/")) return { ok: false, code: "identity_signature_invalid" };|FAIL GR0: a role header changed after signing (user) on GET /user/agents/options
@@ -238,10 +242,17 @@ while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   if ! python3 -c '
 import sys
-path, find = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|")
-n = open(path).read().count(find)
-sys.exit(0 if n == 1 else "found %d times" % n)
-' "${PROJECT_ROOT}/${file}" "${find}"; then echo "SWEEP: ${name}: its text is not found exactly once in ${file}"; sweep_bad=$((sweep_bad + 1)); fi
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+path, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
+if len(finds) != len(replaces):
+    sys.exit("the text to find and the replacement have different numbers of edits")
+text = open(path).read()
+for k, (find, replace) in enumerate(zip(finds, replaces)):
+    n = text.count(find)
+    if n != 1:
+        sys.exit("edit %d found %d times" % (k + 1, n))
+    text = text.replace(find, replace)
+' "${PROJECT_ROOT}/${file}" "${find}" "${replace}"; then echo "SWEEP: ${name}: its text is not found exactly once in ${file}"; sweep_bad=$((sweep_bad + 1)); fi
   [[ -n "${expect}" ]] || { echo "SWEEP: ${name}: no expected failure"; sweep_bad=$((sweep_bad + 1)); }
 done <<<"${MUTANTS}"
 dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); print w[1] }' | sort | uniq -d)"
@@ -329,11 +340,16 @@ while IFS='|' read -r name file find replace expect; do
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
-path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+path, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
+if len(finds) != len(replaces):
+    sys.exit("the text to find and the replacement have different numbers of edits")
 text = open(path).read()
-if text.count(find) != 1:
-    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
-open(path, "w").write(text.replace(find, replace))
+for k, (find, replace) in enumerate(zip(finds, replaces)):
+    if text.count(find) != 1:
+        sys.exit(f"edit {k + 1}: the text to find occurs {text.count(find)} times in {path}")
+    text = text.replace(find, replace)
+open(path, "w").write(text)
 PY
   then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
   if anchors_only; then anchors_ok; continue; fi
@@ -341,14 +357,16 @@ PY
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys, re
-src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+src, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
 built = src.replace("/src/", "/dist/").replace(".ts", ".js")
 norm = lambda value: re.sub(r"\s+", " ", value).strip()
 text = norm(open(built).read())
-if norm(replace) not in text:
-    sys.exit(f"the mutant is not in {built}: {replace}")
-if text.count(norm(find)) > norm(replace).count(norm(find)):
-    sys.exit(f"the original is still in {built}: {find}")
+for find, replace in zip(finds, replaces):
+    if norm(replace) not in text:
+        sys.exit(f"the mutant is not in {built}: {replace}")
+    if text.count(norm(find)) > norm(replace).count(norm(find)):
+        sys.exit(f"the original is still in {built}: {find}")
 PY
   then broken+=("${name} (not in the build)"); continue; fi
   if run_smoke; then

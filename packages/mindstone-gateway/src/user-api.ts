@@ -29,7 +29,6 @@ import {
   approveProposedAction,
   checkApprovable,
   createUserAgent,
-  isAgentModelAlias,
   isAutoRecallEnabled,
   maxAgentsPerUser,
   multiUserEnabled,
@@ -108,13 +107,22 @@ export async function userModelChoices(
   if (allowlist.kind === "invalid") return { ok: false, code: "model_list_invalid", error: MODEL_LIST_INVALID_TEXT };
   const fallback = config?.routing?.defaultModel;
   // Never an agent alias (mindstone/<agent>), from the list or as the default: it names an agent, not a model, and a
-  // turn reads it as "this agent's model" (core's resolveAgentModelId), which a User agent's fixed model can't be.
-  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !isAgentModelAlias(model, config));
+  // turn reads it as "this agent's model" (core's resolveAgentModelId), which a User agent's fixed model can't be. Every
+  // id starting "mindstone/" is left out, not only the aliases of the agents configured now: an id that names no agent
+  // today can name one later (an Admin agent made with that id), and the User agent's turns would then run as it.
+  const candidates = (allowlist.kind === "list" ? [...allowlist.ids] : fallback ? [fallback] : []).filter((model) => !namesAnAgent(model));
   const models: string[] = [];
   // Only a model an agent's record can keep (provider/model), and that the install can run.
   for (const model of candidates) if (isRecordModelId(model) && (await available(model))) models.push(model);
   return models.length ? { ok: true, models } : { ok: false, code: "no_models", error: NO_MODELS_TEXT };
 }
+
+/** An id starting "mindstone/": it names an agent, now or once one is made with that id, so never a User agent's model. */
+export function namesAnAgent(model: string): boolean {
+  return model.startsWith("mindstone/");
+}
+
+export const AGENT_ID_NOT_MODEL_TEXT = "An id starting mindstone/ names an agent, not a model. Choose one of the models listed.";
 
 // --- Fields ---
 
@@ -331,6 +339,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     if (body.rankedRecall !== undefined && typeof body.rankedRecall !== "boolean") return refuse(422, { error: "Ranked Recall is on or off (true or false).", code: "ranked_recall_invalid", field: "rankedRecall" });
     const choices = await userModelChoices(config, installModelAllowlist(config), (model) => deps.modelAvailable(config, model));
     if (!choices.ok) return refuse(503, { error: choices.error, code: choices.code, field: "model" });
+    if (typeof body.model === "string" && namesAnAgent(body.model)) return refuse(422, { error: AGENT_ID_NOT_MODEL_TEXT, code: "model_not_allowed", field: "model" });
     if (typeof body.model !== "string" || !choices.models.includes(body.model)) return refuse(422, { error: modelNotAllowedText(choices.models), code: "model_not_allowed", field: "model" });
     let created;
     try {
