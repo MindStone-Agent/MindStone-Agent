@@ -122,7 +122,7 @@ The per-agent permission model and its table land in P4, ahead of routines and s
 
 These are the reasons an organization would choose it, and the adoption work above must not dilute them:
 
-- **Layered Continuity Architecture:** identity files, append-only transcripts as the record, ranked recall that can weight memories marked as having prevented a mistake, and auto-recall available on every surface.
+- **Layered Continuity Architecture:** identity files, append-only transcripts as the record, ranked recall that can weight memories marked as having prevented a mistake, and Ranked Recall available on every surface.
 - **Knowledge bases** with citations and external sources (folders, Obsidian vaults, URLs), with more sources designed.
 - **The persona system:** personas as overlays under the core persona, with skills, workflows, and knowledge bases, distributed as signed packs.
 - **An approval flow** for memory proposals, consequential connector sends, and connector mutations, set by policy, each recorded in the transcript.

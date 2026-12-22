@@ -697,7 +697,7 @@ Reads (`flow: read`, checked against the model of the turn doing the reading):
 
 | # | Read | Where today | Check |
 |---|---|---|---|
-| R1 | Auto recall (memory, transcripts, learned, KB) | `recallMindStoneMemory` (core `memory/recall.ts`), from `planMindStoneRoute` | filter, §2.4 |
+| R1 | Ranked Recall (memory, transcripts, learned, KB) | `recallMindStoneMemory` (core `memory/recall.ts`), from `planMindStoneRoute` | filter, §2.4 |
 | R2 | Memory tools | `runMemorySearch`, `runMemoryRead` (core `memory/search-tool.ts`) | filter search hits; `read` of an above-clearance id returns "withheld: Restricted" |
 | R3 | Sandbox `read`, `edit` | `createSandboxToolDefinitions` wraps each tool's `execute` (sandbox-tools.ts) | path → zone lookup before the call; result labelled and detector-scanned after (§5.4) |
 | R4 | Sandbox `bash` | same wrapper | output labelled at the folder's level plus detectors (§5.4) |

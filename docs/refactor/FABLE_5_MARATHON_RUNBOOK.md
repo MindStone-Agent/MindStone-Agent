@@ -327,7 +327,7 @@ Proof points:
 - structured memory files indexed;
 - SQLite backfill/maintenance works;
 - embedding vectorization stores embedded chunks;
-- Auto Recall injects relevant chunks;
+- Ranked Recall injects relevant chunks;
 - CLI chat recall reaches a real chat turn;
 - SCRI ranking/dedup works at smoke level;
 - sliding-window pruning preserves append-only transcript.
@@ -493,7 +493,7 @@ Minimum:
 - ingestion/index status;
 - source metadata/citations;
 - dedicated KB search path;
-- KB summaries/pointers eligible for Auto Recall;
+- KB summaries/pointers eligible for Ranked Recall;
 - smoke for ingest/search/citation.
 
 ### F. Multi-agent logical isolation
