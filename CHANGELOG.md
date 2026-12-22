@@ -99,7 +99,6 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - `npm run smoke:vertex-service-account-mutation` has 10 mutants: the old key order, `models.json` only, a key never read, no move at start, the move's checks dropped one at a time (made by the upgrade step, the provider's own secret, the old order's address, one regional Vertex host), the regional host check without its end anchor (a hand-edited location giving a host that only starts like Vertex's), and the one-address check dropped with the old order's check (alone it can't change the outcome, because a provider whose old order gives only the global host sends to one address in Pi's order). Each fails its own named check.
   - `smoke:stored-secret-owner`'s Vertex service account entry is now made by the enterprise route's own registration parser (name, api, the `{location}` base URL, the placeholder key, project and location), not typed values. That case is refused as a copy of another owner's key whatever the address, so the key order is covered by `smoke:vertex-service-account`, not by it.
 
-
 ## [0.3.14-beta] - 2026-12-21
 
 Tested with **MindStone Console 0.2.11-beta**.
