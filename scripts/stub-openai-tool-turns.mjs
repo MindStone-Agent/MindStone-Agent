@@ -19,6 +19,8 @@
 //   Delegation (#177): a parent trigger P-* calls the delegate tool, then answers "<trigger>-DONE";
 //   the child's task (its user message) is a C-* trigger:
 //   P-ONE, P-FOUR (four calls in one message), P-PROPOSE, P-INJECT, P-FAIL, P-EMPTY, P-HANG, P-SELF, P-BAD
+//   P-AFTER <agent> (#675): waits until STUB_OPENAI_RELEASE_FILE exists (at most 60 s), then calls delegate for that
+//   agent with the task "C-ECHO after", then answers "P-AFTER-DONE"
 //   C-ECHO: "CHILD-ANSWER-OK"   C-SLOW: waits STUB_OPENAI_CHILD_MS (default 1500), "CHILD-SLOW-DONE"
 //   C-PROPOSE: text and a memory proposal block   C-INJECT: text that tries to close the frame
 //   C-FAIL: HTTP 400   C-EMPTY: an empty answer   C-HANG: waits STUB_OPENAI_HANG_MS before "CHILD-LATE"
@@ -38,6 +40,7 @@
 //   anything else: "STUB-TOOL-TURNS-OK"
 // Each chat request's record also carries `delegateEnum`, the agents its delegate tool may name, when it
 // has one (#534). With STUB_OPENAI_BODIES set, each request's messages and tools are appended to that file.
+// STUB_OPENAI_PORT sets the port (0, any free port, when unset).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { handleOllamaDecisionRoutes, defaultAnswer, learningNeeds } from "./stub-systemone.mjs";
@@ -96,6 +99,11 @@ function plan(messages) {
   if (memoryCall) {
     if (toolResults === 0) return { content: "", toolCalls: [{ id: "call_m1", type: "function", function: { name: memoryCall[1], arguments: memoryCall[2] } }] };
     return { content: "M-CALL-DONE" };
+  }
+  const after = /^P-AFTER ([A-Za-z0-9_.-]+)$/.exec(userText.trim());
+  if (after) {
+    if (toolResults === 0) return { content: "", toolCalls: [delegateCall(1, after[1], "C-ECHO after")], waitForFile: process.env.STUB_OPENAI_RELEASE_FILE };
+    return { content: "P-AFTER-DONE" };
   }
   const parents = {
     "P-ONE": [["helper", "C-ECHO please answer"]],
@@ -158,12 +166,18 @@ function embed(text) {
   return vector.map((value) => value / norm);
 }
 
+/** Resolves once the file exists, or after 60 s. */
+async function waitForFile(path) {
+  const { existsSync } = await import("node:fs");
+  for (let waited = 0; waited < 600 && !existsSync(path); waited += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+}
+
 const server = createServer((req, res) => {
   const chunks = [];
   req.on("data", (chunk) => {
     chunks.push(chunk);
   });
-  req.on("end", () => {
+  req.on("end", async () => {
     // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
     const raw = Buffer.concat(chunks);
     const body = raw.toString("utf-8");
@@ -203,6 +217,8 @@ const server = createServer((req, res) => {
         const sentinels = SENTINELS.filter((sentinel) => body.includes(sentinel));
         appendFileSync(RECORD, `${JSON.stringify({ trigger, step, tools: (parsed.tools ?? []).map((t) => t?.function?.name), sentinels, startedAt, toolMessages, ...delegateEnumOf(parsed.tools) })}\n`);
       }
+      // P-AFTER: held after it is recorded, so a smoke can see the request arrive and act while it waits.
+      if (step.waitForFile) await waitForFile(step.waitForFile);
       // Smoke tests only: the whole request (messages and tools), for a byte-for-byte comparison.
       if (process.env.STUB_OPENAI_BODIES) appendFileSync(process.env.STUB_OPENAI_BODIES, `${JSON.stringify({ trigger, messages, tools: parsed.tools ?? [] })}\n`);
       const done = () => { if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ done: trigger, startedAt, finishedAt: Date.now() })}\n`); };
@@ -270,6 +286,6 @@ const server = createServer((req, res) => {
   });
 });
 
-server.listen(0, "127.0.0.1", () => {
+server.listen(Number(process.env.STUB_OPENAI_PORT ?? 0), "127.0.0.1", () => {
   console.log(JSON.stringify({ port: server.address().port }));
 });
