@@ -270,7 +270,7 @@ The name is shown on one line (line breaks, other control characters and format 
 
 | Entry point | How it names the agent | Answer |
 | --- | --- | --- |
-| `POST /v1/chat/completions`, a request that forwards a role (the Console's chat) | `model: "mindstone/<id>"`, or an unsigned owner's `metadata.agentId` | `200`, with the text as the assistant's reply (streamed when `stream` is true), and `mindstone: { persisted: false, code: "agent_removed" }` when not streamed. |
+| `POST /v1/chat/completions`, a request that forwards a role (the Console's chat) | `model: "mindstone/<id>"`, or an unsigned owner's `metadata.agentId` | `200`, with the text as the assistant's reply (streamed when `stream` is true), and `mindstone: { persisted: false, code: "agent_removed" }` when not streamed. The Console sends a chat's own `mindstone/<id>` after the agent has left its model list, from the chat itself and from a link that names it (mindstone-console #263), so this reply shows in that chat. |
 | `POST /v1/chat/completions`, any other caller | the same | `410`, OpenAI-style `error` with `type` `invalid_request_error`, `code` `agent_removed` and `message` the text, header `x-should-retry: false`. |
 | `POST /v1/responses` | the same | The same `410` for every caller. |
 | RPC `chat.send` (HTTP `/rpc`, and the WebSocket) | `params.agentId` | HTTP `410` with `x-should-retry: false`, `{ ok: false, error: { code: "agent_removed", message } }`; the WebSocket frame has the same body. |

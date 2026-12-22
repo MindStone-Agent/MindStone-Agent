@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **The API reference's removed-agents table says the Console now sends a removed agent's id from its chat and from a link** (mindstone-console #263), so the gateway's refusal shows in that chat. Docs only.
+
 ## [0.3.15-beta] - 2026-12-22
 
 Tested with **MindStone Console 0.2.12-beta**.
