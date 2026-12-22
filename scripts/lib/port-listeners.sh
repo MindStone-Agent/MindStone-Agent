@@ -7,7 +7,7 @@
 #   port_listener_pids PORT        prints the PIDs listening on PORT, one per line (nothing when this user sees none);
 #                                  returns 2 with neither tool, 3 when the lookup took longer than
 #                                  PORT_LISTENERS_TIMEOUT seconds (default 10; lsof can be slow on a busy machine),
-#                                  4 when the tool's answer isn't PIDs
+#                                  4 when the tool's answer isn't PIDs; 3 too when it can't make its temp file
 #   require_port_free PORT         exits 1 (FAIL setup) when PORT is in use, whoever holds it, or when it can't tell
 #   stop_port_listeners PORT [SIG] sends SIG (default TERM) to each listener; for cleanup, so it never exits, but says
 #                                  when it couldn't look
@@ -16,7 +16,7 @@
 
 # lsof counts only when it is the real one: BusyBox's lsof (Alpine) ignores its options and lists every open file.
 # Captured, not piped: under a smoke's pipefail, `grep -q` closing the pipe early made lsof's SIGPIPE a failure.
-port_listener_lsof_is_real() { local version; version="$(lsof -v 2>&1)" || true; [[ "${version}" == *[Rr]evision* ]]; }
+port_listener_lsof_is_real() { local version; version="$(lsof -v 2>&1)" || true; [[ "${version}" == *"revision: "* ]]; }
 
 port_listener_tool() {
   if command -v lsof >/dev/null 2>&1 && port_listener_lsof_is_real; then echo lsof
@@ -43,7 +43,7 @@ port_listeners_require() {
 # pipe, so a child the program leaves behind can't hold a caller's $(...) open past the limit.
 port_listeners_timed() {
   local limit="${PORT_LISTENERS_TIMEOUT:-10}" pid watcher rc=0 file
-  file="$(mktemp "${TMPDIR:-/tmp}/port-listeners.XXXXXX")" || return 1
+  file="$(mktemp "${TMPDIR:-/tmp}/port-listeners.XXXXXX" 2>/dev/null)" || return 125
   "$@" >"${file}" &
   pid=$!
   ( sleep "${limit}"; kill -ALRM "${pid}" 2>/dev/null; sleep 2; kill -KILL "${pid}" 2>/dev/null ) >/dev/null 2>&1 &
@@ -64,14 +64,18 @@ port_listener_pids() {
     # lsof exits 1 when nothing matches: that is a free port, not an error.
     out="$(port_listeners_timed lsof -t -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null)" || rc=$?
     if [[ "${rc}" == 142 ]]; then echo "lsof took longer than ${PORT_LISTENERS_TIMEOUT:-10}s to list port ${port}" >&2; return 3; fi
+    if [[ "${rc}" == 125 ]]; then echo "can't make a temp file in ${TMPDIR:-/tmp} to list port ${port}" >&2; return 3; fi
   else
     out="$(port_listeners_timed ss -ltnp "sport = :${port}" 2>/dev/null)" || rc=$?
     if [[ "${rc}" == 142 ]]; then echo "ss took longer than ${PORT_LISTENERS_TIMEOUT:-10}s to list port ${port}" >&2; return 3; fi
-    out="$(printf '%s\n' "${out}" | grep -o 'pid=[0-9]*' | cut -d= -f2)"
+    if [[ "${rc}" == 125 ]]; then echo "can't make a temp file in ${TMPDIR:-/tmp} to list port ${port}" >&2; return 3; fi
+    # A free port has no pid= at all: grep's "no match" is an empty answer, under errexit and pipefail too.
+    out="$(printf '%s\n' "${out}" | grep -o 'pid=[0-9]*' | cut -d= -f2)" || true
   fi
   [[ -z "${out}" ]] && return 0
-  # Only PIDs are an answer; anything else would be signalled as if it were one.
-  if printf '%s\n' "${out}" | grep -qvE '^[0-9]+$'; then echo "${tool} at $(command -v "${tool}") didn't answer with PIDs for port ${port}; install lsof or iproute2" >&2; return 4; fi
+  # Only PIDs are an answer; anything else would be signaled as if it were one (0 is the process group). No `grep -q`:
+  # under pipefail, grep closing the pipe early on a long answer made printf's SIGPIPE read as "all PIDs".
+  if printf '%s\n' "${out}" | grep -vE '^[1-9][0-9]*$' >/dev/null; then echo "${tool} at $(command -v "${tool}") didn't answer with PIDs for port ${port}; install lsof or iproute2" >&2; return 4; fi
   printf '%s\n' "${out}" | sort -u
 }
 

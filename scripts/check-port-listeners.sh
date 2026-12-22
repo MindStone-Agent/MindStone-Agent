@@ -5,15 +5,19 @@
 #       ends it; a free port lists nothing and passes require_port_free
 #   H2  with lsof and ss hidden from the PATH: port_listener_pids returns 2, require_port_free and
 #       port_listeners_require exit 1, each naming lsof and iproute2
-#   H3  with only BusyBox's lsof (a stand-in that ignores its options and lists open files): it doesn't count as a
-#       tool, and the message says why
-#   H4  with an lsof that answers with something other than PIDs: port_listener_pids returns 4 and nothing is signalled
+#   H3  with only BusyBox's lsof (a stand-in that ignores its options and lists open files, one of them with
+#       "revision" in its path): it doesn't count as a tool, and the message says why
+#   H4  with an lsof that answers with something other than PIDs: port_listener_pids returns 4 and nothing is signaled
+#       (the signals are written to a file by a stand-in kill); with one that answers 0 (the process group), the same
 #   H5  with an lsof that sees no listener while one holds the port (another user's, to lsof): require_port_free still
 #       fails, through its bind test
 #   H6  with an lsof that takes 30 s, and PORT_LISTENERS_TIMEOUT=1: port_listener_pids returns 3 within 5 s, and
 #       require_port_free fails (a lookup that couldn't finish is never a free port)
 #   H7  with a real lsof whose -v keeps writing after its revision line, under pipefail as in the smokes: it still
 #       counts as lsof (a piped `grep -q` made lsof's SIGPIPE read as "no lsof")
+#   H8  under pipefail, with an lsof whose answer is a long run of lines that aren't PIDs (one bad line, then 40000
+#       zeros): port_listener_pids returns 4 and nothing is signaled; and a lookup that can't make its temp file says
+#       so and returns 3, never an empty answer
 #   S0  every smoke that looks up a port (lsof, ss, fuser, netstat, /proc/net/tcp or the helper) is on this check's
 #       list, calls port_listeners_require, and runs no lookup tool itself
 #   S1  each smoke on the list, run with lsof and ss hidden: exits 1 within 5 s (before it builds or starts anything)
@@ -104,12 +108,17 @@ fake_lsof() {
   chmod +x "${dir}/lsof"
   echo "${dir}"
 }
-BUSYBOX="$(fake_lsof busybox 'printf "1\t/bin/busybox\t0\t/dev/null\n9\t/usr/local/bin/node\t0\t/dev/null\n"')"
+BUSYBOX="$(fake_lsof busybox 'printf "1\t/bin/busybox\t0\t/dev/null\n9\t/usr/local/bin/node\t0\t/dev/null\n12\t/var/lib/app/revision-history.db\n"')"
 rc=0; out="$(PATH="${BUSYBOX}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listeners_require; echo continued' 2>&1)" || rc=$?
 if [[ "${rc}" != 1 || "${out}" == *continued* || "${out}" != *"BusyBox"* || "${out}" != *"${MESSAGE}"* ]]; then fail "H3 busybox" "with only BusyBox's lsof, port_listeners_require returned ${rc}: ${out}"; else ok "H3: BusyBox's lsof doesn't count as a tool, and the message says so"; fi
 JUNK="$(fake_lsof junk 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) printf "1\t/bin/busybox\n0\n" ;; esac')"
-rc=0; out="$(PATH="${JUNK}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; kill() { echo "SIGNALLED $*"; }; r=0; port_listener_pids 1 || r=$?; echo "rc=$r"; stop_port_listeners 1' 2>&1)" || rc=$?
-if [[ "${out}" != *"rc=4"* || "${out}" == *SIGNALLED* || "${out}" != *"didn't answer with PIDs"* ]]; then fail "H4 junk" "an lsof answering with something other than PIDs gave: ${out}"; else ok "H4: an answer that isn't PIDs returns 4 and nothing is signalled"; fi
+: > "${TEMP}/signaled"
+rc=0; out="$(PATH="${JUNK}" SIGNALED="${TEMP}/signaled" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; kill() { if [[ "$1" == -TERM ]]; then echo "$*" >> "${SIGNALED}"; else builtin kill "$@"; fi; }; r=0; port_listener_pids 1 || r=$?; echo "rc=$r"; stop_port_listeners 1' 2>&1)" || rc=$?
+if [[ "${out}" != *"rc=4"* || -s "${TEMP}/signaled" || "${out}" != *"didn't answer with PIDs"* ]]; then fail "H4 junk" "an lsof answering with something other than PIDs gave: ${out}"; else ok "H4: an answer that isn't PIDs returns 4 and nothing is signaled"; fi
+ZERO="$(fake_lsof zero 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) echo 0 ;; esac')"
+: > "${TEMP}/signaled"
+rc=0; PATH="${ZERO}" SIGNALED="${TEMP}/signaled" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; kill() { if [[ "$1" == -TERM ]]; then echo "$*" >> "${SIGNALED}"; else builtin kill "$@"; fi; }; port_listener_pids 1 >/dev/null || exit $?; stop_port_listeners 1' 2>/dev/null || rc=$?
+if [[ "${rc}" != 4 || -s "${TEMP}/signaled" ]]; then fail "H4 zero" "an lsof answering 0 returned ${rc} and signaled: $(sort -u "${TEMP}/signaled" | tr '\n' ' ')"; else ok "H4: an answer of 0 (the process group) returns 4 and nothing is signaled"; fi
 BLIND="$(fake_lsof blind 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) exit 1 ;; esac')"
 node -e 'require("net").createServer().listen(Number(process.argv[1]), "127.0.0.1")' "$((PORT + 1))" &
 listener_pid=$!
@@ -127,6 +136,13 @@ if [[ "${out}" != *"rc=3"* || "${out}" == *continued* || "${rc}" != 1 || "${took
 CHATTY="$(fake_lsof chatty 'case "$1" in -v) echo "lsof version information: revision: 9.99"; i=0; while [ $i -lt 20000 ]; do echo "    compile-time option line $i"; i=$((i+1)); done ;; *) exit 1 ;; esac')"
 rc=0; out="$(PATH="${CHATTY}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_tool' 2>&1)" || rc=$?
 if [[ "${rc}" != 0 || "${out}" != lsof ]]; then fail "H7 chatty" "an lsof whose -v keeps writing didn't count as lsof under pipefail (exit ${rc}): ${out}"; else ok "H7: an lsof whose -v keeps writing still counts as lsof under pipefail"; fi
+
+BIGJUNK="$(fake_lsof bigjunk 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) echo junk; i=0; while [ $i -lt 40000 ]; do echo 0; i=$((i+1)); done ;; esac')"
+: > "${TEMP}/signaled"
+rc=0; PATH="${BIGJUNK}" SIGNALED="${TEMP}/signaled" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; kill() { if [[ "$1" == -TERM ]]; then echo "$*" >> "${SIGNALED}"; else builtin kill "$@"; fi; }; port_listener_pids 1 >/dev/null || exit $?; stop_port_listeners 1' 2>/dev/null || rc=$?
+if [[ "${rc}" != 4 || -s "${TEMP}/signaled" ]]; then fail "H8 long junk" "under pipefail, a long answer that isn't PIDs returned ${rc} and signaled: $(sort -u "${TEMP}/signaled" | tr '\n' ' ')"; else ok "H8: under pipefail, a long answer that isn't PIDs returns 4 and nothing is signaled"; fi
+rc=0; out="$(TMPDIR=/nonexistent-port-listeners bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_pids 1' 2>&1)" || rc=$?
+if [[ "${rc}" != 3 || "${out}" != *"can't make a temp file"* ]]; then fail "H8 temp file" "with no temp folder, port_listener_pids returned ${rc}: ${out}"; else ok "H8: a lookup that can't make its temp file returns 3 and says so"; fi
 
 # S1
 source scripts/lib/port-listeners.sh
