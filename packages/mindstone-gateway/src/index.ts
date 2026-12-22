@@ -488,6 +488,8 @@ import {
   parseEnterpriseRegistration,
   parseMcpServerUrl,
   removeIsolatedProvider,
+  MODELS_JSON_BUSY,
+  MODELS_JSON_LINK,
   literalConfigValue,
   MCP_CALL_TIMEOUT_MS,
   MCP_MAX_CALLS_PER_SESSION,
@@ -7711,7 +7713,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
           return;
         }
-        refuse(409, { error: "the isolated models.json can't be written; fix or remove it on the gateway host" }, { reason: "models_json_unwritable", provider: info.providerId });
+        const refusal = modelsJsonRefusal(result?.error ?? "", { error: "the isolated models.json can't be written; fix or remove it on the gateway host", reason: "models_json_unwritable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: info.providerId });
         return;
       }
       invalidateEnterpriseOrigins();
@@ -7790,7 +7793,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(async () => {
       const removed = removeIsolatedProvider(agentDir, providerId);
       if (removed.error) {
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: providerId });
+        const refusal = modelsJsonRefusal(removed.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: providerId });
         return;
       }
       if (providerId === "enterprise-vertex") rmSync(vertexServiceAccountPath(agentDir), { force: true });
@@ -7946,7 +7950,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }, { removeModelIds: notChatModels });
       if (result.error) {
         unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: presetId });
+        const refusal = modelsJsonRefusal(result.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: presetId });
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
@@ -8871,6 +8876,16 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
       ? "it doesn't load (the Personas page shows why)"
       : "there is no persona with that id";
   };
+}
+
+/**
+ * An admin route's 409 when a core models.json writer refuses (#500 plan 3.5): another process held the models.json
+ * lock past the wait ("models.json is busy; try again"), models.json is a link, or else `otherwise`.
+ */
+function modelsJsonRefusal(error: string, otherwise: { error: string; reason: string }): { error: string; reason: string } {
+  if (error === MODELS_JSON_BUSY) return { error: MODELS_JSON_BUSY, reason: "models_json_busy" };
+  if (error === MODELS_JSON_LINK) return { error: "the isolated models.json is a link; replace it with a file on the gateway host", reason: "models_json_link" };
+  return otherwise;
 }
 
 function realConfigPath(configPath: string): string {
