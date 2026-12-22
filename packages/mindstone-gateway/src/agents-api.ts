@@ -163,7 +163,7 @@ function readText(path: string): string | undefined {
  * file, no title, or a placeholder (core's isPlaceholderAgentName: setup's titles, or a scaffold such as the installer's), the agent has no name of its own yet
  * (`nameIsPlaceholder`), and its name is the Console's stand-in: "MindStone", or "MindStone (<id>)".
  */
-function nameOf(config: MindStoneConfig | undefined, configPath: string, id: string): { name: string; nameIsPlaceholder: boolean } {
+export function nameOf(config: MindStoneConfig | undefined, configPath: string, id: string): { name: string; nameIsPlaceholder: boolean } {
   // Through the one resolver (#674, core's resolveAgentFile): a file it refuses is another folder's and gives no name.
   const file = resolveAgentFile({ configPath, agentId: id, agent: config?.agents?.[id], kind: "identity" });
   const markdown = file.ok ? readText(file.path) : undefined;

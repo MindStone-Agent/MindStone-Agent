@@ -12,6 +12,7 @@ import { withFileLock } from "./file-lock.js";
 import {
   extraNetworkBlocksNote,
   extraPersonaBlocksNote,
+  extraRenameBlocksNote,
   extraSkillBlocksNote,
   NETWORK_DROPPED_NOTE_START,
   NETWORK_REFUSED_NOTE_START,
@@ -20,6 +21,9 @@ import {
   PERSONA_REFUSED_NOTE_START,
   PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
+  RENAME_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
+  RENAME_REFUSED_NOTE_START,
+  RENAME_WAITING_NOTE,
   SKILL_CLASH_EXTRA_NOTE,
   SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_NOTE,
@@ -30,6 +34,7 @@ import { parsePersonaProposal, PERSONA_TEXT_INVISIBLE, STACKED_MARKS, type Perso
 import { validateWorkflowDefinition, WORKFLOW_ID, type WorkflowDefinitionInput } from "../workflow/validate.js";
 import { builtinMindStoneSkills } from "../skills/artifacts.js";
 import { egressCardSentence, egressProposalRefusal, normalEgressHost } from "../security/egress-allow.js";
+import { MAX_PENDING_RENAMES, parseAgentRenameProposal, type AgentRenamePayload } from "./agent-rename.js";
 
 /**
  * Durable proposed-action store (issue #21, designed to be absorbed by the
@@ -52,7 +57,8 @@ export type ProposedActionKind =
   | "skill_install"
   | "workflow_create"
   | "persona_kb_create"
-  | "sandbox_egress";
+  | "sandbox_egress"
+  | "agent_rename";
 
 export type ProposedActionStatus = "pending" | "approved" | "rejected";
 
@@ -182,6 +188,8 @@ export type ProposedAction = {
   persona?: PersonaProposalPayload;
   /** sandbox_egress: the domain the sandbox may reach once approved (#220). */
   egress?: SandboxEgressPayload;
+  /** agent_rename: the agent's own name change, proposed from its owner's chat (#543). */
+  rename?: AgentRenamePayload;
   /** skill_install: the skill to draft and install on approval (#104). */
   skill?: SkillInstallPayload;
   /** persona_create: the existing components the persona lists (#125). */
@@ -806,7 +814,7 @@ function indentWidth(text: string): number {
  * spaces before it). It starts only where a run of spaces starts and reads a fence run only from its start
  * (the lookbehinds), so it is linear on long runs of either (#416 review; `smoke:persona-proposal-perf` times every pattern here).
  */
-const PARTIAL_OPENER_WITH_BODY = /(?<![ \t])[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
+const PARTIAL_OPENER_WITH_BODY = /(?<![ \t])[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network|name)-proposal[ \t]*\{/i;
 /**
  * Whether what follows the last fence run of a partial line may still become a proposal name: spaces, then
  * at most a language word and the start of a name. Split into words, not one pattern: the pattern it
@@ -1448,6 +1456,13 @@ export type ExtractedActionProposals = {
   egress?: SandboxEgressPayload;
   egressBlocksDropped?: number;
   egressProposalError?: string;
+  /**
+   * The first well-formed name change (#543): only `name`. Never repaired (the name is what the owner approves), so a
+   * refused one is never in `refusedBlocks`.
+   */
+  rename?: { name: string };
+  renameBlocksDropped?: number;
+  renameProposalError?: string;
   /** A memory block that couldn't be read (no reply note: memory refusals stay silent there, as before; #448 repairs them). */
   memoryProposalError?: string;
   /** A calendar block that couldn't be read (no reply note, as before; #448 repairs it). */
@@ -1579,6 +1594,9 @@ export function extractActionProposals(
   let egressBlocks = 0;
   let egress: SandboxEgressPayload | undefined;
   let egressProposalError: string | undefined;
+  let renameBlocks = 0;
+  let rename: { name: string } | undefined;
+  let renameProposalError: string | undefined;
   let memoryBlocks = 0;
   let memoryProposalError: string | undefined;
   let calendarProposalError: string | undefined;
@@ -1599,6 +1617,7 @@ export function extractActionProposals(
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
     if (fenceKind === "network") egressBlocks += 1;
+    if (fenceKind === "name") renameBlocks += 1;
     if (fenceKind === "memory") memoryBlocks += 1;
     try {
       const parsed = JSON.parse(body);
@@ -1649,6 +1668,14 @@ export function extractActionProposals(
             refuse("network", blockIndex, body, decisiveFieldsRepairable("network", body));
           } else egress = read;
         }
+      } else if (fenceKind === "name") {
+        // A name change (#543): only `name`. Any other field (an agent id, a path) is refused on purpose, and no name
+        // block is ever repaired: the name is the thing approved.
+        if (!rename) {
+          const read = parseAgentRenameProposal(parsed);
+          if ("error" in read) renameProposalError ??= read.error;
+          else rename = read;
+        }
       } else if (fenceKind === "skill") {
         if (!skill) {
           skill = parseSkillProposal(parsed);
@@ -1680,6 +1707,7 @@ export function extractActionProposals(
       if (fenceKind === "persona" && !persona) personaProposalError ??= unterminated ? "its block never closes, and what follows the fence isn't valid JSON" : "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "skill" && !skill) skillProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "network" && !egress) egressProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "name" && !rename) renameProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "memory" && !memory) memoryProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "calendar") calendarProposalError ??= "its block isn't valid JSON, or couldn't be read";
       const kind = fenceKind as RepairableProposalKind;
@@ -1702,6 +1730,8 @@ export function extractActionProposals(
     ...(skill ? { skillBlocksDropped: skillBlocks - 1 } : skillBlocks ? { skillProposalError } : {}),
     egress,
     ...(egress ? { egressBlocksDropped: egressBlocks - 1 } : egressBlocks ? { egressProposalError } : {}),
+    rename,
+    ...(rename ? { renameBlocksDropped: renameBlocks - 1 } : renameBlocks ? { renameProposalError } : {}),
     ...(!memory && memoryBlocks && memoryProposalError ? { memoryProposalError } : {}),
     ...(calendarProposalError ? { calendarProposalError } : {}),
     ...refusedBlocksOf(firstRefused, { persona: !persona && personaProposalError, skill: !skill && skillBlocks && skillProposalError, network: !egress && egressBlocks && egressProposalError, memory: !memory && memoryBlocks && memoryProposalError, calendar: calendarProposalError }),
@@ -1810,6 +1840,17 @@ export function applyActionProposalDiscipline(params: {
   /** The domains the sandbox may already reach (`sandbox.egress.allow`), so one already there isn't proposed again. */
   egressAllowed?: () => readonly string[];
   /**
+   * Whether this turn may propose a name change for its own agent (#543): the owner's chat turns only, never a User
+   * agent's (its owner has no route to decide it yet), an App Engine run or a delegated agent. Otherwise a name block is
+   * stripped and dropped, and the reply says so.
+   */
+  allowRename?: boolean;
+  /**
+   * The agent a name change is for and its name now, by the Agents page's rule (the stand-in counted), or undefined when
+   * this turn's agent isn't one the Agents page can rename. Read only when the reply has a name block.
+   */
+  currentName?: () => { agentId: string; name: string; isPlaceholder: boolean } | undefined;
+  /**
    * What this install has (#160): a persona proposal that names anything else
    * is dropped in the turn, and the reply says which id, so the agent can
    * propose again rather than leave a card that can only be rejected.
@@ -1895,6 +1936,24 @@ export function applyActionProposalDiscipline(params: {
           ? "too many network proposals are already waiting on the Approvals page; approve or reject those first"
           : undefined;
   const egress = egressWanted && !egressDrop ? egressWanted : undefined;
+  // A name change (#543): dropped, and said, when this agent can't be renamed here, the name is already its own, or one
+  // for this agent is already waiting. Nothing is decided from model output: a newer name never replaces a waiting one.
+  const renameWanted = params.allowRename ? extracted.rename : undefined;
+  const renameTarget = renameWanted ? params.currentName?.() : undefined;
+  const pendingRenames = renameTarget ? pending.filter((action) => action.kind === "agent_rename" && action.rename?.agentId === renameTarget.agentId).length : 0;
+  const renameDrop: { reason: string; text: string } | undefined = !renameWanted
+    ? undefined
+    : !renameTarget
+      ? { reason: "rename_not_here", text: "this agent's name can't be changed from chat; an Admin renames it on the Agents page" }
+      : !renameTarget.isPlaceholder && renameTarget.name === renameWanted.name
+        ? { reason: "rename_not_needed", text: "that is already this agent's name" }
+        : pendingRenames >= MAX_PENDING_RENAMES
+          ? { reason: "rename_waiting", text: "a name change for this agent is already waiting" }
+          : undefined;
+  const rename = renameWanted && renameTarget && !renameDrop ? { target: renameTarget, to: renameWanted.name } : undefined;
+  const renameRefusedHere = !params.allowRename && Boolean(extracted.rename || extracted.renameProposalError);
+  const renameInvalid = params.allowRename ? extracted.renameProposalError : undefined;
+  const extraRenameBlocks = params.allowRename && extracted.rename ? extracted.renameBlocksDropped ?? 0 : 0;
   // A dropped proposal is said, not swallowed: the owner reads why in the reply.
   const refused = params.allowPersona
     ? extracted.personaProposalError ?? (unknownComponent ? (/; list the /.test(unknownComponent) ? unknownComponent : `${unknownComponent}; list only the ids your instructions give for this install, or leave the list out`) : undefined)
@@ -1928,6 +1987,10 @@ export function applyActionProposalDiscipline(params: {
     egressDrop ? `${NETWORK_DROPPED_NOTE_START}${egressDrop}.)` : "",
     params.allowNetwork && extracted.egressProposalError ? `${NETWORK_REFUSED_NOTE_START}${extracted.egressProposalError}.)` : "",
     params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? extraNetworkBlocksNote(extracted.egressBlocksDropped!) : "",
+    renameRefusedHere ? RENAME_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE : "",
+    renameInvalid ? `${RENAME_REFUSED_NOTE_START}${renameInvalid}.)` : "",
+    renameDrop ? (renameDrop.reason === "rename_waiting" ? RENAME_WAITING_NOTE : `${RENAME_REFUSED_NOTE_START}${renameDrop.text}.)`) : "",
+    extraRenameBlocks > 0 ? extraRenameBlocksNote(extraRenameBlocks) : "",
   ].filter(Boolean).join("\n\n");
   // Every drop is in the transcript too, not only in the reply (#125 review).
   const drops: Array<{ reason: string; text: string }> = [
@@ -1941,9 +2004,18 @@ export function applyActionProposalDiscipline(params: {
     ...(egressDrop ? [{ reason: "network_not_needed_or_capped", text: `network proposal dropped: ${egressDrop}` }] : []),
     ...(params.allowNetwork && extracted.egressProposalError ? [{ reason: "invalid_network_proposal", text: `network proposal dropped: ${extracted.egressProposalError}` }] : []),
     ...(params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? [{ reason: "extra_network_blocks", text: `${extracted.egressBlocksDropped} other network block(s) dropped: one per reply` }] : []),
+    ...(renameRefusedHere ? [{ reason: "rename_not_from_this_chat", text: "name change proposal dropped: name changes can't be proposed from this chat" }] : []),
+    ...(renameInvalid ? [{ reason: "invalid_rename_proposal", text: `name change proposal dropped: ${renameInvalid}` }] : []),
+    ...(renameDrop ? [{ reason: renameDrop.reason, text: `name change proposal dropped: ${renameDrop.text}` }] : []),
+    ...(extraRenameBlocks > 0 ? [{ reason: "extra_rename_blocks", text: `${extraRenameBlocks} other name block(s) dropped: one per reply` }] : []),
   ];
   for (const drop of drops) {
     if (/network|skill/.test(drop.reason)) continue;
+    // A name change's reason code and where it came from: never the name (#543).
+    if (/rename/.test(drop.reason)) {
+      params.logProposal?.(`[mindstone] name change proposal ${drop.reason === "extra_rename_blocks" ? "other blocks dropped" : "refused"} (${drop.reason}, ${params.origin})`);
+      continue;
+    }
     // The reason code, the persona's id and where it came from: the reason itself is in the transcript.
     const id = extracted.persona?.id;
     const what = drop.reason === "components_dropped" ? "recorded with listed ids left out" : drop.reason === "extra_persona_blocks" ? "other blocks dropped" : "refused";
@@ -1957,11 +2029,11 @@ export function applyActionProposalDiscipline(params: {
         text: drop.text,
         source: params.source,
         runId: params.runId,
-        metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
+        metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : /rename/.test(drop.reason) ? "rename_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
       }, params.paths ? { paths: params.paths } : {}))
     : [];
   const mutations = params.allowConnectorMutations === false ? [] : extracted.mutations;
-  if (!extracted.memory && !mutations.length && !persona && !skill && !egress) {
+  if (!extracted.memory && !mutations.length && !persona && !skill && !egress && !rename) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
   }
   const approvals = {
@@ -2050,6 +2122,18 @@ export function applyActionProposalDiscipline(params: {
           // never in the summary, which the list, the audit and the transcript events carry.
           summary: egressCardSentence(egress.domain),
           egress,
+        })]
+      : []),
+    ...(rename
+      ? [approvals.propose({
+          kind: "agent_rename",
+          connectorId: params.origin,
+          sessionKey: params.sessionKey,
+          agentId: params.agentId,
+          createdAt: new Date().toISOString(),
+          // Both names through summaryText: a summary reaches logs and the TUI as it is.
+          summary: `name change proposal from ${params.origin}: ${summaryText(rename.target.name)} to ${summaryText(rename.to)}`,
+          rename: { agentId: rename.target.agentId, from: rename.target.name, fromIsPlaceholder: rename.target.isPlaceholder, to: rename.to },
         })]
       : []),
     ...mutations.map((mutation) =>

@@ -38,7 +38,7 @@ a new agent gets no USER.md path|W1|packages/mindstone-gateway/src/agents-write.
 a starter identity is written raw|W1|packages/mindstone-core/src/identity/agent-identity-file.ts|      ? asData(agentIdentityText(params.identity.text)).trim()|      ? agentIdentityText(params.identity.text).trim()
 a change writes the whole entry from the body|W1b|packages/mindstone-gateway/src/agents-write.ts|    const was = entry.description;|    for (const key of Object.keys(entry)) if (key !== "id" && key !== "identityPath") delete entry[key];\n    const was = entry.description;
 the name length is unchecked|W2|packages/mindstone-core/src/config/agent-name.ts|  if (length > AGENT_NAME_MAX_CHARS) return|  if (length > AGENT_NAME_MAX_CHARS * 10) return
-names are compared case-sensitively|W2|packages/mindstone-core/src/config/agent-name.ts|  return name.trim().normalize("NFKC").toLowerCase();|  return name.trim().normalize("NFKC");
+names are compared case-sensitively|W2|packages/mindstone-core/src/config/agent-name.ts|  return name.trim().normalize("NFKC").replace(/\uFE0F/g, "").toLowerCase();|  return name.trim().normalize("NFKC").replace(/\uFE0F/g, "");
 a ua- id is made from a name|W3|packages/mindstone-gateway/src/agents-write.ts|    if (hasUserAgentIdPrefix(slug)) refuse(|    if (hasUserAgentIdPrefix(slug) && Date.now() < 0) refuse(
 a folder in agents/ doesn't take an id|W3|packages/mindstone-gateway/src/agents-write.ts|return found.ok {PIPE}{PIPE} found.reason !== "missing"; })() };|return Boolean(found) && Date.now() < 0; })() };
 ids are compared in one case|W3|packages/mindstone-gateway/src/agents-write.ts|  const taken = new Set(Object.keys(config.agents ?? {}).map((id) => id.toLowerCase()));|  const taken = new Set(Object.keys(config.agents ?? {}).map((id) => id));
@@ -125,10 +125,10 @@ the switch reads an emptied list as set in config|P10|packages/mindstone-gateway
 the delegate rule reads an empty mayAsk as anyone|P12|packages/mindstone-gateway/src/delegate.ts|askable(id) && (!mayAsk {PIPE}{PIPE} mayAsk.has(id));|askable(id) && (!mayAsk {PIPE}{PIPE} mayAsk.size === 0 {PIPE}{PIPE} mayAsk.has(id));
 the raw route takes a case twin|W16|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configAgentIdCaseTwinIssues(config, options.before));|  void configAgentIdCaseTwinIssues;
 a case twin is removed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin));|  if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin));
-a case twin is renamed|W16|packages/mindstone-gateway/src/agents-write.ts|      if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");|      if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin), "name");
+a case twin is renamed|W16|packages/mindstone-gateway/src/agents-write.ts|  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");|  if (twin !== undefined && Date.now() < 0) refuse(409, "case_twin", caseTwinText(id, twin), "name");
 the doctor doesn't name case twins|W16|packages/mindstone-core/src/doctor/doctor.ts|    if (twins.length > 0) check(|    if (Date.now() < 0) check(
 a rewritten list keeps a removed agent's id|W13|packages/mindstone-gateway/src/agents-write.ts|  return list.filter((entry) => ids.has(entry));|  return [...list];
-setup's title is taken as a name|W2|packages/mindstone-core/src/config/agent-name.ts|  if (SETUP_AGENT_TITLE.test(value.trim())) return|  if (Date.now() < 0) return
+setup's title is taken as a name|W2|packages/mindstone-core/src/config/agent-name.ts|  if (SETUP_AGENT_TITLE.test(value.trim().normalize("NFKC"))) return|  if (Date.now() < 0) return
 a record that can't be written fails the removal|W10|packages/mindstone-gateway/src/agents-write.ts|    return "The record of removed agents (admin/removed-agents.json) couldn't be written.";|    throw new Error("record");
 a body that doesn't parse is not audited|W12|packages/mindstone-gateway/src/agents-write.ts|    deps.audit({ action: "refused", status: 400,|    void ({ action: "refused", status: 400,
 a 405 is not audited|W12|packages/mindstone-gateway/src/agents-api.ts|    deps.refused?.(req, { status: 405,|    if (Date.now() < 0) deps.refused?.(req, { status: 405,
