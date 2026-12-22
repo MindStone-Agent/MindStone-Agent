@@ -11,7 +11,8 @@
 // - max_tokens / max_completion_tokens is honoured (a longer reply is cut there with finish "length"), unless
 //   STUB_IGNORE_MAX=1 (a provider that writes past the budget it was given).
 // - A turn's user message "TURN-NN FILL calls=K files=a,b,..." makes the turn a tool loop of K `read` calls (one per
-//   file, cycling), then the reply "ACK TURN-NN".
+//   file, cycling), then the reply "ACK TURN-NN" (the turn's own marker: a reply naming another turn's was written
+//   without the turn's request).
 // - Summary requests (Pi's "context summarization assistant" system prompt) follow STUB_SUMMARY, or the first word of
 //   the file STUB_CONTROL when it exists (so a smoke can switch it between turns):
 //     short  a short summary;
@@ -20,7 +21,7 @@
 //            STUB_SUMMARY_ADD tokens; the first history is STUB_SUMMARY_FIRST tokens (default: the same as the add).
 //            With the gateway's condense ask in the request, STUB_CONDENSE=obey keeps 30% of the previous history and
 //            adds STUB_SUMMARY_ADD; STUB_CONDENSE=ignore writes as if it wasn't asked.
-//   A split turn's prefix summary (Pi's "# Conversation" prompt) is always short.
+//   A split turn's prefix summary (Pi's "# Conversation" prompt) is short, or STUB_PREFIX_CJK dense characters.
 // - Each request is appended to STUB_RECORD as one JSON line.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -108,6 +109,10 @@ function previousHistory(prompt) {
 }
 
 let seq = 0;
+/** The tool calls made for each turn marker. */
+const callsMade = new Map();
+/** STUB_PREFIX_CJK=N: a split turn's prefix summary is N CJK characters (dense: one token each), for a lopsided pair. */
+const PREFIX_CJK = Number(process.env.STUB_PREFIX_CJK ?? 0);
 createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => { body += chunk; });
@@ -133,7 +138,11 @@ createServer((req, res) => {
     const turnText = turnIndex >= 0 ? textOf(messages[turnIndex].content) : "";
     const marker = (turnText.match(/TURN-\d+/g) ?? []).at(-1) ?? "no-marker";
     const fill = turnText.match(/FILL calls=(\d+) files=([\w.,-]+)/);
-    const callsSoFar = turnIndex >= 0 ? messages.slice(turnIndex + 1).filter((m) => m?.role === "tool").length : 0;
+    // A turn's progress: the tool results it was sent, or the calls this stub already made for its marker, whichever
+    // is more (a turn whose oldest exchanges were left out carries on where it was, as a model that read the latest
+    // result does).
+    const sentResults = turnIndex >= 0 ? messages.slice(turnIndex + 1).filter((m) => m?.role === "tool").length : 0;
+    const callsSoFar = Math.max(sentResults, callsMade.get(marker) ?? 0);
     seq += 1;
 
     let kind = isSummary ? (users[0].includes("<conversation>") ? "summary-history" : "summary-prefix") : "turn";
@@ -152,6 +161,9 @@ createServer((req, res) => {
       previousHistoryTokens = count(previous);
       if (mode === "fail") {
         finish = "length"; reply = "## Goal";
+      } else if (kind === "summary-prefix" && PREFIX_CJK > 0) {
+        // The request it summarizes (Pi's prefix summary names it), then dense text.
+        reply = `## Original Request\n${[...new Set(allText.match(/TURN-\d+/g) ?? [])].join(", ")}\n${"系统记录了异常登录来源地址不在允许列表中".repeat(Math.ceil(PREFIX_CJK / 20)).slice(0, PREFIX_CJK)}`;
       } else if (kind === "summary-prefix" || mode !== "grow") {
         reply = `## Original Request\nSTUB-SUMMARY ${seq}: the earlier part covered ${[...new Set(allText.match(/TURN-\d+/g) ?? [])].join(", ") || "nothing marked"}.`;
       } else if (!previous) {
@@ -165,6 +177,7 @@ createServer((req, res) => {
     } else if (fill && callsSoFar < Number(fill[1]) && Array.isArray(parsed.tools) && parsed.tools.some((tool) => tool?.function?.name === "read")) {
       const files = fill[2].split(",");
       toolCall = { id: `call_${seq}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: files[callsSoFar % files.length] }) } };
+      callsMade.set(marker, callsSoFar + 1);
       finish = "tool_calls";
       completion = count(JSON.stringify(toolCall));
     } else {
