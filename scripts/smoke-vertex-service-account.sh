@@ -22,7 +22,8 @@
 #   V8  unchanged: the binding moves to the location's host (the control the other three differ from)
 #   V9  the binding was made by a registration, not the upgrade step: it stays
 #   V10 models.json holds the placeholder, not the marker, so the old order didn't give the global host: it stays
-#   V11 auth.json's location is hand-edited to one that puts the address off Google: it stays
+#   V11 auth.json's location is hand-edited to one that puts the address off Google, on a host that starts like a
+#       Vertex one (us-central1-aiplatform.googleapis.com.evil.example): it stays
 #   V6  nothing else left the box (every other address is refused by the network guard); checked last
 # Google's token endpoint and Vertex are answered by a local stub through a network guard loaded into the gateway;
 # every other address that isn't loopback is refused. The service accounts are throwaway: fresh RSA keys made here, a
@@ -399,8 +400,8 @@ const stayed = (result) => result.moved.length === 0 && result.record?.address =
 
 // V11
 {
-  const result = moveOnCopy((files) => { files.auth["enterprise-vertex"].env.GOOGLE_CLOUD_LOCATION = "evil.example#"; });
-  if (result.atUse.length !== 1 || /googleapis\.com/.test(result.atUse[0])) fail("V11 setup", `the hand-edited location doesn't put the address off Google: ${JSON.stringify(result.atUse)}`);
+  const result = moveOnCopy((files) => { files.auth["enterprise-vertex"].env.GOOGLE_CLOUD_LOCATION = "us-central1-aiplatform.googleapis.com.evil.example#"; });
+  if (result.atUse.length !== 1 || /\.googleapis\.com:443$/.test(result.atUse[0])) fail("V11 setup", `the hand-edited location doesn't put the address off Google: ${JSON.stringify(result.atUse)}`);
   else if (!stayed(result)) fail("V11 host", `a binding was moved to ${JSON.stringify(result.moved.map((entry) => entry.to))}, off Google's Vertex hosts: record ${JSON.stringify(result.record)}`);
   else ok(`V11: with a hand-edited location (address ${result.atUse[0]}) the binding stays at the global host`);
 }
