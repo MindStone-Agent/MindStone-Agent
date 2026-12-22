@@ -73,7 +73,8 @@ trap cleanup EXIT
 # Nothing of a live install's environment reaches these gateways: every folder they write is under the temp dir.
 unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_API_KEY HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy \
   MINDSTONE_AGENT_CONFIG MINDSTONE_AGENT_TOKEN_DIR MINDSTONE_AGENT_VECTOR_DIR MINDSTONE_AGENT_TRANSCRIPT_DIR MINDSTONE_AGENT_MEMORY_DIR MINDSTONE_AGENT_JOURNAL_DIR \
-  MINDSTONE_AGENT_LOG_PATH MINDSTONE_AGENT_MEMORY_INDEX_PATH MINDSTONE_AGENT_GATEWAY_HOST PI_CODING_AGENT_SESSION_DIR PI_PACKAGE_DIR MSA_ALLOW_HOST_PROVIDER_ENV
+  MINDSTONE_AGENT_LOG_PATH MINDSTONE_AGENT_MEMORY_INDEX_PATH MINDSTONE_AGENT_GATEWAY_HOST PI_CODING_AGENT_SESSION_DIR PI_PACKAGE_DIR MSA_ALLOW_HOST_PROVIDER_ENV \
+  MINDSTONE_SKILL_FILES_DIR MINDSTONE_EGRESS_ALLOW_FILE
 # Set for every gateway: an API key, not the location, is what makes a Vertex address global (C2).
 export GOOGLE_CLOUD_LOCATION="us-central1"
 export STUB_LOG="${TEMP_ROOT}/stub.log"
@@ -340,7 +341,7 @@ PY
 # the gateway's), and stop it.
 start_gateway() {
   if curl -s -o /dev/null "http://127.0.0.1:${GATEWAY_PORT}/health"; then echo "FAIL setup: port ${GATEWAY_PORT} answers before $1's gateway starts" >&2; exit 1; fi
-  export GATEWAY_LOG_FROM="$(wc -c <"${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" 2>/dev/null | tr -d ' ' || echo 0)"
+  export GATEWAY_LOG_FROM="$(wc -c 2>/dev/null <"${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" | tr -d ' ' || echo 0)"
   ( cd "$1" && exec env NODE_OPTIONS="--import=file://${TEMP_ROOT}/net-guard.mjs" ./scripts/start-gateway.sh ) >>"${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" 2>&1 &
   gateway_pid=$!
   local up=0
