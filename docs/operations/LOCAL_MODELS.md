@@ -114,7 +114,9 @@ same address. A provider's address is where Pi sends its requests, worked out as
   `baseUrl` (on any other API these variables are not read);
 - Vertex's API: the `baseUrl` unless it holds `{location}`, then Google's Vertex host: the global one with an API
   key or with `GOOGLE_CLOUD_LOCATION` unset or `global`, else the location's (a `{location}` template on another API
-  is sent as written);
+  is sent as written). The key is read as Pi reads it: from the provider's `auth.json` entry when it has one, else
+  `models.json`'s `apiKey`, so a service account registration (`<gcp-service-account>` in `auth.json`) is at the
+  location's host;
 - Bedrock's API: the `baseUrl`, unless it is a standard Bedrock runtime host and a region is set (the model id's
   ARN, `AWS_REGION` or `AWS_DEFAULT_REGION`), then that region's runtime host; a proxy named in the provider's own
   env (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, either case) is one more address (`proxy:<id>`), so a key bound to
@@ -213,7 +215,10 @@ doctor), unless another name of the same file has an owner.
 then to the address it is sent to then (`boundBy: "upgrade"` in `<dataDir>/admin/secret-owners.json`), once: the
 marker `<dataDir>/admin/secret-bindings-migrated` records that it ran. A provider whose requests go to more than
 one address is left unbound. The doctor warns about each one (`secrets.boundAtUpgrade.<name>`); if that isn't the
-address the key was entered for, enter it again in its owner's own setting.
+address the key was entered for, enter it again in its owner's own setting. One correction runs at every start:
+0.3.14-beta's step bound a Vertex service account provider's key to Google's global host, so a binding the step made
+there moves to the location's own Vertex host when that is the one host the provider sends to now (logged as
+`stored secrets moved to the address their Vertex provider sends to`).
 
 **The fix, by kind**, in the words every refusal and the doctor use (local providers and Ollama Cloud use the
 texts above):
@@ -415,6 +420,10 @@ npm run smoke:local-route          # fresh runtime -> wizard-equivalent registra
 npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
 npm run smoke:local-provider-keys  # a local provider's and Ollama Cloud's key sources, at every layer
 npm run smoke:stored-secret-owner  # a stored secret used only by its owner, at every reader and in the doctor
+npm run smoke:vertex-service-account  # Vertex registered through the admin API, turns and Tests through Pi
+                                      # (Google stubbed), and the move of bindings 0.3.14-beta's upgrade made
+OLD_TREE=<built v0.3.14-beta> PRE_TREE=<built v0.3.13-beta> npm run smoke:vertex-upgrade
+                                      # opt-in: a real upgrade from those trees to this one, on one runtime dir
 ```
 
 ## Decision models (tev1, nimble)

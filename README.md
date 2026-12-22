@@ -100,7 +100,7 @@ whole-suite number.
 
 **Enterprise model endpoints (#126): smoke-tested, not live-validated** (the website labels them Preview). The Console registers Azure OpenAI in Microsoft Foundry, Amazon Bedrock and Google Vertex AI (with keys), and OpenAI-compatible gateways, each with a Test that sends one short message through the endpoint. None has been tested against a live service yet:
 - **Azure, Bedrock and OpenAI-compatible gateways:** registration is smoke-tested through the admin API, and the Test against local stubs of their APIs (`smoke:enterprise-endpoints`). The Console journey's J11 also drives Azure through the Console against a stub; it counts in the gate only with `UAT_EXPECT_ENTERPRISE=1`.
-- **Vertex:** registration is smoke-tested through the admin API; its Test hasn't run, not even against a stub.
+- **Vertex:** registration, the Test and chat turns are smoke-tested through the admin API against a local stub of Google's token endpoint and Vertex (`smoke:vertex-service-account`; after an upgrade from 0.3.13-beta and 0.3.14-beta, `smoke:vertex-upgrade`). With a service account key, the Test and turns are signed by that service account and sent to the location's own Vertex host. With an API key, a turn is checked as far as Pi sending it to Google's global host with the key; no answer to it is shown, not even from the stub.
 
 Entra ID sign-in is planned (#393), and keyless workload identity for model endpoints (#390).
 
