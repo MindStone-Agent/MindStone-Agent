@@ -464,7 +464,7 @@ calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. 
 is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".
 
 **The recall check** (`memory.recallCheck.enabled`, opt-in and off) also uses the decision model: it asks of each
-auto-recalled memory whether it could help the reply, and leaves out the ones the model is sure it couldn't. Measured
+memory Ranked Recall puts in the prompt whether it could help the reply, and leaves out the ones the model is sure it couldn't. Measured
 on the labelled probe set (47 cases, 88 relevant memories) at 2c52655: no model and wording reached zero relevant
 memories wrongly dropped. tev1 can't be both safe and useful at filtering (the wording that drops near misses also
 drops relevant memories). nimble with the default `useful` framing is the best measured, 1 of 88 wrongly dropped (about

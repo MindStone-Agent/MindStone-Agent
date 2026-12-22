@@ -44,13 +44,13 @@ Scoring by words over indexed entries, by the knowledge bases' own word rule
 keeps its own); each hit carries its citation and summary. Parts of an
 uploaded document that has been removed are left out at once.
 
-## Auto Recall participation
+## Ranked Recall participation
 
 When a KB is indexed, each source contributes one **summary + pointer**
 document (memory kind `kb`) to the automatic recall used by
 chat and Gateway routes — the document carries the per-section citations and
 points at `mindstone kb search <id>` for full content. Full section bodies are
-never injected via Auto Recall. The exception is a document uploaded through
+never injected via Ranked Recall. The exception is a document uploaded through
 the admin API (#279): each of its parts is a recall document of its own, and a
 part that is recalled is put in the prompt whole (see "Uploaded documents"
 below).

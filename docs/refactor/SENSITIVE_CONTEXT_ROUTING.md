@@ -502,13 +502,13 @@ Current memory strategy:
 
 ```text
 standing context stays thin
-per-turn auto-recall injects selected memory/transcript hits
+per-turn Ranked Recall injects selected memory/transcript hits
 ```
 
 Sensitive routing adds a rule:
 
 ```text
-Auto Recall may not inject hits whose labels exceed the selected route clearance.
+Ranked Recall may not inject hits whose labels exceed the selected route clearance.
 ```
 
 Recall can still return handles or safe summaries.
@@ -704,7 +704,7 @@ It is not a complete DLP system by itself.
 ### Phase 3 — recall integration
 
 - Label memory and transcript chunks.
-- Filter Auto Recall by selected route clearance.
+- Filter Ranked Recall by selected route clearance.
 - Return safe handles/pointers for inaccessible recall hits.
 - Ensure memory backfill/index preserves label metadata.
 
@@ -822,7 +822,7 @@ Start conservative:
 - produce schema-constrained bridge artifacts;
 - require human approval for crossing from restricted/local-only/credentials labels;
 - log sanitized audit events;
-- filter Auto Recall by route clearance;
+- filter Ranked Recall by route clearance;
 - expose clear status/doctor output.
 
 Do not attempt fine-grained multi-route collaboration until single sensitive-route turns and bridge artifacts are reliable.

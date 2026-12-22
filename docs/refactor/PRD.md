@@ -22,7 +22,7 @@ Current Pi provides a cleaner SDK and extension model, but a Pi extension alone 
 ## 3. Goals
 
 1. Preserve MindStone's persistent identity model: `IDENTITY.md`, user/workspace context, memory continuity, and experiential recall.
-2. Preserve SCRI and vector memory behavior, including auto recall, dream-cycle consolidation, transcript embedding, and journal/doc/wiki memory.
+2. Preserve SCRI and vector memory behavior, including Ranked Recall, dream-cycle consolidation, transcript embedding, and journal/doc/wiki memory.
 3. Preserve onboarding and reconfiguration via an interactive TUI wizard on current Pi.
 4. Preserve channel support for Telegram, Signal, Discord, Slack, and extensible future channels.
 5. Preserve WebChat and OpenWebUI-compatible access through Gateway WebSocket and OpenAI/OpenResponses-style HTTP endpoints.
@@ -234,7 +234,7 @@ Acceptance criteria:
 - Knowledgebase ingestion records source metadata, provenance, refresh policy, chunking/index status, and sensitivity labels where configured.
 - Knowledgebases can be vectorized into a dedicated KB index, summarized into an index-of-indexes, or integrated into the general recall substrate according to user/agent configuration.
 - Agents can manually search knowledgebases when needed and can cite or reference source documents without pretending the content is remembered experience.
-- Auto Recall can optionally use KB summaries/pointers rather than every KB chunk, especially for broad corpora.
+- Ranked Recall can optionally use KB summaries/pointers rather than every KB chunk, especially for broad corpora.
 - SME agents and persona packs can configure stronger KB integration when domain reference material should be central to the agent’s work.
 - Skills and workflows can reference required or optional knowledgebases.
 - Knowledgebase refresh/reindex status is visible in status/TUI/doctor surfaces.
@@ -318,7 +318,7 @@ Acceptance criteria:
 
 ### M4 — Memory/SCRI MVP
 
-- Implement/port vector backend, backfill, auto recall, dream-cycle hooks, and journal/doc memory.
+- Implement/port vector backend, backfill, Ranked Recall, dream-cycle hooks, and journal/doc memory.
 
 ### M4.5 — Skills, workflows, knowledgebases, and personas
 
