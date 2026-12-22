@@ -15,9 +15,10 @@
 #   RL8  the bind under the lock takes the new stamp even when another registration relied on
 #        the binding since, so a late failure releases a binding a completed one uses            E13 kept
 # Not rows:
-# - That the release runs in the same hold of the lock as the refusal, before any other admin write. Moving it to the
-#   outer finally alone (a second hold, taken just after) passes the smoke: no request from outside can be let in
-#   between, so it can't be told apart from outside.
+# - That the release runs in the same hold of the lock as the refusal, before any other admin write. Removing the
+#   inner finally (in the lock section) isn't killed: the outer finally still releases, in a second hold of the lock,
+#   after any admin write already queued on it. The smoke checks that the release runs under the lock, not that
+#   ordering.
 # - The outer finally's release, which runs only when something throws before the lock section (the listing, the
 #   Ollama checks). Those turn their errors into answers, so nothing a request can do makes them throw; removing it
 #   passes the smoke.
