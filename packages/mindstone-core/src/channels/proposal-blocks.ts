@@ -74,7 +74,7 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  * stream holds at the same place, so the stored reply starts with what was streamed.
  */
 
-const PROPOSAL_KINDS = "memory|calendar|persona|skill|network";
+const PROPOSAL_KINDS = "memory|calendar|persona|skill|network|name";
 /** The proposal kinds, as a list. */
 export const PROPOSAL_KIND_NAMES: readonly string[] = PROPOSAL_KINDS.split("|");
 /** The kind's name after a fence run: an optional space (SP1) and an optional language word before it. */

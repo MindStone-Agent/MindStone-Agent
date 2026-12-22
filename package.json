@@ -185,6 +185,8 @@
     "smoke:agents-read-api-mutation": "./scripts/smoke-agents-read-api-mutation.sh",
     "smoke:agents-write-api": "./scripts/smoke-agents-write-api.sh",
     "smoke:agents-write-api-mutation": "./scripts/smoke-agents-write-api-mutation.sh",
+    "smoke:agent-rename": "./scripts/smoke-agent-rename.sh",
+    "smoke:agent-rename-mutation": "./scripts/smoke-agent-rename-mutation.sh",
     "smoke:agent-removed": "./scripts/smoke-agent-removed.sh",
     "smoke:agent-removed-mutation": "./scripts/smoke-agent-removed-mutation.sh",
     "smoke:stack-mcp-urls": "./scripts/smoke-stack-mcp-urls.sh",
