@@ -114,7 +114,8 @@ same address. A provider's address is where Pi sends its requests, worked out as
   `baseUrl` (on any other API these variables are not read);
 - Vertex's API: the `baseUrl` unless it holds `{location}`, then Google's Vertex host: the global one with an API
   key or with `GOOGLE_CLOUD_LOCATION` unset or `global`, else the location's (a `{location}` template on another API
-  is sent as written);
+  is sent as written). The key is read as Pi reads it, the provider's `auth.json` entry before `models.json`'s
+  `apiKey`, so a service account registration (`<gcp-service-account>` in `auth.json`) is at the location's host;
 - Bedrock's API: the `baseUrl`, unless it is a standard Bedrock runtime host and a region is set (the model id's
   ARN, `AWS_REGION` or `AWS_DEFAULT_REGION`), then that region's runtime host; a proxy named in the provider's own
   env (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, either case) is one more address (`proxy:<id>`), so a key bound to

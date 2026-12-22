@@ -84,6 +84,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
     It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (70 mutants), and each must fail its own named check.
 
+### Fixed
+- **A Vertex endpoint registered with a service account key works again (#717).** Since 0.3.14-beta, registering Vertex with `serviceAccountSecret` answered `200`, but every chat turn and provider Test through it was refused before anything was sent, saying the stored key "isn't sent to https://aiplatform.googleapis.com:443". The registration binds the key to the location's own Vertex host, which is where Pi sends; at use, the stored secret ownership rule read the gateway's own marker in `models.json` (`apiKey: "configured-in-auth-json"`) as an API key and expected Google's global host. The rule now reads a provider's key the way Pi does, its `auth.json` entry first. A Vertex registration with an API key was not affected.
+  - `npm run smoke:vertex-service-account` registers Vertex through the admin API and runs a turn and a Test through Pi, with Google's token endpoint and Vertex answered by a local stub: the token request is signed by the service account and the Vertex request goes to the location's host with its token. `smoke:stored-secret-owner` now writes the Vertex service account entry exactly as the gateway does. `npm run smoke:vertex-service-account-mutation` brings the old order back, and the turn check fails on it.
+
 ## [0.3.14-beta] - 2026-12-21
 
 Tested with **MindStone Console 0.2.11-beta**.

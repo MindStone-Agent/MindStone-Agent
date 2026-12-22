@@ -574,7 +574,7 @@ process.stdout.write(JSON.stringify({
   "enterprise-openai": { case: "enterprise header copy of another endpoint", path: "a-ent", apiKey: "configured-in-auth-json", headers: { "X-Extra": s["enterprise-azure.secret"] }, auth: { key: s["enterprise-openai.secret"] }, secret: "enterprise-azure.secret", field: "header \"X-Extra\"" },
   "enterprise-bedrock": { case: "auth.json env copy of a connector token", path: "a-bed", api: "bedrock-converse-stream", apiKey: "configured-in-auth-json", auth: { key: "<bedrock-key-placeholder-0000>", env: { AWS_BEARER_TOKEN_BEDROCK: s["telegram-bot.token"] } }, secret: "telegram-bot.token", field: "stored env \"AWS_BEARER_TOKEN_BEDROCK\"" },
   "ollama-cloud": { case: "a key copy of a recorded owner", path: "a-oc", apiKey: s["rec.secret"], secret: "rec.secret", field: "API key" },
-  "enterprise-vertex": { case: "a Vertex service account key copy", path: "a-vx", apiKey: "<gcp-service-account>", serviceAccountFrom: "enterprise-azure.serviceAccountSecret", secret: "enterprise-azure.serviceAccountSecret", field: "stored service account key" },
+  "enterprise-vertex": { case: "a Vertex service account key copy", path: "a-vx", apiKey: "configured-in-auth-json", serviceAccountFrom: "enterprise-azure.serviceAccountSecret", secret: "enterprise-azure.serviceAccountSecret", field: "stored service account key" },
 }));')"
 write_providers "${PHASE_A}"
 start_gateway

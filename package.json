@@ -65,6 +65,8 @@
     "smoke:models-json-lock-mutation": "./scripts/smoke-models-json-lock-mutation.sh",
     "smoke:stored-secret-owner": "./scripts/smoke-stored-secret-owner.sh",
     "smoke:stored-secret-owner-mutation": "./scripts/smoke-stored-secret-owner-mutation.sh",
+    "smoke:vertex-service-account": "./scripts/smoke-vertex-service-account.sh",
+    "smoke:vertex-service-account-mutation": "./scripts/smoke-vertex-service-account-mutation.sh",
     "smoke:egress-guard": "./scripts/smoke-egress-guard.sh",
     "smoke:egress-guard-mutation": "./scripts/smoke-egress-guard-mutation.sh",
     "check:local-provider-key-fix-docs": "node scripts/check-local-provider-key-fix-docs.mjs --selftest",

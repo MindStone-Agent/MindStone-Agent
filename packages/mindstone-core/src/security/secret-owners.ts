@@ -235,7 +235,11 @@ export function providerSendAddresses(agentDir: string, providerId: string): str
     credential = undefined;
   }
   const env = credential?.env;
-  const apiKey = provider?.apiKey ?? credential?.key;
+  // The key as Pi resolves it: a provider's auth.json entry wins over models.json's apiKey. For a Vertex service
+  // account registration the gateway writes `configured-in-auth-json` to models.json (so the provider is valid for Pi)
+  // and `<gcp-service-account>` to auth.json; read first, the models.json marker looked like an express-mode key and
+  // gave Google's global host, while Pi sends to the location's own host (#717).
+  const apiKey = credential?.key ?? provider?.apiKey;
   const providerApi = provider?.api ?? (Object.hasOwn(BUILT_IN_PROVIDER_APIS, providerId) ? BUILT_IN_PROVIDER_APIS[providerId] : undefined);
   const addresses = new Set<string>([requestAddress(providerId, providerApi, provider?.baseUrl, env, apiKey)]);
   for (const model of Array.isArray(provider?.models) ? provider!.models : []) {
