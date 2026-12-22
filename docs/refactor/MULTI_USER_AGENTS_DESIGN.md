@@ -157,7 +157,7 @@ In this document those are **Admin agents**. Users' agents are new records (sect
 
 | Surface | Rule today | Evidence |
 |---|---|---|
-| Auto recall | `owner` or `tenant` | `index.ts:3259` |
+| Ranked Recall | `owner` or `tenant` | `index.ts:3259` |
 | Recall of `owner` transcripts | excluded for all but `owner` turns | `index.ts:3276` |
 | Memory index in prompt | `owner` only | `index.ts:3290` |
 | Invariants | `owner`, or documents marked `invariant_audience: all` | `index.ts:3285` |

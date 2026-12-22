@@ -13,7 +13,7 @@ pass), `APP_ENGINE.md` (scope model and Agent Mesh), `../refactor/MEMORY_STRATEG
 
 One MindStone-Agent gateway, running as a container inside an enterprise Microsoft 365 tenant,
 is one Digital Employee: an Entra-governed directory identity, addressable in Teams, reading and
-sending mail, with the LCA layers intact (append-only record, structured memory and index, auto recall,
+sending mail, with the LCA layers intact (append-only record, structured memory and index, Ranked Recall,
 live context, consolidation with a human on the approved tier) and every action attributable to
 the identity that performed it. A second and third employee run either as more containers or as
 logically isolated agents in one gateway (Agent Mesh).
@@ -220,7 +220,7 @@ the shared record (an Azure Files mount the job can read is the interim); W6 dep
   does not edit. A locked Blob immutability policy enforces the same rule at the platform.
 - Persistent-identity precedence: `IDENTITY.md`/`USER.md` first, persona overlay below, never overriding
   identity, user boundaries, or safety (`PERSONAS.md`).
-- Auto recall runs inside the harness on every turn; the recall-usage log records, it does not weight.
+- Ranked Recall runs inside the harness on every turn; the recall-usage log records, it does not weight.
 - Approvals are fail-closed and auditable; `connector_mutation` has no auto path.
 - No enterprise-support claims until the L1 live leg defined in `TEAMS_CONNECTOR_DESIGN.md` §7
   (to be added to `LIVE_UAT_RUNBOOK.md` at implementation) passes in a real tenant, and then the
