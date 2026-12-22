@@ -94,6 +94,11 @@ export type WorkingNoteDeps = {
   paths?: () => MindStoneRuntimePaths | undefined;
   /** The config as it is when the update runs (the gateway's loader); absent: the job's. */
   liveConfig?: () => MindStoneConfig | undefined;
+  /**
+   * Runs a job in its agent store (#391 part b): drops it (undefined) when that store is a User agent that was removed,
+   * and counts it as running there until it settles, so a removal waits for it. Absent: the job just runs.
+   */
+  inStore?: <T>(paths: MindStoneRuntimePaths | undefined, work: () => Promise<T>) => Promise<T | undefined>;
   now?: () => number;
 };
 
@@ -184,7 +189,8 @@ export class WorkingNoteMaintainer {
         if (!live.on || !live.decisionModel || !live.decision) return;
         // The writer's call runs in the conversation's classification scope (not the turn's own, which has closed).
         const scope = job.classification?.scope;
-        await (scope ? withClassificationScope(scope, () => this.#update({ ...job, config }, live.decision!, live.writerModel)) : this.#update({ ...job, config }, live.decision, live.writerModel));
+        const run = () => (scope ? withClassificationScope(scope, () => this.#update({ ...job, config }, live.decision!, live.writerModel)) : this.#update({ ...job, config }, live.decision!, live.writerModel));
+        await (this.#deps.inStore ? this.#deps.inStore(this.#pathsOf(job), run) : run()); // working note job
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the working note update failed: ${error instanceof Error ? error.message : String(error)}`);
