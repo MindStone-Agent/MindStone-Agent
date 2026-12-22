@@ -12,6 +12,8 @@
 #       fails, through its bind test
 #   H6  with an lsof that takes 30 s, and PORT_LISTENERS_TIMEOUT=1: port_listener_pids returns 3 within 5 s, and
 #       require_port_free fails (a lookup that couldn't finish is never a free port)
+#   H7  with a real lsof whose -v keeps writing after its revision line, under pipefail as in the smokes: it still
+#       counts as lsof (a piped `grep -q` made lsof's SIGPIPE read as "no lsof")
 #   S0  every smoke that looks up a port (lsof, ss, fuser, netstat, /proc/net/tcp or the helper) is on this check's
 #       list, calls port_listeners_require, and runs no lookup tool itself
 #   S1  each smoke on the list, run with lsof and ss hidden: exits 1 within 5 s (before it builds or starts anything)
@@ -59,25 +61,25 @@ done
 if PATH="${HIDDEN}" command -v lsof >/dev/null 2>&1 || PATH="${HIDDEN}" command -v ss >/dev/null 2>&1; then echo "ERROR: lsof or ss is still on the hidden PATH" >&2; exit 2; fi
 
 # H1
-tool="$(bash -c 'source scripts/lib/port-listeners.sh; port_listener_tool')" || { echo "ERROR: this host has neither lsof nor ss, so H1 can't run" >&2; exit 2; }
+tool="$(bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_tool')" || { echo "ERROR: this host has neither lsof nor ss, so H1 can't run" >&2; exit 2; }
 PORT="$((${MINDSTONE_SMOKE_PORT_BASE:-19800} + 190))"
 node -e 'require("net").createServer().listen(Number(process.argv[1]), "127.0.0.1")' "${PORT}" &
 listener_pid=$!
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null && break; sleep 0.1; done
-listed_pids="$(bash -c 'source scripts/lib/port-listeners.sh; port_listener_pids "$1"' _ "${PORT}")"
+listed_pids="$(bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_pids "$1"' _ "${PORT}")"
 if [[ "${listed_pids}" != "${listener_pid}" ]]; then fail "H1 listed" "with ${tool}, port ${PORT} lists [${listed_pids}], not the listener ${listener_pid}"
-elif out="$(bash -c 'source scripts/lib/port-listeners.sh; require_port_free "$1"' _ "${PORT}" 2>&1)"; then fail "H1 in use" "require_port_free passed on port ${PORT}, which ${listener_pid} holds"
+elif out="$(bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; require_port_free "$1"' _ "${PORT}" 2>&1)"; then fail "H1 in use" "require_port_free passed on port ${PORT}, which ${listener_pid} holds"
 elif [[ "${out}" != *"port ${PORT} is already in use (pid ${listener_pid})"* ]]; then fail "H1 in use" "require_port_free's message doesn't name the port and pid: ${out}"
 else
-  bash -c 'source scripts/lib/port-listeners.sh; stop_port_listeners "$1"' _ "${PORT}"
+  bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; stop_port_listeners "$1"' _ "${PORT}"
   for _ in $(seq 1 50); do kill -0 "${listener_pid}" 2>/dev/null || break; sleep 0.1; done
   if kill -0 "${listener_pid}" 2>/dev/null; then fail "H1 stopped" "stop_port_listeners didn't end the listener ${listener_pid}"
   else
     wait "${listener_pid}" 2>/dev/null || true
     unset listener_pid
-    free="$(bash -c 'source scripts/lib/port-listeners.sh; port_listener_pids "$1"' _ "${PORT}")"
+    free="$(bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_pids "$1"' _ "${PORT}")"
     if [[ -n "${free}" ]]; then fail "H1 free" "a free port lists [${free}]"
-    elif ! bash -c 'source scripts/lib/port-listeners.sh; require_port_free "$1"' _ "${PORT}" 2>/dev/null; then fail "H1 free" "require_port_free failed on a free port"
+    elif ! bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; require_port_free "$1"' _ "${PORT}" 2>/dev/null; then fail "H1 free" "require_port_free failed on a free port"
     else ok "H1: with ${tool}, a listener is listed and stopped, and a free port lists nothing"
     fi
   fi
@@ -85,10 +87,10 @@ fi
 
 # H2
 h2=0
-rc=0; out="$(PATH="${HIDDEN}" bash -c 'source scripts/lib/port-listeners.sh; port_listener_pids 1' 2>&1)" || rc=$?
+rc=0; out="$(PATH="${HIDDEN}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_pids 1' 2>&1)" || rc=$?
 if [[ "${rc}" != 2 || "${out}" != *"${MESSAGE}"* || "${out}" != *"iproute2"* || "${out}" != *"apt-get install lsof"* ]]; then fail "H2 pids" "with no tool, port_listener_pids returned ${rc}: ${out}"; h2=1; fi
 for call in "require_port_free 1" "port_listeners_require"; do
-  rc=0; out="$(PATH="${HIDDEN}" bash -c "source scripts/lib/port-listeners.sh; ${call}; echo continued" 2>&1)" || rc=$?
+  rc=0; out="$(PATH="${HIDDEN}" bash -c "set -euo pipefail; source scripts/lib/port-listeners.sh; ${call}; echo continued" 2>&1)" || rc=$?
   if [[ "${rc}" != 1 || "${out}" == *continued* || "${out}" != *"FAIL setup"* || "${out}" != *"${MESSAGE}"* ]]; then fail "H2 ${call%% *}" "with no tool, ${call} returned ${rc}: ${out}"; h2=1; fi
 done
 if [[ "${h2}" == 0 ]]; then ok "H2: with neither tool, the helper returns 2 or exits 1 and names lsof and iproute2"; fi
@@ -103,24 +105,28 @@ fake_lsof() {
   echo "${dir}"
 }
 BUSYBOX="$(fake_lsof busybox 'printf "1\t/bin/busybox\t0\t/dev/null\n9\t/usr/local/bin/node\t0\t/dev/null\n"')"
-rc=0; out="$(PATH="${BUSYBOX}" bash -c 'source scripts/lib/port-listeners.sh; port_listeners_require; echo continued' 2>&1)" || rc=$?
+rc=0; out="$(PATH="${BUSYBOX}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listeners_require; echo continued' 2>&1)" || rc=$?
 if [[ "${rc}" != 1 || "${out}" == *continued* || "${out}" != *"BusyBox"* || "${out}" != *"${MESSAGE}"* ]]; then fail "H3 busybox" "with only BusyBox's lsof, port_listeners_require returned ${rc}: ${out}"; else ok "H3: BusyBox's lsof doesn't count as a tool, and the message says so"; fi
 JUNK="$(fake_lsof junk 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) printf "1\t/bin/busybox\n0\n" ;; esac')"
-rc=0; out="$(PATH="${JUNK}" bash -c 'source scripts/lib/port-listeners.sh; kill() { echo "SIGNALLED $*"; }; port_listener_pids 1; echo "rc=$?"; stop_port_listeners 1' 2>&1)" || rc=$?
+rc=0; out="$(PATH="${JUNK}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; kill() { echo "SIGNALLED $*"; }; r=0; port_listener_pids 1 || r=$?; echo "rc=$r"; stop_port_listeners 1' 2>&1)" || rc=$?
 if [[ "${out}" != *"rc=4"* || "${out}" == *SIGNALLED* || "${out}" != *"didn't answer with PIDs"* ]]; then fail "H4 junk" "an lsof answering with something other than PIDs gave: ${out}"; else ok "H4: an answer that isn't PIDs returns 4 and nothing is signalled"; fi
 BLIND="$(fake_lsof blind 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) exit 1 ;; esac')"
 node -e 'require("net").createServer().listen(Number(process.argv[1]), "127.0.0.1")' "$((PORT + 1))" &
 listener_pid=$!
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$((PORT + 1))") 2>/dev/null && break; sleep 0.1; done
-rc=0; out="$(PATH="${BLIND}" bash -c 'source scripts/lib/port-listeners.sh; require_port_free "$1"; echo continued' _ "$((PORT + 1))" 2>&1)" || rc=$?
+rc=0; out="$(PATH="${BLIND}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; require_port_free "$1"; echo continued' _ "$((PORT + 1))" 2>&1)" || rc=$?
 kill "${listener_pid}" >/dev/null 2>&1 || true; wait "${listener_pid}" 2>/dev/null || true; unset listener_pid
 if [[ "${rc}" != 1 || "${out}" == *continued* || "${out}" != *"by a process this user can't see"* ]]; then fail "H5 unseen" "with a listener lsof doesn't see, require_port_free returned ${rc}: ${out}"; else ok "H5: a listener the lookup can't see still fails require_port_free (bind test)"; fi
 
 SLOW="$(fake_lsof slow 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) sleep 30 ;; esac')"
 started="$(date +%s)"
-rc=0; out="$(PATH="${SLOW}" PORT_LISTENERS_TIMEOUT=1 bash -c 'source scripts/lib/port-listeners.sh; port_listener_pids 1; echo "rc=$?"; require_port_free 1; echo continued' 2>&1)" || rc=$?
+rc=0; out="$(PATH="${SLOW}" PORT_LISTENERS_TIMEOUT=1 bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; r=0; port_listener_pids 1 || r=$?; echo "rc=$r"; require_port_free 1; echo continued' 2>&1)" || rc=$?
 took=$(( $(date +%s) - started ))
 if [[ "${out}" != *"rc=3"* || "${out}" == *continued* || "${rc}" != 1 || "${took}" -gt 5 ]]; then fail "H6 slow" "with a 30 s lsof and a 1 s limit (took ${took} s, exit ${rc}): ${out}"; else ok "H6: a lookup past its time limit returns 3 in ${took} s, and require_port_free fails"; fi
+
+CHATTY="$(fake_lsof chatty 'case "$1" in -v) echo "lsof version information: revision: 9.99"; i=0; while [ $i -lt 20000 ]; do echo "    compile-time option line $i"; i=$((i+1)); done ;; *) exit 1 ;; esac')"
+rc=0; out="$(PATH="${CHATTY}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_tool' 2>&1)" || rc=$?
+if [[ "${rc}" != 0 || "${out}" != lsof ]]; then fail "H7 chatty" "an lsof whose -v keeps writing didn't count as lsof under pipefail (exit ${rc}): ${out}"; else ok "H7: an lsof whose -v keeps writing still counts as lsof under pipefail"; fi
 
 # S1
 source scripts/lib/port-listeners.sh

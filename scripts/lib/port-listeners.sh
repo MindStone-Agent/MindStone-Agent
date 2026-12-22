@@ -15,7 +15,8 @@
 # tries to bind the port, which a listener of any user's blocks.
 
 # lsof counts only when it is the real one: BusyBox's lsof (Alpine) ignores its options and lists every open file.
-port_listener_lsof_is_real() { lsof -v 2>&1 | grep -qi 'revision'; }
+# Captured, not piped: under a smoke's pipefail, `grep -q` closing the pipe early made lsof's SIGPIPE a failure.
+port_listener_lsof_is_real() { local version; version="$(lsof -v 2>&1)" || true; [[ "${version}" == *[Rr]evision* ]]; }
 
 port_listener_tool() {
   if command -v lsof >/dev/null 2>&1 && port_listener_lsof_is_real; then echo lsof
