@@ -7662,118 +7662,129 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: info.providerId, secret: preBound.name, host: parsed.host, listed: false });
       return;
     }
-    const boundHere = preBound.bound;
-    let models = parsed.models;
-    if (!models) {
-      // The listing sends a key or header value only when it isn't another owner's stored secret (probeProviderModels).
-      const probe = await probeProviderModels({
-        providerId: info.providerId,
-        baseUrl: parsed.baseUrl,
-        key: { secret: secretValue((parsed.key as { secret: string }).secret) },
-        ...(parsed.headers ? { headers: Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, typeof value === "string" ? value : secretValue(value.secret)])) } : {}),
-        followRedirects: false,
-        dataDir: paths.dataDir,
-        timeoutMs: 5_000,
-      });
-      if (!probe.ok) {
-        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));
-        refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: info.providerId, host: parsed.host, keySources });
-        return;
-      }
-      models = probe.models.slice(0, 500).map((model) => model.id);
-    }
-    const registeredModels = models;
-    await withAdminWriteLock(async () => {
-      if (!readAdminPermissions(paths.dataDir).advancedSettings) {
-        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
-        refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
-        return;
-      }
-      const current = readIsolatedModelsConfig(agentDir);
-      if (current.error) {
-        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: info.providerId });
-        return;
-      }
-      const existing = Object.hasOwn(current.config.providers, info.providerId) ? current.config.providers[info.providerId] : undefined;
-      if (existing && (existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
-        unbindRegistration(paths.dataDir, boundHere, enterpriseAddress);
-        refuse(409, { error: `${info.name} has settings made on the gateway host (overrides or a model's own address); change it there` }, { reason: "host_settings", provider: info.providerId });
-        return;
-      }
-      let previous: Awaited<ReturnType<typeof piProviderCredential>>;
-      try {
-        previous = await piProviderCredential(agentDir, info.providerId);
-      } catch {
-        refuse(409, { error: "the isolated auth.json can't be read; fix or remove it on the gateway host" }, { reason: "auth_json_unreadable", provider: info.providerId });
-        return;
-      }
-      if (previous && previous.type !== "api_key") {
-        refuse(409, { error: `${info.name} has a sign-in made on the gateway host; change it there` }, { reason: "host_login", provider: info.providerId });
-        return;
-      }
-      // The key file in place of the previous one, which a failed write puts back.
-      const keyFilePath = vertexServiceAccountPath(agentDir);
-      const previousKeyFile = serviceAccountKey && existsSync(keyFilePath) ? readFileSync(keyFilePath, "utf-8") : undefined;
-      const restoreKeyFile = () => {
-        if (!serviceAccountKey) return;
-        if (previousKeyFile !== undefined) writePrivateFile(keyFilePath, previousKeyFile);
-        else rmSync(keyFilePath, { force: true });
-      };
-      if (serviceAccountKey) writePrivateFile(keyFilePath, serviceAccountKey);
-      invalidateEnterpriseOrigins();
-      // Its stored secrets are bound to this address, before anything is written.
-      for (const name of enterpriseSecretNames(parsed)) {
-        const bindRefusal = bindForRegistration(paths.dataDir, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
-        if (bindRefusal) {
-          refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name, host: parsed.host, listed: !parsed.models });
-          return;
-        }
-      }
-      // auth.json first: without its entry the provider isn't written, so it
-      // never runs on the gateway host's own cloud credentials.
-      try {
-        await setPiProviderCredential(agentDir, info.providerId, { type: "api_key", key, ...(Object.keys(env).length ? { env } : {}) });
-      } catch {
-        restoreKeyFile();
-        refuse(409, { error: "the isolated auth.json can't be written; fix it on the gateway host" }, { reason: "auth_json_unwritable", provider: info.providerId });
-        return;
-      }
-      let result: ReturnType<typeof upsertIsolatedProvider> | undefined;
-      try {
-        result = upsertIsolatedProvider(agentDir, info.providerId, {
-          name: info.name,
+    // The bindings this registration made, released once if it ends without completing, however it ends (#704).
+    const boundHere = preBound.bound.map((entry) => ({ ...entry }));
+    const release = registrationRelease(paths.dataDir, boundHere, enterpriseAddress);
+    try {
+      let models = parsed.models;
+      let listingFailed: string | undefined;
+      if (!models) {
+        // The listing sends a key or header value only when it isn't another owner's stored secret (probeProviderModels).
+        const probe = await probeProviderModels({
+          providerId: info.providerId,
           baseUrl: parsed.baseUrl,
-          api: info.api,
-          // The key is in auth.json. This one only makes the provider valid for
-          // Pi and is never a placeholder Google reads as "use this machine's login".
-          apiKey: "configured-in-auth-json",
-          ...(headers ? { headers } : {}),
-          models: registeredModels.map((id) => ({ id })),
-        }, { replace: true });
-      } catch {
-        result = undefined;
+          key: { secret: secretValue((parsed.key as { secret: string }).secret) },
+          ...(parsed.headers ? { headers: Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, typeof value === "string" ? value : secretValue(value.secret)])) } : {}),
+          followRedirects: false,
+          dataDir: paths.dataDir,
+          timeoutMs: 5_000,
+        });
+        // Refused under the lock below, so its release runs before anything else is let in.
+        if (!probe.ok) listingFailed = probe.error;
+        else models = probe.models.slice(0, 500).map((model) => model.id);
       }
-      if (!result || result.error) {
-        // The new key must not stay next to the old address: auth.json and the key file go back to what they were.
-        restoreKeyFile();
-        const rolledBack = await setPiProviderCredential(agentDir, info.providerId, previous as PiProviderCredential | undefined).then(() => true, () => false);
-        invalidateEnterpriseOrigins();
-        if (!rolledBack) {
-          appendAdminAudit(paths.dataDir, { userId, action: "refused", status: 500, reason: "models_json_unwritable", provider: info.providerId, partial: "auth_json" });
-          sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
-          return;
+      const registeredModels = models ?? [];
+      await withAdminWriteLock(async () => {
+        try {
+          if (listingFailed !== undefined) {
+            refuse(422, { error: `couldn't list models: ${listingFailed}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: info.providerId, host: parsed.host, keySources });
+            return;
+          }
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+            refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
+            return;
+          }
+          const current = readIsolatedModelsConfig(agentDir);
+          if (current.error) {
+            refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: info.providerId });
+            return;
+          }
+          const existing = Object.hasOwn(current.config.providers, info.providerId) ? current.config.providers[info.providerId] : undefined;
+          if (existing && (existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+            refuse(409, { error: `${info.name} has settings made on the gateway host (overrides or a model's own address); change it there` }, { reason: "host_settings", provider: info.providerId });
+            return;
+          }
+          let previous: Awaited<ReturnType<typeof piProviderCredential>>;
+          try {
+            previous = await piProviderCredential(agentDir, info.providerId);
+          } catch {
+            refuse(409, { error: "the isolated auth.json can't be read; fix or remove it on the gateway host" }, { reason: "auth_json_unreadable", provider: info.providerId });
+            return;
+          }
+          if (previous && previous.type !== "api_key") {
+            refuse(409, { error: `${info.name} has a sign-in made on the gateway host; change it there` }, { reason: "host_login", provider: info.providerId });
+            return;
+          }
+          // The key file in place of the previous one, which a failed write puts back.
+          const keyFilePath = vertexServiceAccountPath(agentDir);
+          const previousKeyFile = serviceAccountKey && existsSync(keyFilePath) ? readFileSync(keyFilePath, "utf-8") : undefined;
+          const restoreKeyFile = () => {
+            if (!serviceAccountKey) return;
+            if (previousKeyFile !== undefined) writePrivateFile(keyFilePath, previousKeyFile);
+            else rmSync(keyFilePath, { force: true });
+          };
+          if (serviceAccountKey) writePrivateFile(keyFilePath, serviceAccountKey);
+          invalidateEnterpriseOrigins();
+          // Its stored secrets are bound to this address, before anything is written.
+          for (const name of enterpriseSecretNames(parsed)) {
+            const bindRefusal = bindHeldForRegistration(paths.dataDir, boundHere, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
+            if (bindRefusal) {
+              refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name, host: parsed.host, listed: !parsed.models });
+              return;
+            }
+          }
+          // auth.json first: without its entry the provider isn't written, so it
+          // never runs on the gateway host's own cloud credentials.
+          try {
+            await setPiProviderCredential(agentDir, info.providerId, { type: "api_key", key, ...(Object.keys(env).length ? { env } : {}) });
+          } catch {
+            restoreKeyFile();
+            refuse(409, { error: "the isolated auth.json can't be written; fix it on the gateway host" }, { reason: "auth_json_unwritable", provider: info.providerId });
+            return;
+          }
+          let result: ReturnType<typeof upsertIsolatedProvider> | undefined;
+          try {
+            result = upsertIsolatedProvider(agentDir, info.providerId, {
+              name: info.name,
+              baseUrl: parsed.baseUrl,
+              api: info.api,
+              // The key is in auth.json. This one only makes the provider valid for
+              // Pi and is never a placeholder Google reads as "use this machine's login".
+              apiKey: "configured-in-auth-json",
+              ...(headers ? { headers } : {}),
+              models: registeredModels.map((id) => ({ id })),
+            }, { replace: true });
+          } catch {
+            result = undefined;
+          }
+          if (!result || result.error) {
+            // The new key must not stay next to the old address: auth.json and the key file go back to what they were.
+            restoreKeyFile();
+            const rolledBack = await setPiProviderCredential(agentDir, info.providerId, previous as PiProviderCredential | undefined).then(() => true, () => false);
+            invalidateEnterpriseOrigins();
+            if (!rolledBack) {
+              appendAdminAudit(paths.dataDir, { userId, action: "refused", status: 500, reason: "models_json_unwritable", provider: info.providerId, partial: "auth_json" });
+              sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
+              return;
+            }
+            const refusal = modelsJsonRefusal(result?.error ?? "", { error: "the isolated models.json can't be written; fix or remove it on the gateway host", reason: "models_json_unwritable" });
+            refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: info.providerId });
+            return;
+          }
+          release.complete();
+          invalidateEnterpriseOrigins();
+          // An API key registration leaves no service account key behind.
+          if (kind === "vertex" && !serviceAccountKey) rmSync(vertexServiceAccountPath(agentDir), { force: true });
+          appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: info.providerId, kind, host: parsed.host, keySources, models: registeredModels.length });
+          sendJson(res, 200, { ok: true, providerId: info.providerId, kind, host: parsed.host, modelCount: result.modelCount, models: registeredModels.map((id) => `${info.providerId}/${id}`) });
+        } finally {
+          release.releaseUnlessCompleted();
         }
-        const refusal = modelsJsonRefusal(result?.error ?? "", { error: "the isolated models.json can't be written; fix or remove it on the gateway host", reason: "models_json_unwritable" });
-        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: info.providerId });
-        return;
-      }
-      invalidateEnterpriseOrigins();
-      // An API key registration leaves no service account key behind.
-      if (kind === "vertex" && !serviceAccountKey) rmSync(vertexServiceAccountPath(agentDir), { force: true });
-      appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: info.providerId, kind, host: parsed.host, keySources, models: registeredModels.length });
-      sendJson(res, 200, { ok: true, providerId: info.providerId, kind, host: parsed.host, modelCount: result.modelCount, models: registeredModels.map((id) => `${info.providerId}/${id}`) });
-    });
+      });
+    } finally {
+      // Only when something threw before the lock section above ran (the listing, say): the same release, under the lock.
+      if (release.pending()) await withAdminWriteLock(() => release.releaseUnlessCompleted());
+    }
     return;
   }
 
@@ -7944,71 +7955,86 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: false });
       return;
     }
-    const boundHere = preBound.bound;
-    let models = parsed.models;
-    let notChatModels: string[] = [];
-    // What Ollama says each model does with images (#228): with vision, registered with image input, so
-    // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
-    let visionModels = new Set<string>();
-    let textOnlyModels = new Set<string>();
-    if (!models) {
-      // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
-      const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), dataDir: paths.dataDir, timeoutMs: 5_000 });
-      if (!probe.ok) {
-        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));
-        // The key was sent to the URL, so the attempt is audited too.
-        refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
-        return;
+    // The binding this registration made, released once if it ends without completing, however it ends (#704).
+    const boundHere = preBound.bound.map((entry) => ({ ...entry }));
+    const release = registrationRelease(paths.dataDir, boundHere, parsed.baseUrl);
+    try {
+      let models = parsed.models;
+      let listingFailed: string | undefined;
+      let notChatModels: string[] = [];
+      // What Ollama says each model does with images (#228): with vision, registered with image input, so
+      // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
+      let visionModels = new Set<string>();
+      let textOnlyModels = new Set<string>();
+      if (!models) {
+        // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
+        const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), dataDir: paths.dataDir, timeoutMs: 5_000 });
+        // Refused under the lock below, so its release runs before anything else is let in.
+        if (!probe.ok) {
+          listingFailed = probe.error;
+        } else {
+          models = probe.models.slice(0, 500).map((model) => model.id);
+          // A local Ollama lists its embedding models too; they aren't chat models
+          // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
+          // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
+          // that answers 401 or 403 is asked once more, with the key that just listed the models.
+          if (presetId === "ollama" || presetId === "ollama-cloud") {
+            // Read through the same guard as the listing: a variable Ollama Cloud's rule refuses is never read.
+            const cloudRead = presetId === "ollama-cloud" ? providerProbeKeyValue(preset.providerId, probeKey) : undefined;
+            const cloudKey = cloudRead && "apiKey" in cloudRead ? cloudRead.apiKey : undefined;
+            const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
+            models = chat.ids;
+            notChatModels = chat.dropped;
+            visionModels = new Set(chat.vision);
+            textOnlyModels = new Set(chat.noVision);
+          }
+        }
       }
-      models = probe.models.slice(0, 500).map((model) => model.id);
-      // A local Ollama lists its embedding models too; they aren't chat models
-      // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
-      // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
-      // that answers 401 or 403 is asked once more, with the key that just listed the models.
-      if (presetId === "ollama" || presetId === "ollama-cloud") {
-        // Read through the same guard as the listing: a variable Ollama Cloud's rule refuses is never read.
-        const cloudRead = presetId === "ollama-cloud" ? providerProbeKeyValue(preset.providerId, probeKey) : undefined;
-        const cloudKey = cloudRead && "apiKey" in cloudRead ? cloudRead.apiKey : undefined;
-        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
-        models = chat.ids;
-        notChatModels = chat.dropped;
-        visionModels = new Set(chat.vision);
-        textOnlyModels = new Set(chat.noVision);
-      }
+      const registeredModels = models ?? [];
+      await withAdminWriteLock(() => {
+        try {
+          if (listingFailed !== undefined) {
+            // The key was sent to the URL, so the attempt is audited too.
+            refuse(422, { error: `couldn't list models: ${listingFailed}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
+            return;
+          }
+          // The permission is read again at write time: it may have been revoked while the probe ran.
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+            refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: presetId });
+            return;
+          }
+          const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+          // The stored secret is bound to this address (the stored secret ownership rule), before anything is written.
+          const bindRefusal = parsed.secret ? bindHeldForRegistration(paths.dataDir, boundHere, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
+          if (bindRefusal) {
+            refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: !parsed.models });
+            return;
+          }
+          const result = upsertIsolatedProvider(agentDir, preset.providerId, {
+            name: preset.name,
+            baseUrl: parsed.baseUrl,
+            api: preset.api,
+            apiKey,
+            models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
+            // An earlier registration may have stored the models left out now; they go too.
+          }, { removeModelIds: notChatModels });
+          if (result.error) {
+            const refusal = modelsJsonRefusal(result.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+            refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: presetId });
+            return;
+          }
+          release.complete();
+          appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
+          // The key is never echoed.
+          sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount, models: registeredModels.map((id) => `${preset.providerId}/${id}`) });
+        } finally {
+          release.releaseUnlessCompleted();
+        }
+      });
+    } finally {
+      // Only when something threw before the lock section above ran (the listing, say): the same release, under the lock.
+      if (release.pending()) await withAdminWriteLock(() => release.releaseUnlessCompleted());
     }
-    const registeredModels = models;
-    await withAdminWriteLock(() => {
-      // The permission is read again at write time: it may have been revoked while the probe ran.
-      if (!readAdminPermissions(paths.dataDir).advancedSettings) {
-        unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
-        refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: presetId });
-        return;
-      }
-      const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
-      // The stored secret is bound to this address (the stored secret ownership rule), before anything is written.
-      const bindRefusal = parsed.secret ? bindForRegistration(paths.dataDir, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
-      if (bindRefusal) {
-        refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: !parsed.models });
-        return;
-      }
-      const result = upsertIsolatedProvider(agentDir, preset.providerId, {
-        name: preset.name,
-        baseUrl: parsed.baseUrl,
-        api: preset.api,
-        apiKey,
-        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
-        // An earlier registration may have stored the models left out now; they go too.
-      }, { removeModelIds: notChatModels });
-      if (result.error) {
-        unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
-        const refusal = modelsJsonRefusal(result.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
-        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: presetId });
-        return;
-      }
-      appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
-      // The key is never echoed.
-      sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount, models: registeredModels.map((id) => `${preset.providerId}/${id}`) });
-    });
     return;
   }
 
@@ -9268,9 +9294,52 @@ async function bindBeforeSending(dataDir: string, names: readonly string[], user
   });
 }
 
+/**
+ * A registration's one release (#704): when it ends without completing, however it ends, the bindings it made are
+ * taken back once, each only while it still carries this registration's stamp (unbindSecretAddress). The registration
+ * calls releaseUnlessCompleted from a finally in its lock section, so the release runs under the admin write lock
+ * before anything else is let in, and calls it again under the lock only if it threw before that section ran.
+ */
+function registrationRelease(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): { complete(): void; pending(): boolean; releaseUnlessCompleted(): void } {
+  let completed = false;
+  let released = false;
+  return {
+    complete: () => { completed = true; },
+    pending: () => !completed && !released,
+    // The caller holds the admin write lock.
+    releaseUnlessCompleted: () => {
+      if (completed || released) return;
+      released = true;
+      unbindRegistration(dataDir, bound, address);
+    },
+  };
+}
+
+/**
+ * A registration's bind under the lock (bindForRegistration), for a secret it may hold (#704). bindSecretAddress stamps
+ * every binding afresh, so a binding this registration made and still holds is released by the new stamp. One that
+ * another registration has relied on since (its stamp isn't this registration's any more) is no longer this
+ * registration's to release: its held stamp is cleared, so its release matches nothing. The caller holds the admin
+ * write lock.
+ */
+function bindHeldForRegistration(dataDir: string, bound: Array<{ name: string; boundAt: string }>, name: string, user: SecretOwner, address: string): string | undefined {
+  const held = bound.find((entry) => entry.name === name);
+  const before = held ? readSecretRecords(dataDir).records.get(name) : undefined;
+  const refusal = bindForRegistration(dataDir, name, user, address);
+  if (refusal || !held) return refusal;
+  if (before?.address && before.boundAt !== held.boundAt) {
+    held.boundAt = "";
+    return undefined;
+  }
+  held.boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt ?? "";
+  return undefined;
+}
+
 /** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */
 function unbindRegistration(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): void {
   for (const { name, boundAt } of bound) {
+    // A cleared stamp (a binding another registration relied on since) is not this registration's to release.
+    if (!boundAt) continue;
     try {
       unbindSecretAddress(dataDir, name, address, boundAt);
     } catch {
