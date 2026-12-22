@@ -418,9 +418,13 @@ mutate "${GATEWAY_INDEX}" '    const preBound = parsed.secret ? await bindBefore
 run_mutant RX "own local-openai \(local-openai.key\): registration refused"
 mutate "${CORE_OWNERS}" '    if (current.boundAt !== boundAt) return;' '    if (current.boundAt !== boundAt && name === "-") return;'
 run_mutant RX2 "race: a registration that failed took back the binding a completed one uses"
-mutate "${GATEWAY_INDEX}" '        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));' '        await withAdminWriteLock(() => boundHere.length < 0 && unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl));'
+mutate "${GATEWAY_INDEX}" '            // The key was sent to the URL, so the attempt is audited too.' '            release.complete();
+            // The key was sent to the URL, so the attempt is audited too.'
 run_mutant RM3 "race: a failed registration left its binding \\(lmstudio\\)"
-mutate "${GATEWAY_INDEX}" '        await withAdminWriteLock(() => unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));' '        await withAdminWriteLock(() => boundHere.length < 0 && unbindRegistration(paths.dataDir, boundHere, enterpriseAddress));'
+mutate "${GATEWAY_INDEX}" '          if (listingFailed !== undefined) {
+            refuse(422,' '          if (listingFailed !== undefined) {
+            release.complete();
+            refuse(422,'
 run_mutant RM4 "race: a failed registration left its binding \\(enterprise-openai\\)"
 mutate "${CORE_OWNERS}" '  for (const name of names) {
     const owner = storedSecretOwner(dataDir, name, owners);' '  for (const name of names.slice(-1)) {

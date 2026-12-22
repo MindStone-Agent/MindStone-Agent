@@ -132,9 +132,14 @@ The web search key is bound to Brave Search (`https://api.search.brave.com:443`)
   the web search settings. Of two registrations at once naming a key not yet bound, the one to another address is
   refused before its listing; one to the same address goes ahead. One that would send a bound secret to another
   address is refused with `422` (`"reason": "secret_address"` in the audit log, with the address and whether a
-  listing ran) and the fix. A registration that doesn't complete takes back only a binding no other registration
-  has used since (each registration stamps the binding it relies on). A hosted provider whose requests go to more
-  than one address,
+  listing ran) and the fix. A local provider or enterprise endpoint registration that doesn't complete, however it
+  ends (its listing fails, the permission is gone, `models.json` or `auth.json` can't be read or written, the
+  provider has settings or a sign-in made on the gateway host, or one of its secrets is bound elsewhere by then),
+  takes back the bindings it made, under the admin write lock, whether it was refused or failed with an error. It
+  takes back only a binding no other registration has used since, even one that then failed (each registration
+  stamps the binding it relies on). A gateway that stops partway through a registration leaves the binding; storing
+  the secret again clears it. A hosted
+  provider whose requests go to more than one address,
   or a re-registration over a model's own address set on the gateway host, is refused with `409`.
 - Storing a secret again clears its address: entering the key again and registering again binds it to the new
   address. Deleting a provider or MCP server and adding it again under the same id at another address is refused
