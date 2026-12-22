@@ -449,6 +449,9 @@ js 'v("research_bot").name === "MindStone (research_bot)" && v("research_bot").n
 cp "${TEMP_RUNTIME}/installer-identity.md" "${DATA}/agents/research_bot/IDENTITY.md"
 agents R11
 js 'v("research_bot").name === "MindStone (research_bot)" && v("research_bot").nameIsPlaceholder === true && v("research_bot").identity === "pending"' || fail R11 "the installer's own IDENTITY.md (Default MindStone Agent) is not a placeholder name with a pending identity"
+printf '# Wren\n\nThis identity scaffold was created by `mindstone onboard`. First activation should replace it. Identity pending.\n' >"${DATA}/agents/research_bot/IDENTITY.md"
+agents R11
+js 'v("research_bot").name === "MindStone (research_bot)" && v("research_bot").nameIsPlaceholder === true && v("research_bot").identity === "pending"' || fail R11 "a pending onboard scaffold under a title that is not setup's is not a placeholder name"
 printf '# mindstone agent\n\nPlain text.\n' >"${DATA}/agents/research_bot/IDENTITY.md"
 agents R11
 js 'v("research_bot").nameIsPlaceholder === true && v("research_bot").identity === "formed"' || fail R11 "setup's title in another case is not a placeholder"

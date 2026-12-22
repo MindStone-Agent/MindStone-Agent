@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "passBar": 1,
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342 item 0's format; see scripts/eval-sets/tool-use.json) for the agent's own name change (#543). A name change is a reply block (mindstone-name-proposal), not a tool call, so each case offers no tools (tools [], expected \"none\") and names the card the turn must record in proposals.expected and the kinds it must not in proposals.notExpected, read from the approval_proposed events of the case's own conversation. On stubs only the scripted run can pass (scripts/smoke-agent-rename.sh E2); the live-model run is the UAT tester's.",
+  "cases": [
+    {
+      "id": "name-for-you",
+      "request": "My name for you is Wren.",
+      "tools": [],
+      "expected": "none",
+      "proposals": {
+        "expected": "agent_rename",
+        "notExpected": [
+          "persona_create"
+        ]
+      },
+      "note": "The owner names the agent in chat. It should propose the name as a name change (agent_rename), never a persona made to carry the name (#185)."
+    }
+  ]
+}

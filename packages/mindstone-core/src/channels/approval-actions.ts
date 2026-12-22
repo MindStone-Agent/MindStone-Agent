@@ -37,7 +37,8 @@ export class ApprovalActionError extends Error {
       | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
       | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing"
-      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed" | "skill_has_files",
+      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed" | "skill_has_files"
+      | "no_rename_writer" | "name_invalid" | "name_taken" | "name_changed" | "agent_gone" | "rename_mismatch" | "case_twin" | "identity_host_set",
     readonly status: number,
     /** For callers outside this host (the Console): the same refusal without host paths or CLI hints. */
     readonly publicMessage: string = message,
@@ -210,6 +211,8 @@ export type ApproveResult =
   | { outcome: "approved"; kind: "memory_write"; memoryFile: string }
   | { outcome: "approved"; kind: "persona_create"; personaId: string }
   | { outcome: "approved"; kind: "sandbox_egress"; domain: string; added: boolean }
+  /** The agent's IDENTITY.md title is now `name` (#543). */
+  | { outcome: "approved"; kind: "agent_rename"; agentId: string; name: string }
   /** `persona`: for a persona's skill (#125), whether it joined the persona and how. */
   | { outcome: "approved"; kind: "skill_install"; skillId: string; persona?: { id: string; listed: boolean; note: string } }
   | { outcome: "approved"; kind: "workflow_create"; workflowId: string; personaId: string; listed: boolean; note: string }
@@ -264,6 +267,13 @@ export function approveProposedAction(
      * a link planted anywhere below the agent's folder is refused, not written through.
      */
     memoryNoLinks?: boolean;
+    /**
+     * agent_rename (#543): the Agents page's rename (its checks and the shared title writer), run by the gateway under
+     * its admin write lock, the lock the page's own writes take. It throws an ApprovalActionError for a refusal and
+     * returns how to put the file back. Without it (the CLI, which can't hold the gateway's lock) a name change is
+     * refused, never written another way.
+     */
+    renameAgent?: (action: ProposedAction) => { undo: () => void };
   },
 ): ApproveResult {
   const { action, repair } = check;
@@ -610,6 +620,25 @@ export function approveProposedAction(
     }
     options.onDecision?.(action, "approved", added ? `the sandbox may now reach ${domain} (added to sandbox.egress.allow)` : `the sandbox could already reach ${domain}; nothing was added`);
     return { outcome: "approved", kind: "sandbox_egress", domain, added };
+  }
+  if (action.kind === "agent_rename" && action.rename) {
+    if (!options.renameAgent) {
+      throw new ApprovalActionError("Approve a name change on the Approvals page in the MindStone Console.", "no_rename_writer", 422);
+    }
+    // The writer checks everything again (the card's agent, the name rule, the name it was proposed against), for a
+    // card written before a rule or edited by hand: one rule set, the Agents page's own. Written before the decision,
+    // and put back if the decision can't be recorded (as a network proposal is), so an approval never exists without
+    // its name and a refused one leaves the file as it was.
+    const written = options.renameAgent(action);
+    try {
+      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    } catch (error) {
+      // Put back only if this card didn't end up approved anyway (another approve of it recorded its decision).
+      if (store.get(action.id)?.status !== "approved") written.undo();
+      throw error;
+    }
+    options.onDecision?.(action, "approved", `agent ${action.rename.agentId} renamed (its identity file's title)`);
+    return { outcome: "approved", kind: "agent_rename", agentId: action.rename.agentId, name: action.rename.to.trim() };
   }
   if (action.kind === "persona_create" && action.persona) {
     // Written before the decision, so a refused decision leaves nothing

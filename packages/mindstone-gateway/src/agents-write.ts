@@ -51,6 +51,7 @@ import {
   buildAgentViews,
   connectorAgentId,
   listedAgentIds,
+  nameOf,
   talksOf,
   type AdminAgentsContext,
   type AdminAgentsDeps,
@@ -473,9 +474,62 @@ function checkUnknownFields(body: Json, allowed: readonly string[]): void {
   if (unknown) refuse(422, "field_invalid", `${unknown} isn't a field of this route. It takes: ${allowed.join(", ")}.`, unknown);
 }
 
-function nameTaken(views: readonly AgentView[], name: string, except?: string): boolean {
+function nameTaken(views: ReadonlyArray<Pick<AgentView, "id" | "name">>, name: string, except?: string): boolean {
   const key = agentNameKey(name);
   return views.some((view) => view.id !== except && agentNameKey(view.name) === key);
+}
+
+// --- Renaming an agent: one rule set for the page (PATCH) and a name change approved from chat (#543) ---
+
+const NAME_CHANGED_TEXT = (name: string) => `This agent was renamed to ${name} after the agent proposed this. Reject this card, or ask the agent again.`;
+export const AGENT_GONE_TEXT = "This agent isn't on the Agents page any more, so its name can't be changed. Reject this card.";
+
+/**
+ * The checks a rename of a configured agent takes, read now (the page's PATCH and an approved name change, #543): with
+ * `expectedName`, the agent is still one the page lists (`agent_gone`) and its name is still that one, the stand-in
+ * counted, and with `expectedIsPlaceholder` still the stand-in or not as it was (`name_changed`). Then, unless the name
+ * is the agent's own name now (no change, never refused), the name rule (`name_invalid`); unique among the agents in
+ * any case (`name_taken`); not one of a case-twin pair (`case_twin`); an identity file the page may write
+ * (`identity_host_set`). Returns the trimmed name, or undefined when it is already the agent's own (nothing to write).
+ */
+function checkConfiguredRename(context: AdminAgentsContext, config: MindStoneConfig, id: string, value: unknown, options: { expectedName?: string; expectedIsPlaceholder?: boolean } = {}): string | undefined {
+  if (options.expectedName !== undefined && (!listedAgentIds(config).includes(id) || isReservedAgentId(id))) refuse(409, "agent_gone", AGENT_GONE_TEXT);
+  const names = listedAgentIds(config).map((other) => ({ id: other, ...nameOf(config, context.configPath, other) }));
+  const current = names.find((entry) => entry.id === id) ?? { id, ...nameOf(config, context.configPath, id) };
+  // Bound to the name and to whether it is the stand-in: a page rename to the stand-in's exact text is still a change.
+  if (options.expectedName !== undefined && (current.name !== options.expectedName || (options.expectedIsPlaceholder !== undefined && current.nameIsPlaceholder !== options.expectedIsPlaceholder))) refuse(409, "name_changed", NAME_CHANGED_TEXT(current.name), "name");
+  // The agent's own name sent again is no change, whatever rule it predates: an existing name never blocks a save.
+  if (typeof value === "string" && value.trim() === current.name && !current.nameIsPlaceholder) return undefined;
+  const name = checkName(value);
+  if (nameTaken(names, name, id)) refuse(409, "name_taken", NAME_TAKEN_TEXT, "name");
+  const twin = agentIdCaseTwin(config, id);
+  if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");
+  const where = agentIdentityTitlePath(context.configPath, (config.agents?.[id] as unknown as Json | undefined)?.identityPath);
+  if (!where.ok) refuse(422, "identity_host_set", identityProblemText(id, where.reason), "name");
+  return name;
+}
+
+/** Write a checked rename's title through the shared title writer; returns how to put the file back. */
+function writeConfiguredRename(context: AdminAgentsContext, config: MindStoneConfig, id: string, name: string): () => void {
+  const written = writeAgentIdentityTitle({ configPath: context.configPath, identityPath: (config.agents?.[id] as unknown as Json | undefined)?.identityPath, name });
+  if (!written.ok) refuse(422, "identity_host_set", identityProblemText(id, written.reason), "name");
+  return written.undo;
+}
+
+/**
+ * Rename a configured agent (#543): the page's checks (checkConfiguredRename) then its title writer, nothing else (no
+ * config, no other file). The caller holds the admin write lock, the one the page's writes take. Throws a refusal
+ * (refusalOf reads it); returns how to put the file back.
+ */
+export function renameConfiguredAgent(context: AdminAgentsContext, config: MindStoneConfig, id: string, name: unknown, options: { expectedName?: string; expectedIsPlaceholder?: boolean } = {}): { undo: () => void; changed: boolean } {
+  const checked = checkConfiguredRename(context, config, id, name, options);
+  if (checked === undefined) return { undo: () => undefined, changed: false };
+  return { undo: writeConfiguredRename(context, config, id, checked), changed: true };
+}
+
+/** A refusal thrown by these routes' checks, as `{ status, code, error }`; undefined for any other error. */
+export function refusalOf(error: unknown): { status: number; code: string; error: string } | undefined {
+  return error instanceof Refused ? { status: error.refusal.status, code: error.refusal.code, error: error.refusal.error } : undefined;
 }
 
 function validate(next: MindStoneConfig, current: MindStoneConfig): void {
@@ -789,13 +843,9 @@ async function change(req: IncomingMessage, body: Json, url: URL, context: Admin
     refuse(422, "field_invalid", "confirmModelChange goes with model.", "confirmModelChange");
   }
   if (body.name !== undefined) {
-    const name = checkName(body.name);
-    if (name !== view.name || view.nameIsPlaceholder) {
-      if (nameTaken(before.views, name, id)) refuse(409, "name_taken", NAME_TAKEN_TEXT, "name");
-      const twin = agentIdCaseTwin(current, id);
-      if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin), "name");
-      const where = agentIdentityTitlePath(context.configPath, entry.identityPath);
-      if (!where.ok) refuse(422, "identity_host_set", identityProblemText(id, where.reason), "name");
+    // The shared rename checks (an approved name change from chat runs the same ones, #543).
+    const name = checkConfiguredRename(context, current, id, body.name);
+    if (name !== undefined) {
       rename = name;
       fields.push("name");
     }
@@ -879,11 +929,7 @@ async function change(req: IncomingMessage, body: Json, url: URL, context: Admin
     checkAdvanced(advancedPaths(current, next, (path) => narrowsAccess && path === "routing.nonOwnerAgents", widens), deps);
   }
   let undoRename = () => undefined as void;
-  if (rename !== undefined) {
-    const written = writeAgentIdentityTitle({ configPath: context.configPath, identityPath: entry.identityPath, name: rename });
-    if (!written.ok) refuse(422, "identity_host_set", identityProblemText(id, written.reason), "name");
-    undoRename = written.undo;
-  }
+  if (rename !== undefined) undoRename = writeConfiguredRename(context, current, id, rename);
   if (configChanged) {
     try {
       deps.writeConfig(next);
