@@ -66,13 +66,28 @@ export type MindStonePiCompactionPreparation = {
   firstKeptEntryId?: string;
   tokensBefore?: number;
   fileOps?: MindStonePiFileOperations;
+  /** The summary of the compaction before this one: Pi's update prompt asks the model to keep all of it. */
+  previousSummary?: string;
+  settings?: { reserveTokens?: number; keepRecentTokens?: number };
+};
+
+/** An entry of the session's branch, as far as the compaction handlers read one. */
+export type MindStonePiBranchEntry = {
+  type?: string;
+  summary?: unknown;
+  fromHook?: unknown;
+  usage?: { output?: unknown };
+  details?: { readFiles?: unknown; modifiedFiles?: unknown };
 };
 
 export type MindStonePiSessionBeforeCompactEvent = {
   type: "session_before_compact";
   preparation?: MindStonePiCompactionPreparation;
+  branchEntries?: MindStonePiBranchEntry[];
+  customInstructions?: string;
   /** What started it: a manual compact (the gateway's own), the threshold, or overflow recovery. */
   reason?: "manual" | "threshold" | "overflow";
+  signal?: AbortSignal;
 };
 
 export type MindStonePiSessionBeforeCompactContext = {
@@ -80,6 +95,7 @@ export type MindStonePiSessionBeforeCompactContext = {
   modelRegistry?: {
     getApiKey?: (model: unknown) => Promise<unknown> | unknown;
   };
+  sessionManager?: { getSessionId?(): string };
 };
 
 export type MindStonePiCompactionSafeguardResult = {
@@ -87,9 +103,12 @@ export type MindStonePiCompactionSafeguardResult = {
     summary: string;
     firstKeptEntryId?: string;
     tokensBefore?: number;
+    usage?: unknown;
     details: {
       readFiles: string[];
       modifiedFiles: string[];
+      /** How the gateway's compaction handler wrote this summary (#642): read by the gateway's log line. */
+      mindstone?: MindStoneCompactionRecord;
     };
   };
 };
@@ -532,6 +551,290 @@ export function createMindStoneCompactionSafeguardExtension(
   };
 }
 
+/**
+ * How the gateway's compaction handler wrote a compaction (#642), kept in the entry's `details.mindstone` and read by
+ * the gateway's log line. Token counts are at the provider's ratio (summaryTokens).
+ */
+export type MindStoneCompactionRecord = {
+  /** "model": the model's summary was kept. "fallback": this summary was written with no model call. */
+  path: "model" | "fallback";
+  /** A shorter history was asked for, because the earlier summary's history was over half its budget. */
+  condensed: boolean;
+  /** Why the fallback was used: the summary failed, it was over its budget, or it was asked to condense and didn't. */
+  cause?: "summary_failed" | "over_budget" | "not_shorter";
+  previousHistoryTokens: number;
+  historyTokens?: number;
+  turnPrefixTokens?: number;
+  historyBudget: number;
+  turnPrefixBudget: number;
+  /** What the fallback left out, by kind: counts only. */
+  leftOut?: { messages: number; user: number; assistant: number; toolResults: number; other: number; currentTurn: number };
+};
+
+/** Pi's CompactionResult (vendor/pi/packages/coding-agent/src/core/compaction/compaction.ts), as far as it is read here. */
+export type MindStonePiCompactionResult = {
+  summary: string;
+  firstKeptEntryId?: string;
+  tokensBefore?: number;
+  usage?: { output?: unknown };
+  details?: { readFiles?: unknown; modifiedFiles?: unknown };
+};
+
+/**
+ * What a compaction needs from the session it runs in (#642). `summarize` is Pi's own `compact()`, given the session's
+ * stream function (so the gateway's guards on every model call apply to it), the session's auth, thinking level and
+ * retry settings, as Pi's default compaction is. `noteFailure` hands the failed summary's message to the gateway's log
+ * line, in memory only: a provider's words are never written into the session. Bound by the executor once the
+ * session exists, for as long as it runs.
+ */
+export type MindStoneCompactionRuntime = {
+  summarize(input: { model: unknown; preparation: MindStonePiCompactionPreparation; customInstructions?: string; signal?: AbortSignal }): Promise<MindStonePiCompactionResult>;
+  noteFailure?(message: string): void;
+};
+
+const compactionRuntimes = new Map<string, MindStoneCompactionRuntime>();
+
+/** Binds a session's compaction runtime by its session id; the returned function unbinds it. */
+export function bindMindStoneCompactionRuntime(sessionId: string | undefined, runtime: MindStoneCompactionRuntime): () => void {
+  if (!sessionId) return () => undefined;
+  compactionRuntimes.set(sessionId, runtime);
+  return () => {
+    if (compactionRuntimes.get(sessionId) === runtime) compactionRuntimes.delete(sessionId);
+  };
+}
+
+/** Pi's reserve when no setting gives one (vendor/pi/packages/coding-agent/src/core/settings-manager.ts). */
+const PI_DEFAULT_RESERVE_TOKENS = 16_384;
+/** How Pi joins a split turn's two summaries (compaction.ts, compact()). */
+export const SPLIT_TURN_MARKER = "\n\n---\n\n**Turn Context (split turn):**\n\n";
+/** The start of the line the fallback adds. A later summary's history is measured without it. */
+export const FALLBACK_NOTE_PREFIX = "[Left out without a summary";
+/** The sentence the condense ask starts with. */
+export const CONDENSE_ASK_START = "The previous summary is long.";
+
+/**
+ * A summary's parts: the history (the text before Pi's split-turn marker, or all of it when there is none) and the
+ * turn prefix after the marker. Pi's file lists, appended after the model's text (formatFileOperations), and the
+ * fallback's own lines are left out of both: they are not what the model writes.
+ */
+export function summaryParts(summary: string | undefined): { history: string; turnPrefix: string; split: boolean } {
+  let text = summary ?? "";
+  for (;;) {
+    const at = text.lastIndexOf(`\n\n${FALLBACK_NOTE_PREFIX}`);
+    if (at >= 0 && !text.slice(at + 2).includes("\n")) {
+      text = text.slice(0, at);
+      continue;
+    }
+    if (text.startsWith(FALLBACK_NOTE_PREFIX) && !text.includes("\n")) text = "";
+    break;
+  }
+  // Pi writes <read-files> then <modified-files>, each only when it has files.
+  for (const tag of ["modified-files", "read-files"]) {
+    if (!text.endsWith(`\n</${tag}>`)) continue;
+    const start = text.lastIndexOf(`\n\n<${tag}>\n`);
+    if (start >= 0) text = text.slice(0, start);
+  }
+  const at = text.indexOf(SPLIT_TURN_MARKER);
+  return at >= 0
+    ? { history: text.slice(0, at), turnPrefix: text.slice(at + SPLIT_TURN_MARKER.length), split: true }
+    : { history: text, turnPrefix: "", split: false };
+}
+
+/**
+ * Tokens at the provider's ratio: characters / 4 times what the provider counted for a summary over that summary's
+ * own characters / 4. A summary's recorded usage counts the model's output, so the ratio is the provider's.
+ */
+export function summaryTokens(chars: number, ratio: number): number {
+  return Math.ceil((chars / 4) * ratio);
+}
+
+function providerRatio(output: unknown, summary: unknown): number | undefined {
+  const counted = typeof output === "number" && Number.isFinite(output) ? output : 0;
+  const parts = summaryParts(typeof summary === "string" ? summary : "");
+  const chars = parts.history.length + parts.turnPrefix.length;
+  return counted > 0 && chars > 0 ? counted / (chars / 4) : undefined;
+}
+
+/** The session's ratio: from the newest compaction that recorded the provider's count of its summary. */
+function sessionSummaryRatio(branch: MindStonePiBranchEntry[] | undefined): number | undefined {
+  for (const entry of [...(branch ?? [])].reverse()) {
+    if (entry.type !== "compaction") continue;
+    const ratio = providerRatio(entry.usage?.output, entry.summary);
+    if (ratio !== undefined) return ratio;
+  }
+  return undefined;
+}
+
+/** The summaries' budgets as Pi computes them (compaction.ts): history 0.8 x reserve, turn prefix 0.5 x reserve, each at most maxTokens. */
+export function summaryBudgets(reserveTokens: number, maxTokens: number | undefined): { history: number; turnPrefix: number } {
+  const cap = typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : Number.POSITIVE_INFINITY;
+  return { history: Math.min(Math.floor(0.8 * reserveTokens), cap), turnPrefix: Math.min(Math.floor(0.5 * reserveTokens), cap) };
+}
+
+/** What the update is asked for when the earlier history is over half its budget (Pi adds it as "Additional focus"). */
+export function condenseAsk(previousTokens: number, budget: number): string {
+  return [
+    CONDENSE_ASK_START,
+    `Its history is about ${previousTokens} tokens, and this summary may use at most ${budget}.`,
+    "Condense it: keep the goal, the constraints, the decisions, the open work and every exact path, name and error still needed, and merge or drop the detail of older finished work.",
+    `Write the history shorter than the previous summary's, within about ${Math.floor(budget / 2)} tokens.`,
+  ].join(" ");
+}
+
+/**
+ * The file lists Pi carries from one compaction to the next: Pi reads the previous compaction's lists only when Pi
+ * wrote it (compaction.ts, extractFileOperations), and this handler writes every compaction it runs, so it carries them.
+ */
+function carryEarlierFileLists(preparation: MindStonePiCompactionPreparation, branch: MindStonePiBranchEntry[] | undefined): void {
+  const previous = [...(branch ?? [])].reverse().find((entry) => entry.type === "compaction");
+  if (!previous || previous.fromHook !== true || !preparation.fileOps) return;
+  const add = (target: unknown, values: unknown): void => {
+    const set = target as { add?: (value: string) => void } | undefined;
+    if (typeof set?.add !== "function" || !Array.isArray(values)) return;
+    for (const value of values) if (typeof value === "string") set.add(value);
+  };
+  add(preparation.fileOps.read, previous.details?.readFiles);
+  add(preparation.fileOps.edited, previous.details?.modifiedFiles);
+}
+
+function countLeftOut(preparation: MindStonePiCompactionPreparation): NonNullable<MindStoneCompactionRecord["leftOut"]> {
+  const history = preparation.messagesToSummarize ?? [];
+  const currentTurn = preparation.turnPrefixMessages ?? [];
+  const counts = { messages: 0, user: 0, assistant: 0, toolResults: 0, other: 0, currentTurn: currentTurn.length };
+  for (const message of [...history, ...currentTurn]) {
+    counts.messages += 1;
+    if (message.role === "user") counts.user += 1;
+    else if (message.role === "assistant") counts.assistant += 1;
+    else if (message.role === "toolResult") counts.toolResults += 1;
+    else counts.other += 1;
+  }
+  return counts;
+}
+
+const FALLBACK_CAUSE_TEXT: Record<NonNullable<MindStoneCompactionRecord["cause"]>, string> = {
+  summary_failed: "the summary could not be written",
+  over_budget: "the summary was longer than its room",
+  not_shorter: "the summary did not condense the earlier one",
+};
+
+/** The fallback's line: what was left out, in counts and kinds, never their content. */
+export function fallbackNote(cause: NonNullable<MindStoneCompactionRecord["cause"]>, leftOut: NonNullable<MindStoneCompactionRecord["leftOut"]>): string {
+  const kinds = [`${leftOut.user} from the user`, `${leftOut.assistant} from the assistant`, `${leftOut.toolResults} tool results`];
+  if (leftOut.other > 0) kinds.push(`${leftOut.other} other`);
+  const current = leftOut.currentTurn > 0 ? `, ${leftOut.currentTurn} of them from the turn in progress` : "";
+  return `${FALLBACK_NOTE_PREFIX} (${FALLBACK_CAUSE_TEXT[cause]}): ${leftOut.messages} earlier messages (${kinds.join(", ")})${current}.]`;
+}
+
+/**
+ * The compaction written with no model call (#642): the summary of the compaction before it, unchanged, and one line
+ * naming what was left out. Nothing summarized earlier is lost, the oldest messages go as Pi's cut chose them (the
+ * oldest of the turn in progress too, when the cut falls inside it), and Pi then carries on or retries the turn.
+ */
+function fallbackCompaction(
+  preparation: MindStonePiCompactionPreparation,
+  record: MindStoneCompactionRecord,
+  cause: NonNullable<MindStoneCompactionRecord["cause"]>,
+): MindStonePiCompactionSafeguardResult {
+  const { readFiles, modifiedFiles } = computeFileLists(preparation.fileOps);
+  const leftOut = countLeftOut(preparation);
+  const note = fallbackNote(cause, leftOut);
+  const previous = preparation.previousSummary;
+  const summary = previous ? `${previous}\n\n${note}` : note;
+  return {
+    compaction: {
+      summary,
+      firstKeptEntryId: preparation.firstKeptEntryId,
+      tokensBefore: preparation.tokensBefore,
+      details: { readFiles, modifiedFiles, mindstone: { ...record, path: "fallback", cause, leftOut } },
+    },
+  };
+}
+
+/**
+ * The measured check on a summary the model wrote (#642). It fails the attempt when the summary is over its budget, or
+ * when a shorter history was asked for and the new history is not shorter than the previous one. Both are measured at
+ * the provider's ratio for this summary (its usage over its characters / 4), so "shorter" compares characters.
+ */
+function checkSummary(
+  result: MindStonePiCompactionResult,
+  record: MindStoneCompactionRecord,
+  previousHistoryChars: number,
+  fallbackRatio: number,
+): NonNullable<MindStoneCompactionRecord["cause"]> | undefined {
+  const parts = summaryParts(result.summary);
+  const ratio = providerRatio(result.usage?.output, result.summary) ?? fallbackRatio;
+  record.historyTokens = summaryTokens(parts.history.length, ratio);
+  if (parts.split) record.turnPrefixTokens = summaryTokens(parts.turnPrefix.length, ratio);
+  const overBudget = record.historyTokens > record.historyBudget || (record.turnPrefixTokens ?? 0) > record.turnPrefixBudget;
+  if (overBudget) return "over_budget";
+  if (record.condensed && record.historyTokens >= summaryTokens(previousHistoryChars, ratio)) return "not_shorter";
+  return undefined;
+}
+
+/**
+ * The gateway's compaction handler (#642). It runs Pi's own compaction for every summary that reaches it (overflow
+ * recovery, threshold compaction where it is on, the gateway's own compact), and:
+ * - when the earlier summary's history is over half its budget, asks for a condensed history (Pi's update prompt asks
+ *   the model to keep all of the earlier summary, so without this it grows with each compaction until it can't be
+ *   written within its budget, and every compaction after that fails);
+ * - measures the summary it gets (checkSummary);
+ * - when the summary fails or fails the check, writes the compaction itself with no model call (fallbackCompaction),
+ *   so a conversation never stays at a full window with nothing compacting it.
+ * After Pi's threshold cancel (sliding_window: that compaction never reaches it) and before the no-key safeguard (which
+ * answers when there is no key). Without a bound runtime (a session the executor didn't bind), Pi compacts as before.
+ */
+export function createMindStoneCompactionExtension(compaction?: MindStonePiCompactionConfig): MindStonePiExtensionFactory {
+  return (api: MindStonePiExtensionApi): void => {
+    api.on("session_before_compact", async (event, ctx) => {
+      let sessionId: string | undefined;
+      try {
+        sessionId = ctx.sessionManager?.getSessionId?.();
+      } catch {
+        sessionId = undefined;
+      }
+      const runtime = sessionId ? compactionRuntimes.get(sessionId) : undefined;
+      const preparation = event.preparation;
+      if (!runtime || !preparation || !ctx.model) return undefined;
+      if (compaction?.safeguardFallback === true && typeof ctx.modelRegistry?.getApiKey === "function" && !(await ctx.modelRegistry.getApiKey(ctx.model))) return undefined;
+      carryEarlierFileLists(preparation, event.branchEntries);
+      const reserve = typeof preparation.settings?.reserveTokens === "number" && preparation.settings.reserveTokens > 0 ? preparation.settings.reserveTokens : PI_DEFAULT_RESERVE_TOKENS;
+      const budgets = summaryBudgets(reserve, (ctx.model as { maxTokens?: number }).maxTokens);
+      const ratio = sessionSummaryRatio(event.branchEntries) ?? 1;
+      const previous = summaryParts(preparation.previousSummary);
+      const previousHistoryTokens = summaryTokens(previous.history.length, ratio);
+      const condensed = previous.history.length > 0 && previousHistoryTokens > budgets.history / 2;
+      const record: MindStoneCompactionRecord = { path: "model", condensed, previousHistoryTokens, historyBudget: budgets.history, turnPrefixBudget: budgets.turnPrefix };
+      const failed = (cause: NonNullable<MindStoneCompactionRecord["cause"]>): MindStonePiCompactionSafeguardResult | undefined => fallbackCompaction(preparation, record, cause);
+      const asks = [event.customInstructions, condensed ? condenseAsk(previousHistoryTokens, budgets.history) : undefined].filter((text): text is string => Boolean(text));
+      let result: MindStonePiCompactionResult;
+      try {
+        result = await runtime.summarize({ model: ctx.model, preparation, customInstructions: asks.length > 0 ? asks.join("\n\n") : undefined, signal: event.signal });
+      } catch (error) {
+        // A stopped compaction stays stopped: Pi sees the abort and writes nothing.
+        if (event.signal?.aborted) return undefined;
+        runtime.noteFailure?.(error instanceof Error ? error.message : String(error));
+        return failed("summary_failed");
+      }
+      const cause = checkSummary(result, record, previous.history.length, ratio);
+      if (cause) return failed(cause);
+      const details = result.details ?? {};
+      return {
+        compaction: {
+          summary: result.summary,
+          firstKeptEntryId: result.firstKeptEntryId ?? preparation.firstKeptEntryId,
+          tokensBefore: result.tokensBefore ?? preparation.tokensBefore,
+          usage: result.usage,
+          details: {
+            readFiles: Array.isArray(details.readFiles) ? details.readFiles.filter((file): file is string => typeof file === "string") : [],
+            modifiedFiles: Array.isArray(details.modifiedFiles) ? details.modifiedFiles.filter((file): file is string => typeof file === "string") : [],
+            mindstone: record,
+          },
+        },
+      };
+    });
+  };
+}
+
 export function buildMindStonePiExtensionFactories(
   options: MindStonePiExtensionFactoryOptions = {},
 ): MindStonePiExtensionFactory[] {
@@ -541,6 +844,9 @@ export function buildMindStonePiExtensionFactories(
     createMindStoneContextPruningExtension(options.contextManagement),
     // Before the safeguard: a cancelled compaction needs no fallback summary.
     createMindStoneThresholdCompactionOffExtension(options.compaction, options.contextManagement),
+    // After the cancel (a cancelled compaction is never run) and before the safeguard (Pi keeps the last handler's
+    // compaction, so with no key the safeguard's stands).
+    createMindStoneCompactionExtension(options.compaction),
     createMindStoneCompactionSafeguardExtension(options.compaction),
   ].filter((factory): factory is MindStonePiExtensionFactory => Boolean(factory));
 }

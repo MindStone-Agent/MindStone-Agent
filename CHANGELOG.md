@@ -21,6 +21,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - `npm run smoke:user-agents-routes` (two Users, an Admin, the cap, the links, on a local model stub) and `npm run smoke:user-agents-routes-mutation` (each refusal and check turned off in turn, after a parse sweep).
   - **Creating agents no longer "comes next":** 0.3.11-beta's known limit said creating agents and the Console pages for them come next, with agents listed by hand in `<dataDir>/agents/index.json` until then. These routes create them now; only the Console pages for Users' agents come next.
 
+### Fixed
+- **A conversation no longer goes silent when its summary can't be written (#642).** When the summary of earlier turns grows past half its room, the next summary is asked to condense it, and the gateway checks the result. A summary that is still too long, or that fails, is replaced by a cut that needs no model call and keeps the earlier summary, the turn is answered, and the gateway logs which of these happened. `npm run smoke:context-fill`, `npm run smoke:context-fill-mutation`.
+
 ## [0.3.15-beta] - 2026-12-22
 
 Tested with **MindStone Console 0.2.12-beta**.

@@ -13,7 +13,8 @@ import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySou
 import { sinkRefusalFor } from "./egress-guard.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { bindMindStoneCompactionRuntime, buildMindStonePiExtensionFactories, windowSessionModel, type MindStoneCompactionRecord, type MindStoneCompactionRuntime, type MindStonePiCompactionResult, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { maskInlineSecrets } from "./admin-api.js";
 import { openPiSessionManager } from "./pi-session-tree-repair.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -235,7 +236,22 @@ type PiSessionModules = {
   SessionManager: { open(path: string, sessionDir?: string, cwdOverride?: string): unknown };
   SettingsManager: { create(cwd?: string, agentDir?: string, options?: { projectTrusted?: boolean }): unknown };
   tools: PiToolFactories;
+  /** Pi's own compaction call (vendor/pi/packages/coding-agent/src/core/compaction/compaction.ts), run by the gateway's compaction handler (#642). */
+  compact: PiCompactFunction;
 };
+
+type PiCompactFunction = (
+  preparation: unknown,
+  model: unknown,
+  apiKey: string | undefined,
+  headers: Record<string, string> | undefined,
+  customInstructions: string | undefined,
+  signal: AbortSignal | undefined,
+  thinkingLevel: string | undefined,
+  streamFn: unknown,
+  env: Record<string, string> | undefined,
+  retry: unknown,
+) => Promise<MindStonePiCompactionResult>;
 
 type PiAgentMessage = {
   role?: string;
@@ -342,6 +358,9 @@ type PiAgentLike = {
 
 type PiAgentSession = {
   agent?: PiAgentLike;
+  /** The session's model runtime (Pi's public getter): where Pi's own compaction gets a summary request's auth. */
+  modelRuntime?: { getAuth?(model: unknown, overrides?: { signal?: AbortSignal }): Promise<{ auth?: { apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string }; env?: Record<string, string> } | undefined> };
+  thinkingLevel?: string;
   prompt(text: string, options?: Record<string, unknown>): Promise<void>;
   compact?(customInstructions?: string): Promise<unknown>;
   abort?(): Promise<void>;
@@ -419,10 +438,94 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
   };
 }
 
+/**
+ * The compaction runtime a session's compaction handler runs with (#642, pi-context-pruning-extension.ts). It calls
+ * Pi's own `compact()` as Pi's default compaction calls it (agent-session.ts, `_runDefaultCompaction` and
+ * `_getSummarizationRequestAuth`): with the session's stream function, which carries the gateway's guards on every
+ * model call; with the auth the session's model runtime gives the model (sent without it when that fails, as Pi does);
+ * and with the session's thinking level and retry settings.
+ */
+export function piSessionCompactionRuntime(input: {
+  session: PiAgentSession;
+  compact: PiCompactFunction;
+  settingsManager: unknown;
+  onFailure(message: string): void;
+}): MindStoneCompactionRuntime {
+  return {
+    async summarize({ model, preparation, customInstructions, signal }) {
+      const streamFn = input.session.agent?.streamFunction;
+      if (typeof streamFn !== "function") throw new Error("the session has no model stream to summarize with");
+      let requestModel = model;
+      let apiKey: string | undefined;
+      let headers: Record<string, string> | undefined;
+      let env: Record<string, string> | undefined;
+      try {
+        const result = await input.session.modelRuntime?.getAuth?.(model, { signal });
+        if (result?.auth) {
+          if (result.auth.baseUrl) requestModel = { ...(model as object), baseUrl: result.auth.baseUrl };
+          apiKey = result.auth.apiKey;
+          headers = result.auth.headers
+            ? Object.fromEntries(Object.entries(result.auth.headers).filter((entry): entry is [string, string] => entry[1] !== null))
+            : undefined;
+          env = result.env;
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+      }
+      const retry = (input.settingsManager as { getRetrySettings?(): unknown }).getRetrySettings?.();
+      return input.compact(preparation, requestModel, apiKey, headers, customInstructions, signal, input.session.thinkingLevel, streamFn, env, retry);
+    },
+    noteFailure: input.onFailure,
+  };
+}
+
+function compactionRecordOf(result: unknown): MindStoneCompactionRecord | undefined {
+  const record = (result as { details?: { mindstone?: unknown } } | undefined)?.details?.mindstone;
+  return record && typeof record === "object" ? record as MindStoneCompactionRecord : undefined;
+}
+
+function compactionErrorText(text: string): string {
+  return maskInlineSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 300);
+}
+
+/**
+ * The gateway's log lines for a compaction that didn't go the plain way (#642), one per path: a condense ask, a
+ * fallback (saying whether the summary failed or failed the length check, and how many messages it left out), and a
+ * summary that failed with no fallback behind it (Pi's own error). Counts only; never what was summarized.
+ */
+export function piCompactionLogLines(event: PiAgentEvent, failure?: string): string[] {
+  if (event.type !== "compaction_end" || event.aborted === true) return [];
+  const reason = event.reason ?? "compaction";
+  const record = compactionRecordOf(event.result);
+  const lines: string[] = [];
+  if (record?.condensed) {
+    lines.push(`[mindstone] [compaction] ${reason}: the summary was asked to condense the earlier one (its history about ${record.previousHistoryTokens} tokens, over half of its ${record.historyBudget})`);
+  }
+  if (record?.path === "fallback") {
+    const what = record.cause === "summary_failed"
+      ? `the summary failed${failure ? ` (${compactionErrorText(failure)})` : ""}`
+      : record.cause === "over_budget"
+        ? `the summary failed the length check: over its budget (history about ${record.historyTokens ?? 0} of ${record.historyBudget} tokens${record.turnPrefixTokens !== undefined ? `, turn prefix about ${record.turnPrefixTokens} of ${record.turnPrefixBudget}` : ""})`
+        : `the summary failed the length check: not shorter after the condense ask (history about ${record.historyTokens ?? 0} tokens, the earlier one about ${record.previousHistoryTokens})`;
+    lines.push(`[mindstone] [compaction] ${reason}: ${what}; the fallback left out ${record.leftOut?.messages ?? 0} earlier messages without a summary and kept the earlier summary`);
+  }
+  if (!record && typeof event.errorMessage === "string" && event.errorMessage.trim()) {
+    lines.push(`[mindstone] [compaction] ${reason}: the summary failed (${compactionErrorText(event.errorMessage)})`);
+  }
+  return lines;
+}
+
+function logPiCompaction(event: PiAgentEvent, failure?: string): void {
+  for (const line of piCompactionLogLines(event, failure)) {
+    if (line.includes(": the summary was asked to condense")) console.info(line);
+    else console.warn(line);
+  }
+}
+
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
   // Provider key sources (GHSA-95v5-rhf2-g45c): the policy is in place before any Pi runtime exists.
   await installProviderKeySourcePolicy(projectRoot);
-  const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools] = await Promise.all([
+  const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools, compaction] = await Promise.all([
     importFromProject<{ createAgentSession: PiSessionModules["createAgentSession"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/sdk.js"),
     importFromProject<{ ModelRuntime: PiSessionModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
     importFromProject<{ DefaultResourceLoader: PiSessionModules["DefaultResourceLoader"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/resource-loader.js"),
@@ -430,6 +533,7 @@ async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModul
     importFromProject<{ SessionManager: PiSessionModules["SessionManager"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/session-manager.js"),
     importFromProject<{ SettingsManager: PiSessionModules["SettingsManager"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/settings-manager.js"),
     importFromProject<PiToolFactories>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/tools/index.js"),
+    importFromProject<{ compact: PiCompactFunction }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/compaction/index.js"),
   ]);
   return {
     createAgentSession: sdk.createAgentSession,
@@ -444,6 +548,7 @@ async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModul
       createWriteToolDefinition: tools.createWriteToolDefinition,
       createEditToolDefinition: tools.createEditToolDefinition,
     },
+    compact: compaction.compact,
   };
 }
 
@@ -1583,6 +1688,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         session.dispose();
         throw error;
       }
+      let compactionFailure: string | undefined;
+      const unbindCompaction = bindMindStoneCompactionRuntime(session.sessionId, piSessionCompactionRuntime({ session, compact: modules.compact, settingsManager, onFailure: (message) => { compactionFailure = message; } }));
+      const unsubscribe = session.subscribe?.((event) => {
+        if (event.type !== "compaction_end") return;
+        logPiCompaction(event, compactionFailure);
+        compactionFailure = undefined;
+      });
       const abortSession = (): void => {
         void session.abort?.().catch(() => undefined);
       };
@@ -1623,6 +1735,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         });
       } finally {
         input.signal?.removeEventListener("abort", abortSession);
+        unsubscribe?.();
+        unbindCompaction();
         session.dispose();
       }
     }, { signal: input.signal });
@@ -1693,6 +1807,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       }
 
       const { capture, record } = createPiSessionEventCapture();
+      // The gateway's compaction handler (#642) runs with this session's stream, auth and settings; a failed summary's
+      // message reaches only the log line below.
+      let compactionFailure: string | undefined;
+      const unbindCompaction = bindMindStoneCompactionRuntime(session.sessionId, piSessionCompactionRuntime({ session, compact: modules.compact, settingsManager, onFailure: (message) => { compactionFailure = message; } }));
       // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
@@ -1705,6 +1823,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       let quotaRetryCancelled = false;
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        if (event.type === "compaction_end") {
+          logPiCompaction(event, compactionFailure);
+          compactionFailure = undefined;
+        }
         // A provider quota refusal is never retried (#582): the account is out of quota, so every retry is refused the
         // same way, and the sender waits for nothing. Pi retries a failed model call by itself, and 429 is one of the
         // statuses it retries, so the wait before its next attempt is cancelled here.
@@ -1807,6 +1929,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       } finally {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();
+        unbindCompaction();
         session.dispose();
         // A stopped turn whose caller had shown some of the reply: that text stays, as the model's
         // message, and the turn stands as answered with it.
