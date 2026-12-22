@@ -15,7 +15,7 @@
 #       require_port_free fails (a lookup that couldn't finish is never a free port)
 #   H7  with a real lsof whose -v keeps writing after its revision line, under pipefail as in the smokes: it still
 #       counts as lsof (a piped `grep -q` made lsof's SIGPIPE read as "no lsof")
-#   H8  under pipefail, with an lsof whose answer is a long run of lines that aren't PIDs (one bad line, then 40000
+#   H8  under pipefail, with an lsof whose answer is a long run of lines that aren't PIDs (one bad line, then 400000
 #       zeros): port_listener_pids returns 4 and nothing is signaled; and a lookup that can't make its temp file says
 #       so and returns 3, never an empty answer
 #   S0  every smoke that looks up a port (lsof, ss, fuser, netstat, /proc/net/tcp or the helper) is on this check's
@@ -47,7 +47,7 @@ expected="$(printf '%s\n' "${SMOKES[@]}" | LC_ALL=C sort)"
 if [[ "${listed}" != "${expected}" ]]; then fail "S0 list" "the smokes that look up ports aren't the ones this check runs: found [$(echo ${listed})], checking [$(echo ${expected})]"; else ok "S0: the ${#SMOKES[@]} smokes that look up ports are the ones checked"; fi
 for smoke in "${SMOKES[@]}"; do
   grep -q '^port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
-  if grep -v '^[[:space:]]*#' "scripts/smoke-${smoke}.sh" | grep -qE "${LOOKUP}"; then fail "S0 ${smoke}" "smoke-${smoke}.sh still looks up ports itself"; fi
+  if grep -v '^[[:space:]]*#' "scripts/smoke-${smoke}.sh" | grep -E "${LOOKUP}" >/dev/null; then fail "S0 ${smoke}" "smoke-${smoke}.sh still looks up ports itself"; fi
 done
 
 # A PATH with every program but lsof and ss.
@@ -137,7 +137,7 @@ CHATTY="$(fake_lsof chatty 'case "$1" in -v) echo "lsof version information: rev
 rc=0; out="$(PATH="${CHATTY}" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_tool' 2>&1)" || rc=$?
 if [[ "${rc}" != 0 || "${out}" != lsof ]]; then fail "H7 chatty" "an lsof whose -v keeps writing didn't count as lsof under pipefail (exit ${rc}): ${out}"; else ok "H7: an lsof whose -v keeps writing still counts as lsof under pipefail"; fi
 
-BIGJUNK="$(fake_lsof bigjunk 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) echo junk; i=0; while [ $i -lt 40000 ]; do echo 0; i=$((i+1)); done ;; esac')"
+BIGJUNK="$(fake_lsof bigjunk 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) echo junk; yes 0 | head -n 400000 ;; esac')"
 : > "${TEMP}/signaled"
 rc=0; PATH="${BIGJUNK}" SIGNALED="${TEMP}/signaled" bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; kill() { if [[ "$1" == -TERM ]]; then echo "$*" >> "${SIGNALED}"; else builtin kill "$@"; fi; }; port_listener_pids 1 >/dev/null || exit $?; stop_port_listeners 1' 2>/dev/null || rc=$?
 if [[ "${rc}" != 4 || -s "${TEMP}/signaled" ]]; then fail "H8 long junk" "under pipefail, a long answer that isn't PIDs returned ${rc} and signaled: $(sort -u "${TEMP}/signaled" | tr '\n' ' ')"; else ok "H8: under pipefail, a long answer that isn't PIDs returns 4 and nothing is signaled"; fi
