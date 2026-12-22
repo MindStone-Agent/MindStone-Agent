@@ -21,6 +21,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - `npm run smoke:user-agents-routes` (two Users, an Admin, the cap, the links, on a local model stub) and `npm run smoke:user-agents-routes-mutation` (each refusal and check turned off in turn, after a parse sweep).
   - **Creating agents no longer "comes next":** 0.3.11-beta's known limit said creating agents and the Console pages for them come next, with agents listed by hand in `<dataDir>/agents/index.json` until then. These routes create them now; only the Console pages for Users' agents come next.
 
+### Changed
+- **The API reference's removed-agents table says the Console now sends a removed agent's id from its chat and from a link** (mindstone-console #263), so the gateway's refusal shows in that chat. Docs only.
+
 ## [0.3.15-beta] - 2026-12-22
 
 Tested with **MindStone Console 0.2.12-beta**.
