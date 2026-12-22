@@ -13,6 +13,9 @@
 #       fails, through its bind test
 #   H6  with an lsof that takes 30 s, and PORT_LISTENERS_TIMEOUT=1: port_listener_pids returns 3 within 5 s, and
 #       require_port_free fails (a lookup that couldn't finish is never a free port)
+#   H6b the same with only an ss that takes 30 s: the ss lookup returns 3 within 5 s, never "free"
+#   H6c with an lsof that ignores ALRM and takes 30 s: the watcher's KILL ends it, the lookup returns 3 within 6 s
+#       (a KILL, exit 137, is reported like ALRM's 142), never "free"
 #   H7  with a real lsof whose -v keeps writing after its revision line, under pipefail as in the smokes: it still
 #       counts as lsof (a piped `grep -q` made lsof's SIGPIPE read as "no lsof")
 #   H8  under pipefail, with an lsof whose answer is a long run of lines that aren't PIDs (one bad line, then 400000
@@ -143,6 +146,23 @@ rc=0; PATH="${BIGJUNK}" SIGNALED="${TEMP}/signaled" bash -c 'set -euo pipefail; 
 if [[ "${rc}" != 4 || -s "${TEMP}/signaled" ]]; then fail "H8 long junk" "under pipefail, a long answer that isn't PIDs returned ${rc} and signaled: $(sort -u "${TEMP}/signaled" | tr '\n' ' ')"; else ok "H8: under pipefail, a long answer that isn't PIDs returns 4 and nothing is signaled"; fi
 rc=0; out="$(TMPDIR=/nonexistent-port-listeners bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; port_listener_pids 1' 2>&1)" || rc=$?
 if [[ "${rc}" != 3 || "${out}" != *"can't make a temp file"* ]]; then fail "H8 temp file" "with no temp folder, port_listener_pids returned ${rc}: ${out}"; else ok "H8: a lookup that can't make its temp file returns 3 and says so"; fi
+
+# H6b: an ss stand-in on a PATH with no lsof.
+SLOWSS="${TEMP}/fake-slowss"
+mkdir -p "${SLOWSS}"
+cp -R "${HIDDEN}/." "${SLOWSS}/" 2>/dev/null || true
+printf '%s\n' '#!/bin/sh' 'sleep 30' > "${SLOWSS}/ss"
+chmod +x "${SLOWSS}/ss"
+started="$(date +%s)"
+rc=0; out="$(PATH="${SLOWSS}" PORT_LISTENERS_TIMEOUT=1 bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; echo "tool=$(port_listener_tool)"; r=0; port_listener_pids 1 || r=$?; echo "rc=$r"; require_port_free 1; echo continued' 2>&1)" || rc=$?
+took=$(( $(date +%s) - started ))
+if [[ "${out}" != *"tool=ss"* || "${out}" != *"rc=3"* || "${out}" == *continued* || "${rc}" != 1 || "${took}" -gt 5 ]]; then fail "H6b slow ss" "with a 30 s ss and a 1 s limit (took ${took} s, exit ${rc}): ${out}"; else ok "H6b: an ss lookup past its time limit returns 3 in ${took} s, and require_port_free fails"; fi
+# H6c: an lsof that ignores ALRM, so only the KILL 2 s later ends it.
+STUBBORN="$(fake_lsof stubborn 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) trap "" ALRM; sleep 30 ;; esac')"
+started="$(date +%s)"
+rc=0; out="$(PATH="${STUBBORN}" PORT_LISTENERS_TIMEOUT=1 bash -c 'set -euo pipefail; source scripts/lib/port-listeners.sh; r=0; port_listener_pids 1 || r=$?; echo "rc=$r"' 2>&1)" || rc=$?
+took=$(( $(date +%s) - started ))
+if [[ "${out}" != *"rc=3"* || "${took}" -gt 6 ]]; then fail "H6c ignores ALRM" "with an lsof that ignores ALRM and a 1 s limit (took ${took} s): ${out}"; else ok "H6c: an lsof that ignores ALRM is killed and the lookup returns 3 in ${took} s"; fi
 
 # S1
 source scripts/lib/port-listeners.sh
