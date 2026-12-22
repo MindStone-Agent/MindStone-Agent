@@ -415,6 +415,10 @@ npm run smoke:local-route          # fresh runtime -> wizard-equivalent registra
 npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
 npm run smoke:local-provider-keys  # a local provider's and Ollama Cloud's key sources, at every layer
 npm run smoke:stored-secret-owner  # a stored secret used only by its owner, at every reader and in the doctor
+npm run smoke:vertex-service-account  # Vertex registered through the admin API, turns and Tests through Pi
+                                      # (Google stubbed), and the move of bindings 0.3.14-beta's upgrade made
+OLD_TREE=<built v0.3.14-beta> [PRE_TREE=<built v0.3.13-beta>] npm run smoke:vertex-upgrade
+                                      # opt-in: a real upgrade from those trees to this one, on one runtime dir
 ```
 
 ## Decision models (tev1, nimble)
