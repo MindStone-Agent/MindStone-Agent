@@ -1305,6 +1305,13 @@ It also shows a failing suite's temp folder is removed. A new mutation suite sou
 supports the mode, or the check fails it without running it. Not covered: a mutation harness whose name doesn't match
 `scripts/smoke-*-mutation.sh` is not found, so it isn't checked unless it is named on the command line.
 
+**A host that runs the smokes needs `lsof` or `ss`** (#705). Smokes that start a gateway find it by its port through
+`scripts/lib/port-listeners.sh`, which uses `lsof` when it is installed and `ss` (iproute2) otherwise. On a host with
+neither, those smokes stop at once with `FAIL setup`, naming both tools and how to install them (`apt-get install lsof`
+or `apt-get install iproute2`), instead of hanging or passing. `npm run check:port-listeners` shows the helper lists and
+stops a listener with the host's tool, and that every smoke that uses it fails that way with both tools hidden from the
+PATH.
+
 Common smoke tests:
 
 ```bash

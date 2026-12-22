@@ -57,6 +57,9 @@
 # AG2_CONTINUE=1 records every failing check and goes on (the mutation check reads which ones failed). Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The processes listening on a port, through lsof or ss; on a host with neither the smoke stops here, saying so (#705).
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-agents-write.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
@@ -265,7 +268,7 @@ restart_gateway() {
   wait "${gateway_pid}" 2>/dev/null || true
   local held=""
   for _ in $(seq 1 100); do
-    held="$(lsof -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN -t 2>/dev/null || true)"
+    held="$(port_listener_pids "${GATEWAY_PORT}")" || fail setup "can't tell whether port ${GATEWAY_PORT} is free after the gateway was killed"
     [[ -z "${held}" ]] && break
     sleep 0.1
   done
