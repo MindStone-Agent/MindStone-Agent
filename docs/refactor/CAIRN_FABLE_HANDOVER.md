@@ -336,7 +336,7 @@ post-MVP
 - Onboarding must start identity formation, not just create runnable config.
 - Page-style onboarding and custom/write-in options are MVP UX, not polish.
 - TUI default chat should be quiet and human-facing.
-- Vectorization, Auto Recall, CLI recall, SCRI recall, and sliding-window are MVP proof gates.
+- Vectorization, Ranked Recall, CLI recall, SCRI recall, and sliding-window are MVP proof gates.
 - Local/Ollama Cloud model coverage is an MVP gate.
 - Sensitive Context Routing is important but post-MVP unless a concrete MVP safety issue appears.
 - Skills, workflows, KBs, personas/persona packs are first-class product architecture; implementation can be pulled into the marathon if Fable has capacity.
