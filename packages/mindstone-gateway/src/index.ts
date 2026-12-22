@@ -86,7 +86,7 @@ import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, 
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, secretNameAllowed } from "@mindstone-agent/core";
-import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, storedSecretNameState, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress } from "@mindstone-agent/core";
+import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, storedSecretNameState, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress, rebindVertexUpgradeBindings } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AGENT_REMOVED_CODE, mayAddressAgent, removedAgentDelegateText, removedAgentNamed, removedAgentRefusal, type RemovedAgentEntry } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
@@ -13310,6 +13310,14 @@ async function bindStoredSecretsInUseAtStart(): Promise<void> {
     const connectors = connectorFilesForUpgrade(loaded.config, paths);
     const bound = await withAdminWriteLock(() => bindStoredSecretsAtUpgrade({ dataDir: paths.dataDir, agentDirs: [agentDir], mcpServers, ...(webSecret ? { webSearchSecret: webSecret } : {}), connectors, skip: hostCredentialFiles(loaded.config, configPath) }));
     if (bound.length) console.warn(`[mindstone] stored secrets bound or adopted by the stored secret ownership rule's upgrade step: ${bound.map((entry) => `${entry.name}${entry.adoptedBy ? ` (adopted by connector ${entry.adoptedBy})` : ""}${entry.address ? ` -> ${entry.address}` : ""}`).join(", ")}`);
+    // At every start, separately from the one-time step: a Vertex service account provider's secret that 0.3.14-beta's
+    // upgrade step bound to Google's global host moves to the location's host Pi sends to (#717).
+    try {
+      const moved = await withAdminWriteLock(() => rebindVertexUpgradeBindings({ dataDir: paths.dataDir, agentDirs: [agentDir], skip: hostCredentialFiles(loaded.config, configPath) }));
+      if (moved.length) console.warn(`[mindstone] stored secrets moved to the address their Vertex provider sends to: ${moved.map((entry) => `${entry.name} ${entry.from} -> ${entry.to}`).join(", ")}`);
+    } catch (error) {
+      console.warn(`[mindstone] moving the Vertex service account bindings didn't finish: ${error instanceof Error ? error.message : String(error)}`);
+    }
   } catch (error) {
     console.warn(`[mindstone] the stored secret ownership rule's upgrade step didn't finish: ${error instanceof Error ? error.message : String(error)}`);
   }
