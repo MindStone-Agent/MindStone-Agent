@@ -225,6 +225,15 @@ type ProviderEntryForAddress = { baseUrl?: unknown; api?: unknown; apiKey?: unkn
  * (enterpriseEmbeddingEndpoint: Azure's AZURE_OPENAI_BASE_URL from auth.json, else the provider's baseUrl). Sorted.
  */
 export function providerSendAddresses(agentDir: string, providerId: string): string[] {
+  return sendAddresses(agentDir, providerId, "pi");
+}
+
+/**
+ * providerSendAddresses with the key read in either order: `"pi"` as Pi reads it (the provider's auth.json entry, then
+ * models.json's apiKey), `"models-first"` as 0.3.14-beta read it (models.json's apiKey first), which only
+ * rebindVertexUpgradeBindings uses, to recognize a binding the upgrade step made with that order.
+ */
+function sendAddresses(agentDir: string, providerId: string, keyOrder: "pi" | "models-first"): string[] {
   const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as ProviderEntryForAddress | undefined;
   let credential: { key?: unknown; env?: Record<string, unknown> } | undefined;
   try {
@@ -235,11 +244,12 @@ export function providerSendAddresses(agentDir: string, providerId: string): str
     credential = undefined;
   }
   const env = credential?.env;
-  // The key as Pi resolves it: a provider's auth.json entry wins over models.json's apiKey. For a Vertex service
-  // account registration the gateway writes `configured-in-auth-json` to models.json (so the provider is valid for Pi)
-  // and `<gcp-service-account>` to auth.json; read first, the models.json marker looked like an express-mode key and
-  // gave Google's global host, while Pi sends to the location's own host (#717).
-  const apiKey = credential?.key ?? provider?.apiKey;
+  // The key as Pi resolves it: a provider with an auth.json entry takes its key from there (none, if the entry has
+  // none); models.json's apiKey is read only for a provider with no entry. For a Vertex service account registration
+  // the gateway writes `configured-in-auth-json` to models.json (so the provider is valid for Pi) and
+  // `<gcp-service-account>` to auth.json; read first, the models.json marker looked like an express-mode key and gave
+  // Google's global host, while Pi sends to the location's own host (#717).
+  const apiKey = keyOrder === "models-first" ? (provider?.apiKey ?? credential?.key) : credential ? credential.key : provider?.apiKey;
   const providerApi = provider?.api ?? (Object.hasOwn(BUILT_IN_PROVIDER_APIS, providerId) ? BUILT_IN_PROVIDER_APIS[providerId] : undefined);
   const addresses = new Set<string>([requestAddress(providerId, providerApi, provider?.baseUrl, env, apiKey)]);
   for (const model of Array.isArray(provider?.models) ? provider!.models : []) {
@@ -522,6 +532,51 @@ export function bindStoredSecretsAtUpgrade(options: {
   mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
   writeFileSync(marker, `${new Date().toISOString()}\n`, { mode: 0o600 });
   return bound;
+}
+
+const VERTEX_GLOBAL_ADDRESS = normalizeSecretAddress("https://aiplatform.googleapis.com");
+// A location's own Vertex host, or a multi-region one (requestAddress).
+const VERTEX_REGIONAL_ADDRESS = /^https:\/\/(?:[a-z0-9]+(?:-[a-z0-9]+)*-aiplatform\.googleapis\.com|aiplatform\.(?:us|eu)\.rep\.googleapis\.com):443$/;
+
+/**
+ * Moves the bindings 0.3.14-beta's upgrade step got wrong (#717): it read a Vertex service account provider's
+ * models.json marker (`configured-in-auth-json`) as an express-mode key and bound the provider's stored secret to
+ * Google's global host, while Pi sends to the location's own host. A binding moves only when all of these hold: the
+ * upgrade step made it (`boundBy: "upgrade"`); it is at the global host; the secret belongs to the provider whose
+ * literal value copies it; read the 0.3.14-beta way the provider sends to that one address; and read as Pi reads it,
+ * to exactly one other, regional Vertex host. Runs at every start (a binding already moved no longer matches). The
+ * caller holds the admin write lock. Returns what moved (names and addresses).
+ */
+export function rebindVertexUpgradeBindings(options: { dataDir: string; agentDirs: string[]; skip?: readonly string[] }): Array<{ name: string; from: string; to: string }> {
+  const moved: Array<{ name: string; from: string; to: string }> = [];
+  const read = readSecretRecords(options.dataDir);
+  if (read.error) return moved;
+  const candidates = [...read.records].filter(([, record]) => record.boundBy === "upgrade" && record.address === VERTEX_GLOBAL_ADDRESS);
+  if (!candidates.length) return moved;
+  const index = storedSecretValueIndex(options.dataDir, options.skip ?? []);
+  for (const { text, dir, providerId } of literalProviderValues(options.agentDirs).values) {
+    const user: SecretOwner = { kind: "provider", id: providerId };
+    const holders = new Set<string>();
+    for (const part of credentialCandidates(text)) for (const name of index.names.get(part) ?? []) holders.add(name);
+    const owned = [...holders].filter((name) => candidates.some(([candidate]) => candidate === name) && sameSecretOwner(storedSecretOwner(options.dataDir, name, ownersOf(read.records)), user));
+    if (!owned.length) continue;
+    const legacy = sendAddresses(dir, providerId, "models-first");
+    const current = sendAddresses(dir, providerId, "pi");
+    if (legacy.length !== 1 || legacy[0] !== VERTEX_GLOBAL_ADDRESS || current.length !== 1 || !VERTEX_REGIONAL_ADDRESS.test(current[0]!)) continue;
+    const to = current[0]!;
+    for (const name of owned.sort()) {
+      if (moved.some((entry) => entry.name === name)) continue;
+      let changed = false;
+      writeSecretRecords(options.dataDir, (owners) => {
+        const record = owners[name];
+        if (!record || record.boundBy !== "upgrade" || record.address !== VERTEX_GLOBAL_ADDRESS) return;
+        owners[name] = { ...record, address: to, boundAt: `${new Date().toISOString()}#${randomUUID().slice(0, 8)}` };
+        changed = true;
+      });
+      if (changed) moved.push({ name, from: VERTEX_GLOBAL_ADDRESS, to });
+    }
+  }
+  return moved;
 }
 
 function ownersOf(records: Map<string, SecretRecord>): Map<string, SecretOwner> {

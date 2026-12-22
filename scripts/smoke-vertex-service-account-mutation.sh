@@ -6,6 +6,10 @@
 #   VX1  the rule takes models.json's apiKey before auth.json's key again, so a service account provider's marker
 #        reads as an express-mode key and the rule expects Google's global host                    V2 turn
 #   VX2  the rule takes only models.json's apiKey (auth.json's key never read)                         V2 turn
+#   VX3  the rule never reads a key, so an API key registration looks like a service account one and,
+#        with a location set, the rule expects the location's host, not the global one it is bound to  V5 agrees
+#   VX4  the gateway doesn't move the bindings 0.3.14-beta's upgrade step left at Google's global host,
+#        so an upgraded install's service account turns are refused                                     V7 turn
 # MUTANT_ONLY="VX1" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1 skips
 # the unmutated run.
 set -euo pipefail
@@ -17,8 +21,9 @@ BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-vertex-sa-mutation.XXXXXX")
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
 OWNERS="packages/mindstone-core/src/security/secret-owners.ts"
+GATEWAY="packages/mindstone-gateway/src/index.ts"
 SMOKE="scripts/smoke-vertex-service-account.sh"
-FILES=("${OWNERS}" "${SMOKE}")
+FILES=("${OWNERS}" "${GATEWAY}" "${SMOKE}")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -59,7 +64,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-vertex-service-account.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="VX1 VX2"
+ALL_IDS="VX1 VX2 VX3 VX4"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -89,11 +94,17 @@ run_mutant() {
 }
 if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
-mutate "${OWNERS}" '  const apiKey = credential?.key ?? provider?.apiKey;' '  const apiKey = provider?.apiKey ?? credential?.key;'
+mutate "${OWNERS}" ' : credential ? credential.key : provider?.apiKey;' ' : (provider?.apiKey ?? credential?.key);'
 run_mutant VX1 "V2 turn"
 
-mutate "${OWNERS}" '  const apiKey = credential?.key ?? provider?.apiKey;' '  const apiKey = provider?.apiKey;'
+mutate "${OWNERS}" ' : credential ? credential.key : provider?.apiKey;' ' : provider?.apiKey;'
 run_mutant VX2 "V2 turn"
+
+mutate "${OWNERS}" ' : credential ? credential.key : provider?.apiKey;' ' : undefined;'
+run_mutant VX3 "V5 agrees"
+
+mutate "${GATEWAY}" '      const moved = await withAdminWriteLock(() => rebindVertexUpgradeBindings({ dataDir: paths.dataDir, agentDirs: [agentDir], skip: hostCredentialFiles(loaded.config, configPath) }));' '      const moved: Array<{ name: string; from: string; to: string }> = [];'
+run_mutant VX4 "V7 turn"
 
 if anchors_only; then anchors_finish vertex-service-account "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }

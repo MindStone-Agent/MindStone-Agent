@@ -7,11 +7,16 @@
 #       rule read models.json's marker as an express-mode key and expected Google's global host)
 #   V3  the provider Test: the same
 #   V4  the address the stored secret ownership rule works out at use is the one the registration bound
-#   V5  register Vertex with an API key: bound to Google's global host, which is also where the rule looks at use; a
-#       turn passes the rule and goes out with the key. A keyed request can't reach the stub: the gateway's outbound
-#       guard sees the stub's address, where the key isn't bound, and stops it, as it must. So V5 checks that the
-#       rule let the turn through and that the outbound guard, not the rule, stopped it, with nothing sent
-#   V6  nothing else left the box (every other address is refused by the network guard)
+#   V5  register Vertex with an API key (GOOGLE_CLOUD_LOCATION is us-central1 in the gateway's environment, so only
+#       the key makes the address global): bound to Google's global host, which is also where the rule looks at use;
+#       a turn passes the rule and Pi sends it to the global host with the key. A keyed request can't reach the stub:
+#       the gateway's outbound guard sees the stub's address, where the key isn't bound, and stops it, as it must. So
+#       V5 checks the rule let the turn through, Pi asked for aiplatform.googleapis.com, and the outbound guard, not
+#       the rule, stopped it, with nothing sent
+#   V7  an install upgraded to 0.3.14-beta with a service account registration: its secret bound to the global host
+#       by the upgrade step (`boundBy: "upgrade"`). After a restart the binding is at the location's host and a turn
+#       is signed and sent as in V2 (without the move every turn would be refused)
+#   V6  nothing else left the box (every other address is refused by the network guard); checked last
 # Google's token endpoint and Vertex are answered by a local stub through a network guard loaded into the gateway;
 # every other address that isn't loopback is refused. The service accounts are throwaway: fresh RSA keys made here, a
 # fake project. No live model or provider calls. SMOKE_KEEP_GOING=1 reports every failing check; the run still exits
@@ -35,6 +40,8 @@ cleanup() {
 }
 trap cleanup EXIT
 unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION GOOGLE_CLOUD_API_KEY HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy
+# Set for the gateway and the checks: an API key, not the location, is what makes a Vertex address global (V5).
+export GOOGLE_CLOUD_LOCATION="us-central1"
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_DATA_DIR="${TEMP_RUNTIME}/mindstone"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
@@ -69,7 +76,8 @@ PY
 
 # The network guard, loaded into the gateway: Google's token endpoint and every *aiplatform.googleapis.com host go to
 # the stub, whether asked through fetch (@google/genai) or through http/https.request (google-auth-library goes
-# gaxios, node-fetch, https.request); every other address that isn't loopback is refused and written to GUARD_LOG.
+# gaxios, node-fetch, https.request), each written to GUARD_LOG as `routed <host>`; every other address that isn't
+# loopback is refused and written there as `refused ...`.
 cat >"${TEMP_RUNTIME}/net-guard.mjs" <<'MJS'
 import fs from "node:fs";
 import http from "node:http";
@@ -86,6 +94,7 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   if (google(url.hostname)) {
+    note(`routed ${url.hostname}`);
     const routed = `http://127.0.0.1:${STUB_PORT}/${url.hostname}${url.pathname}${url.search}`;
     return typeof input === "string" || input instanceof URL ? realFetch(routed, init) : realFetch(new Request(routed, input), init);
   }
@@ -104,6 +113,7 @@ function guarded(real) {
   return function (...args) {
     const { options, host, path, cb } = hostOf(args);
     if (google(host)) {
+      note(`routed ${host}`);
       const { agent: _a, protocol: _p, host: _h, hostname: _n, port: _o, path: _q, ...rest } = options;
       const routedPath = `/${host}${path}`;
       const routed = new URL(`http://127.0.0.1:${STUB_PORT}${routedPath}`);
@@ -165,11 +175,14 @@ http.createServer((req, res) => {
 }).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
 stub_pid=$!
 
-NODE_OPTIONS="--import=file://${TEMP_RUNTIME}/net-guard.mjs" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
-gateway_pid=$!
-up=0
-for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
-[[ "${up}" == "1" ]] || { echo "FAIL setup: the gateway did not start" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2; exit 1; }
+start_gateway() {
+  NODE_OPTIONS="--import=file://${TEMP_RUNTIME}/net-guard.mjs" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+  gateway_pid=$!
+  local up=0
+  for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
+  [[ "${up}" == "1" ]] || { echo "FAIL setup: the gateway did not start" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2; exit 1; }
+}
+start_gateway
 
 status=0
 node --input-type=module <<'JS' || status=$?
@@ -260,26 +273,81 @@ else ok(`V1: Vertex with a service account key registered; ${SA} bound to ${REGI
     const logFile = `${process.env.TEMP_RUNTIME}/gateway.log`;
     const logFrom = fs.readFileSync(logFile, "utf8").length;
     const from = stubLines().length;
+    const guardFrom = fs.readFileSync(GUARD_LOG, "utf8").length;
     const answer = await turn("vertex-key-v5");
     await new Promise((resolve) => setTimeout(resolve, 200));
     const log = fs.readFileSync(logFile, "utf8").slice(logFrom);
     const seen = stubLines().slice(from);
+    const routed = fs.readFileSync(GUARD_LOG, "utf8").slice(guardFrom).split("\n").filter((line) => line.startsWith("routed "));
     if (atUse.length !== 1 || atUse[0] !== GLOBAL) fail("V5 agrees", `with an API key the rule works out ${JSON.stringify(atUse)} at use, not ${GLOBAL}`);
     else if (String(answer.text).includes("isn't sent to") || /stored secret .* isn't sent/.test(log)) fail("V5 rule", `the stored secret ownership rule refused the API key turn: ${answer.text.slice(0, 300)}`);
     else if (!new RegExp(`outbound request refused \\(fetch\\): the stored secret ${KEY.replace(".", "\\.")} to http://127\\.0\\.0\\.1:${process.env.STUB_PORT}`).test(log)) fail("V5 went out", `the turn's request didn't go out with the key (no outbound refusal naming ${KEY}): ${answer.text.slice(0, 200)} / ${log.slice(-400)}`);
+    else if (!routed.length || routed.some((line) => line !== "routed aiplatform.googleapis.com")) fail("V5 host", `Pi didn't ask Google's global host for the keyed turn: ${JSON.stringify(routed)}`);
     else if (seen.length) fail("V5 nothing sent", `the stub was asked: ${JSON.stringify(seen)}`);
-    else ok("V5: with an API key the rule looks at the global host it is bound to, lets the turn through, and the request goes out with the key (stopped only by the outbound guard at the stub's address)");
+    else ok("V5: with an API key (and a location set) the rule looks at the global host it is bound to, lets the turn through, and Pi sends to aiplatform.googleapis.com with the key (stopped only by the outbound guard at the stub's address)");
   }
+}
+
+// V7 setup: the service account registration again, then its binding as 0.3.14-beta's upgrade step left it (Google's
+// global host, boundBy "upgrade"). The gateway is restarted next, by this script.
+{
+  const back = await call("POST", "/admin/providers/enterprise/vertex", { models: ["gemini-2.5-flash"], serviceAccountSecret: SA, project: "fake-project-7171", location: "us-central1" });
+  if (back.status !== 200) fail("V7 setup", `registering Vertex with the service account key again answered ${back.status} ${back.text.slice(0, 300)}`);
+  const file = `${MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`;
+  const all = JSON.parse(fs.readFileSync(file, "utf8"));
+  all.owners[SA] = { ...all.owners[SA], address: GLOBAL, boundAt: "2026-12-01T00:00:00.000Z", boundBy: "upgrade" };
+  fs.writeFileSync(file, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+  fs.writeFileSync(`${MINDSTONE_AGENT_DATA_DIR}/admin/secret-bindings-migrated`, "2026-12-01T00:00:00.000Z\n", { mode: 0o600 });
+}
+if (failures) process.exit(1);
+JS
+if [[ "${status}" == "0" ]]; then
+  kill "${gateway_pid}" >/dev/null 2>&1 || true
+  wait "${gateway_pid}" >/dev/null 2>&1 || true
+  gateway_pid=""
+  start_gateway
+  node --input-type=module <<'JS' || status=$?
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { GATEWAY_PORT, SMOKE_GW_TOKEN, MINDSTONE_AGENT_DATA_DIR, STUB_LOG, GUARD_LOG, PROJECT_ROOT, TEMP_RUNTIME } = process.env;
+const core = await import(pathToFileURL(path.join(PROJECT_ROOT, "packages/mindstone-core/dist/index.js")).href);
+const keepGoing = process.env.SMOKE_KEEP_GOING === "1";
+let failures = 0;
+function fail(row, message) { failures += 1; console.error(`FAIL ${row}: ${message}`); if (!keepGoing) process.exit(1); }
+const ok = (text) => console.log(`ok: ${text}`);
+const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const records = () => JSON.parse(fs.readFileSync(`${MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`, "utf8")).owners;
+const SA = "enterprise-vertex.serviceAccountSecret";
+const EMAIL = "smoke-vertex@fake-project-7171.iam.gserviceaccount.com";
+const REGIONAL = core.normalizeSecretAddress("https://us-central1-aiplatform.googleapis.com");
+
+// V7
+{
+  const record = records()[SA];
+  const moved = /stored secrets moved to the address their Vertex provider sends to: enterprise-vertex\.serviceAccountSecret https:\/\/aiplatform\.googleapis\.com:443 -> https:\/\/us-central1-aiplatform\.googleapis\.com:443/.test(fs.readFileSync(`${TEMP_RUNTIME}/gateway.log`, "utf8"));
+  const from = stubLines().length;
+  const reply = await fetch(`http://127.0.0.1:${GATEWAY_PORT}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${SMOKE_GW_TOKEN}`, "content-type": "application/json", "x-mindstone-conversation-id": "vertex-sa-v7" }, body: JSON.stringify({ model: "enterprise-vertex/gemini-2.5-flash", messages: [{ role: "user", content: "hello" }] }), signal: AbortSignal.timeout(90000) });
+  const text = await reply.text();
+  let content = "";
+  try { content = String(JSON.parse(text)?.choices?.[0]?.message?.content ?? ""); } catch {}
+  const vertex = stubLines().slice(from).filter((entry) => entry.kind === "vertex");
+  if (reply.status !== 200 || !content.includes("stub vertex reply")) fail("V7 turn", `after the restart the chat turn answered ${reply.status}, not 200 with the stub's reply: ${text.slice(0, 400)}`);
+  else if (!vertex.length || vertex.some((entry) => entry.host !== "us-central1-aiplatform.googleapis.com" || entry.authorization !== `Bearer tok-for-${EMAIL}`)) fail("V7 sent", `the Vertex request(s) didn't go to the location's host with the service account's token: ${JSON.stringify(vertex)}`);
+  else if (record?.address !== REGIONAL || record?.boundBy !== "upgrade") fail("V7 moved", `${SA}'s record is ${JSON.stringify(record)}, not bound to ${REGIONAL} by the upgrade`);
+  else if (!moved) fail("V7 logged", "the gateway log doesn't name the binding it moved");
+  else ok(`V7: a binding 0.3.14-beta's upgrade step left at the global host is moved to ${REGIONAL} at start, and the turn is signed and sent as in V2`);
 }
 
 // V6
 {
-  const refused = fs.readFileSync(GUARD_LOG, "utf8").split("\n").filter(Boolean);
+  const refused = fs.readFileSync(GUARD_LOG, "utf8").split("\n").filter((line) => line.startsWith("refused"));
   if (refused.length) fail("V6 contained", `the network guard refused ${refused.length} request(s): ${refused.slice(0, 5).join("; ")}`);
   else ok("V6: nothing but loopback and the stubbed Google hosts was asked");
 }
 if (failures) process.exit(1);
 JS
+fi
 if [[ "${status}" != "0" ]]; then
   echo "--- gateway log" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2 || true
   echo "== Vertex service account smoke FAILED ==" >&2

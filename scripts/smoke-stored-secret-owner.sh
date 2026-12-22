@@ -230,11 +230,17 @@ const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/d
 for (const [id, entry] of Object.entries(JSON.parse(process.env.PROVIDERS_JSON))) {
   providers[id] = { baseUrl: `${stub}/${entry.path}/v1`, api: entry.api ?? "openai-completions", models: [{ id: "m1" }], ...(entry.apiKey !== undefined ? { apiKey: entry.apiKey } : {}), ...(entry.headers ? { headers: entry.headers } : {}) };
   if (entry.auth) auth[id] = { type: "api_key", ...entry.auth };
-  // A Vertex service account key as the gateway keeps it: its sanitized copy, named by GOOGLE_APPLICATION_CREDENTIALS.
+  // A Vertex service account registration as the gateway writes it (#717): the provider entry and auth.json from the
+  // registration parser the enterprise route uses (its name, api and "{location}" baseUrl, the placeholder key, the
+  // project and location), the key file as its sanitized copy named by GOOGLE_APPLICATION_CREDENTIALS. Nothing is
+  // sent to Google: the refusal comes first, and the network guard would write down any try.
   if (entry.serviceAccountFrom) {
+    const registration = core.parseEnterpriseRegistration("vertex", { models: ["m1"], serviceAccountSecret: entry.serviceAccountFrom, project: "sso-project", location: "us-central1" });
+    if ("error" in registration) throw new Error(`the Vertex fixture doesn't parse: ${registration.error}`);
+    providers[id] = { name: registration.name, baseUrl: registration.baseUrl, api: registration.api, apiKey: entry.apiKey, models: registration.models.map((model) => ({ id: model })) };
     const file = core.vertexServiceAccountPath(dir);
     fs.writeFileSync(file, core.sanitizeServiceAccountKey(JSON.parse(process.env.SECRETS_JSON)[entry.serviceAccountFrom]), { mode: 0o600 });
-    auth[id] = { type: "api_key", key: "<gcp-service-account>", env: { GOOGLE_APPLICATION_CREDENTIALS: file, GOOGLE_CLOUD_PROJECT: "sso-project", GOOGLE_CLOUD_LOCATION: "us-central1" } };
+    auth[id] = { type: "api_key", key: registration.key.placeholder, env: { GOOGLE_APPLICATION_CREDENTIALS: file, GOOGLE_CLOUD_PROJECT: registration.env.GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION: registration.env.GOOGLE_CLOUD_LOCATION } };
   }
 }
 fs.writeFileSync(`${dir}/models.json`, JSON.stringify({ providers }, null, 2) + "\n", { mode: 0o600 });
