@@ -17,7 +17,7 @@ TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-admin-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 26))"
 stop_gateway() { if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi; }
-cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; stop_port_listeners "${GATEWAY_PORT:-0}"; fi; stop_gateway; for pid in "${fake_pid:-}" "${hang_pid:-}" "${embed_pid:-}"; do if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; fi; done; rm -rf "${TEMP_RUNTIME}"; }
+cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; stop_port_listeners "${GATEWAY_PORT:-0}"; sleep 1; stop_port_listeners "${GATEWAY_PORT:-0}" KILL; fi; stop_gateway; for pid in "${fake_pid:-}" "${hang_pid:-}" "${embed_pid:-}"; do if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; fi; done; rm -rf "${TEMP_RUNTIME}"; }
 trap cleanup EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"

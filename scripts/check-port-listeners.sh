@@ -5,9 +5,19 @@
 #       ends it; a free port lists nothing and passes require_port_free
 #   H2  with lsof and ss hidden from the PATH: port_listener_pids returns 2, require_port_free and
 #       port_listeners_require exit 1, each naming lsof and iproute2
-#   S1  each smoke that uses the helper, run with lsof and ss hidden: exits 1 within CHECK_SMOKE_SECONDS (default 60),
-#       with the helper's message, before it builds or starts anything
-# The tools are hidden by a PATH of links to every other program on it. Nothing is installed or removed.
+#   H3  with only BusyBox's lsof (a stand-in that ignores its options and lists open files): it doesn't count as a
+#       tool, and the message says why
+#   H4  with an lsof that answers with something other than PIDs: port_listener_pids returns 4 and nothing is signalled
+#   H5  with an lsof that sees no listener while one holds the port (another user's, to lsof): require_port_free still
+#       fails, through its bind test
+#   H6  with an lsof that takes 30 s, and PORT_LISTENERS_TIMEOUT=1: port_listener_pids returns 3 within 5 s, and
+#       require_port_free fails (a lookup that couldn't finish is never a free port)
+#   S0  every smoke that looks up a port (lsof, ss, fuser, netstat, /proc/net/tcp or the helper) is on this check's
+#       list, calls port_listeners_require, and runs no lookup tool itself
+#   S1  each smoke on the list, run with lsof and ss hidden: exits 1 within 5 s (before it builds or starts anything)
+#       with the helper's message, and never hangs past CHECK_SMOKE_SECONDS (default 60) or passes
+# The tools are hidden by a PATH of links to every other program on it; the stand-ins are small scripts on a scratch
+# PATH. Nothing is installed or removed.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -19,18 +29,19 @@ cleanup() {
 }
 trap cleanup EXIT
 SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision provider-key-sources stored-secret-owner)
-MESSAGE="neither lsof nor ss is installed"
+MESSAGE="neither lsof nor ss is on the PATH"
+LOOKUP='lsof|(^|[^[:alnum:]_.-])(ss +-[a-zA-Z]|fuser |netstat )|/proc/net/tcp'
 failures=0
 fail() { failures=$((failures + 1)); echo "FAIL $1: $2" >&2; }
 ok() { echo "ok: $1"; }
 
-# Every smoke that names lsof, ss or the helper is in SMOKES, so a new one can't be missed.
-listed="$(grep -l -E 'lsof|port_listener|stop_port_listeners|require_port_free' scripts/smoke-*.sh | sed -e 's#scripts/smoke-##' -e 's#\.sh$##' | LC_ALL=C sort)"
+# S0: every smoke that looks up a port, by any tool or through the helper, is in SMOKES, so a new one can't be missed.
+listed="$(grep -l -E "${LOOKUP}|port_listener|stop_port_listeners|require_port_free" scripts/smoke-*.sh | sed -e 's#scripts/smoke-##' -e 's#\.sh$##' | LC_ALL=C sort)"
 expected="$(printf '%s\n' "${SMOKES[@]}" | LC_ALL=C sort)"
 if [[ "${listed}" != "${expected}" ]]; then fail "S0 list" "the smokes that look up ports aren't the ones this check runs: found [$(echo ${listed})], checking [$(echo ${expected})]"; else ok "S0: the ${#SMOKES[@]} smokes that look up ports are the ones checked"; fi
 for smoke in "${SMOKES[@]}"; do
   grep -q '^port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
-  if grep -v '^\s*#' "scripts/smoke-${smoke}.sh" | grep -q 'lsof'; then fail "S0 ${smoke}" "smoke-${smoke}.sh still runs lsof itself"; fi
+  if grep -v '^[[:space:]]*#' "scripts/smoke-${smoke}.sh" | grep -qE "${LOOKUP}"; then fail "S0 ${smoke}" "smoke-${smoke}.sh still looks up ports itself"; fi
 done
 
 # A PATH with every program but lsof and ss.
@@ -82,15 +93,47 @@ for call in "require_port_free 1" "port_listeners_require"; do
 done
 if [[ "${h2}" == 0 ]]; then ok "H2: with neither tool, the helper returns 2 or exits 1 and names lsof and iproute2"; fi
 
+# H3 to H5: stand-in lsof programs on a PATH of their own, with ss hidden.
+fake_lsof() {
+  local dir="${TEMP}/fake-$1"
+  mkdir -p "${dir}"
+  cp -R "${HIDDEN}/." "${dir}/" 2>/dev/null || true
+  printf '%s\n' '#!/bin/sh' "$2" > "${dir}/lsof"
+  chmod +x "${dir}/lsof"
+  echo "${dir}"
+}
+BUSYBOX="$(fake_lsof busybox 'printf "1\t/bin/busybox\t0\t/dev/null\n9\t/usr/local/bin/node\t0\t/dev/null\n"')"
+rc=0; out="$(PATH="${BUSYBOX}" bash -c 'source scripts/lib/port-listeners.sh; port_listeners_require; echo continued' 2>&1)" || rc=$?
+if [[ "${rc}" != 1 || "${out}" == *continued* || "${out}" != *"BusyBox"* || "${out}" != *"${MESSAGE}"* ]]; then fail "H3 busybox" "with only BusyBox's lsof, port_listeners_require returned ${rc}: ${out}"; else ok "H3: BusyBox's lsof doesn't count as a tool, and the message says so"; fi
+JUNK="$(fake_lsof junk 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) printf "1\t/bin/busybox\n0\n" ;; esac')"
+rc=0; out="$(PATH="${JUNK}" bash -c 'source scripts/lib/port-listeners.sh; kill() { echo "SIGNALLED $*"; }; port_listener_pids 1; echo "rc=$?"; stop_port_listeners 1' 2>&1)" || rc=$?
+if [[ "${out}" != *"rc=4"* || "${out}" == *SIGNALLED* || "${out}" != *"didn't answer with PIDs"* ]]; then fail "H4 junk" "an lsof answering with something other than PIDs gave: ${out}"; else ok "H4: an answer that isn't PIDs returns 4 and nothing is signalled"; fi
+BLIND="$(fake_lsof blind 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) exit 1 ;; esac')"
+node -e 'require("net").createServer().listen(Number(process.argv[1]), "127.0.0.1")' "$((PORT + 1))" &
+listener_pid=$!
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$((PORT + 1))") 2>/dev/null && break; sleep 0.1; done
+rc=0; out="$(PATH="${BLIND}" bash -c 'source scripts/lib/port-listeners.sh; require_port_free "$1"; echo continued' _ "$((PORT + 1))" 2>&1)" || rc=$?
+kill "${listener_pid}" >/dev/null 2>&1 || true; wait "${listener_pid}" 2>/dev/null || true; unset listener_pid
+if [[ "${rc}" != 1 || "${out}" == *continued* || "${out}" != *"by a process this user can't see"* ]]; then fail "H5 unseen" "with a listener lsof doesn't see, require_port_free returned ${rc}: ${out}"; else ok "H5: a listener the lookup can't see still fails require_port_free (bind test)"; fi
+
+SLOW="$(fake_lsof slow 'case "$1" in -v) echo "lsof version information: revision: 9.99" >&2 ;; *) sleep 30 ;; esac')"
+started="$(date +%s)"
+rc=0; out="$(PATH="${SLOW}" PORT_LISTENERS_TIMEOUT=1 bash -c 'source scripts/lib/port-listeners.sh; port_listener_pids 1; echo "rc=$?"; require_port_free 1; echo continued' 2>&1)" || rc=$?
+took=$(( $(date +%s) - started ))
+if [[ "${out}" != *"rc=3"* || "${out}" == *continued* || "${rc}" != 1 || "${took}" -gt 5 ]]; then fail "H6 slow" "with a 30 s lsof and a 1 s limit (took ${took} s, exit ${rc}): ${out}"; else ok "H6: a lookup past its time limit returns 3 in ${took} s, and require_port_free fails"; fi
+
 # S1
+source scripts/lib/port-listeners.sh
 limit="${CHECK_SMOKE_SECONDS:-60}"
 for smoke in "${SMOKES[@]}"; do
   started="$(date +%s)"
   rc=0
-  PATH="${HIDDEN}" perl -e 'alarm shift; exec @ARGV or exit 127' "${limit}" bash "scripts/smoke-${smoke}.sh" > "${TEMP}/${smoke}.log" 2>&1 || rc=$?
+  PORT_LISTENERS_TIMEOUT="${limit}" port_listeners_timed env PATH="${HIDDEN}" bash "scripts/smoke-${smoke}.sh" > "${TEMP}/${smoke}.log" 2>&1 || rc=$?
   took=$(( $(date +%s) - started ))
   if [[ "${rc}" == 142 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh was still running after ${limit} s with no lsof or ss: it hangs"
   elif [[ "${rc}" == 0 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh passed with no lsof or ss"
+  elif [[ "${rc}" != 1 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh exited ${rc}, not 1: $(tail -3 "${TEMP}/${smoke}.log" | tr '\n' ' ')"
+  elif [[ "${took}" -gt 5 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh took ${took} s to stop: it did work before checking for a tool"
   elif ! grep -q "FAIL setup: .*${MESSAGE}" "${TEMP}/${smoke}.log"; then fail "S1 ${smoke}" "smoke-${smoke}.sh failed (${rc}), but not with the helper's message: $(tail -3 "${TEMP}/${smoke}.log" | tr '\n' ' ')"
   else ok "S1 ${smoke}: exits ${rc} in ${took} s with the helper's message"
   fi
