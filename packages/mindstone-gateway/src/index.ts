@@ -108,9 +108,10 @@ import {
   userAgentSessionKey,
   type TurnCaller,
 } from "./user-agents.js";
-import { handleAdminAgentsRequest, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
-import { handleAdminAgentsWrite, type AdminAgentsWriteDeps } from "./agents-write.js";
+import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
+import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
+import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -3265,6 +3266,18 @@ function loadRouteIdentityContext(input: {
   };
 }
 
+/**
+ * The agent a turn's name change (#543) is for, with its name now by the Agents page's own rule (agents-api.ts nameOf),
+ * or undefined when the turn's agent isn't one the page can rename (core's renameTargetOf picks it).
+ */
+function gatewayRenameTarget(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string): { agentId: string; name: string; isPlaceholder: boolean } | undefined {
+  if (!configPath) return undefined;
+  const target = renameTargetOf(config, agentId);
+  if (!target) return undefined;
+  const shown = nameOf(config, configPath, target);
+  return { agentId: target, name: shown.name, isPlaceholder: shown.nameIsPlaceholder };
+}
+
 /** A User agent's identity context (#391): its own IDENTITY.md and USER.md, read without following links. */
 function loadUserAgentIdentityContext(agentId: string, paths: AgentPaths, record: UserAgentRecord): ReturnType<typeof loadRouteIdentityContext> {
   const loaded = loadUserAgentIdentity(agentId, paths.agentRoot, record.name);
@@ -4175,7 +4188,10 @@ async function runConfiguredRouteUncounted(input: {
         connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
         // With this install's ids, so a proposal never copies the example's (#160).
-        ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
+        // A name change (#543): only where this turn may propose one, for an agent the Agents page can rename.
+        ownerInstructions: input.audience === "owner" && !input.scope
+          ? [personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)), ...(!delegateChild && gatewayRenameTarget(input.config, input.configPath, input.agentId) ? [AGENT_RENAME_PROPOSAL_INSTRUCTIONS] : [])].join("\n\n")
+          : undefined,
         memoryRecall: {
           // A User agent's Ranked Recall is its record's (#391): on unless its owner turned it off.
           enabled: capabilities ? capabilities.rankedRecall : (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
@@ -4460,6 +4476,9 @@ async function runConfiguredRouteUncounted(input: {
     // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
     // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
     const allowNetwork = input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE);
+    // The agent's own name change (#543): the owner's chat turns only (a delegated child's reply proposes nothing, below).
+    // Never a User agent's turn (agent_owner): its owner has no route to decide one yet, so the block is refused there.
+    const allowRename = input.audience === "owner" && !input.scope;
     const repeatedBlocksOnce = input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true;
     const componentCatalog = () => personaComponentCatalogFromConfig(input.config);
 
@@ -4552,6 +4571,8 @@ async function runConfiguredRouteUncounted(input: {
       allowSkill,
       allowNetwork,
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
+      allowRename,
+      currentName: () => gatewayRenameTarget(input.config, input.configPath, input.agentId),
       componentCatalog,
       // Where to decide a recorded proposal, said by the surface (#272, #298).
       approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
@@ -6006,7 +6027,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           });
         })()
       : undefined;
-    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress } });
+    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress, rename: action.rename } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/skills") {
@@ -7111,7 +7132,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
         // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
       }, { paths: defaultAgentPaths(paths) });
-      appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) });
+      // A name change (#543) is audited by ids only, never a name: the agent, and on approve the agent's own update line.
+      const renamed = action.kind === "agent_rename" && action.rename ? action.rename.agentId : undefined;
+      appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}) });
+      if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id });
     };
     // Installing a skill changes what the agent is told on every turn, so it
     // needs the advanced-settings permission, as installing from the Skills page does (#104).
@@ -7127,31 +7151,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     try {
       if (decision === "approve") {
-        // Under the admin write lock, like every config-adjacent write. A
-        // proposed private KB's ingest runs after it (#125 §5 review): it
-        // embeds, which can take minutes, and must not hold up other writes.
-        // Its key is taken under the lock, so no admin ingest of it overlaps.
-        const approved = await withAdminWriteLock(async () => {
-          const current = readGatewayConfigFile(configPath).config;
-          const result = approveProposedAction(store, checkApprovable(store, approvalMatch[1]!), {
-            decidedBy: `console:${userId}`,
-            memoryDir: paths.memoryDir,
-            skillsDir: skillsDirFromConfig(current, paths),
-            force: body.force === true,
-            onDecision,
-            personasDir: personasDirFromConfig(current, paths),
-            referencedPersonaIds: referencedPersonaIds(current, paths),
-            workflowsDir: workflowsDirFromConfig(current, paths),
-            knowledgebasesDir: knowledgebasesDirFromConfig(current, paths),
-            referencedWorkflowIds: workflowIdsInUse(current, paths),
-            configPath,
-          });
-          if (result.kind !== "persona_kb_create" || result.outcome !== "approved") return { result, ingestKey: undefined, config: current };
-          const ingestKey = `${result.personaId}/${result.kbId}`;
-          if (PRIVATE_KB_INGESTS.has(ingestKey) || PRIVATE_KB_INGESTS.size >= MAX_PRIVATE_KB_INGESTS) return { result, ingestKey: undefined, config: current, busy: true };
-          PRIVATE_KB_INGESTS.add(ingestKey);
-          return { result, ingestKey, config: current };
-        });
+        const approved = await approveAdminCard({ store, id: approvalMatch[1]!, decidedBy: `console:${userId}`, force: body.force === true, onDecision, configPath, paths });
         const { result } = approved;
         // An approved memory file is searchable now, not at the next turn (#317).
         if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
@@ -8927,6 +8927,71 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
       ? "it doesn't load (the Personas page shows why)"
       : "there is no persona with that id";
   };
+}
+
+/**
+ * Approve one card for the Console (`POST /admin/approvals/<id>/approve`, #84), under the admin write lock, like every
+ * config-adjacent write. The Agents page's writes take the same lock, so an approved name change (#543) and a rename on
+ * the page never interleave: the name change is checked (its name, and that the agent's name is still the one it was
+ * proposed against) and written while the lock is held. A proposed private KB's ingest runs after it (#125 §5 review):
+ * it embeds, which can take minutes, and must not hold up other writes. Its key is taken under the lock, so no admin
+ * ingest of it overlaps. Exported for the in-process lock check (scripts/smoke-agent-rename.sh).
+ */
+export async function approveAdminCard(input: {
+  store: ApprovalStore;
+  id: string;
+  decidedBy: string;
+  force: boolean;
+  onDecision: (action: ProposedAction, decided: "approved" | "rejected", detail: string) => void;
+  configPath: string;
+  paths: MindStoneRuntimePaths;
+}): Promise<{ result: ReturnType<typeof approveProposedAction>; ingestKey: string | undefined; config: MindStoneConfig | undefined; busy?: boolean }> {
+  const { store, configPath, paths } = input;
+  return withAdminWriteLock(async () => {
+    const current = readGatewayConfigFile(configPath).config;
+    const result = approveProposedAction(store, checkApprovable(store, input.id), {
+      decidedBy: input.decidedBy,
+      memoryDir: paths.memoryDir,
+      skillsDir: skillsDirFromConfig(current, paths),
+      force: input.force,
+      onDecision: input.onDecision,
+      personasDir: personasDirFromConfig(current, paths),
+      referencedPersonaIds: referencedPersonaIds(current, paths),
+      workflowsDir: workflowsDirFromConfig(current, paths),
+      knowledgebasesDir: knowledgebasesDirFromConfig(current, paths),
+      referencedWorkflowIds: workflowIdsInUse(current, paths),
+      configPath,
+      // A name change (#543): the Agents page's rename, for the card's own agent, inside this lock.
+      renameAgent: (action) => approvedRename(action, current, configPath, paths),
+    });
+    if (result.kind !== "persona_kb_create" || result.outcome !== "approved") return { result, ingestKey: undefined, config: current };
+    const ingestKey = `${result.personaId}/${result.kbId}`;
+    if (PRIVATE_KB_INGESTS.has(ingestKey) || PRIVATE_KB_INGESTS.size >= MAX_PRIVATE_KB_INGESTS) return { result, ingestKey: undefined, config: current, busy: true };
+    PRIVATE_KB_INGESTS.add(ingestKey);
+    return { result, ingestKey, config: current };
+  });
+}
+
+/**
+ * An approved name change's write (#543): the agent the card was proposed for (`rename.agentId`, set by the gateway at
+ * propose time, `default`'s alias resolved then), and only that agent. The approve never resolves the alias again: the
+ * page's rename (renameConfiguredAgent) checks the agent is still listed (`agent_gone`) and binds it to the name, and
+ * whether that was the stand-in, it was proposed against (`name_changed`). Nothing else is written.
+ * One static check: a card on another agent's turn (not `default`) must name that agent, else `rename_mismatch` (a card
+ * edited by hand). A card on a `default` turn may name any agent, since the alias it resolved to then isn't read again.
+ */
+function approvedRename(action: ProposedAction, config: MindStoneConfig | undefined, configPath: string, paths: MindStoneRuntimePaths): { undo: () => void } {
+  const rename = action.rename!;
+  const turnAgent = action.agentId ?? "default";
+  if (turnAgent !== "default" && rename.agentId !== turnAgent) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
+  const renamed = rename.agentId;
+  try {
+    return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, renamed, rename.to, { expectedName: rename.from, expectedIsPlaceholder: rename.fromIsPlaceholder === true });
+  } catch (error) {
+    const refusal = refusalOf(error);
+    if (!refusal) throw error;
+    throw new ApprovalActionError(refusal.error, refusal.code as ApprovalActionError["code"], refusal.status);
+  }
 }
 
 /**
