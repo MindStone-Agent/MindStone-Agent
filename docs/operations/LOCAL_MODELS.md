@@ -137,7 +137,7 @@ The web search key is bound to Brave Search (`https://api.search.brave.com:443`)
   provider has settings or a sign-in made on the gateway host, or one of its secrets is bound elsewhere by then),
   takes back the bindings it made, under the admin write lock: a refused one before any other admin write runs, one
   that fails with an error before it takes the lock when it next has it. It takes back only a binding no other
-  registration has used since (each registration stamps the binding it relies on). A gateway that stops partway
+  registration has used since, even one that then failed (each registration stamps the binding it relies on). A gateway that stops partway
   through a registration leaves the binding; storing the secret again clears it. A hosted
   provider whose requests go to more than one address,
   or a re-registration over a model's own address set on the gateway host, is refused with `409`.

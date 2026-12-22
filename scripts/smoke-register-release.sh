@@ -10,7 +10,8 @@
 #   E1 to E13  the enterprise route (POST /admin/providers/enterprise/enterprise-openai), every refusal after the
 #              secrets are bound, a success, a failure after a completed registration, and a late failure after
 #              another registration at the same address completed while it waited (the binding stays);
-#   P1 to P4   the local preset route (POST /admin/providers/openai-compatible), the same kinds.
+#   P1 to P4   the local preset route (POST /admin/providers/openai-compatible): models.json a link, a failed
+#              listing, a success, and the same late failure after a registration that completed while it waited.
 # E8 makes the agent folder read-only, which root can still write: it is NOT RUN as root, with that reason.
 #
 # A recording stub on loopback answers the model listing; synthetic values only, no live model or provider calls.

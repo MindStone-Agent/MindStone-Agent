@@ -9222,6 +9222,8 @@ function bindHeldForRegistration(dataDir: string, bound: Array<{ name: string; b
 /** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */
 function unbindRegistration(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): void {
   for (const { name, boundAt } of bound) {
+    // A cleared stamp (a binding another registration relied on since) is not this registration's to release.
+    if (!boundAt) continue;
     try {
       unbindSecretAddress(dataDir, name, address, boundAt);
     } catch {
