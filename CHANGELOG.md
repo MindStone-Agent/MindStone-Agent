@@ -82,6 +82,11 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
     It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (70 mutants), and each must fail its own named check.
 
+### Fixed
+- **A provider registration that is refused late no longer leaves its stored secrets bound (#704).** A local provider or enterprise endpoint registration binds its stored secrets to the provider's address before it sends anything. When it was refused after that, it could leave a secret bound to an address with no provider behind it. Using that secret anywhere else was then refused under the stored secret ownership rule, with nothing on screen saying why. Nothing was ever sent. The enterprise route kept the binding when `auth.json` couldn't be read or written, when the provider had a sign-in made on the gateway host, when one of its secrets was bound elsewhere by the time it was written, and when `models.json` couldn't be written (the `409` and the `500`). The local provider route kept it when `models.json` couldn't be written: its release ran, but with a stamp the registration's own second bind had already replaced, so it did nothing.
+  - Each route now releases its bindings in one place, under the admin write lock, before any other admin write runs, however the registration ends. A binding that was there before the registration, or that another registration has relied on since, stays.
+  - `npm run smoke:register-release` makes each way a registration can end and checks the secret afterwards. `npm run smoke:register-release-mutation` removes each part of the release in turn, and each must fail its own named check.
+
 ## [0.3.14-beta] - 2026-12-21
 
 Tested with **MindStone Console 0.2.11-beta**.
