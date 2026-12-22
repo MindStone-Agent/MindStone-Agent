@@ -3,8 +3,10 @@
 # Vertex endpoints through their admin API; this tree's gateway then starts on the same runtime dir. Opt-in: it needs
 # old trees, so it isn't part of the regular smokes.
 #   OLD_TREE=<a built v0.3.14-beta tree>  (required)
-#   PRE_TREE=<a built v0.3.13-beta tree>  (optional: an install from before the stored secret ownership rule)
-# "Built" means `npm ci`, `npm run build:pi` and `npm run build:mindstone` have run in it.
+#   PRE_TREE=<a built v0.3.13-beta tree>  (required: an install from before the stored secret ownership rule;
+#                                          SMOKE_ALLOW_NO_PRE_TREE=1 runs phases A and C only and exits 3)
+# "Built" means `npm ci`, `npm run build:pi` and `npm run build:mindstone` have run in it. Each tree's build is
+# checked: OLD_TREE must have the upgrade step and not the move, PRE_TREE neither.
 # Phases, each on its own runtime dir:
 #   A  OLD_TREE: a service account registration made on 0.3.14
 #      A1 it registers and its key is bound to the location's host
@@ -12,17 +14,24 @@
 #      A3 on this tree the binding is unchanged and nothing is moved
 #      A4 a chat turn answers 200, signed by the service account and sent to the location's host with its token
 #      A5 the provider Test passes the same way
-#   B  PRE_TREE, then OLD_TREE, then this tree (only with PRE_TREE): a registration from before the rule
+#   B  PRE_TREE, then OLD_TREE, then this tree: a registration from before the rule, upgraded through 0.3.14
 #      B1 it registers on 0.3.13
 #      B2 on 0.3.14 the upgrade step has bound its key to Google's global host (boundBy "upgrade"), and a turn works
 #      B3 on this tree the gateway logs the move and the binding is at the location's host
 #      B4 a chat turn answers 200 as in A4
 #      B5 the provider Test passes the same way
+#      B6 this tree started again: nothing more is moved, and a turn still answers 200
+#   D  PRE_TREE, then this tree: a registration from before the rule, upgraded straight to this version
+#      D1 it registers on 0.3.13
+#      D2 this tree's upgrade step binds the key to the location's host (boundBy "upgrade") and nothing is moved
+#      D3 a chat turn answers 200 as in A4, and the provider Test passes
 #   C  the oldest tree given, then OLD_TREE if it isn't the oldest, then this tree: an API key registration
 #      C1 it registers
 #      C2 after each upgrade the key stays bound to Google's global host, the rule lets a turn through and Pi asks
-#         aiplatform.googleapis.com with the key (the outbound guard then stops it at the stub's address, as it must;
-#         see smoke:vertex-service-account V5); on 0.3.13, before the rule, this isn't checked
+#         aiplatform.googleapis.com with the key; on 0.3.13, before the rule, this isn't checked. NOT a 200: the
+#         stub is reached by rewriting the URL, so the gateway's outbound guard sees the stub's address, where the key
+#         isn't bound, and stops the request, as it must (as in smoke:vertex-service-account V5). The guard's answer
+#         at Google's real host isn't exercised here
 #   G  nothing else left the box (every other address is refused by the network guard)
 # Google's token endpoint and Vertex are answered by a local stub through a network guard loaded into each gateway.
 # Throwaway service account (a fresh RSA key) and fake keys only; no live calls. SMOKE_KEEP_GOING=1 reports every
@@ -32,11 +41,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 : "${OLD_TREE:?set OLD_TREE to a built v0.3.14-beta tree}"
 OLD_TREE="$(cd "${OLD_TREE}" && pwd)"
-if [[ -n "${PRE_TREE:-}" ]]; then PRE_TREE="$(cd "${PRE_TREE}" && pwd)"; fi
+if [[ -n "${PRE_TREE:-}" ]]; then PRE_TREE="$(cd "${PRE_TREE}" && pwd)"
+elif [[ "${SMOKE_ALLOW_NO_PRE_TREE:-}" != "1" ]]; then
+  echo "ERROR: set PRE_TREE to a built v0.3.13-beta tree. Without it phases B and D (the move of 0.3.14's upgrade bindings, and a direct upgrade) don't run. SMOKE_ALLOW_NO_PRE_TREE=1 runs A and C only and exits 3." >&2
+  exit 2
+fi
 for tree in "${PROJECT_ROOT}" "${OLD_TREE}" ${PRE_TREE:+"${PRE_TREE}"}; do
   [[ -x "${tree}/scripts/start-gateway.sh" && -f "${tree}/packages/mindstone-gateway/dist/index.js" ]] || { echo "ERROR: ${tree} isn't a built tree (no scripts/start-gateway.sh or packages/mindstone-gateway/dist/index.js)" >&2; exit 2; }
   echo "tree $(git -C "${tree}" describe --tags --always 2>/dev/null || echo "${tree}"): ${tree}"
 done
+# Each tree is the version it stands for: 0.3.14-beta has the stored secret rule's upgrade step and not the move;
+# 0.3.13-beta has neither. This tree isn't checked, so the smoke can be run with an older or broken build as the
+# newer version and show it failing.
+has() { grep -q "$2" "$1/packages/mindstone-gateway/dist/index.js"; }
+{ has "${OLD_TREE}" bindStoredSecretsAtUpgrade && ! has "${OLD_TREE}" rebindVertexUpgradeBindings; } || { echo "ERROR: OLD_TREE isn't a v0.3.14-beta build (it must have the upgrade step and not the move)" >&2; exit 2; }
+if [[ -n "${PRE_TREE:-}" ]] && has "${PRE_TREE}" bindStoredSecretsAtUpgrade; then echo "ERROR: PRE_TREE isn't a build from before the stored secret ownership rule (v0.3.13-beta)" >&2; exit 2; fi
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-vertex-upgrade.XXXXXX")"
 TEMP_ROOT="$(cd "${TEMP_ROOT}" && pwd -P)"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
@@ -46,12 +65,15 @@ cleanup() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
   if [[ -n "${stub_pid:-}" ]]; then kill "${stub_pid}" >/dev/null 2>&1 || true; wait "${stub_pid}" >/dev/null 2>&1 || true; fi
   # SMOKE_KEEP_LOGS=<folder> keeps the stub's, the guard's and each phase's gateway log there.
-  if [[ -n "${SMOKE_KEEP_LOGS:-}" ]]; then mkdir -p "${SMOKE_KEEP_LOGS}" && cp "${STUB_LOG}" "${GUARD_LOG}" "${SMOKE_KEEP_LOGS}/" 2>/dev/null && for phase in a b c; do cp "${TEMP_ROOT}/${phase}/gateway.log" "${SMOKE_KEEP_LOGS}/gateway-${phase}.log" 2>/dev/null || true; done; fi
+  if [[ -n "${SMOKE_KEEP_LOGS:-}" ]]; then mkdir -p "${SMOKE_KEEP_LOGS}" && cp "${STUB_LOG}" "${GUARD_LOG}" "${SMOKE_KEEP_LOGS}/" 2>/dev/null && for phase in a b c d; do cp "${TEMP_ROOT}/${phase}/gateway.log" "${SMOKE_KEEP_LOGS}/gateway-${phase}.log" 2>/dev/null || true; done; fi
   chmod -R u+rwX "${TEMP_ROOT}" 2>/dev/null || true
   rm -rf "${TEMP_ROOT}"
 }
 trap cleanup EXIT
-unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_API_KEY HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy
+# Nothing of a live install's environment reaches these gateways: every folder they write is under the temp dir.
+unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_API_KEY HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy \
+  MINDSTONE_AGENT_CONFIG MINDSTONE_AGENT_TOKEN_DIR MINDSTONE_AGENT_VECTOR_DIR MINDSTONE_AGENT_TRANSCRIPT_DIR MINDSTONE_AGENT_MEMORY_DIR MINDSTONE_AGENT_JOURNAL_DIR \
+  MINDSTONE_AGENT_LOG_PATH MINDSTONE_AGENT_MEMORY_INDEX_PATH MINDSTONE_AGENT_GATEWAY_HOST PI_CODING_AGENT_SESSION_DIR PI_PACKAGE_DIR MSA_ALLOW_HOST_PROVIDER_ENV
 # Set for every gateway: an API key, not the location, is what makes a Vertex address global (C2).
 export GOOGLE_CLOUD_LOCATION="us-central1"
 export STUB_LOG="${TEMP_ROOT}/stub.log"
@@ -182,6 +204,8 @@ async function call(method, route, body, headers = admin) {
 const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const records = () => JSON.parse(fs.readFileSync(`${MINDSTONE_AGENT_DATA_DIR}/admin/secret-owners.json`, "utf8")).owners;
 const gatewayLog = () => fs.readFileSync(`${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`, "utf8");
+// What the gateway under test wrote: the log from where it started.
+const thisGatewayLog = () => gatewayLog().slice(Number(process.env.GATEWAY_LOG_FROM ?? 0));
 const turn = (conversation) => call("POST", "/v1/chat/completions", { model: "enterprise-vertex/gemini-2.5-flash", messages: [{ role: "user", content: "hello" }] }, { ...service, "x-mindstone-conversation-id": conversation });
 const REGIONAL = "https://us-central1-aiplatform.googleapis.com:443";
 const GLOBAL = "https://aiplatform.googleapis.com:443";
@@ -224,9 +248,9 @@ if (step === "register-sa") {
   const answer = await turn(`upgrade-${ROW}`);
   const vertex = stubLines().slice(from).filter((entry) => entry.kind === "vertex");
   if (answer.status === 200) fail(`the turn answered 200: ${answer.text.slice(0, 300)}`);
-  if (!answer.text.includes("isn't sent to")) fail(`the turn failed, but not with the stored secret ownership rule's refusal: ${answer.status} ${answer.text.slice(0, 400)}`);
+  if (!answer.text.includes(SA) || !answer.text.includes(`isn't sent to ${GLOBAL}`)) fail(`the turn failed, but not with #717's refusal (${SA} isn't sent to ${GLOBAL}): ${answer.status} ${answer.text.slice(0, 400)}`);
   if (vertex.length) fail(`Vertex was asked: ${JSON.stringify(vertex)}`);
-  ok(`a chat turn is refused by the stored secret ownership rule (${answer.status}) and nothing reaches Vertex`);
+  ok(`a chat turn is refused by the stored secret ownership rule (${answer.status}: ${SA} isn't sent to ${GLOBAL}) and nothing reaches Vertex`);
 } else if (step === "turn-ok" || step === "test-ok") {
   const from = stubLines().length;
   const answer = step === "turn-ok" ? await turn(`upgrade-${ROW}`) : await call("POST", "/admin/providers/enterprise-vertex/test", {});
@@ -244,7 +268,7 @@ if (step === "register-sa") {
   if (record?.address !== address || record?.boundBy !== boundBy) fail(`${name}'s record is ${JSON.stringify(record)}, not bound to ${address} by ${boundBy}`);
   ok(`${name} is bound to ${address} (boundBy "${boundBy}")`);
 } else if (step === "moved") {
-  const line = gatewayLog().split("\n").find((entry) => entry.includes("stored secrets moved to the address their Vertex provider sends to"));
+  const line = thisGatewayLog().split("\n").find((entry) => entry.includes("stored secrets moved to the address their Vertex provider sends to"));
   if (args[0] === "yes") {
     if (!line || !line.includes(`${SA} ${GLOBAL} -> ${REGIONAL}`)) fail(`the gateway log doesn't name the move of ${SA} from ${GLOBAL} to ${REGIONAL}: ${line ?? "no move line"}`);
     ok(`the gateway logs the move: ${line.replace(/^.*\[mindstone\] /, "")}`);
@@ -266,7 +290,7 @@ if (step === "register-sa") {
   if (!routed.length || routed.some((line) => line !== "routed aiplatform.googleapis.com")) fail(`Pi didn't ask Google's global host for the keyed turn: ${JSON.stringify(routed)}`);
   if (!new RegExp(`outbound request refused \\(fetch\\): the stored secret ${KEY.replace(".", "\\.")} to http://127\\.0\\.0\\.1:${process.env.STUB_PORT}`).test(log)) fail(`the keyed request didn't go out with the key (no outbound refusal naming ${KEY}): ${log.slice(-400)}`);
   if (stubLines().slice(from).length) fail("the stub was asked with the key");
-  ok(`${KEY} stays bound to ${GLOBAL} (boundBy "${record.boundBy}"); the rule lets the turn through and Pi asks aiplatform.googleapis.com with the key`);
+  ok(`${KEY} stays bound to ${GLOBAL} (boundBy "${record.boundBy}"); the rule lets the turn through and Pi asks aiplatform.googleapis.com with the key (stopped then by the outbound guard at the stub's address, not a 200)`);
 } else if (step === "contained") {
   const refused = fs.readFileSync(GUARD_LOG, "utf8").split("\n").filter((line) => line.startsWith("refused"));
   if (refused.length) fail(`the network guard refused ${refused.length} request(s): ${refused.slice(0, 5).join("; ")}`);
@@ -315,11 +339,14 @@ PY
 # Start the gateway of tree $1 on the current phase's runtime dir (scripts/start-gateway.sh execs node, so its PID is
 # the gateway's), and stop it.
 start_gateway() {
+  if curl -s -o /dev/null "http://127.0.0.1:${GATEWAY_PORT}/health"; then echo "FAIL setup: port ${GATEWAY_PORT} answers before $1's gateway starts" >&2; exit 1; fi
+  export GATEWAY_LOG_FROM="$(wc -c <"${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" 2>/dev/null | tr -d ' ' || echo 0)"
   ( cd "$1" && exec env NODE_OPTIONS="--import=file://${TEMP_ROOT}/net-guard.mjs" ./scripts/start-gateway.sh ) >>"${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" 2>&1 &
   gateway_pid=$!
   local up=0
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.5; done
   [[ "${up}" == "1" ]] || { echo "FAIL setup: the gateway of $1 did not start" >&2; tail -n 30 "${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" >&2; exit 1; }
+  kill -0 "${gateway_pid}" 2>/dev/null || { echo "FAIL setup: the gateway of $1 exited" >&2; tail -n 30 "${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log" >&2; exit 1; }
 }
 stop_gateway() {
   kill "${gateway_pid}" >/dev/null 2>&1 || true
@@ -356,8 +383,25 @@ if [[ -n "${PRE_TREE:-}" ]]; then
   check B4 turn-ok
   check B5 test-ok
   stop_gateway
+  start_gateway "${PROJECT_ROOT}"
+  check B6 moved no
+  check B6 record sa regional upgrade
+  check B6 turn-ok
+  stop_gateway
+
+  echo "-- D: a service account registration from before the rule, upgraded straight to this version"
+  phase d "${PRE_TREE}"
+  start_gateway "${PRE_TREE}"
+  check D1 register-sa
+  stop_gateway
+  start_gateway "${PROJECT_ROOT}"
+  check D2 record sa regional upgrade
+  check D2 moved no
+  check D3 turn-ok
+  check D3 test-ok
+  stop_gateway
 else
-  echo "-- B: NOT RUN (no PRE_TREE)"
+  echo "-- B and D: NOT RUN (no PRE_TREE)"
 fi
 
 echo "-- C: an API key registration"
@@ -379,4 +423,5 @@ stop_gateway
 
 check G contained
 if [[ "${failures}" != "0" ]]; then echo "== Vertex upgrade smoke FAILED: ${failures} check(s) ==" >&2; exit 1; fi
+if [[ -z "${PRE_TREE:-}" ]]; then echo "== Vertex upgrade smoke: A and C passed; B and D NOT RUN (no PRE_TREE), so the move isn't checked ==" >&2; exit 3; fi
 echo "== Vertex upgrade smoke test passed =="
