@@ -9,7 +9,7 @@ import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { readRemovedAgentsRecord, removedAgentsPath } from "../config/removed-agents.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
@@ -17,6 +17,8 @@ import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
+import { agentFolderIn } from "../paths/agent-folder.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
@@ -420,6 +422,22 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
       );
     }
+    // A User agent's folder that the index doesn't list (#391): left by a removal that couldn't finish, or by a turn that
+    // resolved its store just before its agent was removed. Its data stays on disk until the Admin removes it.
+    if (index) {
+      const unlisted = unlistedUserAgentFolders(paths.dataDir, new Set(index.agents.map((agent) => agent.id)));
+      if (unlisted.length) check(checks, "warn", "multiUser.unlistedFolders", `${unlisted.length} folder(s) under the agents folder have a User agent's id but no agent in the index (left by a removal); remove them on the gateway host once nothing needs them`, unlisted.join(", "));
+      // A User agent (listed, or one whose removal hasn't finished) whose name the agents folder holds only in another
+      // case or spelling (agentFolder's "case_twin"): its store is refused and its removal can't finish until that
+      // entry is moved, and nothing else says so.
+      const agentsDir = join(paths.dataDir, "agents");
+      let names: string[] | undefined;
+      try { names = readdirSync(agentsDir); } catch { names = undefined; }
+      const twins = names === undefined ? [] : [...new Set([...index.agents.map((agent) => agent.id), ...index.removing.map((entry) => entry.id)])].filter((id) => { const f = agentFolderIn(agentsDir, names!, id); return !f.ok && f.reason === "case_twin"; }).sort();
+      if (twins.length) check(checks, "warn", "multiUser.caseTwins", `${twins.length} User agent(s) have an entry of the same name in another case or spelling in the agents folder, so they can't be used or removed; move that entry on the gateway host`, twins.join(", "));
+    }
+    // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.
+    if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(checks, "fail", "multiUser.testTurnPause", "MINDSTONE_TEST_TURN_PAUSE_FILE is set in the environment this doctor runs in: a test setting that pauses Users' agents' turns; unset it on the gateway host (the gateway says so in its log at start when it is set in its own environment)");
     // Who a request is for (#394): with Users' agents on, signed identity is enforced, and the user a request names is
     // the one the Console signed. That holds only with a usable Console public key; without one it can't be verified.
     if (on) {
