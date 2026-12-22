@@ -61,6 +61,8 @@
     "smoke:provider-key-sources-mutation": "./scripts/smoke-provider-key-sources-mutation.sh",
     "smoke:local-provider-keys": "./scripts/smoke-local-provider-keys.sh",
     "smoke:local-provider-keys-mutation": "./scripts/smoke-local-provider-keys-mutation.sh",
+    "smoke:models-json-lock": "./scripts/smoke-models-json-lock.sh",
+    "smoke:models-json-lock-mutation": "./scripts/smoke-models-json-lock-mutation.sh",
     "smoke:stored-secret-owner": "./scripts/smoke-stored-secret-owner.sh",
     "smoke:stored-secret-owner-mutation": "./scripts/smoke-stored-secret-owner-mutation.sh",
     "smoke:egress-guard": "./scripts/smoke-egress-guard.sh",

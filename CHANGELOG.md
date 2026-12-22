@@ -29,6 +29,58 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - No agent may be named "MindStone Agent" or "MindStone Agent Identity Pending" (setup's placeholder titles) on the Agents page; the rule is the shared one the User routes will use. A `405` on the agents routes and a body that doesn't parse are audited as `refused`.
   - Tested by `npm run smoke:agents-write-api` (stub providers only) and `npm run smoke:agents-write-api-mutation`, whose every mutant is killed by the check named for it.
 - **The Agents page's read routes audit a method they don't take (#674).** `GET /admin/agents` and `GET /admin/agents/options` still write nothing; a request to either with a method it doesn't take (`405`) is now audited as `refused`.
+- **Pi's isolated `models.json` has one lock across processes, and no writer replaces a linked `models.json` (#500, slice 1).** Before, the gateway's admin writes were serialized only inside the gateway, so the CLI setup, the gateway and any other process could each read `models.json`, merge, and write it back over the other's change. Two processes adding 50 models each kept 50 to 62 of the 100 in every run.
+  - **The lock:** every core writer (`upsertIsolatedProvider`, `removeIsolatedProvider` and `recordIsolatedModelInputs`), and `mindstone reset --keep-pi-auth` when it puts `models.json` back, now holds one cross-process lock, `models.json.lock` beside the file, across its read, merge and write. The gateway's provider routes, its start-time image check and the CLI setup all write through these writers, so they now wait for each other. The agent directory is created at 0700 before the lock is taken. A waiter retries every 5 ms for up to 5 s. A lock file older than 2 s is treated as left by a crashed writer and is broken, even when the process that took it is still running (a holder normally finishes in a few milliseconds), so a waiter waits about 2 s at most for a lock that is held and not released. While the gateway waits, its event loop is blocked: with a CLI process holding the lock for 1.5 s, `/health` took up to 1.4 s. When the lock can't be had in 5 s (for example, when something that isn't a lock file is in its place), nothing is written: the provider routes (the preset registration, the enterprise registration and the enterprise removal) answer `409` "models.json is busy; try again", `/health` waits up to the 5 s, the start-time image check reports the provider as not written, and the CLI setup says another process is updating the file and to try again. A dry run of the CLI setup reads only and takes no lock.
+  - **Links:** `upsertIsolatedProvider` and `removeIsolatedProvider` now refuse a `models.json` that is a link, a dangling one included, as `recordIsolatedModelInputs` already did. Their write renames a new file over the path, which would replace the link unasked. The provider routes answer `409` "the isolated models.json is a link; replace it with a file on the gateway host". If you link `models.json` to a file elsewhere, replace the link with the file before you register or remove a provider.
+  - **Reset:** `mindstone reset --keep-pi-auth` puts `models.json` and `auth.json` back byte for byte at 0600, `models.json` under its lock. Each goes to a new file made at 0600 and renamed into place, so neither is readable by others even for a moment. The `pi-agent` folder they go into is made at 0700 first, whichever of the two were kept. Before, both came back with the default mode (0644, in a 0755 `pi-agent`, at the usual umask). The runtime folder itself keeps its usual mode, as before. A reset that keeps neither file makes neither folder.
+  - **For the next slices of #500, nothing uses these yet:**
+    - The provider model list state file (`<dataDir>/gateway/provider-models.json`, 0600) holds when each probed provider's list was last read, what a read added, and who added a model by id. It comes with its reader, writer and schema. Only its own fields are read or written. A provider id such as `constructor` finds only what was stored. A state file that is a link is neither read through nor written over.
+    - The plain-value rules for model ids and names the Console sends or a provider lists are in `provider/console-model-values.ts`: no leading `!`, no `$` anywhere, and only the add-by-id fields.
+      - **Ids:** an id the Console adds must be visible ASCII: letters, digits and ASCII punctuation. Every Ollama, Hugging Face and LM Studio id we know of is ASCII, and an id outside it could look exactly like another. Ids written to `models.json` any other way are unchanged.
+      - **Names:** a display name is 1 to 100 characters, holds no control or bidi character, and follows the plain-value rule. It also holds none of the characters that can hide text. It is refused for:
+        - a control, format (the bidi marks and overrides among them), surrogate, private-use, line separator or paragraph separator character;
+        - a default-ignorable code point (the variation selectors, the Mongolian free variation selectors, the tag characters and others), a Hangul filler, or the blank Braille pattern;
+        - any space but the plain space, a space at the start or the end, or two spaces in a row;
+        - a variation selector (U+FE0E or U+FE0F) anywhere but straight after an emoji. Keycaps count as emoji: `#`, `*` and `0` to `9`;
+        - a zero-width joiner or non-joiner anywhere but between two characters that aren't ASCII. The character before it must be a letter, a mark, an emoji, or a variation selector or skin-tone modifier that follows an emoji. The character after it must be a letter, a mark, a digit or an emoji.
+
+        Everything else is accepted: letters, marks, digits, punctuation and symbols in any script, with any number of combining marks. That includes typographic punctuation (curly quotes, dashes, ellipses, bullets), Burmese, Hindi and Sinhala joiners inside a word, the Bengali ra with ya-phala, the Persian non-joiner, and emoji sequences with skin tones, text-style hearts, keycaps and flags.
+      - **What this refuses that real text uses:**
+        - script format characters: the Arabic number sign, the Syriac abbreviation mark, the Mongolian vowel separator, and the Egyptian hieroglyph and Kaithi format characters;
+        - a joiner at the end of a word: a Malayalam chillu, a Bengali khanda ta;
+        - subdivision flags, such as Scotland's;
+        - ideographic and Mongolian variation selectors;
+        - the soft hyphen and the no-break space.
+      - **What it accepts that may hide or show nothing:** these known cases pass the rule:
+        - unassigned code points;
+        - noncharacters;
+        - a name made only of combining marks;
+        - symbols that render blank, such as U+1D159;
+        - a variation selector after an emoji-class ASCII character (a digit, `#`, `*`), or after ©, ® or ™;
+        - a joiner between two non-ASCII Latin letters.
+    - The cross-process lock helper moved to `config/file-lock.ts`, and the old path still exports it.
+  - `npm run smoke:models-json-lock` checks the lock with two processes adding 50 ids each (all 100 kept in 20 of 20 runs). It also checks the stale and busy cases, and that each writer waits for a live holder. It checks the lock's timing as follows.
+    - **Retry timing is checked exactly.** The lock's wait takes an optional clock and sleep as a parameter on the call. Tests use it; production callers pass nothing, and no setting can select it. The smoke drives whole waits on a fake clock and records every sleep, through `withFileLock` and `withModelsFileLock`:
+      - every sleep is exactly 5 ms (`LOCK_RETRY_MS`);
+      - with a fresh holder, the waiter gives up on the first try past the 5 s wait;
+      - a lock older than 2 s is broken on the first try past 2 s;
+      - with no holder, nothing sleeps.
+    - **The clock stays test-only, as far as one scan of the built code shows.** It checks:
+      - no call to `withFileLock` or `withModelsFileLock` outside the lock's two modules passes a clock argument, in the call shapes it reads (a direct call by name);
+      - the two modules don't read `process.env` or `globalThis`, and declare no `export let` or `export var`;
+      - the defaults are `Date.now` and the module's own sleep.
+
+      It doesn't see an alias, a spread, `.call(...)` or an exported mutable object.
+    - **The production wiring is checked once on the real clock, with wide bounds.** Only a counting `now` that reads `Date.now` is passed, so the lock's own sleep is what runs:
+      - a lock another process holds 200 ms is taken within 2 s of its release, after at least 10 tries;
+      - a lock that can't be had times out between 4 s and 8 s, after at least 100 tries (an evenly spaced sleep of at most about 50 ms), using under 0.5 s of CPU.
+    - **The trace also counts clock reads,** so a wait whose sleep bypasses the one passed in fails by name instead of hanging.
+    - **The median and lag checks on the retry were removed.** Event-loop latency at the gateway is now checked only by:
+      - `/health`'s median during back-to-back admin writes, within 100 ms of its median with no writes;
+      - 5 admin writes that each follow an idle spell of more than 1.1 s: the longest `/health` time in each write's window, from its start to 1 s after its answer, must have a median under 100 ms past the median before the first write;
+      - when the lock can't be had, `/health` held for no longer than the 5 s wait plus 1 s.
+
+    It checks each provider route's busy and link answers, the CLI setup's busy message, the link refusal in every writer, the reset (at umask 022), the state file and the rules, each rule by named cases. `npm run smoke:models-json-lock-mutation` removes each part in turn (70 mutants), and each must fail its own named check.
 
 ### Added
 - **Users make their own agents (#391, second slice, part b), with `multiUser.enabled` on.** New `/user/agents` routes, for the Console server to call with the admin credential and the user it signs (#394; any role: an Admin may own these agents too). With Users' agents on, signed identity is always enforced, so these routes take a `request` signature, as the admin API's usage report and a conversation's plan do: user or role headers sent without one get 401 `identity_signature_required` and never a User's agents, and a request with no identity headers is the install caller, which owns none (400 `user_required`). The owner is always the signed user, read exactly as a turn reads it, never the body. Every route that names an agent checks ownership as a turn does: another user's agent, an unknown, a removed and a malformed id all get the same 404 as a turn, and nothing changes. Off, every `/user/*` path is the gateway's plain "not found".
