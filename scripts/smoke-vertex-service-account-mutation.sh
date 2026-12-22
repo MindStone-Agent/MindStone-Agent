@@ -10,6 +10,9 @@
 #        with a location set, the rule expects the location's host, not the global one it is bound to  V5 agrees
 #   VX4  the gateway doesn't move the bindings 0.3.14-beta's upgrade step left at Google's global host,
 #        so an upgraded install's service account turns are refused                                     V7 turn
+#   VX5  the move takes a binding whoever made it (both "upgrade" checks dropped)                      V9 registration
+#   VX6  the move doesn't check the old key order gave the global host                                 V10 old order
+#   VX7  the move takes any address the provider sends to, not only one regional Vertex host           V11 host
 # MUTANT_ONLY="VX1" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1 skips
 # the unmutated run.
 set -euo pipefail
@@ -64,7 +67,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-vertex-service-account.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="VX1 VX2 VX3 VX4"
+ALL_IDS="VX1 VX2 VX3 VX4 VX5 VX6 VX7"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -105,6 +108,16 @@ run_mutant VX3 "V5 agrees"
 
 mutate "${GATEWAY}" '      const moved = await withAdminWriteLock(() => rebindVertexUpgradeBindings({ dataDir: paths.dataDir, agentDirs: [agentDir], skip: hostCredentialFiles(loaded.config, configPath) }));' '      const moved: Array<{ name: string; from: string; to: string }> = [];'
 run_mutant VX4 "V7 turn"
+
+mutate "${OWNERS}" 'filter(([, record]) => record.boundBy === "upgrade" && record.address === VERTEX_GLOBAL_ADDRESS);' 'filter(([, record]) => record.address === VERTEX_GLOBAL_ADDRESS);'
+mutate "${OWNERS}" 'if (!record || record.boundBy !== "upgrade" || record.address !== VERTEX_GLOBAL_ADDRESS) return;' 'if (!record || record.address !== VERTEX_GLOBAL_ADDRESS) return;'
+run_mutant VX5 "V9 registration"
+
+mutate "${OWNERS}" 'if (legacy.length !== 1 || legacy[0] !== VERTEX_GLOBAL_ADDRESS || current.length' 'if (current.length'
+run_mutant VX6 "V10 old order"
+
+mutate "${OWNERS}" '|| current.length !== 1 || !VERTEX_REGIONAL_ADDRESS.test(current[0]!)) continue;' '|| current.length < 1) continue;'
+run_mutant VX7 "V11 host"
 
 if anchors_only; then anchors_finish vertex-service-account "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }

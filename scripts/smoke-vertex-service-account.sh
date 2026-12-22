@@ -16,6 +16,13 @@
 #   V7  an install upgraded to 0.3.14-beta with a service account registration: its secret bound to the global host
 #       by the upgrade step (`boundBy: "upgrade"`). After a restart the binding is at the location's host and a turn
 #       is signed and sent as in V2 (without the move every turn would be refused)
+#   V8 to V11, the move's guards, on copies of this install as the gateway wrote it (models.json, auth.json, the key
+#       file, the stored secrets and their records), each copy set to 0.3.14-beta's upgrade state and changed in one
+#       place, then the move run on it in process:
+#   V8  unchanged: the binding moves to the location's host (the control the other three differ from)
+#   V9  the binding was made by a registration, not the upgrade step: it stays
+#   V10 models.json holds the placeholder, not the marker, so the old order didn't give the global host: it stays
+#   V11 auth.json's location is hand-edited to one that puts the address off Google: it stays
 #   V6  nothing else left the box (every other address is refused by the network guard); checked last
 # Google's token endpoint and Vertex are answered by a local stub through a network guard loaded into the gateway;
 # every other address that isn't loopback is refused. The service accounts are throwaway: fresh RSA keys made here, a
@@ -310,7 +317,7 @@ if [[ "${status}" == "0" ]]; then
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-const { GATEWAY_PORT, SMOKE_GW_TOKEN, MINDSTONE_AGENT_DATA_DIR, STUB_LOG, GUARD_LOG, PROJECT_ROOT, TEMP_RUNTIME } = process.env;
+const { GATEWAY_PORT, SMOKE_GW_TOKEN, MINDSTONE_AGENT_DATA_DIR, PI_CODING_AGENT_DIR, STUB_LOG, GUARD_LOG, PROJECT_ROOT, TEMP_RUNTIME } = process.env;
 const core = await import(pathToFileURL(path.join(PROJECT_ROOT, "packages/mindstone-core/dist/index.js")).href);
 const keepGoing = process.env.SMOKE_KEEP_GOING === "1";
 let failures = 0;
@@ -321,6 +328,7 @@ const records = () => JSON.parse(fs.readFileSync(`${MINDSTONE_AGENT_DATA_DIR}/ad
 const SA = "enterprise-vertex.serviceAccountSecret";
 const EMAIL = "smoke-vertex@fake-project-7171.iam.gserviceaccount.com";
 const REGIONAL = core.normalizeSecretAddress("https://us-central1-aiplatform.googleapis.com");
+const GLOBAL = core.normalizeSecretAddress("https://aiplatform.googleapis.com");
 
 // V7
 {
@@ -337,6 +345,64 @@ const REGIONAL = core.normalizeSecretAddress("https://us-central1-aiplatform.goo
   else if (record?.address !== REGIONAL || record?.boundBy !== "upgrade") fail("V7 moved", `${SA}'s record is ${JSON.stringify(record)}, not bound to ${REGIONAL} by the upgrade`);
   else if (!moved) fail("V7 logged", "the gateway log doesn't name the binding it moved");
   else ok(`V7: a binding 0.3.14-beta's upgrade step left at the global host is moved to ${REGIONAL} at start, and the turn is signed and sent as in V2`);
+}
+
+// V8 to V11: a copy of the install's stored secrets, records, models.json, auth.json and key file, set to 0.3.14-beta's
+// upgrade state (the binding at Google's global host, boundBy "upgrade"), changed by `change`, then the move run on it.
+let copies = 0;
+function moveOnCopy(change) {
+  copies += 1;
+  const root = path.join(TEMP_RUNTIME, `guard-copy-${copies}`);
+  const dataDir = path.join(root, "data");
+  const agentDir = path.join(root, "agent");
+  for (const folder of ["admin", "secrets"]) fs.cpSync(path.join(MINDSTONE_AGENT_DATA_DIR, folder), path.join(dataDir, folder), { recursive: true });
+  fs.cpSync(PI_CODING_AGENT_DIR, agentDir, { recursive: true });
+  const recordsFile = path.join(dataDir, "admin", "secret-owners.json");
+  const files = {
+    records: JSON.parse(fs.readFileSync(recordsFile, "utf8")),
+    models: JSON.parse(fs.readFileSync(path.join(agentDir, "models.json"), "utf8")),
+    auth: JSON.parse(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8")),
+  };
+  // The key file as auth.json names it, in this copy.
+  files.auth["enterprise-vertex"].env.GOOGLE_APPLICATION_CREDENTIALS = core.vertexServiceAccountPath(agentDir);
+  files.records.owners[SA] = { ...files.records.owners[SA], address: GLOBAL, boundAt: "2026-12-01T00:00:00.000Z", boundBy: "upgrade" };
+  change(files);
+  fs.writeFileSync(recordsFile, `${JSON.stringify(files.records, null, 2)}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(agentDir, "models.json"), `${JSON.stringify(files.models, null, 2)}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(agentDir, "auth.json"), `${JSON.stringify(files.auth, null, 2)}\n`, { mode: 0o600 });
+  const moved = core.rebindVertexUpgradeBindings({ dataDir, agentDirs: [agentDir] });
+  return { moved, record: JSON.parse(fs.readFileSync(recordsFile, "utf8")).owners[SA], atUse: core.providerSendAddresses(agentDir, "enterprise-vertex") };
+}
+const stayed = (result) => result.moved.length === 0 && result.record?.address === GLOBAL && result.record?.boundAt === "2026-12-01T00:00:00.000Z";
+
+// V8
+{
+  const result = moveOnCopy(() => undefined);
+  if (result.moved.length !== 1 || result.moved[0].name !== SA || result.moved[0].to !== REGIONAL || result.record?.address !== REGIONAL || result.record?.boundBy !== "upgrade") fail("V8 moves", `the control copy didn't move ${SA} to ${REGIONAL}: moved ${JSON.stringify(result.moved)}, record ${JSON.stringify(result.record)}`);
+  else ok(`V8: on an unchanged copy the move takes ${SA} from the global host to ${REGIONAL}`);
+}
+
+// V9
+{
+  const result = moveOnCopy((files) => { files.records.owners[SA].boundBy = "registration"; });
+  if (!stayed(result) || result.record?.boundBy !== "registration") fail("V9 registration", `a binding a registration made at the global host was moved: moved ${JSON.stringify(result.moved)}, record ${JSON.stringify(result.record)}`);
+  else ok("V9: a binding a registration made stays where it is");
+}
+
+// V10
+{
+  const result = moveOnCopy((files) => { files.models.providers["enterprise-vertex"].apiKey = "<gcp-service-account>"; });
+  if (result.atUse.length !== 1 || result.atUse[0] !== REGIONAL) fail("V10 setup", `the copy doesn't send to ${REGIONAL}: ${JSON.stringify(result.atUse)}`);
+  else if (!stayed(result)) fail("V10 old order", `a binding the old order didn't put at the global host was moved: moved ${JSON.stringify(result.moved)}, record ${JSON.stringify(result.record)}`);
+  else ok("V10: with the placeholder in models.json (the old order gives the location's host too) the binding stays");
+}
+
+// V11
+{
+  const result = moveOnCopy((files) => { files.auth["enterprise-vertex"].env.GOOGLE_CLOUD_LOCATION = "evil.example#"; });
+  if (result.atUse.length !== 1 || /googleapis\.com/.test(result.atUse[0])) fail("V11 setup", `the hand-edited location doesn't put the address off Google: ${JSON.stringify(result.atUse)}`);
+  else if (!stayed(result)) fail("V11 host", `a binding was moved to ${JSON.stringify(result.moved.map((entry) => entry.to))}, off Google's Vertex hosts: record ${JSON.stringify(result.record)}`);
+  else ok(`V11: with a hand-edited location (address ${result.atUse[0]}) the binding stays at the global host`);
 }
 
 // V6
