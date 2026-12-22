@@ -38,6 +38,17 @@ import {
   upsertIsolatedProvider,
   type LocalProviderPreset,
 } from "../provider/local-models.js";
+import { MODELS_JSON_BUSY } from "../provider/models-file-lock.js";
+
+/**
+ * What to do when the isolated models.json can't be updated: another process holding its lock past the wait is
+ * temporary (try again); anything else is the file itself (fix or remove it).
+ */
+function modelsJsonNextStep(error: string): string {
+  return error === MODELS_JSON_BUSY
+    ? "Another process is updating that file. Try again in a moment."
+    : "Fix or remove that file, then rerun this setup.";
+}
 import {
   BUILT_IN_MINDSTONE_PROFILES,
   getBuiltInMindStoneProfile,
@@ -746,7 +757,7 @@ async function finishCustomProviderRegistration(params: CustomProviderSetupParam
       [
         `Could not update the isolated models.json: ${result.error}`,
         `File: ${result.path}`,
-        "Fix or remove that file, then rerun this setup.",
+        modelsJsonNextStep(result.error),
       ].join("\n"),
       "Provider registration failed",
     );
@@ -1569,7 +1580,8 @@ async function ensureDecisionModelProvider(config: MindStoneConfig, decisionMode
       [
         `Could not update the isolated models.json: ${result.error}`,
         `File: ${result.path}`,
-        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists: fix or remove that file, then rerun this setup.`,
+        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists.`,
+        modelsJsonNextStep(result.error),
       ].join("\n"),
       "Provider registration failed",
     );
