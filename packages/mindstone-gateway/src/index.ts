@@ -88,6 +88,7 @@ import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindston
 import { configIdIssues, secretNameAllowed } from "@mindstone-agent/core";
 import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, storedSecretNameState, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress } from "@mindstone-agent/core";
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
+import { AGENT_REMOVED_CODE, mayAddressAgent, removedAgentDelegateText, removedAgentNamed, removedAgentRefusal, type RemovedAgentEntry } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
 import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
@@ -489,6 +490,8 @@ import {
   parseEnterpriseRegistration,
   parseMcpServerUrl,
   removeIsolatedProvider,
+  MODELS_JSON_BUSY,
+  MODELS_JSON_LINK,
   literalConfigValue,
   MCP_CALL_TIMEOUT_MS,
   MCP_MAX_CALLS_PER_SESSION,
@@ -1043,6 +1046,15 @@ async function runDelegateChild(input: {
   signal: AbortSignal;
 }): Promise<DelegateChildOutcome> {
   const { parent } = input;
+  // A removed agent (#675): checked against the config as it is now, since the asking turn's config was read before
+  // the agent may have been removed (that turn's own copy is used only when the config can't be read). Nothing is
+  // written to the child's session or the parent's.
+  const currentConfig = loadGatewayConfig();
+  const childRemoved = removedAgentFor(currentConfig.error ? parent.config : currentConfig.config, input.agentId);
+  if (childRemoved) {
+    logAgentRemoved("delegate", input.agentId);
+    return { ok: false, code: AGENT_REMOVED_CODE, reason: removedAgentDelegateText(childRemoved) };
+  }
   const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
   const childPersonaId = agentPersonaId(parent.config, input.agentId);
   // The task is written by the parent model: labelled like any message (the parent's floor is PR 7's).
@@ -2110,19 +2122,41 @@ function looksLikeUserAgentModel(model: string): boolean {
   return /^(mindstone\/+)?ua-/.test(folded);
 }
 
+// mayAddressAgent (#137) is core's (config/removed-agents.ts): the Agents page records with it whether Users could use
+// an agent when it is removed (#675). An App Engine run is not asked: its agent is the one in its URL, chosen by the
+// app that holds the service token.
+
 /**
- * Whether a turn of this audience may address this agent by name (#137). The
- * owner may address any. A Console user who is not an admin may address every
- * agent until an admin sets `routing.nonOwnerAgents`; then only the agents it
- * lists, and the agent with the id `default`. A value that is not a list of
- * names limits them to `default`. An App Engine run is not asked here: its
- * agent is the one in its URL, chosen by the app that holds the service token.
+ * Removed agents (#675): a turn that names an agent the Admin removed gets one answer on every entry point, code
+ * `agent_removed` and the text "<Name> was removed. Start a new chat with another agent.", with nothing stored and no
+ * model asked. A configured id is never refused (an id made again, or re-added by hand). A record that can't be read
+ * is read as no record (the turn goes on as for an unknown id), with one warning line per distinct reason.
  */
-function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, audience: RouteAudience): boolean {
-  if (audience === "owner" || agentId === "default") return true;
-  const allowed: unknown = config?.routing?.nonOwnerAgents;
-  if (allowed === undefined) return true;
-  return Array.isArray(allowed) && allowed.every((id) => typeof id === "string") && allowed.includes(agentId);
+const AGENT_REMOVED_STATUS = 410;
+const AGENT_REMOVED_HEADERS = { "x-should-retry": "false" };
+const removedRecordWarned = new Set<string>();
+function removedAgentFor(config: MindStoneConfig | undefined, namedId: string | undefined): RemovedAgentEntry | undefined {
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const found = removedAgentNamed(config, namedId, dataDir);
+  if (found.state === "unreadable") {
+    if (!removedRecordWarned.has(found.error)) {
+      removedRecordWarned.add(found.error);
+      console.warn(`[mindstone] the record of removed agents (admin/removed-agents.json) can't be read: ${found.error}; removed agents answer as unknown ones until it is fixed`);
+    }
+    return undefined;
+  }
+  return found.state === "removed" ? found.entry : undefined;
+}
+
+/**
+ * The one log line for a refused turn (#675, in the #593 form): the surface (and the connector) and the removed id,
+ * never the user, sender, session or message.
+ */
+const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector", "delegate"]);
+function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required"): void {
+  const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
+  const connector = listed === "connector" && connectorId && getConnector(connectorId as Parameters<typeof getConnector>[0]) ? ` ${connectorId}` : "";
+  console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn${hold ? ` (${hold})` : ""} named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
 }
 
 /**
@@ -2737,6 +2771,8 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       agentId: string;
       senderId: string;
       sessionKey: string;
+      /** The request names an agent the Admin removed (#675): the entry point refuses it before anything is stored or asked. */
+      removed?: { id: string; code: string; text: string };
     } {
   const forwarded = forwardedUser(req);
   const roleHeaderSent = roleHeaderSentOf(req);
@@ -2767,6 +2803,16 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
   // A session key kept for Users' agents can't be named (#391): only the gateway makes one, for the agent's owner.
   if (reservedSessionKey(config, metadata.sessionKey)) return { error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE };
+  // A removed agent (#675), beside the model-to-agent resolution above: the id the request names (an unsigned owner's
+  // metadata.agentId, else the model's `mindstone/<id>`), never the resolved one, which is already `default`. Not for
+  // the gateway's own title and summary requests. A User is told only about an agent Users could use when it was
+  // removed; for any other, the request goes on as for an id the User can't use.
+  let removed: { id: string; code: string; text: string } | undefined;
+  if (!isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model)) {
+    const namedAgentId = typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model)?.[1];
+    const removedEntry = removedAgentFor(config, namedAgentId);
+    if (removedEntry && (audience === "owner" || removedEntry.usersCouldAsk === true)) removed = { id: removedEntry.id, ...removedAgentRefusal(removedEntry) };
+  }
   const caller = turnCallerOf(forwarded, roleHeaderSent);
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
@@ -2810,7 +2856,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   });
   // The install caller's and an owner's session (a User's own turn builds its key here, never names it).
   if (audience === "owner" && refusesUserSession(config, metadata.sessionKey, sessionKey)) return { error: USER_SESSION_REFUSED.error, status: 403, code: USER_SESSION_REFUSED.code };
-  return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+  return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey, ...(removed ? { removed } : {}) };
 }
 
 /**
@@ -4912,6 +4958,13 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
     const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
     if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.send
+    // A removed agent (#675): refused before anything is stored, the same body over HTTP and the WebSocket.
+    const rpcRemoved = removedAgentFor(loadedConfig.config, agentId);
+    if (rpcRemoved) {
+      logAgentRemoved("gateway-rpc", agentId);
+      const refusal = removedAgentRefusal(rpcRemoved);
+      return { status: AGENT_REMOVED_STATUS, headers: AGENT_REMOVED_HEADERS, body: rpcError(id, refusal.code, refusal.text) };
+    }
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -7711,7 +7764,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
           return;
         }
-        refuse(409, { error: "the isolated models.json can't be written; fix or remove it on the gateway host" }, { reason: "models_json_unwritable", provider: info.providerId });
+        const refusal = modelsJsonRefusal(result?.error ?? "", { error: "the isolated models.json can't be written; fix or remove it on the gateway host", reason: "models_json_unwritable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: info.providerId });
         return;
       }
       invalidateEnterpriseOrigins();
@@ -7790,7 +7844,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(async () => {
       const removed = removeIsolatedProvider(agentDir, providerId);
       if (removed.error) {
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: providerId });
+        const refusal = modelsJsonRefusal(removed.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: providerId });
         return;
       }
       if (providerId === "enterprise-vertex") rmSync(vertexServiceAccountPath(agentDir), { force: true });
@@ -7946,7 +8001,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }, { removeModelIds: notChatModels });
       if (result.error) {
         unbindRegistration(paths.dataDir, boundHere, parsed.baseUrl);
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: presetId });
+        const refusal = modelsJsonRefusal(result.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: presetId });
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
@@ -8936,6 +8992,16 @@ function approvedRename(action: ProposedAction, config: MindStoneConfig | undefi
     if (!refusal) throw error;
     throw new ApprovalActionError(refusal.error, refusal.code as ApprovalActionError["code"], refusal.status);
   }
+}
+
+/**
+ * An admin route's 409 when a core models.json writer refuses (#500 plan 3.5): another process held the models.json
+ * lock past the wait ("models.json is busy; try again"), models.json is a link, or else `otherwise`.
+ */
+function modelsJsonRefusal(error: string, otherwise: { error: string; reason: string }): { error: string; reason: string } {
+  if (error === MODELS_JSON_BUSY) return { error: MODELS_JSON_BUSY, reason: "models_json_busy" };
+  if (error === MODELS_JSON_LINK) return { error: "the isolated models.json is a link; replace it with a file on the gateway host", reason: "models_json_link" };
+  return otherwise;
 }
 
 function realConfigPath(configPath: string): string {
@@ -10905,6 +10971,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
     }
+    // A removed agent (#675): refused before anything is stored, scoped runs and unscoped alike. App Engine ids share
+    // the configured agents' names, so a run naming a removed agent's id is refused until an agent with it is made again.
+    const appRemoved = removedAgentFor(loadedConfig.config, agentId);
+    if (appRemoved) {
+      logAgentRemoved("gateway-app-engine", agentId);
+      const refusal = removedAgentRefusal(appRemoved);
+      sendJson(res, AGENT_REMOVED_STATUS, { ok: false, code: refusal.code, error: refusal.text }, AGENT_REMOVED_HEADERS);
+      return;
+    }
     const appUserLabel = labelEntry(appClassification.policy, { text });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -10998,6 +11073,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const restLabel = labelEntry(restClassification.policy, { text, ...(restPick ? { floor: restPick, by: "user" as const } : {}) });
+    // A removed agent (#675): refused before anything is stored.
+    const restRemoved = removedAgentFor(loadedConfig.config, agentId);
+    if (restRemoved) {
+      logAgentRemoved("gateway-rest", agentId);
+      const refusal = removedAgentRefusal(restRemoved);
+      sendJson(res, AGENT_REMOVED_STATUS, { ok: false, code: refusal.code, error: refusal.text }, AGENT_REMOVED_HEADERS);
+      return;
+    }
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -11184,6 +11267,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
       return;
     }
+    // A removed agent (#675): a 410 `agent_removed` for every caller (this route's rule, as for #561 and #638), with
+    // nothing stored and no model asked.
+    if (caller.removed) {
+      logAgentRemoved("openai-responses", caller.removed.id);
+      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      return;
+    }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
@@ -11356,6 +11446,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if ("error" in caller) {
       if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
       else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      return;
+    }
+    // A removed agent (#675): nothing stored and no model asked. The Console's request (it forwards a role) gets the
+    // text as the assistant's reply, streamed when asked, since the Console shows any non-2xx answer as a provider
+    // failure; any other caller gets a 410 `agent_removed`.
+    if (caller.removed) {
+      logAgentRemoved("openai-chat-completions", caller.removed.id);
+      if (roleHeaderSentOf(req)) {
+        const noticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
+        const noticeModel = typeof input.model === "string" ? input.model : "mindstone/default";
+        if (input.stream === true) {
+          sendOpenAiStream(res, { id: noticeId, model: noticeModel, content: caller.removed.text });
+          return;
+        }
+        sendJson(res, 200, {
+          id: noticeId,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: noticeModel,
+          choices: [{ index: 0, message: { role: "assistant", content: caller.removed.text }, finish_reason: "stop" }],
+          mindstone: { persisted: false, code: caller.removed.code },
+        });
+        return;
+      }
+      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -12317,6 +12432,42 @@ async function handleConnectorInbound(params: {
     console.warn(`[mindstone] connector ${connectorId}: a message was not stored or answered: routing.defaultAgentId names an agent a connector can't use`);
     return;
   }
+  // A removed agent (#675), read against the config as it is now: nothing is stored. A message that triggers a reply
+  // gets the notice, posted as any reply is, to every sender the access policy admits (the connector's agent is the
+  // Admin's choice for the channel); the runtime status says what to fix.
+  const connectorRemoved = removedAgentFor(loadGatewayConfig().config, agentId);
+  if (connectorRemoved) {
+    writeConnectorRuntimeStatus({
+      connectorId,
+      state: "running",
+      lastError: `routing.defaultAgentId names an agent that was removed (${shownInMessage(agentId, 64)}); make another agent the default`,
+      inboundCount: running.inboundCount,
+      deniedCount: running.deniedCount,
+      updatedAt: new Date().toISOString(),
+    });
+    if (!trigger.respond) return;
+    // Nothing is stored for a refused turn: a connector whose replies wait for approval sends no notice and holds no
+    // draft, since a draft would be written to the approval queue and the removed agent's session.
+    const heldForApproval = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    logAgentRemoved("connector", agentId, connectorId, heldForApproval ? "reply not sent: approval_required" : undefined);
+    if (heldForApproval) return;
+    await deliverConnectorReply({
+      connectorId,
+      ctx,
+      message,
+      running,
+      channelConfig,
+      sessionKey: connectorSessionKey({ config: ctx.config, connectorId, agentId, message }),
+      agentId,
+      source: connectorTranscriptSource({ connectorId, message }),
+      store,
+      // The gateway's own notice, never a tool turn's post (a connector may trust those as context later).
+      ownerTurn: false,
+      toolsAllowed: false,
+      replyText: removedAgentRefusal(connectorRemoved).text,
+    });
+    return;
+  }
   // The config as it is now (as the route will read it), not as it was when the connector started.
   const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
   const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
@@ -12526,6 +12677,28 @@ async function handleConnectorInbound(params: {
     }
   }
 
+  await deliverConnectorReply({ connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText });
+}
+
+/**
+ * A connector reply on its way out: held for approval when the send policy says so, otherwise queued and sent. A
+ * turn's reply comes here, and so does the notice for a removed agent (#675).
+ */
+async function deliverConnectorReply(params: {
+  connectorId: string;
+  ctx: ConnectorContext;
+  message: ConnectorInboundMessage;
+  running: RunningConnector;
+  channelConfig: Record<string, unknown> | undefined;
+  sessionKey: string;
+  agentId: string;
+  source: TranscriptEntry["source"];
+  store: { paths: AgentPaths };
+  ownerTurn: boolean;
+  toolsAllowed: boolean;
+  replyText: string;
+}): Promise<void> {
+  const { connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText } = params;
   const outbound = {
     text: replyText,
     chatId: message.chatId,
