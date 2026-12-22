@@ -21,6 +21,10 @@
 #       place, then the move run on it in process:
 #   V8  unchanged: the binding moves to the location's host (the control the other three differ from)
 #   V9  the binding was made by a registration, not the upgrade step: it stays
+#   V12 another owner's stored secret with the same value, bound to the global host by the upgrade step: it stays
+#       (the provider's own copy still moves)
+#   V13 models.json gives the provider a second model at another Vertex host, so it sends to two addresses: nothing
+#       moves (V12 and V13 run before V10)
 #   V10 models.json holds the placeholder, not the marker, so the old order didn't give the global host: it stays
 #   V11 auth.json's location is hand-edited to one that puts the address off Google, on a host that starts like a
 #       Vertex one (us-central1-aiplatform.googleapis.com.evil.example): it stays
@@ -351,7 +355,7 @@ const GLOBAL = core.normalizeSecretAddress("https://aiplatform.googleapis.com");
 // V8 to V11: a copy of the install's stored secrets, records, models.json, auth.json and key file, set to 0.3.14-beta's
 // upgrade state (the binding at Google's global host, boundBy "upgrade"), changed by `change`, then the move run on it.
 let copies = 0;
-function moveOnCopy(change) {
+function moveOnCopy(change, others = []) {
   copies += 1;
   const root = path.join(TEMP_RUNTIME, `guard-copy-${copies}`);
   const dataDir = path.join(root, "data");
@@ -371,8 +375,11 @@ function moveOnCopy(change) {
   fs.writeFileSync(recordsFile, `${JSON.stringify(files.records, null, 2)}\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(agentDir, "models.json"), `${JSON.stringify(files.models, null, 2)}\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(agentDir, "auth.json"), `${JSON.stringify(files.auth, null, 2)}\n`, { mode: 0o600 });
+  // Another stored secret with the service account key's value, under another name: a copy of the file.
+  for (const other of others) fs.copyFileSync(path.join(dataDir, "secrets", SA), path.join(dataDir, "secrets", other));
   const moved = core.rebindVertexUpgradeBindings({ dataDir, agentDirs: [agentDir] });
-  return { moved, record: JSON.parse(fs.readFileSync(recordsFile, "utf8")).owners[SA], atUse: core.providerSendAddresses(agentDir, "enterprise-vertex") };
+  const owners = JSON.parse(fs.readFileSync(recordsFile, "utf8")).owners;
+  return { moved, record: owners[SA], owners, atUse: core.providerSendAddresses(agentDir, "enterprise-vertex") };
 }
 const stayed = (result) => result.moved.length === 0 && result.record?.address === GLOBAL && result.record?.boundAt === "2026-12-01T00:00:00.000Z";
 
@@ -388,6 +395,24 @@ const stayed = (result) => result.moved.length === 0 && result.record?.address =
   const result = moveOnCopy((files) => { files.records.owners[SA].boundBy = "registration"; });
   if (!stayed(result) || result.record?.boundBy !== "registration") fail("V9 registration", `a binding a registration made at the global host was moved: moved ${JSON.stringify(result.moved)}, record ${JSON.stringify(result.record)}`);
   else ok("V9: a binding a registration made stays where it is");
+}
+
+// V12
+{
+  const OTHER = "enterprise-openai.secret";
+  const result = moveOnCopy((files) => { files.records.owners[OTHER] = { owner: "provider:enterprise-openai", address: GLOBAL, boundAt: "2026-12-01T00:00:00.000Z", boundBy: "upgrade" }; }, [OTHER]);
+  const other = result.owners[OTHER];
+  if (other?.address !== GLOBAL || other?.boundAt !== "2026-12-01T00:00:00.000Z" || result.moved.some((entry) => entry.name === OTHER)) fail("V12 other owner", `another owner's binding was moved: moved ${JSON.stringify(result.moved)}, record ${JSON.stringify(other)}`);
+  else if (result.record?.address !== REGIONAL) fail("V12 setup", `the provider's own copy didn't move, so the row shows nothing: record ${JSON.stringify(result.record)}`);
+  else ok(`V12: another owner's secret with the same value stays at the global host (the provider's own copy moves to ${REGIONAL})`);
+}
+
+// V13
+{
+  const result = moveOnCopy((files) => { files.models.providers["enterprise-vertex"].models.push({ id: "gemini-2.5-flash-eu", baseUrl: "https://europe-west4-aiplatform.googleapis.com" }); });
+  if (result.atUse.length !== 2) fail("V13 setup", `the copy doesn't send to two addresses: ${JSON.stringify(result.atUse)}`);
+  else if (!stayed(result)) fail("V13 two addresses", `a provider that sends to ${JSON.stringify(result.atUse)} had its binding moved: moved ${JSON.stringify(result.moved)}, record ${JSON.stringify(result.record)}`);
+  else ok(`V13: a provider that sends to two addresses (${result.atUse.join(", ")}) has nothing moved`);
 }
 
 // V10

@@ -14,6 +14,11 @@
 #   VX6  the move doesn't check the old key order gave the global host                                 V10 old order
 #   VX7  the move takes any address the provider sends to, not only one regional Vertex host           V11 host
 #   VX8  the regional host check loses its end anchor, so a host that only starts like Vertex passes  V11 host
+#   VX9  the move doesn't check the secret is the provider's own, so another owner's binding moves    V12 other owner
+#   VX10 the move checks neither that the provider sends to one address nor the old order's address  V13 two addresses
+#        (the one-address check alone can't be dropped to effect: with the old order's check in place, a
+#        provider whose old order gives only the global host sends to one address in Pi's order, or puts the
+#        global host first, which the regional host check refuses; so it is dropped with that check)
 # MUTANT_ONLY="VX1" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1 skips
 # the unmutated run.
 set -euo pipefail
@@ -68,7 +73,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-vertex-service-account.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="VX1 VX2 VX3 VX4 VX5 VX6 VX7 VX8"
+ALL_IDS="VX1 VX2 VX3 VX4 VX5 VX6 VX7 VX8 VX9 VX10"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -122,6 +127,12 @@ run_mutant VX7 "V11 host"
 
 mutate "${OWNERS}" 'aiplatform\.(?:us|eu)\.rep\.googleapis\.com):443$/;' 'aiplatform\.(?:us|eu)\.rep\.googleapis\.com)/;'
 run_mutant VX8 "V11 host"
+
+mutate "${OWNERS}" 'candidates.some(([candidate]) => candidate === name) && sameSecretOwner(storedSecretOwner(options.dataDir, name, ownersOf(read.records)), user));' 'candidates.some(([candidate]) => candidate === name));'
+run_mutant VX9 "V12 other owner"
+
+mutate "${OWNERS}" 'if (legacy.length !== 1 || legacy[0] !== VERTEX_GLOBAL_ADDRESS || current.length !== 1 || !VERTEX_REGIONAL_ADDRESS.test(current[0]!)) continue;' 'if (!VERTEX_REGIONAL_ADDRESS.test(current[0]!)) continue;'
+run_mutant VX10 "V13 two addresses"
 
 if anchors_only; then anchors_finish vertex-service-account "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }
