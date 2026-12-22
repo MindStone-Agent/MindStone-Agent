@@ -33,6 +33,9 @@ import {
   AGENT_IDENTITY_TEXT_MAX_CHARS,
   hasUserAgentIdPrefix,
   isReservedAgentId,
+  mayAddressAgent,
+  readRemovedAgentsRecord,
+  removedAgentsPath,
   resolveAgentFile,
   validateMindStoneConfig,
   writeAgentIdentityScaffold,
@@ -40,6 +43,7 @@ import {
   writeFileAtomicSync,
   type IdentityTitleProblem,
   type MindStoneConfig,
+  type RemovedAgentEntry,
 } from "@mindstone-agent/core";
 import { changedPaths, isAdvancedChange, MODEL_NOT_ALLOWED_TEXT } from "./admin-api.js";
 import {
@@ -490,22 +494,17 @@ function checkAdvanced(advanced: string[], deps: AdminAgentsWriteDeps): void {
   }
 }
 
-// --- Removed agents (AG-5 reads them) ---
+// --- Removed agents (every turn entry point reads them, #675) ---
 
-type RemovedAgent = { id: string; name: string; removedAt: string };
+type RemovedAgent = RemovedAgentEntry;
 
-/** Where removed configured agents are recorded: `<dataDir>/admin/removed-agents.json`, a list of `{ id, name, removedAt }`. */
-export function removedAgentsPath(dataDir: string): string {
-  return join(dataDir, "admin", "removed-agents.json");
-}
+/** Where removed configured agents are recorded (core's removedAgentsPath, kept here for this module's importers). */
+export { removedAgentsPath };
 
+/** The record's entries; one that can't be read gives none (the next removal writes a new record). */
 function readRemovedAgents(dataDir: string): RemovedAgent[] {
-  try {
-    const value: unknown = JSON.parse(readFileSync(removedAgentsPath(dataDir), "utf-8"));
-    return Array.isArray(value) ? value.filter((entry): entry is RemovedAgent => isObject(entry) && typeof entry.id === "string") : [];
-  } catch {
-    return [];
-  }
+  const record = readRemovedAgentsRecord(dataDir);
+  return record.ok ? record.entries : [];
 }
 
 /** Write the removed agents' record; a failure is told, never thrown (the write it follows has happened). */
@@ -922,6 +921,9 @@ async function remove(req: IncomingMessage, url: URL, context: AdminAgentsContex
   if (twin !== undefined) refuse(409, "case_twin", caseTwinText(id, twin));
 
   const next = clone(current);
+  // Whether Users could use the agent just before the lists are cleared (#675): a User who reopens its chat is told it
+  // was removed only then; for anyone else it stays an agent they never had.
+  const usersCouldAsk = mayAddressAgent(current, id, "non_owner");
   removeAgentEverywhere(next, id);
   validate(next, current);
   const list = (path: string) => path === "routing.nonOwnerAgents" || path === "routing.delegation.agents" || /^agents\.[^.]+\.delegation\.mayAsk$/.test(path);
@@ -935,7 +937,7 @@ async function remove(req: IncomingMessage, url: URL, context: AdminAgentsContex
     moved = { identity: "left", note: `agents/${id}/ was left in place: it couldn't be moved.` };
   }
   const removedAt = new Date().toISOString();
-  const recordNote = writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt }]);
+  const recordNote = writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt, usersCouldAsk }]);
   const note = [moved.note, recordNote].filter(Boolean).join(" ");
   return {
     status: 200,
