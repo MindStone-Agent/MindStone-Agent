@@ -6,15 +6,21 @@
 #   RL1  the release does nothing (both routes)                                                  E1 released
 #   RL2  the enterprise route counts itself complete once auth.json is written, so a models.json
 #        that can't be written is never released (a late path skipped)                          E9 released
-#   RL3  the enterprise route keeps the stamp from before its second bind, so its release
-#        matches nothing                                                                         E7 released
+#   RL3  the enterprise route binds under the lock without refreshing the stamp it holds, so its
+#        release matches nothing                                                                 E7 released
 #   RL4  a binding that was there before the registration is counted as its own, and released   E12 kept
 #   RL5  the enterprise route never counts itself complete, so a success is released             E11 kept
-#   RL6  the local provider route keeps the stamp from before its second bind                    P1 released
+#   RL6  the local provider route binds under the lock without refreshing the stamp it holds      P1 released
 #   RL7  the local provider route never counts itself complete                                   P3 kept
-# Not a row: that the release runs in the same hold of the lock as the refusal, before any other admin write. Moving
-# it to the outer finally alone (a second hold, taken just after) passes the smoke: no request from outside can be let
-# in between, so it can't be told apart from outside.
+#   RL8  the bind under the lock takes the new stamp even when another registration relied on
+#        the binding since, so a late failure releases a binding a completed one uses            E13 kept
+# Not rows:
+# - That the release runs in the same hold of the lock as the refusal, before any other admin write. Moving it to the
+#   outer finally alone (a second hold, taken just after) passes the smoke: no request from outside can be let in
+#   between, so it can't be told apart from outside.
+# - The outer finally's release, which runs only when something throws before the lock section (the listing, the
+#   Ollama checks). Those turn their errors into answers, so nothing a request can do makes them throw; removing it
+#   passes the smoke.
 # MUTANT_ONLY="RL1 RL2" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1
 # skips the unmutated run.
 set -euo pipefail
@@ -68,7 +74,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   SKIP_BUILD=1 ./scripts/smoke-register-release.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 fi
 
-ALL_IDS="RL1 RL2 RL3 RL4 RL5 RL6 RL7"
+ALL_IDS="RL1 RL2 RL3 RL4 RL5 RL6 RL7 RL8"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -111,7 +117,7 @@ mutate "${GATEWAY_INDEX}" '            refuse(409, { error: "the isolated auth.j
           release.complete();'
 run_mutant RL2 "E9 released"
 
-mutate "${GATEWAY_INDEX}" '            heldStampAfterBind(paths.dataDir, boundHere, name);' '            void heldStampAfterBind;'
+mutate "${GATEWAY_INDEX}" '            const bindRefusal = bindHeldForRegistration(paths.dataDir, boundHere, name, { kind: "provider", id: info.providerId }, enterpriseAddress);' '            const bindRefusal = bindForRegistration(paths.dataDir, name, { kind: "provider", id: info.providerId }, enterpriseAddress);'
 run_mutant RL3 "E7 released"
 
 mutate "${GATEWAY_INDEX}" '      if (!before.get(name)?.address && boundAt) bound.push({ name, boundAt });' '      if (boundAt) bound.push({ name, boundAt });'
@@ -121,12 +127,19 @@ mutate "${GATEWAY_INDEX}" '          release.complete();
           invalidateEnterpriseOrigins();' '          invalidateEnterpriseOrigins();'
 run_mutant RL5 "E11 kept"
 
-mutate "${GATEWAY_INDEX}" '          if (parsed.secret) heldStampAfterBind(paths.dataDir, boundHere, parsed.secret);' '          void heldStampAfterBind;'
+mutate "${GATEWAY_INDEX}" '          const bindRefusal = parsed.secret ? bindHeldForRegistration(paths.dataDir, boundHere, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;' '          const bindRefusal = parsed.secret ? bindForRegistration(paths.dataDir, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;'
 run_mutant RL6 "P1 released"
 
 mutate "${GATEWAY_INDEX}" '          release.complete();
           appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId' '          appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId'
 run_mutant RL7 "P3 kept"
+
+mutate "${GATEWAY_INDEX}" '  if (before?.address && before.boundAt !== held.boundAt) {
+    held.boundAt = "";
+    return undefined;
+  }
+' ''
+run_mutant RL8 "E13 kept"
 
 if anchors_only; then anchors_finish register-release "exactly once"; fi
 [[ "${TOTAL}" -gt 0 && "${killed}" == "${TOTAL}" ]] || { echo "ERROR: ${killed} of ${TOTAL} mutants ran" >&2; exit 1; }

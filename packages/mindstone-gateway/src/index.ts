@@ -7676,12 +7676,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           invalidateEnterpriseOrigins();
           // Its stored secrets are bound to this address, before anything is written.
           for (const name of enterpriseSecretNames(parsed)) {
-            const bindRefusal = bindForRegistration(paths.dataDir, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
+            const bindRefusal = bindHeldForRegistration(paths.dataDir, boundHere, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
             if (bindRefusal) {
               refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name, host: parsed.host, listed: !parsed.models });
               return;
             }
-            heldStampAfterBind(paths.dataDir, boundHere, name);
           }
           // auth.json first: without its entry the provider isn't written, so it
           // never runs on the gateway host's own cloud credentials.
@@ -7955,12 +7954,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           }
           const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
           // The stored secret is bound to this address (the stored secret ownership rule), before anything is written.
-          const bindRefusal = parsed.secret ? bindForRegistration(paths.dataDir, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
+          const bindRefusal = parsed.secret ? bindHeldForRegistration(paths.dataDir, boundHere, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
           if (bindRefusal) {
             refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: !parsed.models });
             return;
           }
-          if (parsed.secret) heldStampAfterBind(paths.dataDir, boundHere, parsed.secret);
           const result = upsertIsolatedProvider(agentDir, preset.providerId, {
             name: preset.name,
             baseUrl: parsed.baseUrl,
@@ -9202,15 +9200,23 @@ function registrationRelease(dataDir: string, bound: ReadonlyArray<{ name: strin
 }
 
 /**
- * A registration binds its secrets again under the lock, and bindSecretAddress stamps each binding afresh: a binding
- * this registration made now carries the new stamp, which its release must use. The caller holds the admin write lock
- * and has just bound `name`.
+ * A registration's bind under the lock (bindForRegistration), for a secret it may hold (#704). bindSecretAddress stamps
+ * every binding afresh, so a binding this registration made and still holds is released by the new stamp. One that
+ * another registration has relied on since (its stamp isn't this registration's any more) is no longer this
+ * registration's to release: its held stamp is cleared, so its release matches nothing. The caller holds the admin
+ * write lock.
  */
-function heldStampAfterBind(dataDir: string, bound: Array<{ name: string; boundAt: string }>, name: string): void {
+function bindHeldForRegistration(dataDir: string, bound: Array<{ name: string; boundAt: string }>, name: string, user: SecretOwner, address: string): string | undefined {
   const held = bound.find((entry) => entry.name === name);
-  if (!held) return;
-  const boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt;
-  if (boundAt) held.boundAt = boundAt;
+  const before = held ? readSecretRecords(dataDir).records.get(name) : undefined;
+  const refusal = bindForRegistration(dataDir, name, user, address);
+  if (refusal || !held) return refusal;
+  if (before?.address && before.boundAt !== held.boundAt) {
+    held.boundAt = "";
+    return undefined;
+  }
+  held.boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt ?? "";
+  return undefined;
 }
 
 /** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */

@@ -7,9 +7,10 @@
 # Each row makes one way a registration ends, checks that it ended that way (the answer's status and text, so the
 # release check below it is never read for a path that didn't run), then checks the secret is no longer bound to the
 # registration's address:
-#   E1 to E12  the enterprise route (POST /admin/providers/enterprise/enterprise-openai), every refusal after the
-#              secrets are bound, a success, and a failure after a completed registration;
-#   P1 to P3   the local preset route (POST /admin/providers/openai-compatible), the same three kinds.
+#   E1 to E13  the enterprise route (POST /admin/providers/enterprise/enterprise-openai), every refusal after the
+#              secrets are bound, a success, a failure after a completed registration, and a late failure after
+#              another registration at the same address completed while it waited (the binding stays);
+#   P1 to P4   the local preset route (POST /admin/providers/openai-compatible), the same kinds.
 # E8 makes the agent folder read-only, which root can still write: it is NOT RUN as root, with that reason.
 #
 # A recording stub on loopback answers the model listing; synthetic values only, no live model or provider calls.
@@ -276,6 +277,21 @@ if (ran("E11", await call("POST", ENT, { secret: S1, baseUrl: `${stub}/e11/v1`, 
 resetAgentDir();
 if (ran("E12", await call("POST", ENT, { secret: S1, baseUrl: `${stub}/fail-e12/v1` }), 422, "couldn't list models")) await kept("E12", S1, "E12: a failed registration leaves the binding a completed one relies on");
 
+// E13: two registrations at the same address. X binds the key and waits on its listing; Y, with its models given,
+// relies on the same binding and completes. X then fails late (models.json is a link): the binding Y relies on stays.
+await fresh("E13", S1);
+{
+  const x = call("POST", ENT, { secret: S1, baseUrl: `${stub}/hold-e13/v1` });
+  await until("the E13 listing", () => stubSaw("hold-e13"));
+  const y = await call("POST", ENT, { secret: S1, baseUrl: `${stub}/e13y/v1`, models: ["m1"] });
+  if (y.status !== 200) fail("E13", `the second registration (Y) answered ${y.status}, not 200: ${y.text.slice(0, 200)}`);
+  fs.writeFileSync(`${agentDir}/models-target.json`, fs.readFileSync(`${agentDir}/models.json`));
+  fs.rmSync(`${agentDir}/models.json`);
+  fs.symlinkSync(`${agentDir}/models-target.json`, `${agentDir}/models.json`);
+  fs.writeFileSync(`${HOLD_DIR}/e13`, "");
+  if (ran("E13", await x, 409, "link")) await kept("E13", S1, "E13: a late failure leaves the binding a registration that completed since relies on");
+}
+
 // P1: the preset route, models.json is a link.
 await fresh("P1", P);
 fs.writeFileSync(`${agentDir}/models-target.json`, JSON.stringify({ providers: {} }));
@@ -290,6 +306,21 @@ if (ran("P2", await call("POST", PRESET, { secret: P, baseUrl: `${stub}/fail-p2/
 // P3: the preset route, a registration that completes keeps its binding.
 await fresh("P3", P);
 if (ran("P3", await call("POST", PRESET, { secret: P, baseUrl: `${stub}/p3/v1`, models: ["m1"] }), 200, '"providerId"')) await kept("P3", P, "P3: a completed preset registration keeps its binding");
+
+// P4: two registrations at the same address. X binds the key and waits on its listing; Y, with its models given,
+// relies on the same binding and completes. X then fails late (models.json is a link): the binding Y relies on stays.
+await fresh("P4", P);
+{
+  const x = call("POST", PRESET, { secret: P, baseUrl: `${stub}/hold-p4/v1` });
+  await until("the P4 listing", () => stubSaw("hold-p4"));
+  const y = await call("POST", PRESET, { secret: P, baseUrl: `${stub}/p4y/v1`, models: ["m1"] });
+  if (y.status !== 200) fail("P4", `the second registration (Y) answered ${y.status}, not 200: ${y.text.slice(0, 200)}`);
+  fs.writeFileSync(`${agentDir}/models-target.json`, fs.readFileSync(`${agentDir}/models.json`));
+  fs.rmSync(`${agentDir}/models.json`);
+  fs.symlinkSync(`${agentDir}/models-target.json`, `${agentDir}/models.json`);
+  fs.writeFileSync(`${HOLD_DIR}/p4`, "");
+  if (ran("P4", await x, 409, "link")) await kept("P4", P, "P4: a late failure leaves the binding a registration that completed since relies on");
+}
 
 resetAgentDir();
 if (failures) process.exit(1);
