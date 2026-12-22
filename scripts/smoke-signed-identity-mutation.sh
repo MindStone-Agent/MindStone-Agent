@@ -41,6 +41,7 @@
 #       key setting leaves enforcement off   M81 no doctor warning for a misnamed block   M82 the Pi adapter reads the
 #       stored default session around the rule   M83 GET /admin/config doesn't list the key ids   M84 the doctor silent on
 #       a private key elsewhere in the key block   M85 the misnamed-block warning misses a name that starts with "console"
+#   M87 the doctor's identity check dropped (#713)  M88 the doctor exits 0 on a failed check (#713)
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -57,7 +58,8 @@ ADMIN_API="packages/mindstone-gateway/src/admin-api.ts"
 CORE_IDENTITY="packages/mindstone-core/src/security/console-identity.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 VALIDATION="packages/mindstone-core/src/wizard/config.ts"
-FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
+CLI="packages/mindstone-cli/src/index.ts"
+FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "${CLI}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -393,11 +395,18 @@ run_mutant UM15 "U1 decideAdminAccess reads the recorded role" module
 mutate "${MODULE}" '  const user = forwardedUserOf(req);
   return { userId: user.userId, conversationId: user.conversationId };' '  return { userId: req.headers["x-mindstone-user-id"] as string | undefined, conversationId: req.headers["x-mindstone-conversation-id"] as string | undefined };'
 run_mutant UM16 "U1 usageAttributionOf reads the record" module
+
+# --- #713: the doctor's identity check, and the doctor's exit on a failed check (each checked on its captured output)
+mutate "${DOCTOR}" '    check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)' '    if (false) check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)'
+run_mutant M87 "18 string key setting: the doctor fails && 18 misspelled key setting: the doctor fails && 18 null key setting: the doctor fails"
+mutate "${CLI}" '    if (!report.ok) process.exitCode = 1;
+' ''
+run_mutant M88 "18 string key setting: the doctor exits non-zero && 18 misspelled key setting: the doctor exits non-zero && 18 null key setting: the doctor exits non-zero && 12b the doctor exits non-zero on the stored default"
 if anchors_only; then anchors_finish signed-identity "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=87
+EXPECTED_MUTANTS=89
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi
