@@ -16,9 +16,10 @@
 #   VX8  the regional host check loses its end anchor, so a host that only starts like Vertex passes  V11 host
 #   VX9  the move doesn't check the secret is the provider's own, so another owner's binding moves    V12 other owner
 #   VX10 the move checks neither that the provider sends to one address nor the old order's address  V13 two addresses
-#        (the one-address check alone can't be dropped to effect: with the old order's check in place, a
+#        (dropping the one-address check alone is an equivalent mutant while the old order's check stands: a
 #        provider whose old order gives only the global host sends to one address in Pi's order, or puts the
-#        global host first, which the regional host check refuses; so it is dropped with that check)
+#        global host first, which the regional host check refuses. The check is kept as defense in depth, and
+#        VX10 covers the pair)
 # MUTANT_ONLY="VX1" runs just those (exact ids; an id that matches no mutant is an error), and SKIP_UNMUTATED=1 skips
 # the unmutated run.
 set -euo pipefail
