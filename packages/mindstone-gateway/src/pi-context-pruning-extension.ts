@@ -80,6 +80,8 @@ export type MindStonePiBranchEntry = {
   /** A message entry's message. */
   message?: MindStonePiContextMessage;
   summary?: unknown;
+  /** A compaction entry's first kept entry: what the model is sent starts there. */
+  firstKeptEntryId?: string;
   fromHook?: unknown;
   usage?: { output?: unknown };
   details?: { readFiles?: unknown; modifiedFiles?: unknown; mindstone?: unknown };
@@ -570,8 +572,11 @@ export type MindStoneCompactionRecord = {
   path: "model" | "fallback";
   /** A shorter history was asked for, because the earlier summary's history was over half its budget. */
   condensed: boolean;
-  /** Why the fallback was used: the summary failed, or a part of it was over its budget. */
-  cause?: "summary_failed" | "over_budget";
+  /**
+   * Why the fallback was used: the summary failed, a part of it was over its budget, or (written by the gateway after a
+   * turn that ended with its window-full note) the model's window was full.
+   */
+  cause?: "summary_failed" | "over_budget" | "window_full";
   /** Pi wrote a history (it does only when a split turn has something earlier to summarize). */
   historyCall?: boolean;
   /** The condense ask ran and the history didn't shrink: within its budget, the summary is kept. */
@@ -595,6 +600,18 @@ export type MindStoneCompactionRecord = {
   requestTooLarge?: { tokens: number; window: number };
   /** Between turns, what Pi's cut kept was over the window by itself (an earlier turn too big to send): it was left out. */
   oversizedTurnLeftOut?: { tokens: number; window: number; messages: number };
+  /**
+   * Between turns, the cut moved back to keep a tool call with its results (a turn stopped between them), and what it
+   * keeps is over the model's window by itself. A turn that then can't be answered ends with the window-full note, and
+   * the gateway's compaction after that note leaves them out.
+   */
+  keptOverWindow?: boolean;
+  /**
+   * The gateway's compaction after a window-full note (cause "window_full"): the turns it set aside, the prompt tokens
+   * it was sized from (the provider's count when `measured`, else characters / 4 with the request's overhead), the
+   * window and the room it kept, in the same tokens.
+   */
+  windowFull?: { turns: number; promptTokens: number; measured: boolean; window: number; room: number };
 };
 
 /** Pi's CompactionResult (vendor/pi/packages/coding-agent/src/core/compaction/compaction.ts), as far as it is read here. */
@@ -701,20 +718,26 @@ export const SUMMARY_RATIO_RANGE = { min: 1, max: 2.5 } as const;
 
 type SummaryRatio = { raw: number; used: number };
 
-function providerRatio(usage: { output?: unknown; reasoning?: unknown } | undefined, summary: unknown): SummaryRatio | undefined {
+/**
+ * A summary's ratio: what it wrote over its characters / 4. With no history call (a split turn with nothing earlier to
+ * summarize), Pi's usage counts only the turn prefix it wrote, and the history is the previous summary's text, so only
+ * the turn prefix's characters are measured.
+ */
+function providerRatio(usage: { output?: unknown; reasoning?: unknown } | undefined, summary: unknown, prefixOnly = false): SummaryRatio | undefined {
   const counted = summaryWrittenTokens(usage) ?? 0;
   const parts = summaryParts(typeof summary === "string" ? summary : "");
-  const chars = parts.history.length + parts.turnPrefix.length;
+  const chars = prefixOnly ? parts.turnPrefix.length : parts.history.length + parts.turnPrefix.length;
   if (!(counted > 0) || !(chars > 0)) return undefined;
   const raw = counted / (chars / 4);
   return { raw, used: Math.min(SUMMARY_RATIO_RANGE.max, Math.max(SUMMARY_RATIO_RANGE.min, raw)) };
 }
 
 /** The session's ratio: from the newest compaction that recorded the provider's count of its summary. */
-function sessionSummaryRatio(branch: MindStonePiBranchEntry[] | undefined): SummaryRatio | undefined {
+export function sessionSummaryRatio(branch: MindStonePiBranchEntry[] | undefined): SummaryRatio | undefined {
   for (const entry of [...(branch ?? [])].reverse()) {
     if (entry.type !== "compaction") continue;
-    const ratio = providerRatio(entry.usage as { output?: unknown; reasoning?: unknown } | undefined, entry.summary);
+    const prefixOnly = (entry.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined)?.historyCall === false;
+    const ratio = providerRatio(entry.usage as { output?: unknown; reasoning?: unknown } | undefined, entry.summary, prefixOnly);
     if (ratio !== undefined) return ratio;
   }
   return undefined;
@@ -936,7 +959,136 @@ function requestOverWindow(
 const FALLBACK_CAUSE_TEXT: Record<NonNullable<MindStoneCompactionRecord["cause"]>, string> = {
   summary_failed: "the summary could not be written",
   over_budget: "the summary was longer than its room",
+  window_full: "the model's window was full",
 };
+
+/**
+ * Whether what a between-turns cut keeps from `keepFrom` starts on a tool call the cut moved back to (a turn stopped
+ * between a call and its results, N4) and is over the model's window by itself: characters / 4 at the ratio, with the
+ * request's overhead and Pi's 4,096.
+ */
+function keptOverWindow(branch: MindStonePiBranchEntry[], keepFrom: number, window: number, ratio: number, overhead: RequestOverhead): boolean {
+  if (!(window > 0) || keepFrom < 0) return false;
+  if (!isMessageEntry(branch[keepFrom], "assistant") || !isMessageEntry(branch[keepFrom + 1], "toolResult")) return false;
+  const tokens = Math.ceil((visibleTokens(branch, keepFrom) + overhead.system + overhead.tools + overhead.summary) * ratio);
+  return tokens + PI_CONTEXT_SAFETY_TOKENS > window;
+}
+
+/** The request's overhead in characters / 4: the system prompt and the tool schemas, as the model is sent them. */
+export function requestOverheadTokens(systemPrompt: string | undefined, tools: Array<{ name: string; description?: string; parameters?: unknown }>): { system: number; tools: number } {
+  const system = Math.ceil((systemPrompt ?? "").length / 4);
+  if (tools.length === 0) return { system, tools: 0 };
+  return { system, tools: Math.ceil(JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters ?? {} }))).length / 4) };
+}
+
+/** The files a left-out message read or changed, as Pi lists them (its read, write and edit tools' paths). */
+function addFileOperations(message: MindStonePiContextMessage, read: Set<string>, modified: Set<string>): void {
+  if (message.role !== "assistant" || !Array.isArray(message.content)) return;
+  for (const part of message.content as Array<{ type?: unknown; name?: unknown; arguments?: { path?: unknown } }>) {
+    if (part?.type !== "toolCall" || typeof part.arguments?.path !== "string") continue;
+    if (part.name === "read") read.add(part.arguments.path);
+    else if (part.name === "write" || part.name === "edit") modified.add(part.arguments.path);
+  }
+}
+
+/** Why the gateway wrote no compaction after a window-full note. */
+export type MindStoneWindowFullSkip =
+  /** The newest compaction is already the gateway's after a note, and no turn came after it (one per note). */
+  | "already_compacted"
+  /** The agent's instructions and tool schemas alone are over the model's window: no cut can make room. */
+  | "overhead_over_window"
+  /** Every turn already fits the room: there is nothing to set aside. */
+  | "nothing_to_leave_out";
+
+/**
+ * The gateway's compaction after a turn that ended with its window-full note (#642): the turn's last call stopped at
+ * the model's window with nothing written, and Pi may find no cut of its own (it cuts by characters / 4, which can be
+ * far below the provider's count), so every later turn would stop there too. Written with no model call, as the
+ * fallback is: the previous summary unchanged plus one line of counts, and the earlier compaction's file lists carried.
+ *
+ * Sized from the provider's count of the turn's last request (`promptTokens`, input plus cache reads) over that
+ * request's characters / 4 with its overhead, never below 1; with no count it is characters / 4 with the overhead. It
+ * cuts at whole turns (wholeTurnsCut, so a tool call keeps its results) and keeps the newest turns that fit in half of
+ * what the window leaves beside the system prompt, the tool schemas and the summary.
+ *
+ * It returns the entry to append (Pi's appendCompaction, which only appends), or why there is none. One per note: a
+ * second note with no user turn since the gateway's last one writes nothing.
+ */
+export function windowFullCompaction(input: {
+  branch: MindStonePiBranchEntry[];
+  window: number;
+  promptTokens?: number;
+  overhead: { system: number; tools: number };
+}): { compaction: { summary: string; firstKeptEntryId: string; tokensBefore: number; details: { readFiles: string[]; modifiedFiles: string[]; mindstone: MindStoneCompactionRecord } } } | { skipped: MindStoneWindowFullSkip; overheadTokens: number; promptTokens: number } {
+  const { branch, window, overhead } = input;
+  let latest = -1;
+  for (let index = branch.length - 1; index >= 0; index -= 1) if (branch[index]?.type === "compaction") { latest = index; break; }
+  const previousEntry = latest >= 0 ? branch[latest] : undefined;
+  const previousRecord = previousEntry?.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
+  const userSince = branch.slice(latest + 1).some((entry) => isMessageEntry(entry, "user"));
+  const previousSummary = typeof previousEntry?.summary === "string" ? previousEntry.summary : undefined;
+  const summaryChars = (previousSummary?.length ?? 0) + 200;
+  const keptStart = previousEntry ? Math.max(0, branch.findIndex((entry) => entry.id === previousEntry.firstKeptEntryId)) : 0;
+  const estimate = overhead.system + overhead.tools + Math.ceil(summaryChars / 4) + visibleTokens(branch, keptStart);
+  const measured = typeof input.promptTokens === "number" && Number.isFinite(input.promptTokens) && input.promptTokens > 0;
+  const ratio = measured ? Math.max(1, (input.promptTokens as number) / Math.max(1, estimate)) : 1;
+  const overheadTokens = Math.ceil((overhead.system + overhead.tools) * ratio);
+  const promptTokens = measured ? (input.promptTokens as number) : estimate;
+  if (previousRecord?.cause === "window_full" && !userSince) return { skipped: "already_compacted", overheadTokens, promptTokens };
+  if (!(window > 0) || overheadTokens >= window) return { skipped: "overhead_over_window", overheadTokens, promptTokens };
+  const room = Math.max(0, Math.floor((window / ratio - overhead.system - overhead.tools - Math.ceil(summaryChars / 4)) / 2));
+  const keepFrom = wholeTurnsCut(branch, keptStart, room);
+  const leftOutEntries = branch.slice(keptStart, keepFrom).filter((entry) => entry.type === "message" && entry.message && entry.message.role !== "system");
+  const omittedByEdit = new Set(branch.filter((entry) => entry.type === "context_edit" && entry.replacement === null && entry.targetId).map((entry) => entry.targetId as string));
+  const leftOutMessages = leftOutEntries.filter((entry) => !(entry.id && omittedByEdit.has(entry.id))).map((entry) => entry.message as MindStonePiContextMessage);
+  if (leftOutMessages.length === 0 || !branch[keepFrom]?.id) return { skipped: "nothing_to_leave_out", overheadTokens, promptTokens };
+  const leftOut = { messages: 0, user: 0, assistant: 0, toolResults: 0, other: 0, currentTurn: 0 };
+  countMessages(leftOutMessages, leftOut);
+  const read = new Set<string>();
+  const modified = new Set<string>();
+  for (const file of Array.isArray(previousEntry?.details?.readFiles) ? previousEntry.details.readFiles : []) if (typeof file === "string") read.add(file);
+  for (const file of Array.isArray(previousEntry?.details?.modifiedFiles) ? previousEntry.details.modifiedFiles : []) if (typeof file === "string") modified.add(file);
+  for (const message of leftOutMessages) addFileOperations(message, read, modified);
+  const { readFiles, modifiedFiles } = computeFileLists({ read, edited: modified, written: new Set() });
+  const note = fallbackNote("window_full", leftOut);
+  return {
+    compaction: {
+      summary: previousSummary ? `${previousSummary}\n\n${note}` : note,
+      firstKeptEntryId: String(branch[keepFrom]!.id),
+      tokensBefore: promptTokens,
+      details: {
+        readFiles,
+        modifiedFiles,
+        mindstone: {
+          path: "fallback",
+          cause: "window_full",
+          condensed: false,
+          betweenTurns: true,
+          previousHistoryTokens: 0,
+          historyBudget: 0,
+          turnPrefixBudget: 0,
+          leftOut,
+          windowFull: { turns: leftOut.user, promptTokens, measured, window, room: Math.floor(room * ratio) },
+        },
+      },
+    },
+  };
+}
+
+/**
+ * The turns the gateway's window-full compaction set aside, when it is the newest compaction and no user turn has come
+ * since: the turn after it says so once. Undefined otherwise.
+ */
+export function windowFullSetAside(branch: MindStonePiBranchEntry[]): { turns: number; messages: number } | undefined {
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (isMessageEntry(entry, "user")) return undefined;
+    if (entry?.type !== "compaction") continue;
+    const record = entry.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
+    return record?.cause === "window_full" && typeof record.windowFull?.turns === "number" ? { turns: record.windowFull.turns, messages: record.leftOut?.messages ?? 0 } : undefined;
+  }
+  return undefined;
+}
 
 /** The fallback's line: what was left out, in counts and kinds, never their content. */
 export function fallbackNote(cause: NonNullable<MindStoneCompactionRecord["cause"]>, leftOut: NonNullable<MindStoneCompactionRecord["leftOut"]>): string {
@@ -986,6 +1138,7 @@ function fallbackCompaction(input: {
   const { readFiles, modifiedFiles } = computeFileLists(preparation.fileOps);
   const note = fallbackNote(cause, leftOut);
   const summary = previous ? `${previous}\n\n${note}` : note;
+  const overWindow = !live && cut ? keptOverWindow(input.branch, input.branch.findIndex((entry) => entry.id === cut.firstKeptEntryId), input.window, input.ratio, { ...input.overhead, summary: summaryTokens }) : false;
   return {
     compaction: {
       summary,
@@ -1000,6 +1153,7 @@ function fallbackCompaction(input: {
           cause,
           leftOut,
           ...(live ? {} : { betweenTurns: true }),
+          ...(overWindow ? { keptOverWindow: true } : {}),
           ...(omittedIds.length > 0 ? { omittedEntryIds: omittedIds } : {}),
           ...(cut?.latestExchangeOmitted ? { latestExchangeOmitted: true } : {}),
         },
@@ -1024,7 +1178,7 @@ function checkSummary(
   previousRecordTokens: number | undefined,
 ): NonNullable<MindStoneCompactionRecord["cause"]> | undefined {
   const parts = summaryParts(result.summary);
-  const measured = providerRatio(result.usage, result.summary);
+  const measured = providerRatio(result.usage, result.summary, record.historyCall === false);
   const ratio = measured?.used ?? fallbackRatio;
   if (measured && measured.used !== measured.raw && (result.callOutputs?.history === undefined || (parts.split && result.callOutputs?.turnPrefix === undefined))) record.ratioClamped = measured;
   record.historyTokens = record.historyCall
@@ -1121,6 +1275,7 @@ export function createMindStoneCompactionExtension(compaction?: MindStonePiCompa
           const messages = branch.slice(cutAt, keepFrom).filter((entry) => entry.type === "message" && entry.message?.role !== "system").length;
           firstKeptEntryId = branch[keepFrom]?.id ?? firstKeptEntryId;
           record.oversizedTurnLeftOut = { tokens: kept, window, messages };
+          if (keptOverWindow(branch, keepFrom, window, ratio, summaryOverhead)) record.keptOverWindow = true;
         }
       }
       const details = result.details ?? {};

@@ -75,6 +75,11 @@ const CONDENSE = process.env.STUB_CONDENSE ?? "obey";
 // STUB_MUTE_MARKER=TURN-NN: that turn's calls always stop at "length" with 1 token, as at a window the provider counts
 // far fuller than the caller does.
 const MUTE_MARKER = process.env.STUB_MUTE_MARKER;
+// STUB_CUT_MARKER=TURN-NN: that turn's answer is long and cut off at the output cap (finish "length"), as a real answer
+// that hit its limit, not a full window.
+const CUT_MARKER = process.env.STUB_CUT_MARKER;
+// STUB_NO_USAGE=1: no usage is streamed or returned, as some providers do.
+const NO_USAGE = process.env.STUB_NO_USAGE === "1";
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -194,6 +199,9 @@ createServer((req, res) => {
     } else {
       reply = `ACK ${marker}`;
     }
+    if (!isSummary && CUT_MARKER && marker === CUT_MARKER && finish !== "length") {
+      reply = `ACK ${marker} partial answer cut at the output cap ${"word ".repeat(400)}`.trim(); finish = "length"; completion = 450; toolCall = undefined;
+    }
     if (!toolCall && completion === 0) {
       completion = finish === "length" && budget > 0 ? budget : count(reply);
       if (!IGNORE_MAX && budget > 0 && completion > budget) { completion = budget; finish = "length"; reply = reply.match(TOKEN_RE).slice(0, budget).join(""); }
@@ -208,12 +216,13 @@ createServer((req, res) => {
       chunks.push(toolCall
         ? { ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...toolCall }] }, finish_reason: null }] }
         : { ...base, choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] });
-      chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] }, { ...base, choices: [], usage });
+      chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] });
+      if (!NO_USAGE) chunks.push({ ...base, choices: [], usage });
       for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
       res.write("data: [DONE]\n\n");
       return res.end();
     }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ id: base.id, object: "chat.completion", created, model: base.model, choices: [{ index: 0, message: toolCall ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content: reply }, finish_reason: finish }], usage }));
+    res.end(JSON.stringify({ id: base.id, object: "chat.completion", created, model: base.model, choices: [{ index: 0, message: toolCall ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content: reply }, finish_reason: finish }], ...(NO_USAGE ? {} : { usage }) }));
   });
 }).listen(PORT, "127.0.0.1", () => console.log(JSON.stringify({ port: PORT })));

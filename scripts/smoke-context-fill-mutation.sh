@@ -4,7 +4,7 @@
 # smoke green, fails it only some other way, stops it early, or doesn't parse or build fails this check (a crash or a
 # build failure is never a kill). Every mutant is parse-swept first (TypeScript, syntax only). The working tree is
 # never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's ports
-# (base+170 to base+199).
+# (base+170 to base+221).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -45,10 +45,16 @@ the length check accepts an over-budget summary|packages/mindstone-gateway/src/p
 the fallback leaves out the turn's own request|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    firstKeptEntryId: branch[keepFrom]!.id as string,|    firstKeptEntryId: (preparation.firstKeptEntryId ?? branch[keepFrom]!.id) as string,|b: the turn that overflows with summaries failing answers its own request;b: the fallback keeps the turn's request whole
 the fallback truncates the turn's own request|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    if (unit.request) continue;|    if (unit.request && used <= room) continue;|d-request: the request reaches the model whole;d-request: the session keeps the request whole
 the fallback leaves out a tool call but keeps its result|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  const omittedIds = cut ? cut.omitted.flatMap((unit) => unit.ids) : [];|  const omittedIds = cut ? cut.omitted.flatMap((unit) => unit.ids.slice(0, 1)) : [];|b: the fallback leaves out each tool call with all its results, and keeps them together
-the keep-recent room isn't bounded by the window|packages/mindstone-gateway/src/pi-session-executor.ts|Math.min(wantedKeepRecentTokens, keepRecentBound)|wantedKeepRecentTokens|loop-auto: the long tool loop answers its own request;d-band-sliding: the next turn answers its own request
-a mute turn ends without the note|packages/mindstone-gateway/src/pi-session-executor.ts|        } else if (mute) {|        } else if (mute && false) {|f-mute: a turn that ends at the window with nothing written gets the note
+the keep-recent room isn't bounded by the window|packages/mindstone-gateway/src/pi-session-executor.ts|Math.min(wantedKeepRecentTokens, keepRecentBound)|wantedKeepRecentTokens|unit: the keep-recent room is bounded to half the window's threshold;unit: a per-model reserve sets the bound
+a mute turn ends without the note|packages/mindstone-gateway/src/pi-session-executor.ts|        } else if (mute) {|        } else if (mute && Number.isNaN(0)) {|f-mute: a turn that ends at the window with nothing written gets the note
 the file lists aren't carried|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  add(preparation.fileOps.read, previous.details?.readFiles);|  add(preparation.fileOps.read, []);|c-obey-40000: each compaction carries the earlier one's file lists
 the provider's error text reaches the log|packages/mindstone-gateway/src/pi-session-executor.ts|  const known = PI_COMPACTION_FAILURES.find(([phrase]) => text.includes(phrase));|  if (text) return text;\n  const known = PI_COMPACTION_FAILURES.find(([phrase]) => text.includes(phrase));|e-secret: the provider's error text never reaches the gateway log
+the gateway doesn't compact after the window-full note|packages/mindstone-gateway/src/pi-session-executor.ts|          if (outcome && "compaction" in outcome) {|          if (outcome && "compaction" in outcome && Number.isNaN(0)) {|w16-loop-sliding: the turn after each note answers its own request;w16-loop-auto: the turn after each note answers its own request
+the set-aside sentence is missing|packages/mindstone-gateway/src/pi-session-executor.ts|        if (setAsideTurns !== undefined && text.trim()) text = |        if (setAsideTurns !== undefined && text.trim() && Number.isNaN(0)) text = |w16-loop-sliding: each note is followed by one gateway compaction, and the next turn says once what it set aside
+the gateway compaction rewrites the session file|packages/mindstone-gateway/src/pi-session-executor.ts|              manager.appendCompaction?.(summary, firstKeptEntryId, tokensBefore, details, true);|              manager.appendCompaction?.(summary, firstKeptEntryId, tokensBefore, details, true);\n              writeFileSync(sessionFile, readFileSync(sessionFile, "utf8").replace("{", "{ "));|w16-loop-sliding: each turn only appended to the session file (its earlier bytes are unchanged)
+a second note compacts again|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  if (previousRecord?.cause === "window_full" && !userSince) return|  if (false && previousRecord?.cause === "window_full" && !userSince) return|unit: a second note with no new user turn doesn't compact again
+the over-window check leaves out the tools and the summary|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  const tokens = Math.ceil((request + overhead.system + overhead.tools + overhead.summary) * ratio);|  const tokens = Math.ceil((request + overhead.system) * ratio);|unit: a request over the window only with its tools and the summary is named too large
+the edited files aren't carried|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  add(preparation.fileOps.edited, previous.details?.modifiedFiles);|  add(preparation.fileOps.edited, []);|unit: a compaction carries the earlier one's modified files
 EOT
 
 # mutate <file> <find> <replace> <target>: the edit, refused unless the text is there exactly once.
