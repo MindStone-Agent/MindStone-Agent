@@ -11,17 +11,18 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 Tested with **MindStone Console 0.2.13-beta**.
 
 ### What's new for you
-- **With multi-user on, each User can have their own agents (#391).** The gateway adds the `/user/agents` routes the Console uses for them. A User can:
-  - make an agent with a name, a purpose and one of the models the Admin allows (the model is fixed once the agent is made);
-  - rename it and change its purpose;
-  - turn its Ranked Recall off and on;
-  - remove it;
-  - approve or reject what it proposes to remember.
+- **With multi-user on, the gateway has the routes for each User's own agents.** Through them, a User's agent can be:
+  - made with a name, a purpose and one of the models the Admin allows (the model is fixed once the agent is made);
+  - renamed and given a new purpose;
+  - set to have Ranked Recall turned off and on;
+  - removed.
 
-  Each agent answers its owner only, with its own memory. Another User's agent is refused the same way as one that doesn't exist. A person can have up to `multiUser.maxAgentsPerUser` agents: 5 by default, set in the gateway's config file for now. The Console pages for making them come next, and until then the Console's model menu lists a User's own agent by its id. Multi-user is off by default.
+  What the agent proposes to remember can be approved or rejected. Each agent answers its owner only, with its own memory, plan and Documents, and no other tools yet. Another User's agent is refused the same way as one that doesn't exist. A person can have up to `multiUser.maxAgentsPerUser` agents: 5 by default, set in the gateway's config file for now.
+
+  The Console doesn't call these routes yet; its pages for Users' agents come next. Until then, the routes are reached only through the gateway's API, with the admin credential and a user the Console signs, and the Console's model menu lists a User's own agent by its id (`mindstone/ua-...`). Multi-user is off by default.
 
 ### Before you upgrade
-- **Update the Console to 0.2.13-beta with this release.** With it, a chat whose agent an Admin removed shows that agent's refusal (added in 0.3.15-beta), instead of carrying on with the default agent.
+- **Update the Console to 0.2.13-beta with this release.** With it, a chat whose agent an Admin removed shows the gateway's refusal added in 0.3.15-beta ("<Name> was removed. Start a new chat with another agent.") instead of moving to another agent. A chat with a User's agent that was removed says the agent isn't available.
 
 ### Added
 - **Routes for Users' own agents (#391, second slice, part b), with `multiUser.enabled` on; the Console pages for them come next.** New `/user/agents` routes, for the Console server to call with the admin credential and the user it signs (#394; any role: an Admin may own these agents too). With Users' agents on, signed identity is always enforced, so these routes take a `request` signature, as the admin API's usage report and a conversation's plan do: user or role headers sent without one get 401 `identity_signature_required` and never a User's agents, and a request with no identity headers is the install caller, which owns none (400 `user_required`). The owner is always the signed user, read exactly as a turn reads it, never the body. Every route that names an agent checks ownership as a turn does: another user's agent, an unknown, a removed and a malformed id all get the same 404 as a turn, and nothing changes. Off, every `/user/*` path is the gateway's plain "not found".
