@@ -665,10 +665,30 @@ export function piCompactionLogLines(event: PiAgentEvent, failure?: string): str
  * with at most 1 token, so the model could not answer. Says how big the request was and what to do; no turn ends
  * silent.
  */
-export function piMuteTurnReply(size: { tokens: number; window: number }): string {
-  return `This conversation is too long for the model to answer: its last request was about ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all. Start a new chat, or split the request into smaller parts or attach long text as a file.`;
+export function piMuteTurnReply(size: { tokens: number; window: number; floor?: boolean }): string {
+  return `This conversation is too long for the model to answer: ${piWindowSizeClause(size)}. Start a new chat, or split the request into smaller parts or attach long text as a file.`;
 }
 
+/**
+ * The size part of a window-full note (#642), the one place its numbers are worded: the request's size ("at least
+ * about" when it is a floor, the failing call having carried no count), and the window with the 4,096 the model keeps
+ * for its answer, so the two numbers don't read as a contradiction.
+ */
+export function piWindowSizeClause(size: { tokens: number; window: number; floor?: boolean }): string {
+  const about = size.floor ? "at least about" : "about";
+  return `its last request was ${about} ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer`;
+}
+
+/**
+ * What the note says after the gateway set older messages aside (#642): to send the message again only when the
+ * request itself was set aside; when it is still in view, to reply with a short message instead (re-sending it would
+ * put it in front of the model twice).
+ */
+export function piMadeRoomAdvice(requestSetAside: boolean): string {
+  return requestSetAside
+    ? "Older messages have now been set aside to make room, so send your message again."
+    : "Older messages were set aside to make room. Your message is still in view, so you don't need to send it again: reply with a short message, such as \"Go ahead\", to get the answer.";
+}
 /**
  * The session's request overhead (#642): its system prompt and its active tools' schemas, characters / 4. Zero for
  * what can't be read.
@@ -749,24 +769,23 @@ export type PiWindowFullNote = "made_room" | "own_turn" | "no_room" | "overhead"
  * again; when the turn's own work filled the window it says to ask for less; with nothing it could set aside it keeps
  * the earlier advice; when the instructions and tools alone are over the window it says to choose a larger one.
  */
-export function piWindowFullReply(note: PiWindowFullNote, size: { tokens: number; window: number; overheadTokens?: number }): string {
+export function piWindowFullReply(note: PiWindowFullNote, size: { tokens: number; window: number; floor?: boolean; overheadTokens?: number; requestSetAside?: boolean }): string {
   if (note === "overhead") return piOverheadOverWindowReply({ tokens: size.overheadTokens ?? 0, window: size.window });
   if (note === "own_turn") return "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window.";
-  if (note === "made_room") return `This conversation was too long for the model to answer: its last request was about ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all. Older messages have now been set aside to make room, so send your message again.`;
+  if (note === "made_room") return `This conversation was too long for the model to answer: ${piWindowSizeClause(size)}. ${piMadeRoomAdvice(size.requestSetAside !== false)}`;
   return piMuteTurnReply(size);
 }
-
 /** The gateway's line for a turn answered with that note (#642). */
-export function piMuteTurnLogLine(size: { tokens: number; window: number }, note: PiWindowFullNote = "no_room", form?: PiWindowFullForm): string {
+export function piMuteTurnLogLine(size: { tokens: number; window: number; floor?: boolean }, note: PiWindowFullNote = "no_room", form?: PiWindowFullForm): string {
   const told = note === "overhead"
     ? "a note that the agent's instructions and tools are over the window, to choose a model with a larger one"
     : note === "own_turn"
       ? "a note that the request needs more room than the model has, to ask for less at a time"
       : note === "made_room"
-        ? "a note that older messages were set aside, to send the message again"
+        ? "a note that older messages were set aside, and what to send next"
         : "a note to start a new chat, split the request or attach it as a file";
   const how = form === "overflow" ? " (the provider's refusal or usage says the window was full)" : form === "length_no_usage" ? " (a length stop with no usage and nothing written)" : form === "length_usage" ? " (a length stop with at most 1 token written)" : "";
-  return `[mindstone] [compaction] the turn ended without an answer${how}: its last request was about ${size.tokens} tokens of the model's window of ${size.window}; it is answered with ${told}`;
+  return `[mindstone] [compaction] the turn ended without an answer${how}: its last request was ${size.floor ? "at least about" : "about"} ${size.tokens} tokens of the model's window of ${size.window}; it is answered with ${told}`;
 }
 
 /**
@@ -774,23 +793,33 @@ export function piMuteTurnLogLine(size: { tokens: number; window: number }, note
  * nothing of it is cut. Says how big it is and what to do.
  */
 export function piRequestTooLargeReply(tooLarge: { tokens: number; window: number }): string {
-  return `This message alone is too long for the model: with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens, and the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all. Shorten it, or choose a model with a larger window.`;
+  return `This message alone is too long for the model: with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens, and the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer. Shorten it, or choose a model with a larger window.`;
 }
-
 /**
  * The reply when the agent's instructions and tools alone are over the model's window (#642): no turn can be answered
  * on this model, whatever is left out, so it says to choose a larger window, not to start a new chat.
  */
 export function piOverheadOverWindowReply(size: { tokens: number; window: number }): string {
-  return `This model's window is smaller than this agent's instructions and tools: they are about ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all. Choose a model with a larger window.`;
+  return `This model's window is smaller than this agent's instructions and tools: they are about ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer. Choose a model with a larger window.`;
 }
-
 /**
  * The sentence the turn after the gateway's window-full compaction starts with (#642): what was set aside, said once.
  * The turns stay in the conversation's saved history (the session file is only appended to); the model no longer sees
  * them.
  */
-export function piSetAsideSentence(setAside: { turns: number; partialTurn?: boolean; earliest?: boolean; lastRequestSetAside?: boolean }): string {
+/**
+ * The clause about the previous message (#642): only when the user's own request from that turn was set aside (not
+ * when only its tool results or reply were). When that turn's own work filled the window, sending it again would fill
+ * it again, so it says to ask for less instead.
+ */
+export function piPreviousMessageClause(setAside: { lastRequestSetAside?: boolean; ownTurnOnly?: boolean }): string {
+  if (!setAside.lastRequestSetAside) return "";
+  return setAside.ownTurnOnly
+    ? " Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time."
+    : " Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer.";
+}
+
+export function piSetAsideSentence(setAside: { turns: number; partialTurn?: boolean; earliest?: boolean; lastRequestSetAside?: boolean; ownTurnOnly?: boolean }): string {
   const plural = (n: number, one: string, many: string): string => (n === 1 ? one : many);
   const turns = setAside.turns;
   let what: string;
@@ -805,8 +834,7 @@ export function piSetAsideSentence(setAside: { turns: number; partialTurn?: bool
     what = setAside.earliest ? `the ${n} earliest ${plural(turns, "turn", "turns")} of this conversation` : `${n} ${plural(turns, "turn", "turns")} of this conversation`;
   }
   const saved = total === 1 ? "It is still saved in the conversation." : "They are still saved in the conversation.";
-  // Only when the user's own request from that turn was set aside (not when only its tool results or reply were).
-  const last = setAside.lastRequestSetAside ? " Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer." : "";
+  const last = piPreviousMessageClause(setAside);
   return `To make room, the model no longer sees ${what}. ${saved}${last}`;
 }
 
@@ -822,7 +850,7 @@ export function piWindowFullCompactionLogLine(outcome: ReturnType<typeof windowF
   }
   const record = outcome.compaction.details.mindstone;
   const full = record.windowFull!;
-  return `[mindstone] [compaction] window_full: the gateway compacted after the note with no model call: it set aside ${full.turns} whole ${full.turns === 1 ? "turn" : "turns"}${full.partialTurn ? " and part of another" : ""} (${record.leftOut?.messages ?? 0} ${record.leftOut?.messages === 1 ? "message" : "messages"}), ${outcome.compaction.firstKeptEntryId === null ? "kept nothing (not even the newest turn fit)" : `kept the newest whole turns from ${outcome.compaction.firstKeptEntryId}`} within about ${full.room} tokens of the ${full.window}-token window, sized from ${full.measured ? "the provider's count" : "characters / 4"} of about ${full.promptTokens} prompt tokens`;
+  return `[mindstone] [compaction] window_full: the gateway compacted after the note with no model call: it set aside ${full.turns} whole ${full.turns === 1 ? "turn" : "turns"}${full.partialTurn ? " and part of another" : ""} (${record.leftOut?.messages ?? 0} ${record.leftOut?.messages === 1 ? "message" : "messages"}), ${outcome.compaction.firstKeptEntryId === null ? "kept nothing (not even the newest turn fit)" : `kept the newest whole turns from ${outcome.compaction.firstKeptEntryId}`} within about ${full.room} tokens of the ${full.window}-token window, ${full.floor ? `sized as at least the window (no count for this request), about ${full.promptTokens} prompt tokens` : `sized from the provider's count of about ${full.promptTokens} prompt tokens`}`;
 }
 
 /** The request-too-large record a compaction_end event carries, if any. */
@@ -2269,6 +2297,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           if (outcome && "skipped" in outcome && outcome.skipped === "overhead_over_window") {
             text = piWindowFullReply("overhead", { tokens: requestTooLarge.tokens, window, overheadTokens: outcome.overheadTokens });
             console.warn(piMuteTurnLogLine({ tokens: requestTooLarge.tokens, window }, "overhead"));
+            console.warn(piWindowFullCompactionLogLine(outcome));
           } else {
             text = piRequestTooLargeReply(requestTooLarge);
           }
@@ -2276,7 +2305,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           // The gateway compacts once after this note, with no model call, so the next turn has room (windowFullCompaction).
           const outcome = windowFullOutcome();
           const estimated = outcome ? ("skipped" in outcome ? outcome.promptTokens : outcome.compaction.tokensBefore) : 0;
-          const size = { tokens: promptCount > 0 ? promptCount : estimated, window, overheadTokens: outcome && "skipped" in outcome ? outcome.overheadTokens : undefined };
+          // No count for this request: what is said is a floor, at least the window (never 0, even unread).
+          const floor = promptCount === 0;
+          const size = { tokens: floor ? Math.max(estimated, window) : promptCount, window, floor, overheadTokens: outcome && "skipped" in outcome ? outcome.overheadTokens : undefined, requestSetAside: outcome && "compaction" in outcome ? outcome.compaction.details.mindstone.windowFull?.lastRequestSetAside === true : true };
           let note: PiWindowFullNote = outcome && "skipped" in outcome && outcome.skipped === "overhead_over_window" ? "overhead" : "no_room";
           if (outcome && "compaction" in outcome) {
             try {

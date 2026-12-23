@@ -626,6 +626,8 @@ export type MindStoneCompactionRecord = {
  *   the window and the room it kept, in the same tokens.
  */
 export type MindStoneWindowFullRecord = {
+  /** No count for this turn's last request: `promptTokens` is a floor (the request reached at least the window). */
+  floor?: boolean;
   turns: number;
   partialTurn: boolean;
   earliest: boolean;
@@ -1072,7 +1074,9 @@ export function windowFullCompaction(input: {
     if (!(window > 0) || counted <= window) withinWindow.push(value);
   };
   if (turnCount > 0) add(turnCount, estimate);
-  for (let index = branch.length - 1; index >= keptStart && ratios.length < 20; index -= 1) {
+  // Only calls after the latest compaction: those were sent its summary, the kept part from keptStart and what came
+  // after, which is what the estimate counts (a call before it was sent the context from before the compaction).
+  for (let index = branch.length - 1; index > latest && index >= keptStart && ratios.length < 20; index -= 1) {
     const usage = branch[index]?.type === "message" && branch[index]?.message?.role === "assistant" ? (branch[index]!.message as { usage?: { input?: unknown; cacheRead?: unknown } }).usage : undefined;
     const counted = (typeof usage?.input === "number" ? usage.input : 0) + (typeof usage?.cacheRead === "number" ? usage.cacheRead : 0);
     if (counted > 0) add(counted, base + visibleTokens(branch.slice(0, index), keptStart));
@@ -1133,7 +1137,7 @@ export function windowFullCompaction(input: {
           historyBudget: 0,
           turnPrefixBudget: 0,
           leftOut,
-          windowFull: { turns: leftOut.user, partialTurn, earliest: !partialTurn && !requestsBefore && !lastRequestSetAside, lastRequestSetAside, ownTurnOnly, promptTokens, measured, window, room: Math.floor(room * ratio) },
+          windowFull: { floor: turnCount === 0, turns: leftOut.user, partialTurn, earliest: !partialTurn && !requestsBefore && !lastRequestSetAside, lastRequestSetAside, ownTurnOnly, promptTokens, measured, window, room: Math.floor(room * ratio) },
         },
       },
     },

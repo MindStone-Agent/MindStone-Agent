@@ -43,7 +43,7 @@
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+265 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+271 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -183,8 +183,12 @@ printf '0 none\npaste 9000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-full.txt"
 # o36, o44: a llama.cpp-style server refusing every request over 36,000 or 44,000 characters (summaries too).
 { echo "6 $(files_of small 1 6)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-o36.txt"
 { echo "8 $(files_of small 1 8)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-o44.txt"
-# r16-many: four reads every turn on a 16,384-token model.
-: >"${TEMP_RUNTIME}/plan-r16-many.txt"; for t in 1 2 3 4 5 6; do echo "4 $(files_of small $(( t * 4 - 3 )) $(( t * 4 )))" >>"${TEMP_RUNTIME}/plan-r16-many.txt"; done
+# r16-many: four reads a turn for eight turns, then two turns, on a 16,384-token model.
+: >"${TEMP_RUNTIME}/plan-r16-many.txt"; for t in 1 2 3 4 5 6 7 8; do echo "4 $(files_of small $(( t * 4 - 3 )) $(( t * 4 )))" >>"${TEMP_RUNTIME}/plan-r16-many.txt"; done; printf '0 none\n0 none\n' >>"${TEMP_RUNTIME}/plan-r16-many.txt"
+# nat-silent: a turn of 20 reads, summaries working, a provider that overflows silently (by its own count).
+{ echo "20 $(files_of small 1 20)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-nat-silent.txt"
+# cert: four reads, then three turns; the 1-token answer at a full window is "Certainly".
+{ echo "4 $(files_of small 1 4)"; echo "0 none"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-cert.txt"
 printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-cut.txt"
 
 STUB_SUMMARY=short fill_conversation a 170 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-a.txt" >"${TEMP_RUNTIME}/a.log" 2>&1 &
@@ -232,9 +236,12 @@ STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut-usage 258 slidi
 STUB_ERROR_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation route-secret 260 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/route-secret.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_SUMMARY=short fill_conversation r16-many-sliding 262 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-r16-many.txt" >"${TEMP_RUNTIME}/r16-many-sliding.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_SUMMARY=short fill_conversation r16-many-auto 264 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-r16-many.txt" >"${TEMP_RUNTIME}/r16-many-auto.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_SILENT=1 STUB_SUMMARY=short fill_conversation nat-silent-sliding 266 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-nat-silent.txt" >"${TEMP_RUNTIME}/nat-silent-sliding.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_SILENT=1 STUB_SUMMARY=short fill_conversation nat-silent-auto 268 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-nat-silent.txt" >"${TEMP_RUNTIME}/nat-silent-auto.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_ONE_TOKEN=Certainly STUB_SUMMARY=short fill_conversation cert-sliding 270 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-cert.txt" >"${TEMP_RUNTIME}/cert-sliding.log" 2>&1 &
 STUB_NO_USAGE=1 STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut-nousage 220 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/cut-nousage.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
 
 # unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
 node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
@@ -459,7 +466,8 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   const one = ext.windowFullCompaction({ branch: alone, window: 16384, overhead });
   const w1 = one.compaction?.details?.mindstone?.windowFull ?? {};
   const newest1 = exec.piSetAsideSentence(w1);
-  check("set-aside sentence, the newest request among them, 1 turn", newest1 === "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer.", newest1);
+  // Alone in the window, the turn's own work filled it: the clause says to ask for less, never to send it again.
+  check("set-aside sentence, the newest request among them, 1 turn (its own work filled the window)", newest1 === "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time.", newest1);
   check("when not even the newest turn fits, nothing is kept, and its own work filled the window", one.compaction?.firstKeptEntryId === null && w1.ownTurnOnly === true && w1.lastRequestSetAside === true, JSON.stringify(one.compaction?.details?.mindstone ?? one));
   const two = ext.windowFullCompaction({ branch: [msg("u0", "user", "TURN-00 hi"), msg("a0", "assistant", [{ type: "text", text: "ok" }]), ...alone], window: 16384, overhead });
   const w2 = two.compaction?.details?.mindstone?.windowFull ?? {};
@@ -490,7 +498,7 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   check("a message a context edit already left out isn't counted as set aside", lo.toolResults === 0 && lo.messages === 4 && lo.user === 2, JSON.stringify(lo));
   // The instructions and tools alone (with Pi's 4,096) over the window: nothing can make room, nothing is compacted.
   const over = ext.windowFullCompaction({ branch, window: 8192, overhead: { system: 3000, tools: 1500 } });
-  check("instructions and tools with Pi's 4,096 over the window: no compaction, and the note says to choose a larger window", over.skipped === "overhead_over_window" && /^This model's window is smaller than this agent's instructions and tools: they are about [\d,]+ tokens, and the model can take about 8,192 tokens in all\. Choose a model with a larger window\.$/.test(exec.piOverheadOverWindowReply({ tokens: over.overheadTokens, window: 8192 })), JSON.stringify(over));
+  check("instructions and tools with Pi's 4,096 over the window: no compaction, and the note says to choose a larger window", over.skipped === "overhead_over_window" && exec.piOverheadOverWindowReply({ tokens: over.overheadTokens, window: 8192 }) === `This model's window is smaller than this agent's instructions and tools: they are about ${over.overheadTokens.toLocaleString("en-US")} tokens, and the model can take about 8,192 tokens in all, including about 4,096 kept for its answer. Choose a model with a larger window.`, JSON.stringify(over));
   // N5: the gateway's line and its entry carry counts, ids and lengths only.
   const line = exec.piWindowFullCompactionLogLine(measured);
   check("the gateway's compaction line carries counts and ids only", /^\[mindstone\] \[compaction\] window_full: the gateway compacted after the note with no model call: it set aside 2 whole turns \(\d+ messages\), kept the newest whole turns from u3 within about \d+ tokens of the 16384-token window, sized from the provider's count of about \d+ prompt tokens$/.test(line) && !line.includes("aaaa"), line);
@@ -515,6 +523,8 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
     ["no usage and 9 characters ('Certainly') is not full", { stopReason: "length", usage: u(0, 0), content: text("Certainly") }, undefined],
     ["a rate limit is not full", { stopReason: "error", errorMessage: "429 rate limit exceeded", usage: u(0, 0), content: [] }, undefined],
     ["a finished answer is not full", { stopReason: "stop", usage: u(14000, 5), content: text("ACK TURN-01") }, undefined],
+    ["O1: a stop over the window that wrote a real answer is not full (the classifier isn't asked)", { stopReason: "stop", usage: u(16385, 40), content: text("a real answer") }, undefined],
+    ["O1: an overflow refusal after partial text is not full (the classifier isn't asked)", { stopReason: "error", errorMessage: "prompt too long; exceeded max context length by 5 tokens", usage: u(0, 0), content: text("partial") }, undefined],
   ];
   for (const [name, message, expected] of rows) {
     const got = exec.piWindowFullTurn(message, W, overflow.isContextOverflow);
@@ -523,6 +533,24 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   // Without Pi's classifier (it failed to load): the length rules still hold, and a refusal is not guessed at.
   check("window-full rule without Pi's classifier: a 400 is not recognised, a length stop still is", exec.piWindowFullTurn(rows[3][1], W, undefined) === undefined && exec.piWindowFullTurn(rows[1][1], W, undefined) === "length_usage", "");
 }
+// Every note form, exactly (one function each in the executor): the size clause with and without a floor, the
+// made_room advice with the request set aside or still in view, no_room, and the previous-message clause forms.
+{
+  const cases = [
+    ["made_room, request set aside, a count", exec.piWindowFullReply("made_room", { tokens: 12844, window: 16384, requestSetAside: true }), "This conversation was too long for the model to answer: its last request was about 12,844 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Older messages have now been set aside to make room, so send your message again."],
+    ["made_room, request set aside, a floor", exec.piWindowFullReply("made_room", { tokens: 16384, window: 16384, floor: true, requestSetAside: true }), "This conversation was too long for the model to answer: its last request was at least about 16,384 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Older messages have now been set aside to make room, so send your message again."],
+    ["made_room, request still in view, a count", exec.piWindowFullReply("made_room", { tokens: 12844, window: 16384, requestSetAside: false }), "This conversation was too long for the model to answer: its last request was about 12,844 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Older messages were set aside to make room. Your message is still in view, so you don't need to send it again: reply with a short message, such as \"Go ahead\", to get the answer."],
+    ["made_room, request still in view, a floor", exec.piWindowFullReply("made_room", { tokens: 16384, window: 16384, floor: true, requestSetAside: false }), "This conversation was too long for the model to answer: its last request was at least about 16,384 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Older messages were set aside to make room. Your message is still in view, so you don't need to send it again: reply with a short message, such as \"Go ahead\", to get the answer."],
+    ["no_room, a count", exec.piWindowFullReply("no_room", { tokens: 12844, window: 16384 }), "This conversation is too long for the model to answer: its last request was about 12,844 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Start a new chat, or split the request into smaller parts or attach long text as a file."],
+    ["no_room, a floor", exec.piWindowFullReply("no_room", { tokens: 16384, window: 16384, floor: true }), "This conversation is too long for the model to answer: its last request was at least about 16,384 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Start a new chat, or split the request into smaller parts or attach long text as a file."],
+    ["own_turn", exec.piWindowFullReply("own_turn", { tokens: 1, window: 16384 }), "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window."],
+    ["the sentence after an own_turn set-aside", exec.piSetAsideSentence({ turns: 1, lastRequestSetAside: true, ownTurnOnly: true }), "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time."],
+    ["the sentence after a set-aside that wasn't its own turn's work", exec.piSetAsideSentence({ turns: 2, lastRequestSetAside: true, ownTurnOnly: false }), "To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer."],
+  ];
+  for (const [name, got, want] of cases) check(`note text, exactly: ${name}`, got === want, `${JSON.stringify(got)} (expected ${JSON.stringify(want)})`);
+  const log = exec.piMuteTurnLogLine({ tokens: 16384, window: 16384, floor: true }, "made_room", "overflow");
+  check("the note's log line says a floor is at least about the size", log.includes("its last request was at least about 16384 tokens of the model's window of 16384"), log);
+}
 // B: the reply is taken from this turn only, never an earlier turn's answer.
 {
   const earlier = [{ role: "user", content: "TURN-01" }, { role: "assistant", content: [{ type: "text", text: "ACK TURN-01" }] }, { role: "user", content: "TURN-02" }];
@@ -530,7 +558,7 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
 }
 UNIT
 
-node - "${TEMP_RUNTIME}" <<'NODE'
+CONTEXT_FILL_SMOKE="${SCRIPT_DIR}/smoke-context-fill.sh" node - "${TEMP_RUNTIME}" <<'NODE'
 const fs = require("fs");
 const root = process.argv[2];
 let failed = 0;
@@ -683,6 +711,35 @@ for (const [name, minimum] of [["c-obey-40000", 8], ["c-obey-16384", 7]]) {
   }
   check("c-lopsided: the pair is lopsided (one ratio for both would put the history over its budget)", Boolean(split) && shared > m.historyBudget, `history at one shared ratio: ${shared} against ${m.historyBudget}`);
 }
+// What a user is told, exactly (#642): every note and sentence is built here from literal strings, and each row's
+// replies are compared with these whole. The numbers come from the gateway's own log line for that turn (not text a
+// user sees). No check matches a user-visible text by a pattern (the self-check at the end fails if one does).
+const fmt = (n) => Number(n).toLocaleString("en-US");
+const sizeClause = (tokens, window, floor) => `its last request was ${floor ? "at least about" : "about"} ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, including about 4,096 kept for its answer`;
+const TEXT = {
+  madeRoom: (s) => `This conversation was too long for the model to answer: ${sizeClause(s.tokens, s.window, s.floor)}. Older messages have now been set aside to make room, so send your message again.`,
+  madeRoomInView: (s) => `This conversation was too long for the model to answer: ${sizeClause(s.tokens, s.window, s.floor)}. Older messages were set aside to make room. Your message is still in view, so you don't need to send it again: reply with a short message, such as "Go ahead", to get the answer.`,
+  noRoom: (s) => `This conversation is too long for the model to answer: ${sizeClause(s.tokens, s.window, s.floor)}. Start a new chat, or split the request into smaller parts or attach long text as a file.`,
+  ownTurn: "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window.",
+  overhead: (tokens, window) => `This model's window is smaller than this agent's instructions and tools: they are about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, including about 4,096 kept for its answer. Choose a model with a larger window.`,
+  tooLarge: (tokens, window) => `This message alone is too long for the model: with the model's instructions it is about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, including about 4,096 kept for its answer. Shorten it, or choose a model with a larger window.`,
+  partOfOne: "To make room, the model no longer sees part of 1 turn of this conversation. It is still saved in the conversation.",
+  oneOwnTurn: "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time.",
+};
+const ack = (n) => `ACK TURN-${String(n).padStart(2, "0")}`;
+// The sizes the gateway logged for each window-full note, in order (its log line, not the note).
+const noteSizes = (r) => r.log.filter((l) => l.includes("[compaction] the turn ended without an answer")).map((l) => {
+  const m = l.match(/its last request was (at least about|about) (\d+) tokens of the model's window of (\d+)/);
+  return m ? { floor: m[1] === "at least about", tokens: Number(m[2]), window: Number(m[3]) } : { floor: false, tokens: NaN, window: NaN };
+});
+const overheadSizes = (r) => r.log.map((l) => l.match(/no compaction after the note: the instructions and tools alone are about (\d+) tokens/)).filter(Boolean).map((m) => Number(m[1]));
+// A row's replies, each compared whole with what it should say.
+const exactly = (name, want) => {
+  const r = read(name);
+  const got = r.replies.map((x) => x.text);
+  const wrong = want.map((w, i) => (got[i] === w ? undefined : `turn ${i + 1}: said ${JSON.stringify(got[i] ?? "(nothing)")}, not ${JSON.stringify(w)}`)).filter(Boolean);
+  check(`${name}: every turn says exactly what it should`, got.length === want.length && wrong.length === 0, wrong.slice(0, 2).join(" / ") || `${got.length} replies, not ${want.length}`);
+};
 // d-request, d-request-summarized
 for (const name of ["d-request", "d-request-summarized"]) {
   const r = read(name);
@@ -690,7 +747,8 @@ for (const name of ["d-request", "d-request-summarized"]) {
   const sent = (n) => (fs.existsSync(`${dir}/sent-${n}.txt`) ? fs.readFileSync(`${dir}/sent-${n}.txt`, "utf8") : "");
   check(`${name}: the turn before answers`, answered(r, 1) === "ACK TURN-01", answered(r, 1));
   const reply = answered(r, 2);
-  check(`${name}: a request over the window is answered with a note naming its size and what to do`, /^This message alone is too long for the model: with the model's instructions it is about [\d,]+ tokens, and the model can take about 32,768 tokens in all\. Shorten it, or choose a model with a larger window\.$/.test(reply), reply);
+  const named = r.log.map((l) => l.match(/the turn's request alone is about (\d+) tokens with the system prompt/)).filter(Boolean).map((m) => Number(m[1]));
+  check(`${name}: a request over the window is answered with a note naming its size and what to do`, named.length > 0 && reply === TEXT.tooLarge(named.at(-1), 32768), `${reply} (logged ${JSON.stringify(named)})`);
   const turn2 = r.requests.filter((q) => q.turn === 2);
   const asked = turn2.filter((q) => q.kind === "turn");
   check(`${name}: the request reaches the model whole`, asked.length >= 2 && asked.every((q) => q.promptTokens > 60000), JSON.stringify(asked.map((q) => q.promptTokens)));
@@ -704,14 +762,8 @@ for (const name of ["d-request", "d-request-summarized"]) {
   check(`${name}: the gateway logs the request over the window`, r.log.some((l) => l.includes("the turn's request alone is about") && l.includes("over the model's window of 32768")), "no such gateway log line");
   check(`${name}: the next turn answers its own request`, answered(r, 3) === "ACK TURN-03", answered(r, 3));
 }
-// d-band, loop: Pi always has a cut on a small window; no turn ends at the window with nothing written.
-const NOTE = /^(This conversation is too long for the model to answer: its last request was about [\d,]+ tokens, and the model can take about 32,768 tokens in all\. Start a new chat, or split the request into smaller parts or attach long text as a file\.|This message alone is too long for the model: with the model's instructions it is about [\d,]+ tokens, and the model can take about 32,768 tokens in all\. Shorten it, or choose a model with a larger window\.)$/;
-for (const name of ["d-band-sliding", "d-band-auto"]) {
-  const r = read(name);
-  check(`${name}: the turn before answers its own request`, answered(r, 1) === "ACK TURN-01", answered(r, 1));
-  check(`${name}: the paste turn answers its own request or the note naming its size`, answered(r, 2) === "ACK TURN-02" || NOTE.test(answered(r, 2)), answered(r, 2));
-  check(`${name}: the next turn answers its own request`, answered(r, 3) === "ACK TURN-03", answered(r, 3));
-}
+// d-band, loop: Pi always has a cut on a small window; every turn answers its own request.
+for (const name of ["d-band-sliding", "d-band-auto"]) exactly(name, [ack(1), ack(2), ack(3)]);
 for (const name of ["loop-sliding", "loop-auto"]) {
   const r = read(name);
   check(`${name}: the long tool loop answers its own request`, answered(r, 1) === "ACK TURN-01", answered(r, 1));
@@ -721,7 +773,8 @@ for (const name of ["loop-sliding", "loop-auto"]) {
 {
   const r = read("f-mute");
   check("f-mute: the turns around it answer their own", answered(r, 1) === "ACK TURN-01" && answered(r, 3) === "ACK TURN-03", `${answered(r, 1)} / ${answered(r, 3)}`);
-  check("f-mute: a turn that ends at the window with nothing written gets the note", NOTE.test(answered(r, 2)) && answered(r, 2).startsWith("This conversation is too long"), answered(r, 2));
+  const sizes = noteSizes(r);
+  check("f-mute: a turn that ends at the window with nothing written gets the note", sizes.length === 1 && answered(r, 2) === TEXT.noRoom(sizes[0]), `${answered(r, 2)} / ${JSON.stringify(sizes)}`);
   check("f-mute: the gateway logs the turn answered with the note", r.log.some((l) => l.includes("[mindstone] [compaction] the turn ended without an answer") && l.includes("its last request was about") && l.includes("of the model's window of 32768")), "no such gateway log line");
 }
 {
@@ -736,13 +789,7 @@ for (const name of ["loop-sliding", "loop-auto"]) {
 }
 // The gateway's compaction after a window-full note (#642): on a 16,384-token model the agent's instructions and
 // tools are about 11,000 of the provider's tokens, so a paste or a long loop can fill the window while Pi, which cuts
-// by characters / 4, finds no cut. Every turn answers its own request or a window-full note; after each note the
-// gateway compacts once with no model call, and the next turn says what it set aside and answers its own request.
-const SET_ASIDE = /^To make room, the model no longer sees (the [\d,]+ earliest turns? of this conversation|[\d,]+ turns? of this conversation|part of 1 turn of this conversation|[\d,]+ turns of this conversation, one of them in part)\. (It is|They are) still saved in the conversation\.( Your previous message was one of them, so it wasn't answered\. Send it again if you still need an answer\.)? /;
-const FULL_NOTE = (window) => new RegExp(`^(This conversation was too long for the model to answer: its last request was about [\\d,]+ tokens, and the model can take about ${window.toLocaleString("en-US")} tokens in all\\. Older messages have now been set aside to make room, so send your message again\\.|This request needs more room than the model has beside this agent's instructions and tools\\. Ask for less at a time, or choose a model with a larger window\\.|This conversation is too long for the model to answer: its last request was about [\\d,]+ tokens, and the model can take about ${window.toLocaleString("en-US")} tokens in all\\. Start a new chat, or split the request into smaller parts or attach long text as a file\\.)$`);
-const NOTE16 = FULL_NOTE(16384);
-const marker = (n) => `ACK TURN-${String(n).padStart(2, "0")}`;
-const ownAnswer = (r, n) => answered(r, n).replace(SET_ASIDE, "");
+// by characters / 4, finds no cut. Each row's replies are what it should say, exactly; then its structure.
 const windowFull = (r) => r.compactions.filter((c) => record(c).cause === "window_full");
 // Each turn only appended to the session's files: every file a turn's snapshot has starts with the earlier snapshot's
 // bytes (the gateway's compaction is appended as Pi's own are; nothing earlier is rewritten).
@@ -760,22 +807,56 @@ const appendOnly = (name) => {
   }
   return { snaps: snaps.length, problems };
 };
-// The rows that must reach a window-full note (their precondition): the checks below then test what follows it.
-const FORMS = ["empty", "one-token", "one-nousage", "llama400", "ollama400", "silent"];
-const TABLE = [...FORMS.flatMap((form) => [`full-${form}-sliding`, `full-${form}-auto`]), "full-nousage-all-sliding", "full-nousage-all-auto"];
-const MUST_NOTE = ["w16-loop-sliding", "w16-loop-auto", ...TABLE];
-// No provider text in the gateway log (N5): the refusals' own words.
-const PROVIDER_WORDS = ["exceeds the available context size", "prompt too long", "exceeded max context length", "SECRET-MARKER-642"];
-for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto", "w16-loop-sliding", "w16-loop-auto", ...TABLE, "o36-sliding", "o36-auto", "o44-sliding", "o44-auto"]) {
+// The table: every window-full form, the full turn being turn 2. Summaries fail, so Pi's own fallback has already left
+// turn 1 out: the paste turn's own request filled the window, so it is told to ask for less, and turn 3 that its
+// previous message was set aside because it needed more room. The size is a floor (at least about) when the failing
+// call carried no count: the refusals, and the provider with no usage.
+const FORMS = [["empty", false], ["one-token", false], ["one-nousage", true], ["llama400", true], ["ollama400", true], ["silent", false]];
+const TABLE = [...FORMS.flatMap(([form, floor]) => [[`full-${form}-sliding`, floor], [`full-${form}-auto`, floor]]), ["full-nousage-all-sliding", true], ["full-nousage-all-auto", true]];
+for (const [name, floor] of TABLE) {
+  exactly(name, [ack(1), TEXT.ownTurn, `${TEXT.oneOwnTurn} ${ack(3)}`, ack(4)]);
+  const sizes = noteSizes(read(name));
+  check(`${name}: the size logged for the note is ${floor ? "a floor (at least about)" : "the provider's count (about)"}`, sizes.length === 1 && sizes[0].floor === floor, JSON.stringify(sizes));
+}
+// A server refusing requests over 36,000 or 44,000 characters: o36's first turn of reads is refused, set aside and told to
+// ask for less; the next, smaller ask is answered, with no repeat refusal and no second note. o44 answers throughout.
+for (const name of ["o36-sliding", "o36-auto"]) {
+  exactly(name, [TEXT.ownTurn, `${TEXT.oneOwnTurn} ${ack(2)}`, ack(3)]);
   const r = read(name);
-  const notes = r.replies.filter((x) => NOTE16.test(ownAnswer(r, x.n))).map((x) => x.n);
-  const bad = r.replies.filter((x) => !(ownAnswer(r, x.n) === marker(x.n) || notes.includes(x.n))).map((x) => `${x.n}: ${x.text.slice(0, 90)}`);
-  check(`${name}: every turn answers its own request or a window-full note`, r.replies.length >= 3 && bad.length === 0, bad.slice(0, 3).join("; ") || "too few turns");
-  const after = notes.map((n) => n + 1).filter((n) => n <= r.replies.length);
-  check(`${name}: the turn after each note answers its own request`, after.every((n) => ownAnswer(r, n) === marker(n)), after.map((n) => `${n}: ${answered(r, n).slice(0, 90)}`).join("; "));
-  check(`${name}: a compaction entry is written`, r.compactions.length > 0, "no compaction");
-  const said = r.replies.filter((x) => SET_ASIDE.test(x.text)).map((x) => x.n);
-  check(`${name}: each note is followed by one gateway compaction, and the next turn says once what it set aside`, windowFull(r).length === notes.length && JSON.stringify(said) === JSON.stringify(after), `notes ${JSON.stringify(notes)}, gateway compactions ${windowFull(r).length}, said at ${JSON.stringify(said)}`);
+  const refusedLater = r.requests.filter((q) => q.turn >= 2 && q.finish === "error400").length;
+  check(`${name}: following the advice doesn't loop: no refusal and no note after the first`, refusedLater === 0 && noteSizes(r).length === 1 && noteSizes(r)[0].floor === true, `${refusedLater} refusals later, notes ${JSON.stringify(noteSizes(r))}`);
+}
+for (const name of ["o44-sliding", "o44-auto"]) exactly(name, [ack(1), ack(2), ack(3)]);
+// The request stayed in view (S1-1: the room is sized from calls after the latest compaction only): the note says to
+// reply briefly, not to send it again, and the next turn's sentence carries no previous-message clause. These rows
+// fill the window naturally, so which turn fills it can move by one with the length of the agent's instructions (they
+// hold the folder's path): the full turn is the one whose reply is that note exactly, and every other turn is checked
+// exactly too.
+const IN_VIEW = [["w16-loop-sliding", 3], ["w16-loop-auto", 3], ["nat-silent-sliding", 3], ["nat-silent-auto", 3], ["cert-sliding", 4], ["r16-many-sliding", 10], ["r16-many-auto", 10]];
+for (const [name, turns] of IN_VIEW) {
+  const r = read(name);
+  const sizes = noteSizes(r);
+  const note = sizes.length === 1 ? TEXT.madeRoomInView(sizes[0]) : undefined;
+  const full = note ? r.replies.findIndex((x) => x.text === note) : -1;
+  const want = Array.from({ length: turns }, (_, i) => ack(i + 1));
+  if (full >= 0) {
+    want[full] = note;
+    if (full + 1 < turns) want[full + 1] = `${TEXT.partOfOne} ${ack(full + 2)}`;
+  }
+  exactly(name, want);
+  check(`${name}: one turn fills the window, its request kept (not set aside), and no overhead note`, full >= 0 && full + 1 < turns && sizes[0].floor === false && windowFull(r).length === 1 && record(windowFull(r)[0]).windowFull?.lastRequestSetAside === false && overheadSizes(r).length === 0, `${JSON.stringify(sizes)} / ${JSON.stringify(windowFull(r).map((c) => record(c).windowFull))}`);
+}
+// Rows that never reach the window: every turn answers its own request.
+for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
+  const r = read(name);
+  exactly(name, r.replies.map((x) => ack(x.n)));
+}
+// The structure of every row above: one gateway compaction per note, tool calls kept with their results, the session
+// file only appended to, and no provider text in the gateway log (N5).
+const PROVIDER_WORDS = ["exceeds the available context size", "prompt too long", "exceeded max context length", "SECRET-MARKER-642"];
+for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
+  const r = read(name);
+  check(`${name}: one gateway compaction for each window-full note`, windowFull(r).length === noteSizes(r).length, `${windowFull(r).length} compactions, ${noteSizes(r).length} notes`);
   const pairs = pairsBroken(r);
   check(`${name}: the gateway's compactions keep each tool call with its results`, pairs === "", pairs);
   const appended = appendOnly(name);
@@ -783,40 +864,23 @@ for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding"
   const leaked = PROVIDER_WORDS.filter((w) => r.log.some((l) => l.includes(w)));
   check(`${name}: no provider text reaches the gateway log`, leaked.length === 0, leaked.join(", "));
 }
-for (const name of MUST_NOTE) {
-  const r = read(name);
-  check(`${name}: a turn reaches a window-full note (the row's precondition)`, r.replies.some((x) => NOTE16.test(ownAnswer(r, x.n))), r.replies.map((x) => x.text.slice(0, 60)).join(" / "));
-}
-// The table's full turn is turn 2: its note, one gateway compaction, and turn 3 answers its own request.
-for (const name of TABLE) {
-  const r = read(name);
-  check(`${name}: the full turn gets a window-full note, and the next turn answers its own request`, NOTE16.test(answered(r, 2)) && ownAnswer(r, 3) === marker(3) && windowFull(r).length === 1, `${answered(r, 2).slice(0, 80)} / ${answered(r, 3).slice(0, 80)} / ${windowFull(r).length}`);
-}
-// No usage: the note's size and the compaction's sizing come from characters / 4 with the overhead, never 0.
+// No usage: the compaction's sizing comes from characters / 4 with the overhead, as at least the window, never 0.
 for (const name of ["full-nousage-all-sliding", "full-nousage-all-auto"]) {
-  const r = read(name);
-  const full = windowFull(r).map((c) => record(c).windowFull);
-  check(`${name}: with no provider count the gateway sizes from characters / 4, never from 0`, full.length > 0 && full.every((w) => w.measured === false && w.promptTokens > 1000) && r.replies.filter((x) => NOTE16.test(ownAnswer(r, x.n))).every((x) => !/about 0 tokens/.test(x.text)), JSON.stringify(full));
-}
-// B: a turn never answers with an earlier turn's answer.
-for (const name of ["o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...TABLE]) {
-  const r = read(name);
-  const wrong = r.replies.filter((x) => /ACK TURN-\d+/.test(x.text) && !ownAnswer(r, x.n).startsWith(marker(x.n)));
-  check(`${name}: no turn answers with an earlier turn's answer`, wrong.length === 0, wrong.map((x) => `${x.n}: ${x.text.slice(0, 60)}`).join("; "));
+  const full = windowFull(read(name)).map((c) => record(c).windowFull);
+  check(`${name}: with no provider count the gateway sizes from characters / 4, never from 0`, full.length === 1 && full[0].measured === false && full[0].floor === true && full[0].promptTokens >= 16384, JSON.stringify(full));
 }
 // S2-a and R5: answers cut off at the output cap are kept, with usage and without.
+const CUT = `ACK TURN-02 partial answer cut at the output cap ${"word ".repeat(400)}`.trim().replace(/\s+/g, " ").slice(0, 900);
 for (const name of ["cut-nousage", "cut-usage"]) {
-  const r = read(name);
-  check(`${name}: an answer cut off at the output cap is kept`, answered(r, 2).startsWith("ACK TURN-02 partial answer cut at the output cap") && !r.log.some((l) => l.includes("the turn ended without an answer")), answered(r, 2).slice(0, 120));
-  check(`${name}: the turns around it answer their own`, answered(r, 1) === "ACK TURN-01" && answered(r, 3) === "ACK TURN-03", `${answered(r, 1)} / ${answered(r, 3)}`);
+  exactly(name, [ack(1), CUT, ack(3)]);
+  check(`${name}: no window-full note is logged`, noteSizes(read(name)).length === 0, "a note was logged");
 }
 // Nit 7 and S2-3: a model smaller than the agent's instructions and tools (with Pi's 4,096): each turn says so once,
 // and nothing is compacted or retried for it.
 for (const [name, window] of [["w8-sliding", 8192], ["w8-auto", 8192], ["w4-sliding", 4096], ["w4-auto", 4096]]) {
   const r = read(name);
-  const overhead = new RegExp(`^This model's window is smaller than this agent's instructions and tools: they are about [\\d,]+ tokens, and the model can take about ${window.toLocaleString("en-US")} tokens in all\\. Choose a model with a larger window\\.$`);
-  const told = r.replies.filter((x) => overhead.test(x.text));
-  check(`${name}: every turn says the window is smaller than the instructions and tools`, r.replies.length === 3 && told.length === 3, r.replies.map((x) => x.text.slice(0, 80)).join(" / "));
+  const o = overheadSizes(r);
+  exactly(name, [0, 1, 2].map((i) => TEXT.overhead(o[i], window)));
   check(`${name}: nothing is compacted for it, and nothing loops`, windowFull(r).length === 0 && [1, 2, 3].every((n) => r.requests.filter((q) => q.turn === n && q.kind === "turn").length <= 2), `${windowFull(r).length} gateway compactions; requests ${JSON.stringify([1, 2, 3].map((n) => r.requests.filter((q) => q.turn === n && q.kind === "turn").length))}`);
 }
 // Condition 4: a message alone over the window keeps its own note, and the gateway compacts nothing after it.
@@ -824,12 +888,9 @@ for (const name of ["d-request", "d-request-summarized"]) {
   const r = read(name);
   check(`${name}: the gateway compacts nothing after a message too big on its own`, windowFull(r).length === 0 && !r.log.some((l) => l.includes("window_full: the gateway compacted")), `${windowFull(r).length} gateway compactions`);
 }
-// e-secret: its fifth turn (the newest request) ends with the note and is set aside; turn 6 says exactly that.
-{
-  const r = read("e-secret");
-  const expected = "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer. ACK TURN-06";
-  check("e-secret: the gateway compacts after the note, and the next turn says exactly what it set aside", windowFull(r).length === 1 && answered(r, 6) === expected, `${windowFull(r).length} / ${answered(r, 6).slice(0, 220)}`);
-}
+// e-secret: its fifth turn (the newest request, a 40,000-character paste, alone in the window) is told to ask for less
+// and set aside; turn 6 opens with the sentence and the previous-message clause, then answers.
+exactly("e-secret", [ack(1), ack(2), ack(3), ack(4), TEXT.ownTurn, `${TEXT.oneOwnTurn} ${ack(6)}`]);
 // #737: a provider's refusal of a turn (not a window-full one) echoing the request: the route line names the failure
 // by its status, code and length, and the provider's words reach neither stdout nor stderr (the gateway log).
 {
@@ -837,11 +898,23 @@ for (const name of ["d-request", "d-request-summarized"]) {
   check("route-secret: the refused turn's route line carries no provider text", r.log.some((l) => /\[mindstone\] \[route\] run \S+ failed \([^)]+\): provider error, status 400, code invalid_request_error, \d+ characters$/.test(l)) && !r.log.some((l) => l.includes("SECRET-MARKER-642")), r.log.filter((l) => l.includes("[route]")).join(" | ").slice(0, 300));
   check("route-secret: the turns around it answer their own", answered(r, 1) === "ACK TURN-01" && answered(r, 3) === "ACK TURN-03", `${answered(r, 1)} / ${answered(r, 3)}`);
 }
-// r16-many: four reads a turn on a 16,384-token model. With Pi's 4,096 left out of what Pi keeps after a cut, Pi has a
-// cut every turn: every turn answers its own request, with no note and no gateway compaction.
-for (const name of ["r16-many-sliding", "r16-many-auto"]) {
-  const r = read(name);
-  check(`${name}: every turn of four reads answers its own request`, allAnswer(r, 6) === "" && windowFull(r).length === 0, `${allAnswer(r, 6)} / ${windowFull(r).length} gateway compactions`);
+// The self-check (S2-4): no check in this file may match a user-visible text by a pattern. It fails on a regular
+// expression whose text starts like a note or a sentence (a "/" or "|" just before it, or inside new RegExp).
+{
+  const starts = ["To make" + " room", "This conver" + "sation", "This req" + "uest needs", "This mo" + "del's window", "This mes" + "sage alone", "Older mes" + "sages", "Your prev" + "ious message", "Your mes" + "sage is still"];
+  const lines = fs.readFileSync(process.env.CONTEXT_FILL_SMOKE, "utf8").split("\n");
+  const offenders = [];
+  lines.forEach((line, index) => {
+    for (const start of starts) {
+      let at = line.indexOf(start);
+      while (at >= 0) {
+        const before = line.slice(0, at);
+        if (/[/|]\^?\(?(\?:)?$/.test(before) || /new RegExp\(/.test(before)) offenders.push(`line ${index + 1}`);
+        at = line.indexOf(start, at + 1);
+      }
+    }
+  });
+  check("self-check: no pattern over a note or a sentence in this smoke", offenders.length === 0, offenders.slice(0, 5).join(", "));
 }
 for (const line of fs.readFileSync(`${root}/unit.txt`, "utf8").split("\n").filter(Boolean)) {
   if (line.startsWith("ok unit: ")) console.log(line);

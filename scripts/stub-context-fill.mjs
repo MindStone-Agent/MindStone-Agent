@@ -96,6 +96,11 @@ const LIMIT400 = Number(process.env.STUB_400_CHARS ?? 0);
 // STUB_ERROR_MARKER=TURN-NN: that turn's calls are refused with a 400 whose message echoes the request and carries
 // SECRET-MARKER-642 (not a window-full refusal): the gateway must never log the provider's words.
 const ERROR_MARKER = process.env.STUB_ERROR_MARKER;
+// STUB_SILENT=1: a turn's request this stub counts at the window or over is taken and answered with nothing (finish
+// "stop", its count as usage), as a provider that overflows silently does. STUB_ONE_TOKEN=<word>: the 1-token answer
+// at a full window (or at a 1-token budget) is that word instead of "I", as models answer ("Certainly").
+const SILENT = process.env.STUB_SILENT === "1";
+const ONE_TOKEN = process.env.STUB_ONE_TOKEN;
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -205,8 +210,10 @@ createServer((req, res) => {
       finish = "length"; completion = 1; reply = "Sure"; omitUsage = true;
     } else if (full === "silent") {
       finish = "stop"; completion = 0; reply = ""; usageInput = Math.max(promptTokens, WINDOW + 1);
+    } else if (!isSummary && SILENT && promptTokens >= WINDOW) {
+      finish = "stop"; completion = 0; reply = ""; usageInput = promptTokens;
     } else if ((LIMIT400 === 0 && promptTokens >= WINDOW * 0.99) || (!isSummary && MUTE_MARKER && marker === MUTE_MARKER)) {
-      finish = "length"; completion = 1; reply = "I";
+      finish = "length"; completion = 1; reply = ONE_TOKEN ?? "I";
     } else if (isSummary) {
       const mode = summaryMode();
       condenseAsked = users[0].includes(CONDENSE_ASK);
@@ -241,7 +248,7 @@ createServer((req, res) => {
     }
     if (!toolCall && completion === 0 && !full) {
       completion = finish === "length" && budget > 0 ? budget : count(reply);
-      if (!IGNORE_MAX && budget > 0 && completion > budget) { completion = budget; finish = "length"; reply = reply.match(TOKEN_RE).slice(0, budget).join(""); }
+      if (!IGNORE_MAX && budget > 0 && completion > budget) { completion = budget; finish = "length"; reply = budget === 1 && ONE_TOKEN ? ONE_TOKEN : reply.match(TOKEN_RE).slice(0, budget).join(""); }
     }
     if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, messages: messages.length, images, promptTokens, chars, budget, finish, completion, condenseAsked, previousHistoryTokens, full: full ?? null, tool: toolCall?.function?.arguments ?? null })}\n`);
     const usage = { prompt_tokens: usageInput, completion_tokens: completion, total_tokens: usageInput + completion };
