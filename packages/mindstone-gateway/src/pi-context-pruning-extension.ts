@@ -97,6 +97,11 @@ export type MindStonePiSessionBeforeCompactEvent = {
   customInstructions?: string;
   /** What started it: a manual compact (the gateway's own), the threshold, or overflow recovery. */
   reason?: "manual" | "threshold" | "overflow";
+  /**
+   * Whether Pi retries the turn's refused attempt after this compaction: true only on overflow recovery from an error or
+   * a length stop (agent-session.ts, _checkCompaction). A cancel there ends the turn; anywhere else Pi goes on.
+   */
+  willRetry?: boolean;
   signal?: AbortSignal;
 };
 
@@ -967,6 +972,14 @@ function systemTokens(ctx: MindStonePiSessionBeforeCompactContext): number {
 /** What a request carries besides its messages: the system prompt, the tool schemas and the summary it starts with. */
 type RequestOverhead = { system: number; tools: number; summary: number };
 
+/** Characters the fallback's note line adds to the summary it writes (fallbackNote: about 200 at most). */
+const FALLBACK_NOTE_CHARS = 200;
+
+/** The summary the fallback writes, in characters / 4: the previous summary unchanged plus its note line (#642). */
+function fallbackSummaryTokens(previousSummary: string | undefined): number {
+  return Math.ceil(((previousSummary?.length ?? 0) + FALLBACK_NOTE_CHARS) / 4);
+}
+
 /**
  * The room the fallback keeps (#642): Pi's keepRecentTokens, at most what the window leaves (less Pi's 4,096 and the
  * request's overhead, at the session's ratio), never below 0.
@@ -1076,7 +1089,7 @@ export function windowFullCompaction(input: {
   const previousRecord = previousEntry?.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
   const userSince = branch.slice(latest + 1).some((entry) => isMessageEntry(entry, "user"));
   const previousSummary = typeof previousEntry?.summary === "string" ? previousEntry.summary : undefined;
-  const summaryChars = (previousSummary?.length ?? 0) + 200;
+  const summaryChars = (previousSummary?.length ?? 0) + FALLBACK_NOTE_CHARS;
   const keptStart = previousEntry ? Math.max(0, branch.findIndex((entry) => entry.id === previousEntry.firstKeptEntryId)) : 0;
   const base = overhead.system + overhead.tools + Math.ceil(summaryChars / 4);
   const estimate = base + visibleTokens(branch, keptStart);
@@ -1267,6 +1280,20 @@ export function gatewaySetAside(branch: MindStonePiBranchEntry[], range?: { from
   };
 }
 
+/**
+ * What a turn's reply opens with (#642): every gateway compaction from just after the previous user turn up to this
+ * turn's request (`before` is the branch's length before the turn; its request is the first user message from there),
+ * read together by gatewaySetAside, so one reply says one sentence, and a turn two of them set aside in part (one at the
+ * end of the previous turn, one by Pi's check before this prompt) is counted once. Undefined when there is none.
+ */
+export function turnSetAside(branch: MindStonePiBranchEntry[], before: number): MindStoneSetAsideRecord | undefined {
+  const end = Math.min(Math.max(0, before), branch.length);
+  let priorUser = -1;
+  for (let index = end - 1; index >= 0; index -= 1) if (isMessageEntry(branch[index], "user")) { priorUser = index; break; }
+  const requestAt = branch.findIndex((entry, index) => index >= end && isMessageEntry(entry, "user"));
+  return gatewaySetAside(branch, { from: priorUser + 1, to: requestAt > end ? requestAt : end });
+}
+
 /** The fallback's line: what was left out, in counts and kinds, never their content. */
 export function fallbackNote(cause: NonNullable<MindStoneCompactionRecord["cause"]>, leftOut: NonNullable<MindStoneCompactionRecord["leftOut"]>): string {
   const kinds = [`${leftOut.user} from the user`, `${leftOut.assistant} from the assistant`, `${leftOut.toolResults} tool ${leftOut.toolResults === 1 ? "result" : "results"}`];
@@ -1294,7 +1321,7 @@ function fallbackCompaction(input: {
   const { preparation, record, cause, live } = input;
   const previous = preparation.previousSummary;
   // The summary this compaction writes starts what is kept; its note line is short and counted with it.
-  const summaryTokens = Math.ceil(((previous?.length ?? 0) + 200) / 4);
+  const summaryTokens = fallbackSummaryTokens(previous);
   const room = fallbackRoom(preparation, input.window, input.ratio, { ...input.overhead, summary: summaryTokens });
   const cut = fallbackCut(preparation, input.branch, live, room);
   const leftOut = { messages: 0, user: 0, assistant: 0, toolResults: 0, other: 0, currentTurn: 0 };
@@ -1422,16 +1449,21 @@ export function createMindStoneCompactionExtension(compaction?: MindStonePiCompa
       const record: MindStoneCompactionRecord = { path: "model", historyCall, condensed, previousHistoryTokens: previousTokens.tokens, historyBudget: budgets.history, turnPrefixBudget: budgets.turnPrefix };
       if (sessionRatio && sessionRatio.used !== sessionRatio.raw) record.ratioClamped = sessionRatio;
       const failed = (cause: NonNullable<MindStoneCompactionRecord["cause"]>): MindStonePiSessionBeforeCompactResult | undefined => {
-        // The turn's own request, kept whole, is over the window by itself (with the summary the model is sent now): no
-        // cut can make room for it, so the fallback leaves nothing earlier out and writes no compaction (the history
-        // stays as it was). The request, which can never be sent, is left out of what later turns send with anything
-        // of its turn after it (no answer without its question; Pi has already left out the failed attempt), by a
-        // context edit (the session keeps it), and the turn is answered with the too-long note.
-        const tooLarge = requestOverWindow(branch, undefined, window, ratio, { ...overhead, summary: Math.ceil((preparation.previousSummary?.length ?? 0) / 4) }, live);
+        // The turn's own request, kept whole, is over the window by itself (with the summary the fallback would send: the
+        // previous one and its note): no cut can make room for it, so the fallback leaves nothing earlier out and writes
+        // no compaction (the history stays as it was). Only on Pi's overflow recovery of a refused attempt (willRetry)
+        // does the cancel end the turn: there the request, which can never be sent, is left out of what later turns send
+        // with anything of its turn after it (no answer without its question; Pi has already left out the failed
+        // attempt), by a context edit (the session keeps it), and the turn is answered with the too-long note. Anywhere
+        // else (Pi's threshold between tool calls, or after an answered run) Pi goes on after the cancel or the turn was
+        // answered: the request stays in view and nothing is noted; a refusal later comes back here as overflow.
+        const tooLarge = requestOverWindow(branch, undefined, window, ratio, { ...overhead, summary: fallbackSummaryTokens(preparation.previousSummary) }, live);
         if (tooLarge) {
-          const request = turnInProgress(branch)?.units.flatMap((unit) => unit.ids) ?? [];
-          if (request.length > 0) runtime.omit?.(request);
-          runtime.requestTooLarge?.(tooLarge, event.reason);
+          if (event.reason === "overflow" && event.willRetry === true) {
+            const request = turnInProgress(branch)?.units.flatMap((unit) => unit.ids) ?? [];
+            if (request.length > 0) runtime.omit?.(request);
+            runtime.requestTooLarge?.(tooLarge, event.reason);
+          }
           return { cancel: true };
         }
         const written = fallbackCompaction({ preparation, branch, record, cause, runtime, live, window, ratio, overhead });

@@ -13,7 +13,7 @@ import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySou
 import { sinkRefusalFor } from "./egress-guard.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { PI_CONTEXT_SAFETY_TOKENS, SUMMARY_RATIO_RANGE, bindMindStoneCompactionRuntime, buildMindStonePiExtensionFactories, gatewaySetAside, requestOverheadTokens, summaryWrittenTokens, windowFullCompaction, windowSessionModel, type MindStoneCompactionRecord, type MindStoneCompactionRuntime, type MindStonePiBranchEntry, type MindStonePiCompactionResult, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { PI_CONTEXT_SAFETY_TOKENS, SUMMARY_RATIO_RANGE, bindMindStoneCompactionRuntime, buildMindStonePiExtensionFactories, requestOverheadTokens, summaryWrittenTokens, turnSetAside, windowFullCompaction, windowSessionModel, type MindStoneCompactionRecord, type MindStoneCompactionRuntime, type MindStonePiBranchEntry, type MindStonePiCompactionResult, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { openPiSessionManager } from "./pi-session-tree-repair.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -2207,8 +2207,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // The request's overhead is known now: Pi's keep-recent room is bounded with it too (#642).
       const requestOverhead = piSessionRequestOverhead(session);
       boundPiKeepRecentByOverhead({ settingsManager: settingsManager as PiSettingsManagerLike, model, overheadTokens: sumOverhead(requestOverhead) });
-      // A gateway compaction since the last user turn (after the last turn's window-full note, or its fallback) left
-      // messages out: this turn says what it set aside, once (#642).
+      // A gateway compaction since the last user turn (after the last turn's window-full note, or its fallback, or by
+      // Pi's check before this prompt) left messages out: this turn says what they set aside, once (#642).
       const branchNow = (): MindStonePiBranchEntry[] => {
         try {
           return (sessionManager as { getBranch?(): MindStonePiBranchEntry[] }).getBranch?.() ?? [];
@@ -2216,7 +2216,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           return [];
         }
       };
-      const setAsideTurns = gatewaySetAside(branchNow());
       try {
         if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], [...sandboxTools, ...turnTools], PI_BUILTIN_TOOL_NAMES);
         else assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
@@ -2329,11 +2328,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
             return undefined;
           }
         };
-        // A gateway compaction written by Pi's check before the prompt (between turns, before this turn's request) is
-        // said on this turn: no later turn would read it (#642).
-        const branchAfter = branchNow();
-        const requestAt = branchAfter.findIndex((entry, index) => index >= branchBefore && entry.type === "message" && entry.message?.role === "user");
-        const setAsideNow = requestAt > branchBefore ? gatewaySetAside(branchAfter, { from: branchBefore, to: requestAt }) : undefined;
+        // Every gateway compaction since the previous turn's request, up to this turn's, said together in one sentence:
+        // those written at the end of the previous turn and those Pi's check before the prompt wrote (no later turn would
+        // read them) (#642).
+        const setAside = turnSetAside(branchNow(), branchBefore);
         let text = modelText;
         if (requestTooLarge && finalStop !== "stop" && finalStop !== "toolUse") {
           // The message alone is over the window: it keeps its own note, and nothing is compacted (nothing loops). When
@@ -2370,8 +2368,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           else if (outcome && "compaction" in outcome) console.warn("[mindstone] [compaction] window_full: the gateway's compaction after the note could not be written");
           else if (outcome) console.warn(piWindowFullCompactionLogLine(outcome));
         }
-        if (setAsideNow !== undefined && text.trim()) text = `${piSetAsideSentence(setAsideNow)}\n\n${text}`;
-        if (setAsideTurns !== undefined && text.trim()) text = `${piSetAsideSentence(setAsideTurns)}\n\n${text}`;
+        if (setAside !== undefined && text.trim()) text = `${piSetAsideSentence(setAside)}\n\n${text}`;
         // Data classification stopped the last call (a payload, a fallback, a compaction): the turn ends
         // as refused, whatever text earlier rounds wrote, so the gateway says why and records it (#324 PR 3).
         const stoppedByClassification = piSessionFinalModelError(capture);
