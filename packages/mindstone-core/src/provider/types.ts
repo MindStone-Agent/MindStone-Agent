@@ -22,6 +22,8 @@ export type MindStoneProviderInfo = {
   authStatus?: MindStoneProviderAuthStatus;
   modelCount: number;
   availableModelCount: number;
+  /** Why the provider isn't used for its key sources (the rule and the fix), when it is refused; never a value. */
+  refused?: string;
 };
 
 export type MindStoneChatMessage = {

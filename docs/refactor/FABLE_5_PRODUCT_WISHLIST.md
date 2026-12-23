@@ -164,7 +164,7 @@ Knowledgebase v1:
 - ingest/index status;
 - source metadata/citations;
 - dedicated KB search path;
-- KB summaries/pointers eligible for Auto Recall;
+- KB summaries/pointers eligible for Ranked Recall;
 - smoke for ingest/search/citation.
 
 Tracked in issue:

@@ -27,7 +27,7 @@
  * - The log line has counts only: never a key, an address or a reply.
  */
 
-import { LOCAL_PROVIDER_PRESETS, ollamaChatModelIds, readIsolatedModelsConfig, recordIsolatedModelInputs } from "@mindstone-agent/core";
+import { LOCAL_PROVIDER_PRESETS, MODELS_JSON_BUSY, MODELS_JSON_LINK, ollamaChatModelIds, readIsolatedModelsConfig, recordIsolatedModelInputs } from "@mindstone-agent/core";
 
 /** Each lookup's own limit. */
 export const START_CHECK_REQUEST_MS = 4_000;
@@ -183,7 +183,7 @@ export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityChec
         continue;
       }
       if (written.error) {
-        result.notWritten = written.error === "models.json is a link" ? "models.json is a link" : "models.json can't be read";
+        result.notWritten = written.error === MODELS_JSON_LINK || written.error === MODELS_JSON_BUSY ? written.error : "models.json can't be read";
         continue;
       }
       result.recorded = written.recorded.length;

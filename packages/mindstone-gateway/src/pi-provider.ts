@@ -9,7 +9,8 @@ import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { recordPiModelCall } from "./usage-ledger.js";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
+import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
+import { sinkRefusalFor } from "./egress-guard.js";
 
 type PiModel = {
   id: string;
@@ -353,13 +354,23 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const all = registry.getAll();
     const available = registry.getAvailable();
     const providers = [...new Set(all.map((model) => model.provider))].sort((a, b) => registry.getProviderDisplayName(a).localeCompare(registry.getProviderDisplayName(b)));
-    return providers.map((provider) => ({
-      id: provider,
-      name: registry.getProviderDisplayName(provider),
-      authStatus: registry.getProviderAuthStatus(provider),
-      modelCount: all.filter((model) => model.provider === provider).length,
-      availableModelCount: available.filter((model) => model.provider === provider).length,
-    }));
+    // A provider refused under the stored secret ownership rule is listed as not configured and with nothing
+    // available, with the reason and the fix: its refused value can be one Pi's resolver never sees (a stored
+    // credential's env). Every other key source refusal is Pi's own to report (its policy and resolver).
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    return providers.map((provider) => {
+      const ownerRefusal = refused.has(provider) ? crossOwnerSecretRefusal(this.#agentDir, provider) : undefined;
+      // A refusal at the network (the outbound guard) shows here too, so the list agrees with what is sent.
+      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : sinkRefusalFor(`provider:${provider}`);
+      return {
+        id: provider,
+        name: registry.getProviderDisplayName(provider),
+        authStatus: refusal ? { configured: false } : registry.getProviderAuthStatus(provider),
+        modelCount: all.filter((model) => model.provider === provider).length,
+        availableModelCount: refusal ? 0 : available.filter((model) => model.provider === provider).length,
+        ...(refusal ? { refused: refusal } : {}),
+      };
+    });
   }
 
   async listModelsForProvider(provider: string): Promise<MindStoneModelInfo[]> {

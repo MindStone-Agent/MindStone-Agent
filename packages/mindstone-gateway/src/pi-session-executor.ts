@@ -9,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
+import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
+import { sinkRefusalFor } from "./egress-guard.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -1454,13 +1455,23 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     const all = registry.getAll();
     const available = registry.getAvailable();
     const providers = [...new Set(all.map((model) => model.provider))].sort((a, b) => registry.getProviderDisplayName(a).localeCompare(registry.getProviderDisplayName(b)));
-    return providers.map((provider) => ({
-      id: provider,
-      name: registry.getProviderDisplayName(provider),
-      authStatus: registry.getProviderAuthStatus(provider) as MindStoneProviderInfo["authStatus"],
-      modelCount: all.filter((model) => model.provider === provider).length,
-      availableModelCount: available.filter((model) => model.provider === provider).length,
-    }));
+    // A provider refused under the stored secret ownership rule is listed as not configured and with nothing
+    // available, with the reason and the fix: its refused value can be one Pi's resolver never sees (a stored
+    // credential's env). Every other key source refusal is Pi's own to report (its policy and resolver).
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    return providers.map((provider) => {
+      const ownerRefusal = refused.has(provider) ? crossOwnerSecretRefusal(this.#agentDir, provider) : undefined;
+      // A refusal at the network (the outbound guard) shows here too, so the list agrees with what is sent.
+      const refusal = ownerRefusal ? providerKeySourceRefusal(this.#agentDir, provider) ?? ownerRefusal : sinkRefusalFor(`provider:${provider}`);
+      return {
+        id: provider,
+        name: registry.getProviderDisplayName(provider),
+        authStatus: refusal ? { configured: false } : registry.getProviderAuthStatus(provider) as MindStoneProviderInfo["authStatus"],
+        modelCount: all.filter((model) => model.provider === provider).length,
+        availableModelCount: refusal ? 0 : available.filter((model) => model.provider === provider).length,
+        ...(refusal ? { refused: refusal } : {}),
+      };
+    });
   }
 
   /** The model an id names in Pi's registry, without any fallback: undefined when the registry doesn't have it. */

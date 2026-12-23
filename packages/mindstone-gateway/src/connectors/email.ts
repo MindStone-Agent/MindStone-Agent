@@ -390,7 +390,7 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
     tokenEnv: ctx.channelConfig[envKey],
     tokenFile: ctx.channelConfig[fileKey],
   });
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "email", fileSetting: fileKey }) : undefined;
   if (!resolved?.present) {
     throw new ConnectorConfigError(`email ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present ? `: ${resolved.error}` : ""}`);
   }

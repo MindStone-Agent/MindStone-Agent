@@ -294,9 +294,9 @@ The preferred order is:
 - [x] Decide LanceDB vs sqlite-vec support order.
   - Default local direction is SQLite/sqlite-vec; LanceDB remains optional/compatibility-oriented.
 - [ ] Port SCRI recall query/scoring/dedup/context-budget behavior.
-  - [x] First-pass local autoRecall query/scoring/context-budget insertion is implemented for deterministic smoke tests.
-  - [x] File-backed structured memory, journals, `memory/MEMORY.md`, and `LOG.md` can feed local autoRecall.
-  - [x] SQLite-index-backed recall can feed autoRecall when `memory.vectorStore` is `sqlite-vec`.
+  - [x] First-pass local Ranked Recall query/scoring/context-budget insertion is implemented for deterministic smoke tests.
+  - [x] File-backed structured memory, journals, `memory/MEMORY.md`, and `LOG.md` can feed local Ranked Recall.
+  - [x] SQLite-index-backed recall can feed Ranked Recall when `memory.vectorStore` is `sqlite-vec`.
   - [x] Embedding-backed SQLite recall works over stored embeddings using JS cosine similarity.
   - [x] First-pass SCRI ranking/dedup works with diagnostics.
   - [x] sqlite-vec capability/fallback diagnostics are implemented.
@@ -304,8 +304,8 @@ The preferred order is:
 - [ ] Add dream-cycle hook for compaction/session/pruning boundary.
 - [x] Implement sliding-window prompt pruning: trigger at `ceilingPercent`, prune toward `floorPercent`, retain `minRecentMessages`, preserve transcript.
 - [x] Connect sliding-window prompt selection to router prompt messages for mock and Pi provider modes.
-- [x] Implement first-pass auto-recall prompt insertion behind `memory.autoRecall` for local deterministic memory docs.
-- [ ] Implement real vector-backed auto-recall prompt insertion behind `memory.autoRecall`.
+- [x] Implement first-pass Ranked Recall prompt insertion behind `memory.autoRecall` for local deterministic memory docs.
+- [ ] Implement real vector-backed Ranked Recall prompt insertion behind `memory.autoRecall`.
   - [x] First-pass SQLite-index-backed recall insertion is implemented.
   - [x] Embedding-backed recall over SQLite-stored vectors is implemented.
   - [ ] sqlite-vec extension nearest-neighbor search remains pending.
@@ -337,7 +337,7 @@ The preferred order is:
   - `mindstone doctor` reports sqlite-vec availability or explicit JS-cosine/lexical fallback.
 - [x] Add tests for recall injection formatting.
 - [x] Add smoke test for SCRI active-context dedup, candidate dedup, and score diagnostics.
-- [x] Document thin standing context, ephemeral auto-recall, on-demand recall, structured memory, journals, LOG, and vectorization strategy in `docs/refactor/MEMORY_STRATEGY.md`.
+- [x] Document thin standing context, ephemeral Ranked Recall, on-demand recall, structured memory, journals, LOG, and vectorization strategy in `docs/refactor/MEMORY_STRATEGY.md`.
 
 ### Candidate files
 
