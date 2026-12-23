@@ -1,6 +1,6 @@
 {
   "name": "mindstone-agent",
-  "version": "0.3.15-beta",
+  "version": "0.3.16-beta",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
@@ -83,6 +83,7 @@
     "smoke:install-signing-key-harness-selftest": "./scripts/smoke-install-signing-key-harness-selftest.sh",
     "check:install-signing-key-parity": "node scripts/check-install-signing-key-parity.mjs --selftest",
     "check:mutation-anchors": "./scripts/check-mutation-anchors.sh",
+    "check:port-listeners": "./scripts/check-port-listeners.sh",
     "check:agent-file-paths": "node scripts/check-agent-file-paths.mjs",
     "smoke:mutation-anchors-check": "./scripts/smoke-mutation-anchors-check.sh",
     "smoke:console-identity-old-gateway": "./scripts/smoke-console-identity-old-gateway.sh",

@@ -33,6 +33,9 @@
 # Binds base+127 and base+128: run one smoke at a time. Synthetic keys only; no live model calls.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The processes listening on a port, through lsof or ss; on a host with neither the smoke stops here, saying so (#705).
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-ollama-cloud-vision.XXXXXX")"
 TEMP_RUNTIME="$(cd "${TEMP_RUNTIME}" && pwd -P)"
@@ -49,10 +52,10 @@ stop_gateway() {
     wait "${gateway_pid}" >/dev/null 2>&1 || true
     unset gateway_pid
   fi
-  # Only when something still answers on the port: lsof can take minutes on a busy machine, so it is
+  # Only when something still answers on the port: lsof can take minutes on a busy machine, so the lookup is
   # skipped when the gateway is gone, and given 5 seconds when it isn't.
   if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:${GATEWAY_PORT}/health" 2>/dev/null; then
-    for pid in $(perl -e 'alarm 5; exec @ARGV' lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+    PORT_LISTENERS_TIMEOUT=5 stop_port_listeners "${GATEWAY_PORT}"
   fi
   local took=$(( $(date +%s) - began ))
   [[ "${took}" -lt 5 ]] || echo "time: stopping the gateway took ${took} s"
