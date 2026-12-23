@@ -777,8 +777,8 @@ export type PiWindowFullNote = "made_room" | "own_turn" | "no_room" | "overhead"
  * again; when the turn's own work filled the window it says to ask for less; with nothing it could set aside it keeps
  * the earlier advice; when the instructions and tools alone are over the window it says to choose a larger one.
  */
-export function piWindowFullReply(note: PiWindowFullNote, size: { tokens: number; window: number; floor?: boolean; overheadTokens?: number; requestSetAside?: boolean }): string {
-  if (note === "overhead") return piOverheadOverWindowReply({ tokens: size.overheadTokens ?? 0, window: size.window });
+export function piWindowFullReply(note: PiWindowFullNote, size: { tokens: number; window: number; floor?: boolean; overheadTokens?: number; reserve?: number; requestSetAside?: boolean }): string {
+  if (note === "overhead") return piOverheadOverWindowReply({ tokens: size.overheadTokens ?? 0, window: size.window, reserve: size.reserve });
   if (note === "own_turn") return "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window.";
   if (note === "made_room") return `This conversation was too long for the model to answer${piWindowSizePart(size)}. ${piMadeRoomAdvice(size.requestSetAside !== false)}`;
   return piMuteTurnReply(size);
@@ -801,20 +801,24 @@ export function piMuteTurnLogLine(size: { tokens: number; window: number; floor?
  * nothing of it is cut. Says how big it is and what to do.
  */
 export function piRequestTooLargeReply(tooLarge: { tokens: number; window: number }): string {
-  // Never 0: a window that isn't known is left out.
-  const can = tooLarge.window > 0 ? `, and the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer` : "";
-  return `This message alone is too long for the model: with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens${can}. Shorten it, or choose a model with a larger window.`;
-}
-/**
+  // Never 0: a size that isn't known is left out, and so is a window that isn't.
+  const size = tooLarge.tokens > 0 ? `with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens` : "";
+  const can = tooLarge.window > 0 ? `the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer` : "";
+  const sizes = [size, can].filter(Boolean).join(", and ");
+  return `This message alone is too long for the model${sizes ? `: ${sizes}` : ""}. Shorten it, or choose a model with a larger window.`;
+}/**
  * The reply when the agent's instructions and tools alone are over the model's window (#642): no turn can be answered
  * on this model, whatever is left out, so it says to choose a larger window, not to start a new chat.
  */
-export function piOverheadOverWindowReply(size: { tokens: number; window: number }): string {
-  // Never 0: a size that isn't known is left out, and so is a window that isn't.
-  const sizes = [size.tokens > 0 ? `they are about ${size.tokens.toLocaleString("en-US")} tokens` : "", size.window > 0 ? `the model can take about ${size.window.toLocaleString("en-US")} tokens in all` : ""].filter(Boolean).join(", and ");
-  return `This model's window is smaller than this agent's instructions and tools${sizes ? `: ${sizes}` : ""}. Choose a model with a larger window.`;
-}
-/**
+export function piOverheadOverWindowReply(size: { tokens: number; window: number; reserve?: number }): string {
+  // The reserve is what the verdict subtracted (windowFullCompaction: PI_CONTEXT_SAFETY_TOKENS). Never 0: a size that
+  // isn't known is left out, and so is a window that isn't (and with it what the window leaves).
+  const reserve = size.reserve ?? PI_CONTEXT_SAFETY_TOKENS;
+  const overhead = size.tokens > 0 ? `they are about ${size.tokens.toLocaleString("en-US")} tokens` : "";
+  const window = size.window > 0 ? `the model can take about ${size.window.toLocaleString("en-US")} tokens in all, which leaves less than the ${reserve.toLocaleString("en-US")} it keeps for its answer` : "";
+  const sizes = [overhead, window].filter(Boolean).join(", and ");
+  return `This model's window is too small for this agent's instructions and tools${sizes ? `: ${sizes}` : ""}. Choose a model with a larger window.`;
+}/**
  * The sentence the turn after the gateway's window-full compaction starts with (#642): what was set aside, said once.
  * The turns stay in the conversation's saved history (the session file is only appended to); the model no longer sees
  * them.
@@ -2307,7 +2311,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           // the instructions and tools alone leave no room, that is the note instead.
           const outcome = windowFullOutcome();
           if (outcome && "skipped" in outcome && outcome.skipped === "overhead_over_window") {
-            text = piWindowFullReply("overhead", { tokens: requestTooLarge.tokens, window, overheadTokens: outcome.overheadTokens });
+            text = piWindowFullReply("overhead", { tokens: requestTooLarge.tokens, window, overheadTokens: outcome.overheadTokens, reserve: outcome.reserveTokens });
             console.warn(piMuteTurnLogLine({ tokens: requestTooLarge.tokens, window }, "overhead"));
             console.warn(piWindowFullCompactionLogLine(outcome));
           } else {
@@ -2319,7 +2323,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           const estimated = outcome ? ("skipped" in outcome ? outcome.promptTokens : outcome.compaction.tokensBefore) : 0;
           // No count for this request: what is said is a floor, at least the window (never 0, even unread).
           const floor = promptCount === 0;
-          const size = { tokens: floor ? Math.max(estimated, window) : promptCount, window, floor, overheadTokens: outcome && "skipped" in outcome ? outcome.overheadTokens : undefined, requestSetAside: outcome && "compaction" in outcome ? outcome.compaction.details.mindstone.windowFull?.lastRequestSetAside === true : true };
+          const size = { tokens: floor ? Math.max(estimated, window) : promptCount, window, floor, overheadTokens: outcome && "skipped" in outcome ? outcome.overheadTokens : undefined, reserve: outcome && "skipped" in outcome ? outcome.reserveTokens : undefined, requestSetAside: outcome && "compaction" in outcome ? outcome.compaction.details.mindstone.windowFull?.lastRequestSetAside === true : true };
           let note: PiWindowFullNote = outcome && "skipped" in outcome && outcome.skipped === "overhead_over_window" ? "overhead" : "no_room";
           if (outcome && "compaction" in outcome) {
             try {

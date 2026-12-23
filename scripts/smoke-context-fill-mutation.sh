@@ -78,6 +78,7 @@ the made_room advice ignores a request still in view|packages/mindstone-gateway/
 the own-turn clause says send it again|packages/mindstone-gateway/src/pi-session-executor.ts|  return setAside.ownTurnOnly|  return false && setAside.ownTurnOnly|full-llama400-sliding: every turn says exactly what it should;unit: note text, exactly: the sentence after an own_turn set-aside
 the note leaves out the 4,096 kept for its answer|packages/mindstone-gateway/src/pi-session-executor.ts| tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer`;| tokens in all`;|f-mute: a turn that ends at the window with nothing written gets the note;unit: note text, exactly: made_room, request set aside, a count
 the made_room advice never says to send it again|packages/mindstone-gateway/src/pi-session-executor.ts|piMadeRoomAdvice(size.requestSetAside !== false)|piMadeRoomAdvice(false)|set-aside-sliding: every turn says exactly what it should;unit: note text, exactly: made_room, request set aside, a count
+the overhead note says a literal 4,096|packages/mindstone-gateway/src/pi-session-executor.ts|which leaves less than the ${reserve.toLocaleString("en-US")} it keeps for its answer|which leaves less than the 4,096 it keeps for its answer|unit: note text, exactly: the instructions-and-tools note says the reserve the verdict subtracted (2,048 here), not a fixed 4,096
 EOT
 
 # mutate <file> <find> <replace> <target>: the edit, refused unless the text is there exactly once.

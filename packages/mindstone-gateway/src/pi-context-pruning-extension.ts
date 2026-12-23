@@ -1047,7 +1047,7 @@ export function windowFullCompaction(input: {
   window: number;
   promptTokens?: number;
   overhead: { system: number; tools: number };
-}): { compaction: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; details: { readFiles: string[]; modifiedFiles: string[]; mindstone: MindStoneCompactionRecord } } } | { skipped: MindStoneWindowFullSkip; overheadTokens: number; promptTokens: number } {
+}): { compaction: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; details: { readFiles: string[]; modifiedFiles: string[]; mindstone: MindStoneCompactionRecord } } } | { skipped: MindStoneWindowFullSkip; overheadTokens: number; promptTokens: number; reserveTokens: number } {
   const { branch, window, overhead } = input;
   let latest = -1;
   for (let index = branch.length - 1; index >= 0; index -= 1) if (branch[index]?.type === "compaction") { latest = index; break; }
@@ -1088,10 +1088,10 @@ export function windowFullCompaction(input: {
   const reached = turnCount === 0 && window > 0 ? [window / Math.max(1, estimate)] : [];
   const ratio = Math.max(1, ...ratios, ...reached);
   const promptTokens = turnCount > 0 ? turnCount : Math.ceil(estimate * ratio);
-  if (previousRecord?.cause === "window_full" && !userSince) return { skipped: "already_compacted", overheadTokens, promptTokens };
+  if (previousRecord?.cause === "window_full" && !userSince) return { skipped: "already_compacted", overheadTokens, promptTokens, reserveTokens: PI_CONTEXT_SAFETY_TOKENS };
   // Pi keeps 4,096 of the window for the reply (PI_CONTEXT_SAFETY_TOKENS): instructions and tools at or over the rest
   // leave no room however much is set aside.
-  if (!(window > 0) || overheadTokens + PI_CONTEXT_SAFETY_TOKENS >= window) return { skipped: "overhead_over_window", overheadTokens, promptTokens };
+  if (!(window > 0) || overheadTokens + PI_CONTEXT_SAFETY_TOKENS >= window) return { skipped: "overhead_over_window", overheadTokens, promptTokens, reserveTokens: PI_CONTEXT_SAFETY_TOKENS };
   const room = Math.max(0, Math.floor(((window - PI_CONTEXT_SAFETY_TOKENS) / ratio - overhead.system - overhead.tools - Math.ceil(summaryChars / 4)) / 2));
   const omittedByEdit = new Set(branch.filter((entry) => entry.type === "context_edit" && entry.replacement === null && entry.targetId).map((entry) => entry.targetId as string));
   const sent = (entry: MindStonePiBranchEntry | undefined): boolean => entry?.type === "message" && Boolean(entry.message) && entry.message?.role !== "system" && !(entry.id && omittedByEdit.has(entry.id));
@@ -1100,7 +1100,7 @@ export function windowFullCompaction(input: {
   const nothingFits = !branch.slice(keepFrom).some((entry) => isMessageEntry(entry, "user") && sent(entry));
   const setAsideEnd = nothingFits ? branch.length : keepFrom;
   const setAside = branch.slice(keptStart, setAsideEnd).map((entry, offset) => ({ entry, index: keptStart + offset })).filter(({ entry }) => sent(entry));
-  if (setAside.length === 0 || (!nothingFits && !branch[keepFrom]?.id)) return { skipped: "nothing_to_leave_out", overheadTokens, promptTokens };
+  if (setAside.length === 0 || (!nothingFits && !branch[keepFrom]?.id)) return { skipped: "nothing_to_leave_out", overheadTokens, promptTokens, reserveTokens: PI_CONTEXT_SAFETY_TOKENS };
   const leftOutMessages = setAside.map(({ entry }) => entry.message as MindStonePiContextMessage);
   const leftOut = { messages: 0, user: 0, assistant: 0, toolResults: 0, other: 0, currentTurn: 0 };
   countMessages(leftOutMessages, leftOut);
