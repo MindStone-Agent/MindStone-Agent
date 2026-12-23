@@ -118,7 +118,8 @@ export type MindStonePiSessionBeforeCompactContext = {
 export type MindStonePiCompactionSafeguardResult = {
   compaction: {
     summary: string;
-    firstKeptEntryId?: string;
+    /** Null keeps nothing: Pi's appendCompaction points the cut at the compaction itself. */
+    firstKeptEntryId?: string | null;
     tokensBefore?: number;
     usage?: unknown;
     details: {
@@ -606,11 +607,10 @@ export type MindStoneCompactionRecord = {
   /** Between turns, what Pi's cut kept was over the window by itself (an earlier turn too big to send): it was left out. */
   oversizedTurnLeftOut?: { tokens: number; window: number; messages: number };
   /**
-   * Between turns, the cut moved back to keep a tool call with its results (a turn stopped between them), and what it
-   * keeps is over the model's window by itself. A turn that then can't be answered ends with the window-full note, and
-   * the gateway's compaction after that note leaves them out.
+   * Between turns, not even the newest whole turn fit the room: nothing was kept (firstKeptEntryId null), so the model
+   * is never sent a reply or a tool call without the request it answered.
    */
-  keptOverWindow?: boolean;
+  keptNothing?: boolean;
   /**
    * The gateway's compaction after a window-full note (cause "window_full"): the turns it set aside, the prompt tokens
    * it was sized from (the provider's count when `measured`, else characters / 4 with the request's overhead), the
@@ -884,19 +884,18 @@ function visibleTokens(branch: MindStonePiBranchEntry[], from: number): number {
 }
 
 /**
- * Between turns (no turn in progress): the newest whole turns that fit the room, from no earlier than `from`. When
- * not even the newest fits, nothing is kept: the cut is the branch's last entry, which the model isn't sent. A cut never
- * starts on a tool result whose call it would leave out (a turn stopped between a call and its answer): it moves back
- * to the call.
+ * Between turns (no turn in progress): where the newest whole turns that fit the room start, from no earlier than
+ * `from`. It is always a request, so what is kept never starts on a reply, a tool call or a tool result without the
+ * request they answer. Undefined when not even the newest whole turn fits: nothing is kept (the caller writes
+ * firstKeptEntryId null), never the newest turn's answer without its question.
  */
-function wholeTurnsCut(branch: MindStonePiBranchEntry[], from: number, room: number): number {
-  let keepFrom = branch.length - 1;
+function wholeTurnsCut(branch: MindStonePiBranchEntry[], from: number, room: number): number | undefined {
+  let keepFrom: number | undefined;
   for (let index = branch.length - 1; index >= Math.max(0, from); index -= 1) {
     if (!isMessageEntry(branch[index], "user")) continue;
     if (visibleTokens(branch, index) > room) break;
     keepFrom = index;
   }
-  while (keepFrom > 0 && isMessageEntry(branch[keepFrom], "toolResult")) keepFrom -= 1;
   return keepFrom;
 }
 
@@ -912,15 +911,16 @@ function fallbackCut(
   branch: MindStonePiBranchEntry[],
   live: boolean,
   room: number,
-): { firstKeptEntryId: string; omitted: TurnUnit[]; olderLeftOut: MindStonePiContextMessage[]; latestExchangeOmitted: boolean } | undefined {
+): { firstKeptEntryId: string | null; omitted: TurnUnit[]; olderLeftOut: MindStonePiContextMessage[]; latestExchangeOmitted: boolean } | undefined {
   const turn = turnInProgress(branch);
   const cutAt = branch.findIndex((entry) => entry.id === preparation.firstKeptEntryId);
   if (!turn || cutAt < 0) return undefined;
   if (!live) {
-    // No turn is in progress: the newest turn is a finished one, and turns are kept or left out whole.
+    // No turn is in progress: the newest turn is a finished one, and turns are kept or left out whole. When not even
+    // the newest fits, nothing is kept (null), as the window-full compaction does: no answer without its question.
     const keepFrom = wholeTurnsCut(branch, cutAt, room);
-    const olderLeftOut = branch.slice(cutAt, keepFrom).flatMap((entry) => (entry.type === "message" && entry.message && entry.message.role !== "system" ? [entry.message] : []));
-    return { firstKeptEntryId: branch[keepFrom]!.id as string, omitted: [], olderLeftOut, latestExchangeOmitted: false };
+    const olderLeftOut = branch.slice(cutAt, keepFrom ?? branch.length).flatMap((entry) => (entry.type === "message" && entry.message && entry.message.role !== "system" ? [entry.message] : []));
+    return { firstKeptEntryId: keepFrom === undefined ? null : (branch[keepFrom]!.id as string), omitted: [], olderLeftOut, latestExchangeOmitted: false };
   }
   let used = turn.units.filter((unit) => unit.request).reduce((total, unit) => total + unit.tokens, 0);
   let stopped = false;
@@ -1021,18 +1021,6 @@ const FALLBACK_CAUSE_TEXT: Record<NonNullable<MindStoneCompactionRecord["cause"]
   window_full: "the model's window was full",
 };
 
-/**
- * Whether what a between-turns cut keeps from `keepFrom` starts on a tool call the cut moved back to (a turn stopped
- * between a call and its results, N4) and is over the model's window by itself: characters / 4 at the ratio, with the
- * request's overhead and Pi's 4,096.
- */
-function keptOverWindow(branch: MindStonePiBranchEntry[], keepFrom: number, window: number, ratio: number, overhead: RequestOverhead): boolean {
-  if (!(window > 0) || keepFrom < 0) return false;
-  if (!isMessageEntry(branch[keepFrom], "assistant") || !isMessageEntry(branch[keepFrom + 1], "toolResult")) return false;
-  const tokens = Math.ceil((visibleTokens(branch, keepFrom) + overhead.system + overhead.tools + overhead.summary) * ratio);
-  return tokens + PI_CONTEXT_SAFETY_TOKENS > window;
-}
-
 /** The request's overhead in characters / 4: the system prompt and the tool schemas, as the model is sent them. */
 export function requestOverheadTokens(systemPrompt: string | undefined, tools: Array<{ name: string; description?: string; parameters?: unknown }>): { system: number; tools: number } {
   const system = Math.ceil((systemPrompt ?? "").length / 4);
@@ -1129,7 +1117,7 @@ export function windowFullCompaction(input: {
   const room = Math.max(0, Math.floor(((window - PI_CONTEXT_SAFETY_TOKENS) / ratio - overhead.system - overhead.tools - Math.ceil(summaryChars / 4)) / 2));
   const omittedByEdit = new Set(branch.filter((entry) => entry.type === "context_edit" && entry.replacement === null && entry.targetId).map((entry) => entry.targetId as string));
   const sent = (entry: MindStonePiBranchEntry | undefined): boolean => entry?.type === "message" && Boolean(entry.message) && entry.message?.role !== "system" && !(entry.id && omittedByEdit.has(entry.id));
-  const keepFrom = wholeTurnsCut(branch, keptStart, room);
+  const keepFrom = wholeTurnsCut(branch, keptStart, room) ?? branch.length;
   // When not even the newest turn fits, nothing is kept: no answer is sent without its question.
   const nothingFits = !branch.slice(keepFrom).some((entry) => isMessageEntry(entry, "user") && sent(entry));
   const setAsideEnd = nothingFits ? branch.length : keepFrom;
@@ -1217,6 +1205,13 @@ function setAsideBy(branch: MindStonePiBranchEntry[], at: number): { gone: numbe
   return { gone, before };
 }
 
+/** An assistant message that answered its turn: it stopped on its own ("stop") with text. */
+function answeredEntry(entry: MindStonePiBranchEntry | undefined): boolean {
+  if (!isMessageEntry(entry, "assistant") || entry?.message?.stopReason !== "stop") return false;
+  const content = entry?.message?.content;
+  return Array.isArray(content) && (content as Array<{ type?: string; text?: unknown }>).some((part) => part?.type === "text" && typeof part.text === "string" && part.text.trim() !== "");
+}
+
 /**
  * What the gateway's compactions in `range` (by default: since the newest user turn) set aside, together, for the
  * sentence the next turn opens with (#642): every message any of them left out of what the model is sent, each in its
@@ -1267,7 +1262,12 @@ export function gatewaySetAside(branch: MindStonePiBranchEntry[], range?: { from
   }
   const turns = [...turnsOut.values()].filter(Boolean).length;
   const partialTurns = turnsOut.size - turns;
-  const requestOut = newestRequest >= 0 && gone.has(newestRequest);
+  // Whether that request was answered is what the session records after it, before the first of these compactions: an
+  // assistant message that stopped on its own ("stop") with text. A turn that ended with a window-full note or the
+  // too-long note has none (its last call stopped at "length" or failed; the note is the reply, not an entry), nor does
+  // a provider that wrote nothing. An answered request that is set aside gets no clause about the previous message.
+  const answered = newestRequest >= 0 && branch.slice(newestRequest + 1, first).some(answeredEntry);
+  const requestOut = newestRequest >= 0 && gone.has(newestRequest) && !answered;
   const lastRequestSetAside = requestOut || summarized;
   return {
     turns,
@@ -1342,11 +1342,13 @@ function fallbackCompaction(input: {
   const { readFiles, modifiedFiles } = computeFileLists(preparation.fileOps);
   const note = fallbackNote(cause, leftOut);
   const summary = previous ? `${previous}\n\n${note}` : note;
-  const overWindow = !live && cut ? keptOverWindow(input.branch, input.branch.findIndex((entry) => entry.id === cut.firstKeptEntryId), input.window, input.ratio, { ...input.overhead, summary: summaryTokens }) : false;
+  // Between turns, not even the newest whole turn fit: nothing is kept (null; Pi's appendCompaction then points the cut at
+  // the compaction itself).
+  const keptNothing = !live && cut?.firstKeptEntryId === null;
   return {
     compaction: {
       summary,
-      firstKeptEntryId: cut?.firstKeptEntryId ?? preparation.firstKeptEntryId,
+      firstKeptEntryId: keptNothing ? null : cut?.firstKeptEntryId ?? preparation.firstKeptEntryId,
       tokensBefore: preparation.tokensBefore,
       details: {
         readFiles,
@@ -1357,7 +1359,7 @@ function fallbackCompaction(input: {
           cause,
           leftOut,
           ...(live ? {} : { betweenTurns: true }),
-          ...(overWindow ? { keptOverWindow: true } : {}),
+          ...(keptNothing ? { keptNothing: true } : {}),
           ...(omittedIds.length > 0 ? { omittedEntryIds: omittedIds } : {}),
           ...(cut?.latestExchangeOmitted ? { latestExchangeOmitted: true } : {}),
         },
@@ -1481,21 +1483,22 @@ export function createMindStoneCompactionExtension(compaction?: MindStonePiCompa
       }
       const cause = checkSummary(result, record, previous.history.length, ratio, previousTokens.recorded);
       if (cause) return failed(cause);
-      let firstKeptEntryId = result.firstKeptEntryId ?? preparation.firstKeptEntryId;
+      let firstKeptEntryId: string | null | undefined = result.firstKeptEntryId ?? preparation.firstKeptEntryId;
       const summaryOverhead = { ...overhead, summary: Math.ceil(result.summary.length / 4) };
       const tooLarge = requestOverWindow(branch, firstKeptEntryId, window, ratio, summaryOverhead, live);
       if (tooLarge) record.requestTooLarge = tooLarge;
       // Between turns, what Pi's cut keeps may be over the window by itself (an earlier turn too big to send, which
-      // ended with the note above): the next request could never be sent, so whole turns that fit are kept instead.
+      // ended with the note above): the next request could never be sent, so whole turns that fit are kept instead, and
+      // when not even the newest fits, nothing is (null): never an answer without its question.
       const cutAt = branch.findIndex((entry) => entry.id === firstKeptEntryId);
       if (!live && window > 0 && cutAt >= 0) {
         const kept = Math.ceil((visibleTokens(branch, cutAt) + summaryOverhead.system + summaryOverhead.tools + summaryOverhead.summary) * ratio);
         if (kept + PI_CONTEXT_SAFETY_TOKENS > window) {
           const keepFrom = wholeTurnsCut(branch, cutAt, fallbackRoom(preparation, window, ratio, summaryOverhead));
-          const messages = branch.slice(cutAt, keepFrom).filter((entry) => entry.type === "message" && entry.message?.role !== "system").length;
-          firstKeptEntryId = branch[keepFrom]?.id ?? firstKeptEntryId;
+          const messages = branch.slice(cutAt, keepFrom ?? branch.length).filter((entry) => entry.type === "message" && entry.message?.role !== "system").length;
+          firstKeptEntryId = keepFrom === undefined ? null : branch[keepFrom]?.id ?? firstKeptEntryId;
           record.oversizedTurnLeftOut = { tokens: kept, window, messages };
-          if (keptOverWindow(branch, keepFrom, window, ratio, summaryOverhead)) record.keptOverWindow = true;
+          if (keepFrom === undefined) record.keptNothing = true;
         }
       }
       const details = result.details ?? {};

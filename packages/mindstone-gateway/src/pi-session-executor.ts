@@ -642,8 +642,8 @@ export function piCompactionLogLines(event: PiAgentEvent, failure?: string): str
       : record.cause === "window_full"
       ? "the model's window was full"
       : `the summary failed the length check: over its budget (${record.historyCall === false ? "no history call" : `history about ${record.historyTokens ?? 0} of ${record.historyBudget} tokens`}${record.turnPrefixTokens !== undefined ? `, turn prefix about ${record.turnPrefixTokens} of ${record.turnPrefixBudget}` : ""})`;
-    const kept = record.keptOverWindow
-      ? "kept the last tool call and its results, which are over the model's window by themselves (if the next turn can't be answered, the gateway's compaction after its note leaves them out)"
+    const kept = record.keptNothing
+      ? "kept nothing (not even the newest whole turn fit, and an answer is never kept without its question)"
       : record.betweenTurns
       ? "kept the newest whole turns that fit"
       : record.latestExchangeOmitted
@@ -652,7 +652,7 @@ export function piCompactionLogLines(event: PiAgentEvent, failure?: string): str
     lines.push(`[mindstone] [compaction] ${reason}: ${what}; the fallback left out ${record.leftOut?.messages ?? 0} earlier messages without a summary, kept the earlier summary and ${kept}`);
   }
   if (record?.oversizedTurnLeftOut) {
-    lines.push(`[mindstone] [compaction] ${reason}: an earlier turn of about ${record.oversizedTurnLeftOut.tokens} tokens is over the model's window of ${record.oversizedTurnLeftOut.window} by itself, so it was left out without a summary (${record.oversizedTurnLeftOut.messages} messages)`);
+    lines.push(`[mindstone] [compaction] ${reason}: an earlier turn of about ${record.oversizedTurnLeftOut.tokens} tokens is over the model's window of ${record.oversizedTurnLeftOut.window} by itself, so it was left out without a summary (${record.oversizedTurnLeftOut.messages} messages)${record.keptNothing ? "; not even the newest whole turn fit, so nothing was kept" : ""}`);
   }
   if (record?.requestTooLarge) {
     lines.push(`[mindstone] [compaction] ${reason}: the turn's request alone is about ${record.requestTooLarge.tokens} tokens with the system prompt, over the model's window of ${record.requestTooLarge.window}; the turn is answered with a note to shorten it or choose a model with a larger window, and nothing more is compacted`);

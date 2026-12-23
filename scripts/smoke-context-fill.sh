@@ -40,6 +40,11 @@
 #                   (the stub's window is 65,536), summaries failing, and a turn of that paste with one read: Pi's threshold
 #                   check between the calls (auto_compact) never leaves the request out, so that turn gets the too-long note
 #                   exactly and the next answers its own (in both modes).
+#   too-large-answered  The same window and provider, summaries failing, a turn, a 90,000-character paste the provider takes
+#                   and answers (it writes past the 1-token budget), then two turns: the paste's turn keeps its answer;
+#                   Pi's check before the next prompt sets both earlier turns aside (not even the newest fits, so nothing
+#                   is kept, never that answer without its question), and the next turn's sentence never says the
+#                   answered message wasn't answered (in both modes).
 #   d-band-sliding  A 32,768-token model, a paste that fits Pi's keep-recent room by characters / 4 but not the
 #   d-band-auto     provider's count (the window bounds that room, so Pi has a cut): every turn answers its own request
 #                   or the note naming its size, never at the window with nothing written; the next turn answers its own.
@@ -51,12 +56,13 @@
 #                   never in the gateway log or the session, and the log names only the status, the code and the length.
 #   unit            The compaction handler called directly: a split turn with nothing earlier to summarize, a summary
 #                   whose usage is mostly reasoning, the ratio held at both ends of its range, a turn stopped between a
-#                   call and its result, the fallback's room bounded by the window, and the keep-recent room bounded
+#                   call and its result, an answered turn too big for the room (nothing kept, never its answer without
+#                   its question), the fallback's room bounded by the window, and the keep-recent room bounded
 #                   by the window as Pi reads its settings (plain and per model).
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+285 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+289 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -232,6 +238,9 @@ printf '0 none\npaste 100000\nrestart -\n0 none\nrestart -\n0 none\n' >"${TEMP_R
 # too-large-midrun: a turn, a 90,000-character paste with one read (about 22,500 tokens by characters / 4, near the
 # 32,768 window with the instructions and tools), a turn.
 printf '0 none\npc90000 small-1.txt\n0 none\n' >"${TEMP_RUNTIME}/plan-too-large-midrun.txt"
+# too-large-answered: a turn, a 90,000-character paste the provider takes and answers (it writes past the 1-token budget),
+# then two turns.
+printf '0 none\npaste 90000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-too-large-answered.txt"
 # cert: four reads, then three turns; the 1-token answer at a full window is "Certainly".
 { echo "4 $(files_of small 1 4)"; echo "0 none"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-cert.txt"
 printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-cut.txt"
@@ -291,9 +300,11 @@ FILL_SNAPSHOTS=1 STUB_FULL_ABOVE=40000 STUB_FULL_FORM=ollama400 STUB_SUMMARY=oll
 FILL_SNAPSHOTS=1 STUB_FULL_ABOVE=40000 STUB_FULL_FORM=ollama400 STUB_SUMMARY=ollama400 fill_conversation too-large-restart-auto 280 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-too-large-restart.txt" >"${TEMP_RUNTIME}/too-large-restart-auto.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-midrun-auto 282 auto_compact 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-midrun.txt" >"${TEMP_RUNTIME}/too-large-midrun-auto.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-midrun-sliding 284 sliding_window 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-midrun.txt" >"${TEMP_RUNTIME}/too-large-midrun-sliding.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_IGNORE_MAX=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-answered-auto 286 auto_compact 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-answered.txt" >"${TEMP_RUNTIME}/too-large-answered-auto.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_IGNORE_MAX=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-answered-sliding 288 sliding_window 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-answered.txt" >"${TEMP_RUNTIME}/too-large-answered-sliding.log" 2>&1 &
 STUB_NO_USAGE=1 STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut-nousage 220 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/cut-nousage.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto too-large-restart-sliding too-large-restart-auto too-large-midrun-auto too-large-midrun-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto too-large-restart-sliding too-large-restart-auto too-large-midrun-auto too-large-midrun-sliding too-large-answered-auto too-large-answered-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
 
 # unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
 node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
@@ -368,15 +379,22 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   const lines = exec.piCompactionLogLines({ type: "compaction_end", reason: "threshold", result: out?.compaction });
   check(`a summary ratio of ${raw} is held to ${used} and logged with its raw value`, Math.abs((m.ratioClamped?.raw ?? 0) - raw) < 0.05 && m.ratioClamped?.used === used && lines.some((l) => l.includes(`ratio ${raw.toFixed(2)} is outside 1 to 2.5, so ${used.toFixed(2)} was used`)), `${JSON.stringify(m.ratioClamped)} ${JSON.stringify(lines)}`);
 }
-// A turn stopped between a call and its result, between turns: the cut never starts on the result without its call.
-{
-  const branch = [msg("u1", "user", "TURN-01 " + "w ".repeat(20000)), msg("a1", "assistant", [{ type: "text", text: "done" }]),
-    msg("u2", "user", "TURN-02 read it"), call("a2", "c2"), result("r2", "c2", 120000)];
+// A turn stopped between a call and its result, between turns: what is kept starts on a request, never on the call or
+// the result without it. When the stopped turn fits, it is kept from its request; when it doesn't, nothing is kept.
+for (const size of [4000, 120000]) {
+  const branch = [msg("u1", "user", "TURN-01 " + "w ".repeat(40000)), msg("a1", "assistant", [{ type: "text", text: "done" }]),
+    msg("u2", "user", "TURN-02 read it"), call("a2", "c2"), result("r2", "c2", size)];
   const out = await run({ branch, live: false, preparation: { firstKeptEntryId: "u1", previousSummary: undefined, messagesToSummarize: [], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } },
     runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); } } });
   const kept = out?.compaction?.firstKeptEntryId;
-  check("between turns, a cut never starts on a tool result whose call it leaves out", out?.compaction?.details?.mindstone?.path === "fallback" && kept === "a2", `first kept ${kept}`);
-  check("a between-turns fallback is logged as keeping whole turns", exec.piCompactionLogLines({ type: "compaction_end", reason: "overflow", result: out?.compaction }, "x").some((l) => l.includes("kept the newest whole turns that fit")), "no such line");
+  const m = out?.compaction?.details?.mindstone ?? {};
+  const lines = exec.piCompactionLogLines({ type: "compaction_end", reason: "overflow", result: out?.compaction }, "x");
+  if (size === 4000) {
+    check("between turns, a turn stopped between a call and its result that fits is kept from its request", m.path === "fallback" && kept === "u2" && m.keptNothing === undefined, `first kept ${kept}`);
+    check("a between-turns fallback is logged as keeping whole turns", lines.some((l) => l.includes("kept the newest whole turns that fit")), JSON.stringify(lines));
+  } else {
+    check("between turns, a turn stopped between a call and its result that doesn't fit: nothing is kept, never the call or its result without its request", m.path === "fallback" && kept === null && m.keptNothing === true && m.leftOut?.messages === 5, `first kept ${kept} ${JSON.stringify(m)}`);
+  }
 }
 // The fallback's room is bounded by the window, less the system prompt, the tools and the summary.
 {
@@ -505,14 +523,34 @@ const tooLargeCase = async (how) => {
   check("a compaction carries the earlier one's read files", (d.readFiles ?? []).includes("notes/r.txt"), JSON.stringify(d.readFiles));
   check("a compaction carries the earlier one's modified files", (d.modifiedFiles ?? []).includes("src/m.ts"), JSON.stringify(d.modifiedFiles));
 }
-// Nit 5: between turns, a tool call moved back to with its results, over the window by itself, is recorded and logged.
+// Round 8 (N2): between turns, an answered turn too big for the room (a paste the provider took and answered), and
+// Pi's cut keeping it: not even the newest whole turn fits, so nothing is kept (null), never its answer without its
+// question; recorded and logged. The same through the model's summary when what Pi keeps is over the window. And the
+// sentence the next turn opens with reads the session: the answered request set aside gets no previous-message clause;
+// the same request whose reply stopped at the window, or wrote nothing, does.
 {
-  const branch = [msg("u1", "user", "TURN-01 hi"), msg("a1", "assistant", [{ type: "text", text: "done" }]), msg("u2", "user", "TURN-02 read it"), call("a2", "c2"), result("r2", "c2", 200000)];
-  const out = await run({ branch, live: false, model: { contextWindow: 32768, maxTokens: 8192 }, preparation: { firstKeptEntryId: "u2", previousSummary: undefined, messagesToSummarize: [branch[0].message, branch[1].message], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } },
-    runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); } } });
+  const answeredBranch = (reply) => [msg("u1", "user", "TURN-01 hi"), msg("a1", "assistant", [{ type: "text", text: "ACK TURN-01" }], { stopReason: "stop" }),
+    msg("u2", "user", "TURN-02 " + "p".repeat(120000)), reply];
+  const branch = answeredBranch(msg("a2", "assistant", [{ type: "text", text: "ACK TURN-02" }], { stopReason: "stop" }));
+  const preparation = { firstKeptEntryId: "u2", previousSummary: undefined, messagesToSummarize: [branch[0].message, branch[1].message], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } };
+  const model = { contextWindow: 32768, maxTokens: 8192 };
+  const out = await run({ branch, live: false, model, preparation, runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); } } });
   const m = out?.compaction?.details?.mindstone ?? {};
   const lines = exec.piCompactionLogLines({ type: "compaction_end", reason: "threshold", result: out?.compaction }, "x");
-  check("a kept tool call and results over the window by themselves are recorded and logged as such", out?.compaction?.firstKeptEntryId === "a2" && m.keptOverWindow === true && lines.some((l) => l.includes("kept the last tool call and its results, which are over the model's window by themselves")), `${out?.compaction?.firstKeptEntryId} ${JSON.stringify(m)} ${JSON.stringify(lines)}`);
+  check("between turns, when not even the newest whole turn fits, the fallback keeps nothing, never its answer without its question", m.path === "fallback" && out?.compaction?.firstKeptEntryId === null && m.keptNothing === true && m.leftOut?.messages === 4 && lines.some((l) => l.includes("kept nothing (not even the newest whole turn fit")), `${out?.compaction?.firstKeptEntryId} ${JSON.stringify(m)} ${JSON.stringify(lines)}`);
+  const viaModel = await run({ branch, live: false, model, preparation,
+    runtime: { async summarize() { return { summary: "## Goal\nshort", firstKeptEntryId: "u2", tokensBefore: 1, usage: { output: 4 }, details: { readFiles: [], modifiedFiles: [] }, callOutputs: { history: 4 } }; } } });
+  const vm = viaModel?.compaction?.details?.mindstone ?? {};
+  const viaLines = exec.piCompactionLogLines({ type: "compaction_end", reason: "threshold", result: viaModel?.compaction });
+  check("between turns, when what Pi keeps is over the window and not even the newest whole turn fits, the summary's compaction keeps nothing", vm.path === "model" && viaModel?.compaction?.firstKeptEntryId === null && vm.keptNothing === true && Boolean(vm.oversizedTurnLeftOut) && viaLines.some((l) => l.includes("nothing was kept")), `${viaModel?.compaction?.firstKeptEntryId} ${JSON.stringify(vm)} ${JSON.stringify(viaLines)}`);
+  // The compaction as Pi appends it: a null first kept entry points at the compaction itself. (Never throws when there
+  // is no compaction: the checks fail, and every later unit still runs.)
+  const appended = (b, result) => [...b, { id: "k1", type: "compaction", summary: result?.compaction?.summary ?? "", firstKeptEntryId: "k1", fromHook: true, details: result?.compaction?.details ?? {} }, msg("u3", "user", "TURN-03 next")];
+  const saidAfter = (b) => { const r = ext.turnSetAside(appended(b, out), b.length); return r ? exec.piSetAsideSentence(r) : "(none)"; };
+  check("set-aside sentence: an answered request set aside gets no previous-message clause", saidAfter(branch) === "To make room, the model no longer sees the 2 earliest turns of this conversation. They are still saved in the conversation.", saidAfter(branch));
+  const unanswered = [msg("a2", "assistant", [{ type: "text", text: "Certainly" }], { stopReason: "length" }), msg("a2", "assistant", [{ type: "text", text: " " }], { stopReason: "stop" }), msg("a2", "assistant", [{ type: "text", text: "partial" }], { stopReason: "aborted" })];
+  const clauses = unanswered.map((reply) => saidAfter(answeredBranch(reply)));
+  check("set-aside sentence: a request set aside whose reply stopped at the window, wrote nothing or was stopped keeps the clause", clauses.every((c) => c === "To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer."), JSON.stringify(clauses));
 }
 // The gateway's compaction after a window-full note (windowFullCompaction).
 {
@@ -911,7 +949,10 @@ const announcements = (r) => {
     const start = (i) => { for (let k = i; k >= 0; k -= 1) if (isUser(e[k])) return k; return -1; };
     const turns = new Map(); for (const i of list) { const t = start(i); turns.set(t, turns.get(t) === true || i === t); }
     const whole = [...turns.values()].filter(Boolean).length, partial = turns.size - whole;
-    const requestOut = gone.has(newest), lastRequest = requestOut || summarized;
+    // An answered request (the session has a reply after it that stopped on its own with text, before these
+    // compactions) gets no clause about the previous message.
+    const answered = newest >= 0 && e.slice(newest + 1, ats[0]).some((x) => x.type === "message" && x.message?.role === "assistant" && x.message?.stopReason === "stop" && Array.isArray(x.message.content) && x.message.content.some((part) => part?.type === "text" && typeof part.text === "string" && part.text.trim() !== ""));
+    const requestOut = gone.has(newest) && !answered, lastRequest = requestOut || summarized;
     const earliest = partial === 0 && list.length > 0 && !e.slice(0, list[0]).some(isUser) && !lastRequest;
     out.set(on, setAsideSentence({ turns: whole, partial, earliest, lastRequest, ownTurn: requestOut && (noteOwn ?? !anyBefore) }));
   }
@@ -1030,6 +1071,20 @@ for (const name of ["too-large-midrun-auto", "too-large-midrun-sliding"]) {
   check(`${name}: no compaction entry is written for the message too long on its own`, r.compactions.length === 0, `${r.compactions.length} compactions: ${JSON.stringify(r.compactions.map((c) => record(c).cause ?? record(c).path))}`);
   const turn3 = r.requests.filter((q) => q.turn === 3 && q.kind === "turn");
   check(`${name}: the next turn is sent the first turn and not the message too long on its own`, turn3.length > 0 && turn3.every((q) => Array.isArray(q.markers) && q.markers.includes("TURN-01") && q.markers.includes("TURN-03") && !q.markers.includes("TURN-02")), JSON.stringify(turn3.map((q) => q.markers)));
+}
+// too-large-answered (round 8): a message the gateway sizes as too long on its own that the provider takes and answers:
+// the answer stands; Pi's check before the next prompt sets both earlier turns aside (the fallback keeps nothing when
+// not even the newest whole turn fits, never that answer without its question), and the next turn's sentence never says
+// the answered message wasn't answered.
+for (const name of ["too-large-answered-auto", "too-large-answered-sliding"]) {
+  const r = read(name);
+  exactly(name, [ack(1), ack(2), `To make room, the model no longer sees the 2 earliest turns of this conversation. They are still saved in the conversation. ${ack(3)}`, ack(4)]);
+  const turn2 = r.requests.filter((q) => q.turn === 2 && q.kind === "turn");
+  check(`${name}: the message too long on its own was sent and answered`, turn2.some((q) => q.finish === "stop"), JSON.stringify(turn2.map((q) => q.finish)));
+  const turn3 = r.requests.filter((q) => q.turn === 3 && q.kind === "turn");
+  check(`${name}: the next turn is never sent the answered turn's reply without its question`, turn3.length > 0 && turn3.every((q) => Array.isArray(q.markers) && q.markers.includes("TURN-03") && !q.markers.includes("TURN-02")), JSON.stringify(turn3.map((q) => q.markers)));
+  const between = r.compactions.filter((c) => record(c).path === "fallback" && record(c).betweenTurns === true);
+  check(`${name}: the fallback between turns keeps nothing when not even the newest whole turn fits`, between.length === 1 && record(between[0]).keptNothing === true && between[0].firstKeptEntryId === between[0].id, JSON.stringify(between.map((c) => ({ kept: c.firstKeptEntryId, id: c.id, keptNothing: record(c).keptNothing }))));
 }
 // d-band, loop: Pi always has a cut on a small window; every turn answers its own request.
 for (const name of ["d-band-sliding", "d-band-auto"]) exactly(name, [ack(1), ack(2), ack(3)]);
@@ -1172,7 +1227,7 @@ for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding"
 // file only appended to, and no provider text in the gateway log (N5).
 const NO_NOTE = ["o44-sliding", "o44-auto", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"];
 const PROVIDER_WORDS = ["exceeds the available context size", "prompt too long", "exceeded max context length", "SECRET-MARKER-642"];
-for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "too-large-restart-sliding", "too-large-restart-auto", "too-large-midrun-auto", "too-large-midrun-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
+for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "too-large-restart-sliding", "too-large-restart-auto", "too-large-midrun-auto", "too-large-midrun-sliding", "too-large-answered-auto", "too-large-answered-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
   const r = read(name);
   check(`${name}: one gateway compaction for each window-full note`, windowFull(r).length === noteSizes(r).length, `${windowFull(r).length} compactions, ${noteSizes(r).length} notes`);
   if (NO_NOTE.includes(name)) check(`${name}: a compaction entry is written (exactly one)`, r.compactions.length === 1, `${r.compactions.length} compactions`);
@@ -1237,7 +1292,7 @@ exactly("e-secret", [ack(1), `${TEXT.partOfOne} ${ack(2)}`, `${TEXT.twoOnePart} 
   });
   check("self-check: no pattern over a note or a sentence in this smoke", offenders.length === 0, offenders.slice(0, 5).join(", "));
 }
-for (const name of ["a", "b", "c-obey-40000", "c-obey-16384", "c-ignore-short", "c-ignore-over", "c-lopsided", "d-request", "d-request-summarized", "d-band-sliding", "d-band-auto", "loop-sliding", "loop-auto", "f-mute", "e-secret", ...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "too-large-restart-sliding", "too-large-restart-auto", "too-large-midrun-auto", "too-large-midrun-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto", "w8-sliding", "w8-auto", "w4-sliding", "w4-auto", "cut-usage", "cut-nousage", "route-secret"]) announcedRight(name);
+for (const name of ["a", "b", "c-obey-40000", "c-obey-16384", "c-ignore-short", "c-ignore-over", "c-lopsided", "d-request", "d-request-summarized", "d-band-sliding", "d-band-auto", "loop-sliding", "loop-auto", "f-mute", "e-secret", ...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "too-large-restart-sliding", "too-large-restart-auto", "too-large-midrun-auto", "too-large-midrun-sliding", "too-large-answered-auto", "too-large-answered-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto", "w8-sliding", "w8-auto", "w4-sliding", "w4-auto", "cut-usage", "cut-nousage", "route-secret"]) announcedRight(name);
 for (const line of fs.readFileSync(`${root}/unit.txt`, "utf8").split("\n").filter(Boolean)) {
   if (line.startsWith("ok unit: ")) console.log(line);
   else if (line.startsWith("FAIL unit: ")) { failed += 1; console.log(line); }
