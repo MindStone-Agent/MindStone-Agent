@@ -52,7 +52,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { installEgressGuard } from "./egress-guard.js";
 import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
-import { keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
+import { keyRefusalIn, keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -69,7 +69,7 @@ import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } fro
 import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
-import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { compactionErrorText, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
@@ -4886,7 +4886,9 @@ async function runConfiguredRouteUncounted(input: {
     // A key refusal the gateway built is kept whole (routingFailureMessage gives the owner up to 1500 characters of
     // it); a provider's words keep their cap.
     const text = modelFailed ? keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
-    if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
+    // The log never carries a provider's words (#642): a refusal this process built, or the failure's HTTP status, a
+    // known error code and its length (compactionErrorText). The transcript entry below keeps the masked text.
+    if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${keyRefusalIn(error.message) ?? compactionErrorText(error.message)}`);
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,

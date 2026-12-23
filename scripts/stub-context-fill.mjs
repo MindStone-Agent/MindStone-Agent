@@ -80,6 +80,22 @@ const MUTE_MARKER = process.env.STUB_MUTE_MARKER;
 const CUT_MARKER = process.env.STUB_CUT_MARKER;
 // STUB_NO_USAGE=1: no usage is streamed or returned, as some providers do.
 const NO_USAGE = process.env.STUB_NO_USAGE === "1";
+// STUB_FULL_ABOVE=<characters> with STUB_FULL_FORM=<form>: a turn's request (not a summary's) longer than that, as
+// this stub measures it (its messages and tools), gets the window-full answer of that form, as providers give it:
+//   empty         finish "length", nothing written, usage reported;
+//   one-token     finish "length", 1 token written ("Certainly"), usage reported;
+//   one-nousage   finish "length", 1 short token written ("Sure"), no usage;
+//   llama400      HTTP 400 "request (N tokens) exceeds the available context size (W tokens), try increasing it";
+//   ollama400     HTTP 400 "prompt too long; exceeded max context length by N tokens";
+//   silent        finish "stop", nothing written, usage input over the window (a provider that takes the request).
+const FULL_ABOVE = Number(process.env.STUB_FULL_ABOVE ?? 0);
+const FULL_FORM = process.env.STUB_FULL_FORM ?? "empty";
+// STUB_400_CHARS=<characters>: every request longer than that (summaries too) is refused with llama.cpp's 400, and
+// the 0.99-window length stop is off (such a server answers in full up to its limit).
+const LIMIT400 = Number(process.env.STUB_400_CHARS ?? 0);
+// STUB_ERROR_MARKER=TURN-NN: that turn's calls are refused with a 400 whose message echoes the request and carries
+// SECRET-MARKER-642 (not a window-full refusal): the gateway must never log the provider's words.
+const ERROR_MARKER = process.env.STUB_ERROR_MARKER;
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -161,6 +177,19 @@ createServer((req, res) => {
     let completion = 0;
     let condenseAsked = false;
     let previousHistoryTokens = 0;
+    const chars = allText.length + toolsText.length;
+    const refuse = (message) => {
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, promptTokens, chars, budget, finish: "error400", completion: 0 })}\n`);
+      res.writeHead(400, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: { message, type: "invalid_request_error" } }));
+    };
+    if (LIMIT400 > 0 && chars > LIMIT400) return refuse(`request (${promptTokens} tokens) exceeds the available context size (${WINDOW} tokens), try increasing it`);
+    if (!isSummary && ERROR_MARKER && marker === ERROR_MARKER) return refuse(`SECRET-MARKER-642 the request was refused: ${users.at(-1)?.slice(0, 60) ?? ""}`);
+    const full = !isSummary && FULL_ABOVE > 0 && chars > FULL_ABOVE ? FULL_FORM : undefined;
+    if (full === "llama400") return refuse(`request (${promptTokens} tokens) exceeds the available context size (${WINDOW} tokens), try increasing it`);
+    if (full === "ollama400") return refuse(`prompt too long; exceeded max context length by ${Math.max(1, promptTokens - WINDOW)} tokens`);
+    let omitUsage = NO_USAGE;
+    let usageInput = promptTokens;
     if (isSummary && summaryMode() === "error-echo") {
       // A provider error whose text echoes the request (as some do), with a marker no other text carries: the gateway
       // must never write it to its log or the session.
@@ -168,7 +197,15 @@ createServer((req, res) => {
       res.writeHead(400, { "content-type": "application/json" });
       return res.end(JSON.stringify({ error: { message: `SECRET-MARKER-642 could not summarize: ${users[0].slice(0, 60)}`, type: "invalid_request_error", code: "invalid_request_error" } }));
     }
-    if (promptTokens >= WINDOW * 0.99 || (!isSummary && MUTE_MARKER && marker === MUTE_MARKER)) {
+    if (full === "empty") {
+      finish = "length"; completion = 0; reply = "";
+    } else if (full === "one-token") {
+      finish = "length"; completion = 1; reply = "Certainly";
+    } else if (full === "one-nousage") {
+      finish = "length"; completion = 1; reply = "Sure"; omitUsage = true;
+    } else if (full === "silent") {
+      finish = "stop"; completion = 0; reply = ""; usageInput = Math.max(promptTokens, WINDOW + 1);
+    } else if ((LIMIT400 === 0 && promptTokens >= WINDOW * 0.99) || (!isSummary && MUTE_MARKER && marker === MUTE_MARKER)) {
       finish = "length"; completion = 1; reply = "I";
     } else if (isSummary) {
       const mode = summaryMode();
@@ -202,12 +239,12 @@ createServer((req, res) => {
     if (!isSummary && CUT_MARKER && marker === CUT_MARKER && finish !== "length") {
       reply = `ACK ${marker} partial answer cut at the output cap ${"word ".repeat(400)}`.trim(); finish = "length"; completion = 450; toolCall = undefined;
     }
-    if (!toolCall && completion === 0) {
+    if (!toolCall && completion === 0 && !full) {
       completion = finish === "length" && budget > 0 ? budget : count(reply);
       if (!IGNORE_MAX && budget > 0 && completion > budget) { completion = budget; finish = "length"; reply = reply.match(TOKEN_RE).slice(0, budget).join(""); }
     }
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, messages: messages.length, images, promptTokens, budget, finish, completion, condenseAsked, previousHistoryTokens, tool: toolCall?.function?.arguments ?? null })}\n`);
-    const usage = { prompt_tokens: promptTokens, completion_tokens: completion, total_tokens: promptTokens + completion };
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, messages: messages.length, images, promptTokens, chars, budget, finish, completion, condenseAsked, previousHistoryTokens, full: full ?? null, tool: toolCall?.function?.arguments ?? null })}\n`);
+    const usage = { prompt_tokens: usageInput, completion_tokens: completion, total_tokens: usageInput + completion };
     const created = Math.floor(Date.now() / 1000);
     const base = { id: `chatcmpl-${seq}`, object: "chat.completion.chunk", created, model: parsed.model ?? "fill-model" };
     if (parsed.stream) {
@@ -217,12 +254,12 @@ createServer((req, res) => {
         ? { ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...toolCall }] }, finish_reason: null }] }
         : { ...base, choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] });
       chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] });
-      if (!NO_USAGE) chunks.push({ ...base, choices: [], usage });
+      if (!omitUsage) chunks.push({ ...base, choices: [], usage });
       for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
       res.write("data: [DONE]\n\n");
       return res.end();
     }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ id: base.id, object: "chat.completion", created, model: base.model, choices: [{ index: 0, message: toolCall ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content: reply }, finish_reason: finish }], ...(NO_USAGE ? {} : { usage }) }));
+    res.end(JSON.stringify({ id: base.id, object: "chat.completion", created, model: base.model, choices: [{ index: 0, message: toolCall ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content: reply }, finish_reason: finish }], ...(omitUsage ? {} : { usage }) }));
   });
 }).listen(PORT, "127.0.0.1", () => console.log(JSON.stringify({ port: PORT })));

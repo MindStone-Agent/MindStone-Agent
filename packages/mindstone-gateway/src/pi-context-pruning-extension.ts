@@ -611,7 +611,30 @@ export type MindStoneCompactionRecord = {
    * it was sized from (the provider's count when `measured`, else characters / 4 with the request's overhead), the
    * window and the room it kept, in the same tokens.
    */
-  windowFull?: { turns: number; promptTokens: number; measured: boolean; window: number; room: number };
+  windowFull?: MindStoneWindowFullRecord;
+};
+
+/**
+ * What the gateway's window-full compaction set aside (#642), counted only in what it set aside itself (never what an
+ * earlier compaction or a context edit had already left out):
+ * - `turns`: whole turns (their request among what was set aside); `partialTurn`: it also set aside the rest of a turn
+ *   whose request an earlier compaction or edit had already left out;
+ * - `earliest`: they are the conversation's first turns (no request before them, and no turn set aside in part);
+ * - `lastRequestSetAside`: the newest request is among them, so it wasn't answered;
+ * - `ownTurnOnly`: the newest turn was the only one the model was sent, so its own work filled the window;
+ * - the prompt tokens it was sized from (the provider's count when `measured`, else characters / 4 with the overhead),
+ *   the window and the room it kept, in the same tokens.
+ */
+export type MindStoneWindowFullRecord = {
+  turns: number;
+  partialTurn: boolean;
+  earliest: boolean;
+  lastRequestSetAside: boolean;
+  ownTurnOnly: boolean;
+  promptTokens: number;
+  measured: boolean;
+  window: number;
+  room: number;
 };
 
 /** Pi's CompactionResult (vendor/pi/packages/coding-agent/src/core/compaction/compaction.ts), as far as it is read here. */
@@ -981,13 +1004,16 @@ export function requestOverheadTokens(systemPrompt: string | undefined, tools: A
   return { system, tools: Math.ceil(JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters ?? {} }))).length / 4) };
 }
 
+/** Pi's tools that change a file (their paths are Pi's modified files). */
+const PI_CHANGING_TOOLS = ["write", "edit"];
+
 /** The files a left-out message read or changed, as Pi lists them (its read, write and edit tools' paths). */
 function addFileOperations(message: MindStonePiContextMessage, read: Set<string>, modified: Set<string>): void {
   if (message.role !== "assistant" || !Array.isArray(message.content)) return;
   for (const part of message.content as Array<{ type?: unknown; name?: unknown; arguments?: { path?: unknown } }>) {
     if (part?.type !== "toolCall" || typeof part.arguments?.path !== "string") continue;
     if (part.name === "read") read.add(part.arguments.path);
-    else if (part.name === "write" || part.name === "edit") modified.add(part.arguments.path);
+    else if (PI_CHANGING_TOOLS.includes(String(part.name))) modified.add(part.arguments.path);
   }
 }
 
@@ -1019,7 +1045,7 @@ export function windowFullCompaction(input: {
   window: number;
   promptTokens?: number;
   overhead: { system: number; tools: number };
-}): { compaction: { summary: string; firstKeptEntryId: string; tokensBefore: number; details: { readFiles: string[]; modifiedFiles: string[]; mindstone: MindStoneCompactionRecord } } } | { skipped: MindStoneWindowFullSkip; overheadTokens: number; promptTokens: number } {
+}): { compaction: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; details: { readFiles: string[]; modifiedFiles: string[]; mindstone: MindStoneCompactionRecord } } } | { skipped: MindStoneWindowFullSkip; overheadTokens: number; promptTokens: number } {
   const { branch, window, overhead } = input;
   let latest = -1;
   for (let index = branch.length - 1; index >= 0; index -= 1) if (branch[index]?.type === "compaction") { latest = index; break; }
@@ -1029,21 +1055,59 @@ export function windowFullCompaction(input: {
   const previousSummary = typeof previousEntry?.summary === "string" ? previousEntry.summary : undefined;
   const summaryChars = (previousSummary?.length ?? 0) + 200;
   const keptStart = previousEntry ? Math.max(0, branch.findIndex((entry) => entry.id === previousEntry.firstKeptEntryId)) : 0;
-  const estimate = overhead.system + overhead.tools + Math.ceil(summaryChars / 4) + visibleTokens(branch, keptStart);
-  const measured = typeof input.promptTokens === "number" && Number.isFinite(input.promptTokens) && input.promptTokens > 0;
-  const ratio = measured ? Math.max(1, (input.promptTokens as number) / Math.max(1, estimate)) : 1;
-  const overheadTokens = Math.ceil((overhead.system + overhead.tools) * ratio);
-  const promptTokens = measured ? (input.promptTokens as number) : estimate;
+  const base = overhead.system + overhead.tools + Math.ceil(summaryChars / 4);
+  const estimate = base + visibleTokens(branch, keptStart);
+  // The provider's counts over characters / 4: of this turn's last request when it reported one, and of the calls in
+  // what the model is sent (each was sent what came before it; a refused call or one with no usage has none), at most
+  // the newest 20. The room is sized at the highest (so what is kept fits), and the instructions and tools are called
+  // over the window only at the lowest (a provider's count of one overflowing request can run high).
+  // A count over the window (a silent overflow's) sizes the room but never the overhead: it is no measure of a request
+  // the model could take.
+  const turnCount = typeof input.promptTokens === "number" && Number.isFinite(input.promptTokens) && input.promptTokens > 0 ? input.promptTokens : 0;
+  const ratios: number[] = [];
+  const withinWindow: number[] = [];
+  const add = (counted: number, sentEstimate: number): void => {
+    const value = counted / Math.max(1, sentEstimate);
+    ratios.push(value);
+    if (!(window > 0) || counted <= window) withinWindow.push(value);
+  };
+  if (turnCount > 0) add(turnCount, estimate);
+  for (let index = branch.length - 1; index >= keptStart && ratios.length < 20; index -= 1) {
+    const usage = branch[index]?.type === "message" && branch[index]?.message?.role === "assistant" ? (branch[index]!.message as { usage?: { input?: unknown; cacheRead?: unknown } }).usage : undefined;
+    const counted = (typeof usage?.input === "number" ? usage.input : 0) + (typeof usage?.cacheRead === "number" ? usage.cacheRead : 0);
+    if (counted > 0) add(counted, base + visibleTokens(branch.slice(0, index), keptStart));
+  }
+  const measured = ratios.length > 0;
+  const overheadTokens = Math.ceil((overhead.system + overhead.tools) * (withinWindow.length > 0 ? Math.max(1, Math.min(...withinWindow)) : 1));
+  // With no count for this turn's last request (a refusal, or no usage), the window-full turn itself shows that request
+  // reached the window: the room is sized as if it counted at least the window (never from characters / 4 alone).
+  const reached = turnCount === 0 && window > 0 ? [window / Math.max(1, estimate)] : [];
+  const ratio = Math.max(1, ...ratios, ...reached);
+  const promptTokens = turnCount > 0 ? turnCount : Math.ceil(estimate * ratio);
   if (previousRecord?.cause === "window_full" && !userSince) return { skipped: "already_compacted", overheadTokens, promptTokens };
-  if (!(window > 0) || overheadTokens >= window) return { skipped: "overhead_over_window", overheadTokens, promptTokens };
-  const room = Math.max(0, Math.floor((window / ratio - overhead.system - overhead.tools - Math.ceil(summaryChars / 4)) / 2));
-  const keepFrom = wholeTurnsCut(branch, keptStart, room);
-  const leftOutEntries = branch.slice(keptStart, keepFrom).filter((entry) => entry.type === "message" && entry.message && entry.message.role !== "system");
+  // Pi keeps 4,096 of the window for the reply (PI_CONTEXT_SAFETY_TOKENS): instructions and tools at or over the rest
+  // leave no room however much is set aside.
+  if (!(window > 0) || overheadTokens + PI_CONTEXT_SAFETY_TOKENS >= window) return { skipped: "overhead_over_window", overheadTokens, promptTokens };
+  const room = Math.max(0, Math.floor(((window - PI_CONTEXT_SAFETY_TOKENS) / ratio - overhead.system - overhead.tools - Math.ceil(summaryChars / 4)) / 2));
   const omittedByEdit = new Set(branch.filter((entry) => entry.type === "context_edit" && entry.replacement === null && entry.targetId).map((entry) => entry.targetId as string));
-  const leftOutMessages = leftOutEntries.filter((entry) => !(entry.id && omittedByEdit.has(entry.id))).map((entry) => entry.message as MindStonePiContextMessage);
-  if (leftOutMessages.length === 0 || !branch[keepFrom]?.id) return { skipped: "nothing_to_leave_out", overheadTokens, promptTokens };
+  const sent = (entry: MindStonePiBranchEntry | undefined): boolean => entry?.type === "message" && Boolean(entry.message) && entry.message?.role !== "system" && !(entry.id && omittedByEdit.has(entry.id));
+  const keepFrom = wholeTurnsCut(branch, keptStart, room);
+  // When not even the newest turn fits, nothing is kept: no answer is sent without its question.
+  const nothingFits = !branch.slice(keepFrom).some((entry) => isMessageEntry(entry, "user") && sent(entry));
+  const setAsideEnd = nothingFits ? branch.length : keepFrom;
+  const setAside = branch.slice(keptStart, setAsideEnd).map((entry, offset) => ({ entry, index: keptStart + offset })).filter(({ entry }) => sent(entry));
+  if (setAside.length === 0 || (!nothingFits && !branch[keepFrom]?.id)) return { skipped: "nothing_to_leave_out", overheadTokens, promptTokens };
+  const leftOutMessages = setAside.map(({ entry }) => entry.message as MindStonePiContextMessage);
   const leftOut = { messages: 0, user: 0, assistant: 0, toolResults: 0, other: 0, currentTurn: 0 };
   countMessages(leftOutMessages, leftOut);
+  const firstSetAside = setAside[0]!;
+  const partialTurn = firstSetAside.entry.message?.role !== "user";
+  const requestsBefore = branch.slice(0, firstSetAside.index).some((entry) => isMessageEntry(entry, "user"));
+  let newestRequest = -1;
+  for (let index = branch.length - 1; index >= 0; index -= 1) if (isMessageEntry(branch[index], "user") && sent(branch[index])) { newestRequest = index; break; }
+  const lastRequestSetAside = setAside.some(({ index }) => index === newestRequest);
+  // Nothing the model was sent came before the newest request: that turn's own work filled the window.
+  const ownTurnOnly = newestRequest >= keptStart && !branch.slice(keptStart, newestRequest).some((entry) => sent(entry));
   const read = new Set<string>();
   const modified = new Set<string>();
   for (const file of Array.isArray(previousEntry?.details?.readFiles) ? previousEntry.details.readFiles : []) if (typeof file === "string") read.add(file);
@@ -1054,7 +1118,8 @@ export function windowFullCompaction(input: {
   return {
     compaction: {
       summary: previousSummary ? `${previousSummary}\n\n${note}` : note,
-      firstKeptEntryId: String(branch[keepFrom]!.id),
+      // Nothing fits: null keeps nothing (Pi's appendCompaction then points the cut at the compaction itself).
+      firstKeptEntryId: nothingFits ? null : String(branch[keepFrom]!.id),
       tokensBefore: promptTokens,
       details: {
         readFiles,
@@ -1068,7 +1133,7 @@ export function windowFullCompaction(input: {
           historyBudget: 0,
           turnPrefixBudget: 0,
           leftOut,
-          windowFull: { turns: leftOut.user, promptTokens, measured, window, room: Math.floor(room * ratio) },
+          windowFull: { turns: leftOut.user, partialTurn, earliest: !partialTurn && !requestsBefore && !lastRequestSetAside, lastRequestSetAside, ownTurnOnly, promptTokens, measured, window, room: Math.floor(room * ratio) },
         },
       },
     },
@@ -1076,26 +1141,26 @@ export function windowFullCompaction(input: {
 }
 
 /**
- * The turns the gateway's window-full compaction set aside, when it is the newest compaction and no user turn has come
+ * What the gateway's window-full compaction set aside, when it is the newest compaction and no user turn has come
  * since: the turn after it says so once. Undefined otherwise.
  */
-export function windowFullSetAside(branch: MindStonePiBranchEntry[]): { turns: number; messages: number } | undefined {
+export function windowFullSetAside(branch: MindStonePiBranchEntry[]): MindStoneWindowFullRecord | undefined {
   for (let index = branch.length - 1; index >= 0; index -= 1) {
     const entry = branch[index];
     if (isMessageEntry(entry, "user")) return undefined;
     if (entry?.type !== "compaction") continue;
     const record = entry.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
-    return record?.cause === "window_full" && typeof record.windowFull?.turns === "number" ? { turns: record.windowFull.turns, messages: record.leftOut?.messages ?? 0 } : undefined;
+    return record?.cause === "window_full" && typeof record.windowFull?.turns === "number" ? record.windowFull : undefined;
   }
   return undefined;
 }
 
 /** The fallback's line: what was left out, in counts and kinds, never their content. */
 export function fallbackNote(cause: NonNullable<MindStoneCompactionRecord["cause"]>, leftOut: NonNullable<MindStoneCompactionRecord["leftOut"]>): string {
-  const kinds = [`${leftOut.user} from the user`, `${leftOut.assistant} from the assistant`, `${leftOut.toolResults} tool results`];
+  const kinds = [`${leftOut.user} from the user`, `${leftOut.assistant} from the assistant`, `${leftOut.toolResults} tool ${leftOut.toolResults === 1 ? "result" : "results"}`];
   if (leftOut.other > 0) kinds.push(`${leftOut.other} other`);
   const current = leftOut.currentTurn > 0 ? `, ${leftOut.currentTurn} of them from the turn in progress` : "";
-  return `${FALLBACK_NOTE_PREFIX} (${FALLBACK_CAUSE_TEXT[cause]}): ${leftOut.messages} earlier messages (${kinds.join(", ")})${current}.]`;
+  return `${FALLBACK_NOTE_PREFIX} (${FALLBACK_CAUSE_TEXT[cause]}): ${leftOut.messages} earlier ${leftOut.messages === 1 ? "message" : "messages"} (${kinds.join(", ")})${current}.]`;
 }
 
 /**
