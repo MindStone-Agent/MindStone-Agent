@@ -23,6 +23,9 @@
 # check reads which ones failed). SMOKE_SKIP_BUILD=1 skips the build. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The processes listening on a port, through lsof or ss; on a host with neither the smoke stops here, saying so (#705).
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 export AG5_GATEWAY_PORT="$((SMOKE_PORT_BASE + 160))" AG5_STUB_PORT="$((SMOKE_PORT_BASE + 161))"
@@ -30,7 +33,7 @@ for port in "${AG5_GATEWAY_PORT}" "${AG5_STUB_PORT}"; do
   if [[ -n "${MINDSTONE_SMOKE_PORT_LO:-}" || -n "${MINDSTONE_SMOKE_PORT_HI:-}" ]]; then
     (( port >= ${MINDSTONE_SMOKE_PORT_LO:-0} && port <= ${MINDSTONE_SMOKE_PORT_HI:-65535} )) || { echo "FAIL setup: port ${port} is outside ${MINDSTONE_SMOKE_PORT_LO:-0}-${MINDSTONE_SMOKE_PORT_HI:-65535}" >&2; exit 1; }
   fi
-  if lsof -nP -iTCP:"${port}" -sTCP:LISTEN -t >/dev/null 2>&1; then echo "FAIL setup: port ${port} is already in use" >&2; exit 1; fi
+  require_port_free "${port}"
 done
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-removed.XXXXXX")"
 export AG5_PIDS="${TEMP_RUNTIME}/pids"

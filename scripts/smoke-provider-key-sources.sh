@@ -9,6 +9,9 @@
 # Binds base+90 and base+92: serialize per smoke protocol. Synthetic sentinel values only; no live model calls.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The processes listening on a port, through lsof or ss; on a host with neither the smoke stops here, saying so (#705).
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-key-sources-smoke.XXXXXX")"
 TEMP_RUNTIME="$(cd "${TEMP_RUNTIME}" && pwd -P)"
@@ -17,7 +20,7 @@ GATEWAY_PORT="$((SMOKE_PORT_BASE + 90))"
 STUB_PORT="$((SMOKE_PORT_BASE + 92))"
 stop_gateway() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
-  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+  stop_port_listeners "${GATEWAY_PORT}"
 }
 cleanup() {
   stop_gateway
