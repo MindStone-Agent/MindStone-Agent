@@ -157,7 +157,7 @@ In this document those are **Admin agents**. Users' agents are new records (sect
 
 | Surface | Rule today | Evidence |
 |---|---|---|
-| Auto recall | `owner` or `tenant` | `index.ts:3259` |
+| Ranked Recall | `owner` or `tenant` | `index.ts:3259` |
 | Recall of `owner` transcripts | excluded for all but `owner` turns | `index.ts:3276` |
 | Memory index in prompt | `owner` only | `index.ts:3290` |
 | Invariants | `owner`, or documents marked `invariant_audience: all` | `index.ts:3285` |
@@ -308,6 +308,13 @@ record's), so every check written for `owner` is false for it unless opened on p
 built-in tools, skills and personas off), read by the turn's tool assembly; #395 turns it into the policy. Rows 13 to
 15: a User agent's own IDENTITY.md, USER.md and handoff, from its folder. Row 19: approvals carry `ownerKey` and
 `agentId`, and only the owner sees or decides a User agent's. Session keys are `user:<userKey>:<agentId>:<conversation>`.
+
+**Built in part b.** `/user/agents` (list, options, create, rename, purpose, Ranked Recall, remove) and the owner's
+approvals routes, every one through the same owner check as a turn, with the same 404. The model is chosen at creation
+from the install's list of available models (`routing.availableModels`, #546), or `routing.defaultModel` with no list,
+then fixed; with neither set, creation is refused readably. The cap is `multiUser.maxAgentsPerUser` (default 5, on the
+gateway host until #395 moves it into the User policy). The index writer writes version 2 under a lock, carries version
+1 entries forward as `model: null` (they follow `routing.defaultModel`), and keeps entries the reader leaves out.
 
 ### 4.2 Target entities
 

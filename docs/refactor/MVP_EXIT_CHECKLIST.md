@@ -259,7 +259,7 @@ npm run smoke:context-window
 - Structured memory files can be discovered and indexed.
 - SQLite memory index can be backfilled and maintained.
 - Embedding-backed vectorization works against an OpenAI-compatible embedding endpoint.
-- Auto Recall injects relevant memory into prompt context.
+- Ranked Recall injects relevant memory into prompt context.
 - CLI chat recall reaches the chat path.
 - SCRI/ranking/dedup behavior works at smoke level.
 - Sliding-window context management prunes live prompt context while preserving append-only transcript history.

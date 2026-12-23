@@ -110,6 +110,8 @@ import {
   ANTHROPIC_SIGN_IN_WARNING,
   anthropicSignInStored,
   anthropicSignInTokenStoredAsKey,
+  restoreIsolatedModelsFile,
+  writeFileAtomicSync,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -588,11 +590,25 @@ function preserveRuntimeFiles(runtimeDir: string, relativePaths: string[]): Pres
   return preserved;
 }
 
+/**
+ * Puts back the Pi files a reset kept, byte for byte. The runtime directory gets its usual mode, as init-runtime.sh
+ * makes it. The Pi agent directory holds keys and sign-ins, so it is made at 0700 before any file goes back, whichever
+ * files were kept. models.json goes back under its cross-process lock at 0600, as every models.json writer writes it
+ * (#500). auth.json goes back at 0600, as Pi writes it, through a new file made at 0600 and renamed into place, so it
+ * is never readable by others, even for a moment.
+ */
 function restoreRuntimeFiles(runtimeDir: string, files: PreservedRuntimeFile[]): void {
+  if (files.length === 0) return;
+  mkdirSync(runtimeDir, { recursive: true });
   for (const file of files) {
     const path = join(runtimeDir, file.relativePath);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, file.body);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    if (file.relativePath === "pi-agent/models.json") {
+      const restored = restoreIsolatedModelsFile(dirname(path), file.body);
+      if (restored.error) throw new Error(`Could not put back ${path}: ${restored.error}`);
+      continue;
+    }
+    writeFileAtomicSync(path, file.body, 0o600);
   }
 }
 
@@ -2025,7 +2041,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
     // The guards live in core, shared with the admin API (#84).
     const check = checkApprovable(store, action.id);
     const { repair } = check;
-    if (!hasOption(argv, "--yes")) {
+    // A name change (#543) is approved only on the Approvals page, under the gateway's lock: the approve below refuses it
+    // (no_rename_writer), so it isn't asked about first.
+    if (!hasOption(argv, "--yes") && action.kind !== "agent_rename") {
       if (!input.isTTY || !output.isTTY) throw new Error("Refusing non-interactive approve without --yes");
       const prompter = makeTerminalPrompter();
       try {
@@ -2099,6 +2117,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         ? `${gold("Approved")} — private knowledge base ${result.kbId} written and ingested for persona ${result.personaId} (${ingested.entryCount} entries; ${kbVectorsLine(ingested.vectors)}).\n`
         : `${gold("Approved")} — private knowledge base ${result.kbId} written for persona ${result.personaId}, but the ingest failed: ${ingested.error}. Run: mindstone kb ingest --persona ${result.personaId} ${result.kbId}\n`);
       if (result.note) output.write(`Warning: ${result.note}.\n`);
+    } else if (result.kind === "agent_rename") {
+      // Not reached from here (the CLI passes no rename writer); said in full should that change.
+      output.write(`${gold("Approved")}: agent ${result.agentId} is now named ${printable(result.name)}.\n`);
     } else if (result.kind === "sandbox_egress") {
       output.write(result.added
         ? `${gold("Approved")} — the sandbox may now reach ${result.domain} (added to sandbox.egress.allow). A running Gateway with the egress proxy (the Docker stack) hands it on within seconds.\n`
@@ -2161,7 +2182,7 @@ async function runCalendarCommand(argv: string[]): Promise<void> {
     throw new Error("channels.calendar is not configured/enabled. Configure it (three REFS: tokenEnv/clientIdEnv/clientSecretEnv) first.");
   }
   const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "calendar" }) : undefined;
   if (!resolved?.present) {
     throw new Error(`calendar refresh token unresolved: ${resolved && !resolved.present ? resolved.error : "no tokenEnv/tokenFile ref configured"}`);
   }

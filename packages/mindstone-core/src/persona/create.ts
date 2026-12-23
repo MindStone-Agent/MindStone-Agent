@@ -32,6 +32,7 @@ export const PERSONA_PROPOSAL_INSTRUCTIONS = [
   '"components":{"skills":[],"workflows":[],"knowledgebases":[],"new":{"skills":[],"workflows":[],"privateKnowledgebases":[]}}',
   "The block is removed from what the user sees, so say in a sentence or two what the persona is. Don't say yourself that it is up for approval or where to approve it: where the owner reads your reply, that is added for them. A persona sets your voice, working style, and the skills, workflows and knowledge bases you use in it: it never overrides your core identity, the user's boundaries or safety rules. Don't claim it is active until the user says they switched to it.",
   "Once switched to, a persona is used in every chat, including other people's chats and connectors, so keep private details about the user out of it and out of its knowledge bases: those belong in USER.md.",
+  "Never propose a persona just to carry a name. A name the user gives you is a name change, proposed on its own (its format is in your instructions where you can propose one), not a persona.",
 ].join("\n");
 
 /** The ids a persona proposal can list (#160): what the owner has installed now. */

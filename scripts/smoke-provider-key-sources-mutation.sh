@@ -116,7 +116,9 @@ run_mutant() {
 if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${GATEWAY_POLICY}" "if (providerKeySourcesAllowed()) return true;" "if (providerKeySourcesAllowed() || source.kind.length > 0) return true;"
-run_mutant M1 "p-key is offered as available"
+# The provider list counts a provider refused for its key sources as unavailable whatever the resolver says
+# (refusedKeySourceProviders), so this mutant is caught where the policy is the only guard: the resolver itself.
+run_mutant M1 "sink: a command for p-key resolved"
 
 mutate "${CORE_FLAG}" 'process.env[PROVIDER_KEY_SOURCES_ENV] === "1"' 'process.env[PROVIDER_KEY_SOURCES_ENV] !== "1"'
 run_mutant M2 "the doctor says the flag is on"
@@ -134,7 +136,9 @@ run_mutant M5 "session loader: it doesn't install the provider key source policy
 
 mutate "${GATEWAY_POLICY}" "    if (gatewayCredentialEnvNames(config).includes(source.name)) return false;
 " ""
-run_mutant M6 "p-cred-3 is offered as available"
+# The provider list also counts a provider refused for its key sources as unavailable (refusedKeySourceProviders), so
+# this mutant is caught where the policy is the only guard: the resolver, given the variable's name alone.
+run_mutant M6 "sink: p-cred-3's gateway credential variable resolved"
 
 mutate "${GATEWAY_POLICY}" 'return !(source.value !== undefined && source.value.trim() !== "" && carriesGatewayCredential(source.value, config, configPath));' "return true;"
 run_mutant M7 "p-cred-2 is offered as available"
@@ -248,10 +252,10 @@ mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialE
 mutate "${GATEWAY_INDEX}" '  if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
   }
-  return { value, path: secretPath };' '  if (holdsGatewayCredential(value, config, configPath)) {
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.' '  if (holdsGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
   }
-  return { value, path: secretPath };'
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.'
 run_mutant M36 "the web search key holding a gateway credential was not refused"
 
 mutate "${GATEWAY_CREDENTIALS}" 'import { readFileSync } from "node:fs";' 'import { readFileSync } from "node:fs";
@@ -264,7 +268,7 @@ mutate "${GATEWAY_CREDENTIALS}" '  return gatewayCredentialFiles(config, configP
 run_mutant M37 "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths);
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
         return;
@@ -287,7 +291,7 @@ mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.
 run_mutant M38 "the API key route accepted a stored secret holding a gateway credential"
 
 mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
-mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths);
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId }, { address: parsed.baseUrl, requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;

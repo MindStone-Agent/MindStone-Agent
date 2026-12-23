@@ -10,10 +10,12 @@
  * or config section sets it.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { configValueEnvNames, literalConfigValueText, providerKeyEnvNames, providerKeyFix, providerKeyRule } from "./local-models.js";
+import { shownInMessage } from "../security/shown.js";
+import { vertexServiceAccountPath } from "./enterprise.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
 export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
@@ -226,6 +228,73 @@ export function findStoredCredentialCopies(agentDirs: string[], carriesGatewayCr
   return found;
 }
 
+/** A literal provider key, header or stored env value, with where it is. Carries the value: used only in memory, never shown. */
+export type LiteralProviderValue = Pick<RefusedKeySource, "dir" | "file" | "providerId" | "field" | "modelId"> & { text: string; signIn?: true };
+
+/**
+ * Every literal (no variable, no command) provider key and header value in these Pi agent directories'
+ * models.json and auth.json, as Pi sends it (literalConfigValueText), and every value of an auth.json
+ * credential's `env`, which Pi hands to the provider as it is. `unreadable` names a file that exists but can't
+ * be read or parsed, so its values couldn't be listed. With `providerId`, only that provider's. For the stored
+ * secret ownership rule (secret-owners.ts); the values never leave the caller.
+ */
+export function literalProviderValues(agentDirs: string[], options: { providerId?: string } = {}): { values: LiteralProviderValue[]; unreadable: Array<{ dir: string; file: "models.json" | "auth.json" }> } {
+  const values: LiteralProviderValue[] = [];
+  const unreadable: Array<{ dir: string; file: "models.json" | "auth.json" }> = [];
+  for (const dir of [...new Set(agentDirs.map((entry) => resolve(entry)))]) {
+    const read = (file: "models.json" | "auth.json") => {
+      const path = join(dir, file);
+      if (!existsSync(path)) return undefined;
+      const parsed = readJsonObject(path, file);
+      if (!parsed) unreadable.push({ dir, file });
+      return parsed;
+    };
+    const models = read("models.json");
+    const auth = read("auth.json");
+    const sources: Array<[LiteralProviderValue["file"], FieldValue[]]> = [];
+    if (models) sources.push(["models.json", modelsJsonFields(models, () => undefined)]);
+    if (auth) sources.push(["auth.json", authJsonFields(auth)]);
+    for (const [file, fields] of sources) {
+      for (const { providerId, field, value, modelId } of fields) {
+        if (options.providerId !== undefined && providerId !== options.providerId) continue;
+        if (typeof value !== "string" || isBangKeySource(value) || configValueEnvNames(value).length > 0) continue;
+        const text = literalConfigValueText(value).trim();
+        if (text) values.push({ dir, file, providerId, field, ...(modelId === undefined ? {} : { modelId }), text });
+      }
+    }
+    for (const [providerId, raw] of Object.entries(auth ?? {})) {
+      if (options.providerId !== undefined && providerId !== options.providerId) continue;
+      const credential = asRecord(raw);
+      if (credential?.type !== "api_key") continue;
+      for (const [name, value] of Object.entries(asRecord(credential.env) ?? {})) {
+        if (typeof value === "string" && value.trim()) values.push({ dir, file: "auth.json", providerId, field: `stored env "${name}"`, text: value.trim() });
+        // A Vertex service account key is kept as the gateway's own copy, named by this variable: its content is the
+        // value Google is sent, so it is listed too (at most 256 KiB).
+        if (name === "GOOGLE_APPLICATION_CREDENTIALS" && typeof value === "string" && resolve(value) === resolve(vertexServiceAccountPath(dir)) && existsSync(value)) {
+          try {
+            const content = statSync(value).size <= 256 * 1024 ? readFileSync(value, "utf-8").trim() : "";
+            if (content) values.push({ dir, file: "auth.json", providerId, field: "stored service account key", text: content });
+          } catch {
+            unreadable.push({ dir, file: "auth.json" });
+          }
+        }
+      }
+    }
+    // A sign-in (OAuth) entry's tokens are sent as the provider's key too, to an address the sign-in itself can carry
+    // (Radius's gateway, GitHub Copilot's enterprise domain); Pi's key resolver never sees them.
+    for (const [providerId, raw] of Object.entries(auth ?? {})) {
+      if (options.providerId !== undefined && providerId !== options.providerId) continue;
+      const credential = asRecord(raw);
+      if (credential?.type !== "oauth") continue;
+      for (const field of ["access", "refresh"] as const) {
+        const value = credential[field];
+        if (typeof value === "string" && value.trim()) values.push({ dir, file: "auth.json", providerId, field: `sign-in ${field} token`, text: value.trim(), signIn: true });
+      }
+    }
+  }
+  return { values, unreadable };
+}
+
 /** The field as Pi's resolver describes it, so a refusal reads the same wherever it is reported. */
 export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "providerId" | "field" | "modelId">): string {
   if (source.field === "API key") return `API key for provider "${source.providerId}"`;
@@ -236,7 +305,7 @@ export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "prov
 
 /** The error for a refused value: names the field, never the value. */
 export function refusedKeySourceMessage(description: string, _source?: unknown): string {
-  return `${printableKeySourceText(description)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
+  return `${shownInMessage(printableKeySourceText(description), 200)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
 }
 
 /**
@@ -262,8 +331,8 @@ export function isPinnedKeySourceRefused(providerId: string, source: { kind: "ba
 
 /** The error for a pinned provider's refused value: the field, where it reads from, the rule and the fix. Never the value. */
 export function pinnedKeySourceMessage(description: string, providerId: string, source: { kind: "bang" } | { kind: "env"; name: string }): string {
-  const from = source.kind === "bang" ? "runs a command" : `reads ${printableKeySourceText(source.name)}`;
-  return `${printableKeySourceText(description)} ${from}, so it isn't used: ${printableKeySourceText(providerKeyRule(providerId))}; ${printableKeySourceText(providerKeyFix(providerId))}`;
+  const from = source.kind === "bang" ? "runs a command" : `reads ${shownInMessage(printableKeySourceText(source.name), 64)}`;
+  return `${shownInMessage(printableKeySourceText(description), 200)} ${from}, so it isn't used: ${printableKeySourceText(providerKeyRule(providerId))}; ${printableKeySourceText(providerKeyFix(providerId))}`;
 }
 
 /** A pinned provider's key or header value that isn't used (pinnedKeySourceRefusal). Never carries the value. */

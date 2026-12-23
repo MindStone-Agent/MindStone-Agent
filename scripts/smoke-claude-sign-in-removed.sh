@@ -317,12 +317,14 @@ post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "$
 del() { curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}$1"; }
 get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
 KEY="sk-ant-api03-REPLACEMENT-SENTINEL-497"
-[[ "$(post /admin/secrets/anth497.key "{\"value\":\"${KEY}\"}")" == 200 ]] || { echo "storing the replacement key failed: $(cat "${BODY}")" >&2; exit 1; }
-[[ "$(post /admin/secrets/svc497.key "{\"value\":\"${SIGNIN_SMOKE_TOKEN}\"}")" == 200 ]] || { echo "storing the service-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
-[[ "$(post /admin/secrets/svcin497.key "{\"value\":\"sk-ant-api03-${SIGNIN_SMOKE_TOKEN}-tail\"}")" == 200 ]] || { echo "storing the embedded service-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
-[[ "$(post /admin/secrets/oat497.key '{"value":"sk-ant-oat01-SIGN-IN-TOKEN-SENTINEL-497"}')" == 200 ]] || { echo "storing the sign-in token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/anth497.secret "{\"value\":\"${KEY}\",\"owner\":\"provider:anthropic\"}")" == 200 ]] || { echo "storing the replacement key failed: $(cat "${BODY}")" >&2; exit 1; }
+# The same key as xai's own (a stored secret is used only by its owner: the stored secret ownership rule).
+[[ "$(post /admin/secrets/anth497-xai.secret "{\"value\":\"${KEY}\",\"owner\":\"provider:xai\"}")" == 200 ]] || { echo "storing xai's copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/svc497.secret "{\"value\":\"${SIGNIN_SMOKE_TOKEN}\",\"owner\":\"provider:anthropic\"}")" == 200 ]] || { echo "storing the service-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/svcin497.secret "{\"value\":\"sk-ant-api03-${SIGNIN_SMOKE_TOKEN}-tail\",\"owner\":\"provider:anthropic\"}")" == 200 ]] || { echo "storing the embedded service-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/oat497.secret '{"value":"sk-ant-oat01-SIGN-IN-TOKEN-SENTINEL-497","owner":"provider:anthropic"}')" == 200 ]] || { echo "storing the sign-in token copy failed: $(cat "${BODY}")" >&2; exit 1; }
 printf 'CONNECTOR-TOKEN-SENTINEL-497\n' > "${TEMP_RUNTIME}/mindstone/secrets/conn497.key"
-[[ "$(post /admin/secrets/conncopy497.key '{"value":"CONNECTOR-TOKEN-SENTINEL-497"}')" == 200 ]] || { echo "storing the connector-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(post /admin/secrets/conncopy497.secret '{"value":"CONNECTOR-TOKEN-SENTINEL-497","owner":"provider:anthropic"}')" == 200 ]] || { echo "storing the connector-token copy failed: $(cat "${BODY}")" >&2; exit 1; }
 node -e 'const fs=require("fs");const p=process.argv[1];const c=JSON.parse(fs.readFileSync(p,"utf8"));c.channels={...(c.channels||{}),telegram:{enabled:false,tokenFile:"secrets/conn497.key"}};fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n")' "${CONFIG}"
 
 # The gateway's own doctor (the Console's Diagnostics): the same warnings, no value.
@@ -332,23 +334,23 @@ check gateway.doctor.noValue "GET /admin/doctor showed a token or the variable's
 
 # Same gate as any key write: advanced settings.
 printf '{"advancedSettings":false}\n' > "${PERMS}"
-code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"anth497.secret"}')"
 check replace.needsAdvanced "a replace without advanced settings must be 403, got ${code}" -- test "${code}" == 403
 check replace.needsAdvanced.untouched "a replace refused for permission changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
 [[ "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" == 200 ]] || { echo "granting advanced settings failed: $(cat "${BODY}")" >&2; exit 1; }
 
 # A refused key leaves the sign-in byte-identical (validate first, write once).
-code="$(post /admin/auth/anthropic '{"secret":"svc497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"svc497.secret"}')"
 check replace.refused.gatewayCredential "a gateway credential as the replacement must be 422, got ${code}" -- test "${code}" == 422
 check replace.refused.gatewayCredential.untouched "a refused replace (gateway credential) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
-code="$(post /admin/auth/anthropic '{"secret":"svcin497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"svcin497.secret"}')"
 check replace.refused.gatewayCredentialInside "a replacement that carries a gateway credential inside a longer value must be 422, got ${code}" -- test "${code}" == 422
 check replace.refused.gatewayCredentialInside.untouched "a refused replace (credential inside a longer value) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
-code="$(post /admin/auth/anthropic '{"secret":"oat497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"oat497.secret"}')"
 check replace.refused.signInToken "a Claude sign-in token as the replacement must be 422, got ${code}" -- test "${code}" == 422
 check replace.refused.signInToken.untouched "a refused replace (sign-in token) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
 check replace.refused.newText "the sign-in-token refusal must not point at mindstone auth login: $(cat "${BODY}")" -- bash -c 'grep -qF "store an Anthropic API key instead" "$0" && ! grep -qF "mindstone auth login" "$0"' "${BODY}"
-code="$(post /admin/auth/anthropic '{"secret":"conncopy497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"conncopy497.secret"}')"
 check replace.refused.connectorTokenCopy "a copy of a connector's token under another name must be 422, got ${code}" -- test "${code}" == 422
 check replace.refused.connectorTokenCopy.untouched "a refused replace (connector token copy) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
 code="$(post /admin/auth/anthropic '{"secret":"conn497.key"}')"
@@ -356,7 +358,7 @@ check replace.refused.connectorToken "a connector's token as the replacement mus
 check replace.refused.connectorToken.untouched "a refused replace (connector token) changed the sign-in" -- test "$(entry anthropic)" == "${sig_before}"
 
 # No other OAuth entry can be replaced or removed; a Claude sign-in can't be removed.
-code="$(post /admin/auth/xai '{"secret":"anth497.key"}')"
+code="$(post /admin/auth/xai '{"secret":"anth497-xai.secret"}')"
 check replace.otherProvider409 "replacing another provider's OAuth entry must stay 409, got ${code}" -- test "${code}" == 409
 code="$(del /admin/auth/anthropic)"
 check replace.deleteSignIn409 "removing the Claude sign-in must stay 409, got ${code}" -- test "${code}" == 409
@@ -365,7 +367,7 @@ check replace.deleteOtherOAuth409 "removing another OAuth entry must stay 409, g
 check replace.refusals.untouched "a refusal changed an OAuth entry" -- bash -c '[[ "$0" == "$1" ]] && grep -qF "XAI-OAUTH-SENTINEL-497" <<<"$2"' "$(entry anthropic)" "${sig_before}" "$(entry xai)"
 
 # The replace: one write, the key stored literal, never echoed, audited without the value.
-code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"anth497.secret"}')"
 check replace.ok "an Admin with advanced settings must be able to replace the Claude sign-in with an API key, got ${code}: $(cat "${BODY}")" -- test "${code}" == 200
 check replace.stored "the anthropic entry must now be the API key: $(entry anthropic | sed 's/SENTINEL/S…/g')" -- test "$(entry anthropic)" == "{\"type\":\"api_key\",\"key\":\"${KEY}\"}"
 check replace.noEcho "the replace response showed the key" -- bash -c '! grep -qF "REPLACEMENT-SENTINEL-497" "$0"' "${BODY}"
@@ -376,22 +378,22 @@ check replace.listed "GET /admin/auth must show anthropic as a stored key withou
 check replace.otherOAuthKept "the replace changed another provider's OAuth entry" -- bash -c 'grep -qF "XAI-OAUTH-SENTINEL-497" <<<"$0"' "$(entry xai)"
 
 # An Anthropic API-key entry still updates as before.
-[[ "$(post /admin/secrets/anth497b.key '{"value":"sk-ant-api03-SECOND-SENTINEL-497"}')" == 200 ]] || { echo "storing the second key failed" >&2; exit 1; }
-code="$(post /admin/auth/anthropic '{"secret":"anth497b.key"}')"
-check replace.apiKeyUpdate "an Anthropic API key must still update as before, got ${code}" -- bash -c '[[ "$0" == 200 ]] && grep -qF "\"action\":\"provider_key_stored\",\"provider\":\"anthropic\",\"keySource\":\"secret:anth497b.key\"" "$1"' "${code}" "${AUDIT}"
+[[ "$(post /admin/secrets/anth497b.secret '{"value":"sk-ant-api03-SECOND-SENTINEL-497","owner":"provider:anthropic"}')" == 200 ]] || { echo "storing the second key failed" >&2; exit 1; }
+code="$(post /admin/auth/anthropic '{"secret":"anth497b.secret"}')"
+check replace.apiKeyUpdate "an Anthropic API key must still update as before, got ${code}" -- bash -c '[[ "$0" == 200 ]] && grep -qF "\"action\":\"provider_key_stored\",\"provider\":\"anthropic\",\"keySource\":\"secret:anth497b.secret\"" "$1"' "${code}" "${AUDIT}"
 # With no Anthropic entry, ANTHROPIC_OAUTH_TOKEN in the gateway's environment is what Pi uses: the Console's
 # list shows it as a sign-in (so the Providers page warns and offers the replace), never the value.
 del_code="$(del /admin/auth/anthropic)"
 code="$(get /admin/auth)"
 check console.envSignInShown "with the Anthropic key removed (DELETE ${del_code}), GET /admin/auth must show an env sign-in token as signed in (OAuth): $(cat "${BODY}" | head -c 300)" -- bash -c '[[ "$2" == 200 ]] && [[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}" "${del_code}"
 # Saving a key over the env sign-in is a replace: the Console shows the replace text, and the audit says so.
-code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"anth497.secret"}')"
 check console.envReplaceIsReplace "a key saved over an env sign-in token must answer replacedSignIn, got ${code}: $(cat "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0" && grep -qF "anthropic sign-in token replaced by api key" "$2" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}" "${AUDIT}"
 # A sign-in token stored as the Anthropic key: the list shows a sign-in (the row warns), and a key saved over it is a replace.
 put_entry anthropic '{"type":"api_key","key":"sk-ant-oat01-ASKEY2-SENTINEL-497"}'
 code="$(get /admin/auth)"
 check console.asKeyShown "GET /admin/auth must show a sign-in token stored as the key as signed in (OAuth): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
-code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+code="$(post /admin/auth/anthropic '{"secret":"anth497.secret"}')"
 check console.asKeyReplace "a key saved over a sign-in token stored as the key must answer replacedSignIn, got ${code}" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0"' "${BODY}" "${code}"
 # An Anthropic entry of an unknown type: Pi uses no credential for it (never the environment), so the list shows null,
 # not the env sign-in token (ANTHROPIC_OAUTH_TOKEN is set on this gateway).
@@ -404,7 +406,7 @@ for unresolved_case in ref empty; do
   if [[ "${unresolved_case}" == ref ]]; then put_entry anthropic '{"type":"api_key","key":"$UNSET_VAR_497"}'; else put_entry anthropic '{"type":"api_key","key":""}'; fi
   code="$(get /admin/auth)"
   check "unresolved.${unresolved_case}.console" "a stored key that resolves to nothing must show the env sign-in Pi uses (signed in (OAuth)): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
-  code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+  code="$(post /admin/auth/anthropic '{"secret":"anth497.secret"}')"
   check "unresolved.${unresolved_case}.replace" "a key saved over a key that resolves to nothing must be answered and audited as a replace, got ${code}" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0" && tail -1 "$2" | grep -qF "anthropic sign-in token replaced by api key"' "${BODY}" "${code}" "${AUDIT}"
 done
 stop_gateway
