@@ -20,6 +20,8 @@
 #     4b. The same request signature twice: the second 401 identity_signature_replayed. After a restart, a signature
 #        dated the second before the new process launched: 401 identity_signature_before_restart (the smoke fails if
 #        the restart takes too long to tell that from an expiry).
+#     4c. With the gateway process started 4 s after the launch, the first signed request after the start's wait: 200
+#        (the wait counts from the gateway's first answer, which is never before its own start).
 #     5. A chat signature on /admin/status: 403 identity_signature_scope.
 #     6. One chat signature on three chat calls: all accepted. 6b. Dated 299 s back accepted, 301 s back refused with
 #        the "send it again" text.
@@ -229,12 +231,18 @@ start_gateway() {
   local launched
   launched="$(date +%s)"
   echo "--- gateway start ${launched}" >>"${GATEWAY_LOG}"
-  ./scripts/start-gateway.sh >>"${GATEWAY_LOG}" 2>&1 &
+  # gateway_start_delay (check 4c only): the gateway process starts that many seconds after the launch, as on a loaded
+  # host. The subshell execs the launcher, which execs node, so gateway_pid is the gateway's own process.
+  ( if [[ -n "${gateway_start_delay:-}" ]]; then sleep "${gateway_start_delay}"; fi; exec ./scripts/start-gateway.sh ) >>"${GATEWAY_LOG}" 2>&1 &
   gateway_pid=$!
   local up=""
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.25; done
   if [[ -z "${up}" ]]; then echo "FAIL the gateway did not start"; tail -n 30 "${GATEWAY_LOG}"; exit 1; fi
-  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi
+  # The restart rule counts from the gateway process's own start, which a loaded host can put seconds after the launch:
+  # count from when it first answers, which is never before it started.
+  local ready
+  ready="$(date +%s)"
+  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((ready + 3))" ]]; do sleep 0.25; done; fi
 }
 client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
 # The doctor, once per check (#713): its output in doctor_out and its exit in doctor_exit, and each check greps the
@@ -245,14 +253,13 @@ run_doctor() {
   doctor_exit=0
   doctor_out="$(./scripts/mindstone doctor 2>&1)" || doctor_exit=$?
 }
-# On a FAIL: the doctor's exit and the lines matching $1 (default: identity.*), each with its detail line, colors
-# stripped, at most 20 lines. The doctor names settings by place, never by value.
+# On a FAIL: the doctor's exit, then the check lines matching $1 (default: identity.*), each with its indented detail
+# line when it has one, colors stripped, at most 19 lines. The doctor names settings by place, never by value.
 doctor_detail() {
-  local lines
-  lines="$(grep -A1 -E "\] (${1:-identity\.})" <<<"${doctor_out}" || true)"
-  lines="$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"${lines}")"
+  local clean
+  clean="$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"${doctor_out}")"
   echo "  the doctor exited ${doctor_exit}; its lines:"
-  awk 'NR <= 20 && length($0) { print "    " $0 }' <<<"${lines}"
+  DETAIL_RE="] (${1:-identity\\.})" awk 'n >= 19 { exit } $0 ~ ENVIRON["DETAIL_RE"] { print "    " $0; n++; keep = 1; next } keep && /^    / { print "    " $0; n++ } { keep = 0 }' <<<"${clean}"
 }
 # Only a failure or a warning: the doctor also has a pass line for identity.consoleKey (#394 key provisioning).
 doctor_identity() {
@@ -263,7 +270,9 @@ doctor_identity() {
 since_start() { awk '/^--- gateway start/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "${GATEWAY_LOG}"; }
 NO_KEY_WARNING="[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set"
 start_warning() { # $1 = case label, $2 = present|absent
-  if since_start | grep -qF "${NO_KEY_WARNING}"; then local seen=present; else local seen=absent; fi
+  local start_log seen=absent
+  start_log="$(since_start)"
+  if grep -qF "${NO_KEY_WARNING}" <<<"${start_log}"; then seen=present; fi
   if [[ "${seen}" == "$2" ]]; then echo "ok $1 the start log's no-key warning for Users' agents: $2"; else echo "FAIL $1 the start log's no-key warning for Users' agents: $2 expected, $seen"; failed_blocks=$((failed_blocks + 1)); fi
 }
 
@@ -579,7 +588,8 @@ JS
 # 9b, continued: the doctor fails on the stored private key, naming its place.
 doctor_9b="$(./scripts/mindstone doctor 2>&1 || true)"
 if grep -q "fail.*identity.consoleKey.entries" <<<"${doctor_9b}" && grep -q "publicKeys\[1\]" <<<"${doctor_9b}" && ! grep -q "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a stored private key, by place"; else echo "FAIL 9b the doctor fails on a stored private key, by place"; failed_blocks=$((failed_blocks + 1)); fi
-if grep -A1 "\[fail\] identity.consoleKey.private" <<<"${doctor_9b}" | grep -q "gateway.consoleIdentity.privateKey" && ! grep -qi "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a private key beside the keys, by place"; else echo "FAIL 9b the doctor fails on a private key beside the keys, by place"; failed_blocks=$((failed_blocks + 1)); fi
+private_lines="$(grep -A1 "\[fail\] identity.consoleKey.private" <<<"${doctor_9b}" || true)"
+if grep -q "gateway.consoleIdentity.privateKey" <<<"${private_lines}" && ! grep -qi "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a private key beside the keys, by place"; else echo "FAIL 9b the doctor fails on a private key beside the keys, by place"; failed_blocks=$((failed_blocks + 1)); fi
 
 # 12b, continued: the doctor names the stored default, and exits non-zero.
 run_doctor
@@ -605,6 +615,18 @@ for (let i = 0; i < 24; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 250));
 }
 check("4b control: a fresh signature after the restart is accepted", after.status === 200, after);
+finish();
+JS
+# 4c. The start's wait counts from the gateway's first answer (#713): with the process started 4 s after the launch,
+# the first signed request after the wait is accepted. Counted from the launch, it lands inside the restart rule's 2 s.
+stop_gateway
+gateway_start_delay=4
+start_gateway
+gateway_start_delay=""
+block client <<'JS'
+import { ADMIN, call, check, finish } from "./client.mjs";
+const first = await call("GET", "/admin/status", { identity: ADMIN });
+check("4c the first signed request after a delayed gateway start: 200", first.status === 200 && first.body.identity?.verified === true, first);
 finish();
 JS
 stop_gateway
@@ -767,11 +789,11 @@ done
 set_identity_block misnamed
 run_doctor
 named="$(grep -A1 "\[warn\] identity.consoleKey.name" <<<"${doctor_out}" || true)"
-if grep -q "gateway.consoleidentity" <<<"${named}"; then echo "ok 18 a misnamed block: the doctor warns and names it"; else echo "FAIL 18 a misnamed block: the doctor warns and names it"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
+if grep -q "gateway.consoleidentity" <<<"${named}" && [[ "${doctor_exit}" == "0" ]]; then echo "ok 18 a misnamed block: the doctor warns and names it"; else echo "FAIL 18 a misnamed block: the doctor warns and names it"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 set_identity_block typo
 run_doctor
 named="$(grep -A1 "\[warn\] identity.consoleKey.name" <<<"${doctor_out}" || true)"
-if grep -q "gateway.consoleIdentiy" <<<"${named}"; then echo "ok 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; else echo "FAIL 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
+if grep -q "gateway.consoleIdentiy" <<<"${named}" && [[ "${doctor_exit}" == "0" ]]; then echo "ok 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; else echo "FAIL 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------

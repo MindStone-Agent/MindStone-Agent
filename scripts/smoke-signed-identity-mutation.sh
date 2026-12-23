@@ -4,6 +4,7 @@
 # doesn't reach its last line, or the gateway stops answering the bare token's control turn) is an error here, never a
 # kill. Run it alone: it rewrites source files for a moment and puts every one back (checked by checksum) when it ends,
 # however it ends. ONLY=<regex of mutant ids> runs just those. A mutant marked "module" runs the module checks only (they cover it); the rest run the whole smoke.
+# A mutant marked "smoke" is in the smoke itself: nothing built changes, so it must change the smoke and still parse.
 # A mutant that changes the signed message on the gateway's side alone (M2-M6, M9, M20, M24) is killed by the vectors:
 # the message must be the contract's byte for byte. The whole smoke fails on those too (every signed control turn is
 # refused), but that is not the named kill.
@@ -42,6 +43,7 @@
 #       stored default session around the rule   M83 GET /admin/config doesn't list the key ids   M84 the doctor silent on
 #       a private key elsewhere in the key block   M85 the misnamed-block warning misses a name that starts with "console"
 #   M87 the doctor's identity check dropped (#713)  M88 the doctor exits 0 on a failed check (#713)
+#   M89 the start's wait counts from the launch again (#713, smoke)
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -59,7 +61,8 @@ CORE_IDENTITY="packages/mindstone-core/src/security/console-identity.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 VALIDATION="packages/mindstone-core/src/wizard/config.ts"
 CLI="packages/mindstone-cli/src/index.ts"
-FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "${CLI}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
+SMOKE="scripts/smoke-signed-identity.sh"
+FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "${CLI}" "${SMOKE}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -124,7 +127,12 @@ run_mutant() {
   # ONLY=<regex of ids> runs just those (while fixing one); the evidence is a run without it.
   if [[ -n "${ONLY:-}" ]] && ! grep -Eq "^(${ONLY})$" <<<"${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
-  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  if [[ "${scope}" == "smoke" ]]; then
+    bash -n "${SMOKE}" || { echo "ERROR ${id}: the smoke does not parse" >&2; exit 1; }
+    ! cmp -s "${SMOKE}" "${BACKUP}/${SMOKE}" || { echo "ERROR ${id}: the mutant did not change the smoke" >&2; exit 1; }
+  else
+    [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  fi
   local out status=0
   if [[ "${scope}" == "module" ]]; then
     out="$(SKIP_BUILD=1 SMOKE_MODULE_ONLY=1 ./scripts/smoke-signed-identity.sh 2>&1)" || status=$?
@@ -402,11 +410,13 @@ run_mutant M87 "18 string key setting: the doctor fails && 18 misspelled key set
 mutate "${CLI}" '    if (!report.ok) process.exitCode = 1;
 ' ''
 run_mutant M88 "18 string key setting: the doctor exits non-zero && 18 misspelled key setting: the doctor exits non-zero && 18 null key setting: the doctor exits non-zero && 12b the doctor exits non-zero on the stored default"
+mutate "${SMOKE}" '  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((ready + 3))" ]]; do sleep 0.25; done; fi' '  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi'
+run_mutant M89 "4c the first signed request after a delayed gateway start: 200" smoke
 if anchors_only; then anchors_finish signed-identity "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=89
+EXPECTED_MUTANTS=90
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi
