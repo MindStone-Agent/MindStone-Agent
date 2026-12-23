@@ -666,7 +666,12 @@ export function piCompactionLogLines(event: PiAgentEvent, failure?: string): str
  * silent.
  */
 export function piMuteTurnReply(size: { tokens: number; window: number; floor?: boolean }): string {
-  return `This conversation is too long for the model to answer: ${piWindowSizeClause(size)}. Start a new chat, or split the request into smaller parts or attach long text as a file.`;
+  return `This conversation is too long for the model to answer${piWindowSizePart(size)}. Start a new chat, or split the request into smaller parts or attach long text as a file.`;
+}
+
+/** The size part with its colon, or nothing when the model's window is unknown (no number would be true). */
+export function piWindowSizePart(size: { tokens: number; window: number; floor?: boolean }): string {
+  return size.window > 0 ? `: ${piWindowSizeClause(size)}` : "";
 }
 
 /**
@@ -675,8 +680,11 @@ export function piMuteTurnReply(size: { tokens: number; window: number; floor?: 
  * for its answer, so the two numbers don't read as a contradiction.
  */
 export function piWindowSizeClause(size: { tokens: number; window: number; floor?: boolean }): string {
-  const about = size.floor ? "at least about" : "about";
-  return `its last request was ${about} ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer`;
+  // Never 0: with no size known, the window itself is the floor.
+  const known = size.tokens > 0;
+  const floor = size.floor === true ? true : !known;
+  const about = floor ? "at least about" : "about";
+  return `its last request was ${about} ${(known ? size.tokens : size.window).toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer`;
 }
 
 /**
@@ -772,7 +780,7 @@ export type PiWindowFullNote = "made_room" | "own_turn" | "no_room" | "overhead"
 export function piWindowFullReply(note: PiWindowFullNote, size: { tokens: number; window: number; floor?: boolean; overheadTokens?: number; requestSetAside?: boolean }): string {
   if (note === "overhead") return piOverheadOverWindowReply({ tokens: size.overheadTokens ?? 0, window: size.window });
   if (note === "own_turn") return "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window.";
-  if (note === "made_room") return `This conversation was too long for the model to answer: ${piWindowSizeClause(size)}. ${piMadeRoomAdvice(size.requestSetAside !== false)}`;
+  if (note === "made_room") return `This conversation was too long for the model to answer${piWindowSizePart(size)}. ${piMadeRoomAdvice(size.requestSetAside !== false)}`;
   return piMuteTurnReply(size);
 }
 /** The gateway's line for a turn answered with that note (#642). */
@@ -793,14 +801,18 @@ export function piMuteTurnLogLine(size: { tokens: number; window: number; floor?
  * nothing of it is cut. Says how big it is and what to do.
  */
 export function piRequestTooLargeReply(tooLarge: { tokens: number; window: number }): string {
-  return `This message alone is too long for the model: with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens, and the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer. Shorten it, or choose a model with a larger window.`;
+  // Never 0: a window that isn't known is left out.
+  const can = tooLarge.window > 0 ? `, and the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer` : "";
+  return `This message alone is too long for the model: with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens${can}. Shorten it, or choose a model with a larger window.`;
 }
 /**
  * The reply when the agent's instructions and tools alone are over the model's window (#642): no turn can be answered
  * on this model, whatever is left out, so it says to choose a larger window, not to start a new chat.
  */
 export function piOverheadOverWindowReply(size: { tokens: number; window: number }): string {
-  return `This model's window is smaller than this agent's instructions and tools: they are about ${size.tokens.toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer. Choose a model with a larger window.`;
+  // Never 0: a size that isn't known is left out, and so is a window that isn't.
+  const sizes = [size.tokens > 0 ? `they are about ${size.tokens.toLocaleString("en-US")} tokens` : "", size.window > 0 ? `the model can take about ${size.window.toLocaleString("en-US")} tokens in all` : ""].filter(Boolean).join(", and ");
+  return `This model's window is smaller than this agent's instructions and tools${sizes ? `: ${sizes}` : ""}. Choose a model with a larger window.`;
 }
 /**
  * The sentence the turn after the gateway's window-full compaction starts with (#642): what was set aside, said once.

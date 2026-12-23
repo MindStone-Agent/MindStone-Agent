@@ -43,7 +43,7 @@
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+271 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+273 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -187,6 +187,12 @@ printf '0 none\npaste 9000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-full.txt"
 : >"${TEMP_RUNTIME}/plan-r16-many.txt"; for t in 1 2 3 4 5 6 7 8; do echo "4 $(files_of small $(( t * 4 - 3 )) $(( t * 4 )))" >>"${TEMP_RUNTIME}/plan-r16-many.txt"; done; printf '0 none\n0 none\n' >>"${TEMP_RUNTIME}/plan-r16-many.txt"
 # nat-silent: a turn of 20 reads, summaries working, a provider that overflows silently (by its own count).
 { echo "20 $(files_of small 1 20)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-nat-silent.txt"
+# set-aside: two answered turns, then a 29,500-character paste whose turn the stub stops at the window (STUB_MUTE_MARKER;
+# no natural shape reaches this: with summaries working Pi's own recovery summarizes the request first, and a natural
+# full window there needs a request too big on its own). Reserve 4,096 makes what Pi's fallback keeps (about 7,900)
+# larger than the gateway's room (about 6,900): Pi keeps the earlier turns in view, and the gateway sets aside the
+# request with them, so the note says to send it again.
+printf '0 none\n0 none\npaste 29500\n0 none\n' >"${TEMP_RUNTIME}/plan-set-aside.txt"
 # cert: four reads, then three turns; the 1-token answer at a full window is "Certainly".
 { echo "4 $(files_of small 1 4)"; echo "0 none"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-cert.txt"
 printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-cut.txt"
@@ -238,10 +244,11 @@ FILL_SNAPSHOTS=1 STUB_SUMMARY=short fill_conversation r16-many-sliding 262 slidi
 FILL_SNAPSHOTS=1 STUB_SUMMARY=short fill_conversation r16-many-auto 264 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-r16-many.txt" >"${TEMP_RUNTIME}/r16-many-auto.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_SILENT=1 STUB_SUMMARY=short fill_conversation nat-silent-sliding 266 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-nat-silent.txt" >"${TEMP_RUNTIME}/nat-silent-sliding.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_SILENT=1 STUB_SUMMARY=short fill_conversation nat-silent-auto 268 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-nat-silent.txt" >"${TEMP_RUNTIME}/nat-silent-auto.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_MUTE_MARKER=TURN-03 STUB_SUMMARY=fail fill_conversation set-aside-sliding 272 sliding_window 32768 '{"reserveTokens":4096,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-set-aside.txt" >"${TEMP_RUNTIME}/set-aside-sliding.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_ONE_TOKEN=Certainly STUB_SUMMARY=short fill_conversation cert-sliding 270 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-cert.txt" >"${TEMP_RUNTIME}/cert-sliding.log" 2>&1 &
 STUB_NO_USAGE=1 STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut-nousage 220 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/cut-nousage.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
 
 # unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
 node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
@@ -498,7 +505,7 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   check("a message a context edit already left out isn't counted as set aside", lo.toolResults === 0 && lo.messages === 4 && lo.user === 2, JSON.stringify(lo));
   // The instructions and tools alone (with Pi's 4,096) over the window: nothing can make room, nothing is compacted.
   const over = ext.windowFullCompaction({ branch, window: 8192, overhead: { system: 3000, tools: 1500 } });
-  check("instructions and tools with Pi's 4,096 over the window: no compaction, and the note says to choose a larger window", over.skipped === "overhead_over_window" && exec.piOverheadOverWindowReply({ tokens: over.overheadTokens, window: 8192 }) === `This model's window is smaller than this agent's instructions and tools: they are about ${over.overheadTokens.toLocaleString("en-US")} tokens, and the model can take about 8,192 tokens in all, including about 4,096 kept for its answer. Choose a model with a larger window.`, JSON.stringify(over));
+  check("instructions and tools with Pi's 4,096 over the window: no compaction, and the note says to choose a larger window", over.skipped === "overhead_over_window" && exec.piOverheadOverWindowReply({ tokens: over.overheadTokens, window: 8192 }) === `This model's window is smaller than this agent's instructions and tools: they are about ${over.overheadTokens.toLocaleString("en-US")} tokens, and the model can take about 8,192 tokens in all. Choose a model with a larger window.`, JSON.stringify(over));
   // N5: the gateway's line and its entry carry counts, ids and lengths only.
   const line = exec.piWindowFullCompactionLogLine(measured);
   check("the gateway's compaction line carries counts and ids only", /^\[mindstone\] \[compaction\] window_full: the gateway compacted after the note with no model call: it set aside 2 whole turns \(\d+ messages\), kept the newest whole turns from u3 within about \d+ tokens of the 16384-token window, sized from the provider's count of about \d+ prompt tokens$/.test(line) && !line.includes("aaaa"), line);
@@ -544,10 +551,26 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
     ["no_room, a count", exec.piWindowFullReply("no_room", { tokens: 12844, window: 16384 }), "This conversation is too long for the model to answer: its last request was about 12,844 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Start a new chat, or split the request into smaller parts or attach long text as a file."],
     ["no_room, a floor", exec.piWindowFullReply("no_room", { tokens: 16384, window: 16384, floor: true }), "This conversation is too long for the model to answer: its last request was at least about 16,384 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Start a new chat, or split the request into smaller parts or attach long text as a file."],
     ["own_turn", exec.piWindowFullReply("own_turn", { tokens: 1, window: 16384 }), "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window."],
+    ["the instructions and tools over a 4,096 window (no 4,096 clause)", exec.piWindowFullReply("overhead", { tokens: 0, window: 4096, overheadTokens: 7248 }), "This model's window is smaller than this agent's instructions and tools: they are about 7,248 tokens, and the model can take about 4,096 tokens in all. Choose a model with a larger window."],
+    ["a message too long on its own", exec.piRequestTooLargeReply({ tokens: 73783, window: 32768 }), "This message alone is too long for the model: with the model's instructions it is about 73,783 tokens, and the model can take about 32,768 tokens in all, including about 4,096 kept for its answer. Shorten it, or choose a model with a larger window."],
+    ["no_room with the window unknown (no size, never 0)", exec.piWindowFullReply("no_room", { tokens: 0, window: 0, floor: true }), "This conversation is too long for the model to answer. Start a new chat, or split the request into smaller parts or attach long text as a file."],
+    ["made_room with the window unknown (no size, never 0)", exec.piWindowFullReply("made_room", { tokens: 0, window: 0, floor: true, requestSetAside: true }), "This conversation was too long for the model to answer. Older messages have now been set aside to make room, so send your message again."],
     ["the sentence after an own_turn set-aside", exec.piSetAsideSentence({ turns: 1, lastRequestSetAside: true, ownTurnOnly: true }), "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time."],
     ["the sentence after a set-aside that wasn't its own turn's work", exec.piSetAsideSentence({ turns: 2, lastRequestSetAside: true, ownTurnOnly: false }), "To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer."],
   ];
   for (const [name, got, want] of cases) check(`note text, exactly: ${name}`, got === want, `${JSON.stringify(got)} (expected ${JSON.stringify(want)})`);
+  // No note can say 0 tokens: every note kind, with every size, window and overhead unknown (0) in turn.
+  const zero = [];
+  for (const note of ["made_room", "own_turn", "no_room", "overhead"]) {
+    for (const tokens of [0, 12844]) for (const window of [0, 16384]) for (const overheadTokens of [0, 7248]) for (const floor of [false, true]) for (const requestSetAside of [false, true]) {
+      const text = exec.piWindowFullReply(note, { tokens, window, floor, overheadTokens, requestSetAside });
+      if (/\b0 tokens/.test(text)) zero.push(`${note} ${JSON.stringify({ tokens, window, overheadTokens, floor })}`);
+    }
+  }
+  for (const tokens of [0, 73783]) for (const window of [0, 32768]) if (/\b0 tokens/.test(exec.piRequestTooLargeReply({ tokens: Math.max(tokens, 1), window }))) zero.push(`too large ${tokens} ${window}`);
+  check("no note can say 0 tokens", zero.length === 0, zero.slice(0, 3).join("; "));
+  check("note text, exactly: a size not known is said as at least the window", exec.piWindowFullReply("no_room", { tokens: 0, window: 16384 }) === "This conversation is too long for the model to answer: its last request was at least about 16,384 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Start a new chat, or split the request into smaller parts or attach long text as a file.", exec.piWindowFullReply("no_room", { tokens: 0, window: 16384 }));
+  check("note text, exactly: the overhead note with its sizes unknown", exec.piWindowFullReply("overhead", { tokens: 0, window: 0, overheadTokens: 0 }) === "This model's window is smaller than this agent's instructions and tools. Choose a model with a larger window.", exec.piWindowFullReply("overhead", { tokens: 0, window: 0, overheadTokens: 0 }));
   const log = exec.piMuteTurnLogLine({ tokens: 16384, window: 16384, floor: true }, "made_room", "overflow");
   check("the note's log line says a floor is at least about the size", log.includes("its last request was at least about 16384 tokens of the model's window of 16384"), log);
 }
@@ -721,7 +744,7 @@ const TEXT = {
   madeRoomInView: (s) => `This conversation was too long for the model to answer: ${sizeClause(s.tokens, s.window, s.floor)}. Older messages were set aside to make room. Your message is still in view, so you don't need to send it again: reply with a short message, such as "Go ahead", to get the answer.`,
   noRoom: (s) => `This conversation is too long for the model to answer: ${sizeClause(s.tokens, s.window, s.floor)}. Start a new chat, or split the request into smaller parts or attach long text as a file.`,
   ownTurn: "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window.",
-  overhead: (tokens, window) => `This model's window is smaller than this agent's instructions and tools: they are about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, including about 4,096 kept for its answer. Choose a model with a larger window.`,
+  overhead: (tokens, window) => `This model's window is smaller than this agent's instructions and tools: they are about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all. Choose a model with a larger window.`,
   tooLarge: (tokens, window) => `This message alone is too long for the model: with the model's instructions it is about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, including about 4,096 kept for its answer. Shorten it, or choose a model with a larger window.`,
   partOfOne: "To make room, the model no longer sees part of 1 turn of this conversation. It is still saved in the conversation.",
   oneOwnTurn: "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time.",
@@ -832,9 +855,12 @@ for (const name of ["o44-sliding", "o44-auto"]) exactly(name, [ack(1), ack(2), a
 // fill the window naturally, so which turn fills it can move by one with the length of the agent's instructions (they
 // hold the folder's path): the full turn is the one whose reply is that note exactly, and every other turn is checked
 // exactly too.
-const IN_VIEW = [["w16-loop-sliding", 3], ["w16-loop-auto", 3], ["nat-silent-sliding", 3], ["nat-silent-auto", 3], ["cert-sliding", 4], ["r16-many-sliding", 10], ["r16-many-auto", 10]];
-for (const [name, turns] of IN_VIEW) {
-  const r = read(name);
+// Which turns each row may fill on (observed: w16-loop 2, nat-silent 1 or 2, cert 2, r16-many 9): a note on any
+// other turn fails, and r16-many's eight turns of four reads must answer their own requests.
+const IN_VIEW = [["w16-loop-sliding", 3, [1, 2]], ["w16-loop-auto", 3, [1, 2]], ["nat-silent-sliding", 3, [1, 2]], ["nat-silent-auto", 3, [1, 2]], ["cert-sliding", 4, [1, 2]], ["r16-many-sliding", 10, [9]], ["r16-many-auto", 10, [9]]];
+// The in-view evaluation, on a row's replies and logs: what each turn must say, and whether the note is on a turn the
+// row may fill on.
+const inView = (r, turns, at) => {
   const sizes = noteSizes(r);
   const note = sizes.length === 1 ? TEXT.madeRoomInView(sizes[0]) : undefined;
   const full = note ? r.replies.findIndex((x) => x.text === note) : -1;
@@ -843,8 +869,36 @@ for (const [name, turns] of IN_VIEW) {
     want[full] = note;
     if (full + 1 < turns) want[full + 1] = `${TEXT.partOfOne} ${ack(full + 2)}`;
   }
+  const pinned = full >= 0 && full + 1 < turns && at.includes(full + 1);
+  return { sizes, full, want, pinned };
+};
+for (const [name, turns, at] of IN_VIEW) {
+  const r = read(name);
+  const { sizes, full, want, pinned } = inView(r, turns, at);
   exactly(name, want);
-  check(`${name}: one turn fills the window, its request kept (not set aside), and no overhead note`, full >= 0 && full + 1 < turns && sizes[0].floor === false && windowFull(r).length === 1 && record(windowFull(r)[0]).windowFull?.lastRequestSetAside === false && overheadSizes(r).length === 0, `${JSON.stringify(sizes)} / ${JSON.stringify(windowFull(r).map((c) => record(c).windowFull))}`);
+  check(`${name}: one turn fills the window, on a turn it may, its request kept (not set aside), and no overhead note`, pinned && sizes[0].floor === false && windowFull(r).length === 1 && record(windowFull(r)[0]).windowFull?.lastRequestSetAside === false && overheadSizes(r).length === 0, `at ${full + 1}, allowed ${JSON.stringify(at)} / ${JSON.stringify(sizes)} / ${JSON.stringify(windowFull(r).map((c) => record(c).windowFull))}`);
+}
+for (const name of ["r16-many-sliding", "r16-many-auto"]) {
+  const r = read(name);
+  check(`${name}: every turn of four reads answers its own request`, [1, 2, 3, 4, 5, 6, 7, 8].every((n) => answered(r, n) === ack(n)), [1, 2, 3, 4, 5, 6, 7, 8].map((n) => answered(r, n).slice(0, 40)).join(" / "));
+}
+// Test the test: the same row's replies with its note moved to another turn (and the sentence after it) must fail.
+{
+  const r = read("r16-many-sliding");
+  const sizes = noteSizes(r);
+  if (sizes.length === 1) {
+    const moved = { ...r, replies: r.replies.map((x) => ({ ...x, text: x.n === 4 ? TEXT.madeRoomInView(sizes[0]) : x.n === 5 ? `${TEXT.partOfOne} ${ack(5)}` : ack(x.n) })) };
+    const result = inView(moved, 10, [9]);
+    check("test the test: a note moved to a turn the row may not fill on fails", result.full === 3 && result.pinned === false, JSON.stringify({ full: result.full, pinned: result.pinned }));
+  } else check("test the test: a note moved to a turn the row may not fill on fails", false, "r16-many-sliding has no note to move");
+}
+// The set-aside form on a full flow: the newest request set aside with earlier turns in view (not its own turn's work).
+{
+  const r = read("set-aside-sliding");
+  const sizes = noteSizes(r);
+  exactly("set-aside-sliding", [ack(1), ack(2), sizes.length === 1 ? TEXT.madeRoom(sizes[0]) : "(no note logged)", `To make room, the model no longer sees 3 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer. ${ack(4)}`]);
+  const w = windowFull(r).map((c) => record(c).windowFull);
+  check("set-aside-sliding: the newest request was set aside, and not because its own work filled the window", w.length === 1 && w[0].lastRequestSetAside === true && w[0].ownTurnOnly === false && w[0].floor === false, JSON.stringify(w));
 }
 // Rows that never reach the window: every turn answers its own request.
 for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
@@ -853,10 +907,12 @@ for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding"
 }
 // The structure of every row above: one gateway compaction per note, tool calls kept with their results, the session
 // file only appended to, and no provider text in the gateway log (N5).
+const NO_NOTE = ["o44-sliding", "o44-auto", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"];
 const PROVIDER_WORDS = ["exceeds the available context size", "prompt too long", "exceeded max context length", "SECRET-MARKER-642"];
-for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
+for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
   const r = read(name);
   check(`${name}: one gateway compaction for each window-full note`, windowFull(r).length === noteSizes(r).length, `${windowFull(r).length} compactions, ${noteSizes(r).length} notes`);
+  if (NO_NOTE.includes(name)) check(`${name}: a compaction entry is written (exactly one)`, r.compactions.length === 1, `${r.compactions.length} compactions`);
   const pairs = pairsBroken(r);
   check(`${name}: the gateway's compactions keep each tool call with its results`, pairs === "", pairs);
   const appended = appendOnly(name);
@@ -909,7 +965,7 @@ exactly("e-secret", [ack(1), ack(2), ack(3), ack(4), TEXT.ownTurn, `${TEXT.oneOw
       let at = line.indexOf(start);
       while (at >= 0) {
         const before = line.slice(0, at);
-        if (/[/|]\^?\(?(\?:)?$/.test(before) || /new RegExp\(/.test(before)) offenders.push(`line ${index + 1}`);
+        if (/[/|]\^?(\\s[*+?])?\(?(\?:)?(\\s[*+?])?$/.test(before) || /new RegExp\(/.test(before)) offenders.push(`line ${index + 1}`);
         at = line.indexOf(start, at + 1);
       }
     }
