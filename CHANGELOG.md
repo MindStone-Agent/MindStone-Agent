@@ -6,6 +6,24 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.16-beta] - 2026-12-23
+
+Tested with **MindStone Console 0.2.13-beta**.
+
+### What's new for you
+- **With multi-user on, the gateway has the routes for each User's own agents.** Through them, a User's agent can be:
+  - made with a name, a purpose and one of the models the Admin allows (the model is fixed once the agent is made);
+  - renamed and given a new purpose;
+  - set to have Ranked Recall turned off and on;
+  - removed.
+
+  What the agent proposes to remember can be approved or rejected. Each agent answers its owner only, with its own memory, plan and Documents, and no other tools yet. Another User's agent is refused the same way as one that doesn't exist. A person can have up to `multiUser.maxAgentsPerUser` agents: 5 by default, set in the gateway's config file for now.
+
+  The Console doesn't call these routes yet; its pages for Users' agents come next. Until then, the routes are reached only through the gateway's API, with the admin credential and a user the Console signs, and the Console's model menu lists a User's own agent by its id (`mindstone/ua-...`). Multi-user is off by default.
+
+### Before you upgrade
+- **Update the Console to 0.2.13-beta with this release.** With it, a chat whose agent an Admin removed shows the gateway's refusal added in 0.3.15-beta ("<Name> was removed. Start a new chat with another agent.") instead of moving to another agent. A chat with a User's agent that was removed says the agent isn't available.
+
 ### Added
 - **Routes for Users' own agents (#391, second slice, part b), with `multiUser.enabled` on; the Console pages for them come next.** New `/user/agents` routes, for the Console server to call with the admin credential and the user it signs (#394; any role: an Admin may own these agents too). With Users' agents on, signed identity is always enforced, so these routes take a `request` signature, as the admin API's usage report and a conversation's plan do: user or role headers sent without one get 401 `identity_signature_required` and never a User's agents, and a request with no identity headers is the install caller, which owns none (400 `user_required`). The owner is always the signed user, read exactly as a turn reads it, never the body. Every route that names an agent checks ownership as a turn does: another user's agent, an unknown, a removed and a malformed id all get the same 404 as a turn, and nothing changes. Off, every `/user/*` path is the gateway's plain "not found".
   - **List, create, rename, describe, Ranked Recall, remove:** `GET /user/agents` (the caller's own), `GET /user/agents/options` (the models to choose from, with their size, the Ranked Recall default, how many more the caller may create), `POST /user/agents` (`name`, `purpose`, `model`, `rankedRecall`), `PATCH` and `DELETE /user/agents/<id>` with the agent's etag. Each refusal is a sentence with a code (`name_invalid`, `name_taken`, `purpose_invalid`, `ranked_recall_invalid`, `model_not_allowed`, `model_fixed`, `admin_only`, `limit_reached`, `no_models`, `etag_required`, `stale`, `nothing_to_change`, `running`, `agents_unavailable`, `busy`, `record_invalid`, `method_not_allowed`, `force_invalid`, `note_invalid`), never a bare 403.
@@ -20,6 +38,15 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **An agent's folder is found by its exact name on disk** (core's `agentFolder`). The agents folder is listed, since every filesystem lists each entry's stored name (Linux's realpath returns a name as given even in a casefold folder, so a removal there could take a folder or link of another case). The rule: an entry named exactly as the agent is its folder; another entry whose name is the same in lower case and one Unicode normalization form refuses it, on every disk; and when no entry has the exact name, the disk is asked for that name without following links, and anything it finds is refused too, since this disk stores it under another name it treats as the same (macOS and Linux casefold treat `ua-ß1` as `ua-ss1`, and `ſ` and the `ﬁ` ligature likewise). A refused agent can't be used (`store_outside`), written into or removed; `mindstone doctor` names it (`multiUser.caseTwins`, a warning) so the entry can be moved on the gateway host, and a removal it blocks says so instead of asking to be sent again. A create that fails after making its folder, before its record is written, removes that folder, even when an entry of another case appeared beside it; one whose index write fails leaves it, and `mindstone doctor` names it (`multiUser.unlistedFolders`).
   - `npm run smoke:user-agents-routes` (two Users, an Admin, the cap, the links, on a local model stub) and `npm run smoke:user-agents-routes-mutation` (each refusal and check turned off in turn, after a parse sweep).
   - **Creating agents no longer "comes next":** 0.3.11-beta's known limit said creating agents and the Console pages for them come next, with agents listed by hand in `<dataDir>/agents/index.json` until then. These routes create them now; only the Console pages for Users' agents come next.
+
+### Changed
+- **The API reference's removed-agents table says the Console now sends a removed agent's id from its chat and from a link** (mindstone-console #263), so the gateway's refusal shows in that chat. Docs only.
+
+### Fixed
+- **The smokes no longer depend on `lsof` being installed (#705).** Eight smokes found their gateway by its port with `lsof`, and on a host without it they misbehaved without saying why. `smoke:admin-api`'s supervisor stop hung until an outer timeout. `smoke:agents-write-api`'s and `smoke:agent-removed`'s free-port checks couldn't fail. The cleanup in `smoke:local-provider-keys`, `smoke:provider-key-sources`, `smoke:stored-secret-owner`, `smoke:models-json-lock` and `smoke:ollama-cloud-vision` left a gateway running.
+  - They now use one helper, `scripts/lib/port-listeners.sh`, which uses `lsof` when it is installed and `ss` (iproute2) otherwise. On a host with neither, each of these smokes stops at once with `FAIL setup`, naming both tools and how to install them. BusyBox's `lsof` (Alpine), which ignores its options and lists every open file, doesn't count, and an answer that isn't PIDs is never signaled. A lookup that takes longer than 10 s, or can't make its temp file, is reported as one that couldn't tell, never as a free port. `require_port_free` (used by `smoke:agent-removed`'s free-port check) also tries to bind the port, so a listener another user owns, which `lsof` and `ss` don't list, still fails it.
+  - The supervisor stop in `smoke:admin-api` is bounded: a gateway it can't find, or a supervisor that doesn't end within 30 s, fails the smoke instead of hanging it.
+  - `npm run check:port-listeners` lists and stops a test listener with the host's tool, and checks the helper's answers with both tools hidden from the PATH, with BusyBox's `lsof`, with an `lsof` that answers with something other than PIDs (a short answer, and one bad line followed by 400000 zeros, long enough to overflow a pipe), with a listener the lookup can't see, with a lookup past its time limit or without a temp folder, and with an `lsof` that keeps writing after it answers, all under `set -euo pipefail` as the smokes run. It runs each of the eight smokes with both tools hidden: each must exit 1 within 5 s with the helper's message. It also fails when a smoke looks up a port (with `lsof`, `ss`, `fuser`, `netstat` or `/proc/net/tcp`) without being on its list, or does so itself instead of through the helper.
 
 ## [0.3.15-beta] - 2026-12-22
 
@@ -1174,7 +1201,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.15-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.16-beta...HEAD
+[0.3.16-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.15-beta...v0.3.16-beta
 [0.3.15-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.14-beta...v0.3.15-beta
 [0.3.14-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.13-beta...v0.3.14-beta
 [0.3.13-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.12-beta...v0.3.13-beta

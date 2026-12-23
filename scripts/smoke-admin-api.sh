@@ -9,12 +9,15 @@
 # Binds gateway port base+26 — serialize per smoke protocol. Synthetic secrets only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The processes listening on a port, through lsof or ss; on a host with neither the smoke stops here, saying so (#705).
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-admin-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 26))"
 stop_gateway() { if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi; }
-cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT:-0}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done; fi; stop_gateway; for pid in "${fake_pid:-}" "${hang_pid:-}" "${embed_pid:-}"; do if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; fi; done; rm -rf "${TEMP_RUNTIME}"; }
+cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; stop_port_listeners "${GATEWAY_PORT:-0}"; sleep 1; stop_port_listeners "${GATEWAY_PORT:-0}" KILL; fi; stop_gateway; for pid in "${fake_pid:-}" "${hang_pid:-}" "${embed_pid:-}"; do if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; fi; done; rm -rf "${TEMP_RUNTIME}"; }
 trap cleanup EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
@@ -1368,7 +1371,13 @@ for runner in main cli; do
   [[ "${after%%|*}" == "systemd" ]] || { echo "${runner}: the restarted gateway should report its supervisor: ${after}" >&2; exit 1; }
   [[ "$(head -1 "${SUP_CODES}")" == 75 ]] || { echo "${runner}: a restart should exit with 75, got $(head -1 "${SUP_CODES}")" >&2; exit 1; }
   touch "${SUP_STOP}"
-  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill -TERM "${pid}" 2>/dev/null || true; done
+  # The supervisor's gateway is found by its port and stopped; the supervisor then ends. Both are bounded: a gateway
+  # that can't be found, or a supervisor that doesn't end, fails the smoke instead of hanging it (#705).
+  sup_gateway="$(port_listener_pids "${GATEWAY_PORT}")" || { echo "${runner}: can't list port ${GATEWAY_PORT}'s listeners to stop the stub supervisor's gateway" >&2; exit 1; }
+  [[ -n "${sup_gateway}" ]] || { echo "${runner}: nothing is listening on port ${GATEWAY_PORT}, so the stub supervisor's gateway can't be stopped" >&2; exit 1; }
+  for pid in ${sup_gateway}; do kill -TERM "${pid}" 2>/dev/null || true; done
+  for _ in $(seq 1 300); do kill -0 "${sup_pid}" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "${sup_pid}" 2>/dev/null; then echo "${runner}: the stub supervisor didn't end within 30 s of its gateway (pid $(echo ${sup_gateway})) being sent TERM" >&2; exit 1; fi
   wait "${sup_pid}" 2>/dev/null || true
   [[ "$(tail -1 "${SUP_CODES}")" == 0 ]] || { echo "${runner}: a plain stop should exit with 0, got $(tail -1 "${SUP_CODES}")" >&2; exit 1; }
   rm -f "${TEMP_RUNTIME}/mindstone/gateway/restarts.json"
