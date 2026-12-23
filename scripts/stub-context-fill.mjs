@@ -18,12 +18,13 @@
 //     short  a short summary;
 //     fail   finish "length" at the budget (a summary that can't be written);
 //     error-echo  HTTP 400 whose message carries SECRET-MARKER-642 and an echo of the request;
+//     ollama400  HTTP 400 with Ollama's "prompt too long" body (a summary call refused as too big);
 //     grow   a model that keeps all of the previous summary's history (Pi's update prompt says to) and adds
 //            STUB_SUMMARY_ADD tokens; the first history is STUB_SUMMARY_FIRST tokens (default: the same as the add).
 //            With the gateway's condense ask in the request, STUB_CONDENSE=obey keeps 30% of the previous history and
 //            adds STUB_SUMMARY_ADD; STUB_CONDENSE=ignore writes as if it wasn't asked.
 //   A split turn's prefix summary (Pi's "# Conversation" prompt) is short, or STUB_PREFIX_CJK dense characters.
-// - Each request is appended to STUB_RECORD as one JSON line.
+// - Each request is appended to STUB_RECORD as one JSON line, with the TURN markers its messages carry (`markers`).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { deflateSync } from "node:zlib";
@@ -183,8 +184,9 @@ createServer((req, res) => {
     let condenseAsked = false;
     let previousHistoryTokens = 0;
     const chars = allText.length + toolsText.length;
+    const markers = [...new Set(allText.match(/TURN-\d+/g) ?? [])];
     const refuse = (message) => {
-      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, promptTokens, chars, budget, finish: "error400", completion: 0 })}\n`);
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, markers, promptTokens, chars, budget, finish: "error400", completion: 0 })}\n`);
       res.writeHead(400, { "content-type": "application/json" });
       return res.end(JSON.stringify({ error: { message, type: "invalid_request_error" } }));
     };
@@ -195,6 +197,7 @@ createServer((req, res) => {
     if (full === "ollama400") return refuse(`prompt too long; exceeded max context length by ${Math.max(1, promptTokens - WINDOW)} tokens`);
     let omitUsage = NO_USAGE;
     let usageInput = promptTokens;
+    if (isSummary && summaryMode() === "ollama400") return refuse(`prompt too long; exceeded max context length by ${Math.max(1, promptTokens - WINDOW)} tokens`);
     if (isSummary && summaryMode() === "error-echo") {
       // A provider error whose text echoes the request (as some do), with a marker no other text carries: the gateway
       // must never write it to its log or the session.
@@ -250,7 +253,7 @@ createServer((req, res) => {
       completion = finish === "length" && budget > 0 ? budget : count(reply);
       if (!IGNORE_MAX && budget > 0 && completion > budget) { completion = budget; finish = "length"; reply = budget === 1 && ONE_TOKEN ? ONE_TOKEN : reply.match(TOKEN_RE).slice(0, budget).join(""); }
     }
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, messages: messages.length, images, promptTokens, chars, budget, finish, completion, condenseAsked, previousHistoryTokens, full: full ?? null, tool: toolCall?.function?.arguments ?? null })}\n`);
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, markers, messages: messages.length, images, promptTokens, chars, budget, finish, completion, condenseAsked, previousHistoryTokens, full: full ?? null, tool: toolCall?.function?.arguments ?? null })}\n`);
     const usage = { prompt_tokens: usageInput, completion_tokens: completion, total_tokens: usageInput + completion };
     const created = Math.floor(Date.now() / 1000);
     const base = { id: `chatcmpl-${seq}`, object: "chat.completion.chunk", created, model: parsed.model ?? "fill-model" };

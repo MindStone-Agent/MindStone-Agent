@@ -615,6 +615,22 @@ export type MindStoneCompactionRecord = {
 };
 
 /**
+ * What a gateway compaction set aside, in the shape the next turn's sentence reads (#642; piSetAsideSentence):
+ * - `turns`: whole turns (their request among what was set aside); `partialTurns`: turns set aside in part (their
+ *   request kept, or already left out), and `partialTurn` whether there is one;
+ * - `earliest`: they are the conversation's first turns (no request before them, and no turn set aside in part);
+ * - `lastRequestSetAside`: the newest request is among them; `ownTurnOnly`: nothing sent came before it.
+ */
+export type MindStoneSetAsideRecord = {
+  turns: number;
+  partialTurn: boolean;
+  partialTurns?: number;
+  earliest: boolean;
+  lastRequestSetAside: boolean;
+  ownTurnOnly: boolean;
+};
+
+/**
  * What the gateway's window-full compaction set aside (#642), counted only in what it set aside itself (never what an
  * earlier compaction or a context edit had already left out):
  * - `turns`: whole turns (their request among what was set aside); `partialTurn`: it also set aside the rest of a turn
@@ -664,6 +680,11 @@ export type MindStoneCompactionRuntime = {
   /** Whether a turn's run has started: before it (Pi's check before a prompt, the gateway's own compact) none is. */
   turnInProgress?(): boolean;
   noteFailure?(message: string): void;
+  /**
+   * The turn's own request is over the model's window by itself and the summary failed (#642): nothing was compacted,
+   * and the turn is answered with the too-long note. `reason` is what started the compaction, for the log line.
+   */
+  requestTooLarge?(size: { tokens: number; window: number }, reason?: string): void;
 };
 
 const compactionRuntimes = new Map<string, MindStoneCompactionRuntime>();
@@ -1110,6 +1131,9 @@ export function windowFullCompaction(input: {
   let newestRequest = -1;
   for (let index = branch.length - 1; index >= 0; index -= 1) if (isMessageEntry(branch[index], "user") && sent(branch[index])) { newestRequest = index; break; }
   const lastRequestSetAside = setAside.some(({ index }) => index === newestRequest);
+  // A newest request before the latest compaction's first kept entry isn't kept verbatim either (Pi's own recovery
+  // summarized it): it counts as set aside, so the note says to send it again.
+  const requestSetAside = lastRequestSetAside || (newestRequest >= 0 && newestRequest < keptStart);
   // Nothing the model was sent came before the newest request: that turn's own work filled the window.
   const ownTurnOnly = newestRequest >= keptStart && !branch.slice(keptStart, newestRequest).some((entry) => sent(entry));
   const read = new Set<string>();
@@ -1137,26 +1161,110 @@ export function windowFullCompaction(input: {
           historyBudget: 0,
           turnPrefixBudget: 0,
           leftOut,
-          windowFull: { floor: turnCount === 0, turns: leftOut.user, partialTurn, earliest: !partialTurn && !requestsBefore && !lastRequestSetAside, lastRequestSetAside, ownTurnOnly, promptTokens, measured, window, room: Math.floor(room * ratio) },
+          windowFull: { floor: turnCount === 0, turns: leftOut.user, partialTurn, earliest: !partialTurn && !requestsBefore && !requestSetAside, lastRequestSetAside: requestSetAside, ownTurnOnly, promptTokens, measured, window, room: Math.floor(room * ratio) },
         },
       },
     },
   };
 }
 
+/** Whether a compaction is the gateway's (#642): written with no model call (path "fallback": the window-full compaction
+ * after a note, or the fallback for a failed or over-budget summary) and leaving messages out. Pi's summaries are not. */
+function isGatewayCompaction(entry: MindStonePiBranchEntry | undefined): boolean {
+  const record = entry?.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
+  return entry?.type === "compaction" && record?.path === "fallback" && (record.leftOut?.messages ?? 0) > 0;
+}
+
 /**
- * What the gateway's window-full compaction set aside, when it is the newest compaction and no user turn has come
- * since: the turn after it says so once. Undefined otherwise.
+ * What the gateway's compaction at `at` set aside (#642), read from the branch: the messages the model was sent just
+ * before it (from the latest earlier compaction's first kept entry, less what a context edit had left out; the edits this
+ * compaction made itself are its own) that it no longer is after it. `before` is what was sent before it.
  */
-export function windowFullSetAside(branch: MindStonePiBranchEntry[]): MindStoneWindowFullRecord | undefined {
-  for (let index = branch.length - 1; index >= 0; index -= 1) {
+function setAsideBy(branch: MindStonePiBranchEntry[], at: number): { gone: number[]; before: number[] } {
+  const compaction = branch[at]!;
+  let previous = -1;
+  for (let index = at - 1; index >= 0; index -= 1) if (branch[index]?.type === "compaction") { previous = index; break; }
+  const keptStart = (index: number): number => {
+    const kept = branch[index]!.firstKeptEntryId;
+    if (kept === null || kept === undefined) return index + 1;
+    const found = branch.findIndex((entry) => entry.id === kept);
+    return found >= 0 ? found : index + 1;
+  };
+  const from = previous >= 0 ? keptStart(previous) : 0;
+  const own = new Set(((compaction.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined)?.omittedEntryIds ?? []));
+  const edited = new Set(branch.slice(0, at).filter((entry) => entry.type === "context_edit" && entry.replacement === null && entry.targetId).map((entry) => entry.targetId as string));
+  const sent = (index: number, edits: (id: string) => boolean): boolean => {
     const entry = branch[index];
-    if (isMessageEntry(entry, "user")) return undefined;
-    if (entry?.type !== "compaction") continue;
-    const record = entry.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
-    return record?.cause === "window_full" && typeof record.windowFull?.turns === "number" ? record.windowFull : undefined;
+    return entry?.type === "message" && Boolean(entry.message) && entry.message?.role !== "system" && !(entry.id && edits(entry.id));
+  };
+  const before: number[] = [];
+  for (let index = from; index < at; index += 1) if (sent(index, (id) => edited.has(id) && !own.has(id))) before.push(index);
+  const keptFrom = keptStart(at);
+  const gone = before.filter((index) => !(index >= keptFrom && sent(index, (id) => edited.has(id))));
+  return { gone, before };
+}
+
+/**
+ * What the gateway's compactions in `range` (by default: since the newest user turn) set aside, together, for the
+ * sentence the next turn opens with (#642): every message any of them left out of what the model is sent, each in its
+ * turn (from the request at or before it): a turn counts whole when its request is among them, in part otherwise. The
+ * newest request counts when it is among them, or when a window-full compaction among them found it before the latest
+ * compaction's first kept entry (Pi's own recovery summarized it). Undefined when there is none.
+ */
+export function gatewaySetAside(branch: MindStonePiBranchEntry[], range?: { from: number; to: number }): MindStoneSetAsideRecord | undefined {
+  let newestUser = -1;
+  for (let index = branch.length - 1; index >= 0; index -= 1) if (isMessageEntry(branch[index], "user")) { newestUser = index; break; }
+  const from = range?.from ?? newestUser + 1;
+  const to = Math.min(branch.length, range?.to ?? branch.length);
+  const compactions: number[] = [];
+  for (let index = Math.max(0, from); index < to; index += 1) if (isGatewayCompaction(branch[index])) compactions.push(index);
+  if (compactions.length === 0) return undefined;
+  const first = compactions[0]!;
+  const edited = new Set(branch.slice(0, first).filter((entry) => entry.type === "context_edit" && entry.replacement === null && entry.targetId).map((entry) => entry.targetId as string));
+  let newestRequest = -1;
+  for (let index = first - 1; index >= 0; index -= 1) if (isMessageEntry(branch[index], "user") && !(branch[index]!.id && edited.has(branch[index]!.id as string))) { newestRequest = index; break; }
+  const gone = new Set<number>();
+  let summarized = false;
+  let sentBeforeRequest = false;
+  // The window-full note's own verdict on whether the turn's own work filled the window, when it set the request aside.
+  let noteOwnTurn: boolean | undefined;
+  for (const at of compactions) {
+    const by = setAsideBy(branch, at);
+    for (const index of by.gone) gone.add(index);
+    if (by.before.some((index) => index < newestRequest)) sentBeforeRequest = true;
+    const record = branch[at]!.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined;
+    if (record?.cause !== "window_full") continue;
+    if (by.gone.includes(newestRequest)) noteOwnTurn = record.windowFull?.ownTurnOnly === true;
+    else if (record.windowFull?.lastRequestSetAside === true) summarized = true;
   }
-  return undefined;
+  if (gone.size === 0) {
+    // Its messages can't be placed in the branch: the count alone, never silent.
+    const users = compactions.reduce((total, at) => total + ((branch[at]!.details?.mindstone as Partial<MindStoneCompactionRecord> | undefined)?.leftOut?.user ?? 0), 0);
+    return { turns: users, partialTurn: users === 0, earliest: false, lastRequestSetAside: false, ownTurnOnly: false };
+  }
+  const out = [...gone].sort((a, b) => a - b);
+  const turnStart = (index: number): number => {
+    for (let at = index; at >= 0; at -= 1) if (isMessageEntry(branch[at], "user")) return at;
+    return -1;
+  };
+  const turnsOut = new Map<number, boolean>();
+  for (const index of out) {
+    const start = turnStart(index);
+    turnsOut.set(start, turnsOut.get(start) === true || index === start);
+  }
+  const turns = [...turnsOut.values()].filter(Boolean).length;
+  const partialTurns = turnsOut.size - turns;
+  const requestOut = newestRequest >= 0 && gone.has(newestRequest);
+  const lastRequestSetAside = requestOut || summarized;
+  return {
+    turns,
+    partialTurn: partialTurns > 0,
+    ...(partialTurns > 1 ? { partialTurns } : {}),
+    earliest: partialTurns === 0 && !branch.slice(0, out[0]).some((entry) => isMessageEntry(entry, "user")) && !lastRequestSetAside,
+    lastRequestSetAside,
+    // That turn's own work filled the window: as its note found it, else nothing sent came before its request.
+    ownTurnOnly: requestOut && (noteOwnTurn ?? !sentBeforeRequest),
+  };
 }
 
 /** The fallback's line: what was left out, in counts and kinds, never their content. */
@@ -1276,7 +1384,8 @@ function previousHistoryTokens(branch: MindStonePiBranchEntry[] | undefined, pre
  *   compaction until it can't be written within its budget, and every compaction after that fails);
  * - measures the summary it gets (checkSummary);
  * - when the summary fails or a part is over its budget, writes the compaction itself with no model call
- *   (fallbackCompaction), so a conversation never stays at a full window with nothing compacting it;
+ *   (fallbackCompaction), so a conversation never stays at a full window with nothing compacting it; but when the
+ *   turn's own request is over the window by itself, it writes none and leaves nothing earlier out (see `failed`);
  * - records when the turn's own request, kept whole, is over the window (the gateway then answers the turn with that).
  * After Pi's threshold cancel (sliding_window: that compaction never reaches it) and before the no-key safeguard (which
  * answers when there is no key). Without a bound runtime (a session the executor didn't bind), Pi compacts as before.
@@ -1312,10 +1421,20 @@ export function createMindStoneCompactionExtension(compaction?: MindStonePiCompa
       const condensed = historyCall && previous.history.length > 0 && previousTokens.tokens > budgets.history / 2;
       const record: MindStoneCompactionRecord = { path: "model", historyCall, condensed, previousHistoryTokens: previousTokens.tokens, historyBudget: budgets.history, turnPrefixBudget: budgets.turnPrefix };
       if (sessionRatio && sessionRatio.used !== sessionRatio.raw) record.ratioClamped = sessionRatio;
-      const failed = (cause: NonNullable<MindStoneCompactionRecord["cause"]>): MindStonePiCompactionSafeguardResult | undefined => {
+      const failed = (cause: NonNullable<MindStoneCompactionRecord["cause"]>): MindStonePiSessionBeforeCompactResult | undefined => {
+        // The turn's own request, kept whole, is over the window by itself (with the summary the model is sent now): no
+        // cut can make room for it, so the fallback leaves nothing earlier out and writes no compaction (the history
+        // stays as it was). The request, which can never be sent, is left out of what later turns send with anything
+        // of its turn after it (no answer without its question; Pi has already left out the failed attempt), by a
+        // context edit (the session keeps it), and the turn is answered with the too-long note.
+        const tooLarge = requestOverWindow(branch, undefined, window, ratio, { ...overhead, summary: Math.ceil((preparation.previousSummary?.length ?? 0) / 4) }, live);
+        if (tooLarge) {
+          const request = turnInProgress(branch)?.units.flatMap((unit) => unit.ids) ?? [];
+          if (request.length > 0) runtime.omit?.(request);
+          runtime.requestTooLarge?.(tooLarge, event.reason);
+          return { cancel: true };
+        }
         const written = fallbackCompaction({ preparation, branch, record, cause, runtime, live, window, ratio, overhead });
-        const tooLarge = requestOverWindow(branch, written.compaction.firstKeptEntryId, window, ratio, { ...overhead, summary: Math.ceil(written.compaction.summary.length / 4) }, live);
-        if (tooLarge && written.compaction.details.mindstone) written.compaction.details.mindstone.requestTooLarge = tooLarge;
         return written;
       };
       const asks = [event.customInstructions, condensed ? condenseAsk(previousTokens.tokens, budgets.history) : undefined].filter((text): text is string => Boolean(text));

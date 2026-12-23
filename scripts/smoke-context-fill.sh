@@ -10,7 +10,8 @@
 #   b               sliding_window, one turn overflowing inside its newest 24 messages (the window can't cut it), twice:
 #                   first with summaries working (Pi's overflow recovery summarizes), then with every summary failing.
 #                   That turn and the next answer; the compaction written then keeps the previous summary unchanged plus
-#                   one line naming what was left out; the gateway logs the failed summary and the fallback.
+#                   one line naming what was left out; the gateway logs the failed summary and the fallback, and the
+#                   next turn opens with the sentence saying what it set aside.
 #   c-obey-40000    auto_compact, routing.pi.compaction.reserveTokens 40,000, on a 131,072-token model, with a model that
 #   c-obey-16384    keeps all of the previous summary and adds to it each time; then reserve 16,384 with no floor (the
 #                   settings Pi had on 0.3.1-beta). The model obeys the gateway's condense ask. Turns answer past the
@@ -26,7 +27,12 @@
 #   d-request       sliding_window on a 32,768-token model, summaries failing, a turn whose request alone is over the
 #                   window: that turn is answered with a note naming its size and what to do, the request reaches the
 #                   model whole (never cut), nothing loops, the gateway logs it, and the next turn answers its own.
+#                   With summaries failing, nothing is compacted for it: the history stays as it was, and the request
+#                   alone is left out of what the next turn sends.
 #   d-request-summarized  The same with summaries working.
+#   too-large       A 16,384-token model, a turn, then a 100,000-character paste refused with Ollama's 400 whose summary
+#                   is refused the same way: that turn gets the too-long note exactly, no compaction is written, the next
+#                   turn answers its own with the first turn still sent, and no set-aside sentence (nothing was left out).
 #   d-band-sliding  A 32,768-token model, a paste that fits Pi's keep-recent room by characters / 4 but not the
 #   d-band-auto     provider's count (the window bounds that room, so Pi has a cut): every turn answers its own request
 #                   or the note naming its size, never at the window with nothing written; the next turn answers its own.
@@ -43,7 +49,7 @@
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+273 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+277 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -194,6 +200,8 @@ printf '0 none\npaste 9000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-full.txt"
 # to 8,800, with the folder path's length) is smaller than the newest turn, so it sets aside the request with them, and
 # the note says to send it again.
 printf '0 none\n0 none\npaste 29500\n0 none\n' >"${TEMP_RUNTIME}/plan-set-aside.txt"
+# too-large: a turn, a 100,000-character paste (about 25,000 tokens by characters / 4 on a 16,384-token window), a turn.
+printf '0 none\npaste 100000\n0 none\n' >"${TEMP_RUNTIME}/plan-too-large.txt"
 # cert: four reads, then three turns; the 1-token answer at a full window is "Certainly".
 { echo "4 $(files_of small 1 4)"; echo "0 none"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-cert.txt"
 printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-cut.txt"
@@ -247,9 +255,11 @@ FILL_SNAPSHOTS=1 STUB_SILENT=1 STUB_SUMMARY=short fill_conversation nat-silent-s
 FILL_SNAPSHOTS=1 STUB_SILENT=1 STUB_SUMMARY=short fill_conversation nat-silent-auto 268 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-nat-silent.txt" >"${TEMP_RUNTIME}/nat-silent-auto.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_MUTE_MARKER=TURN-03 STUB_SUMMARY=fail fill_conversation set-aside-sliding 272 sliding_window 32768 '{"reserveTokens":4096,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-set-aside.txt" >"${TEMP_RUNTIME}/set-aside-sliding.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_ONE_TOKEN=Certainly STUB_SUMMARY=short fill_conversation cert-sliding 270 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-cert.txt" >"${TEMP_RUNTIME}/cert-sliding.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_FULL_ABOVE=40000 STUB_FULL_FORM=ollama400 STUB_SUMMARY=ollama400 fill_conversation too-large-sliding 274 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-too-large.txt" >"${TEMP_RUNTIME}/too-large-sliding.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_FULL_ABOVE=40000 STUB_FULL_FORM=ollama400 STUB_SUMMARY=ollama400 fill_conversation too-large-auto 276 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-too-large.txt" >"${TEMP_RUNTIME}/too-large-auto.log" 2>&1 &
 STUB_NO_USAGE=1 STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut-nousage 220 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/cut-nousage.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
 
 # unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
 node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
@@ -392,15 +402,19 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   const after = ext.sessionSummaryRatio([...branch, { id: "k1", type: "compaction", ...out.compaction, fromHook: true }]);
   check("a split summary with no history call leaves the session's ratio as it was", after && Math.abs(after.used - 1.4) < 0.05 && after.used === after.raw, JSON.stringify(after));
 }
-// S2-c: a request over the window only once its tools and the summary are counted is named too large.
+// S2-c: a request over the window only once its tools and the summary are counted is named too large. Gate 3: with the
+// summary failing, nothing is compacted (no entry, the earlier turn not left out), and only the request itself is left
+// out of what later turns send.
 {
-  const branch = [msg("u1", "user", "TURN-01 " + "q".repeat(32000))];
+  const branch = [msg("u0", "user", "TURN-00 hi"), msg("a0", "assistant", [{ type: "text", text: "ok" }]), msg("u1", "user", "TURN-01 " + "q".repeat(32000))];
   const tools = [{ name: "read", description: "d".repeat(16000), parameters: {} }];
+  let noted;
+  const omitted = [];
   const out = await run({ branch, model: { contextWindow: 20000, maxTokens: 4096 }, system: "s".repeat(1000), tools, preparation: { firstKeptEntryId: "u1", previousSummary: "## Goal\n" + "g".repeat(16000), messagesToSummarize: [{ role: "user", content: "x" }], turnPrefixMessages: [], settings: { reserveTokens: 4000, keepRecentTokens: 20000 } },
-    runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); } } });
-  const m = out?.compaction?.details?.mindstone ?? {};
-  // 8,002 (the request) + 250 (system) + 4,096 is under 20,000; with about 4,010 of tools and 4,050 of summary it is over.
-  check("a request over the window only with its tools and the summary is named too large", Boolean(m.requestTooLarge) && m.requestTooLarge.window === 20000, JSON.stringify(m.requestTooLarge));
+    runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); }, requestTooLarge(size) { noted = size; }, omit(ids) { omitted.push(...ids); } } });
+  // 8,007 (the request) + 250 (system) + 4,096 is under 20,000; with about 4,015 of tools and 4,002 of summary it is over.
+  check("a request over the window only with its tools and the summary is named too large", noted?.window === 20000 && noted.tokens > 0, JSON.stringify(noted));
+  check("a request too large on its own, its summary failing: no compaction, nothing earlier left out, only the request set aside from later turns", out?.cancel === true && !out.compaction && JSON.stringify(omitted) === JSON.stringify(["u1"]), JSON.stringify({ out: out?.cancel ?? Boolean(out?.compaction), omitted }));
 }
 // S2-c: between turns, a kept set over the window only with its tools and the summary takes the whole-turns cut, and
 // that cut keeps what fallbackRoom leaves (20,000 less 4,096, 250, about 4,010 and 4,002: about 7,640), not Pi's 20,000.
@@ -463,7 +477,23 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
   check("a second note with no new user turn doesn't compact again", again.skipped === "already_compacted", JSON.stringify(again));
   const later = ext.windowFullCompaction({ branch: [...branch, written, msg("u4", "user", "TURN-04 " + "d".repeat(8000)), msg("a4", "assistant", [{ type: "text", text: "I" }])], window: 16384, promptTokens: Math.round(1.8 * estimate), overhead });
   check("a note after a new user turn may compact again", later.skipped !== "already_compacted", JSON.stringify(later.skipped ?? "compacted"));
-  check("the turn after the gateway's compaction reads what it set aside, once", ext.windowFullSetAside([...branch, written])?.turns === 2 && ext.windowFullSetAside([...branch, written, msg("u4", "user", "TURN-04")]) === undefined, JSON.stringify(ext.windowFullSetAside([...branch, written])));
+  check("the turn after the gateway's compaction reads what it set aside, once", ext.gatewaySetAside([...branch, written])?.turns === 2 && ext.gatewaySetAside([...branch, written, msg("u4", "user", "TURN-04")]) === undefined, JSON.stringify(ext.gatewaySetAside([...branch, written])));
+  // Gate 3: a Pi summary (path "model") is not a gateway compaction: the reader passes over it to the gateway's, never
+  // past a user turn, and says nothing for a Pi summary alone.
+  const piSummary = { id: "k2", type: "compaction", summary: "## Goal\nPi's", firstKeptEntryId: "u3", fromHook: true, details: { mindstone: { path: "model", leftOut: { messages: 4, user: 2, assistant: 2, toolResults: 0, other: 0, currentTurn: 0 } } } };
+  // A gateway compaction Pi's check before a prompt wrote (between turns, before the new request) is read in its range.
+  const early = [msg("e1", "user", "TURN-01 " + "a".repeat(8000)), msg("ea1", "assistant", [{ type: "text", text: "ok" }]), msg("e2", "user", "TURN-02 hi"), msg("ea2", "assistant", [{ type: "text", text: "ok" }]),
+    { id: "ek1", type: "compaction", summary: "x", firstKeptEntryId: "e2", fromHook: true, details: { mindstone: { path: "fallback", cause: "summary_failed", betweenTurns: true, leftOut: { messages: 2, user: 1, assistant: 1, toolResults: 0, other: 0, currentTurn: 0 } } } }, msg("e3", "user", "TURN-03 hi")];
+  const earlyRead = ext.gatewaySetAside(early, { from: 4, to: 5 });
+  check("a gateway compaction written before the turn's request is read in its range, and not past the request", ext.gatewaySetAside(early) === undefined && earlyRead !== undefined && exec.piSetAsideSentence(earlyRead) === "To make room, the model no longer sees the 1 earliest turn of this conversation. It is still saved in the conversation.", JSON.stringify(earlyRead ?? null));
+  check("a Pi summary is not announced, and the reader passes over it to the gateway's compaction", ext.gatewaySetAside([...branch, piSummary]) === undefined && ext.gatewaySetAside([...branch, written, piSummary])?.turns === 2, JSON.stringify(ext.gatewaySetAside([...branch, piSummary]) ?? null));
+  // Gate 3 ruling: the newest request before the latest compaction's first kept entry (Pi's own recovery summarized it)
+  // counts as set aside: the note says to send it again, and the next turn's clause says so.
+  const summarized = [msg("s1", "user", "TURN-01 hi"), msg("sa1", "assistant", [{ type: "text", text: "ok" }]), msg("s2", "user", "TURN-02 read them " + "p".repeat(8000)), call("sa2", "sc2"), result("sr2", "sc2", 8000),
+    { id: "sk1", type: "compaction", summary: "## Goal\nPi summarized TURN-02's request", firstKeptEntryId: "sa2", fromHook: true, details: { mindstone: { path: "model" } } }, call("sa3", "sc3"), result("sr3", "sc3", 30000), msg("sa4", "assistant", [{ type: "text", text: "I" }])];
+  const sw = ext.windowFullCompaction({ branch: summarized, window: 16384, overhead: { system: 6000, tools: 0 } });
+  const sww = sw.compaction?.details?.mindstone?.windowFull ?? {};
+  check("a newest request Pi summarized counts as set aside (not still in view)", sww.lastRequestSetAside === true && sww.partialTurn === true && sww.turns === 0 && exec.piWindowFullReply("made_room", { tokens: 16384, window: 16384, floor: true, requestSetAside: sww.lastRequestSetAside }) === "This conversation was too long for the model to answer: its last request was at least about 16,384 tokens, and the model can take about 16,384 tokens in all, including about 4,096 kept for its answer. Older messages have now been set aside to make room, so send your message again." && exec.piSetAsideSentence(sww) === "To make room, the model no longer sees part of 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer.", JSON.stringify(sw.compaction?.details?.mindstone ?? sw));
   // The set-aside sentence, exactly, in each case (one function: piSetAsideSentence).
   const prefix1 = exec.piSetAsideSentence(lighter.compaction.details.mindstone.windowFull);
   check("set-aside sentence, prefix only, 1 turn", prefix1 === "To make room, the model no longer sees the 1 earliest turn of this conversation. It is still saved in the conversation.", prefix1);
@@ -561,6 +591,8 @@ for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
     ["made_room with the window unknown (no size, never 0)", exec.piWindowFullReply("made_room", { tokens: 0, window: 0, floor: true, requestSetAside: true }), "This conversation was too long for the model to answer. Older messages have now been set aside to make room, so send your message again."],
     ["the sentence after an own_turn set-aside", exec.piSetAsideSentence({ turns: 1, lastRequestSetAside: true, ownTurnOnly: true }), "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time."],
     ["the sentence after a set-aside that wasn't its own turn's work", exec.piSetAsideSentence({ turns: 2, lastRequestSetAside: true, ownTurnOnly: false }), "To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer."],
+    ["the sentence with whole turns and two in part", exec.piSetAsideSentence({ turns: 1, partialTurn: true, partialTurns: 2 }), "To make room, the model no longer sees 3 turns of this conversation, 2 of them in part. They are still saved in the conversation."],
+    ["the sentence with only two turns in part", exec.piSetAsideSentence({ turns: 0, partialTurn: true, partialTurns: 2 }), "To make room, the model no longer sees parts of 2 turns of this conversation. They are still saved in the conversation."],
   ];
   for (const [name, got, want] of cases) check(`note text, exactly: ${name}`, got === want, `${JSON.stringify(got)} (expected ${JSON.stringify(want)})`);
   // No note can say 0 tokens: every note kind, with every size, window and overhead unknown (0) in turn.
@@ -659,7 +691,9 @@ const note = /^\[Left out without a summary \(([^)]+)\): \d+ earlier messages? \
   const r = read("b");
   check("b: the turn that overflows with summaries working answers", answered(r, 2) === "ACK TURN-02", answered(r, 2));
   check("b: the turn that overflows with summaries failing answers its own request", answered(r, 3) === "ACK TURN-03", answered(r, 3));
-  check("b: the next turn answers", answered(r, 4) === "ACK TURN-04", answered(r, 4));
+  // Gate 3: the fallback left out the rest of turn 2 (its request was in Pi's summary) and turn 3's oldest tool
+  // exchanges: the next turn opens with the sentence, exactly, then answers.
+  check("b: the turn after the fallback opens with the set-aside sentence, exactly", answered(r, 4) === `To make room, the model no longer sees parts of 2 turns of this conversation. They are still saved in the conversation. ${"ACK TURN-04"}`, answered(r, 4));
   const overflowed = r.requests.filter((q) => q.kind === "turn" && q.finish === "length" && q.completion === 1).map((q) => q.turn);
   check("b: both overflowing turns reached the window", overflowed.includes(2) && overflowed.includes(3), `length stops in turns ${JSON.stringify(overflowed)}`);
   const model = r.compactions.find((c) => record(c).path === "model");
@@ -711,7 +745,14 @@ for (const [name, minimum] of [["c-obey-40000", 8], ["c-obey-16384", 7]]) {
 // c-ignore-over
 {
   const r = read("c-ignore-over");
-  check("c-ignore-over: every turn answers", allAnswer(r, 18) === "", allAnswer(r, 18));
+  // Gate 3: each fallback is said on the next turn (the first left out two turns and part of a third, each later one
+  // two turns), then the turn answers its own request.
+  const want = Array.from({ length: 18 }, (_, i) => `ACK TURN-${String(i + 1).padStart(2, "0")}`);
+  want[5] = `To make room, the model no longer sees 3 turns of this conversation, one of them in part. They are still saved in the conversation. ${want[5]}`;
+  for (const n of [8, 10, 12, 14, 16, 18]) want[n - 1] = `To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. ${want[n - 1]}`;
+  const got = r.replies.map((x) => x.text);
+  const wrong = want.map((w, i) => (got[i] === w ? undefined : `turn ${i + 1}: said ${JSON.stringify(got[i] ?? "(nothing)")}`)).filter(Boolean);
+  check("c-ignore-over: every turn says exactly what it should", got.length === 18 && wrong.length === 0, wrong.slice(0, 2).join(" / ") || `${got.length} replies`);
   const overFails = r.compactions.filter((c) => record(c).path === "fallback" && record(c).cause === "over_budget" && record(c).condensed === false);
   check("c-ignore-over: the length check sends an over-budget summary to the fallback", overFails.length > 0, `causes: ${JSON.stringify(r.compactions.map((c) => [record(c).cause ?? record(c).path, record(c).condensed, record(c).historyTokens]))}`);
   check("c-ignore-over: the gateway log names the check", r.log.some((l) => l.includes("the summary failed the length check: over its budget")), "no such gateway log line");
@@ -738,6 +779,75 @@ for (const [name, minimum] of [["c-obey-40000", 8], ["c-obey-16384", 7]]) {
   }
   check("c-lopsided: the pair is lopsided (one ratio for both would put the history over its budget)", Boolean(split) && shared > m.historyBudget, `history at one shared ratio: ${shared} against ${m.historyBudget}`);
 }
+// What every gateway compaction set aside, read from the session file alone (Gate 3: no silent path): for each turn,
+// the messages the model was sent before a gateway compaction (path "fallback": no model call, messages left out) and
+// not after it, over every such compaction since the turn before, each in its turn (whole when its request is among
+// them). The sentence the turn must open with is built here from literal strings, never by the gateway's function.
+const SENT_ASIDE = (n, one, many) => (n === 1 ? one : many);
+const setAsideSentence = (s) => {
+  let what, total;
+  if (s.partial > 0) {
+    total = s.turns + s.partial;
+    what = s.turns === 0 ? (s.partial === 1 ? "part of 1 turn of this conversation" : `parts of ${s.partial} turns of this conversation`) : `${total} turns of this conversation, ${s.partial === 1 ? "one of them" : `${s.partial} of them`} in part`;
+  } else {
+    total = s.turns;
+    what = s.earliest ? `the ${s.turns} earliest ${SENT_ASIDE(s.turns, "turn", "turns")} of this conversation` : `${s.turns} ${SENT_ASIDE(s.turns, "turn", "turns")} of this conversation`;
+  }
+  const saved = total === 1 ? "It is still saved in the conversation." : "They are still saved in the conversation.";
+  const last = !s.lastRequest ? "" : s.ownTurn ? " Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time." : " Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer.";
+  return `To make room, the model no longer sees ${what}. ${saved}${last}`;
+};
+const announcements = (r) => {
+  const e = r.entries;
+  const isUser = (x) => x?.type === "message" && x.message?.role === "user";
+  const turnOf = (x) => Number((JSON.stringify(x.message.content).match(/TURN-(\d+)/) ?? [])[1]);
+  const gateway = (x) => x.type === "compaction" && record(x).path === "fallback" && record(x).leftOut?.messages > 0;
+  const keptStart = (i) => (e[i].firstKeptEntryId == null ? i + 1 : Math.max(0, e.findIndex((x) => x.id === e[i].firstKeptEntryId)));
+  const by = (at) => {
+    let prev = -1; for (let i = at - 1; i >= 0; i -= 1) if (e[i].type === "compaction") { prev = i; break; }
+    const from = prev < 0 ? 0 : keptStart(prev);
+    const own = new Set(record(e[at]).omittedEntryIds ?? []);
+    const edits = new Set(e.slice(0, at).filter((x) => x.type === "context_edit" && x.replacement === null).map((x) => x.targetId));
+    const msg = (i) => e[i].type === "message" && e[i].message?.role !== "system";
+    const before = []; for (let i = from; i < at; i += 1) if (msg(i) && !(edits.has(e[i].id) && !own.has(e[i].id))) before.push(i);
+    const kept = e[at].firstKeptEntryId == null ? at : e.findIndex((x) => x.id === e[at].firstKeptEntryId);
+    return { from, before, gone: before.filter((i) => !(i >= kept && !edits.has(e[i].id))) };
+  };
+  const groups = new Map();
+  e.forEach((x, at) => { if (!gateway(x)) return; const next = e.findIndex((y, i) => i > at && isUser(y)); const on = next >= 0 ? turnOf(e[next]) : 0; groups.set(on, [...(groups.get(on) ?? []), at]); });
+  const out = new Map();
+  for (const [on, ats] of groups) {
+    const edits = new Set(e.slice(0, ats[0]).filter((x) => x.type === "context_edit" && x.replacement === null).map((x) => x.targetId));
+    let newest = -1; for (let i = ats[0] - 1; i >= 0; i -= 1) if (isUser(e[i]) && !edits.has(e[i].id)) { newest = i; break; }
+    const gone = new Set(); let summarized = false, anyBefore = false, noteOwn;
+    for (const at of ats) {
+      const b = by(at); b.gone.forEach((i) => gone.add(i)); if (b.before.some((i) => i < newest)) anyBefore = true;
+      if (record(e[at]).cause !== "window_full") continue;
+      if (b.gone.includes(newest)) noteOwn = !b.before.some((i) => i < newest);
+      else if (newest >= 0 && newest < b.from) summarized = true;
+    }
+    const list = [...gone].sort((a, b) => a - b);
+    const start = (i) => { for (let k = i; k >= 0; k -= 1) if (isUser(e[k])) return k; return -1; };
+    const turns = new Map(); for (const i of list) { const t = start(i); turns.set(t, turns.get(t) === true || i === t); }
+    const whole = [...turns.values()].filter(Boolean).length, partial = turns.size - whole;
+    const requestOut = gone.has(newest), lastRequest = requestOut || summarized;
+    const earliest = partial === 0 && list.length > 0 && !e.slice(0, list[0]).some(isUser) && !lastRequest;
+    out.set(on, setAsideSentence({ turns: whole, partial, earliest, lastRequest, ownTurn: requestOut && (noteOwn ?? !anyBefore) }));
+  }
+  return out;
+};
+// Every row: each turn after gateway compactions opens with the sentence the session shows, and no other turn opens
+// with one (a reply's own words never start that way).
+const announcedRight = (name) => {
+  const r = read(name);
+  const want = announcements(r);
+  const wrong = [];
+  for (const x of r.replies) {
+    const sentence = want.get(x.n);
+    if (sentence !== undefined ? !x.text.startsWith(`${sentence} `) : x.text.startsWith("To make" + " room")) wrong.push(`turn ${x.n}: ${JSON.stringify(x.text.slice(0, 160))}${sentence ? ` (wanted ${JSON.stringify(sentence)})` : ""}`);
+  }
+  check(`${name}: every gateway compaction that left messages out is said on the next turn, as the session shows it`, wrong.length === 0, wrong.slice(0, 2).join(" / "));
+};
 // What a user is told, exactly (#642): every note and sentence is built here from literal strings, and each row's
 // replies are compared with these whole. The numbers come from the gateway's own log line for that turn (not text a
 // user sees). No check matches a user-visible text by a pattern (the self-check at the end fails if one does).
@@ -751,7 +861,11 @@ const TEXT = {
   overhead: (tokens, window) => `This model's window is too small for this agent's instructions and tools: they are about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, which leaves less than the 4,096 it keeps for its answer. Choose a model with a larger window.`,
   tooLarge: (tokens, window) => `This message alone is too long for the model: with the model's instructions it is about ${fmt(tokens)} tokens, and the model can take about ${fmt(window)} tokens in all, including about 4,096 kept for its answer. Shorten it, or choose a model with a larger window.`,
   partOfOne: "To make room, the model no longer sees part of 1 turn of this conversation. It is still saved in the conversation.",
+  partOfOneSummarized: "To make room, the model no longer sees part of 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer.",
   oneOwnTurn: "To make room, the model no longer sees 1 turn of this conversation. It is still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time.",
+  twoOwnTurn: "To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time.",
+  threeOwnTurn: "To make room, the model no longer sees 3 turns of this conversation. They are still saved in the conversation. Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time.",
+  twoOnePart: "To make room, the model no longer sees 2 turns of this conversation, one of them in part. They are still saved in the conversation.",
 };
 const ack = (n) => `ACK TURN-${String(n).padStart(2, "0")}`;
 // The sizes the gateway logged for each window-full note, in order (its log line, not the note).
@@ -778,16 +892,35 @@ for (const name of ["d-request", "d-request-summarized"]) {
   check(`${name}: a request over the window is answered with a note naming its size and what to do`, named.length > 0 && reply === TEXT.tooLarge(named.at(-1), 32768), `${reply} (logged ${JSON.stringify(named)})`);
   const turn2 = r.requests.filter((q) => q.turn === 2);
   const asked = turn2.filter((q) => q.kind === "turn");
-  check(`${name}: the request reaches the model whole`, asked.length >= 2 && asked.every((q) => q.promptTokens > 60000), JSON.stringify(asked.map((q) => q.promptTokens)));
+  // Its summary fails in both rows (with summaries working, Pi's summary of the request itself is too long to write), so
+  // nothing is compacted and Pi doesn't retry: one call, whole.
+  check(`${name}: the request reaches the model whole`, asked.length === 1 && asked.every((q) => q.promptTokens > 60000), JSON.stringify(asked.map((q) => q.promptTokens)));
   const user = r.entries.find((e) => e.type === "message" && e.message?.role === "user" && JSON.stringify(e.message.content).includes("TURN-02"));
   const stored = user ? (Array.isArray(user.message.content) ? user.message.content.map((c) => c?.text ?? "").join("") : String(user.message.content)) : "";
-  const edited = user ? r.entries.some((e) => e.type === "context_edit" && e.targetId === user.id) : true;
-  check(`${name}: the session keeps the request whole`, Boolean(user) && !edited && stored === sent(2).trim() && stored.length > 260000, user ? `edited ${edited}, stored ${stored.length} characters, sent ${sent(2).length}` : "no such user message");
-  const flagged = r.compactions.filter((c) => record(c).requestTooLarge);
+  // Never replaced: one context edit only leaves it out of what later turns send.
+  const edits = user ? r.entries.filter((e) => e.type === "context_edit" && e.targetId === user.id) : [];
+  const edited = edits.length !== 1 || edits[0].replacement !== null;
+  check(`${name}: the session keeps the request whole`, Boolean(user) && !edited && stored === sent(2).trim() && stored.length > 260000, user ? `edits ${JSON.stringify(edits.map((e) => e.replacement))}, stored ${stored.length} characters, sent ${sent(2).length}` : "no such user message");
   const summaries = turn2.filter((q) => q.kind !== "turn").length;
-  check(`${name}: no compaction loop on that turn (one compaction, at most two summary calls)`, flagged.length === 1 && summaries <= 2, `${flagged.length} compactions flagged the request, ${summaries} summary calls`);
+  check(`${name}: nothing is compacted for a message too long on its own, and nothing loops (no entry, at most two summary calls)`, r.compactions.length === 0 && summaries <= 2, `${r.compactions.length} compactions, ${summaries} summary calls`);
+  const turn3 = r.requests.filter((q) => q.turn === 3 && q.kind === "turn");
+  check(`${name}: the next turn is sent the turn before the message, not the message`, turn3.length > 0 && turn3.every((q) => Array.isArray(q.markers) && q.markers.includes("TURN-01") && !q.markers.includes("TURN-02")), JSON.stringify(turn3.map((q) => q.markers)));
   check(`${name}: the gateway logs the request over the window`, r.log.some((l) => l.includes("the turn's request alone is about") && l.includes("over the model's window of 32768")), "no such gateway log line");
   check(`${name}: the next turn answers its own request`, answered(r, 3) === "ACK TURN-03", answered(r, 3));
+}
+// too-large (Gate 3): a message too long on its own whose summary is refused too. Its turn says exactly the too-long
+// note; nothing is compacted, so the history stays as it was: the next turn is sent the first turn (and not the message,
+// which is left out of what later turns send) and answers with no set-aside sentence.
+for (const name of ["too-large-sliding", "too-large-auto"]) {
+  const r = read(name);
+  const named = r.log.map((l) => l.match(/the turn's request alone is about (\d+) tokens with the system prompt/)).filter(Boolean).map((m) => Number(m[1]));
+  exactly(name, [ack(1), named.length === 1 ? TEXT.tooLarge(named[0], 16384) : "(no size logged once)", ack(3)]);
+  check(`${name}: the message and its summary were refused with Ollama's 400`, r.requests.some((q) => q.turn === 2 && q.kind === "turn" && q.finish === "error400") && r.requests.some((q) => q.turn === 2 && q.kind !== "turn" && q.finish === "error400"), JSON.stringify(r.requests.filter((q) => q.turn === 2).map((q) => [q.kind, q.finish])));
+  check(`${name}: no compaction entry is written for the message too long on its own`, r.compactions.length === 0, `${r.compactions.length} compactions: ${JSON.stringify(r.compactions.map((c) => record(c).cause ?? record(c).path))}`);
+  const turn3 = r.requests.filter((q) => q.turn === 3 && q.kind === "turn");
+  check(`${name}: the next turn is still sent the turn before the message`, turn3.length > 0 && turn3.every((q) => Array.isArray(q.markers) && q.markers.includes("TURN-01") && q.markers.includes("TURN-03")), JSON.stringify(turn3.map((q) => q.markers)));
+  check(`${name}: the next turn is not sent the message too long on its own`, turn3.length > 0 && turn3.every((q) => Array.isArray(q.markers) && !q.markers.includes("TURN-02")), JSON.stringify(turn3.map((q) => q.markers)));
+  check(`${name}: the gateway logs that nothing was compacted for it`, r.log.some((l) => l.includes("the turn's request alone is about") && l.includes("over the model's window of 16384") && l.includes("nothing was compacted (the history stays as it was)")), "no such gateway log line");
 }
 // d-band, loop: Pi always has a cut on a small window; every turn answers its own request.
 for (const name of ["d-band-sliding", "d-band-auto"]) exactly(name, [ack(1), ack(2), ack(3)]);
@@ -807,7 +940,7 @@ for (const name of ["loop-sliding", "loop-auto"]) {
 {
   const r = read("e-secret");
   const dir = `${root}/e-secret`;
-  check("e-secret: every turn answers", allAnswer(r, 4) === "", allAnswer(r, 4));
+  check("e-secret: every turn answers its own request", [1, 2, 3, 4].every((n) => answered(r, n).endsWith(`ACK TURN-0${n}`)), [1, 2, 3, 4].map((n) => answered(r, n).slice(-12)).join(" / "));
   check("e-secret: a failing summary is replaced by the fallback", r.compactions.some((c) => record(c).path === "fallback" && record(c).cause === "summary_failed"), JSON.stringify(r.compactions.map((c) => record(c).cause ?? record(c).path)));
   check("e-secret: the provider's error text never reaches the gateway log", r.log.length > 0 && !r.log.some((l) => l.includes("SECRET-MARKER-642")), "the marker is in the gateway log");
   const sessionText = fs.existsSync(`${dir}/sessions-copy`) ? fs.readdirSync(`${dir}/sessions-copy`).map((f) => fs.readFileSync(`${dir}/sessions-copy/${f}`, "utf8")).join("") : "";
@@ -834,14 +967,15 @@ const appendOnly = (name) => {
   }
   return { snaps: snaps.length, problems };
 };
-// The table: every window-full form, the full turn being turn 2. Summaries fail, so Pi's own fallback has already left
-// turn 1 out: the paste turn's own request filled the window, so it is told to ask for less, and turn 3 that its
-// previous message was set aside because it needed more room. The size is a floor (at least about) when the failing
+// The table: every window-full form, the full turn being turn 2. Summaries fail, so the gateway's fallback has already
+// left turn 1 out: the paste turn's own request filled the window, so it is told to ask for less, and turn 3 that both
+// turns were set aside (Gate 3: the fallback's too, not only the compaction after the note), its previous message
+// because it needed more room. The size is a floor (at least about) when the failing
 // call carried no count: the refusals, and the provider with no usage.
 const FORMS = [["empty", false], ["one-token", false], ["one-nousage", true], ["llama400", true], ["ollama400", true], ["silent", false]];
 const TABLE = [...FORMS.flatMap(([form, floor]) => [[`full-${form}-sliding`, floor], [`full-${form}-auto`, floor]]), ["full-nousage-all-sliding", true], ["full-nousage-all-auto", true]];
 for (const [name, floor] of TABLE) {
-  exactly(name, [ack(1), TEXT.ownTurn, `${TEXT.oneOwnTurn} ${ack(3)}`, ack(4)]);
+  exactly(name, [ack(1), TEXT.ownTurn, `${TEXT.twoOwnTurn} ${ack(3)}`, ack(4)]);
   const sizes = noteSizes(read(name));
   check(`${name}: the size logged for the note is ${floor ? "a floor (at least about)" : "the provider's count (about)"}`, sizes.length === 1 && sizes[0].floor === floor, JSON.stringify(sizes));
 }
@@ -862,25 +996,39 @@ for (const name of ["o44-sliding", "o44-auto"]) exactly(name, [ack(1), ack(2), a
 // Which turns each row may fill on (observed: w16-loop 2, nat-silent 1 or 2, cert 2, r16-many 9): a note on any
 // other turn fails, and r16-many's eight turns of four reads must answer their own requests.
 const IN_VIEW = [["w16-loop-sliding", 3, [1, 2]], ["w16-loop-auto", 3, [1, 2]], ["nat-silent-sliding", 3, [1, 2]], ["nat-silent-auto", 3, [1, 2]], ["cert-sliding", 4, [1, 2]], ["r16-many-sliding", 10, [9]], ["r16-many-auto", 10, [9]]];
+// Gate 3 ruling: when Pi's own recovery summarized the full turn's request (in the session, the request comes before
+// the latest compaction's first kept entry), it counts as set aside: the note says to send it again, and the next
+// turn's sentence carries the previous-message clause. nat-silent-sliding does this when it fills on its first turn
+// (its loop's own compaction summarized the request), as it does from the mutation check's folder.
+const summarizedRequest = (r) => {
+  const c = windowFull(r)[0];
+  const at = c ? r.entries.indexOf(c) : -1;
+  let prev = -1; for (let i = at - 1; i >= 0; i -= 1) if (r.entries[i].type === "compaction") { prev = i; break; }
+  if (prev < 0) return false;
+  const kept = r.entries.findIndex((e) => e.id === r.entries[prev].firstKeptEntryId);
+  let newest = -1; for (let i = at - 1; i >= 0; i -= 1) if (r.entries[i].type === "message" && r.entries[i].message?.role === "user") { newest = i; break; }
+  return newest >= 0 && kept > newest;
+};
 // The in-view evaluation, on a row's replies and logs: what each turn must say, and whether the note is on a turn the
 // row may fill on.
 const inView = (r, turns, at) => {
   const sizes = noteSizes(r);
-  const note = sizes.length === 1 ? TEXT.madeRoomInView(sizes[0]) : undefined;
+  const summarized = summarizedRequest(r);
+  const note = sizes.length === 1 ? (summarized ? TEXT.madeRoom(sizes[0]) : TEXT.madeRoomInView(sizes[0])) : undefined;
   const full = note ? r.replies.findIndex((x) => x.text === note) : -1;
   const want = Array.from({ length: turns }, (_, i) => ack(i + 1));
   if (full >= 0) {
     want[full] = note;
-    if (full + 1 < turns) want[full + 1] = `${TEXT.partOfOne} ${ack(full + 2)}`;
+    if (full + 1 < turns) want[full + 1] = `${summarized ? TEXT.partOfOneSummarized : TEXT.partOfOne} ${ack(full + 2)}`;
   }
   const pinned = full >= 0 && full + 1 < turns && at.includes(full + 1);
-  return { sizes, full, want, pinned };
+  return { sizes, full, want, pinned, summarized };
 };
 for (const [name, turns, at] of IN_VIEW) {
   const r = read(name);
-  const { sizes, full, want, pinned } = inView(r, turns, at);
+  const { sizes, full, want, pinned, summarized } = inView(r, turns, at);
   exactly(name, want);
-  check(`${name}: one turn fills the window, on a turn it may, its request kept (not set aside), and no overhead note`, pinned && sizes[0].floor === false && windowFull(r).length === 1 && record(windowFull(r)[0]).windowFull?.lastRequestSetAside === false && overheadSizes(r).length === 0, `at ${full + 1}, allowed ${JSON.stringify(at)} / ${JSON.stringify(sizes)} / ${JSON.stringify(windowFull(r).map((c) => record(c).windowFull))}`);
+  check(`${name}: one turn fills the window, on a turn it may, its request kept unless Pi summarized it, and no overhead note`, pinned && sizes[0].floor === false && windowFull(r).length === 1 && record(windowFull(r)[0]).windowFull?.lastRequestSetAside === summarized && overheadSizes(r).length === 0, `at ${full + 1}, allowed ${JSON.stringify(at)} / ${JSON.stringify(sizes)} / ${JSON.stringify(windowFull(r).map((c) => record(c).windowFull))}`);
 }
 for (const name of ["r16-many-sliding", "r16-many-auto"]) {
   const r = read(name);
@@ -913,7 +1061,7 @@ for (const name of ["w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding"
 // file only appended to, and no provider text in the gateway log (N5).
 const NO_NOTE = ["o44-sliding", "o44-auto", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"];
 const PROVIDER_WORDS = ["exceeds the available context size", "prompt too long", "exceeded max context length", "SECRET-MARKER-642"];
-for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
+for (const name of [...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto"]) {
   const r = read(name);
   check(`${name}: one gateway compaction for each window-full note`, windowFull(r).length === noteSizes(r).length, `${windowFull(r).length} compactions, ${noteSizes(r).length} notes`);
   if (NO_NOTE.includes(name)) check(`${name}: a compaction entry is written (exactly one)`, r.compactions.length === 1, `${r.compactions.length} compactions`);
@@ -948,9 +1096,11 @@ for (const name of ["d-request", "d-request-summarized"]) {
   const r = read(name);
   check(`${name}: the gateway compacts nothing after a message too big on its own`, windowFull(r).length === 0 && !r.log.some((l) => l.includes("window_full: the gateway compacted")), `${windowFull(r).length} gateway compactions`);
 }
-// e-secret: its fifth turn (the newest request, a 40,000-character paste, alone in the window) is told to ask for less
-// and set aside; turn 6 opens with the sentence and the previous-message clause, then answers.
-exactly("e-secret", [ack(1), ack(2), ack(3), ack(4), TEXT.ownTurn, `${TEXT.oneOwnTurn} ${ack(6)}`]);
+// e-secret: summaries fail through every tool loop, so each turn after one opens with what its fallbacks set aside, all
+// of them together (Gate 3): part of turn 1; then turn 1 and part of turn 2; then turn 2 and part of turn 3. Its fifth
+// turn (the newest request, a 40,000-character paste, alone in the window) is told to ask for less and set aside with
+// the two turns before it; turn 6 opens with the sentence and the previous-message clause, then answers.
+exactly("e-secret", [ack(1), `${TEXT.partOfOne} ${ack(2)}`, `${TEXT.twoOnePart} ${ack(3)}`, `${TEXT.twoOnePart} ${ack(4)}`, TEXT.ownTurn, `${TEXT.threeOwnTurn} ${ack(6)}`]);
 // #737: a provider's refusal of a turn (not a window-full one) echoing the request: the route line names the failure
 // by its status, code and length, and the provider's words reach neither stdout nor stderr (the gateway log).
 {
@@ -976,6 +1126,7 @@ exactly("e-secret", [ack(1), ack(2), ack(3), ack(4), TEXT.ownTurn, `${TEXT.oneOw
   });
   check("self-check: no pattern over a note or a sentence in this smoke", offenders.length === 0, offenders.slice(0, 5).join(", "));
 }
+for (const name of ["a", "b", "c-obey-40000", "c-obey-16384", "c-ignore-short", "c-ignore-over", "c-lopsided", "d-request", "d-request-summarized", "d-band-sliding", "d-band-auto", "loop-sliding", "loop-auto", "f-mute", "e-secret", ...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto", "w8-sliding", "w8-auto", "w4-sliding", "w4-auto", "cut-usage", "cut-nousage", "route-secret"]) announcedRight(name);
 for (const line of fs.readFileSync(`${root}/unit.txt`, "utf8").split("\n").filter(Boolean)) {
   if (line.startsWith("ok unit: ")) console.log(line);
   else if (line.startsWith("FAIL unit: ")) { failed += 1; console.log(line); }
