@@ -4,7 +4,7 @@
 # smoke green, fails it only some other way, stops it early, or doesn't parse or build fails this check (a crash or a
 # build failure is never a kill). Every mutant is parse-swept first (TypeScript, syntax only). The working tree is
 # never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's ports
-# (base+170 to base+187).
+# (base+170 to base+199).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -37,14 +37,18 @@ run_smoke() {
 # start of each name, separated by ";"). No field may hold a "|" (the separator): write a mutant's logic without "||".
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-the no-model fallback is removed|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        return written;|        return written && undefined;|b: the turn that overflows with summaries failing answers its own request;c-ignore-short: the length check sends a history that isn't shorter to the fallback
+the no-model fallback is removed|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        return written;|        return written && undefined;|b: the turn that overflows with summaries failing answers its own request;c-ignore-over: the length check sends an over-budget summary to the fallback
 the fallback drops the previous summary|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  const summary = previous ? |  const summary = previous && false ? |b: the fallback's compaction keeps the previous summary
 a failed summary is not logged|packages/mindstone-gateway/src/pi-session-executor.ts|    lines.push(`[mindstone] [compaction] ${reason}: ${what};|    if (record.cause !== "summary_failed") lines.push(`[mindstone] [compaction] ${reason}: ${what};|b: the gateway logs the failed summary and the fallback
-the summary is not kept under its budget|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|const condensed = previous.history.length > 0 && previousTokens > budgets.history / 2;|const condensed = previous.history.length < 0 && previousTokens > budgets.history / 2;|c-obey-40000: every compaction is the model's;c-obey-16384: every compaction is the model's
+the summary is not kept under its budget|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|const condensed = historyCall && previous.history.length > 0 && previousTokens.tokens > budgets.history / 2;|const condensed = historyCall && previous.history.length < 0 && previousTokens.tokens > budgets.history / 2;|c-obey-40000: every compaction is the model's;c-obey-16384: every compaction is the model's
 the length check accepts an over-budget summary|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  if (overBudget) return "over_budget";|  if (overBudget && false) return "over_budget";|c-ignore-over: the length check sends an over-budget summary to the fallback
-the fallback leaves out the turn's own request|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    firstKeptEntryId: branch[keepFrom]!.id as string,|    firstKeptEntryId: (preparation.firstKeptEntryId ?? branch[keepFrom]!.id) as string,|b: the turn that overflows with summaries failing answers its own request;c-ignore-short: every turn answers
+the fallback leaves out the turn's own request|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    firstKeptEntryId: branch[keepFrom]!.id as string,|    firstKeptEntryId: (preparation.firstKeptEntryId ?? branch[keepFrom]!.id) as string,|b: the turn that overflows with summaries failing answers its own request;b: the fallback keeps the turn's request whole
 the fallback truncates the turn's own request|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    if (unit.request) continue;|    if (unit.request && used <= room) continue;|d-request: the request reaches the model whole;d-request: the session keeps the request whole
 the fallback leaves out a tool call but keeps its result|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  const omittedIds = cut ? cut.omitted.flatMap((unit) => unit.ids) : [];|  const omittedIds = cut ? cut.omitted.flatMap((unit) => unit.ids.slice(0, 1)) : [];|b: the fallback leaves out each tool call with all its results, and keeps them together
+the keep-recent room isn't bounded by the window|packages/mindstone-gateway/src/pi-session-executor.ts|Math.min(wantedKeepRecentTokens, keepRecentBound)|wantedKeepRecentTokens|loop-auto: the long tool loop answers its own request;d-band-sliding: the next turn answers its own request
+a mute turn ends without the note|packages/mindstone-gateway/src/pi-session-executor.ts|        } else if (mute) {|        } else if (mute && false) {|f-mute: a turn that ends at the window with nothing written gets the note
+the file lists aren't carried|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  add(preparation.fileOps.read, previous.details?.readFiles);|  add(preparation.fileOps.read, []);|c-obey-40000: each compaction carries the earlier one's file lists
+the provider's error text reaches the log|packages/mindstone-gateway/src/pi-session-executor.ts|  const known = PI_COMPACTION_FAILURES.find(([phrase]) => text.includes(phrase));|  if (text) return text;\n  const known = PI_COMPACTION_FAILURES.find(([phrase]) => text.includes(phrase));|e-secret: the provider's error text never reaches the gateway log
 EOT
 
 # mutate <file> <find> <replace> <target>: the edit, refused unless the text is there exactly once.

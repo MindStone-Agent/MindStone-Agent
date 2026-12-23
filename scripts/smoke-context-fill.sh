@@ -16,8 +16,8 @@
 #                   settings Pi had on 0.3.1-beta). The model obeys the gateway's condense ask. Turns answer past the
 #                   point where the summary outgrew its budget; every compaction is the model's; the history shrinks
 #                   after each ask, and the ask is logged.
-#   c-ignore-short  As c-obey-16384, but the model ignores the condense ask: the check fails the attempt (not shorter),
-#                   the fallback writes the compaction, the turn answers, the log line names the check.
+#   c-ignore-short  As c-obey-16384, but the model ignores the condense ask: a summary within its budget is kept even
+#                   when its history didn't shrink, every compaction stays the model's, and the log says it didn't shrink.
 #   c-ignore-over   reserve 16,384, a model that also writes past its budget (as a provider that ignores max_tokens
 #                   does): the check fails an over-budget summary, with no condense ask involved.
 #   c-lopsided      reserve 16,384, a split turn's two summaries: a history near its budget in prose and a turn prefix
@@ -27,10 +27,23 @@
 #                   window: that turn is answered with a note naming its size and what to do, the request reaches the
 #                   model whole (never cut), nothing loops, the gateway logs it, and the next turn answers its own.
 #   d-request-summarized  The same with summaries working.
+#   d-band-sliding  A 32,768-token model, a paste that fits Pi's keep-recent room by characters / 4 but not the
+#   d-band-auto     provider's count (the window bounds that room, so Pi has a cut): every turn answers its own request
+#                   or the note naming its size, never at the window with nothing written; the next turn answers its own.
+#   loop-sliding    The same window, a turn of 40 small tool reads in one loop: it answers its own request.
+#   loop-auto
+#   f-mute          A turn the provider always stops at the window with 1 token (Pi prepares no compaction there): the
+#                   turn is answered with a note naming its size and what to do, and the gateway logs it.
+#   e-secret        Summaries failing with a provider error that echoes the request and carries a marker: the marker is
+#                   never in the gateway log or the session, and the log names only the status, the code and the length.
+#   unit            The compaction handler called directly: a split turn with nothing earlier to summarize, a summary
+#                   whose usage is mostly reasoning, the ratio held at both ends of its range, a turn stopped between a
+#                   call and its result, the fallback's room bounded by the window, and the keep-recent room bounded
+#                   by the window as Pi reads its settings (plain and per model).
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+187 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+199 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -148,17 +161,148 @@ head -8 "${TEMP_RUNTIME}/plan-c.txt" >"${TEMP_RUNTIME}/plan-c-short.txt"
 # 32,768-token window), then a turn.
 printf '0 none\npaste 260000\n0 none\n' >"${TEMP_RUNTIME}/plan-d.txt"
 
+# c-ignore-short: ten turns, so the ignored asks stay within the summary's budget.
+head -10 "${TEMP_RUNTIME}/plan-c.txt" >"${TEMP_RUNTIME}/plan-c-ten.txt"
+printf '0 none\npaste 74000\n0 none\n' >"${TEMP_RUNTIME}/plan-band.txt"
+{ echo "40 $(files_of small 1 40)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-loop.txt"
+printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-mute.txt"
+{ echo "10 $(files_of small 1 10)"; echo "10 $(files_of small 11 20)"; echo "10 $(files_of small 21 30)"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-secret.txt"
+
 STUB_SUMMARY=short fill_conversation a 170 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-a.txt" >"${TEMP_RUNTIME}/a.log" 2>&1 &
 STUB_SUMMARY=short fill_conversation b 172 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-b.txt" >"${TEMP_RUNTIME}/b.log" 2>&1 &
 STUB_SUMMARY=grow STUB_CONDENSE=obey STUB_SUMMARY_ADD=5000 fill_conversation c-obey-40000 174 auto_compact 131072 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-c.txt" >"${TEMP_RUNTIME}/c-obey-40000.log" 2>&1 &
 STUB_SUMMARY=grow STUB_CONDENSE=obey STUB_SUMMARY_ADD=2500 fill_conversation c-obey-16384 176 auto_compact 131072 '{"reserveTokens":16384,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-c.txt" >"${TEMP_RUNTIME}/c-obey-16384.log" 2>&1 &
-STUB_SUMMARY=grow STUB_CONDENSE=ignore STUB_SUMMARY_ADD=2500 fill_conversation c-ignore-short 178 auto_compact 131072 '{"reserveTokens":16384,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-c.txt" >"${TEMP_RUNTIME}/c-ignore-short.log" 2>&1 &
+STUB_SUMMARY=grow STUB_CONDENSE=ignore STUB_SUMMARY_ADD=2500 fill_conversation c-ignore-short 178 auto_compact 131072 '{"reserveTokens":16384,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-c-ten.txt" >"${TEMP_RUNTIME}/c-ignore-short.log" 2>&1 &
 STUB_SUMMARY=grow STUB_CONDENSE=ignore STUB_IGNORE_MAX=1 STUB_SUMMARY_FIRST=2000 STUB_SUMMARY_ADD=12000 fill_conversation c-ignore-over 180 auto_compact 131072 '{"reserveTokens":16384,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-c.txt" >"${TEMP_RUNTIME}/c-ignore-over.log" 2>&1 &
 STUB_SUMMARY=grow STUB_CONDENSE=obey STUB_SUMMARY_FIRST=12400 STUB_SUMMARY_ADD=500 STUB_PREFIX_CJK=3000 fill_conversation c-lopsided 182 auto_compact 131072 '{"reserveTokens":16384,"reserveTokensFloor":0}' "${TEMP_RUNTIME}/plan-c-short.txt" >"${TEMP_RUNTIME}/c-lopsided.log" 2>&1 &
 STUB_SUMMARY=fail fill_conversation d-request 184 sliding_window 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-d.txt" >"${TEMP_RUNTIME}/d-request.log" 2>&1 &
 STUB_SUMMARY=short fill_conversation d-request-summarized 186 sliding_window 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-d.txt" >"${TEMP_RUNTIME}/d-request-summarized.log" 2>&1 &
+STUB_SUMMARY=short fill_conversation d-band-sliding 188 sliding_window 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-band.txt" >"${TEMP_RUNTIME}/d-band-sliding.log" 2>&1 &
+STUB_SUMMARY=short fill_conversation d-band-auto 190 auto_compact 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-band.txt" >"${TEMP_RUNTIME}/d-band-auto.log" 2>&1 &
+STUB_SUMMARY=short fill_conversation loop-sliding 192 sliding_window 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-loop.txt" >"${TEMP_RUNTIME}/loop-sliding.log" 2>&1 &
+STUB_SUMMARY=short fill_conversation loop-auto 194 auto_compact 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-loop.txt" >"${TEMP_RUNTIME}/loop-auto.log" 2>&1 &
+STUB_SUMMARY=short STUB_MUTE_MARKER=TURN-02 fill_conversation f-mute 196 sliding_window 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-mute.txt" >"${TEMP_RUNTIME}/f-mute.log" 2>&1 &
+STUB_SUMMARY=error-echo fill_conversation e-secret 198 auto_compact 32768 '{"reserveTokens":20000}' "${TEMP_RUNTIME}/plan-secret.txt" >"${TEMP_RUNTIME}/e-secret.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+
+# unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
+node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
+const root = process.argv[2];
+const ext = await import(`${root}/packages/mindstone-gateway/dist/pi-context-pruning-extension.js`);
+const exec = await import(`${root}/packages/mindstone-gateway/dist/pi-session-executor.js`);
+const check = (name, ok, detail) => console.log(ok ? `ok unit: ${name}` : `FAIL unit: ${name}: ${detail}`);
+const MARK = ext.SPLIT_TURN_MARKER;
+let n = 0;
+async function run({ branch, preparation, runtime, live = true, model = { contextWindow: 131072, maxTokens: 32768 }, system = "sys", tools = [] }) {
+  const id = `unit-${++n}`;
+  const unbind = ext.bindMindStoneCompactionRuntime(id, { turnInProgress: () => live, omit() {}, ...runtime });
+  let handler;
+  ext.createMindStoneCompactionExtension()({ on: (name, fn) => { if (name === "session_before_compact") handler = fn; }, getAllTools: () => tools, getActiveTools: () => tools.map((t) => t.name) });
+  try {
+    return await handler({ type: "session_before_compact", preparation, branchEntries: branch, reason: "threshold" }, { model, sessionManager: { getSessionId: () => id }, getSystemPrompt: () => system });
+  } finally { unbind(); }
+}
+const msg = (id, role, content, extra = {}) => ({ id, type: "message", message: { role, content, ...extra } });
+const call = (id, callId, size = 10) => msg(id, "assistant", [{ type: "toolCall", id: callId, name: "read", arguments: { path: "x".repeat(size) } }]);
+const result = (id, callId, size) => msg(id, "toolResult", [{ type: "text", text: "r".repeat(size) }], { toolCallId: callId });
+
+// A split turn with nothing earlier to summarize: Pi makes no history call, so no condense ask and no history check.
+{
+  const history = "## Goal\nThe QA run." + " the qa run checked the endpoint and noted the follow-up".repeat(600);
+  const previous = `${history}${MARK}## Original Request\nTURN-05 prefix one`;
+  const branch = [msg("u1", "user", "TURN-05 FILL"), call("a1", "c1"), result("r1", "c1", 4000),
+    { id: "k1", type: "compaction", summary: previous, fromHook: true, usage: { output: Math.ceil(history.length / 4) }, details: { readFiles: [], modifiedFiles: [], mindstone: { path: "model", historyTokens: Math.ceil(history.length / 4) } } },
+    call("a2", "c2"), result("r2", "c2", 4000), call("a3", "c3"), result("r3", "c3", 4000)];
+  let asked;
+  const out = await run({ branch, preparation: { firstKeptEntryId: "a3", previousSummary: previous, messagesToSummarize: [], turnPrefixMessages: [branch[4].message, branch[5].message], isSplitTurn: true, settings: { reserveTokens: 16384, keepRecentTokens: 20000 }, fileOps: { read: new Set(), written: new Set(), edited: new Set() } },
+    runtime: { async summarize({ preparation, customInstructions }) { asked = customInstructions; return { summary: `${preparation.previousSummary}${MARK}## Original Request\nprefix two`, firstKeptEntryId: "a3", tokensBefore: 1, usage: { output: 12 }, details: { readFiles: [], modifiedFiles: [] }, callOutputs: { turnPrefix: 12 } }; } } });
+  const m = out?.compaction?.details?.mindstone ?? {};
+  check("a split turn with no history call keeps the model's summary, with no condense ask", m.path === "model" && m.historyCall === false && m.condensed === false && asked === undefined && out.compaction.summary.includes("prefix two"), JSON.stringify(m));
+  check("a split turn with no history call records the earlier history's tokens", m.historyTokens === Math.ceil(history.length / 4), `${m.historyTokens}`);
+}
+// A summary whose usage is mostly reasoning: its written tokens are what counts. The earlier summary wrote 3,000
+// tokens in 12,000 characters (a ratio of 1) and reasoned 60,000 more. Counted with the reasoning, its ratio would be
+// held at 2.5: its history (3,000 tokens, under half of 13,107) would read 7,500 and draw a condense ask, and what is
+// kept (about 15,500 tokens with the system prompt) would read over the 32,768 window.
+{
+  const prev = "## Goal\n" + "the qa run checked the endpoint. ".repeat(400).slice(0, 12000 - 8);
+  const branch = [{ id: "k0", type: "compaction", summary: prev, fromHook: true, usage: { output: 63000, reasoning: 60000 }, details: { readFiles: [], modifiedFiles: [] } },
+    msg("u1", "user", "TURN-01 hello, please check the endpoint"), msg("a1", "assistant", [{ type: "text", text: "Checked: it returns 200." }]),
+    msg("u2", "user", "TURN-02 and the latency?"), msg("a2", "assistant", [{ type: "text", text: "About 40 ms." + " detail".repeat(300) }])];
+  let asked;
+  const out = await run({ branch, live: false, model: { contextWindow: 32768, maxTokens: 32768 }, system: "s".repeat(60000), preparation: { firstKeptEntryId: "u1", previousSummary: prev, messagesToSummarize: [{ role: "user", content: "x" }], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } },
+    runtime: { async summarize({ customInstructions }) { asked = customInstructions; return { summary: "## Goal\nUpdated short summary.", firstKeptEntryId: "u1", tokensBefore: 1, usage: { output: 9000, reasoning: 8990 }, details: { readFiles: [], modifiedFiles: [] }, callOutputs: { history: 10 } }; } } });
+  const m = out?.compaction?.details?.mindstone ?? {};
+  check("an earlier summary whose usage is mostly reasoning gives its written ratio, not a clamped one", m.path === "model" && !m.ratioClamped, JSON.stringify(m));
+  check("an earlier summary whose usage is mostly reasoning draws no false condense ask", m.condensed === false && asked === undefined, `condensed ${m.condensed}, asked ${JSON.stringify(asked)}`);
+  check("an earlier summary whose usage is mostly reasoning gives no false over-window cut", !m.oversizedTurnLeftOut && out?.compaction?.firstKeptEntryId === "u1", JSON.stringify(m.oversizedTurnLeftOut));
+}
+// The same at the check's own call site: a new summary with no per-call count, 10,000 tokens written in 40,000
+// characters plus 90,000 reasoned. Counted with the reasoning it would read 25,000, over its 13,107: a false fallback.
+{
+  const branch = [msg("u1", "user", "TURN-01 hello"), msg("a1", "assistant", [{ type: "text", text: "Hello." }])];
+  const summary = "## Goal\n" + "the qa run checked the endpoint. ".repeat(1300).slice(0, 40000 - 8);
+  const out = await run({ branch, live: false, model: { contextWindow: 131072, maxTokens: 32768 }, preparation: { firstKeptEntryId: "u1", previousSummary: undefined, messagesToSummarize: [{ role: "user", content: "x" }], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } },
+    runtime: { async summarize() { return { summary, firstKeptEntryId: "u1", tokensBefore: 1, usage: { output: 100000, reasoning: 90000 }, details: { readFiles: [], modifiedFiles: [] } }; } } });
+  const m = out?.compaction?.details?.mindstone ?? {};
+  check("a new summary whose usage is mostly reasoning is measured by what it wrote: no false over-budget", m.path === "model" && Math.abs(m.historyTokens - 10000) <= 10 && m.historyTokens <= m.historyBudget, `${m.path} ${m.cause ?? ""} history ${m.historyTokens} of ${m.historyBudget}`);
+}
+// The ratio is held to its range at both ends, and the log names the raw value.
+for (const [raw, used] of [[0.5, 1], [4, 2.5]]) {
+  const prev = "## Goal\n" + "word ".repeat(400);
+  const branch = [{ id: "k0", type: "compaction", summary: prev, fromHook: true, usage: { output: Math.round((prev.length / 4) * raw) }, details: { readFiles: [], modifiedFiles: [] } }, msg("u1", "user", "TURN-01 hello")];
+  const out = await run({ branch, live: false, preparation: { firstKeptEntryId: "u1", previousSummary: prev, messagesToSummarize: [{ role: "user", content: "x" }], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } },
+    runtime: { async summarize() { return { summary: "## Goal\nshort", firstKeptEntryId: "u1", tokensBefore: 1, usage: { output: 4 }, details: { readFiles: [], modifiedFiles: [] }, callOutputs: { history: 4 } }; } } });
+  const m = out?.compaction?.details?.mindstone ?? {};
+  const lines = exec.piCompactionLogLines({ type: "compaction_end", reason: "threshold", result: out?.compaction });
+  check(`a summary ratio of ${raw} is held to ${used} and logged with its raw value`, Math.abs((m.ratioClamped?.raw ?? 0) - raw) < 0.05 && m.ratioClamped?.used === used && lines.some((l) => l.includes(`ratio ${raw.toFixed(2)} is outside 1 to 2.5, so ${used.toFixed(2)} was used`)), `${JSON.stringify(m.ratioClamped)} ${JSON.stringify(lines)}`);
+}
+// A turn stopped between a call and its result, between turns: the cut never starts on the result without its call.
+{
+  const branch = [msg("u1", "user", "TURN-01 " + "w ".repeat(20000)), msg("a1", "assistant", [{ type: "text", text: "done" }]),
+    msg("u2", "user", "TURN-02 read it"), call("a2", "c2"), result("r2", "c2", 120000)];
+  const out = await run({ branch, live: false, preparation: { firstKeptEntryId: "u1", previousSummary: undefined, messagesToSummarize: [], turnPrefixMessages: [], settings: { reserveTokens: 16384, keepRecentTokens: 20000 } },
+    runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); } } });
+  const kept = out?.compaction?.firstKeptEntryId;
+  check("between turns, a cut never starts on a tool result whose call it leaves out", out?.compaction?.details?.mindstone?.path === "fallback" && kept === "a2", `first kept ${kept}`);
+  check("a between-turns fallback is logged as keeping whole turns", exec.piCompactionLogLines({ type: "compaction_end", reason: "overflow", result: out?.compaction }, "x").some((l) => l.includes("kept the newest whole turns that fit")), "no such line");
+}
+// The fallback's room is bounded by the window, less the system prompt, the tools and the summary.
+{
+  const branch = [msg("u1", "user", "TURN-01 FILL")];
+  for (let i = 1; i <= 6; i += 1) branch.push(call(`a${i}`, `c${i}`), result(`r${i}`, `c${i}`, 4000));
+  const tools = [{ name: "read", description: "d".repeat(2000), parameters: {} }];
+  const out = await run({ branch, model: { contextWindow: 12000, maxTokens: 4096 }, system: "s".repeat(16000), tools, preparation: { firstKeptEntryId: "a4", previousSummary: "## Goal\n" + "g".repeat(4000), messagesToSummarize: [], turnPrefixMessages: [], settings: { reserveTokens: 4000, keepRecentTokens: 20000 } },
+    runtime: { async summarize() { throw new Error("Summarization failed: generation hit the token cap and the summary is incomplete"); } } });
+  const m = out?.compaction?.details?.mindstone ?? {};
+  // 12,000 less 4,096, the system prompt (4,000), the tools (about 520) and the summary (about 1,060): room for two exchanges of about 1,010.
+  const kept = 6 - (m.omittedEntryIds?.length ?? 0) / 2;
+  check("the fallback's room is bounded by the window with the system prompt, tools and summary", m.path === "fallback" && kept >= 1 && kept <= 2 && out.compaction.firstKeptEntryId === "u1", `kept ${kept} exchanges, ${JSON.stringify(m.omittedEntryIds)}`);
+}
+// What Pi keeps after a cut is bounded by the window when the session is built, as Pi reads its settings: a per-model
+// setting wins over the plain one (settings-manager.ts, getCompactionTokenSetting). A 32,768 window less a 20,000
+// reserve leaves 12,768: half is 6,384. A per-model reserve of 28,000 leaves 4,768: half is 2,384.
+{
+  const settings = ({ keep, modelKeep, modelReserve }) => {
+    let applied;
+    return { applied: () => applied, getCompactionEnabled: () => true,
+      getCompactionReserveTokens: (model) => (model && modelReserve !== undefined ? modelReserve : 20000),
+      getCompactionKeepRecentTokens: (model) => (model && modelKeep !== undefined ? modelKeep : keep),
+      applyOverrides(overrides) { applied = overrides; } };
+  };
+  const model = { provider: "stub", id: "small", contextWindow: 32768 };
+  const apply = (manager) => { exec.applyPiSessionCompactionSettings({ settingsManager: manager, compaction: { reserveTokens: 20000, reserveTokensFloor: 0 }, model }); return manager.applied()?.compaction ?? {}; };
+  const plain = apply(settings({ keep: 20000 }));
+  check("the keep-recent room is bounded to half the window's threshold", plain.keepRecentTokens === 6384, JSON.stringify(plain));
+  const perModel = apply(settings({ keep: 5000, modelKeep: 20000 }));
+  check("a per-model keep-recent setting is bounded the same way", perModel.modelOverrides?.["stub/small"]?.keepRecentTokens === 6384 && perModel.keepRecentTokens === undefined, JSON.stringify(perModel));
+  const perModelReserve = apply(settings({ keep: 20000, modelReserve: 28000 }));
+  check("a per-model reserve sets the bound", perModelReserve.keepRecentTokens === 2384, JSON.stringify(perModelReserve));
+  const roomy = apply(settings({ keep: 4000 }));
+  check("a keep-recent room already within the bound is left as it is", roomy.keepRecentTokens === undefined, JSON.stringify(roomy));
+}
+UNIT
 
 node - "${TEMP_RUNTIME}" <<'NODE'
 const fs = require("fs");
@@ -265,19 +409,23 @@ for (const [name, minimum] of [["c-obey-40000", 8], ["c-obey-16384", 7]]) {
   const over = r.compactions.filter((c) => (record(c).historyTokens ?? 0) > record(c).historyBudget);
   check(`${name}: every history is within its budget`, over.length === 0, JSON.stringify(over.map((c) => [record(c).historyTokens, record(c).historyBudget])));
   check(`${name}: the gateway logs the condense ask`, r.log.some((l) => l.includes("[mindstone] [compaction] threshold: the summary was asked to condense the earlier one")), "no such gateway log line");
+  // Each compaction carries the file lists of the one before it (Pi carries them only for compactions it wrote).
+  const dropped = [];
+  for (let i = 1; i < r.compactions.length; i += 1) {
+    const before = new Set(r.compactions[i - 1].details?.readFiles ?? []), now = new Set(r.compactions[i].details?.readFiles ?? []);
+    for (const file of before) if (!now.has(file)) dropped.push(`${i}: ${file}`);
+  }
+  check(`${name}: each compaction carries the earlier one's file lists`, r.compactions.length > 1 && (r.compactions[0].details?.readFiles ?? []).length > 0 && dropped.length === 0, dropped.slice(0, 3).join("; ") || "no file lists to carry");
 }
-// c-ignore-short
+// c-ignore-short: a summary within its budget is kept, shrunk or not.
 {
   const r = read("c-ignore-short");
-  check("c-ignore-short: every turn answers", allAnswer(r, 18) === "", allAnswer(r, 18));
-  const shortFails = r.compactions.filter((c) => record(c).path === "fallback" && record(c).cause === "not_shorter");
-  check("c-ignore-short: the length check sends a history that isn't shorter to the fallback", shortFails.length > 0, `causes: ${JSON.stringify(r.compactions.map((c) => record(c).cause ?? record(c).path))}`);
-  const index = r.compactions.findIndex((c) => record(c).cause === "not_shorter");
-  const previous = index > 0 ? r.compactions[index - 1] : undefined;
-  check("c-ignore-short: the fallback keeps the previous summary", Boolean(previous) && r.compactions[index].summary.startsWith(`${previous.summary}\n\n[Left out without a summary (the summary did not condense the earlier one)`), "the fallback's summary doesn't start with the previous one");
-  check("c-ignore-short: the gateway log names the check", r.log.some((l) => l.includes("the summary failed the length check: not shorter after the condense ask")), "no such gateway log line");
-  const pairs = pairsBroken(r);
-  check("c-ignore-short: the fallbacks keep each tool call with its results", fallbacks(r) > 0 && pairs === "", pairs || "no fallback compaction");
+  check("c-ignore-short: every turn answers", allAnswer(r, 10) === "", allAnswer(r, 10));
+  const notModel = r.compactions.filter((c) => record(c).path !== "model");
+  check("c-ignore-short: every compaction stays the model's", r.compactions.length >= 4 && notModel.length === 0, `${notModel.length} of ${r.compactions.length} not the model's: ${JSON.stringify(notModel.map((c) => record(c).cause))}`);
+  const unshrunk = r.compactions.filter((c) => record(c).condensed && record(c).notShrunk);
+  check("c-ignore-short: a condensed history that didn't shrink is accepted", unshrunk.length > 0 && unshrunk.every((c) => record(c).path === "model" && record(c).historyTokens <= record(c).historyBudget), `${unshrunk.length} such compactions`);
+  check("c-ignore-short: the gateway logs the history that didn't shrink, before and after", r.log.some((l) => /\[mindstone\] \[compaction\] threshold: the condensed summary's history didn't shrink \(about \d+ tokens before, \d+ after\); it is within its budget and kept/.test(l)), "no such gateway log line");
 }
 // c-ignore-over
 {
@@ -329,6 +477,41 @@ for (const name of ["d-request", "d-request-summarized"]) {
   check(`${name}: no compaction loop on that turn (one compaction, at most two summary calls)`, flagged.length === 1 && summaries <= 2, `${flagged.length} compactions flagged the request, ${summaries} summary calls`);
   check(`${name}: the gateway logs the request over the window`, r.log.some((l) => l.includes("the turn's request alone is about") && l.includes("over the model's window of 32768")), "no such gateway log line");
   check(`${name}: the next turn answers its own request`, answered(r, 3) === "ACK TURN-03", answered(r, 3));
+}
+// d-band, loop: Pi always has a cut on a small window; no turn ends at the window with nothing written.
+const NOTE = /^(This conversation is too long for the model to answer: its last request was about [\d,]+ tokens, and the model can take about 32,768 tokens in all\. Start a new chat, or split the request into smaller parts or attach long text as a file\.|This message is too long for the model to read: with the model's instructions it is about [\d,]+ tokens, and the model can take about 32,768 tokens in all\. Split it into smaller messages, or attach it as a file\.)$/;
+for (const name of ["d-band-sliding", "d-band-auto"]) {
+  const r = read(name);
+  check(`${name}: the turn before answers its own request`, answered(r, 1) === "ACK TURN-01", answered(r, 1));
+  check(`${name}: the paste turn answers its own request or the note naming its size`, answered(r, 2) === "ACK TURN-02" || NOTE.test(answered(r, 2)), answered(r, 2));
+  check(`${name}: the next turn answers its own request`, answered(r, 3) === "ACK TURN-03", answered(r, 3));
+}
+for (const name of ["loop-sliding", "loop-auto"]) {
+  const r = read(name);
+  check(`${name}: the long tool loop answers its own request`, answered(r, 1) === "ACK TURN-01", answered(r, 1));
+  check(`${name}: the turns after it answer their own`, answered(r, 2) === "ACK TURN-02" && answered(r, 3) === "ACK TURN-03", `${answered(r, 2)} / ${answered(r, 3)}`);
+  check(`${name}: Pi compacts inside the loop`, r.compactions.length > 0, "no compaction written");
+}
+{
+  const r = read("f-mute");
+  check("f-mute: the turns around it answer their own", answered(r, 1) === "ACK TURN-01" && answered(r, 3) === "ACK TURN-03", `${answered(r, 1)} / ${answered(r, 3)}`);
+  check("f-mute: a turn that ends at the window with nothing written gets the note", NOTE.test(answered(r, 2)) && answered(r, 2).startsWith("This conversation is too long"), answered(r, 2));
+  check("f-mute: the gateway logs the turn answered with the note", r.log.some((l) => l.includes("[mindstone] [compaction] the turn ended without an answer: its last request was about") && l.includes("of the model's window of 32768")), "no such gateway log line");
+}
+{
+  const r = read("e-secret");
+  const dir = `${root}/e-secret`;
+  check("e-secret: every turn answers", allAnswer(r, 4) === "", allAnswer(r, 4));
+  check("e-secret: a failing summary is replaced by the fallback", r.compactions.some((c) => record(c).path === "fallback" && record(c).cause === "summary_failed"), JSON.stringify(r.compactions.map((c) => record(c).cause ?? record(c).path)));
+  check("e-secret: the provider's error text never reaches the gateway log", r.log.length > 0 && !r.log.some((l) => l.includes("SECRET-MARKER-642")), "the marker is in the gateway log");
+  const sessionText = fs.existsSync(`${dir}/sessions-copy`) ? fs.readdirSync(`${dir}/sessions-copy`).map((f) => fs.readFileSync(`${dir}/sessions-copy/${f}`, "utf8")).join("") : "";
+  check("e-secret: the provider's error text never reaches the session", sessionText.length > 0 && !sessionText.includes("SECRET-MARKER-642"), "the marker is in the session file");
+  check("e-secret: the log names the status, the code and the length only", r.log.some((l) => /the summary failed \(provider error, status 400, code invalid_request_error, \d+ characters\)/.test(l)), "no such gateway log line");
+}
+for (const line of fs.readFileSync(`${root}/unit.txt`, "utf8").split("\n").filter(Boolean)) {
+  if (line.startsWith("ok unit: ")) console.log(line);
+  else if (line.startsWith("FAIL unit: ")) { failed += 1; console.log(line); }
+  else { failed += 1; console.log(`FAIL unit: the unit checks didn't run cleanly: ${line.slice(0, 200)}`); }
 }
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 console.log("Context fill smoke test passed.");

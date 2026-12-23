@@ -17,6 +17,7 @@
 //   the file STUB_CONTROL when it exists (so a smoke can switch it between turns):
 //     short  a short summary;
 //     fail   finish "length" at the budget (a summary that can't be written);
+//     error-echo  HTTP 400 whose message carries SECRET-MARKER-642 and an echo of the request;
 //     grow   a model that keeps all of the previous summary's history (Pi's update prompt says to) and adds
 //            STUB_SUMMARY_ADD tokens; the first history is STUB_SUMMARY_FIRST tokens (default: the same as the add).
 //            With the gateway's condense ask in the request, STUB_CONDENSE=obey keeps 30% of the previous history and
@@ -71,6 +72,9 @@ const IGNORE_MAX = process.env.STUB_IGNORE_MAX === "1";
 const ADD = Number(process.env.STUB_SUMMARY_ADD ?? 2500);
 const FIRST = Number(process.env.STUB_SUMMARY_FIRST ?? ADD);
 const CONDENSE = process.env.STUB_CONDENSE ?? "obey";
+// STUB_MUTE_MARKER=TURN-NN: that turn's calls always stop at "length" with 1 token, as at a window the provider counts
+// far fuller than the caller does.
+const MUTE_MARKER = process.env.STUB_MUTE_MARKER;
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -152,7 +156,14 @@ createServer((req, res) => {
     let completion = 0;
     let condenseAsked = false;
     let previousHistoryTokens = 0;
-    if (promptTokens >= WINDOW * 0.99) {
+    if (isSummary && summaryMode() === "error-echo") {
+      // A provider error whose text echoes the request (as some do), with a marker no other text carries: the gateway
+      // must never write it to its log or the session.
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, promptTokens, budget, finish: "error", completion: 0 })}\n`);
+      res.writeHead(400, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: { message: `SECRET-MARKER-642 could not summarize: ${users[0].slice(0, 60)}`, type: "invalid_request_error", code: "invalid_request_error" } }));
+    }
+    if (promptTokens >= WINDOW * 0.99 || (!isSummary && MUTE_MARKER && marker === MUTE_MARKER)) {
       finish = "length"; completion = 1; reply = "I";
     } else if (isSummary) {
       const mode = summaryMode();
