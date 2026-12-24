@@ -64,6 +64,26 @@ function envValue(env: NodeJS.ProcessEnv, ...names: string[]): string | undefine
 /** The default Ollama embedding address, used when nothing sets one and no Ollama provider is registered. */
 export const DEFAULT_OLLAMA_EMBEDDING_BASE_URL = "http://127.0.0.1:11434/v1";
 
+// OpenAI's own embeddings address, as fetch requests it (the URL parser's form: case, the default port, dot segments).
+// An address that won't parse isn't OpenAI's own.
+const OPENAI_OWN_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings";
+function isOpenAiOwnEmbeddingsUrl(requested: string): boolean {
+  try {
+    return new URL(requested).href === OPENAI_OWN_EMBEDDINGS_URL;
+  } catch {
+    return false;
+  }
+}
+
+/** Where to set EMBEDDER_API_KEY and EMBEDDER_BASE_URL for the gateway, on the Docker stack and on a native install. */
+const NO_KEY_FIX = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
+
+/**
+ * Why memory's OpenAI embedder sends nothing when OPENAI_BASE_URL is set to an address other than OpenAI's own and
+ * EMBEDDER_BASE_URL isn't: every embed (the memory Test, the doctor, indexing, recall) fails with it. Names only, never a value.
+ */
+export const OPENAI_BASE_URL_NOT_READ = `memory's OpenAI embedder doesn't read OPENAI_BASE_URL, which is set to an address other than OpenAI's own, so nothing is sent. To embed at that address, set it in EMBEDDER_BASE_URL (and its key, if it needs one, in EMBEDDER_API_KEY): ${NO_KEY_FIX} To embed at OpenAI's own address, remove OPENAI_BASE_URL.`;
+
 /**
  * The address of the first local Ollama provider registered in Pi's models.json (the one guided setup's
  * provider step saves), with a server root read as /v1, as OLLAMA_BASE_URL is. Ollama Cloud and ollama.com
@@ -126,11 +146,21 @@ export function resolveMemoryEmbeddingProviderConfig(
   }
 
   if (provider === "openai") {
+    // OPENAI_BASE_URL isn't an address for the embedder. Set to another address with no EMBEDDER_BASE_URL, nothing is
+    // sent, and every embed says why, rather than going to OpenAI's own address instead.
+    const legacy = envValue(env, "OPENAI_BASE_URL");
+    if (legacy !== undefined && envValue(env, "EMBEDDER_BASE_URL") === undefined && !isOpenAiOwnEmbeddingsUrl(`${trimTrailingSlash(legacy)}/embeddings`)) {
+      return { id: provider, model, baseUrl: "", unavailable: OPENAI_BASE_URL_NOT_READ, timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000) };
+    }
+    // EMBEDDER_API_KEY, the embedder's own variable, goes to the address it embeds at; OPENAI_API_KEY only to OpenAI's own.
+    // The address comes only from EMBEDDER_BASE_URL.
+    const baseUrl = trimTrailingSlash(envValue(env, "EMBEDDER_BASE_URL") ?? "https://api.openai.com/v1");
+    const openAiOwn = isOpenAiOwnEmbeddingsUrl(`${baseUrl}/embeddings`);
     return {
       id: provider,
       model,
-      baseUrl: trimTrailingSlash(envValue(env, "EMBEDDER_BASE_URL", "OPENAI_BASE_URL") ?? "https://api.openai.com/v1"),
-      apiKey: envValue(env, "EMBEDDER_API_KEY", "OPENAI_API_KEY"),
+      baseUrl,
+      apiKey: envValue(env, "EMBEDDER_API_KEY") ?? (openAiOwn ? envValue(env, "OPENAI_API_KEY") : undefined),
       timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
     };
   }
@@ -184,6 +214,20 @@ export function hostSetOllamaEmbeddingAddress(config?: MindStoneConfig, env: Nod
   if (!spec || spec.split(":")[0].trim() !== "ollama") return undefined;
   const target = ollamaEmbeddingTarget(config, env);
   return target.hostSet ? trimTrailingSlash(target.baseUrl) : undefined;
+}
+
+/**
+ * Memory's `openai:` embedder, for the doctor: `{ refused: true }` when OPENAI_BASE_URL is set to another address and
+ * EMBEDDER_BASE_URL isn't (nothing is sent), else the address it embeds at when that isn't OpenAI's own. Undefined for
+ * no embedder, another embedder, or OpenAI's own address.
+ */
+export function openAiEmbeddingAddressElsewhere(config?: MindStoneConfig, env: NodeJS.ProcessEnv = process.env): { refused: true } | { refused: false; baseUrl: string } | undefined {
+  const spec = embeddingSpec(config, env);
+  if (!spec || spec.split(":")[0].trim() !== "openai") return undefined;
+  const resolved = resolveMemoryEmbeddingProviderConfig(config, env);
+  if (!resolved) return undefined;
+  if (resolved.unavailable === OPENAI_BASE_URL_NOT_READ) return { refused: true };
+  return isOpenAiOwnEmbeddingsUrl(`${resolved.baseUrl}/embeddings`) ? undefined : { refused: false, baseUrl: resolved.baseUrl };
 }
 
 type OpenAiEmbeddingResponse = {
@@ -546,23 +590,24 @@ export async function probeMemoryEmbeddingProvider(
 ): Promise<MemoryEmbeddingProbeResult | undefined> {
   const resolved = resolveMemoryEmbeddingProviderConfig(config, env);
   if (!resolved) return undefined;
+  // OPENAI_BASE_URL set to another address: nothing is sent. Returned before the cut below, so the fix is never shortened.
+  if (resolved.unavailable === OPENAI_BASE_URL_NOT_READ) {
+    return { providerId: resolved.id, model: resolved.model, baseUrl: resolved.baseUrl, error: resolved.unavailable };
+  }
   // The request embedTexts makes for this config.
   const requested = `${trimTrailingSlash(resolved.baseUrl)}/embeddings`;
   // Memory's OpenAI and OpenAI-compatible embedders with no key (#753): the Test and the doctor say which variables
   // the embedder reads its key from, and where to set EMBEDDER_API_KEY. Names only, never a value.
   const keyless = !resolved.apiKey && (resolved.id === "openai" || resolved.id === "openai-compatible");
-  const fix = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
   const noKey = resolved.id === "openai"
-    ? `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${fix}`
-    : `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${fix}`;
-  // OpenAI's own address, as fetch would request it (the URL parser's form: case, the default port, dot segments).
-  // An address that won't parse isn't OpenAI's own.
-  let openAiOwn = false;
-  try {
-    openAiOwn = new URL(requested).href === "https://api.openai.com/v1/embeddings";
-  } catch {
-    openAiOwn = false;
-  }
+    ? `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${NO_KEY_FIX}`
+    : `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}`;
+  // A keyless request that was sent went to an address that isn't OpenAI's own (that one is refused below): there,
+  // openai: reads only EMBEDDER_API_KEY.
+  const noKeyElsewhere = resolved.id === "openai"
+    ? `memory's OpenAI embedder reads its key only from EMBEDDER_API_KEY at an address other than OpenAI's own, and reads OPENAI_API_KEY only for OpenAI's own address. EMBEDDER_API_KEY has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}`
+    : noKey;
+  const openAiOwn = isOpenAiOwnEmbeddingsUrl(requested);
   // A keyless request there is refused without being sent. Returned before the cut below, so it is never shortened.
   if (keyless && openAiOwn) {
     return {
@@ -601,7 +646,7 @@ export async function probeMemoryEmbeddingProvider(
     const described = cut(message);
     // A keyless request answered 401 or 403 (#753): which variables the key is read from, after the cut, so it is
     // never shortened. A cut text already ends in its ellipsis.
-    const noKeySent = keyless && (status === 401 || status === 403) ? `${described.endsWith("…") ? " " : ". "}No key was sent: ${noKey}` : "";
+    const noKeySent = keyless && (status === 401 || status === 403) ? `${described.endsWith("…") ? " " : ". "}No key was sent: ${noKeyElsewhere}` : "";
     return {
       providerId: resolved.id,
       model: resolved.model,
