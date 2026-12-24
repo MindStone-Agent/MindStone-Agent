@@ -69,7 +69,7 @@ the embedder's answer is cut before it is redacted@@        const answer = typeo
 the embedder's answer is masked before it is redacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ? oneLine(redactKnown(maskUrlsInText(message), this.#known)) : "";@@the address is shown masked when the embedder repeats it (case 9)
 control characters from the embedder are kept@@  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");@@  return text;@@a failed Test is one line
 a form-decoded query value isn't among the hidden parts@@...parts.map((part) => decode(part.replace(/\+/g, " ")))@@...[]@@the address is shown masked when the embedder repeats it (case 9)
-the shown address and our own words are redacted too@@      error: `${cut(message)}${noKeySent}`,@@      error: `${cut(redactAnswer(message))}${noKeySent}`,@@the address as shown keeps its host when a path segment repeats it
+the shown address and our own words are redacted too@@    const described = cut(message);@@    const described = cut(redactAnswer(message));@@the address as shown keeps its host when a path segment repeats it
 fetch's cause is kept whole@@{ cause }), { name: error.name, unavailable: true });@@{ cause: error.cause }), { name: error.name, unavailable: true });@@an address that isn't a valid URL appears nowhere in embedTexts' error or its cause
 a reply that isn't JSON is passed on in JSON.parse's words@@throw Object.assign(new Error("the reply isn't JSON"), { name: "SyntaxError" });@@throw error;@@a reply that isn't JSON is said in our own wording
 the host-set embedder reads OLLAMA_API_KEY too@@{ apiKey: envValue(env, "EMBEDDER_API_KEY") }@@{ apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") }@@stack shape: OLLAMA_BASE_URL and OLLAMA_API_KEY set
@@ -92,8 +92,9 @@ K5 the no-key sentence is added though a key was sent@@    const noKeySent = key
 K6 the no-key sentence is added on any HTTP status@@    const noKeySent = keyless && (status === 401 || status === 403)@@    const noKeySent = keyless && typeof status === "number"@@U8 openai: no key, answered HTTP 500
 K7 a keyless request answered 403 gets no sentence@@    const noKeySent = keyless && (status === 401 || status === 403)@@    const noKeySent = keyless && status === 401@@U9 openai: no key, answered HTTP 403
 K8 openai-compatible: gets the openai: text@@  const noKey = resolved.id === "openai"@@  const noKey = resolved.id !== "\u0000"@@U10 openai-compatible: no key at the stub
-K9 the no-key sentence is cut with the embedder's answer@@      error: `${cut(message)}${noKeySent}`,@@      error: cut(`${message}${noKeySent}`),@@U4 openai: with no key at a stub that requires one
+K9 the no-key sentence is cut with the embedder's answer@@      error: `${described}${noKeySent}`,@@      error: cut(`${message}${noKeySent}`),@@U4 openai: with no key at a stub that requires one
 K10 the doctor's live check drops the probe's error@@      check(checks, "warn", "memory.embedding.live", "Embedding provider responds to sample request", options.embeddingProbe.error);@@      check(checks, "warn", "memory.embedding.live", "Embedding provider responds to sample request", "Embedding provider responds to sample request");@@U16 doctor: memory.embedding.live is a warning@@doctor/doctor.ts
+K11 the no-key text applies to every embedder@@  const keyless = !resolved.apiKey && (resolved.id === "openai" || resolved.id === "openai-compatible");@@  const keyless = !resolved.apiKey;@@U15 ollama: no key at the stub that requires one
 C1 embedTexts sends a key other than the one resolve gives@@          ...(this.#apiKey ? { authorization: `Bearer ${this.#apiKey}` } : {}),@@          ...(this.#apiKey ? { authorization: `Bearer ${this.#apiKey.slice(0, -1)}` } : {}),@@C1 the memory Test and embedTexts send resolve's key
 EOT
 

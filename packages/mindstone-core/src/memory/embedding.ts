@@ -553,8 +553,8 @@ export async function probeMemoryEmbeddingProvider(
   const keyless = !resolved.apiKey && (resolved.id === "openai" || resolved.id === "openai-compatible");
   const fix = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
   const noKey = resolved.id === "openai"
-    ? `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the gateway's environment. If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${fix}`
-    : `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the gateway's environment, and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${fix}`;
+    ? `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${fix}`
+    : `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${fix}`;
   // OpenAI's own address, as fetch would request it (the URL parser's form: case, the default port, dot segments).
   // An address that won't parse isn't OpenAI's own.
   let openAiOwn = false;
@@ -598,14 +598,15 @@ export async function probeMemoryEmbeddingProvider(
     // why in our own words.
     const message = resolved.unavailable ?? describeEmbedFailure(error, displayEmbeddingUrl(requested), timeoutMs, { credentialsInAddress, redactAnswer });
     const status = (error as { status?: unknown } | undefined)?.status;
+    const described = cut(message);
     // A keyless request answered 401 or 403 (#753): which variables the key is read from, after the cut, so it is
-    // never shortened.
-    const noKeySent = keyless && (status === 401 || status === 403) ? `. No key was sent: ${noKey}` : "";
+    // never shortened. A cut text already ends in its ellipsis.
+    const noKeySent = keyless && (status === 401 || status === 403) ? `${described.endsWith("…") ? " " : ". "}No key was sent: ${noKey}` : "";
     return {
       providerId: resolved.id,
       model: resolved.model,
       baseUrl: resolved.baseUrl,
-      error: `${cut(message)}${noKeySent}`,
+      error: `${described}${noKeySent}`,
       ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),
     };
   }
