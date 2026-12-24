@@ -1266,7 +1266,11 @@ export function gatewaySetAside(branch: MindStonePiBranchEntry[], range?: { from
   // assistant message that stopped on its own ("stop") with text. A turn that ended with a window-full note or the
   // too-long note has none (its last call stopped at "length" or failed; the note is the reply, not an entry), nor does
   // a provider that wrote nothing. An answered request that is set aside gets no clause about the previous message.
-  const answered = newestRequest >= 0 && branch.slice(newestRequest + 1, first).some(answeredEntry);
+  // Read up to the next request (or the range's end), not only up to the first compaction: a turn answered after a
+  // compaction written during it (a mid-run fallback, which keeps the request) was still answered.
+  let answerEnd = to;
+  for (let index = newestRequest + 1; index < to; index += 1) if (isMessageEntry(branch[index], "user")) { answerEnd = index; break; }
+  const answered = newestRequest >= 0 && branch.slice(newestRequest + 1, answerEnd).some(answeredEntry);
   const requestOut = newestRequest >= 0 && gone.has(newestRequest) && !answered;
   const lastRequestSetAside = requestOut || summarized;
   return {

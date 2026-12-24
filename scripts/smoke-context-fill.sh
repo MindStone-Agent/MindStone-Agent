@@ -551,6 +551,16 @@ const tooLargeCase = async (how) => {
   const unanswered = [msg("a2", "assistant", [{ type: "text", text: "Certainly" }], { stopReason: "length" }), msg("a2", "assistant", [{ type: "text", text: " " }], { stopReason: "stop" }), msg("a2", "assistant", [{ type: "text", text: "partial" }], { stopReason: "aborted" })];
   const clauses = unanswered.map((reply) => saidAfter(answeredBranch(reply)));
   check("set-aside sentence: a request set aside whose reply stopped at the window, wrote nothing or was stopped keeps the clause", clauses.every((c) => c === "To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer."), JSON.stringify(clauses));
+  {
+    const fb = (id, firstKeptEntryId, extra = {}) => ({ id, type: "compaction", summary: "s", firstKeptEntryId, fromHook: true, details: { mindstone: { path: "fallback", cause: "summary_failed", leftOut: { messages: 2, user: 1, assistant: 1, toolResults: 0, other: 0, currentTurn: 0 }, ...extra } } });
+    const midRun = [msg("u1", "user", "TURN-01"), msg("a1", "assistant", [{ type: "text", text: "ACK TURN-01" }], { stopReason: "stop" }), msg("u2", "user", "TURN-02"), call("a2", "c2"), result("r2", "c2", 100),
+      fb("k5", "u2"), msg("a3", "assistant", [{ type: "text", text: "ACK TURN-02" }], { stopReason: "stop" })];
+    const before = midRun.length;
+    midRun.push(fb("k9", "k9", { betweenTurns: true, keptNothing: true }), msg("u3", "user", "TURN-03"));
+    const r = ext.turnSetAside(midRun, before);
+    const said = r ? exec.piSetAsideSentence(r) : "(none)";
+    check("set-aside sentence: a request answered after a compaction written during its turn gets no previous-message clause", said === "To make room, the model no longer sees the 2 earliest turns of this conversation. They are still saved in the conversation.", said);
+  }
 }
 // The gateway's compaction after a window-full note (windowFullCompaction).
 {
@@ -951,7 +961,8 @@ const announcements = (r) => {
     const whole = [...turns.values()].filter(Boolean).length, partial = turns.size - whole;
     // An answered request (the session has a reply after it that stopped on its own with text, before these
     // compactions) gets no clause about the previous message.
-    const answered = newest >= 0 && e.slice(newest + 1, ats[0]).some((x) => x.type === "message" && x.message?.role === "assistant" && x.message?.stopReason === "stop" && Array.isArray(x.message.content) && x.message.content.some((part) => part?.type === "text" && typeof part.text === "string" && part.text.trim() !== ""));
+    const answerEnd = e.findIndex((x, i) => i > newest && isUser(x));
+    const answered = newest >= 0 && e.slice(newest + 1, answerEnd < 0 ? e.length : answerEnd).some((x) => x.type === "message" && x.message?.role === "assistant" && x.message?.stopReason === "stop" && Array.isArray(x.message.content) && x.message.content.some((part) => part?.type === "text" && typeof part.text === "string" && part.text.trim() !== ""));
     const requestOut = gone.has(newest) && !answered, lastRequest = requestOut || summarized;
     const earliest = partial === 0 && list.length > 0 && !e.slice(0, list[0]).some(isUser) && !lastRequest;
     out.set(on, setAsideSentence({ turns: whole, partial, earliest, lastRequest, ownTurn: requestOut && (noteOwn ?? !anyBefore) }));
