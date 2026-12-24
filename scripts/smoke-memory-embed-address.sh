@@ -12,6 +12,10 @@
 #   - The key: EMBEDDER_API_KEY, sent only to an address the host set (a variable, or the default). OLLAMA_API_KEY
 #     and MINDSTONE_OLLAMA_CLOUD_API_KEY (Ollama Cloud's) are never read for embeddings, and a redirect to another
 #     origin carries no Authorization. The doctor's memory.embedding.ollamaApiKey warning: when it shows, and when not.
+#   - openai: and openai-compatible: with no key (#753): a Test at OpenAI's own address sends nothing, and a keyless
+#     request answered 401 or 403 keeps the old text and adds which variables the key is read from; a request with a
+#     key, another status and ollama: keep the old text. Rows U1-U18, and C1: the Test and embedTexts send resolve's
+#     key to resolve's address. A fetch spy answers any request off loopback, so nothing reaches the network.
 # Nothing on port 11434 answers (scripts/guard-ollama-default-port.mjs). MEMORY_EMBED_CORE=<path to a core
 # src/index.ts> runs the checks on another copy of the sources (the mutation check uses it).
 set -euo pipefail
@@ -574,7 +578,200 @@ await check("a reply that isn't JSON is said in our own wording, for every calle
   says(await test(`http://127.0.0.1:${notJson.port}/t/${SECRET}/v1`), "the reply isn't JSON");
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, landing, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson]) await s.close();
+// --- memory's OpenAI and OpenAI-compatible embedders with no key (#753): the Test and the doctor name the variables.
+// The texts, written out here (not read from the sources), so a change to them fails these rows.
+const NO_KEY_FIX = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
+const BODY_OPENAI = `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${NO_KEY_FIX}`;
+const BODY_COMPAT = `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}`;
+const OPENAI_EMBEDDINGS = "https://api.openai.com/v1/embeddings";
+const refusedText = (url: string, body: string) => `nothing was sent to ${url} (OpenAI's own address) because there is no key: ${body}`;
+const noKeyText = (described: string, body: string) => `${described}. No key was sent: ${body}`;
+const OPENAI_SPEC = "openai:text-embedding-3-small";
+const COMPAT_SPEC = "openai-compatible:e5";
+const openaiTest = (spec: string, env: NodeJS.ProcessEnv) => probeMemoryEmbeddingProvider(withDir(agentDir(), spec), env);
+// The fake keys of these rows: none may appear in any text they produce.
+const FAKE_EMBEDDER_KEY = "sk-753-fake-embedder-key-0123456789";
+const FAKE_OPENAI_KEY = "sk-753-fake-openai-key-0123456789";
+const produced: string[] = [];
+const keep = <T,>(value: T): T => {
+  produced.push(JSON.stringify(value) ?? "");
+  return value;
+};
+// The stubs: needsKey answers 401 without Authorization and embeds with it; always401 answers 401 whatever it gets.
+const keyHeard: Array<{ url: string; authorization?: string }> = [];
+const needsKey = await stub((req, res) => {
+  keyHeard.push({ url: String(req.url), authorization: req.headers.authorization });
+  if (req.headers.authorization === undefined) return json(res, 401, { error: { message: "missing API key" } });
+  embeds(res);
+});
+const always401 = await stub((_req, res) => json(res, 401, { error: { message: "incorrect API key" } }));
+const forbidden = await stub((_req, res) => json(res, 403, { error: { message: "forbidden" } }));
+// A fetch spy: it counts every request and records its address and Authorization; a request to a host that isn't
+// loopback gets a made-up 401 here, so no row reaches the network.
+const spied: Array<{ url: string; authorization?: string }> = [];
+async function withSpy<T>(run: () => Promise<T>): Promise<T> {
+  const guarded = globalThis.fetch;
+  spied.length = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    spied.push({ url, authorization: new Headers(init?.headers).get("authorization") ?? undefined });
+    if (new URL(url).hostname !== "127.0.0.1") return new Response(JSON.stringify({ error: { message: "missing API key" } }), { status: 401, headers: { "content-type": "application/json" } });
+    return guarded(input, init);
+  }) as typeof fetch;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = guarded;
+  }
+}
+const needsKeyUrl = () => `http://127.0.0.1:${needsKey.port}/v1`;
+
+let u1Probe: { error?: string } | undefined;
+await check("U1 openai: with no key and no address: nothing is sent to OpenAI's own address, and the Test names the variables", async () => {
+  const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, {})));
+  u1Probe = probe;
+  assert.equal(spied.length, 0, `${spied.length} request(s) sent: ${JSON.stringify(spied)}`);
+  assert.equal(probe?.error, refusedText(OPENAI_EMBEDDINGS, BODY_OPENAI));
+  assert.equal((probe as { httpStatus?: number }).httpStatus, undefined);
+});
+await check("U2 openai: OpenAI's own address in other spellings (a trailing slash, case and port 443, a dot segment): nothing is sent", async () => {
+  for (const address of ["https://api.openai.com/v1/", "HTTPS://API.OpenAI.COM:443/v1", "https://api.openai.com/x/../v1"]) {
+    const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address })));
+    assert.equal(spied.length, 0, `${address}: ${spied.length} request(s) sent`);
+    assert.equal(probe?.error, refusedText(OPENAI_EMBEDDINGS, BODY_OPENAI), address);
+  }
+});
+await check("U3 openai: addresses that only look like OpenAI's (another host, http:, another port) are sent, and a 401 names the variables", async () => {
+  for (const [address, shown] of [
+    ["https://api.openai.com.example.net/v1", "https://api.openai.com.example.net/v1/embeddings"],
+    ["http://api.openai.com/v1", "http://api.openai.com/v1/embeddings"],
+    ["https://api.openai.com:8443/v1", "https://api.openai.com:8443/v1/embeddings"],
+  ]) {
+    const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address })));
+    assert.equal(spied.length, 1, `${address}: ${spied.length} request(s) sent, not 1`);
+    assert.equal(probe?.error, noKeyText(`${shown} answered HTTP 401 (missing API key)`, BODY_OPENAI), address);
+  }
+});
+await check("U4 openai: with no key at a stub that requires one (Run A): one keyless request, and the Test names the variables", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl() }));
+  assert.equal(keyHeard.length, 1, `the stub got ${keyHeard.length} request(s), not 1`);
+  assert.equal(keyHeard[0]!.authorization, undefined);
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_OPENAI));
+  assert.equal((probe as { httpStatus?: number }).httpStatus, 401);
+});
+await check("U5 openai: EMBEDDER_API_KEY at the stub that requires a key: the Test passes, and the key is sent", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(probe?.dimensions, 3);
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [`Bearer ${FAKE_EMBEDDER_KEY}`]);
+});
+await check("U6 openai: OPENAI_API_KEY present at the stub that requires a key: the Test passes with that key (the key read is unchanged)", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), OPENAI_API_KEY: FAKE_OPENAI_KEY }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [`Bearer ${FAKE_OPENAI_KEY}`]);
+});
+await check("U7 openai: a key sent and answered 401: the old text, with nothing added", async () => {
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${always401.port}/v1`, EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY }));
+  assert.equal(probe?.error, `http://127.0.0.1:${always401.port}/v1/embeddings answered HTTP 401 (incorrect API key)`);
+});
+await check("U8 openai: no key, answered HTTP 500: the old text, with nothing added", async () => {
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${htmlError.port}/v1` }));
+  assert.equal(probe?.error, `http://127.0.0.1:${htmlError.port}/v1/embeddings answered HTTP 500`);
+});
+await check("U9 openai: no key, answered HTTP 403: the Test names the variables", async () => {
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${forbidden.port}/v1` }));
+  assert.equal(probe?.error, noKeyText(`http://127.0.0.1:${forbidden.port}/v1/embeddings answered HTTP 403 (forbidden)`, BODY_OPENAI));
+});
+await check("U10 openai-compatible: no key at the stub that requires one: one request, and the Test names EMBEDDER_API_KEY only", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(COMPAT_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl() }));
+  assert.equal(keyHeard.length, 1, `the stub got ${keyHeard.length} request(s), not 1`);
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_COMPAT));
+});
+await check("U11 openai-compatible: no key at an endpoint that needs none: the Test passes", async () => {
+  const probe = keep(await openaiTest(COMPAT_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${ok.port}/v1` }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(probe?.dimensions, 3);
+});
+await check("U12 openai-compatible: no key at OpenAI's own address: nothing is sent", async () => {
+  const probe = keep(await withSpy(() => openaiTest(COMPAT_SPEC, { EMBEDDER_BASE_URL: "https://api.openai.com/v1" })));
+  assert.equal(spied.length, 0, `${spied.length} request(s) sent`);
+  assert.equal(probe?.error, refusedText(OPENAI_EMBEDDINGS, BODY_COMPAT));
+});
+await check("U13 openai: blank EMBEDDER_API_KEY and OPENAI_API_KEY are no key", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), EMBEDDER_API_KEY: "   ", OPENAI_API_KEY: " " }));
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [undefined]);
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_OPENAI));
+});
+await check("U14 indexing is unchanged: embedTexts for openai: with no key still sends a keyless request to OpenAI's address", async () => {
+  await withSpy(async () => {
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir(), OPENAI_SPEC), {});
+    await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { status?: number }) => error.status === 401);
+  });
+  assert.deepEqual(spied, [{ url: OPENAI_EMBEDDINGS, authorization: undefined }]);
+});
+await check("U15 ollama: no key at the stub that requires one: the old text, with nothing added", async () => {
+  const probe = keep(await test(needsKeyUrl()));
+  assert.equal(probe?.error, `${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`);
+});
+await check("U16 doctor: memory.embedding.live is a warning with the Test's text", () => {
+  const runtime = agentDir();
+  const configPath = join(runtime, "config.json");
+  writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: OPENAI_SPEC }, routing: { pi: { agentDir: agentDir() } } }));
+  const report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath }, inContainer: false, embeddingProbe: u1Probe });
+  keep(report);
+  const live = report.checks.find((entry: { id: string }) => entry.id === "memory.embedding.live") as { severity: string; detail?: string } | undefined;
+  assert.ok(live, "no memory.embedding.live check");
+  assert.equal(live.severity, "warn");
+  assert.equal(live.detail, refusedText(OPENAI_EMBEDDINGS, BODY_OPENAI));
+});
+const longAnswer = await stub((_req, res) => json(res, 401, { error: { message: `missing API key ${"x".repeat(250)}` } }));
+await check("U18 openai: a keyless 401 whose text is cut: the no-key sentence follows the ellipsis", async () => {
+  const address = `http://127.0.0.1:${longAnswer.port}/${"p/".repeat(30)}v1`;
+  const described = `http://127.0.0.1:${longAnswer.port}${"/***".repeat(30)}/v1/embeddings answered HTTP 401 (${`missing API key ${"x".repeat(250)}`.slice(0, 200)})`;
+  assert.ok(described.length > 300, `the text is ${described.length} characters, so it isn't cut`);
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address }));
+  assert.equal(probe?.error, `${described.slice(0, 300)}… No key was sent: ${BODY_OPENAI}`);
+});
+await check("U17 the fake keys appear in no text these rows produce (error, httpMessage, the doctor's report)", () => {
+  assert.ok(produced.length >= 15, `only ${produced.length} results kept`);
+  const shown = produced.filter((text) => text.includes(FAKE_EMBEDDER_KEY) || text.includes(FAKE_OPENAI_KEY));
+  assert.deepEqual(shown, []);
+});
+// Resolve's key and address are what the memory Test and embedTexts send, byte for byte (the change is in the probe
+// only): for each config, the stub's record of each request equals resolve's address and Bearer key.
+const sentHeard: Array<{ url: string; authorization?: string }> = [];
+const recorder = await stub((req, res) => {
+  sentHeard.push({ url: `http://127.0.0.1:${recorder.port}${req.url}`, authorization: req.headers.authorization });
+  embeds(res);
+});
+await check("C1 the memory Test and embedTexts send resolve's key to resolve's address, byte for byte", async () => {
+  const at = (path: string) => `http://127.0.0.1:${recorder.port}${path}`;
+  const cases: Array<[string, NodeJS.ProcessEnv]> = [
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1"), EMBEDDER_API_KEY: ` ${FAKE_EMBEDDER_KEY}+/= ` }],
+    [OPENAI_SPEC, { OPENAI_BASE_URL: at("/v1//"), OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1"), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY, OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1/") }],
+    [COMPAT_SPEC, { EMBEDDER_BASE_URL: at("/v1"), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY, OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+    [COMPAT_SPEC, { EMBEDDER_BASE_URL: at("/v1"), OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+  ];
+  for (const [spec, env] of cases) {
+    const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir(), spec), env)!;
+    const expected = { url: `${resolved.baseUrl}/embeddings`, authorization: resolved.apiKey ? `Bearer ${resolved.apiKey}` : undefined };
+    sentHeard.length = 0;
+    const probe = await probeMemoryEmbeddingProvider(withDir(agentDir(), spec), env);
+    assert.equal(probe?.error, undefined, `${spec} ${JSON.stringify(Object.keys(env))}: the Test said: ${probe?.error}`);
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir(), spec), env);
+    await provider!.embedTexts(["x"]);
+    assert.deepEqual(sentHeard, [expected, expected], `${spec} ${JSON.stringify(Object.keys(env))}`);
+  }
+});
+
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, landing, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson, needsKey, always401, forbidden, recorder, longAnswer]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);

@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **The memory step's Test and the doctor now say when memory's OpenAI or OpenAI-compatible embedder has no key** (#753). When an embed request sent without a key is answered HTTP 401 or 403, the Test (`POST /admin/memory/check`) and the doctor's `memory.embedding.live` check keep the address and the status, and add which variables the embedder reads its key from (`EMBEDDER_API_KEY`, and for `openai:` then `OPENAI_API_KEY`), for `openai:`, that the gateway removes hosted provider keys such as `OPENAI_API_KEY` from its environment when it starts unless `MSA_ALLOW_HOST_PROVIDER_ENV=1`, and where to set `EMBEDDER_API_KEY` on the Docker stack and on a native install. With no key and OpenAI's own address (`https://api.openai.com/v1`, the `openai:` default), the Test and the doctor send nothing and say the same. On the Docker stack, a key set as `OPENAI_API_KEY` in `gateway.env` still doesn't reach the embedder by default; before, a Test against an endpoint that requires a key showed only the address, the status and any answer the endpoint gave. An endpoint that doesn't check keys still passes the Test with no key. Which key is sent, and where, is unchanged, and so are turn and knowledge-base indexing.
+  - `npm run smoke:memory-embed-address` checks each form, OpenAI's address and the addresses that only look like it, that a request with a key, or another status, keeps the old text, and that the Test and indexing send the key and address the config resolves to; `npm run smoke:memory-embed-address-mutation` gains 12 mutants. `npm run smoke:memory-embed-native` checks the Test and the doctor through a native gateway started with `scripts/env.sh` against a stub that requires a key.
+
 ## [0.3.18-beta] - 2026-12-24
 
 Tested with **MindStone Console 0.2.13-beta**.

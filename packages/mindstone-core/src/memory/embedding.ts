@@ -546,6 +546,32 @@ export async function probeMemoryEmbeddingProvider(
 ): Promise<MemoryEmbeddingProbeResult | undefined> {
   const resolved = resolveMemoryEmbeddingProviderConfig(config, env);
   if (!resolved) return undefined;
+  // The request embedTexts makes for this config.
+  const requested = `${trimTrailingSlash(resolved.baseUrl)}/embeddings`;
+  // Memory's OpenAI and OpenAI-compatible embedders with no key (#753): the Test and the doctor say which variables
+  // the embedder reads its key from, and where to set EMBEDDER_API_KEY. Names only, never a value.
+  const keyless = !resolved.apiKey && (resolved.id === "openai" || resolved.id === "openai-compatible");
+  const fix = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
+  const noKey = resolved.id === "openai"
+    ? `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${fix}`
+    : `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${fix}`;
+  // OpenAI's own address, as fetch would request it (the URL parser's form: case, the default port, dot segments).
+  // An address that won't parse isn't OpenAI's own.
+  let openAiOwn = false;
+  try {
+    openAiOwn = new URL(requested).href === "https://api.openai.com/v1/embeddings";
+  } catch {
+    openAiOwn = false;
+  }
+  // A keyless request there is refused without being sent. Returned before the cut below, so it is never shortened.
+  if (keyless && openAiOwn) {
+    return {
+      providerId: resolved.id,
+      model: resolved.model,
+      baseUrl: resolved.baseUrl,
+      error: `nothing was sent to ${displayEmbeddingUrl(requested)} (OpenAI's own address) because there is no key: ${noKey}`,
+    };
+  }
   // A configured timeout that isn't a positive number counts as the default, so the raise still applies.
   const configured = typeof resolved.timeoutMs === "number" && Number.isFinite(resolved.timeoutMs) && resolved.timeoutMs > 0 ? resolved.timeoutMs : 10_000;
   const timeoutMs = Math.max(configured, options.timeoutMs ?? 0);
@@ -567,17 +593,20 @@ export async function probeMemoryEmbeddingProvider(
     const redactAnswer = (text: string) => redactKnown(text, known);
     // An upstream error is cut short (#140 review).
     const cut = (text: string) => (text.length > 300 ? `${text.slice(0, 300)}…` : text);
-    const requested = `${trimTrailingSlash(resolved.baseUrl)}/embeddings`;
     const credentialsInAddress = hasCredentials(requested);
     // The address and the cause (#411), from our own parts; an enterprise endpoint that isn't registered says
     // why in our own words.
     const message = resolved.unavailable ?? describeEmbedFailure(error, displayEmbeddingUrl(requested), timeoutMs, { credentialsInAddress, redactAnswer });
     const status = (error as { status?: unknown } | undefined)?.status;
+    const described = cut(message);
+    // A keyless request answered 401 or 403 (#753): which variables the key is read from, after the cut, so it is
+    // never shortened. A cut text already ends in its ellipsis.
+    const noKeySent = keyless && (status === 401 || status === 403) ? `${described.endsWith("…") ? " " : ". "}No key was sent: ${noKey}` : "";
     return {
       providerId: resolved.id,
       model: resolved.model,
       baseUrl: resolved.baseUrl,
-      error: cut(message),
+      error: `${described}${noKeySent}`,
       ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),
     };
   }
