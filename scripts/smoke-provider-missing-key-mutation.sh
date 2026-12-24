@@ -21,6 +21,12 @@
 #   K16 a blank value from a stored key's own env is said as the gateway's variable to set
 #   R4 the missing-key message carries the variables' values
 #   R6 the pi route checks for a missing key before the key source refusal (it asks for the refused variable)
+#   missing-key-message-not-registered-as-built: the route log cuts the missing-key message to a length
+#   no-credentials-message-not-registered-as-built: the route log cuts the no-credentials message to a length
+#   key-source-refusal-not-registered-as-built: the route log cuts a key source refusal to a length
+#   route-log-carries-pi-words: the route log line carries Pi's words (masked), not their status, code and length
+#   route-log-drops-failed-prefix: the route log line gives a refusal without the gateway's "the model call failed: " before it
+#   route-log-keeps-text-around-refusal: the route log line keeps the provider's text around a refusal (the failure's whole message)
 # MUTANT_ONLY="K1 K6" runs just those (exact ids; an id that matches no mutant is an error), and
 # SKIP_UNMUTATED=1 skips the unmutated run, so the set can be split across several runs.
 # MUTATION_ANCHORS_ONLY=1 builds nothing and runs no smoke: it checks that each mutant's text is still in its file exactly
@@ -174,6 +180,24 @@ mutant R6 "FAIL pi refused key variable: the refused variable was said as a miss
     const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
     if (refusal) throw new PiSessionModelCallFailedError(refusal);
 '
+
+mutant missing-key-message-not-registered-as-built "FAIL pi(-session)? unset: the route log line doesn't carry the refusal whole" \
+  "${GATEWAY_POLICY}" '    return produced(`provider "${providerId}" has no API key because' '    return (`provider "${providerId}" has no API key because'
+
+mutant no-credentials-message-not-registered-as-built "FAIL pi(-session)? no credentials: the route log line doesn't carry the refusal whole" \
+  "${GATEWAY_POLICY}" '  return produced(`provider "${providerId}" has no credentials' '  return (`provider "${providerId}" has no credentials'
+
+mutant key-source-refusal-not-registered-as-built "FAIL pi(-session)? refused key variable: the route log line doesn't carry the refusal whole" \
+  "${GATEWAY_POLICY}" '  return produced(providerKeySourceRefusalText(agentDir, providerId, modelId));' '  return providerKeySourceRefusalText(agentDir, providerId, modelId);'
+
+mutant route-log-carries-pi-words "FAIL pi(-session)? (header variable|command key): the route log line isn't Pi's error reduced to status, code and length" \
+  "${GATEWAY_INDEX}" '(${provider.id}/${model.id}): ${logged}' '(${provider.id}/${model.id}): ${text}'
+
+mutant route-log-drops-failed-prefix "FAIL pi(-session)? unset: the route log line doesn't carry the refusal whole" \
+  "${GATEWAY_INDEX}" '`${PI_SESSION_MODEL_CALL_FAILED_PREFIX}${builtRefusal}`.slice(0, 1520)' 'builtRefusal.slice(0, 1520)'
+
+mutant route-log-keeps-text-around-refusal "FAIL pi-session wrapped refusal: the route log line isn't the gateway's prefix and the refusal alone" \
+  "${GATEWAY_INDEX}" '`${PI_SESSION_MODEL_CALL_FAILED_PREFIX}${builtRefusal}`.slice(0, 1520)' 'error.message.slice(0, 1520)'
 
 if anchors_only; then anchors_finish provider-missing-key "exactly once"; fi
 if [[ -n "${MUTANT_ONLY:-}" ]]; then

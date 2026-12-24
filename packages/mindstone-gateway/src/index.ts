@@ -52,7 +52,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { installEgressGuard } from "./egress-guard.js";
 import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
-import { keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
+import { keyRefusalIn, keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -69,7 +69,7 @@ import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } fro
 import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
-import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { compactionErrorText, PI_SESSION_MODEL_CALL_FAILED_PREFIX, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
@@ -4886,7 +4886,16 @@ async function runConfiguredRouteUncounted(input: {
     // A key refusal the gateway built is kept whole (routingFailureMessage gives the owner up to 1500 characters of
     // it); a provider's words keep their cap.
     const text = modelFailed ? keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
-    if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
+    // The log never carries a provider's words (#642). A refusal this process built is logged after the gateway's own
+    // prefix, as the failure says it: the refusal is taken from the failure alone, because what is around it can be
+    // Pi's or a provider's text (a refusal inside Pi's error). Otherwise the gateway's own words for a model that wrote
+    // nothing, or the failure's HTTP status, a known error code and its length (compactionErrorText). The transcript
+    // entry below keeps the masked text.
+    if (modelFailed) {
+      const builtRefusal = keyRefusalIn(error.message);
+      const logged = builtRefusal !== undefined ? `${PI_SESSION_MODEL_CALL_FAILED_PREFIX}${builtRefusal}`.slice(0, 1520) : compactionErrorText(error.message);
+      console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${logged}`);
+    }
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
@@ -12441,7 +12450,7 @@ function reportConnectorQueueError(
   options: { repeating?: boolean; info?: boolean } = {},
 ): void {
   // Only a report that repeats on a timer (the drain timer) is de-duplicated;
-  // each reply's own failures are always logged (#77 round 3).
+  // each reply's own failures are always logged (#77).
   if (options.repeating) {
     const last = lastQueueReport.get(connectorId);
     const now = Date.now();
@@ -12509,7 +12518,7 @@ export function enqueueConnectorReply(
     }
   };
   if (attempt(1)) return queue;
-  // Held in memory until queued; a gateway stop logs it as lost (#77 round 3).
+  // Held in memory until queued; a gateway stop logs it as lost (#77).
   const pending = { connectorId, chatId: outbound.chatId, running, timer: undefined as ReturnType<typeof setTimeout> | undefined, stopped: false };
   pendingReplyRetries.add(pending);
   void (async () => {

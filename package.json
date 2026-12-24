@@ -237,6 +237,8 @@
     "smoke:pi-session-runner": "./scripts/smoke-pi-session-runner.sh",
     "smoke:pi-compaction-settings": "./scripts/smoke-pi-compaction-settings.sh",
     "smoke:long-conversation": "./scripts/smoke-long-conversation.sh",
+    "smoke:context-fill": "./scripts/smoke-context-fill.sh",
+    "smoke:context-fill-mutation": "./scripts/smoke-context-fill-mutation.sh",
     "smoke:long-conversation-mutation": "./scripts/smoke-long-conversation-mutation.sh",
     "smoke:window-counting": "./scripts/smoke-window-counting.sh",
     "smoke:window-counting-mutation": "./scripts/smoke-window-counting-mutation.sh",

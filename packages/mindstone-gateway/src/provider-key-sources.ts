@@ -301,9 +301,10 @@ export function providerMissingKeyMessage(agentDir: string, providerId: string, 
       reasons.push(`its stored key in auth.json gives ${namesText(stored)} an empty value`);
       fixes.push(`${fixes.length > 0 ? "fix" : "Fix"} or remove that stored key, or re-enter the key in setup or the Console`);
     }
-    return `provider "${providerId}" has no API key because ${reasons.join(", and ")}. ${fixes.join("; ")} (${model} is not available in isolated runtime auth).`;
+    // Built here from the gateway's own words and names (never a value): logged whole, as the other refusals are.
+    return produced(`provider "${providerId}" has no API key because ${reasons.join(", and ")}. ${fixes.join("; ")} (${model} is not available in isolated runtime auth).`);
   }
-  return `provider "${providerId}" has no credentials the gateway can use (${model} is not available in isolated runtime auth). Add its key or sign in again in setup or the Console; a key read from an environment variable needs that variable set in the gateway's environment and a restart.`;
+  return produced(`provider "${providerId}" has no credentials the gateway can use (${model} is not available in isolated runtime auth). Add its key or sign in again in setup or the Console; a key read from an environment variable needs that variable set in the gateway's environment and a restart.`);
 }
 
 
