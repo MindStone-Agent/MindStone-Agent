@@ -1,5 +1,6 @@
 // A fake Ollama for scripts/smoke-memory-embed-native.sh (#411): no model, loopback only.
 // STUB_PORT: the port. STUB_LOG: one line per request ("request <METHOD> <path> <model>").
+// STUB_LOG_AUTH=1 adds " auth=present" or " auth=none" to each line: whether an Authorization header came, never its value.
 // STUB_MISSING: comma-separated embedding models it doesn't have until /api/pull downloads them.
 // STUB_PULL_REDIRECT: models whose /api/pull answers with a redirect (to /moved/api/pull, which it logs).
 // It lists two chat models and two embedding models, says which is which on /api/show, embeds with
@@ -23,7 +24,8 @@ const server = http.createServer((req, res) => {
       // Not JSON: logged without a model.
     }
     const model = parsed.model ?? parsed.name ?? "";
-    if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, `request ${req.method} ${req.url} ${model}\n`);
+    const auth = process.env.STUB_LOG_AUTH === "1" ? (req.headers.authorization === undefined ? " auth=none" : " auth=present") : "";
+    if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, `request ${req.method} ${req.url} ${model}${auth}\n`);
     const json = (status, value) => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(value));

@@ -32,6 +32,7 @@ anchors_only || grep -q '^Memory embedding address smoke test passed.$' "${WORK}
 anchors_only || echo "unmutated copy: smoke passes"
 
 # name @@ text to find in embedding.ts (exactly once; \n is a line break) @@ replacement @@ a check that must fail (the start of its name)
+# [@@ the file to mutate, under core's src, when it isn't memory/embedding.ts]
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 the registered provider is never read@@  const registered = registeredOllamaBaseUrl(config, env);@@  const registered = undefined as string | undefined;@@native: no variable set
@@ -51,16 +52,16 @@ a reply that came is reported as unreachable@@  if (failure.unavailable !== true
 the HTTP status and text aren't returned (the missing-model offer)@@      ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),@@      ...({}),@@a model the server doesn't have
 an address inside the error's text isn't masked@@  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));@@  return text;@@an address in the embedder's own error is shown masked
 a key the embedder quotes back isn't redacted@@  return known.reduce((result, value) => result.split(value).join("[redacted]"), text);@@  return text;@@the key an embedder quotes back
-a host API key goes to a saved provider address@@      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),@@      apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"), ...(target.hostSet ? {} : { followRedirects: false }),@@a host API key is never sent to a saved provider address
+a host API key goes to a saved provider address@@      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY") } : { followRedirects: false }),@@      apiKey: envValue(env, "EMBEDDER_API_KEY"), ...(target.hostSet ? {} : { followRedirects: false }),@@a host API key is never sent to a saved provider address
 a redirect from a saved provider address is followed@@ : { followRedirects: false }),@@ : {}),@@a redirect from a saved provider address isn't followed
-an address the host set gets no key@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: false };@@a host API key still goes to an address the host set
+an address the host set gets no key@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: false };@@EMBEDDER_API_KEY goes to an address the host set
 an address that isn't http(s) is shown@@  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;@@  void UNSHOWN_EMBEDDING_ADDRESS;@@the address is shown masked in the memory Test's error (case 3)
 the address is shown as written@@  const shown = `${parsed.protocol}//${userinfo}${parsed.host}${path === "/" ? "" : path}`;@@  const shown = url;@@the address is shown masked in the memory Test's error (case 1)
 path segments aren't masked@@segment === "" || SHOWN_PATH_SEGMENTS.has(segment) ? segment : "***"@@segment@@the address is shown masked in the memory Test's error (case 8)
 the hidden parts of the address aren't redacted from the embedder's answer@@    ...hiddenAddressParts(config.baseUrl).filter((part) => part.length >= 4),@@@@the parts of the address that aren't shown are redacted from the embedder's own answer
 the query isn't among the hidden parts@@    ...`${parsed.search.slice(1)}&${parsed.hash.slice(1)}`.split(/[&=;]/),@@@@the parts of the address that aren't shown are redacted from the embedder's own answer
 fetch's message is shown for an unknown error@@code ?? "unknown error"})`;@@code ?? message})`;@@the error text is our own wording
-the default address gets no key@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true }@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: false }@@the default address keeps the host's key
+the default address gets no key@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true }@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: false }@@the default address gets EMBEDDER_API_KEY
 an address with credentials isn't said to have them@@  if (options.credentialsInAddress) return@@  if (options.credentialsInAddress && message === "\u0000") return@@the address is shown masked in the memory Test's error (case 5)
 embedTexts throws fetch's own message to its callers@@code ? { code } : {});\n        throw Object.assign(new Error(describeEmbedFailure(@@code ? { code } : {});\n        if (requested) throw Object.assign(error, { unavailable: true });\n        throw Object.assign(new Error(describeEmbedFailure(@@an embed that can't be sent fails in our own wording
 the embedder's answer reaches the callers unredacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ?? "";@@embedTexts' error for an HTTP answer
@@ -71,6 +72,18 @@ a form-decoded query value isn't among the hidden parts@@...parts.map((part) => 
 the shown address and our own words are redacted too@@      error: cut(message),@@      error: cut(redactAnswer(message)),@@the address as shown keeps its host when a path segment repeats it
 fetch's cause is kept whole@@{ cause }), { name: error.name, unavailable: true });@@{ cause: error.cause }), { name: error.name, unavailable: true });@@an address that isn't a valid URL appears nowhere in embedTexts' error or its cause
 a reply that isn't JSON is passed on in JSON.parse's words@@throw Object.assign(new Error("the reply isn't JSON"), { name: "SyntaxError" });@@throw error;@@a reply that isn't JSON is said in our own wording
+the host-set embedder reads OLLAMA_API_KEY too@@{ apiKey: envValue(env, "EMBEDDER_API_KEY") }@@{ apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") }@@stack shape: OLLAMA_BASE_URL and OLLAMA_API_KEY set
+the host-set embedder reads OLLAMA_API_KEY first@@{ apiKey: envValue(env, "EMBEDDER_API_KEY") }@@{ apiKey: envValue(env, "OLLAMA_API_KEY", "EMBEDDER_API_KEY") }@@EMBEDDER_API_KEY goes to an address the host set
+the host-set embedder reads no key@@{ apiKey: envValue(env, "EMBEDDER_API_KEY") }@@{ apiKey: undefined as string | undefined }@@EMBEDDER_API_KEY alone still goes
+the host-set embedder reads Ollama Cloud's other variable@@{ apiKey: envValue(env, "EMBEDDER_API_KEY") }@@{ apiKey: envValue(env, "EMBEDDER_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY") }@@MINDSTONE_OLLAMA_CLOUD_API_KEY is not read
+the doctor's address ignores whether the host set it@@  return target.hostSet ? trimTrailingSlash(target.baseUrl) : undefined;@@  return trimTrailingSlash(target.baseUrl);@@doctor: no Ollama key warning at a saved provider address
+the doctor's address is given for any embedder@@  if (!spec || spec.split(":")[0].trim() !== "ollama") return undefined;@@  if (!spec) return undefined;@@doctor: no Ollama key warning for openai:
+the doctor doesn't read OLLAMA_API_KEY@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && !env.EMBEDDER_API_KEY?.trim()) {@@doctor: no Ollama key warning without OLLAMA_API_KEY@@doctor/doctor.ts
+the doctor's Ollama key warning is never added@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && env.OLLAMA_API_KEY === "\u0000" && !env.EMBEDDER_API_KEY?.trim()) {@@doctor: OLLAMA_API_KEY set and memory on ollama:@@doctor/doctor.ts
+the doctor's Ollama key warning shows the address as written@@memory embeds with Ollama at ${displayEmbeddingUrl(address)}@@memory embeds with Ollama at ${address}@@doctor: the Ollama key warning shows the address masked@@doctor/doctor.ts
+the doctor's Ollama key warning ignores EMBEDDER_API_KEY@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && env.OLLAMA_API_KEY?.trim()) {@@doctor: no Ollama key warning when EMBEDDER_API_KEY is set@@doctor/doctor.ts
+the doctor's Ollama key warning takes a blank EMBEDDER_API_KEY as set@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY) {@@doctor: no Ollama key warning when EMBEDDER_API_KEY is set@@doctor/doctor.ts
+the embedder spec trims a non-string config@@  const configured: unknown = config?.memory?.embeddingProvider;\n  return (typeof configured === "string" ? configured.trim() : "") || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");@@  return config?.memory?.embeddingProvider?.trim() || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");@@doctor: a non-string memory.embeddingProvider still gives a report
 EOT
 
 survivors=()
@@ -81,8 +94,10 @@ while IFS= read -r line; do
   name="${line%%@@*}"; rest="${line#*@@}"
   find="${rest%%@@*}"; rest="${rest#*@@}"
   replace="${rest%%@@*}"; expected="${rest#*@@}"
+  file="${FILE#packages/mindstone-core/src/}"
+  if [[ "${expected}" == *@@* ]]; then file="${expected#*@@}"; expected="${expected%%@@*}"; fi
   copy
-  if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/core/src/${FILE#packages/mindstone-core/src/}" node -e '
+  if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/core/src/${file}" node -e '
     const fs = require("fs");
     const find = process.env.FIND.replace(/\\n/g, "\n"), replace = process.env.REPLACE.replace(/\\n/g, "\n");
     const text = fs.readFileSync(process.env.TARGET, "utf8");

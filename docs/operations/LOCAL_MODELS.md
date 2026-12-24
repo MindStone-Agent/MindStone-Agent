@@ -87,8 +87,10 @@ Ollama Cloud (`ollama-cloud`) has the same kind of rule, and is reported the sam
 
 > register it again: in the Console's model setup choose Ollama Cloud and paste the key, or run mindstone config --section routing on the gateway host, or call POST /admin/providers/<preset> with "env" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again
 
-Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is Ollama Cloud's (and
-the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
+Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is one of Ollama Cloud's
+two variables. It is not taken for the local `ollama` provider, and memory's `ollama:` embedder doesn't read it:
+the embedder's key, for an Ollama that needs one, is `EMBEDDER_API_KEY`, sent only to an address the gateway's
+host set (a variable, or the default), never to a saved provider address.
 
 ### Stored secrets: owner and address
 
@@ -278,8 +280,8 @@ config-wizard provider list. You need an ollama.com account and an API key from
 
 The wizard:
 
-1. stores the key as either an env-var reference (`$OLLAMA_API_KEY`, the default, or
-   `$MINDSTONE_OLLAMA_CLOUD_API_KEY`; no other variable is taken, see
+1. stores the key as either an env-var reference (`$MINDSTONE_OLLAMA_CLOUD_API_KEY`, the default, or
+   `$OLLAMA_API_KEY`; no other variable is taken, see
    [Local provider keys](#local-provider-keys)) or a literal value in the isolated `models.json` (0600), escaped so Pi uses it as typed;
 2. probes `https://ollama.com/v1/models` (this endpoint lists models even without a key;
    chat calls require one);
@@ -360,20 +362,20 @@ Note on model ids: both `deepseek-v4-pro` and `deepseek-v4-pro:cloud` resolve at
 To reproduce:
 
 ```bash
-export OLLAMA_API_KEY=...   # from https://ollama.com/settings/keys
+export MINDSTONE_OLLAMA_CLOUD_API_KEY=...   # from https://ollama.com/settings/keys
 mindstone config --section routing   # choose Ollama Cloud, pick a model
 mindstone chat --once "hello from MindStone via Ollama Cloud"
 ```
 
 Expected: a real model answer, an assistant entry in the canonical transcript
 (`mindstone status` shows the transcript path), and `mindstone doctor` reporting the
-`ollama-cloud` custom provider with `auth: env: OLLAMA_API_KEY`.
+`ollama-cloud` custom provider with `auth: env: MINDSTONE_OLLAMA_CLOUD_API_KEY`.
 
 ## Status and doctor visibility
 
 - `mindstone doctor` reports each custom provider in the isolated `models.json` with
   base URL, model count, and a sanitized auth summary (`models.json key (stored)`,
-  `env: OLLAMA_API_KEY`, `command (refused as a key source unless the host allows it)`,
+  `env: MINDSTONE_OLLAMA_CLOUD_API_KEY`, `command (refused as a key source unless the host allows it)`,
   or `none`). Key material is never printed.
 - A malformed `models.json` is reported as a warning and is never overwritten by setup
   flows.

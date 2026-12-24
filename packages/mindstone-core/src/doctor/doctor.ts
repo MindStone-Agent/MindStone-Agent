@@ -14,7 +14,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
@@ -723,6 +723,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, "pass", "memory.embedding", "Auto-recall has deterministic file/local memory sources", `${deterministicMemorySources} documents`);
   } else {
     check(checks, "info", "memory.embedding", "Embedding provider is unset", "fine until autoRecall is enabled");
+  }
+  // Memory's ollama: embedder reads its key only from EMBEDDER_API_KEY; OLLAMA_API_KEY is Ollama Cloud's.
+  {
+    const address = hostSetOllamaEmbeddingAddress(config, env);
+    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {
+      check(checks, "warn", "memory.embedding.ollamaApiKey", "Memory's Ollama embedder doesn't use OLLAMA_API_KEY",
+        `OLLAMA_API_KEY is set, and memory embeds with Ollama at ${displayEmbeddingUrl(address)}, an address set on the gateway's host. Memory's embedder reads its key only from EMBEDDER_API_KEY: set that if this Ollama needs a key. OLLAMA_API_KEY is one of Ollama Cloud's key variables; for Ollama Cloud, MINDSTONE_OLLAMA_CLOUD_API_KEY is the one to use.`);
+    }
   }
 
   // Learning from conversations and the working note (#317 phase 2): on or off, the decision model, whether it

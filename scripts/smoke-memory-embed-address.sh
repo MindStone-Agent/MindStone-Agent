@@ -9,6 +9,9 @@
 #   - A failed embed names the address (shown masked) and the cause: refused, DNS, TLS, a dropped
 #     connection, a timeout in seconds, an HTTP status with the embedder's text, a reply it couldn't use.
 #     Never a bare "fetch failed".
+#   - The key: EMBEDDER_API_KEY, sent only to an address the host set (a variable, or the default). OLLAMA_API_KEY
+#     and MINDSTONE_OLLAMA_CLOUD_API_KEY (Ollama Cloud's) are never read for embeddings, and a redirect to another
+#     origin carries no Authorization. The doctor's memory.embedding.ollamaApiKey warning: when it shows, and when not.
 # Nothing on port 11434 answers (scripts/guard-ollama-default-port.mjs). MEMORY_EMBED_CORE=<path to a core
 # src/index.ts> runs the checks on another copy of the sources (the mutation check uses it).
 set -euo pipefail
@@ -268,19 +271,37 @@ await check("the parts of the address that aren't shown are redacted from the em
 await check("an @ in the address's path doesn't hide its host", () => {
   assert.equal(core.displayEmbeddingUrl("http://127.0.0.1:9/v1/@x/embeddings"), "http://127.0.0.1:9/v1/***/embeddings");
 });
-await check("the default address keeps the host's key (nothing set, nothing saved)", () => {
-  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+await check("the default address gets EMBEDDER_API_KEY (nothing set, nothing saved)", () => {
+  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { EMBEDDER_API_KEY: SECRET, OLLAMA_API_KEY: `${SECRET}-cloud` });
   assert.equal(resolved?.baseUrl, DEFAULT);
   assert.equal(resolved?.apiKey, SECRET);
   assert.notEqual((resolved as { followRedirects?: boolean }).followRedirects, false);
 });
-// A host API key goes only to an address the host set (a variable, or the default); a saved provider address
-// gets none, and a redirect from it isn't followed.
+// EMBEDDER_API_KEY goes only to an address the host set (a variable, or the default); a saved provider address
+// gets none, and a redirect from it isn't followed. OLLAMA_API_KEY (Ollama Cloud's) is never read for embeddings.
 const heard: Array<{ url: string; authorization?: string }> = [];
+// A second origin for the redirect rows: it records what arrives there.
+const landed: Array<{ method: string; url: string; authorization?: string }> = [];
+const landing = await stub((req, res) => {
+  landed.push({ method: String(req.method), url: String(req.url), authorization: req.headers.authorization });
+  embeds(res);
+});
 const keyStub = await stub((req, res) => {
   heard.push({ url: String(req.url), authorization: req.headers.authorization });
   if (req.url === "/moved/v1/embeddings") {
     res.writeHead(307, { location: `http://127.0.0.1:${ok.port}/v1/embeddings` });
+    res.end();
+    return;
+  }
+  const other = /^\/to-other\/(\d{3})\/v1\/embeddings$/.exec(String(req.url));
+  if (other) {
+    res.writeHead(Number(other[1]), { location: `http://127.0.0.1:${landing.port}/v1/embeddings` });
+    res.end();
+    return;
+  }
+  const self = /^\/to-self\/(\d{3})\/v1\/embeddings$/.exec(String(req.url));
+  if (self) {
+    res.writeHead(Number(self[1]), { location: `http://127.0.0.1:${keyStub.port}/v1/embeddings` });
     res.end();
     return;
   }
@@ -293,11 +314,137 @@ await check("a host API key is never sent to a saved provider address", async ()
   assert.equal(heard.length, 1, JSON.stringify(heard));
   assert.equal(heard[0]!.authorization, undefined, `the saved address got an authorization header`);
 });
-await check("a host API key still goes to an address the host set (OLLAMA_BASE_URL), as before", async () => {
+await check("EMBEDDER_API_KEY goes to an address the host set (OLLAMA_BASE_URL), and only it", async () => {
   heard.length = 0;
-  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET });
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, EMBEDDER_API_KEY: SECRET, OLLAMA_API_KEY: `${SECRET}-cloud` });
   assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(heard.length, 1, JSON.stringify(heard));
   assert.equal(heard[0]?.authorization, `Bearer ${SECRET}`, JSON.stringify(heard));
+});
+/** What each embed request to keyStub carried, through the memory Test and through embedTexts (every other caller). */
+async function bothPaths(env: NodeJS.ProcessEnv): Promise<Array<string | undefined>> {
+  heard.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), env);
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), env);
+  assert.equal((await provider!.embedTexts(["x"])).length, 1);
+  assert.equal(heard.length, 2, JSON.stringify(heard));
+  return heard.map((entry) => entry.authorization);
+}
+await check("stack shape: OLLAMA_BASE_URL and OLLAMA_API_KEY set: the embed request carries no Authorization (the memory Test and embedTexts)", async () => {
+  const env = { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET };
+  assert.equal(resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), env)?.apiKey, undefined, "the resolved config has a key");
+  assert.deepEqual(await bothPaths(env), [undefined, undefined]);
+});
+await check("an explicit embedder address with OLLAMA_API_KEY set: the embed request carries no Authorization (EMBEDDER_BASE_URL, OLLAMA_EMBEDDER_BASE_URL)", async () => {
+  for (const name of ["EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL"]) {
+    const env = { [name]: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET };
+    assert.equal(resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), env)?.apiKey, undefined, `${name}: the resolved config has a key`);
+    assert.deepEqual(await bothPaths(env), [undefined, undefined], name);
+  }
+});
+await check("native shape: nothing set, nothing saved, OLLAMA_API_KEY set: the default address gets no key", async () => {
+  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+  assert.equal(resolved?.baseUrl, DEFAULT);
+  assert.equal(resolved?.apiKey, undefined, "the resolved config has a key");
+  // The request itself, recorded on its way to the port guard (which refuses it: nothing reaches port 11434).
+  const guarded = globalThis.fetch;
+  const sent: Array<{ url: string; authorization?: string }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    sent.push({ url: String(input instanceof Request ? input.url : input), authorization: headers.get("authorization") ?? undefined });
+    return guarded(input, init);
+  }) as typeof fetch;
+  try {
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+    await assert.rejects(provider!.embedTexts(["x"]), /ECONNREFUSED/);
+    const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+    assert.ok(probe?.error && probe.error.includes("ECONNREFUSED"), `the Test said: ${probe?.error}`);
+  } finally {
+    globalThis.fetch = guarded;
+  }
+  assert.equal(sent.length, 2, JSON.stringify(sent.map((entry) => entry.url)));
+  assert.ok(sent.every((entry) => entry.url.startsWith(`${DEFAULT}/embeddings`) && entry.authorization === undefined), JSON.stringify(sent.map((entry) => [entry.url, entry.authorization !== undefined])));
+});
+await check("EMBEDDER_API_KEY alone still goes to an address the host set", async () => {
+  assert.deepEqual(await bothPaths({ OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, EMBEDDER_API_KEY: SECRET }), [`Bearer ${SECRET}`, `Bearer ${SECRET}`]);
+});
+await check("MINDSTONE_OLLAMA_CLOUD_API_KEY is not read for memory embeddings", async () => {
+  assert.deepEqual(await bothPaths({ OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, MINDSTONE_OLLAMA_CLOUD_API_KEY: SECRET }), [undefined, undefined]);
+});
+await check("a redirect from an address the host set to another origin carries no Authorization (301, 307, 308)", async () => {
+  for (const status of [301, 307, 308]) {
+    heard.length = 0;
+    landed.length = 0;
+    const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/to-other/${status}/v1`, EMBEDDER_API_KEY: SECRET });
+    assert.equal(probe?.error, undefined, `${status}: the Test said: ${probe?.error}`);
+    assert.equal(heard[0]?.authorization, `Bearer ${SECRET}`, `${status}: the first address didn't get the key`);
+    assert.equal(landed.length, 1, `${status}: the other origin got ${landed.length} requests`);
+    assert.equal(landed[0]!.authorization, undefined, `${status}: the other origin got an authorization header`);
+  }
+});
+await check("control: a redirect within the same origin keeps Authorization", async () => {
+  heard.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/to-self/307/v1`, EMBEDDER_API_KEY: SECRET });
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(heard.length, 2, JSON.stringify(heard.map((entry) => entry.url)));
+  assert.equal(heard[1]!.url, "/v1/embeddings");
+  assert.equal(heard[1]!.authorization, `Bearer ${SECRET}`, "the second hop has no authorization header");
+});
+
+// The doctor's warning: OLLAMA_API_KEY set, EMBEDDER_API_KEY unset, and memory on ollama: at an address the host set.
+const DOCTOR_CHECK = "memory.embedding.ollamaApiKey";
+function doctor(env: NodeJS.ProcessEnv, options: { spec?: string; agentDir?: string } = {}) {
+  const runtime = agentDir();
+  const configPath = join(runtime, "config.json");
+  writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: options.spec ?? SPEC }, routing: { pi: { agentDir: options.agentDir ?? agentDir() } } }));
+  const report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath, ...env }, inContainer: false });
+  return { report, found: report.checks.find((entry: { id: string }) => entry.id === DOCTOR_CHECK) as { severity: string; title: string; detail?: string } | undefined };
+}
+const LAN_HOST_SET = "http://10.0.0.9:11434/v1";
+await check("doctor: OLLAMA_API_KEY set and memory on ollama: at an address the host set: a warning naming EMBEDDER_API_KEY", () => {
+  const { report, found } = doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET });
+  assert.ok(found, "no such check");
+  assert.equal(found.severity, "warn");
+  assert.ok(found.detail?.includes("EMBEDDER_API_KEY") && found.detail.includes("MINDSTONE_OLLAMA_CLOUD_API_KEY") && found.detail.includes(LAN_HOST_SET), found.detail);
+  assert.ok(!JSON.stringify(report).includes(SECRET), "the report holds the key's value");
+});
+await check("doctor: no Ollama key warning at a saved provider address", () => {
+  assert.equal(doctor({ OLLAMA_API_KEY: SECRET }, { agentDir: registered([["ollama", LAN]]) }).found, undefined);
+});
+await check("doctor: no Ollama key warning without OLLAMA_API_KEY", () => {
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET }).found, undefined, "unset");
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: "  " }).found, undefined, "blank");
+});
+await check("doctor: no Ollama key warning for openai: memory", () => {
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET }, { spec: "openai:text-embedding-3-small" }).found, undefined);
+});
+await check("doctor: the Ollama key warning shows the address masked", () => {
+  const masked = doctor({ OLLAMA_BASE_URL: `http://10.0.0.9:11434/t/${SECRET}x/v1`, OLLAMA_API_KEY: SECRET });
+  assert.ok(masked.found?.detail?.includes("http://10.0.0.9:11434/***/***/v1"), masked.found?.detail);
+  assert.ok(!JSON.stringify(masked.report).includes(SECRET), "the report holds the key or the address's hidden parts");
+  // Nothing set, nothing saved: the default address, which the host set too.
+  const fallback = doctor({ OLLAMA_API_KEY: SECRET });
+  assert.ok(fallback.found?.detail?.includes(DEFAULT), fallback.found?.detail);
+});
+await check("doctor: no Ollama key warning when EMBEDDER_API_KEY is set", () => {
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: `${SECRET}-2` }).found, undefined);
+  // A blank EMBEDDER_API_KEY isn't read as a key, so the warning still shows.
+  assert.ok(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: "  " }).found, "a blank EMBEDDER_API_KEY hid the warning");
+});
+await check("doctor: a non-string memory.embeddingProvider still gives a report", () => {
+  for (const value of [false, {}]) {
+    const runtime = agentDir();
+    const configPath = join(runtime, "config.json");
+    writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: value }, routing: { pi: { agentDir: agentDir() } } }));
+    let report: { checks?: unknown[] } | undefined;
+    try {
+      report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath, OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET }, inContainer: false });
+    } catch (error) {
+      throw new Error(`embeddingProvider ${JSON.stringify(value)}: the doctor threw (${error instanceof Error ? error.message : String(error)})`);
+    }
+    assert.ok(Array.isArray(report?.checks), `embeddingProvider ${JSON.stringify(value)}: no report`);
+  }
 });
 await check("a redirect from a saved provider address isn't followed", async () => {
   heard.length = 0;
@@ -427,7 +574,7 @@ await check("a reply that isn't JSON is said in our own wording, for every calle
   says(await test(`http://127.0.0.1:${notJson.port}/t/${SECRET}/v1`), "the reply isn't JSON");
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson]) await s.close();
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, landing, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);
