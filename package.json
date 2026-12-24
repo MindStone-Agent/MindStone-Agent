@@ -59,6 +59,8 @@
     "smoke:pi-provider-config": "./scripts/smoke-pi-provider-config.sh",
     "smoke:provider-key-sources": "./scripts/smoke-provider-key-sources.sh",
     "smoke:provider-key-sources-mutation": "./scripts/smoke-provider-key-sources-mutation.sh",
+    "smoke:provider-missing-key": "./scripts/smoke-provider-missing-key.sh",
+    "smoke:provider-missing-key-mutation": "./scripts/smoke-provider-missing-key-mutation.sh",
     "smoke:local-provider-keys": "./scripts/smoke-local-provider-keys.sh",
     "smoke:local-provider-keys-mutation": "./scripts/smoke-local-provider-keys-mutation.sh",
     "smoke:models-json-lock": "./scripts/smoke-models-json-lock.sh",

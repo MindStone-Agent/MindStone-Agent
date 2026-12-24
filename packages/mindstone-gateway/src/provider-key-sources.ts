@@ -28,10 +28,11 @@
  * rather than run unguarded.
  */
 
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  configValueEnvNames,
   crossOwnerCopyMessage,
   crossOwnerSecretCopy,
   providerSendAddresses,
@@ -44,6 +45,7 @@ import {
   loadMindStoneConfig,
   loadMindStoneConfigKeepingLast,
   providerKeySourcesAllowed,
+  readIsolatedModelsConfig,
   refusedKeySourceDescription,
   refusedKeySourceMessage,
   resolveConfigPath,
@@ -215,6 +217,95 @@ function providerKeySourceRefusalText(agentDir: string, providerId: string, _mod
   const reason = refused.reason.kind === "bang" ? { kind: "bang" as const } : { kind: "env" as const, name: refused.reason.name };
   return refusedKeySourceMessage(refusedKeySourceDescription(refused), reason);
 }
+
+/**
+ * A provider's key template, from where Pi takes the key: its auth.json entry when it has one (that entry
+ * wins, and its own `env` is read before the process's), else its models.json `apiKey`. Undefined when the
+ * key isn't a template that reads variables (a literal, a `!command`, a sign-in) or can't be read.
+ */
+function providerKeyTemplate(agentDir: string, providerId: string): { template: string; credentialEnv?: Record<string, unknown> } | undefined {
+  let stored: unknown;
+  try {
+    const data = JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf-8").replace(/^\uFEFF/, "")) as unknown;
+    if (data && typeof data === "object" && !Array.isArray(data) && Object.hasOwn(data, providerId)) stored = (data as Record<string, unknown>)[providerId];
+  } catch {
+    // No auth.json, or one Pi can't read either: the models.json key, if any, is the one.
+  }
+  if (stored !== undefined) {
+    const entry = stored as { type?: unknown; key?: unknown; env?: unknown } | null;
+    if (entry?.type !== "api_key" || typeof entry.key !== "string") return undefined;
+    const env = entry.env && typeof entry.env === "object" && !Array.isArray(entry.env) ? (entry.env as Record<string, unknown>) : undefined;
+    return { template: entry.key, ...(env ? { credentialEnv: env } : {}) };
+  }
+  const providers = readIsolatedModelsConfig(agentDir).config.providers;
+  const apiKey = Object.hasOwn(providers, providerId) ? (providers[providerId] as { apiKey?: unknown } | undefined)?.apiKey : undefined;
+  return typeof apiKey === "string" ? { template: apiKey } : undefined;
+}
+
+/** A variable's value as Pi's resolver reads it for a template: the credential's own `env` first, then the process's; empty is unset. */
+function templateEnvValue(name: string, credentialEnv: Record<string, unknown> | undefined): string | undefined {
+  const own = credentialEnv && Object.hasOwn(credentialEnv, name) ? credentialEnv[name] : undefined;
+  if (typeof own === "string" && own !== "") return own;
+  const host: unknown = process.env[name];
+  return typeof host === "string" && host !== "" ? host : undefined;
+}
+
+/** Whether the credential's own `env` gives the variable a value: Pi reads that before the process's. */
+function credentialEnvGives(name: string, credentialEnv: Record<string, unknown> | undefined): boolean {
+  const own = credentialEnv && Object.hasOwn(credentialEnv, name) ? credentialEnv[name] : undefined;
+  return typeof own === "string" && own !== "";
+}
+
+/**
+ * Pi's error for a key it couldn't get, without the text of a key command that failed: Pi's words end with
+ * the command, which can carry a path or a secret. The rest of the error is kept as Pi wrote it.
+ */
+export function withoutKeyCommandText(error: string): string {
+  return error.replace(/( from shell command):[\s\S]*$/, "$1");
+}
+
+function namesText(names: string[]): string {
+  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * Why a provider's model can't be called for want of a usable key, said for the owner, or undefined when
+ * nothing here says so. `configured` is Pi's own answer (hasConfiguredAuth); check the provider's key
+ * source refusal first, since a refused variable is not a missing one.
+ *
+ * A value Pi's environment lookup would take as unset (empty, or only whitespace) is unusable. When Pi says
+ * the provider is configured, the one case it still can't use is a stored auth.json key whose variables all
+ * resolve but one holds only whitespace: Pi would send that as the key. When Pi says it is not configured,
+ * the answer names the variables the key reads that have no usable value, or, when the key reads none, says
+ * the provider has no credentials. Each variable a template reads is required.
+ */
+export function providerMissingKeyMessage(agentDir: string, providerId: string, modelId: string, configured: boolean): string | undefined {
+  const key = providerKeyTemplate(agentDir, providerId);
+  const names = key ? configValueEnvNames(key.template) : [];
+  const values = names.map((name) => templateEnvValue(name, key?.credentialEnv));
+  const unusable = names.filter((_name, index) => (values[index] ?? "").trim() === "");
+  // A template with an unset variable resolves to no key, and Pi falls back to its own sources: Pi's answer stands.
+  if (configured && (unusable.length === 0 || values.includes(undefined))) return undefined;
+  const model = `${providerId}/${modelId}`;
+  if (unusable.length > 0) {
+    // Where each blank value came from: the stored key's own env, or the gateway's environment. Never the value.
+    const stored = unusable.filter((name) => credentialEnvGives(name, key?.credentialEnv));
+    const host = unusable.filter((name) => !stored.includes(name));
+    const reasons: string[] = [];
+    const fixes: string[] = [];
+    if (host.length > 0) {
+      reasons.push(`${namesText(host)} ${host.length > 1 ? "are" : "is"} unset or empty in the gateway's environment`);
+      fixes.push(`Set ${host.length > 1 ? "them" : "it"} and restart the gateway`);
+    }
+    if (stored.length > 0) {
+      reasons.push(`its stored key in auth.json gives ${namesText(stored)} an empty value`);
+      fixes.push(`${fixes.length > 0 ? "fix" : "Fix"} or remove that stored key, or re-enter the key in setup or the Console`);
+    }
+    return `provider "${providerId}" has no API key because ${reasons.join(", and ")}. ${fixes.join("; ")} (${model} is not available in isolated runtime auth).`;
+  }
+  return `provider "${providerId}" has no credentials the gateway can use (${model} is not available in isolated runtime auth). Add its key or sign in again in setup or the Console; a key read from an environment variable needs that variable set in the gateway's environment and a restart.`;
+}
+
 
 function crossOwnerCopies(agentDir: string, providerId?: string) {
   const { config, configPath } = currentConfig();
