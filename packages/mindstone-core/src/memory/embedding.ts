@@ -75,16 +75,6 @@ function isOpenAiOwnEmbeddingsUrl(requested: string): boolean {
   }
 }
 
-/**
- * For an address memory's OpenAI embedder doesn't count as OpenAI's own: when it is shown as OpenAI's own (a query or
- * fragment isn't shown), a note that those parts make it another address. Empty otherwise.
- */
-export function openAiAddressNote(shown: string): string {
-  return shown === "https://api.openai.com/v1" || shown === OPENAI_OWN_EMBEDDINGS_URL
-    ? " (a query or fragment in the address, which isn't shown, makes it an address other than OpenAI's own)"
-    : "";
-}
-
 /** Where to set EMBEDDER_API_KEY and EMBEDDER_BASE_URL for the gateway, on the Docker stack and on a native install. */
 const NO_KEY_FIX = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
 
@@ -656,9 +646,7 @@ export async function probeMemoryEmbeddingProvider(
     const described = cut(message);
     // A keyless request answered 401 or 403 (#753): which variables the key is read from, after the cut, so it is
     // never shortened. A cut text already ends in its ellipsis.
-    // An address shown as OpenAI's own that isn't says why it is another address.
-    const shownNote = resolved.id === "openai" ? openAiAddressNote(displayEmbeddingUrl(requested)) : "";
-    const noKeySent = keyless && (status === 401 || status === 403) ? `${described.endsWith("…") ? " " : ". "}No key was sent${shownNote}: ${noKeyElsewhere}` : "";
+    const noKeySent = keyless && (status === 401 || status === 403) ? `${described.endsWith("…") ? " " : ". "}No key was sent: ${noKeyElsewhere}` : "";
     return {
       providerId: resolved.id,
       model: resolved.model,
