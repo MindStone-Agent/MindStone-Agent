@@ -12439,7 +12439,7 @@ function reportConnectorQueueError(
   options: { repeating?: boolean; info?: boolean } = {},
 ): void {
   // Only a report that repeats on a timer (the drain timer) is de-duplicated;
-  // each reply's own failures are always logged (#77 round 3).
+  // each reply's own failures are always logged (#77).
   if (options.repeating) {
     const last = lastQueueReport.get(connectorId);
     const now = Date.now();
@@ -12507,7 +12507,7 @@ export function enqueueConnectorReply(
     }
   };
   if (attempt(1)) return queue;
-  // Held in memory until queued; a gateway stop logs it as lost (#77 round 3).
+  // Held in memory until queued; a gateway stop logs it as lost (#77).
   const pending = { connectorId, chatId: outbound.chatId, running, timer: undefined as ReturnType<typeof setTimeout> | undefined, stopped: false };
   pendingReplyRetries.add(pending);
   void (async () => {
