@@ -54,6 +54,16 @@
 #                   turn is answered with a note naming its size and what to do, and the gateway logs it.
 #   e-secret        Summaries failing with a provider error that echoes the request and carries a marker: the marker is
 #                   never in the gateway log or the session, and the log names only the status, the code and the length.
+#   reason-short-sliding  A 262,144-token model whose second turn's calls stop at "length" having spent their whole
+#   reason-short-auto     budget on reasoning (shown as reasoning text), in a short chat with room to spare (#750): that
+#                   turn is answered "the model returned no text (stop reason: length)", with no window-full note, no
+#                   compaction and no too-long note, and the turns around it answer their own.
+#   reason-long-sliding  The same in a longer chat (a first turn of ten reads, over half the room) with the reasoning
+#   reason-long-auto     hidden (only its count, as OpenAI's API gives it): nothing is set aside, so the next turn is
+#                   still sent the first.
+#   full-reasoning-full-sliding  A control beside the full-<form> table: a reasoning model that spends whatever budget
+#   full-reasoning-full-auto     the full window left it (more than 1 token, all reasoning) is still window-full, with the
+#                   one-token rows' outcome.
 #   unit            The compaction handler called directly: a split turn with nothing earlier to summarize, a summary
 #                   whose usage is mostly reasoning, the ratio held at both ends of its range, a turn stopped between a
 #                   call and its result, an answered turn too big for the room (nothing kept, never its answer without
@@ -62,7 +72,7 @@
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+289 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+301 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -251,6 +261,8 @@ printf '0 none\npaste 90000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-too-large-
 # cert: four reads, then three turns; the 1-token answer at a full window is "Certainly".
 { echo "4 $(files_of small 1 4)"; echo "0 none"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-cert.txt"
 printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-cut.txt"
+# reason-long: a turn of ten reads (about 160,000 of the provider's tokens), then two turns.
+{ echo "10 $(files_of mix 1 10)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-reason-long.txt"
 
 STUB_SUMMARY=short fill_conversation a 170 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-a.txt" >"${TEMP_RUNTIME}/a.log" 2>&1 &
 STUB_SUMMARY=short fill_conversation b 172 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-b.txt" >"${TEMP_RUNTIME}/b.log" 2>&1 &
@@ -309,9 +321,17 @@ FILL_SNAPSHOTS=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-
 FILL_SNAPSHOTS=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-midrun-sliding 284 sliding_window 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-midrun.txt" >"${TEMP_RUNTIME}/too-large-midrun-sliding.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_IGNORE_MAX=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-answered-auto 286 auto_compact 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-answered.txt" >"${TEMP_RUNTIME}/too-large-answered-auto.log" 2>&1 &
 FILL_SNAPSHOTS=1 STUB_IGNORE_MAX=1 STUB_REAL_WINDOW=65536 STUB_SUMMARY=fail fill_conversation too-large-answered-sliding 288 sliding_window 32768 '{}' "${TEMP_RUNTIME}/plan-too-large-answered.txt" >"${TEMP_RUNTIME}/too-large-answered-sliding.log" 2>&1 &
+# reason-*: a reasoning model whose second turn spends its whole budget on reasoning, with room in the window (#750);
+# full-reasoning-full-*: the same model at a full window (beside the full-<form> loop, whose offsets end at 245).
+STUB_REASON_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation reason-short-sliding 290 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/reason-short-sliding.log" 2>&1 &
+STUB_REASON_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation reason-short-auto 292 auto_compact 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/reason-short-auto.log" 2>&1 &
+STUB_REASON_MARKER=TURN-02 STUB_REASON_HIDDEN=1 STUB_SUMMARY=short fill_conversation reason-long-sliding 294 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-reason-long.txt" >"${TEMP_RUNTIME}/reason-long-sliding.log" 2>&1 &
+STUB_REASON_MARKER=TURN-02 STUB_REASON_HIDDEN=1 STUB_SUMMARY=short fill_conversation reason-long-auto 296 auto_compact 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-reason-long.txt" >"${TEMP_RUNTIME}/reason-long-auto.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_FULL_ABOVE=40000 STUB_FULL_FORM=reasoning-full STUB_SUMMARY=fail fill_conversation full-reasoning-full-sliding 298 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-full.txt" >"${TEMP_RUNTIME}/full-reasoning-full-sliding.log" 2>&1 &
+FILL_SNAPSHOTS=1 STUB_FULL_ABOVE=40000 STUB_FULL_FORM=reasoning-full STUB_SUMMARY=fail fill_conversation full-reasoning-full-auto 300 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-full.txt" >"${TEMP_RUNTIME}/full-reasoning-full-auto.log" 2>&1 &
 STUB_NO_USAGE=1 STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut-nousage 220 sliding_window 262144 '{"reserveTokens":40000}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/cut-nousage.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto too-large-restart-sliding too-large-restart-auto too-large-midrun-auto too-large-midrun-sliding too-large-answered-auto too-large-answered-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto too-large-restart-sliding too-large-restart-auto too-large-midrun-auto too-large-midrun-sliding too-large-answered-auto too-large-answered-sliding reason-short-sliding reason-short-auto reason-long-sliding reason-long-auto full-reasoning-full-sliding full-reasoning-full-auto; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
 
 # unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
 node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
@@ -681,8 +701,9 @@ const tooLargeCase = async (how) => {
 {
   const overflow = await import(`${root}/vendor/pi/packages/ai/dist/utils/overflow.js`);
   const W = 16384;
-  const u = (input, output, reasoning = 0) => ({ input, output, cacheRead: 0, reasoning });
+  const u = (input, output, reasoning = 0, cacheRead = 0, cacheWrite = 0) => ({ input, output, cacheRead, cacheWrite, reasoning });
   const text = (t) => [{ type: "text", text: t }];
+  const thought = [{ type: "thinking", thinking: "Thinking about the request ..." }];
   const rows = [
     ["a length stop with nothing written at a full window (usage)", { stopReason: "length", usage: u(16300, 0), content: [] }, "overflow"],
     ["a length stop with 1 token written ('Certainly', usage)", { stopReason: "length", usage: u(14000, 1), content: text("Certainly") }, "length_usage"],
@@ -699,9 +720,24 @@ const tooLargeCase = async (how) => {
     ["a finished answer is not full", { stopReason: "stop", usage: u(14000, 5), content: text("ACK TURN-01") }, undefined],
     ["a stop over the window that wrote a real answer is not full (the classifier isn't asked)", { stopReason: "stop", usage: u(16385, 40), content: text("a real answer") }, undefined],
     ["an overflow refusal after partial text is not full (the classifier isn't asked)", { stopReason: "error", errorMessage: "prompt too long; exceeded max context length by 5 tokens", usage: u(0, 0), content: text("partial") }, undefined],
+    // A reasoning model's length stop is full only when the request and the output reached the window less Pi's 4,096
+    // (12,288 here, #750). A stop that wrote 1 token or fewer in all stays full whatever the count.
+    ["reasoning that spent its budget with room to spare is not full", { stopReason: "length", usage: u(3000, 8000, 8000), content: thought }, undefined],
+    ["hidden reasoning that spent its budget with room to spare is not full (the classifier is asked)", { stopReason: "length", usage: u(3000, 8000, 8000), content: [] }, undefined],
+    ["reasoning with 1 token of text and room to spare is not full", { stopReason: "length", usage: u(3000, 8000, 7999), content: text("I") }, undefined],
+    ["reasoning that reached the window less Pi's 4,096 is full", { stopReason: "length", usage: u(12000, 288, 288), content: thought }, "length_usage"],
+    ["reasoning 1 token under that line is not full", { stopReason: "length", usage: u(12000, 287, 287), content: thought }, undefined],
+    ["cached tokens count toward the window", { stopReason: "length", usage: u(2000, 300, 300, 10000, 0), content: thought }, "length_usage"],
+    ["cache writes count toward the window", { stopReason: "length", usage: u(2000, 300, 300, 0, 10000), content: thought }, "length_usage"],
+    ["the output counts toward the window", { stopReason: "length", usage: u(10000, 2400, 2400), content: thought }, "length_usage"],
+    ["a one-token stop with room to spare is still full", { stopReason: "length", usage: u(3000, 1), content: text("I") }, "length_usage"],
+    ["a reasoning stop on a model with no known window is not full", { stopReason: "length", usage: u(3000, 8000, 8000), content: thought }, undefined, 0],
+    ["a one-token stop on a model with no known window is still full", { stopReason: "length", usage: u(3000, 1), content: text("I") }, "length_usage", 0],
+    ["reasoning reported above the output, with room to spare, is not full", { stopReason: "length", usage: u(3000, 100, 500), content: thought }, undefined],
+    ["reasoning that spent a 262,144 model's budget in a short chat is not full", { stopReason: "length", usage: u(11168, 32768, 32768), content: thought }, undefined, 262144],
   ];
-  for (const [name, message, expected] of rows) {
-    const got = exec.piWindowFullTurn(message, W, overflow.isContextOverflow);
+  for (const [name, message, expected, window = W] of rows) {
+    const got = exec.piWindowFullTurn(message, window, overflow.isContextOverflow);
     check(`window-full rule: ${name}`, got === expected, `${got} (expected ${expected})`);
   }
   // Without Pi's classifier (it failed to load): the length rules still hold, and a refusal is not guessed at.
@@ -1169,7 +1205,7 @@ const appendOnly = (name) => {
 // turns were set aside (the fallback's too, not only the compaction after the note), its previous message
 // because it needed more room. The size is a floor (at least about) when the failing
 // call carried no count: the refusals, and the provider with no usage.
-const FORMS = [["empty", false], ["one-token", false], ["one-nousage", true], ["llama400", true], ["ollama400", true], ["silent", false]];
+const FORMS = [["empty", false], ["one-token", false], ["one-nousage", true], ["llama400", true], ["ollama400", true], ["silent", false], ["reasoning-full", false]];
 const TABLE = [...FORMS.flatMap(([form, floor]) => [[`full-${form}-sliding`, floor], [`full-${form}-auto`, floor]]), ["full-nousage-all-sliding", true], ["full-nousage-all-auto", true]];
 for (const [name, floor] of TABLE) {
   exactly(name, [ack(1), TEXT.ownTurn, `${TEXT.twoOwnTurn} ${ack(3)}`, ack(4)]);
@@ -1280,6 +1316,37 @@ for (const name of ["cut-nousage", "cut-usage"]) {
   exactly(name, [ack(1), CUT, ack(3)]);
   check(`${name}: no window-full note is logged`, noteSizes(read(name)).length === 0, "a note was logged");
 }
+// A reasoning model that spent its whole budget on reasoning with room in the window (#750): the turn is answered as a
+// turn with no text, nothing is compacted or set aside, and no note is given. Turn 2's reply is the gateway's error
+// body, compared by its parsed message (equality, never a pattern).
+const NO_TEXT_LENGTH = "the model returned no text (stop reason: length)";
+const errorMessage = (text) => { try { return JSON.parse(text)?.error?.message; } catch { return undefined; } };
+for (const name of ["reason-short-sliding", "reason-short-auto", "reason-long-sliding", "reason-long-auto"]) {
+  const r = read(name);
+  const long = name.startsWith("reason-long");
+  const got = r.replies.map((x) => x.text);
+  const wrong = [];
+  if (got.length !== 3) wrong.push(`${got.length} replies, not 3`);
+  if (got[0] !== ack(1)) wrong.push(`turn 1: said ${JSON.stringify(got[0] ?? "(nothing)")}, not ${JSON.stringify(ack(1))}`);
+  if (errorMessage(got[1] ?? "") !== NO_TEXT_LENGTH) wrong.push(`turn 2: said ${JSON.stringify(got[1] ?? "(nothing)")}, not an error whose message is ${JSON.stringify(NO_TEXT_LENGTH)}`);
+  if (got[2] !== ack(3)) wrong.push(`turn 3: said ${JSON.stringify(got[2] ?? "(nothing)")}, not ${JSON.stringify(ack(3))}`);
+  check(`${name}: every turn says exactly what it should`, wrong.length === 0, wrong.slice(0, 2).join(" / "));
+  const lines = r.log.filter((l) => l.includes("[compaction] window_full") || l.includes("the turn's request alone is about"));
+  check(`${name}: no window-full note, no compaction and no too-long note for the reasoning stop`, noteSizes(r).length === 0 && overheadSizes(r).length === 0 && r.compactions.length === 0 && lines.length === 0, `${noteSizes(r).length} notes, ${overheadSizes(r).length} overhead notes, ${r.compactions.length} compactions, ${lines.length} log lines`);
+  // Test the test: the fixture is what it claims (a length stop whose whole 32,768-token budget was reasoning, with the
+  // request and the output under the window less Pi's 4,096; the long rows over half the room).
+  const stops = r.requests.filter((q) => q.turn === 2 && q.kind === "turn");
+  check(`${name}: the reasoning stop had room to spare`, stops.length > 0 && stops.every((q) => q.finish === "length" && q.completion === 32768 && q.reasoning === 32768 && q.promptTokens + q.completion < 262144 - 4096 && (!long || q.promptTokens > 150000)), JSON.stringify(stops.map((q) => ({ finish: q.finish, promptTokens: q.promptTokens, completion: q.completion, reasoning: q.reasoning }))));
+  if (long) {
+    const last = r.requests.filter((q) => q.turn === 3 && q.kind === "turn").at(-1);
+    check(`${name}: the next turn is still sent the earlier turns`, Boolean(last) && Array.isArray(last.markers) && last.markers.includes("TURN-01") && last.promptTokens > 150000, last ? JSON.stringify({ markers: last.markers, promptTokens: last.promptTokens }) : "no call for turn 3");
+  }
+}
+// The control: a reasoning stop at a full window is still window-full, and it reached the new line, not the 1-token one.
+for (const name of ["full-reasoning-full-sliding", "full-reasoning-full-auto"]) {
+  const last = read(name).requests.filter((q) => q.turn === 2 && q.kind === "turn").at(-1);
+  check(`${name}: the full turn's last call wrote more than 1 token, all reasoning`, Boolean(last) && last.completion > 1 && last.reasoning === last.completion, last ? JSON.stringify({ promptTokens: last.promptTokens, completion: last.completion, reasoning: last.reasoning }) : "no call for turn 2");
+}
 // A model smaller than the agent's instructions and tools (with Pi's 4,096): each turn says so once,
 // and nothing is compacted or retried for it.
 for (const [name, window] of [["w8-sliding", 8192], ["w8-auto", 8192], ["w4-sliding", 4096], ["w4-auto", 4096]]) {
@@ -1323,7 +1390,7 @@ exactly("e-secret", [ack(1), `${TEXT.partOfOne} ${ack(2)}`, `${TEXT.twoOnePart} 
   });
   check("self-check: no pattern over a note or a sentence in this smoke", offenders.length === 0, offenders.slice(0, 5).join(", "));
 }
-for (const name of ["a", "b", "c-obey-40000", "c-obey-16384", "c-ignore-short", "c-ignore-over", "c-lopsided", "d-request", "d-request-summarized", "d-band-sliding", "d-band-auto", "loop-sliding", "loop-auto", "f-mute", "e-secret", ...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "too-large-restart-sliding", "too-large-restart-auto", "too-large-midrun-auto", "too-large-midrun-sliding", "too-large-answered-auto", "too-large-answered-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto", "w8-sliding", "w8-auto", "w4-sliding", "w4-auto", "cut-usage", "cut-nousage", "route-secret"]) announcedRight(name);
+for (const name of ["a", "b", "c-obey-40000", "c-obey-16384", "c-ignore-short", "c-ignore-over", "c-lopsided", "d-request", "d-request-summarized", "d-band-sliding", "d-band-auto", "loop-sliding", "loop-auto", "f-mute", "e-secret", ...TABLE.map(([n]) => n), "o36-sliding", "o36-auto", "o44-sliding", "o44-auto", ...IN_VIEW.map(([n]) => n), "set-aside-sliding", "too-large-sliding", "too-large-auto", "too-large-restart-sliding", "too-large-restart-auto", "too-large-midrun-auto", "too-large-midrun-sliding", "too-large-answered-auto", "too-large-answered-sliding", "w16-paste-sliding", "w16-paste-auto", "w16-reserve-sliding", "w16-reserve-auto", "w8-sliding", "w8-auto", "w4-sliding", "w4-auto", "cut-usage", "cut-nousage", "route-secret", "reason-short-sliding", "reason-short-auto", "reason-long-sliding", "reason-long-auto"]) announcedRight(name);
 for (const line of fs.readFileSync(`${root}/unit.txt`, "utf8").split("\n").filter(Boolean)) {
   if (line.startsWith("ok unit: ")) console.log(line);
   else if (line.startsWith("FAIL unit: ")) { failed += 1; console.log(line); }
