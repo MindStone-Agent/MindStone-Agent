@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **The README's memory setup for OpenAI and OpenAI-compatible endpoints now tells Docker users to use `EMBEDDER_API_KEY` (and `EMBEDDER_BASE_URL`) in `gateway.env`** (#753). It said `OPENAI_API_KEY`, which the gateway removes from its environment at start, with the other hosted provider keys, unless `MSA_ALLOW_HOST_PROVIDER_ENV=1`, so memory's embedder never got the key. The README now says so, and says what works on a native install. Docs only.
+- **The README now names the two variables an Ollama Cloud key can be read from.** It said any name ending in `_API_KEY` works; the gateway accepts only `OLLAMA_API_KEY` or `MINDSTONE_OLLAMA_CLOUD_API_KEY` for Ollama Cloud and refuses any other, as the API reference says. Docs only.
+
 ## [0.3.17-beta] - 2026-12-24
 
 Tested with **MindStone Console 0.2.13-beta**.
