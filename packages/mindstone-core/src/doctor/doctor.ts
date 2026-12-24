@@ -14,7 +14,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
@@ -730,6 +730,17 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {
       check(checks, "warn", "memory.embedding.ollamaApiKey", "Memory's Ollama embedder doesn't use OLLAMA_API_KEY",
         `OLLAMA_API_KEY is set, and memory embeds with Ollama at ${displayEmbeddingUrl(address)}, an address set on the gateway's host. Memory's embedder reads its key only from EMBEDDER_API_KEY: set that if this Ollama needs a key. OLLAMA_API_KEY is one of Ollama Cloud's key variables; for Ollama Cloud, MINDSTONE_OLLAMA_CLOUD_API_KEY is the one to use.`);
+    }
+  }
+  // Memory's openai: embedder reads OPENAI_API_KEY only for OpenAI's own address, and its address only from
+  // EMBEDDER_BASE_URL. Names variables only; an address is shown masked.
+  {
+    const openai = openAiEmbeddingAddressElsewhere(config, env);
+    if (openai?.refused) {
+      check(checks, "warn", "memory.embedding.openaiApiKey", "Memory's OpenAI embedder doesn't read OPENAI_BASE_URL", OPENAI_BASE_URL_NOT_READ);
+    } else if (openai && env.OPENAI_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {
+      check(checks, "warn", "memory.embedding.openaiApiKey", "Memory's OpenAI embedder doesn't send OPENAI_API_KEY to this address",
+        `memory's OpenAI embedder embeds at ${displayEmbeddingUrl(openai.baseUrl)} and OPENAI_API_KEY is set. At an address other than OpenAI's own, the embedder reads its key only from EMBEDDER_API_KEY, which has no value: set EMBEDDER_API_KEY if this endpoint needs a key. OPENAI_API_KEY is sent only to OpenAI's own address.`);
     }
   }
 

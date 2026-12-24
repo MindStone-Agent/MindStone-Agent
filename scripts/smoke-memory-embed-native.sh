@@ -16,7 +16,9 @@
 # with OLLAMA_BASE_URL set and OLLAMA_API_KEY exported in env.local: its embeds carry no Authorization, and with
 # EMBEDDER_API_KEY exported too, they carry one (the stub logs only whether the header came). Then memory's openai:
 # embedder with no key (#753), at the stub with STUB_REQUIRE_AUTH=1: the memory Test and both doctors name the
-# variables the key is read from, and with no address (OpenAI's own) nothing is sent.
+# variables the key is read from, and with no address (OpenAI's own) nothing is sent. OPENAI_API_KEY reaches no embed
+# request at the stub's address, and OPENAI_BASE_URL in env.local gets nothing: the Test, the doctor and a chat turn's
+# index update send no request anywhere.
 # Binds gateway port base+125 and the stub on base+126 (offsets no other branch's smoke uses); serialize per smoke protocol. No model, synthetic tokens.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -296,9 +298,11 @@ pass "a native gateway with OLLAMA_BASE_URL set and OLLAMA_API_KEY exported in e
 # --- 9. Memory's openai: embedder with no key (#753), through a native gateway started with scripts/env.sh, at the
 # stub with STUB_REQUIRE_AUTH=1 (an embed request with no Authorization is answered 401). With OPENAI_API_KEY in the
 # start environment (env.sh removes it) or no key at all, the memory Test, the Console's doctor and the CLI's doctor
-# say which variables the key is read from; with EMBEDDER_API_KEY, with MSA_ALLOW_HOST_PROVIDER_ENV=1, or with an
-# exported env.local line, the same stub gets the key and the Test passes. With no key and no embedder address
-# (OpenAI's own), nothing is sent. Fake keys only; they appear in no answer, audit entry, log or doctor output.
+# say which variables the key is read from; with EMBEDDER_API_KEY the same stub gets the key and the Test passes. With
+# OPENAI_API_KEY kept (MSA_ALLOW_HOST_PROVIDER_ENV=1, or an exported env.local line), the stub's address, which isn't
+# OpenAI's own, still gets no key. With no key and no embedder address (OpenAI's own), nothing is sent. With
+# OPENAI_BASE_URL at the stub and no EMBEDDER_BASE_URL, nothing is sent at all. Fake keys only; they appear in no
+# answer, audit entry, log or doctor output.
 OPENAI_SPEC="openai:text-embedding-3-small"
 STUB_URL="http://127.0.0.1:${STUB_PORT}/v1"
 FAKE_OPENAI_KEY="sk-753-native-fake-openai-key-0123456789"
@@ -306,8 +310,10 @@ FAKE_EMBEDDER_KEY="sk-753-native-fake-embedder-key-0123456789"
 NO_KEY_FIX="on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway."
 BODY_OPENAI="memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${NO_KEY_FIX}"
 BODY_COMPAT="memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}"
+BODY_OPENAI_ELSEWHERE="memory's OpenAI embedder reads its key only from EMBEDDER_API_KEY at an address other than OpenAI's own, and reads OPENAI_API_KEY only for OpenAI's own address. EMBEDDER_API_KEY has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}"
+BODY_OPENAI_BASE_URL="memory's OpenAI embedder doesn't read OPENAI_BASE_URL, which is set to an address other than OpenAI's own, so nothing is sent. To embed at that address, set it in EMBEDDER_BASE_URL (and its key, if it needs one, in EMBEDDER_API_KEY): ${NO_KEY_FIX} To embed at OpenAI's own address, remove OPENAI_BASE_URL."
 F1="nothing was sent to https://api.openai.com/v1/embeddings (OpenAI's own address) because there is no key: ${BODY_OPENAI}"
-F3="${STUB_URL}/embeddings answered HTTP 401 (missing API key). No key was sent: ${BODY_OPENAI}"
+F3="${STUB_URL}/embeddings answered HTTP 401 (missing API key). No key was sent: ${BODY_OPENAI_ELSEWHERE}"
 F4="${STUB_URL}/embeddings answered HTTP 401 (missing API key). No key was sent: ${BODY_COMPAT}"
 SEEN="${TEMP_RUNTIME}/section9-seen.txt"
 : > "${SEEN}"
@@ -350,10 +356,22 @@ const [severity, detail, stub] = process.argv.slice(2);
 const good = live && live.severity === severity && (severity === "warn" ? live.detail === detail : live.detail.endsWith(`@ ${stub}`));
 if (!good) { console.error("memory.embedding.live: " + JSON.stringify(live)); process.exit(1); }' "${BODY}" "$1" "$2" "${STUB_URL}" || fail "N$3: the Console's doctor should show memory.embedding.live as $1"
 }
+# The Console's doctor: memory.embedding.openaiApiKey is a warning titled $1 (with the detail $2 exactly, when given),
+# or absent when $1 is "absent".
+openai_key_check() {
+  expect "$(get /admin/doctor)" 200 "doctor ($3)"
+  cat "${BODY}" >> "${SEEN}"
+  node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).report;
+const found = r.checks.find((c) => c.id === "memory.embedding.openaiApiKey");
+const [title, detail] = process.argv.slice(2);
+const good = title === "absent" ? !found : found && found.severity === "warn" && found.title === title && (!detail || found.detail === detail);
+if (!good) { console.error("memory.embedding.openaiApiKey: " + JSON.stringify(found)); process.exit(1); }' "${BODY}" "$1" "$2" || fail "N$3: the Console's doctor should show memory.embedding.openaiApiKey as $1"
+}
 answer_is() { [[ "$(field ok)" == false && "$(field missingModel)" == false && "$(field error)" == "$1" ]]; }
 
-# N1 (Run A): OPENAI_API_KEY in the start environment, which env.sh removes. Memory is saved as openai: here, so the
-# doctors probe it.
+# N1 (Run A): OPENAI_API_KEY in the start environment, which env.sh removes (it isn't read at the stub's address
+# either way). Memory is saved as openai: here, so the doctors probe it.
 openai_start "N1" "" OPENAI_API_KEY="${FAKE_OPENAI_KEY}" EMBEDDER_BASE_URL="${STUB_URL}"
 openai_test "${OPENAI_SPEC}"
 answer_is "${F3}" || fail "N1 the memory Test with OPENAI_API_KEY removed by env.sh should name the variables: $(cat "${BODY}")"
@@ -403,22 +421,26 @@ console_doctor warn "${F3}" 3
 pass "N3 no key: the Test and the doctor give N1's text exactly; one keyless request"
 openai_stop
 
-# N4: OPENAI_API_KEY with MSA_ALLOW_HOST_PROVIDER_ENV=1: env.sh keeps it, and it is sent.
+# N4: OPENAI_API_KEY with MSA_ALLOW_HOST_PROVIDER_ENV=1: env.sh keeps it, and it isn't sent to the stub's address.
+# The doctor's memory.embedding.openaiApiKey warning is the proof the gateway has it.
 openai_start "N4" "" OPENAI_API_KEY="${FAKE_OPENAI_KEY}" MSA_ALLOW_HOST_PROVIDER_ENV=1 EMBEDDER_BASE_URL="${STUB_URL}"
 openai_test "${OPENAI_SPEC}"
-[[ "$(field ok)" == true ]] || fail "N4 the memory Test with MSA_ALLOW_HOST_PROVIDER_ENV=1 should pass: $(cat "${BODY}")"
-[[ "$(embeds_of text-embedding-3-small)" == "request POST /v1/embeddings text-embedding-3-small auth=present" && "$(all_embeds)" == 1 ]] || fail "N4 the stub should get one request with the key"
-console_doctor pass "" 4
-pass "N4 OPENAI_API_KEY with MSA_ALLOW_HOST_PROVIDER_ENV=1: the Test passes with the key sent"
+answer_is "${F3}" || fail "N4 the memory Test with OPENAI_API_KEY kept should send no key to the stub's address: $(cat "${BODY}")"
+[[ "$(embeds_of text-embedding-3-small)" == "request POST /v1/embeddings text-embedding-3-small auth=none" && "$(all_embeds)" == 1 ]] || fail "N4 the stub should get one keyless request"
+console_doctor warn "${F3}" 4
+openai_key_check "Memory's OpenAI embedder doesn't send OPENAI_API_KEY to this address" "memory's OpenAI embedder embeds at ${STUB_URL} and OPENAI_API_KEY is set. At an address other than OpenAI's own, the embedder reads its key only from EMBEDDER_API_KEY, which has no value: set EMBEDDER_API_KEY if this endpoint needs a key. OPENAI_API_KEY is sent only to OpenAI's own address." 4
+pass "N4 OPENAI_API_KEY with MSA_ALLOW_HOST_PROVIDER_ENV=1: the stub's address gets no key, and the Test and the doctor say so"
 openai_stop
 
-# N4b: OPENAI_API_KEY as an export line in env.local, no MSA_ALLOW_HOST_PROVIDER_ENV: it reaches the gateway.
+# N4b: OPENAI_API_KEY as an export line in env.local, no MSA_ALLOW_HOST_PROVIDER_ENV: it reaches the gateway (the
+# doctor's warning says so), and the stub's address gets no key.
 openai_start "N4b" "export OPENAI_API_KEY=\"${FAKE_OPENAI_KEY}\"" EMBEDDER_BASE_URL="${STUB_URL}"
 openai_test "${OPENAI_SPEC}"
-[[ "$(field ok)" == true ]] || fail "N4b the memory Test with an exported env.local line should pass: $(cat "${BODY}")"
-[[ "$(embeds_of text-embedding-3-small)" == "request POST /v1/embeddings text-embedding-3-small auth=present" && "$(all_embeds)" == 1 ]] || fail "N4b the stub should get one request with the key"
-console_doctor pass "" 4b
-pass "N4b OPENAI_API_KEY exported in env.local: the Test passes with the key sent"
+answer_is "${F3}" || fail "N4b the memory Test with OPENAI_API_KEY exported in env.local should send no key to the stub's address: $(cat "${BODY}")"
+[[ "$(embeds_of text-embedding-3-small)" == "request POST /v1/embeddings text-embedding-3-small auth=none" && "$(all_embeds)" == 1 ]] || fail "N4b the stub should get one keyless request"
+console_doctor warn "${F3}" 4b
+openai_key_check "Memory's OpenAI embedder doesn't send OPENAI_API_KEY to this address" "" 4b
+pass "N4b OPENAI_API_KEY exported in env.local: the stub's address gets no key, and the Test and the doctor say so"
 openai_stop
 
 # N7: no key and no embedder address (OpenAI's own): nothing is sent, to the stub or to OpenAI.
@@ -429,6 +451,24 @@ console_doctor warn "${F1}" 7
 [[ "$(all_embeds)" == 0 ]] || fail "N7 the stub got an embed request"
 if grep -q 'api\.openai\.com' "${GUARD_LOG}"; then fail "N7 a request went to OpenAI's address: $(grep 'api\.openai\.com' "${GUARD_LOG}" | head -2)"; fi
 pass "N7 no key at OpenAI's own address: nothing is sent, and the Test and the doctor name the variables"
+openai_stop
+
+# N8: OPENAI_BASE_URL exported in env.local at the stub, no EMBEDDER_BASE_URL and no key (with a key, a Test that
+# went to OpenAI's address would leave the machine). Nothing is sent anywhere: the memory Test, the doctor and a chat
+# turn's index update all stop and say why.
+openai_start "N8" "export OPENAI_BASE_URL=\"${STUB_URL}\""
+openai_test "${OPENAI_SPEC}"
+answer_is "${BODY_OPENAI_BASE_URL}" || fail "N8 the memory Test with OPENAI_BASE_URL set should send nothing and name the fix: $(cat "${BODY}")"
+console_doctor warn "${BODY_OPENAI_BASE_URL}" 8
+openai_key_check "Memory's OpenAI embedder doesn't read OPENAI_BASE_URL" "${BODY_OPENAI_BASE_URL}" 8
+code="$(curl -s -m 70 -o "${BODY}" -w '%{http_code}' -X POST -H "Authorization: Bearer ${TOKEN}" -H 'content-type: application/json' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-conversation-id: native-openai-base-url' \
+  -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Remember that the boat is called KESTREL."}]}' "${BASE}/v1/chat/completions")"
+[[ "${code}" == 200 ]] || fail "N8 the chat turn failed (${code}): $(cat "${BODY}")"
+for _ in $(seq 1 40); do grep -qF "[mindstone] recall index update failed: " "${GATEWAY_LOG}" && break; sleep 0.25; done
+grep -qxF "[mindstone] recall index update failed: ${BODY_OPENAI_BASE_URL}" "${GATEWAY_LOG}" || fail "N8 the chat turn's index update should stop with the same text: $(grep -i 'recall index' "${GATEWAY_LOG}" | tail -2)"
+[[ "$(all_embeds)" == 0 ]] || fail "N8 the stub got an embed request"
+if grep -q '/embeddings' "${GUARD_LOG}"; then fail "N8 an embed request was sent: $(grep '/embeddings' "${GUARD_LOG}" | head -2)"; fi
+pass "N8 OPENAI_BASE_URL in env.local: the memory Test, the doctor and a chat turn's index update send nothing anywhere, and name the fix"
 openai_stop
 
 cat "${DATA}/admin/audit.jsonl" >> "${SEEN}"
