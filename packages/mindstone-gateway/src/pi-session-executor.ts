@@ -1617,6 +1617,9 @@ export function keepStoppedPiSessionReply(sessionManager: unknown, text: string)
  */
 export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
 
+/** The gateway's own words before every failed model call's detail. */
+export const PI_SESSION_MODEL_CALL_FAILED_PREFIX = "the model call failed: ";
+
 /**
  * A turn whose model never answered: its last model call ended in an error and
  * nothing was written. `message` carries the provider's own words, as given:
@@ -1624,7 +1627,7 @@ export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
  */
 export class PiSessionModelCallFailedError extends Error {
   constructor(detail: string) {
-    super(`the model call failed: ${detail}`);
+    super(`${PI_SESSION_MODEL_CALL_FAILED_PREFIX}${detail}`);
     this.name = "PiSessionModelCallFailedError";
   }
 }

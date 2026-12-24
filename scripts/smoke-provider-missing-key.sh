@@ -228,12 +228,13 @@ if (TURN_EXPECT === "reach") {
     const line = log.split("\n").find((entry) => entry.includes("[route]") && entry.includes(TURN_MODEL) && vars.every((name) => names(entry, name)));
     if (!line) problems.push("no route log line names the model and the variable");
   }
-  // The route log line (#642): a refusal the gateway built from its own templates is logged whole; Pi's words (a
-  // header's unset variable, a key command that failed) only as the status, a known code and the length.
+  // The route log line (#642): a refusal the gateway built from its own templates is logged whole, after the
+  // gateway's own "the model call failed: " (the form smoke:provider-key-sources checks too); Pi's words (a header's
+  // unset variable, a key command that failed) only as the status, a known code and the length.
   const routeLines = log.split("\n").filter((entry) => entry.includes("[route]") && entry.includes(`${TURN_MODEL}): `));
   if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused" || TURN_EXPECT === "nocreds") {
     const refusal = message.replace(/^the model call failed: /, "");
-    if (!refusal || !routeLines.some((entry) => entry.endsWith(`): ${refusal}`))) problems.push(`the route log line doesn't carry the refusal whole: ${routeLines.join(" | ").slice(0, 400) || "(no route line)"}`);
+    if (!refusal || !routeLines.some((entry) => entry.endsWith(`): the model call failed: ${refusal}`))) problems.push(`the route log line doesn't carry the refusal whole: ${routeLines.join(" | ").slice(0, 400) || "(no route line)"}`);
   }
   if (TURN_EXPECT === "header" || TURN_EXPECT === "command") {
     if (!routeLines.length || !routeLines.every((entry) => /\): provider error(, status \d{3})?(, code [\w.-]+)?, \d+ characters$/.test(entry))) problems.push(`the route log line isn't Pi's error reduced to status, code and length: ${routeLines.join(" | ").slice(0, 400) || "(no route line)"}`);
