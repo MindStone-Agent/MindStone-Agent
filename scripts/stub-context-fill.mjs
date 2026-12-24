@@ -24,7 +24,12 @@
 //            With the gateway's condense ask in the request, STUB_CONDENSE=obey keeps 30% of the previous history and
 //            adds STUB_SUMMARY_ADD; STUB_CONDENSE=ignore writes as if it wasn't asked.
 //   A split turn's prefix summary (Pi's "# Conversation" prompt) is short, or STUB_PREFIX_CJK dense characters.
-// - Each request is appended to STUB_RECORD as one JSON line, with the TURN markers its messages carry (`markers`).
+// - A reply that spends tokens on reasoning (STUB_REASON_MARKER, or STUB_FULL_FORM=reasoning-full) streams its reasoning
+//   as `delta.reasoning_content` (`message.reasoning_content` unstreamed) and reports it as
+//   `usage.completion_tokens_details.reasoning_tokens`, as OpenAI-compatible servers do (#750). Every other reply's
+//   bytes are as before.
+// - Each request is appended to STUB_RECORD as one JSON line, with the TURN markers its messages carry (`markers`) and
+//   the reasoning tokens it reported (`reasoning`).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { deflateSync } from "node:zlib";
@@ -79,6 +84,13 @@ const MUTE_MARKER = process.env.STUB_MUTE_MARKER;
 // STUB_CUT_MARKER=TURN-NN: that turn's answer is long and cut off at the output cap (finish "length"), as a real answer
 // that hit its limit, not a full window.
 const CUT_MARKER = process.env.STUB_CUT_MARKER;
+// STUB_REASON_MARKER=TURN-NN: that turn's calls stop at "length" having spent their whole budget on reasoning, as a
+// reasoning model whose output cap ran out before it wrote any text (#750): completion = reasoning = the budget sent
+// (STUB_REASON_TOKENS, default 32,768, when none is), no text, and the reasoning text "Thinking about TURN-NN ...".
+// STUB_REASON_HIDDEN=1: no reasoning text is sent (only its count), as OpenAI's API gives it.
+const REASON_MARKER = process.env.STUB_REASON_MARKER;
+const REASON_TOKENS = Number(process.env.STUB_REASON_TOKENS ?? 32768);
+const REASON_HIDDEN = process.env.STUB_REASON_HIDDEN === "1";
 // STUB_NO_USAGE=1: no usage is streamed or returned, as some providers do.
 const NO_USAGE = process.env.STUB_NO_USAGE === "1";
 // STUB_FULL_ABOVE=<characters> with STUB_FULL_FORM=<form>: a turn's request (not a summary's) longer than that, as
@@ -86,6 +98,8 @@ const NO_USAGE = process.env.STUB_NO_USAGE === "1";
 //   empty         finish "length", nothing written, usage reported;
 //   one-token     finish "length", 1 token written ("Certainly"), usage reported;
 //   one-nousage   finish "length", 1 short token written ("Sure"), no usage;
+//   reasoning-full  finish "length", the whole budget (at least 2 tokens) spent on reasoning, reasoning text, no text,
+//                 usage reported (a reasoning model that spends whatever budget the full window left it, #750);
 //   llama400      HTTP 400 "request (N tokens) exceeds the available context size (W tokens), try increasing it";
 //   ollama400     HTTP 400 "prompt too long; exceeded max context length by N tokens";
 //   silent        finish "stop", nothing written, usage input over the window (a provider that takes the request).
@@ -183,6 +197,8 @@ createServer((req, res) => {
     let completion = 0;
     let condenseAsked = false;
     let previousHistoryTokens = 0;
+    let reasoning = 0;
+    let reasoningText = "";
     const chars = allText.length + toolsText.length;
     const markers = [...new Set(allText.match(/TURN-\d+/g) ?? [])];
     const refuse = (message) => {
@@ -211,12 +227,17 @@ createServer((req, res) => {
       finish = "length"; completion = 1; reply = "Certainly";
     } else if (full === "one-nousage") {
       finish = "length"; completion = 1; reply = "Sure"; omitUsage = true;
+    } else if (full === "reasoning-full") {
+      finish = "length"; completion = reasoning = Math.max(2, budget); reply = ""; reasoningText = `Thinking about ${marker} ...`;
     } else if (full === "silent") {
       finish = "stop"; completion = 0; reply = ""; usageInput = Math.max(promptTokens, WINDOW + 1);
     } else if (!isSummary && SILENT && promptTokens >= WINDOW) {
       finish = "stop"; completion = 0; reply = ""; usageInput = promptTokens;
     } else if ((LIMIT400 === 0 && promptTokens >= WINDOW * 0.99) || (!isSummary && MUTE_MARKER && marker === MUTE_MARKER)) {
       finish = "length"; completion = 1; reply = ONE_TOKEN ?? "I";
+    } else if (!isSummary && REASON_MARKER && marker === REASON_MARKER) {
+      finish = "length"; completion = reasoning = budget > 0 ? budget : REASON_TOKENS; reply = "";
+      reasoningText = REASON_HIDDEN ? "" : `Thinking about ${marker} ...`;
     } else if (isSummary) {
       const mode = summaryMode();
       condenseAsked = users[0].includes(CONDENSE_ASK);
@@ -253,13 +274,14 @@ createServer((req, res) => {
       completion = finish === "length" && budget > 0 ? budget : count(reply);
       if (!IGNORE_MAX && budget > 0 && completion > budget) { completion = budget; finish = "length"; reply = budget === 1 && ONE_TOKEN ? ONE_TOKEN : reply.match(TOKEN_RE).slice(0, budget).join(""); }
     }
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, markers, messages: messages.length, images, promptTokens, chars, budget, finish, completion, condenseAsked, previousHistoryTokens, full: full ?? null, tool: toolCall?.function?.arguments ?? null })}\n`);
-    const usage = { prompt_tokens: usageInput, completion_tokens: completion, total_tokens: usageInput + completion };
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ seq, kind, marker, markers, messages: messages.length, images, promptTokens, chars, budget, finish, completion, condenseAsked, previousHistoryTokens, full: full ?? null, tool: toolCall?.function?.arguments ?? null, reasoning })}\n`);
+    const usage = { prompt_tokens: usageInput, completion_tokens: completion, total_tokens: usageInput + completion, ...(reasoning > 0 ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}) };
     const created = Math.floor(Date.now() / 1000);
     const base = { id: `chatcmpl-${seq}`, object: "chat.completion.chunk", created, model: parsed.model ?? "fill-model" };
     if (parsed.stream) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       const chunks = [{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] }];
+      if (reasoningText) chunks.push({ ...base, choices: [{ index: 0, delta: { reasoning_content: reasoningText }, finish_reason: null }] });
       chunks.push(toolCall
         ? { ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...toolCall }] }, finish_reason: null }] }
         : { ...base, choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] });
@@ -270,6 +292,6 @@ createServer((req, res) => {
       return res.end();
     }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ id: base.id, object: "chat.completion", created, model: base.model, choices: [{ index: 0, message: toolCall ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content: reply }, finish_reason: finish }], ...(omitUsage ? {} : { usage }) }));
+    res.end(JSON.stringify({ id: base.id, object: "chat.completion", created, model: base.model, choices: [{ index: 0, message: toolCall ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content: reply, ...(reasoningText ? { reasoning_content: reasoningText } : {}) }, finish_reason: finish }], ...(omitUsage ? {} : { usage }) }));
   });
 }).listen(PORT, "127.0.0.1", () => console.log(JSON.stringify({ port: PORT })));
