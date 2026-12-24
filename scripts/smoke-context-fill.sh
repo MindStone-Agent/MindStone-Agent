@@ -104,7 +104,7 @@ fill_conversation() {
   local name="$1" offset="$2" mode="$3" window="$4" compaction="$5" plan="$6"
   local dir="${TEMP_RUNTIME}/${name}" gateway_port=$((SMOKE_PORT_BASE + offset)) stub_port=$((SMOKE_PORT_BASE + offset + 1))
   mkdir -p "${dir}"
-  : >"${dir}/pids"; : >"${dir}/replies.tsv"; : >"${dir}/requests.jsonl"
+  : >"${dir}/pids"; : >"${dir}/replies.tsv"; : >"${dir}/requests.jsonl"; : >"${dir}/curl.tsv"
   MINDSTONE_AGENT_RUNTIME_DIR="${dir}" ./scripts/init-runtime.sh >"${dir}/init.log" 2>&1
   STUB_PORT="${stub_port}" STUB_WINDOW="${STUB_REAL_WINDOW:-${window}}" STUB_RECORD="${dir}/requests.jsonl" STUB_CONTROL="${dir}/control" \
     node "${SCRIPT_DIR}/stub-context-fill.mjs" >"${dir}/stub.json" 2>"${dir}/stub.err" &
@@ -130,7 +130,7 @@ fs.writeFileSync(p, JSON.stringify(c, null, 2));'
   echo "$!" >>"${dir}/pids"
   waited=0
   until curl -sf "http://127.0.0.1:${gateway_port}/health" >/dev/null 2>&1; do sleep 0.5; waited=$((waited + 1)); (( waited < 120 )) || { echo "${name}: the gateway didn't start"; tail -20 "${dir}/gateway.log"; return 1; }; done
-  local n=0 calls files body
+  local n=0 calls files body rc
   while read -r calls files; do
     [[ -n "${calls}" ]] || continue
     if [[ "${calls}" == "control" ]]; then printf '%s\n' "${files}" >"${dir}/control"; continue; fi
@@ -150,7 +150,10 @@ fs.writeFileSync(p, JSON.stringify(c, null, 2));'
       continue
     fi
     n=$((n + 1))
-    body="$(SENT="${dir}/sent-${n}.txt" MARK="$(printf 'TURN-%02d' "${n}")" CALLS="${calls}" FILES="${files}" node -e '
+    # The body goes to curl from a file, never as an argument: a turn's body can be far over the 128 KiB Linux allows
+    # one argument (d-request's is about 260,000 characters).
+    body="${dir}/body-${n}.json"
+    SENT="${dir}/sent-${n}.txt" BODY="${body}" MARK="$(printf 'TURN-%02d' "${n}")" CALLS="${calls}" FILES="${files}" node -e '
 const line = "the service restarted after the health check failed on node seven, then recovered ";
 const pc = /^pc(\d+)$/.exec(process.env.CALLS);
 const length = pc ? Number(pc[1]) : Number(process.env.FILES);
@@ -158,11 +161,15 @@ const paste = process.env.CALLS === "paste" || pc ? " Here is the log: " + line.
 const calls = process.env.CALLS === "paste" ? "0" : pc ? "1" : process.env.CALLS, files = process.env.CALLS === "paste" ? "none" : process.env.FILES;
 const text = `${process.env.MARK} FILL calls=${calls} files=${files} Please read these files and report.${paste}`;
 require("fs").writeFileSync(process.env.SENT, text);
-process.stdout.write(JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: text }] }))')"
+require("fs").writeFileSync(process.env.BODY, JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: text }] }))'
     echo "{\"turnStart\":${n}}" >>"${dir}/requests.jsonl"
-    curl -s -m 600 -X POST -H "Authorization: Bearer context-fill-smoke-token" -H 'content-type: application/json' \
+    # curl's exit code is kept for the check that every request was sent: a curl that couldn't start or send (or timed
+    # out) is a named failure, never read as the product's answer.
+    rc=0
+    curl -sS -m 600 -X POST -H "Authorization: Bearer context-fill-smoke-token" -H 'content-type: application/json' \
       -H "x-mindstone-user-role: admin" -H "x-mindstone-user-id: fill-owner" -H "x-mindstone-conversation-id: conv-${name}" \
-      --data-binary "${body}" "http://127.0.0.1:${gateway_port}/v1/chat/completions" >"${dir}/reply.json" || true
+      --data-binary "@${body}" "http://127.0.0.1:${gateway_port}/v1/chat/completions" >"${dir}/reply.json" || rc=$?
+    printf '%s\t%s\n' "${n}" "${rc}" >>"${dir}/curl.tsv"
     printf '%s\t%s\n' "${n}" "$(node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8");try{const b=JSON.parse(s);process.stdout.write(String(b.choices?.[0]?.message?.content ?? JSON.stringify(b)).replace(/\s+/g," ").slice(0,900))}catch{process.stdout.write(s.replace(/\s+/g," ").slice(0,900))}' "${dir}/reply.json")" >>"${dir}/replies.tsv"
     # FILL_SNAPSHOTS=1: the session's files after each turn, so the checker can show a turn only appended to them.
     if [[ "${FILL_SNAPSHOTS:-}" == "1" ]]; then cp -R "${dir}/pi-sessions" "${dir}/after-${n}" 2>/dev/null || true; fi
@@ -805,6 +812,16 @@ const allAnswer = (r, count) => {
   return bad.length === 0 ? "" : bad.slice(0, 3).join("; ");
 };
 const note = /^\[Left out without a summary \(([^)]+)\): \d+ earlier messages? \(\d+ from the user, \d+ from the assistant, \d+ tool results?(, \d+ other)?\)(, \d+ of them from the turn in progress)?\.\]$/;
+
+// Every conversation's requests were sent: curl's exit code for each turn (curl.tsv). No conversation expects curl to
+// fail or time out, so any code but 0 is a request that wasn't sent or wasn't answered (an argument over the system's
+// limit, a refused connection, a timeout after the machine slept), named as that and not as the product's answer.
+for (const name of fs.readdirSync(root).filter((d) => fs.existsSync(`${root}/${d}/pids`)).sort()) {
+  const file = `${root}/${name}/curl.tsv`;
+  const codes = (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : []).map((l) => l.split("\t"));
+  const bad = codes.filter(([, rc]) => rc !== "0").map(([n, rc]) => `turn ${n}: the request couldn't be sent (curl rc ${rc})`);
+  check(`${name}: every request is sent`, codes.length > 0 && bad.length === 0, codes.length === 0 ? "no request was sent" : bad.slice(0, 3).join("; "));
+}
 
 // a
 {
