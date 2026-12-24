@@ -778,8 +778,9 @@ export function piWindowFullTurn(
     // provider's own window. No model with a real budget stops there.
     if (usage.output <= 1) return "length_usage";
     // More was written, all of it (or all but 1 token) reasoning: full only when the request and the output reached
-    // the window less the 4,096 Pi keeps out of every reply budget. Below that line the reply stopped at the model's
-    // own output cap, with room in the window to spare (#750).
+    // the window less the 4,096 Pi keeps out of every reply budget. A stop at a budget Pi cut reaches that line only
+    // when the provider counts the request at least as Pi estimated it; one Pi estimated high (reasoning it counted
+    // but the provider isn't sent again) falls below it and is answered as a reply with no text (#750).
     const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
     const near = contextWindow > 0 && used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;
     return Math.max(0, usage.output - usage.reasoning) <= 1 && near ? "length_usage" : undefined;
