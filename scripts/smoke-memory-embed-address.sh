@@ -18,7 +18,7 @@
 #     key to resolve's address. A fetch spy answers any request off loopback, so nothing reaches the network.
 #   - openai: reads OPENAI_API_KEY only for OpenAI's own address, and its address only from EMBEDDER_BASE_URL
 #     (OPENAI_BASE_URL isn't read as an address: set to another address with no EMBEDDER_BASE_URL, nothing is sent,
-#     indexing included): rows O1-O5. The doctor's memory.embedding.openaiApiKey warning: rows O7-O13.
+#     indexing included): rows O1-O5 and O14. The doctor's memory.embedding.openaiApiKey warning: rows O7-O14.
 # Nothing on port 11434 answers (scripts/guard-ollama-default-port.mjs). MEMORY_EMBED_CORE=<path to a core
 # src/index.ts> runs the checks on another copy of the sources (the mutation check uses it).
 set -euo pipefail
@@ -778,6 +778,9 @@ await check("O4 openai: OPENAI_BASE_URL set to another address with no EMBEDDER_
     { OPENAI_BASE_URL: needsKeyUrl() },
     { OPENAI_BASE_URL: needsKeyUrl(), OPENAI_API_KEY: FAKE_OPENAI_KEY },
     { OPENAI_BASE_URL: "https://api.openai.com.example.net/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "http://api.openai.com/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "https://api.openai.com:8443/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "https://user@api.openai.com/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
     { OPENAI_BASE_URL: "not an address" },
   ]) {
     const label = env.OPENAI_BASE_URL;
@@ -895,6 +898,16 @@ await check("O12 doctor: OPENAI_BASE_URL set to another address: a warning that 
     assert.equal(live?.severity, "warn");
     assert.equal(live?.detail, BODY_OPENAI_BASE_URL);
     assert.ok(!JSON.stringify(report).includes(SECRET) && !JSON.stringify(report).includes("smokeuser") && !JSON.stringify(report).includes("10.0.0.9"), "the report holds a part of OPENAI_BASE_URL");
+  }
+});
+const SHOWN_AS_OWN_NOTE = " (a query or fragment in the address, which isn't shown, makes it an address other than OpenAI's own)";
+await check("O14 openai: an address shown as OpenAI's own that isn't (a query, a fragment): the Test and the doctor say why it is another address", async () => {
+  for (const address of ["https://api.openai.com/v1?x=1", "https://api.openai.com/v1#f"]) {
+    const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address, OPENAI_API_KEY: FAKE_OPENAI_KEY })));
+    assert.ok(spied.length === 1 && spied[0]!.authorization === undefined, `${address}: ${spied.length} request(s), with a key: ${spied.some((entry) => entry.authorization !== undefined)}`);
+    assert.equal(probe?.error, `https://api.openai.com/v1 answered HTTP 401 (missing API key). No key was sent${SHOWN_AS_OWN_NOTE}: ${BODY_OPENAI_ELSEWHERE}`, address);
+    const { found } = openaiDoctor({ EMBEDDER_BASE_URL: address, OPENAI_API_KEY: FAKE_OPENAI_KEY });
+    assert.equal(found?.detail, openaiKeyDetail(`https://api.openai.com/v1${SHOWN_AS_OWN_NOTE}`), address);
   }
 });
 await check("O13 doctor: no OpenAI key warning for ollama: or openai-compatible: memory", () => {

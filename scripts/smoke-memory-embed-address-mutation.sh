@@ -107,14 +107,15 @@ M10 OPENAI_BASE_URL at OpenAI's own address is refused too@@    if (legacy !== u
 M11 the doctor's OpenAI key warning is never added@@    } else if (openai && env.OPENAI_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    } else if (openai && env.OPENAI_API_KEY === "\u0000" && !env.EMBEDDER_API_KEY?.trim()) {@@O7 doctor:@@doctor/doctor.ts
 M12 the doctor's OpenAI key warning shows at OpenAI's own address@@  return isOpenAiOwnEmbeddingsUrl(`${resolved.baseUrl}/embeddings`) ? undefined : { refused: false, baseUrl: resolved.baseUrl };@@  return { refused: false, baseUrl: resolved.baseUrl };@@O8 doctor:
 M13 the doctor's OpenAI key warning ignores EMBEDDER_API_KEY@@    } else if (openai && env.OPENAI_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    } else if (openai && env.OPENAI_API_KEY?.trim()) {@@O9 doctor:@@doctor/doctor.ts
-M14 a keyless 401 at another address gets the text for OpenAI's own address@@No key was sent: ${noKeyElsewhere}@@No key was sent: ${noKey}@@O1 openai:
+M14 a keyless 401 at another address gets the text for OpenAI's own address@@: ${noKeyElsewhere}`@@: ${noKey}`@@O1 openai:
 M15 the OPENAI_BASE_URL text is cut short in the Test@@  if (resolved.unavailable === OPENAI_BASE_URL_NOT_READ) {\n    return { providerId@@  if (false) {\n    return { providerId@@O4 openai:
 M16 indexing with OPENAI_BASE_URL set goes to OpenAI's own address@@baseUrl: "", unavailable: OPENAI_BASE_URL_NOT_READ,@@baseUrl: "https://api.openai.com/v1",@@O4i openai:
 M17 the doctor's OPENAI_BASE_URL warning is never added@@    if (openai?.refused) {@@    if (false && openai?.refused) {@@O12 doctor:@@doctor/doctor.ts
-M18 the doctor's OpenAI key warning shows the address as written@@embeds at ${displayEmbeddingUrl(openai.baseUrl)}@@embeds at ${openai.baseUrl}@@O11 doctor:@@doctor/doctor.ts
+M18 the doctor's OpenAI key warning shows the address as written@@      const shown = displayEmbeddingUrl(openai.baseUrl);@@      const shown = openai.baseUrl;@@O11 doctor:@@doctor/doctor.ts
 M19 the doctor's OpenAI key warning doesn't read OPENAI_API_KEY@@    } else if (openai && env.OPENAI_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    } else if (openai && !env.EMBEDDER_API_KEY?.trim()) {@@O10 doctor:@@doctor/doctor.ts
 M20 the OPENAI_BASE_URL refusal ignores EMBEDDER_BASE_URL@@ && envValue(env, "EMBEDDER_BASE_URL") === undefined@@@@O4c openai:
 M21 the doctor's OpenAI check is given for any embedder@@  if (!spec || spec.split(":")[0].trim() !== "openai") return undefined;@@  if (!spec) return undefined;@@O13 doctor:
+M22 the OPENAI_BASE_URL refusal compares only the host@@!isOpenAiOwnEmbeddingsUrl(`${trimTrailingSlash(legacy)}/embeddings`)@@!(() => { try { return new URL(`${trimTrailingSlash(legacy)}/embeddings`).hostname === "api.openai.com"; } catch { return false; } })()@@O4 openai:
 C1 embedTexts sends a key other than the one resolve gives@@          ...(this.#apiKey ? { authorization: `Bearer ${this.#apiKey}` } : {}),@@          ...(this.#apiKey ? { authorization: `Bearer ${this.#apiKey.slice(0, -1)}` } : {}),@@C1 the memory Test and embedTexts send resolve's key
 EOT
 
