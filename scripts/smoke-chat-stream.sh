@@ -571,7 +571,14 @@ for (const file of files) for (const line of fs.readFileSync(file, "utf8").split
 if (replies.length) { console.error("an assistant reply was stored for " + replies.join(", ")); process.exit(1); }
 if (failed !== 10) { console.error(failed + " of the 10 chat turns whose model returned no text are recorded as failures"); process.exit(1); }
 ' || fail "a turn whose model returned no text is stored as a failure"
-[[ "$(grep -c "\[route\] run .* failed .*: ${NO_TEXT}" "${TEMP_RUNTIME}/gateway.log")" == "12" ]] || fail "the gateway log does not have a line for each of the 12 turns whose model returned no text"
+# One more turn whose model wrote nothing, this one a call that ends on tool calls with none, so its failure carries a
+# stop reason (toolUse). The route log line leaves the stop reason out (#642): a pi-messages backend's own event sets
+# it, unchecked. The count below is anchored at the line's end, so a stop reason after the phrase fails it.
+touch "${STUB_FLAGS}/toolfinish-empty"
+[[ "$(empty_plain admin toolfinish-admin)" == "500" ]] || fail "a model that ended on tool calls with none and no text was answered $(head -c 300 "${TEMP_RUNTIME}/empty-toolfinish-admin.json"), not with an error status"
+[[ "$(error_message empty-toolfinish-admin)" == "${NO_TEXT} (stop reason: toolUse)" ]] || fail "control: the failure of a call that ended on tool calls with none does not carry its stop reason: $(head -c 300 "${TEMP_RUNTIME}/empty-toolfinish-admin.json")"
+rm "${STUB_FLAGS}/toolfinish-empty"
+[[ "$(grep -c "\[route\] run .* failed .*: ${NO_TEXT}\$" "${TEMP_RUNTIME}/gateway.log")" == "13" ]] || fail "the gateway log does not have a line ending in the no-text phrase for each of the 13 turns whose model returned no text"
 # The conversation goes on: its next message is answered, with the unanswered question still in what
 # the model is sent, once, and no reply of the model's between the two.
 touch "${STUB_FLAGS}/plain"

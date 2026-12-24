@@ -19,6 +19,9 @@
 #   - a provider with no key at all: both routing modes say it has no credentials
 #   - the route log line: a refusal the gateway built (a missing key, no credentials, a refused key source) is logged
 #     whole; Pi's words (a header's unset variable, a failed key command) only as status, code and length
+#   - a provider's error that wraps a refusal the gateway built in its own words (pi-session; the pi route has no route
+#     log line for a provider's error): the route log line is the gateway's prefix and the refusal alone, no log line
+#     since the turn carries the provider's words, and the answer and the transcript entry are the refusal alone
 #   - each failed turn writes a routing_failed transcript entry with no seeded value and no command text
 #   - no answer or log line of a turn that doesn't reach the provider carries a seeded value or the command's text
 #   - the variable set and the gateway restarted: the stub gets the turn with Authorization: Bearer <value>
@@ -42,6 +45,13 @@ KEY_VALUE="missing-key-smoke-local-openai-7731"
 STORED_ENV_VALUE="missing-key-smoke-stored-env-7731"
 # Part of the failing key command's text: Pi's error ends with the command, and the gateway cuts it.
 COMMAND_TEXT="missing-key-smoke-command-text-7731"
+# A provider error around a refusal: the stub answers its words, the refusal, and a 70-character marker. The marker
+# alone is over the 64 characters keyRefusalText keeps around a refusal, so the refusal is said alone.
+WRAP_WORDS="upstream rejected the request:"
+WRAP_MARKER="provider-words-after-the-refusal-$(printf 'x%.0s' {1..37})"
+# While WRAP_FILE exists, every chat request gets that error, around the refusal written in it.
+WRAP_FILE="${SCRATCH}/wrap-refusal.txt"
+[[ "${#WRAP_MARKER}" == "70" ]] || { echo "FAIL setup: the marker is ${#WRAP_MARKER} characters, not 70" >&2; exit 1; }
 stop_gateway() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
   local pid
@@ -59,7 +69,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
 export STUB_LOG="${TEMP_RUNTIME}/stub.log"
-export STUB_PORT GATEWAY_PORT PROJECT_ROOT KEY_VAR KEY_VALUE STORED_ENV_VALUE COMMAND_TEXT
+export STUB_PORT GATEWAY_PORT PROJECT_ROOT KEY_VAR KEY_VALUE STORED_ENV_VALUE COMMAND_TEXT WRAP_WORDS WRAP_MARKER WRAP_FILE
 export SMOKE_GW_TOKEN="missing-key-smoke-service-token-7731"
 export SMOKE_ADMIN_TOKEN="missing-key-smoke-admin-token-7731"
 mkdir -p "${PI_CODING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
@@ -146,6 +156,14 @@ require("http").createServer((req, res) => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ method: req.method, path: req.url, headers: req.headers }) + "\n");
     if (req.method === "GET" && req.url.endsWith("/models")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "m1" }] })); return; }
     if (req.method === "POST" && req.url.endsWith("/chat/completions")) {
+      // Plain text: in a JSON body Pi passes the body on as JSON, with the refusal's quotes escaped, and that is no
+      // longer the refusal (the route line is then the status and the length).
+      if (fs.existsSync(process.env.WRAP_FILE)) {
+        const refusal = fs.readFileSync(process.env.WRAP_FILE, "utf8");
+        res.writeHead(400, { "content-type": "text/plain" });
+        res.end(`${process.env.WRAP_WORDS} ${refusal} ${process.env.WRAP_MARKER}`);
+        return;
+      }
       const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(chunk({ role: "assistant", content: "stub reply" }, null));
@@ -164,12 +182,15 @@ stub_pid=$!
 # gets nothing, a route log line names the model and the variables), "refused" (the same, but the answer is the key
 # source refusal, never a missing key), "nocreds" (the answer says the provider has no credentials), "header" (the
 # answer is Pi's own error naming TURN_VARS, the stub gets nothing), "command" (the answer is Pi's error for a key command that failed, without the command's text),
-# "nothing-sent" (only that the stub gets nothing), or "reach" (the stub gets the turn with Authorization: Bearer
-# TURN_BEARER and the reply is the stub's). On every case but "reach", neither the answer nor the gateway log since
-# the turn carries KEY_VALUE, STORED_ENV_VALUE or COMMAND_TEXT.
+# "nothing-sent" (only that the stub gets nothing), "reach" (the stub gets the turn with Authorization: Bearer
+# TURN_BEARER and the reply is the stub's), or "wrapped" (the stub gets the turn and answers 400 with its words around
+# the refusal in WRAP_FILE: the TURN_ROUTE route log line is exactly the gateway's prefix and that refusal, no line
+# since the turn carries the stub's words or marker, and the answer and the transcript entry are the refusal alone).
+# On every case but "reach", neither the answer nor the gateway log since the turn carries KEY_VALUE,
+# STORED_ENV_VALUE or COMMAND_TEXT. TURN_SAVE: a file to write the answer to, without "the model call failed: ".
 cat >"${SCRATCH}/turn.mjs" <<'JS'
 import fs from "node:fs";
-const { GATEWAY_PORT, SMOKE_GW_TOKEN, STUB_LOG, MINDSTONE_AGENT_RUNTIME_DIR, TURN_LABEL, TURN_MODEL, TURN_EXPECT, TURN_VARS = "", TURN_BEARER = "", KEY_VALUE, STORED_ENV_VALUE, COMMAND_TEXT } = process.env;
+const { GATEWAY_PORT, SMOKE_GW_TOKEN, STUB_LOG, MINDSTONE_AGENT_RUNTIME_DIR, TURN_LABEL, TURN_MODEL, TURN_EXPECT, TURN_VARS = "", TURN_BEARER = "", TURN_ROUTE = "", TURN_SAVE = "", KEY_VALUE, STORED_ENV_VALUE, COMMAND_TEXT, WRAP_WORDS, WRAP_MARKER, WRAP_FILE } = process.env;
 const gatewayLog = `${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`;
 const logOffset = fs.existsSync(gatewayLog) ? fs.statSync(gatewayLog).size : 0;
 const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -186,6 +207,7 @@ let body = {};
 try { body = JSON.parse(text); } catch {}
 const message = typeof body?.error?.message === "string" ? body.error.message : "";
 const shown = message || text.slice(0, 300);
+if (TURN_SAVE) fs.writeFileSync(TURN_SAVE, message.replace(/^the model call failed: /, ""));
 // The route's log line comes just after the answer; give it a moment.
 await new Promise((resolve) => setTimeout(resolve, 300));
 const log = fs.readFileSync(gatewayLog).subarray(logOffset).toString("utf8");
@@ -195,17 +217,59 @@ const vars = TURN_VARS.split(",").filter(Boolean);
 const names = (said, name) => new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`).test(said);
 const provider = TURN_MODEL.split("/")[0];
 const problems = [];
+const seeded = [["KEY_VALUE", KEY_VALUE], ["STORED_ENV_VALUE", STORED_ENV_VALUE], ["COMMAND_TEXT", COMMAND_TEXT]];
+// The routing_failed transcript entries written since the turn started.
+const routingFailedEntries = () => {
+  const entries = [];
+  const walk = (dir) => {
+    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = `${dir}/${item.name}`;
+      if (item.isDirectory()) walk(full);
+      else if (item.name.endsWith(".jsonl")) for (const raw of fs.readFileSync(full, "utf8").split("\n")) {
+        let entry;
+        try { entry = JSON.parse(raw); } catch { continue; }
+        if (entry?.metadata?.event === "routing_failed" && typeof entry.timestamp === "string" && entry.timestamp >= turnStarted) entries.push(entry);
+      }
+    }
+  };
+  walk(MINDSTONE_AGENT_RUNTIME_DIR);
+  return entries;
+};
 if (TURN_EXPECT === "reach") {
   if (response.status !== 200) problems.push(`the turn answered ${response.status}, not 200: ${shown}`);
   if (!String(body?.choices?.[0]?.message?.content ?? "").includes("stub reply")) problems.push(`the turn did not get the stub's reply: ${shown}`);
   const chat = sent.find((request) => request.method === "POST" && request.path.endsWith("/chat/completions"));
   if (!chat) problems.push("the provider endpoint got no chat request");
   else if (chat.headers.authorization !== `Bearer ${TURN_BEARER}`) problems.push(`the provider request carried ${JSON.stringify(chat.headers.authorization ?? null)}, not the key's value as its bearer token`);
+} else if (TURN_EXPECT === "wrapped") {
+  // A refusal this gateway built, inside a provider's error (#642): only the gateway's own text is logged, and the
+  // answer and the transcript keep the refusal alone (keyRefusalText: more than 64 characters around it).
+  const refusal = fs.existsSync(WRAP_FILE) ? fs.readFileSync(WRAP_FILE, "utf8") : "";
+  if (!refusal) problems.push("no refusal was saved to wrap");
+  if (!WRAP_WORDS || !WRAP_MARKER) problems.push("WRAP_WORDS or WRAP_MARKER is not set for the check");
+  if (response.status !== 500) problems.push(`the turn answered ${response.status}, not 500: ${shown}`);
+  if (!sent.some((request) => request.method === "POST" && request.path.endsWith("/chat/completions"))) problems.push("the provider endpoint got no chat request");
+  const escaped = (said) => said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const exact = new RegExp(`^\\[mindstone\\] \\[route\\] run [A-Za-z0-9_-]+ failed \\(${escaped(`${TURN_ROUTE}/${TURN_MODEL}`)}\\): the model call failed: ${escaped(refusal)}$`);
+  const routeLines = log.split("\n").filter((entry) => entry.includes("[route]") && entry.includes(`${TURN_MODEL}): `));
+  if (routeLines.length !== 1 || !exact.test(routeLines[0])) problems.push(`the route log line isn't the gateway's prefix and the refusal alone: ${routeLines.join(" | ").slice(0, 600) || "(no route line)"}`);
+  for (const [name, value] of [["WRAP_WORDS", WRAP_WORDS], ["WRAP_MARKER", WRAP_MARKER], ...seeded]) {
+    if (!value) continue;
+    if (log.includes(value)) problems.push(`the gateway log since the turn carries ${name}`);
+    if (text.includes(value)) problems.push(`the answer carries ${name}`);
+  }
+  if (refusal && message !== refusal) problems.push(`the answer isn't the refusal alone: ${shown}`);
+  const entries = routingFailedEntries();
+  if (entries.length !== 1) problems.push(`the turn wrote ${entries.length} routing_failed transcript entries, not 1`);
+  for (const entry of entries) {
+    if (refusal && entry.text !== refusal) problems.push(`the transcript entry isn't the refusal alone: ${String(entry.text).slice(0, 400)}`);
+    for (const [name, value] of [["WRAP_WORDS", WRAP_WORDS], ["WRAP_MARKER", WRAP_MARKER], ...seeded]) if (value && JSON.stringify(entry).includes(value)) problems.push(`the transcript entry carries ${name}`);
+  }
 } else {
   if (sent.length !== 0) problems.push(`the provider endpoint got ${sent.length} request(s): ${JSON.stringify(sent[0])}`);
   // A model the gateway doesn't know is refused before the fallback runs (#638), which would pass this case unseen.
   if (TURN_EXPECT === "nothing-sent" && body?.error?.code === "model_not_found") problems.push(`the turn was refused as an unknown model, so the first-available fallback never ran: ${shown}`);
-  for (const [name, value] of [["KEY_VALUE", KEY_VALUE], ["STORED_ENV_VALUE", STORED_ENV_VALUE], ["COMMAND_TEXT", COMMAND_TEXT]]) {
+  for (const [name, value] of seeded) {
     if (!value) problems.push(`${name} is not set for the check`);
     else {
       if (text.includes(value)) problems.push(`the answer carries ${name}`);
@@ -241,21 +305,9 @@ if (TURN_EXPECT === "reach") {
   }
   // The turn's transcript entry (routing_failed) is written, and carries no seeded value and no command text.
   if (TURN_EXPECT !== "nothing-sent") {
-    const entries = [];
-    const walk = (dir) => {
-      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = `${dir}/${item.name}`;
-        if (item.isDirectory()) walk(full);
-        else if (item.name.endsWith(".jsonl")) for (const raw of fs.readFileSync(full, "utf8").split("\n")) {
-          let entry;
-          try { entry = JSON.parse(raw); } catch { continue; }
-          if (entry?.metadata?.event === "routing_failed" && typeof entry.timestamp === "string" && entry.timestamp >= turnStarted) entries.push(entry);
-        }
-      }
-    };
-    walk(MINDSTONE_AGENT_RUNTIME_DIR);
+    const entries = routingFailedEntries();
     if (!entries.length) problems.push("the turn wrote no routing_failed transcript entry");
-    for (const [name, value] of [["KEY_VALUE", KEY_VALUE], ["STORED_ENV_VALUE", STORED_ENV_VALUE], ["COMMAND_TEXT", COMMAND_TEXT]]) {
+    for (const [name, value] of seeded) {
       if (value && entries.some((entry) => JSON.stringify(entry).includes(value))) problems.push(`the transcript entry carries ${name}`);
     }
   }
@@ -267,7 +319,8 @@ if (problems.length) process.exit(1);
 console.log(`ok: ${TURN_LABEL}${message ? `: ${message.slice(0, 400)}` : ""}`);
 JS
 
-# $1 label, $2 model, $3 expectation, $4 variables (comma-separated), $5 bearer value.
+# $1 label, $2 model, $3 expectation, $4 variables (comma-separated), $5 bearer value. TURN_ROUTE and TURN_SAVE pass
+# through from the caller's environment.
 turn() {
   TURN_LABEL="$1" TURN_MODEL="$2" TURN_EXPECT="$3" TURN_VARS="${4:-}" TURN_BEARER="${5:-}" node "${SCRATCH}/turn.mjs" || fail "$1: see above"
 }
@@ -477,6 +530,20 @@ turn "pi-session set" local-openai/m1 reach "" "${KEY_VALUE}"
 set_routing pi local-openai/m1
 start_gateway set
 turn "pi set" local-openai/m1 reach "" "${KEY_VALUE}"
+
+# 9. A provider's error that wraps a refusal the gateway built: the stub answers 400 with its words, the refusal and a
+# 70-character marker. The refusal is the no-credentials one, made in the same gateway process just before (the
+# gateway knows only the refusals it made itself, in memory), so one process has both turns.
+# The route log line is the gateway's prefix and the refusal alone, and nothing of the provider's words is logged.
+# pi-session only: on the pi route a provider's error is a plain error, which writes no route log line at all.
+edit_provider smoke-nocreds "{\"baseUrl\": \"http://127.0.0.1:${STUB_PORT}/nocreds/v1\", \"api\": \"openai-completions\", \"models\": [{\"id\": \"m1\"}]}"
+set_routing pi-session local-openai/m1
+start_gateway set
+rm -f "${WRAP_FILE}"
+TURN_SAVE="${WRAP_FILE}" turn "pi-session refusal to wrap" smoke-nocreds/m1 nocreds
+TURN_ROUTE=pi-session turn "pi-session wrapped refusal" local-openai/m1 wrapped
+rm -f "${WRAP_FILE}"
+cp -p "${SCRATCH}/models.before-7b.json" "${PI_CODING_AGENT_DIR}/models.json"
 
 if [[ "${FAILED}" != "0" ]]; then echo "Provider missing key smoke FAILED." >&2; exit 1; fi
 echo "Provider missing key smoke passed."
