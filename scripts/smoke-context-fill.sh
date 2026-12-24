@@ -1060,7 +1060,10 @@ for (const name of ["d-request", "d-request-summarized"]) {
 }
 // too-large: a message too long on its own whose summary is refused too. Its turn says exactly the too-long
 // note; nothing is compacted, so the history stays as it was: the next turn is sent the first turn (and not the message,
-// which is left out of what later turns send) and answers with no set-aside sentence.
+// which is left out of what later turns send) and answers with no set-aside sentence. Without the context edit that
+// leaves the message out, auto_compact still never sends it again: Pi's threshold check before the next prompt runs the
+// fallback, which sets both earlier turns aside (not even the newest fits). So in auto it is the first turn's check
+// that fails, not the message's.
 for (const name of ["too-large-sliding", "too-large-auto"]) {
   const r = read(name);
   const named = r.log.map((l) => l.match(/the turn's request alone is about (\d+) tokens with the system prompt/)).filter(Boolean).map((m) => Number(m[1]));
