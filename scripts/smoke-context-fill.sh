@@ -63,7 +63,15 @@
 #                   still sent the first.
 #   full-reasoning-full-sliding  A control beside the full-<form> table: a reasoning model that spends whatever budget
 #   full-reasoning-full-auto     the full window left it (more than 1 token, all reasoning) is still window-full, with the
-#                   one-token rows' outcome.
+#                   one-token rows' outcome. Pi cuts that call's budget (to about 1,300, below the session's 4,096 or
+#                   32,768), so these rows are full by the cut (#755) as well as by the line, and don't show the line
+#                   on its own.
+#   full-reasoning-line-sliding  The line on its own: a 16,384-token model whose maxTokens is 512, summaries failing,
+#   full-reasoning-line-auto     and a second turn with a 1,000-character CJK paste (the stub counts each character as
+#                   a token, Pi a quarter of one) whose call spends that whole budget on reasoning. Pi doesn't cut the
+#                   budget (its estimate leaves more than 512), and the request with the reply reaches the window less
+#                   4,096 but not the window, by the provider's count: only the line with Pi's 4,096 makes the turn
+#                   window-full. The note says to send it again, and the next turn's sentence names both turns.
 #   reason-cut-auto  auto_compact, a 65,536-token model, summaries failing, and a second turn whose request carries a
 #                   140,000-character paste the provider counts at about characters / 5 (Pi estimates characters / 4):
 #                   Pi cuts that turn's reply budget below 32,768 on its call and its retry, the model spends each on
@@ -85,7 +93,7 @@
 # Every turn must answer its own request (its own TURN marker): a fallback never leaves the turn's request out. Every
 # fallback compaction is checked to leave out each tool call with all its results, in the entry and in what is kept.
 # Each check prints "ok <name>" or "FAIL <name>" (scripts/smoke-context-fill-mutation.sh reads them). Binds ports
-# base+170 to base+305 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
+# base+170 to base+309 (a gateway and its stub per conversation). Synthetic keys and data only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -120,7 +128,8 @@ node "${SCRIPT_DIR}/stub-context-fill.mjs" --fixtures "${WS}" >"${TEMP_RUNTIME}/
 # read of that file), "control <word>" (the stub's summary mode from then on) or "restart -" (the gateway is stopped
 # and started again between turns). STUB_REAL_WINDOW: the stub's own window when it isn't the model's. FILL_PASTE=words:
 # a paste is four-letter words, each with one space, which the stub counts as about characters / 5, below Pi's
-# characters / 4 (the default paste's prose counts above it).
+# characters / 4 (the default paste's prose counts above it). FILL_PASTE=cjk: CJK characters, one token each to the
+# stub, a quarter of one to Pi. FILL_MAX_TOKENS: the model's maxTokens (32,768 when unset).
 files_of() { local prefix="$1" from="$2" to="$3" ext="${4:-txt}" out="" i; for i in $(seq "${from}" "${to}"); do out="${out},${prefix}-${i}.${ext}"; done; printf '%s' "${out#,}"; }
 
 # fill_conversation <name> <port offset> <mode> <window> <routing.pi.compaction as JSON> <plan file>; the stub's
@@ -138,7 +147,7 @@ fill_conversation() {
   until [[ -s "${dir}/stub.json" ]]; do sleep 0.1; waited=$((waited + 1)); (( waited < 100 )) || { echo "${name}: the stub didn't start"; cat "${dir}/stub.err"; return 1; }; done
   MINDSTONE_AGENT_RUNTIME_DIR="${dir}" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" FILL_URL="http://127.0.0.1:${stub_port}/v1" FILL_WINDOW="${window}" npx tsx -e '
 import { upsertIsolatedProvider } from "./packages/mindstone-core/src/index.ts";
-const result = upsertIsolatedProvider(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent`, "fill", { name: "fill", baseUrl: process.env.FILL_URL, api: "openai-completions", apiKey: "fill-synthetic-key", models: [{ id: "fill-model", contextWindow: Number(process.env.FILL_WINDOW), maxTokens: 32768, input: ["text", "image"] }] as never });
+const result = upsertIsolatedProvider(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent`, "fill", { name: "fill", baseUrl: process.env.FILL_URL, api: "openai-completions", apiKey: "fill-synthetic-key", models: [{ id: "fill-model", contextWindow: Number(process.env.FILL_WINDOW), maxTokens: Number(process.env.FILL_MAX_TOKENS ?? 32768), input: ["text", "image"] }] as never });
 if (!result.wrote) { console.error(result.error); process.exit(1); }' >"${dir}/provider.log" 2>&1 || { echo "${name}: registering the stub failed"; cat "${dir}/provider.log"; return 1; }
   MINDSTONE_AGENT_RUNTIME_DIR="${dir}" FILL_MODE="${mode}" FILL_COMPACTION="${compaction}" FILL_WS="${WS}" node -e '
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
@@ -179,7 +188,7 @@ fs.writeFileSync(p, JSON.stringify(c, null, 2));'
     # one argument (d-request's is about 260,000 characters).
     body="${dir}/body-${n}.json"
     SENT="${dir}/sent-${n}.txt" BODY="${body}" MARK="$(printf 'TURN-%02d' "${n}")" CALLS="${calls}" FILES="${files}" node -e '
-const line = process.env.FILL_PASTE === "words" ? "word " : "the service restarted after the health check failed on node seven, then recovered ";
+const line = process.env.FILL_PASTE === "words" ? "word " : process.env.FILL_PASTE === "cjk" ? "系统记录了异常登录来源地址不在允许列表中" : "the service restarted after the health check failed on node seven, then recovered ";
 const pc = /^pc(\d+)$/.exec(process.env.CALLS);
 const length = pc ? Number(pc[1]) : Number(process.env.FILES);
 const paste = process.env.CALLS === "paste" || pc ? " Here is the log: " + line.repeat(Math.ceil(length / line.length) + 1).slice(0, length) : "";
@@ -249,6 +258,8 @@ printf '0 none\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-w8.txt"
 # turn with a 9,000-character paste (the full turn), then two turns. Summaries fail, so Pi's one recovery attempt
 # can't summarize the paste away and the turn ends in that form.
 printf '0 none\npaste 9000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-full.txt"
+# full-reasoning-line-*: the same with a 1,000-character paste (CJK, FILL_PASTE=cjk) on its second turn.
+printf '0 none\npaste 1000\n0 none\n0 none\n' >"${TEMP_RUNTIME}/plan-full-line.txt"
 # o36, o44: a llama.cpp-style server refusing every request over 36,000 or 44,000 characters (summaries too).
 { echo "6 $(files_of small 1 6)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-o36.txt"
 { echo "8 $(files_of small 1 8)"; echo "0 none"; echo "0 none"; } >"${TEMP_RUNTIME}/plan-o44.txt"
@@ -352,8 +363,12 @@ STUB_NO_USAGE=1 STUB_CUT_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation cut
 # the 65,536 window, 16,384) is below its catalog's (32,768).
 FILL_SNAPSHOTS=1 FILL_PASTE=words STUB_REASON_MARKER=TURN-02 STUB_SUMMARY=fail fill_conversation reason-cut-auto 302 auto_compact 65536 '{}' "${TEMP_RUNTIME}/plan-reason-cut.txt" >"${TEMP_RUNTIME}/reason-cut-auto.log" 2>&1 &
 STUB_REASON_MARKER=TURN-02 STUB_SUMMARY=short fill_conversation reason-short-w64-sliding 304 sliding_window 65536 '{}' "${TEMP_RUNTIME}/plan-cut.txt" >"${TEMP_RUNTIME}/reason-short-w64-sliding.log" 2>&1 &
+# full-reasoning-line-*: a reasoning stop at a budget Pi didn't cut (maxTokens 512) that only the line with Pi's 4,096
+# makes window-full.
+FILL_SNAPSHOTS=1 FILL_MAX_TOKENS=512 FILL_PASTE=cjk STUB_REASON_MARKER=TURN-02 STUB_SUMMARY=fail fill_conversation full-reasoning-line-sliding 306 sliding_window 16384 '{}' "${TEMP_RUNTIME}/plan-full-line.txt" >"${TEMP_RUNTIME}/full-reasoning-line-sliding.log" 2>&1 &
+FILL_SNAPSHOTS=1 FILL_MAX_TOKENS=512 FILL_PASTE=cjk STUB_REASON_MARKER=TURN-02 STUB_SUMMARY=fail fill_conversation full-reasoning-line-auto 308 auto_compact 16384 '{}' "${TEMP_RUNTIME}/plan-full-line.txt" >"${TEMP_RUNTIME}/full-reasoning-line-auto.log" 2>&1 &
 wait
-for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto too-large-restart-sliding too-large-restart-auto too-large-midrun-auto too-large-midrun-sliding too-large-answered-auto too-large-answered-sliding reason-short-sliding reason-short-auto reason-long-sliding reason-long-auto full-reasoning-full-sliding full-reasoning-full-auto reason-cut-auto reason-short-w64-sliding; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
+for name in a b c-obey-40000 c-obey-16384 c-ignore-short c-ignore-over c-lopsided d-request d-request-summarized d-band-sliding d-band-auto loop-sliding loop-auto f-mute e-secret w16-paste-sliding w16-paste-auto w16-reserve-sliding w16-reserve-auto w16-loop-sliding w16-loop-auto w8-sliding w8-auto cut-nousage full-nousage-all-sliding full-nousage-all-auto $(for f in empty one-token one-nousage llama400 ollama400 silent; do printf 'full-%s-sliding full-%s-auto ' "$f" "$f"; done) o36-sliding o36-auto o44-sliding o44-auto w4-sliding w4-auto cut-usage route-secret r16-many-sliding r16-many-auto nat-silent-sliding nat-silent-auto cert-sliding set-aside-sliding too-large-sliding too-large-auto too-large-restart-sliding too-large-restart-auto too-large-midrun-auto too-large-midrun-sliding too-large-answered-auto too-large-answered-sliding reason-short-sliding reason-short-auto reason-long-sliding reason-long-auto full-reasoning-full-sliding full-reasoning-full-auto reason-cut-auto reason-short-w64-sliding full-reasoning-line-sliding full-reasoning-line-auto; do tail -1 "${TEMP_RUNTIME}/${name}.log"; done
 
 # unit: the compaction handler called directly on crafted sessions (the built gateway, no model).
 node --input-type=module - "${PROJECT_ROOT}" >"${TEMP_RUNTIME}/unit.txt" 2>&1 <<'UNIT' || true
@@ -1464,10 +1479,24 @@ for (const name of ["reason-short-sliding", "reason-short-auto", "reason-long-sl
   const stops = r.requests.filter((q) => q.turn === 2 && q.kind === "turn");
   check(`${name}: the call and Pi's retry each stopped at a budget Pi cut, below the line by the provider's count`, stops.length === 2 && stops.every((q) => q.finish === "length" && q.budget > 1 && q.budget < 32768 && q.completion === q.budget && q.reasoning === q.completion && q.promptTokens + q.completion < 65536 - 4096), JSON.stringify(stops.map((q) => ({ finish: q.finish, promptTokens: q.promptTokens, budget: q.budget, completion: q.completion, reasoning: q.reasoning }))));
 }
-// The control: a reasoning stop at a full window is still window-full, and it reached the new line, not the 1-token one.
+// The control: a reasoning stop at a full window is still window-full, by the new rules, not the 1-token one. Pi cut
+// that call's budget, so it is full by the cut as well as by the line; full-reasoning-line-* below show the line alone.
 for (const name of ["full-reasoning-full-sliding", "full-reasoning-full-auto"]) {
   const last = read(name).requests.filter((q) => q.turn === 2 && q.kind === "turn").at(-1);
   check(`${name}: the full turn's last call wrote more than 1 token, all reasoning`, Boolean(last) && last.completion > 1 && last.reasoning === last.completion, last ? JSON.stringify({ promptTokens: last.promptTokens, completion: last.completion, reasoning: last.reasoning }) : "no call for turn 2");
+}
+// The line on its own (#750): turn 2 is window-full only because its request with the reply reached the window less
+// Pi's 4,096 (Pi didn't cut the budget). The note says to send it again, turn 3 opens with the sentence for both turns
+// and its previous-message clause, and turn 4 answers.
+for (const name of ["full-reasoning-line-sliding", "full-reasoning-line-auto"]) {
+  const r = read(name);
+  const sizes = noteSizes(r);
+  exactly(name, [ack(1), sizes.length === 1 ? TEXT.madeRoom(sizes[0]) : "(no note logged)", `To make room, the model no longer sees 2 turns of this conversation. They are still saved in the conversation. Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer. ${ack(3)}`, ack(4)]);
+  // Test the test: turn 2 made one call, stopped at the budget it asked for (512, the model's maxTokens: not cut),
+  // spent all of it on reasoning, and the request with the reply reached 16,384 less 4,096 but not 16,384 by the
+  // provider's count, so neither the cut nor a line without Pi's 4,096 makes it full.
+  const stops = r.requests.filter((q) => q.turn === 2 && q.kind === "turn");
+  check(`${name}: the full turn's one call stopped at a budget Pi didn't cut, at the line with Pi's 4,096 and under the window`, stops.length === 1 && stops.every((q) => q.finish === "length" && q.budget === 512 && q.completion === q.budget && q.reasoning === q.completion && q.promptTokens + q.completion >= 16384 - 4096 && q.promptTokens + q.completion < 16384), JSON.stringify(stops.map((q) => ({ finish: q.finish, promptTokens: q.promptTokens, budget: q.budget, completion: q.completion, reasoning: q.reasoning }))));
 }
 // A model smaller than the agent's instructions and tools (with Pi's 4,096): each turn says so once,
 // and nothing is compacted or retried for it.

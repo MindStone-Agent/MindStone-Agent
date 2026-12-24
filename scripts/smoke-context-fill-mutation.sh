@@ -5,7 +5,7 @@
 # build failure is never a kill). Every mutant is parse-swept first (TypeScript, syntax only). The working tree is
 # never changed: mutants are built in a temporary copy that links node_modules and vendor. A mutant whose checks start
 # "chat-stream: " is run against scripts/smoke-chat-stream.sh instead, which stops at its first failure: it is killed
-# when that failure is the line named, exactly. Binds the smokes' ports (base+170 to base+305, base+47 and base+48).
+# when that failure is the line named, exactly. Binds the smokes' ports (base+170 to base+309, base+47 and base+48).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -69,7 +69,7 @@ the length rule needs a full window for a one-token stop|packages/mindstone-gate
 the fullness count leaves out cached tokens|packages/mindstone-gateway/src/pi-session-executor.ts|    const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;|    const used = usage.input + usage.cacheWrite + usage.output;|unit: window-full rule: cached tokens count toward the window
 the fullness count leaves out cache writes|packages/mindstone-gateway/src/pi-session-executor.ts|    const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;|    const used = usage.input + usage.cacheRead + usage.output;|unit: window-full rule: cache writes count toward the window
 the fullness count leaves out the output|packages/mindstone-gateway/src/pi-session-executor.ts|    const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;|    const used = usage.input + usage.cacheRead + usage.cacheWrite;|unit: window-full rule: the output counts toward the window
-the fullness line leaves out Pi's 4,096|packages/mindstone-gateway/src/pi-session-executor.ts|used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;|used >= contextWindow;|full-reasoning-full-sliding: every turn says exactly what it should;full-reasoning-full-auto: every turn says exactly what it should;unit: window-full rule: reasoning that reached the window less Pi's 4,096 is full
+the fullness line leaves out Pi's 4,096|packages/mindstone-gateway/src/pi-session-executor.ts|used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;|used >= contextWindow;|full-reasoning-line-sliding: every turn says exactly what it should;full-reasoning-line-auto: every turn says exactly what it should;unit: window-full rule: reasoning that reached the window less Pi's 4,096 is full
 the fullness line is one token too high|packages/mindstone-gateway/src/pi-session-executor.ts|used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;|used > contextWindow - PI_CONTEXT_SAFETY_TOKENS;|unit: window-full rule: reasoning that reached the window less Pi's 4,096 is full
 a reasoning stop with no known window counts as full|packages/mindstone-gateway/src/pi-session-executor.ts|const near = contextWindow > 0 && used >= |const near = used >= |unit: window-full rule: a reasoning stop on a model with no known window is not full
 the predicate counts thinking as nothing written|packages/mindstone-gateway/src/pi-session-executor.ts|    else if (part?.type === "thinking" && typeof part.thinking === "string") written += part.thinking.trim().length;|    else if (part?.type === "thinking" && Number.isNaN(0)) written += 0;|unit: window-full rule: a length stop with no usage that wrote thinking is not full
