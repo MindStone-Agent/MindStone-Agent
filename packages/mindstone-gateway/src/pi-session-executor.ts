@@ -606,10 +606,14 @@ const PI_COMPACTION_FAILURES: Array<[string, string]> = [
 
 /**
  * A summary or compaction failure as the gateway logs it (#642): Pi's own reason when it is one of its fixed messages,
- * otherwise only the provider's HTTP status, a known error code or type, and the message's length. A provider's own
- * words never reach the log, masked or not: they can echo what was sent.
+ * the gateway's own words for a model that wrote nothing, otherwise only the provider's HTTP status, a known error code
+ * or type, and the message's length. A provider's own words never reach the log, masked or not: they can echo what was
+ * sent.
  */
 export function compactionErrorText(text: string): string {
+  // The stop reason those words may carry is left out: a pi-messages backend's own event sets it, unchecked
+  // (vendor/pi/packages/ai/src/api/pi-messages.ts, the "done" case).
+  if (text === PI_SESSION_NO_TEXT_DETAIL || text.startsWith(`${PI_SESSION_NO_TEXT_DETAIL} (stop reason: `)) return PI_SESSION_NO_TEXT_DETAIL;
   const known = PI_COMPACTION_FAILURES.find(([phrase]) => text.includes(phrase));
   if (known) return known[1];
   const status = text.match(/(?:^|failed: )([1-5]\d\d)\b/)?.[1];

@@ -3,8 +3,9 @@
 # built, and scripts/smoke-context-fill.sh must fail on every check named for that mutant. A mutant that leaves the
 # smoke green, fails it only some other way, stops it early, or doesn't parse or build fails this check (a crash or a
 # build failure is never a kill). Every mutant is parse-swept first (TypeScript, syntax only). The working tree is
-# never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's ports
-# (base+170 to base+289).
+# never changed: mutants are built in a temporary copy that links node_modules and vendor. A mutant whose checks start
+# "chat-stream: " is run against scripts/smoke-chat-stream.sh instead, which stops at its first failure: it is killed
+# when that failure is the line named, exactly. Binds the smokes' ports (base+170 to base+289, base+47 and base+48).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -31,6 +32,10 @@ build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/bui
 run_smoke() {
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-context-fill.sh >"${WORK}/smoke.log" 2>&1) || return 1
   grep -q "^Context fill smoke test passed.$" "${WORK}/smoke.log"
+}
+run_chat_stream() {
+  (cd "${WORK}/tree" && ./scripts/smoke-chat-stream.sh >"${WORK}/chat-stream.log" 2>&1) || return 1
+  grep -q "^PASS: " "${WORK}/chat-stream.log"
 }
 
 # name | file | text to find (exactly once; \n is a line break) | replacement | the checks that must all fail (the
@@ -93,6 +98,7 @@ an answered request counts as not answered in the clause|packages/mindstone-gate
 the answered look-ahead stops at the first compaction|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|branch.slice(newestRequest + 1, answerEnd).some(answeredEntry);|branch.slice(newestRequest + 1, first).some(answeredEntry);|unit: set-aside sentence: a request answered after a compaction written during its turn gets no previous-message clause
 the fallback keeps an answer without its question|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|firstKeptEntryId: keepFrom === undefined ? null : (branch[keepFrom]!.id as string), omitted: [],|firstKeptEntryId: keepFrom === undefined ? (branch.at(-1)!.id as string) : (branch[keepFrom]!.id as string), omitted: [],|unit: between turns, when not even the newest whole turn fits, the fallback keeps nothing, never its answer without its question;too-large-answered-auto: the next turn is never sent the answered turn's reply without its question;too-large-answered-sliding: the next turn is never sent the answered turn's reply without its question
 the summary's compaction keeps an answer without its question|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|firstKeptEntryId = keepFrom === undefined ? null : branch[keepFrom]?.id ?? firstKeptEntryId;|firstKeptEntryId = keepFrom === undefined ? branch.at(-1)?.id : branch[keepFrom]?.id ?? firstKeptEntryId;|unit: between turns, when what Pi keeps is over the window and not even the newest whole turn fits, the summary's compaction keeps nothing
+the no-text phrase is masked in the route log|packages/mindstone-gateway/src/pi-session-executor.ts| return PI_SESSION_NO_TEXT_DETAIL;| return ["provider error", `${text.length} characters`].join(", ");|chat-stream: the gateway log does not have a line for each of the 12 turns whose model returned no text
 EOT
 
 # mutate <file> <find> <replace> <target>: the edit, refused unless the text is there exactly once.
@@ -131,6 +137,8 @@ anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "
 if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; grep -E "^FAIL" "${WORK}/smoke.log" | head -5; tail -10 "${WORK}/smoke.log"; exit 1; fi
 anchors_only || CHECKS="$(grep -cE "^(ok|FAIL) " "${WORK}/smoke.log")"
 anchors_only || echo "unmutated copy: smoke passes (${CHECKS} checks)"
+if ! anchors_only && ! run_chat_stream; then echo "the unmutated copy fails the chat-stream smoke:"; grep -E "^FAIL" "${WORK}/chat-stream.log" | head -3; tail -10 "${WORK}/chat-stream.log"; exit 1; fi
+anchors_only || echo "unmutated copy: chat-stream smoke passes"
 
 survivors=()
 total=0
@@ -151,6 +159,16 @@ while IFS= read -r line; do
   fi
   if anchors_only; then anchors_ok; continue; fi
   if ! build; then echo "DOES NOT BUILD: ${name}"; tail -5 "${WORK}/build.log"; survivors+=("${name} (does not build)"); continue; fi
+  if [[ "${expected}" == "chat-stream: "* ]]; then
+    if run_chat_stream; then echo "SURVIVED: ${name}"; survivors+=("${name}"); continue; fi
+    if grep -qxF "FAIL: ${expected#chat-stream: }" "${WORK}/chat-stream.log"; then
+      echo "killed: ${name} (chat-stream FAIL: ${expected#chat-stream: })"
+    else
+      echo "FAILED ANOTHER WAY: ${name} (expected chat-stream FAIL: ${expected#chat-stream: })"; grep -E "^FAIL" "${WORK}/chat-stream.log" | head -3
+      survivors+=("${name} (not killed by its check)")
+    fi
+    continue
+  fi
   if run_smoke; then
     echo "SURVIVED: ${name}"; survivors+=("${name}")
     continue
