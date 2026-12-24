@@ -795,20 +795,33 @@ const tooLargeCase = async (how) => {
     const got = exec.piSentOutputLimit(payload);
     check(`sent output limit: ${name}`, got === expected, `${got} (expected ${expected})`);
   }
-  // The limit read for a message is the one in force when it ended: a request sent after it (a summary's) doesn't
-  // change it, and the next message's end takes the newer one.
+  // The limit read for a message is the one in force when it ended: a later call's request doesn't change it, and the
+  // next message's end takes the newer one. Each call goes through the session's stream function, as Pi's agent loop
+  // sends it, with the agent's onPayload in its options; the stand-in sends one request per limit it is given.
+  const guarded = () => {
+    const agent = { streamFunction: async (model, context, options) => { for (const limit of context.limits) await options?.onPayload?.({ model: "m", messages: [], max_tokens: limit }, model); return {}; } };
+    const sent = exec.guardPiSessionProviderPayloads({ agent });
+    const call = (...limits) => agent.streamFunction({ provider: "fill", id: "fill-model" }, { limits }, { onPayload: agent.onPayload });
+    return { sent, call };
+  };
   {
-    const session = { agent: {} };
-    const sent = exec.guardPiSessionProviderPayloads(session);
-    const model = { provider: "fill", id: "fill-model" };
-    await session.agent.onPayload({ model: "m", messages: [], max_tokens: 8000 }, model);
+    const { sent, call } = guarded();
+    await call(8000);
     const before = sent.inForce();
     sent.messageEnded();
-    await session.agent.onPayload({ model: "m", messages: [], max_tokens: 2000 }, model);
+    await call(2000);
     const kept = sent.inForce();
     sent.messageEnded();
     const next = sent.inForce();
     check("sent output limit: the one in force at the message's end is kept when a later request is sent", before === undefined && kept === 8000 && next === 2000, JSON.stringify({ before, kept, next }));
+  }
+  // Pi's cache warmer replays a call's request with maxTokens 1 through that call's onPayload while its reply streams:
+  // the call's limit stays the one its first request sent.
+  {
+    const { sent, call } = guarded();
+    await call(8000, 1);
+    sent.messageEnded();
+    check("sent output limit: a cache warmer replay in the same call (maxTokens 1) doesn't replace the call's first limit", sent.inForce() === 8000, JSON.stringify({ inForce: sent.inForce() }));
   }
   // The log line for a length stop says what the rule counts: at most 1 token of text, the output with reasoning larger.
   {
@@ -1445,10 +1458,11 @@ for (const name of ["reason-short-sliding", "reason-short-auto", "reason-long-sl
   const sizes = noteSizes(r);
   const w = windowFull(r).map((c) => record(c).windowFull);
   check(`${name}: one note sized by the provider's count, and the gateway's compaction says the turn's own request filled the window`, sizes.length === 1 && sizes[0].floor === false && sizes[0].window === 65536 && w.length === 1 && w[0]?.ownTurnOnly === true && w[0]?.floor === false, JSON.stringify({ sizes, w }));
-  // Test the test: every turn-2 call stopped at a budget Pi cut (below 32,768), spent all of it on reasoning, and stayed
-  // under the line (65,536 less 4,096) by the provider's count, so only the cut makes it full.
+  // Test the test: turn 2 made two calls (its own and Pi's retry), each stopped at a budget Pi cut (below 32,768),
+  // spent all of it on reasoning, and stayed under the line (65,536 less 4,096) by the provider's count, so only the
+  // cut makes it full.
   const stops = r.requests.filter((q) => q.turn === 2 && q.kind === "turn");
-  check(`${name}: each reasoning stop spent a budget Pi cut, below the line by the provider's count`, stops.length >= 1 && stops.every((q) => q.finish === "length" && q.budget > 1 && q.budget < 32768 && q.completion === q.budget && q.reasoning === q.completion && q.promptTokens + q.completion < 65536 - 4096), JSON.stringify(stops.map((q) => ({ finish: q.finish, promptTokens: q.promptTokens, budget: q.budget, completion: q.completion, reasoning: q.reasoning }))));
+  check(`${name}: the call and Pi's retry each stopped at a budget Pi cut, below the line by the provider's count`, stops.length === 2 && stops.every((q) => q.finish === "length" && q.budget > 1 && q.budget < 32768 && q.completion === q.budget && q.reasoning === q.completion && q.promptTokens + q.completion < 65536 - 4096), JSON.stringify(stops.map((q) => ({ finish: q.finish, promptTokens: q.promptTokens, budget: q.budget, completion: q.completion, reasoning: q.reasoning }))));
 }
 // The control: a reasoning stop at a full window is still window-full, and it reached the new line, not the 1-token one.
 for (const name of ["full-reasoning-full-sliding", "full-reasoning-full-auto"]) {

@@ -455,7 +455,8 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * their request carries the session's history as text, so a token in it fails them too. The stream
  * function is wrapped to give such a call the neutralizer only: it doesn't run extensions' hooks or
  * the classification backstop, which Pi never ran for it (the classified runtime still checks the
- * model). A call that brings its own onPayload (a turn) is passed on as it is.
+ * model). A call that brings its own onPayload (a turn) keeps it: that hook runs on every request of the call and its
+ * result is sent, and only the call's first request is read for its output limit (#755).
  *
  * The model sees rewritten tokens full-width, so it can copy that form into an edit or write. Before
  * each tool call runs, its file-content arguments get the raw form back for what the latest turn
@@ -487,9 +488,12 @@ export function piSentOutputLimit(payload: unknown): number | undefined {
 }
 
 /**
- * The output limits a session's turn requests sent (#755, guardPiSessionProviderPayloads). `messageEnded()` is called
- * when an assistant message ends and keeps the limit of the newest request then; `inForce()` gives that kept limit, so
- * a request sent after the message (a summary's, say) never changes what the message is read against.
+ * The output limits a session's turn calls sent (#755, guardPiSessionProviderPayloads). Each call's limit is the one
+ * its first request sent: Pi's cache warmer replays a call's request with maxTokens 1 while its reply streams (and
+ * between turns), through the same onPayload, and that replay is never read as the call's limit. `messageEnded()` is
+ * called when an assistant message ends and keeps the newest call's limit then; `inForce()` gives that kept limit, so a
+ * request sent after the message (a later call's, or a cache warmer replay) never changes what the message is read
+ * against.
  */
 export interface PiSentOutputLimits {
   messageEnded(): void;
@@ -497,7 +501,7 @@ export interface PiSentOutputLimits {
 }
 
 export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): PiSentOutputLimits {
-  // The limit the newest turn request sent, and the one kept when the latest assistant message ended.
+  // The limit the newest turn call's first request sent, and the one kept when the latest assistant message ended.
   let latestSentLimit: number | undefined;
   let sentLimitAtMessageEnd: number | undefined;
   const limits: PiSentOutputLimits = {
@@ -519,14 +523,32 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
     // turn's level, against the model actually called. Off (no scope), nothing is read.
     const refused = checkClassifiedPayload(piModelId(model), outgoing);
     if (refused) throw new Error(CLASSIFICATION_REFUSAL_MARKER);
-    latestSentLimit = piSentOutputLimit(outgoing);
     return outgoing;
   };
   const stream = agent.streamFunction;
   if (typeof stream === "function") {
-    agent.streamFunction = (model, context, options) => stream.call(agent, model, context, options?.onPayload
-      ? options
-      : { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
+    agent.streamFunction = (model, context, options) => {
+      const turnPayload = options?.onPayload as ((payload: unknown, model: unknown) => unknown) | undefined;
+      // A call with no onPayload of its own (Pi's compaction and branch summaries) gets the neutralizer only, and
+      // sends no limit the rule reads.
+      if (!turnPayload) return stream.call(agent, model, context, { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
+      // A turn call (a reply, a call after tool results, Pi's retry): its limit is the one its first request sent. Pi's cache warmer
+      // is started with this call's options (sdk.ts) and replays them with maxTokens 1 through the same onPayload, so
+      // every later request of the call is passed on and never read.
+      latestSentLimit = undefined;
+      let read = false;
+      return stream.call(agent, model, context, {
+        ...options,
+        onPayload: async (payload: unknown, payloadModel: unknown) => {
+          const outgoing = await turnPayload(payload, payloadModel);
+          if (!read) {
+            read = true;
+            latestSentLimit = piSentOutputLimit(outgoing === undefined ? payload : outgoing);
+          }
+          return outgoing;
+        },
+      });
+    };
   }
   // The way back: an edit or write tool call's file content gets the raw form of what that request
   // rewrote, before the tool runs (the built-ins and the sandbox's alike) and before extensions'
