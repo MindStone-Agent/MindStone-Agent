@@ -4887,7 +4887,8 @@ async function runConfiguredRouteUncounted(input: {
     // it); a provider's words keep their cap.
     const text = modelFailed ? keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
     // The log never carries a provider's words (#642): a refusal this process built, its own words for a model that
-    // wrote nothing, or the failure's HTTP status, a known error code and its length (compactionErrorText). The transcript entry below keeps the masked text.
+    // wrote nothing, or the failure's HTTP status, a known error code and its length (compactionErrorText). The
+    // transcript entry below keeps the masked text.
     if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${keyRefusalIn(error.message) ?? compactionErrorText(error.message)}`);
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
