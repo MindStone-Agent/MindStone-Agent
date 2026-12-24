@@ -16,6 +16,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ### Fixed
 - **The README's memory setup for OpenAI and OpenAI-compatible endpoints now tells Docker users to use `EMBEDDER_API_KEY` (and `EMBEDDER_BASE_URL`) in `gateway.env`** (#753). It said `OPENAI_API_KEY`, which by default the gateway removes, with the other hosted provider keys, from the environment it inherits, so memory's embedder never got the key. The README now says so, and says what works on a native install. Docs only.
 - **The README now names the two variables an Ollama Cloud key can be read from** (#753). It said any name ending in `_API_KEY` works; the gateway accepts only `MINDSTONE_OLLAMA_CLOUD_API_KEY` or `OLLAMA_API_KEY` for Ollama Cloud and refuses any other, as the API reference says. Docs only.
+- **A reasoning model that spends its whole reply budget on reasoning is no longer treated as if the conversation filled its window (#750).**
+  - **What happened.** In `pi-session` routing, on a provider that reports reasoning tokens (Anthropic's, OpenAI's and Google's APIs, including Azure OpenAI, Vertex and Codex, and OpenAI-compatible servers that send them), an answer that stopped at the length limit with at most one token of text, the rest of it reasoning, was read as a full window. A short chat got the note that the conversation was too long for the model. In a longer one, the gateway's compaction after the note set the oldest turns aside although they fit.
+  - **What counts as full now.** Such a stop counts as a full window only when the request and the reply together reached the model's window less the 4,096 tokens Pi keeps for every reply. The request is measured as the provider's count, cached and cache-write tokens included. A model whose window isn't known is never called full for its reasoning.
+  - **What the turn gets otherwise.** The turn is answered as it was on 0.3.16-beta: when it wrote no text, "the model returned no text (stop reason: length)"; when it wrote one token of text, that token. The gateway gives no window-full note, compacts nothing and sets nothing aside.
+  - **What is read as before.** An answer that stopped after one token or none, and one from a provider that reports no usage (at most 8 characters written), are read as before.
+  - This resolves the 0.3.17-beta known limit. `npm run smoke:context-fill`, `npm run smoke:context-fill-mutation`.
 
 ## [0.3.17-beta] - 2026-12-24
 

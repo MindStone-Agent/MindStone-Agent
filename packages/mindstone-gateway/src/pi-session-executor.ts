@@ -748,13 +748,14 @@ export type PiWindowFullForm = "overflow" | "length_usage" | "length_no_usage";
  * after it and the log line all use. Its last call called no tool, and:
  * - Pi's own classifier calls it an overflow (a provider's refusal as too big, a silent overflow whose input is over the
  *   window, or a length stop with no output at a full window), and it wrote nothing; or
- * - it stopped at "length", the provider reported usage, and it wrote at most 1 token (its output less its reasoning:
- *   with usage, characters are never counted); or
+ * - it stopped at "length", the provider reported usage, and it wrote at most 1 token in all; or it wrote more, all but
+ *   at most 1 token of it reasoning, and the request with the output reached the window less PI_CONTEXT_SAFETY_TOKENS
+ *   (#750). With usage, characters are never counted; or
  * - it stopped at "length", the provider reported no usage, and it wrote at most PI_MUTE_MAX_WRITTEN_CHARS characters
  *   (text and thinking).
  */
 export function piWindowFullTurn(
-  message: { stopReason?: unknown; errorMessage?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; reasoning?: unknown }; content?: unknown } | undefined,
+  message: { stopReason?: unknown; errorMessage?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; reasoning?: unknown }; content?: unknown } | undefined,
   contextWindow: number,
   isContextOverflow?: PiContextOverflowCheck,
 ): PiWindowFullForm | undefined {
@@ -762,7 +763,7 @@ export function piWindowFullTurn(
   const output = piAssistantOutput(message);
   if (output.calledTool) return undefined;
   const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
-  const usage = { input: count(message.usage?.input), output: count(message.usage?.output), cacheRead: count(message.usage?.cacheRead), cacheWrite: 0, totalTokens: 0, reasoning: count(message.usage?.reasoning) };
+  const usage = { input: count(message.usage?.input), output: count(message.usage?.output), cacheRead: count(message.usage?.cacheRead), cacheWrite: count(message.usage?.cacheWrite), totalTokens: 0, reasoning: count(message.usage?.reasoning) };
   if (isContextOverflow && output.written === 0) {
     try {
       if (isContextOverflow({ ...message, usage }, contextWindow > 0 ? contextWindow : undefined)) return "overflow";
@@ -772,7 +773,18 @@ export function piWindowFullTurn(
   }
   if (message.stopReason !== "length") return undefined;
   const reported = usage.input + usage.cacheRead + usage.output > 0;
-  if (reported) return Math.max(0, usage.output - usage.reasoning) <= 1 ? "length_usage" : undefined;
+  if (reported) {
+    // At most 1 token written in all: a reply budget of 1 (Pi's floor when its estimate fills the window) or the
+    // provider's own window. No model with a real budget stops there.
+    if (usage.output <= 1) return "length_usage";
+    // More was written, all of it (or all but 1 token) reasoning: full only when the request and the output reached
+    // the window less the 4,096 Pi keeps out of every reply budget. A stop at a budget Pi cut reaches that line only
+    // when the provider counts the request at least as Pi estimated it; one Pi estimated high (reasoning it counted
+    // but the provider isn't sent again) falls below it and is answered as a reply with no text (#750).
+    const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
+    const near = contextWindow > 0 && used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;
+    return Math.max(0, usage.output - usage.reasoning) <= 1 && near ? "length_usage" : undefined;
+  }
   return output.written <= PI_MUTE_MAX_WRITTEN_CHARS ? "length_no_usage" : undefined;
 }
 
