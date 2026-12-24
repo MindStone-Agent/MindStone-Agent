@@ -16,6 +16,10 @@
 #     both routing modes say the refusal, naming both variables, never as a missing key
 #   - a key command that fails (allowed only with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1): both routing modes say
 #     Pi's error without the command's text
+#   - a provider with no key at all: both routing modes say it has no credentials
+#   - the route log line: a refusal the gateway built (a missing key, no credentials, a refused key source) is logged
+#     whole; Pi's words (a header's unset variable, a failed key command) only as status, code and length
+#   - each failed turn writes a routing_failed transcript entry with no seeded value and no command text
 #   - no answer or log line of a turn that doesn't reach the provider carries a seeded value or the command's text
 #   - the variable set and the gateway restarted: the stub gets the turn with Authorization: Bearer <value>
 # Each check fails with "FAIL <case>: <what>", the names the mutation harness looks for. SMOKE_KEEP_GOING=1 runs
@@ -158,8 +162,8 @@ stub_pid=$!
 
 # One owner turn, checked. TURN_EXPECT: "missing" (the answer names the provider and each of TURN_VARS, the stub
 # gets nothing, a route log line names the model and the variables), "refused" (the same, but the answer is the key
-# source refusal, never a missing key), "header" (the answer is Pi's own error naming TURN_VARS, the stub gets
-# nothing), "command" (the answer is Pi's error for a key command that failed, without the command's text),
+# source refusal, never a missing key), "nocreds" (the answer says the provider has no credentials), "header" (the
+# answer is Pi's own error naming TURN_VARS, the stub gets nothing), "command" (the answer is Pi's error for a key command that failed, without the command's text),
 # "nothing-sent" (only that the stub gets nothing), or "reach" (the stub gets the turn with Authorization: Bearer
 # TURN_BEARER and the reply is the stub's). On every case but "reach", neither the answer nor the gateway log since
 # the turn carries KEY_VALUE, STORED_ENV_VALUE or COMMAND_TEXT.
@@ -170,6 +174,7 @@ const gatewayLog = `${MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`;
 const logOffset = fs.existsSync(gatewayLog) ? fs.statSync(gatewayLog).size : 0;
 const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const stubBefore = stubLines().length;
+const turnStarted = new Date().toISOString();
 const response = await fetch(`http://127.0.0.1:${GATEWAY_PORT}/v1/chat/completions`, {
   method: "POST",
   headers: { authorization: `Bearer ${SMOKE_GW_TOKEN}`, "content-type": "application/json", "x-mindstone-conversation-id": `missing-key-${TURN_LABEL.replace(/[^a-z0-9]+/gi, "-")}` },
@@ -207,7 +212,7 @@ if (TURN_EXPECT === "reach") {
       if (log.includes(value)) problems.push(`the gateway log carries ${name}`);
     }
   }
-  if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused" || TURN_EXPECT === "header" || TURN_EXPECT === "command") {
+  if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused" || TURN_EXPECT === "header" || TURN_EXPECT === "command" || TURN_EXPECT === "nocreds") {
     if (response.status !== 500) problems.push(`the turn answered ${response.status}, not 500: ${shown}`);
     if (message.includes("MindStone routing failed")) problems.push(`the answer is the generic routing failure: ${shown}`);
     if (!message.includes(`"${provider}"`)) problems.push(`the answer doesn't name the provider: ${shown}`);
@@ -218,9 +223,40 @@ if (TURN_EXPECT === "reach") {
     if (!message.includes("isn't used")) problems.push(`the answer isn't the key source refusal: ${shown}`);
     if (message.includes("has no API key")) problems.push(`the refused variable was said as a missing API key: ${shown}`);
   }
+  if (TURN_EXPECT === "nocreds" && !message.includes("has no credentials")) problems.push(`the answer doesn't say the provider has no credentials: ${shown}`);
   if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused") {
     const line = log.split("\n").find((entry) => entry.includes("[route]") && entry.includes(TURN_MODEL) && vars.every((name) => names(entry, name)));
     if (!line) problems.push("no route log line names the model and the variable");
+  }
+  // The route log line (#642): a refusal the gateway built from its own templates is logged whole; Pi's words (a
+  // header's unset variable, a key command that failed) only as the status, a known code and the length.
+  const routeLines = log.split("\n").filter((entry) => entry.includes("[route]") && entry.includes(`${TURN_MODEL}): `));
+  if (TURN_EXPECT === "missing" || TURN_EXPECT === "refused" || TURN_EXPECT === "nocreds") {
+    const refusal = message.replace(/^the model call failed: /, "");
+    if (!refusal || !routeLines.some((entry) => entry.endsWith(`): ${refusal}`))) problems.push(`the route log line doesn't carry the refusal whole: ${routeLines.join(" | ").slice(0, 400) || "(no route line)"}`);
+  }
+  if (TURN_EXPECT === "header" || TURN_EXPECT === "command") {
+    if (!routeLines.length || !routeLines.every((entry) => /\): provider error(, status \d{3})?(, code [\w.-]+)?, \d+ characters$/.test(entry))) problems.push(`the route log line isn't Pi's error reduced to status, code and length: ${routeLines.join(" | ").slice(0, 400) || "(no route line)"}`);
+  }
+  // The turn's transcript entry (routing_failed) is written, and carries no seeded value and no command text.
+  if (TURN_EXPECT !== "nothing-sent") {
+    const entries = [];
+    const walk = (dir) => {
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = `${dir}/${item.name}`;
+        if (item.isDirectory()) walk(full);
+        else if (item.name.endsWith(".jsonl")) for (const raw of fs.readFileSync(full, "utf8").split("\n")) {
+          let entry;
+          try { entry = JSON.parse(raw); } catch { continue; }
+          if (entry?.metadata?.event === "routing_failed" && typeof entry.timestamp === "string" && entry.timestamp >= turnStarted) entries.push(entry);
+        }
+      }
+    };
+    walk(MINDSTONE_AGENT_RUNTIME_DIR);
+    if (!entries.length) problems.push("the turn wrote no routing_failed transcript entry");
+    for (const [name, value] of [["KEY_VALUE", KEY_VALUE], ["STORED_ENV_VALUE", STORED_ENV_VALUE], ["COMMAND_TEXT", COMMAND_TEXT]]) {
+      if (value && entries.some((entry) => JSON.stringify(entry).includes(value))) problems.push(`the transcript entry carries ${name}`);
+    }
   }
   if (TURN_EXPECT === "command" && !message.includes("from shell command")) problems.push(`the answer isn't Pi's error for a key command that failed: ${shown}`);
   if (TURN_EXPECT === "header" && message.includes("has no API key")) problems.push(`the header variable's error was said as a missing API key: ${shown}`);
@@ -421,6 +457,16 @@ turn "pi command key" smoke-command/m1 command
 set_routing pi-session smoke-command/m1
 start_gateway commands
 turn "pi-session command key" smoke-command/m1 command
+
+# 7d. A provider with no key at all (no apiKey, no stored key, no sign-in): both routing modes say it has no
+# credentials, nothing is sent, and the route logs that answer whole.
+edit_provider smoke-nocreds "{\"baseUrl\": \"http://127.0.0.1:${STUB_PORT}/nocreds/v1\", \"api\": \"openai-completions\", \"models\": [{\"id\": \"m1\"}]}"
+set_routing pi smoke-nocreds/m1
+start_gateway set
+turn "pi no credentials" smoke-nocreds/m1 nocreds
+set_routing pi-session smoke-nocreds/m1
+start_gateway set
+turn "pi-session no credentials" smoke-nocreds/m1 nocreds
 cp -p "${SCRATCH}/models.before-7b.json" "${PI_CODING_AGENT_DIR}/models.json"
 
 # 8. The variable set, the gateway restarted: the same registration carries the turn, with the value as the bearer.
