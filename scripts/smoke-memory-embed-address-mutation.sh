@@ -82,6 +82,8 @@ the doctor doesn't read OLLAMA_API_KEY@@    if (address && env.OLLAMA_API_KEY?.t
 the doctor's Ollama key warning is never added@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && env.OLLAMA_API_KEY === "\u0000" && !env.EMBEDDER_API_KEY?.trim()) {@@doctor: OLLAMA_API_KEY set and memory on ollama:@@doctor/doctor.ts
 the doctor's Ollama key warning shows the address as written@@memory embeds with Ollama at ${displayEmbeddingUrl(address)}@@memory embeds with Ollama at ${address}@@doctor: the Ollama key warning shows the address masked@@doctor/doctor.ts
 the doctor's Ollama key warning ignores EMBEDDER_API_KEY@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && env.OLLAMA_API_KEY?.trim()) {@@doctor: no Ollama key warning when EMBEDDER_API_KEY is set@@doctor/doctor.ts
+the doctor's Ollama key warning takes a blank EMBEDDER_API_KEY as set@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {@@    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY) {@@doctor: no Ollama key warning when EMBEDDER_API_KEY is set@@doctor/doctor.ts
+the embedder spec trims a non-string config@@  const configured: unknown = config?.memory?.embeddingProvider;\n  return (typeof configured === "string" ? configured.trim() : "") || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");@@  return config?.memory?.embeddingProvider?.trim() || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");@@doctor: a non-string memory.embeddingProvider still gives a report
 EOT
 
 survivors=()

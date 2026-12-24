@@ -89,7 +89,8 @@ Ollama Cloud (`ollama-cloud`) has the same kind of rule, and is reported the sam
 
 Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is one of Ollama Cloud's
 two variables. It is not taken for the local `ollama` provider, and memory's `ollama:` embedder doesn't read it:
-the embedder's key, for an Ollama that needs one, is `EMBEDDER_API_KEY`.
+the embedder's key, for an Ollama that needs one, is `EMBEDDER_API_KEY`, sent only to an address the gateway's
+host set (a variable, or the default), never to a saved provider address.
 
 ### Stored secrets: owner and address
 

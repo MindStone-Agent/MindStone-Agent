@@ -248,10 +248,11 @@ pass "the embedder address is shown masked: the Test's answer, the audit entry, 
 # --- 8. A native gateway with OLLAMA_BASE_URL set (an address the host set) and keys exported in env.local, read
 # through scripts/env.sh as a real gateway reads them. The memory Test and a chat turn's index update embed at
 # the stub, which logs whether each request had an Authorization header. OLLAMA_API_KEY alone: none has one.
-# With EMBEDDER_API_KEY exported too: each has one (the control, so the first run can fail).
+# With EMBEDDER_API_KEY exported too: each has one (the control, so the first run can fail). The doctor shows
+# memory.embedding.ollamaApiKey in the first run (proof the gateway got OLLAMA_API_KEY) and not in the second.
 HOST_SET_URL="http://127.0.0.1:${STUB_PORT}/v1"
 keyed_run() {
-  local label="$1" lines="$2" turn="$3"
+  local label="$1" lines="$2" turn="$3" warning="$4"
   printf '%s\n' "${lines}" > "${TEMP_RUNTIME}/runtime/env.local"
   chmod 600 "${TEMP_RUNTIME}/runtime/env.local"
   : > "${STUB_LOG}"
@@ -271,16 +272,21 @@ keyed_run() {
   [[ "${code}" == 200 ]] || fail "the chat turn failed (${label}, ${code}): $(cat "${BODY}")"
   for _ in $(seq 1 40); do [[ "$(stub_embeds nomic-embed-text)" -gt "${before}" ]] && break; sleep 0.25; done
   [[ "$(stub_embeds nomic-embed-text)" -gt "${before}" ]] || fail "the chat turn should be embedded at ${HOST_SET_URL} (${label}): $(grep -iE 'embed|recall' "${GATEWAY_LOG}" | tail -3)"
+  expect "$(get /admin/doctor)" 200 "doctor (${label})"
+  node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).report;
+const shown = r.checks.some((c) => c.id === "memory.embedding.ollamaApiKey");
+if (shown !== (process.argv[2] === "shown")) { console.error(`memory.embedding.ollamaApiKey: expected ${process.argv[2]}, ids: ${r.checks.map((c) => c.id).join(" ")}`); process.exit(1); }' "${BODY}" "${warning}" || fail "the doctor's Ollama key warning should be ${warning} (${label})"
   kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; gateway_pid=""
   kill "${stub_pid}" >/dev/null 2>&1 || true; wait "${stub_pid}" >/dev/null 2>&1 || true; stub_pid=""
 }
 embed_lines() { grep '^request POST /v1/embeddings ' "${STUB_LOG}" || true; }
 # How many embed lines don't end in $1 (grep -c reads its whole input, so no early exit under pipefail).
 embed_lines_without() { embed_lines | grep -vc " $1\$" || true; }
-keyed_run "OLLAMA_API_KEY only" 'export OLLAMA_API_KEY="memory-embed-native-fake-cloud-key"' native-keys-1
+keyed_run "OLLAMA_API_KEY only" 'export OLLAMA_API_KEY="memory-embed-native-fake-cloud-key"' native-keys-1 shown
 [[ "$(embed_lines | wc -l | tr -d ' ')" -ge 2 ]] || fail "the Test and the turn should each embed (OLLAMA_API_KEY only): $(embed_lines | tr '\n' ';')"
 if [[ "$(embed_lines_without auth=none)" != 0 ]]; then fail "an embed request carried Authorization with only OLLAMA_API_KEY exported: $(embed_lines | tr '\n' ';')"; fi
-keyed_run "EMBEDDER_API_KEY too" "$(printf '%s\n%s' 'export OLLAMA_API_KEY="memory-embed-native-fake-cloud-key"' 'export EMBEDDER_API_KEY="memory-embed-native-fake-embedder-key"')" native-keys-2
+keyed_run "EMBEDDER_API_KEY too" "$(printf '%s\n%s' 'export OLLAMA_API_KEY="memory-embed-native-fake-cloud-key"' 'export EMBEDDER_API_KEY="memory-embed-native-fake-embedder-key"')" native-keys-2 hidden
 [[ "$(embed_lines | wc -l | tr -d ' ')" -ge 2 ]] || fail "the Test and the turn should each embed (EMBEDDER_API_KEY too): $(embed_lines | tr '\n' ';')"
 if [[ "$(embed_lines_without auth=present)" != 0 ]]; then fail "an embed request had no Authorization with EMBEDDER_API_KEY exported: $(embed_lines | tr '\n' ';')"; fi
 pass "a native gateway with OLLAMA_BASE_URL set and OLLAMA_API_KEY exported in env.local: the memory Test and a chat turn's index update send no Authorization; with EMBEDDER_API_KEY also exported, they send it"

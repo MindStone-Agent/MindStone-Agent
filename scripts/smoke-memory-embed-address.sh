@@ -429,6 +429,22 @@ await check("doctor: the Ollama key warning shows the address masked", () => {
 });
 await check("doctor: no Ollama key warning when EMBEDDER_API_KEY is set", () => {
   assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: `${SECRET}-2` }).found, undefined);
+  // A blank EMBEDDER_API_KEY isn't read as a key, so the warning still shows.
+  assert.ok(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: "  " }).found, "a blank EMBEDDER_API_KEY hid the warning");
+});
+await check("doctor: a non-string memory.embeddingProvider still gives a report", () => {
+  for (const value of [false, {}]) {
+    const runtime = agentDir();
+    const configPath = join(runtime, "config.json");
+    writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: value }, routing: { pi: { agentDir: agentDir() } } }));
+    let report: { checks?: unknown[] } | undefined;
+    try {
+      report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath, OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET }, inContainer: false });
+    } catch (error) {
+      throw new Error(`embeddingProvider ${JSON.stringify(value)}: the doctor threw (${error instanceof Error ? error.message : String(error)})`);
+    }
+    assert.ok(Array.isArray(report?.checks), `embeddingProvider ${JSON.stringify(value)}: no report`);
+  }
 });
 await check("a redirect from a saved provider address isn't followed", async () => {
   heard.length = 0;

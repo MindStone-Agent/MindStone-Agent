@@ -37,7 +37,7 @@ mindstone config --section routing
 
 Choose **Ollama Cloud**, then **Use an environment variable** (keep `MINDSTONE_OLLAMA_CLOUD_API_KEY`), accept the base URL `https://ollama.com/v1`, and pick `qwen3.5:397b` from the list the wizard fetches. If the wizard cannot list models (the variable is not set in that shell), choose **Enter model id manually** and type `qwen3.5:397b`. The wizard writes the provider into this project's isolated `.runtime/pi-agent/models.json` (mode 0600), sets `routing.mode` to `pi-session`, and sets `routing.defaultModel` to `ollama-cloud/qwen3.5:397b`. No global Pi config or auth state is touched.
 
-**Path B, write the two files yourself (non-interactive; this is exactly what the wizard produces and it is the form that was verified):**
+**Path B, write the two files yourself (non-interactive; this is exactly what the wizard produces and it is the form that was verified; the verified run named `OLLAMA_API_KEY`, and both names are read the same way):**
 
 `.runtime/pi-agent/models.json`, created with mode 0600:
 

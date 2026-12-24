@@ -91,9 +91,13 @@ function ollamaEmbeddingTarget(config: MindStoneConfig | undefined, env: NodeJS.
   return registered ? { baseUrl: registered, hostSet: false } : { baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true };
 }
 
-/** The embedder spec ("<provider>:<model>"): memory.embeddingProvider, else the environment's. */
+/**
+ * The embedder spec ("<provider>:<model>"): memory.embeddingProvider, else the environment's. A value that isn't
+ * text (a hand-edited config) counts as unset, as an empty one does, so no reader of the spec throws on it.
+ */
 function embeddingSpec(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): string | undefined {
-  return config?.memory?.embeddingProvider?.trim() || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");
+  const configured: unknown = config?.memory?.embeddingProvider;
+  return (typeof configured === "string" ? configured.trim() : "") || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");
 }
 
 export function resolveMemoryEmbeddingProviderConfig(
