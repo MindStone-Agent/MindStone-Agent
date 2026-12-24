@@ -11,8 +11,10 @@
 # The provider's address, 192.168.255.254, belongs to no machine; the guard delivers requests for it to the
 # stub on loopback, so the gateway sees the registered address and the stub receives the request.
 # The step with a provider named pull-not-found.local goes through the guard too, to the stopped stub's port,
-# so nothing is looked up on the network (an mDNS name would be). Last, the Test with embedder addresses the
-# host set, in several forms: each is shown masked in the answer, the audit entry and the log.
+# so nothing is looked up on the network (an mDNS name would be). Then the Test with embedder addresses the
+# host set, in several forms: each is shown masked in the answer, the audit entry and the log. Last, a gateway
+# with OLLAMA_BASE_URL set and OLLAMA_API_KEY exported in env.local: its embeds carry no Authorization, and with
+# EMBEDDER_API_KEY exported too, they carry one (the stub logs only whether the header came).
 # Binds gateway port base+125 and the stub on base+126 (offsets no other branch's smoke uses); serialize per smoke protocol. No model, synthetic tokens.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -242,5 +244,45 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 })();
 NODE
 pass "the embedder address is shown masked: the Test's answer, the audit entry, the log, and a chat turn's recall index line (26 forms)"
+
+# --- 8. A native gateway with OLLAMA_BASE_URL set (an address the host set) and keys exported in env.local, read
+# through scripts/env.sh as a real gateway reads them. The memory Test and a chat turn's index update embed at
+# the stub, which logs whether each request had an Authorization header. OLLAMA_API_KEY alone: none has one.
+# With EMBEDDER_API_KEY exported too: each has one (the control, so the first run can fail).
+HOST_SET_URL="http://127.0.0.1:${STUB_PORT}/v1"
+keyed_run() {
+  local label="$1" lines="$2" turn="$3"
+  printf '%s\n' "${lines}" > "${TEMP_RUNTIME}/runtime/env.local"
+  chmod 600 "${TEMP_RUNTIME}/runtime/env.local"
+  : > "${STUB_LOG}"
+  STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_LOG_AUTH=1 node scripts/stub-ollama-embed.mjs >"${TEMP_RUNTIME}/stub.out" 2>&1 &
+  stub_pid=$!
+  "${NATIVE_ENV[@]}" OLLAMA_BASE_URL="${HOST_SET_URL}" bash -c 'source scripts/env.sh; exec node --import ./scripts/guard-ollama-default-port.mjs packages/mindstone-gateway/dist/main.js' >"${GATEWAY_LOG}" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 60); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+  curl -sf "${BASE}/health" >/dev/null || { echo "the gateway didn't start (${label}): $(tail -20 "${GATEWAY_LOG}")" >&2; exit 1; }
+  for _ in $(seq 1 20); do curl -sf "http://127.0.0.1:${STUB_PORT}/api/tags" >/dev/null 2>&1 && break; sleep 0.25; done
+  expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:nomic-embed-text"}')" 200 "the memory Test (${label})"
+  [[ "$(field ok)" == true ]] || fail "the memory Test at ${HOST_SET_URL} should pass (${label}): $(cat "${BODY}")"
+  local before
+  before="$(stub_embeds nomic-embed-text)"
+  code="$(curl -s -m 70 -o "${BODY}" -w '%{http_code}' -X POST -H "Authorization: Bearer ${TOKEN}" -H 'content-type: application/json' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H "x-mindstone-conversation-id: ${turn}" \
+    -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Remember that the boat is called KESTREL."}]}' "${BASE}/v1/chat/completions")"
+  [[ "${code}" == 200 ]] || fail "the chat turn failed (${label}, ${code}): $(cat "${BODY}")"
+  for _ in $(seq 1 40); do [[ "$(stub_embeds nomic-embed-text)" -gt "${before}" ]] && break; sleep 0.25; done
+  [[ "$(stub_embeds nomic-embed-text)" -gt "${before}" ]] || fail "the chat turn should be embedded at ${HOST_SET_URL} (${label}): $(grep -iE 'embed|recall' "${GATEWAY_LOG}" | tail -3)"
+  kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; gateway_pid=""
+  kill "${stub_pid}" >/dev/null 2>&1 || true; wait "${stub_pid}" >/dev/null 2>&1 || true; stub_pid=""
+}
+embed_lines() { grep '^request POST /v1/embeddings ' "${STUB_LOG}" || true; }
+# How many embed lines don't end in $1 (grep -c reads its whole input, so no early exit under pipefail).
+embed_lines_without() { embed_lines | grep -vc " $1\$" || true; }
+keyed_run "OLLAMA_API_KEY only" 'export OLLAMA_API_KEY="memory-embed-native-fake-cloud-key"' native-keys-1
+[[ "$(embed_lines | wc -l | tr -d ' ')" -ge 2 ]] || fail "the Test and the turn should each embed (OLLAMA_API_KEY only): $(embed_lines | tr '\n' ';')"
+if [[ "$(embed_lines_without auth=none)" != 0 ]]; then fail "an embed request carried Authorization with only OLLAMA_API_KEY exported: $(embed_lines | tr '\n' ';')"; fi
+keyed_run "EMBEDDER_API_KEY too" "$(printf '%s\n%s' 'export OLLAMA_API_KEY="memory-embed-native-fake-cloud-key"' 'export EMBEDDER_API_KEY="memory-embed-native-fake-embedder-key"')" native-keys-2
+[[ "$(embed_lines | wc -l | tr -d ' ')" -ge 2 ]] || fail "the Test and the turn should each embed (EMBEDDER_API_KEY too): $(embed_lines | tr '\n' ';')"
+if [[ "$(embed_lines_without auth=present)" != 0 ]]; then fail "an embed request had no Authorization with EMBEDDER_API_KEY exported: $(embed_lines | tr '\n' ';')"; fi
+pass "a native gateway with OLLAMA_BASE_URL set and OLLAMA_API_KEY exported in env.local: the memory Test and a chat turn's index update send no Authorization; with EMBEDDER_API_KEY also exported, they send it"
 
 echo "Memory embeddings on a native install smoke test passed."

@@ -14,6 +14,8 @@
 #   M8  the auth summary's parser names environment variables in a "!command" value
 #   M9  the auth summary labels a "!command" value a stored key
 #   M10 Ollama Cloud escapes a pasted key only when it contains "!"
+#   M11 Ollama Cloud's variable prompt suggests OLLAMA_API_KEY
+#   M12 Ollama Cloud's variable prompt falls back to OLLAMA_API_KEY when left empty
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -125,6 +127,12 @@ run_mutant M9 "wizard\.authSummary\.commandLabel"
 
 mutate "${WIZARD}" '    apiKey = literalConfigValue(probeApiKey);' '    apiKey = probeApiKey.includes("!") ? literalConfigValue(probeApiKey) : probeApiKey;'
 run_mutant M10 "wizard\.ollamaCloud\.pastedKeyLiteral"
+
+mutate "${WIZARD}" '      initialValue: "MINDSTONE_OLLAMA_CLOUD_API_KEY",' '      initialValue: "OLLAMA_API_KEY",'
+run_mutant M11 "wizard\.ollamaCloud\.defaultVariable"
+
+mutate "${WIZARD}" '    })) ?? "MINDSTONE_OLLAMA_CLOUD_API_KEY";' '    })) ?? "OLLAMA_API_KEY";'
+run_mutant M12 "wizard\.ollamaCloud\.defaultVariable"
 
 if anchors_only; then anchors_finish config-wizard "exactly once"; fi
 echo "all ${killed} mutants killed"

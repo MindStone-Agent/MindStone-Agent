@@ -402,6 +402,57 @@ if (stored !== "$OLLAMA_API_KEY") {
 console.log("PASS wizard.ollamaCloud.envReferenceUnchanged");
 TS
 
+echo "-- Ollama Cloud key variable: the prompt's default"
+MINDSTONE_AGENT_ROOT="$ROOT" \
+MINDSTONE_AGENT_CONFIG="$TMP_DIR/ollama-cloud-default-config.json" \
+MINDSTONE_AGENT_RUNTIME_DIR="$TMP_DIR/ollama-cloud-default-runtime" \
+MINDSTONE_OLLAMA_CLOUD_API_KEY="probe-key" \
+OLLAMA_API_KEY="probe-key" \
+npx tsx <<'TS'
+import { runMindStoneConfigWizard, readIsolatedModelsConfig, type MindStonePrompter, type MindStoneSelectOption } from "./packages/mindstone-core/src/index.ts";
+
+// The variable prompt is answered with nothing (Enter on an empty line), so the stored name is the fallback. Both
+// variables hold the probe key, so the model list is fetched whichever name the wizard falls back to.
+const texts = ["", process.env.STUB_URL!];
+const selects = ["pi-session", "ollama_cloud", "env", "model:stub-model", "done"];
+const confirms = [true];
+let suggested: string | undefined;
+const prompter: MindStonePrompter = {
+  note: async () => undefined,
+  confirm: async () => {
+    const next = confirms.shift();
+    if (next === undefined) throw new Error("Unexpected confirm prompt");
+    return next;
+  },
+  select: async <T extends string>({ options }: { message: string; options: Array<MindStoneSelectOption<T>>; initialValue?: T }): Promise<T> => {
+    const next = selects.shift();
+    if (next === undefined) throw new Error("Unexpected select prompt");
+    const found = options.find((option) => option.value === next);
+    if (!found) throw new Error(`Selection not available: ${next}`);
+    return found.value;
+  },
+  text: async ({ message, initialValue }: { message: string; initialValue?: string }) => {
+    if (message === "API key environment variable") suggested = initialValue;
+    const next = texts.shift();
+    if (next === undefined) throw new Error("Unexpected text prompt");
+    return next;
+  },
+};
+const result = await runMindStoneConfigWizard(prompter, {
+  configPath: process.env.MINDSTONE_AGENT_CONFIG!,
+  sections: ["routing"],
+  showHeader: false,
+});
+if (!result.wrote) throw new Error("Ollama Cloud default-variable wizard did not write config");
+if (texts.length || selects.length || confirms.length) throw new Error("Ollama Cloud default-variable prompt queues were not fully consumed");
+const stored = readIsolatedModelsConfig(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent`).config?.providers?.["ollama-cloud"]?.apiKey;
+if (suggested !== "MINDSTONE_OLLAMA_CLOUD_API_KEY" || stored !== "$MINDSTONE_OLLAMA_CLOUD_API_KEY") {
+  console.error(`FAIL wizard.ollamaCloud.defaultVariable: the prompt suggests ${JSON.stringify(suggested)} and stores ${JSON.stringify(stored)}, expected MINDSTONE_OLLAMA_CLOUD_API_KEY`);
+  process.exit(1);
+}
+console.log("PASS wizard.ollamaCloud.defaultVariable");
+TS
+
 echo "-- provider auth environment variable reference"
 MINDSTONE_AGENT_ROOT="$ROOT" \
 MINDSTONE_AGENT_CONFIG="$TMP_DIR/auth-env-config.json" \

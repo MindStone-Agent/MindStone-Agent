@@ -82,7 +82,7 @@ function registeredOllamaBaseUrl(config: MindStoneConfig | undefined, env: NodeJ
  * OLLAMA_EMBEDDER_BASE_URL) as given; OLLAMA_BASE_URL as chat reads it (the stack sets it, #171); the first
  * local Ollama provider in Pi's models.json (the one the Console's provider step saves: a native install sets
  * no variable); then DEFAULT_OLLAMA_EMBEDDING_BASE_URL. `hostSet` says whether the gateway host set the address
- * (a variable, or the default): only such an address gets the host's key.
+ * (a variable, or the default): only such an address gets EMBEDDER_API_KEY.
  */
 function ollamaEmbeddingTarget(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): { baseUrl: string; hostSet: boolean } {
   const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);
@@ -91,11 +91,16 @@ function ollamaEmbeddingTarget(config: MindStoneConfig | undefined, env: NodeJS.
   return registered ? { baseUrl: registered, hostSet: false } : { baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true };
 }
 
+/** The embedder spec ("<provider>:<model>"): memory.embeddingProvider, else the environment's. */
+function embeddingSpec(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): string | undefined {
+  return config?.memory?.embeddingProvider?.trim() || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");
+}
+
 export function resolveMemoryEmbeddingProviderConfig(
   config?: MindStoneConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): MemoryEmbeddingProviderConfig | undefined {
-  const spec = config?.memory?.embeddingProvider?.trim() || envValue(env, "MINDSTONE_EMBEDDING_PROVIDER", "EMBEDDING_PROVIDER");
+  const spec = embeddingSpec(config, env);
   if (!spec) return undefined;
 
   const [rawProvider, ...modelParts] = spec.split(":");
@@ -108,10 +113,10 @@ export function resolveMemoryEmbeddingProviderConfig(
       id: provider,
       model,
       baseUrl: trimTrailingSlash(target.baseUrl),
-      // A host API key goes only to an address the host set. A saved provider address gets none (a local
-      // Ollama's stored key is a placeholder), and a redirect from it isn't followed, so nothing sent to it
-      // goes on to another host.
-      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),
+      // An address the host set gets EMBEDDER_API_KEY, the embedder's own variable, and no other (OLLAMA_API_KEY is
+      // Ollama Cloud's). A saved provider address gets none (a local Ollama's stored key is a placeholder), and a
+      // redirect from it isn't followed, so nothing sent to it goes on to another host.
+      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY") } : { followRedirects: false }),
       timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
     };
   }
@@ -163,6 +168,18 @@ export function resolveMemoryEmbeddingProviderConfig(
     apiKey: envValue(env, "EMBEDDER_API_KEY"),
     timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
   };
+}
+
+/**
+ * Where memory's `ollama:` embeddings go when the gateway's host set the address (EMBEDDER_BASE_URL,
+ * OLLAMA_EMBEDDER_BASE_URL, OLLAMA_BASE_URL, or the default), for the doctor. Undefined for no embedder,
+ * another embedder, or a saved provider address.
+ */
+export function hostSetOllamaEmbeddingAddress(config?: MindStoneConfig, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const spec = embeddingSpec(config, env);
+  if (!spec || spec.split(":")[0].trim() !== "ollama") return undefined;
+  const target = ollamaEmbeddingTarget(config, env);
+  return target.hostSet ? trimTrailingSlash(target.baseUrl) : undefined;
 }
 
 type OpenAiEmbeddingResponse = {

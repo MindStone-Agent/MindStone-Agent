@@ -19,11 +19,11 @@ Ollama's published terms for the cloud (ollama.com/cloud, September 9, 2026): pr
 
 The key has to exist in the environment of the process that runs you:
 
-- CLI use: `export OLLAMA_API_KEY=...` in the shell that runs `mindstone`, or in that shell's profile.
+- CLI use: `export MINDSTONE_OLLAMA_CLOUD_API_KEY=...` in the shell that runs `mindstone`, or in that shell's profile. (`OLLAMA_API_KEY` is also accepted for Ollama Cloud.)
 - Gateway under systemd: an `EnvironmentFile` (mode 600) referenced by the unit, then `systemctl restart`.
-- Docker: an `-e OLLAMA_API_KEY` or an env file on the container.
+- Docker: `MINDSTONE_OLLAMA_CLOUD_API_KEY` in an env file on the container (`~/.mindstone-stack/gateway.env` on the stack).
 
-MindStone will store only the reference `$OLLAMA_API_KEY` in its isolated runtime, so the key itself never sits in a config file unless your human chooses the literal-key option below.
+MindStone will store only the reference `$MINDSTONE_OLLAMA_CLOUD_API_KEY` in its isolated runtime, so the key itself never sits in a config file unless your human chooses the literal-key option below.
 
 ## Step 2. Register the provider and the model
 
@@ -35,7 +35,7 @@ MindStone will store only the reference `$OLLAMA_API_KEY` in its isolated runtim
 mindstone config --section routing
 ```
 
-Choose **Ollama Cloud**, then **Use an environment variable** (keep `OLLAMA_API_KEY`), accept the base URL `https://ollama.com/v1`, and pick `qwen3.5:397b` from the list the wizard fetches. If the wizard cannot list models (the variable is not set in that shell), choose **Enter model id manually** and type `qwen3.5:397b`. The wizard writes the provider into this project's isolated `.runtime/pi-agent/models.json` (mode 0600), sets `routing.mode` to `pi-session`, and sets `routing.defaultModel` to `ollama-cloud/qwen3.5:397b`. No global Pi config or auth state is touched.
+Choose **Ollama Cloud**, then **Use an environment variable** (keep `MINDSTONE_OLLAMA_CLOUD_API_KEY`), accept the base URL `https://ollama.com/v1`, and pick `qwen3.5:397b` from the list the wizard fetches. If the wizard cannot list models (the variable is not set in that shell), choose **Enter model id manually** and type `qwen3.5:397b`. The wizard writes the provider into this project's isolated `.runtime/pi-agent/models.json` (mode 0600), sets `routing.mode` to `pi-session`, and sets `routing.defaultModel` to `ollama-cloud/qwen3.5:397b`. No global Pi config or auth state is touched.
 
 **Path B, write the two files yourself (non-interactive; this is exactly what the wizard produces and it is the form that was verified):**
 
@@ -48,7 +48,7 @@ Choose **Ollama Cloud**, then **Use an environment variable** (keep `OLLAMA_API_
       "name": "Ollama Cloud",
       "baseUrl": "https://ollama.com/v1",
       "api": "openai-completions",
-      "apiKey": "$OLLAMA_API_KEY",
+      "apiKey": "$MINDSTONE_OLLAMA_CLOUD_API_KEY",
       "models": [
         {
           "id": "qwen3.5:397b",
@@ -89,7 +89,7 @@ Expect these lines among the checks:
 ✓ routing.model: Default model is configured
     ollama-cloud/qwen3.5:397b
 ✓ provider.custom.ollama-cloud: Custom provider Ollama Cloud is registered in isolated models.json
-    https://ollama.com/v1 · 1 models · auth: env: OLLAMA_API_KEY
+    https://ollama.com/v1 · 1 models · auth: env: MINDSTONE_OLLAMA_CLOUD_API_KEY
 ```
 
 `doctor` reports the reference, not whether the key resolves, so run one real turn:
