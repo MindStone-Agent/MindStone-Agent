@@ -109,6 +109,9 @@ export const USERS_AGENTS_MIGRATION_STEPS = ["defaultStore", "approvalsOwner"] a
  */
 export const TEST_USERS_AGENTS_PAUSE_ENV = "MINDSTONE_TEST_USERS_AGENTS_PAUSE_FILE";
 
+// The cap's handover (#395, design 5.1): once admin/user-policy.json is written, multiUser.maxAgentsPerUser only seeds
+// its users.agents.max and admins.agents.max and is then ignored. #395 takes the cap over: this function then hands a
+// cap change to the policy (or refuses it, naming the policy page), and the doctor says the config key is ignored.
 const CAP_RULE = `multiUser.maxAgentsPerUser must be a whole number from 1 to ${MAX_AGENTS_PER_USER_LIMIT}`;
 
 function refusal(status: number, code: UsersAgentsRefusalCode, text: string): UsersAgentsRefusal {

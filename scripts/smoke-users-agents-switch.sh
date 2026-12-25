@@ -170,10 +170,12 @@ const D = process.env.DATA;
 const CONFIG = process.env.CONFIG;
 const CONTINUE = process.env.SMOKE_CONTINUE === "1";
 class GroupFail extends Error {}
-const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); if (!CONTINUE) process.exit(1); throw new GroupFail(what); };
+// Under SMOKE_CONTINUE a failed group still fails the run: the exit code is set here and kept.
+const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); process.exitCode = 1; if (!CONTINUE) process.exit(1); throw new GroupFail(what); };
 const group = async (name, run) => {
   try { await run(); console.log(`${name} ok`); } catch (error) {
     if (!(error instanceof GroupFail)) console.error(`FAIL ${name}: it threw ${error?.stack ?? error}`);
+    process.exitCode = 1;
     if (!CONTINUE) process.exit(1);
   }
 };
