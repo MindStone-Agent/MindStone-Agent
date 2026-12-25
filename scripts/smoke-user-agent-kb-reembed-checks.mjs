@@ -1,0 +1,370 @@
+// The checks of scripts/smoke-user-agent-kb-reembed.sh (#767), against the gateway it started. Run by that script only.
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+
+const D = process.env.DATA;
+const BASE = process.env.BASE;
+const STUB = process.env.STUB;
+const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
+const { privateKey } = JSON.parse(process.env.UKR_IDENTITY_KEYS);
+const keepGoing = process.env.SMOKE_KEEP_GOING === "1";
+const failures = [];
+const F = (row, what) => {
+  console.error(`FAIL ${row}: ${what}`);
+  if (!keepGoing) process.exit(1);
+  failures.push(`${row}: ${what}`);
+};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitFor = async (check, ms, step = 250) => {
+  const until = Date.now() + ms;
+  for (;;) {
+    if (await check()) return true;
+    if (Date.now() >= until) return false;
+    await sleep(step);
+  }
+};
+
+// --- the stores and what is in them ---
+const STORES = {
+  "ua-a1": { name: "Atlas", mark: "MARK-A1", owner: "user-one", question: "kitchen flour loaves?" },
+  "ua-a2": { name: "Beacon", mark: "MARK-A2", owner: "user-one" },
+  "ua-a3": { name: "Cinder", mark: "MARK-A3", owner: "user-one" },
+  "ua-a4": { name: "Ember", mark: "MARK-A4-OWN", owner: "user-one", question: "orchestra cello?" },
+  "ua-b1": { name: "Delta", mark: "MARK-B1", owner: "user-two", question: "vessel mast harbor?" },
+  "ua-a5": { name: "Flint", mark: "MARK-A5", owner: "user-one" },
+};
+const storeDir = (id) => join(D, "agents", id, "knowledgebases");
+const installDir = join(D, "knowledgebases");
+const kbFolders = () => [...Object.keys(STORES).map((id) => [id, storeDir(id)]), ["the install", installDir]];
+/** Every file under a folder, links not followed: its bytes' sha256, or the link's target. */
+const tree = (dir) => {
+  const out = {};
+  const walk = (at) => {
+    let entries;
+    try { entries = readdirSync(at, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const path = join(at, entry.name);
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) out[relative(dir, path)] = `link:${readlinkSync(path)}`;
+      else if (stat.isDirectory()) walk(path);
+      else out[relative(dir, path)] = createHash("sha256").update(readFileSync(path)).digest("hex");
+    }
+  };
+  walk(dir);
+  return out;
+};
+const snapshot = () => Object.fromEntries(kbFolders().map(([id, dir]) => [id, JSON.stringify(tree(dir))]));
+const changedSince = (before) => kbFolders().map(([id]) => id).filter((id) => snapshot()[id] !== before[id]);
+const vectorsOf = (dir, kb = "documents") => {
+  try { return JSON.parse(readFileSync(join(dir, kb, "vectors.json"), "utf8")); } catch { return undefined; }
+};
+const modelOf = (dir, kb = "documents") => vectorsOf(dir, kb)?.model;
+const boundToOwnIndex = (dir, kb = "documents") => {
+  const vectors = vectorsOf(dir, kb);
+  if (!vectors) return false;
+  const index = readFileSync(join(dir, kb, "index.json"));
+  return vectors.indexSha256 === createHash("sha256").update(index).digest("hex");
+};
+
+// --- the stub embedder ---
+const stub = async (path, body) => (await fetch(STUB + path, { method: "POST", body: JSON.stringify(body ?? {}) })).json();
+const sentTexts = async () => (await (await fetch(`${STUB}/_test/state`)).json()).requests.flatMap((request) => request.input);
+
+// --- config, read by the gateway per request ---
+const config = (edit) => {
+  const c = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+  edit(c);
+  writeFileSync(process.env.CONFIG, JSON.stringify(c, null, 2) + "\n");
+};
+
+// --- turns ---
+const auth = { authorization: `Bearer ${process.env.UKR_GATEWAY_TOKEN}`, "content-type": "application/json" };
+const signFor = (method, target, bodyText, headers) => {
+  const identity = Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name.toLowerCase())));
+  if (Object.keys(identity).length === 0) return headers;
+  const scope = target === "/v1/chat/completions" ? { scope: "chat", model: JSON.parse(bodyText).model ?? null } : { scope: "request", method, target, body: bodyText ?? null };
+  return { ...headers, ...signedHeaders({ privateKey, headers: identity, ...scope }) };
+};
+let conversation = 0;
+const userTurn = async (row, id, text) => {
+  conversation += 1;
+  const body = JSON.stringify({ model: `mindstone/${id}`, messages: [{ role: "user", content: text }] });
+  const res = await fetch(`${BASE}/v1/chat/completions`, { method: "POST", headers: signFor("POST", "/v1/chat/completions", body, { ...auth, "x-mindstone-user-role": "user", "x-mindstone-user-id": STORES[id].owner, "x-mindstone-conversation-id": `c${conversation}` }), body });
+  if (res.status !== 200) F(row, `control: ${STORES[id].name}'s turn was not answered: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  else await res.text();
+};
+const ownerTurn = async (row, text) => {
+  const res = await fetch(`${BASE}/chat/send`, { method: "POST", headers: auth, body: JSON.stringify({ text }) });
+  if (res.status !== 200) F(row, `control: the owner's turn was not answered: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  else await res.text();
+};
+/** The KB hits of the latest turn whose recall query was this text, as { title, recallMode }. */
+const hitsFor = (query) => {
+  const files = [];
+  const walk = (dir) => { for (const entry of readdirSync(dir, { withFileTypes: true })) { const path = join(dir, entry.name); if (entry.isDirectory()) walk(path); else if (entry.name.endsWith(".jsonl")) files.push(path); } };
+  walk(D);
+  let last;
+  for (const file of files) for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes("memory_recall_injected")) continue;
+    const entry = JSON.parse(line);
+    if (entry.metadata?.event === "memory_recall_injected" && entry.metadata.query === query) last = entry;
+  }
+  return (last?.metadata?.hits ?? []).map((hit) => ({ title: String(hit.title ?? ""), id: String(hit.id ?? ""), recallMode: hit.recallMode ?? "lexical" }));
+};
+/** Whether a turn on this question recalled the document titled `title` by meaning. */
+const recalledByMeaning = (query, title) => hitsFor(query).some((hit) => hit.title.toLowerCase().includes(title) && hit.recallMode !== "lexical");
+
+// --- the Admin ---
+const adminHeaders = { ...auth, "x-mindstone-admin-token": process.env.UKR_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin" };
+/** An Admin request, signed as the Console signs it. */
+const adminFetch = (method, target, body) => fetch(`${BASE}${target}`, { method, headers: signFor(method, target, body ?? null, adminHeaders), ...(body !== undefined ? { body } : {}) });
+const answers = [];
+const doctorCheck = async (row) => {
+  const res = await adminFetch("GET", "/admin/doctor");
+  const text = await res.text();
+  answers.push(text);
+  let check;
+  try { check = JSON.parse(text).report?.checks?.find((entry) => entry.id === "knowledgebases.userAgents.vectors"); } catch { /* below */ }
+  if (!check) F(row, `the doctor has no check of User agents' Documents knowledge bases (${res.status})`);
+  // Its own check only: the doctor's line for folders a removal left (not a User's agent any more) names those by id.
+  answers.pop();
+  answers.push(JSON.stringify(check ?? {}));
+  return { check: check ?? { title: "", severity: "" }, text: JSON.stringify(check ?? {}) };
+};
+const count = (title, what) => Number(new RegExp(`(\\d+) ${what}`).exec(title)?.[1] ?? NaN);
+
+const USERS = ["ua-a1", "ua-a2", "ua-a4", "ua-b1", "ua-a5"];
+
+// S0: with m1, everything current.
+for (const id of USERS) if (modelOf(storeDir(id)) !== "m1") F("S0", `control: ${STORES[id].name}'s vectors were not made with m1`);
+{
+  const { check } = await doctorCheck("S0");
+  if (count(check.title, "current") !== 5 || count(check.title, "can't be read") !== 1 || count(check.title, "waiting") !== 0) F("S0", `the doctor counts with m1: ${check.title}`);
+  await userTurn("S0", "ua-a1", STORES["ua-a1"].question);
+  if (!recalledByMeaning(STORES["ua-a1"].question, "atlas")) F("S0", `control: Atlas did not recall its own document by meaning with m1: ${JSON.stringify(hitsFor(STORES["ua-a1"].question))}`);
+  console.log("S0 ok");
+}
+
+// S1: the embedder changes to m2; the doctor counts the User stores waiting.
+config((c) => { c.memory.embeddingProvider = "ollama:m2"; });
+await stub("/_test/clear");
+const atM2 = snapshot();
+{
+  const { check, text } = await doctorCheck("S1");
+  if (count(check.title, "waiting to be embedded again") !== 5) F("S1", `the doctor does not count the five User stores waiting to be embedded again: ${check.title}`);
+  if (count(check.title, "can't be read") !== 1) F("S1", `the doctor does not count Cinder's store, a link in it, as one that can't be read: ${check.title}`);
+  if (check.severity !== "warn") F("S1", `the doctor's check of waiting stores is not a warning: ${check.severity}`);
+  if (/ua-[a-z0-9]/.test(text)) F("S1", "the doctor's answer names a User agent's id");
+  console.log("S1 ok");
+}
+
+// S2: a User agent's own chat embeds its own store again, and only its own.
+{
+  const before = snapshot();
+  await userTurn("S2", "ua-b1", "anything new?");
+  await waitFor(() => changedSince(before).length > 0 && modelOf(storeDir("ua-b1")) === "m2", 20_000);
+  await sleep(500);
+  const others = changedSince(before).filter((id) => id !== "ua-b1");
+  if (others.length) F("S2", `a User agent's own chat changed another store's knowledge base files: ${others.join(", ")}`);
+  if (modelOf(storeDir("ua-b1")) !== "m2") F("S2", `User two's agent's Documents was not embedded again after its own chat (its vectors say ${modelOf(storeDir("ua-b1"))})`);
+  const texts = await sentTexts();
+  const foreign = Object.entries(STORES).filter(([id]) => id !== "ua-b1").map(([, store]) => store.mark).filter((mark) => texts.some((text) => text.includes(mark)));
+  if (foreign.length) F("S2", `a User agent's own chat sent another store's text to the embedder: ${foreign.join(", ")}`);
+  if (!boundToOwnIndex(storeDir("ua-b1"))) F("S2", "Delta's vectors are not bound to its own index");
+  if (existsSync(join(storeDir("ua-b1"), "documents", "reembed.json"))) F("S2", "Delta's re-embed state was left after it was embedded again");
+  await userTurn("S2", "ua-b1", STORES["ua-b1"].question);
+  if (!recalledByMeaning(STORES["ua-b1"].question, "delta")) F("S2", `Delta did not recall its own document by meaning after the change: ${JSON.stringify(hitsFor(STORES["ua-b1"].question))}`);
+  console.log("S2 ok");
+}
+
+// S3: the install's Documents being indexed never holds a User store's re-embed back.
+{
+  await stub("/_test/set", { slow: { text: "MARK-INSTALL-SLOW", ms: 9000 } });
+  const upload = JSON.stringify({ kind: "document", title: "install-slow.md", content: "# Slow notes\n\nThe lantern is slow. MARK-INSTALL-SLOW\n" });
+  const res = await adminFetch("POST", "/admin/knowledgebases/documents/sources", upload);
+  if (res.status >= 300) F("S3", `control: the Admin's upload to the install's Documents was refused: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  if (!(await waitFor(async () => (await sentTexts()).some((text) => text.includes("MARK-INSTALL-SLOW")), 10_000))) F("S3", "control: the install's Documents index never reached the embedder");
+  const started = Date.now();
+  await userTurn("S3", "ua-a1", "anything new?");
+  await waitFor(() => modelOf(storeDir("ua-a1")) === "m2", 6_000);
+  if (Date.now() - started > 8_500) F("S3", "control: the check ran after the install's Documents index had finished");
+  if (modelOf(storeDir("ua-a1")) !== "m2") F("S3", "a User store's re-embed was held back while the install's Documents was being indexed (another store's in-flight key)");
+  await waitFor(() => modelOf(installDir) === "m2", 15_000);
+  await stub("/_test/set", { slow: null });
+  await userTurn("S3", "ua-a1", STORES["ua-a1"].question);
+  if (!recalledByMeaning(STORES["ua-a1"].question, "atlas")) F("S3", `Atlas did not recall its own document by meaning after the change: ${JSON.stringify(hitsFor(STORES["ua-a1"].question))}`);
+  console.log("S3 ok");
+}
+
+// S4: a removal marked while a User store is embedded again stops the run.
+{
+  await stub("/_test/set", { slow: { text: "MARK-A5", ms: 800 } });
+  const before = JSON.stringify(tree(storeDir("ua-a5")));
+  await userTurn("S4", "ua-a5", "anything new?");
+  if (!(await waitFor(async () => (await sentTexts()).some((text) => text.includes("MARK-A5")), 10_000))) F("S4", "control: Flint's re-embed never reached the embedder");
+  const index = JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8"));
+  index.agents = index.agents.map((agent) => (agent.id === "ua-a5" ? { ...agent, removed: true } : agent));
+  writeFileSync(join(D, "agents", "index.json"), JSON.stringify(index));
+  await sleep(8 * 800 + 2000);
+  await stub("/_test/set", { slow: null });
+  if (JSON.stringify(tree(storeDir("ua-a5"))) !== before) F("S4", "the re-embed went on writing into a removed agent's store");
+  const sent = (await sentTexts()).filter((text) => text.includes("MARK-A5")).length;
+  if (sent >= 8) F("S4", `the re-embed sent all ${sent} of a removed agent's entries`);
+  console.log("S4 ok");
+}
+
+// S5: an owner's chat with the install's Auto Recall off still embeds User stores again, store by store.
+{
+  config((c) => { c.memory.autoRecall = false; });
+  const garageBefore = JSON.stringify(tree(join(installDir, "garage")));
+  for (let turn = 0; turn < 6 && !(modelOf(storeDir("ua-a2")) === "m2" && modelOf(storeDir("ua-a4")) === "m2"); turn += 1) {
+    const want = modelOf(storeDir("ua-a2")) === "m2" ? "ua-a4" : "ua-a2";
+    await ownerTurn("S5", "anything new?");
+    await waitFor(() => modelOf(storeDir(want)) === "m2", 8_000);
+  }
+  if (modelOf(storeDir("ua-a2")) !== "m2") F("S5", "Beacon's Documents (Ranked Recall off) was not embedded again by owners' chats with the install's Auto Recall off");
+  if (modelOf(storeDir("ua-a4")) !== "m2") F("S5", "a store after one that can't be read (Ember, after Cinder) was not embedded again");
+  if (JSON.stringify(tree(join(installDir, "garage"))) !== garageBefore) F("S5", "an install KB was embedded again with the install's Auto Recall off");
+  if (JSON.stringify(tree(storeDir("ua-a3"))) !== atM2["ua-a3"]) F("S5", "Cinder's knowledge base, with a link in it, was embedded again");
+  console.log("S5 ok");
+}
+
+// S6: only the entries a User turn may read are sent to the embedder.
+{
+  const texts = await sentTexts();
+  for (const [mark, what] of [["MARK-A4-FOLDER", "a folder source's"], ["MARK-A4-URL", "a URL source's"], ["MARK-A4-LINKED", "a source file's that is a link"], ["MARK-A4-REMOVED", "a removed document's"]]) {
+    if (texts.some((text) => text.includes(mark))) F("S6", `the re-embed sent ${what} text (${mark})`);
+  }
+  if (!texts.some((text) => text.includes("MARK-A4-OWN"))) F("S6", "control: Ember's own document was not sent to the embedder");
+  await userTurn("S6", "ua-a4", STORES["ua-a4"].question);
+  if (!recalledByMeaning(STORES["ua-a4"].question, "ember")) F("S6", `Ember did not recall its own document by meaning after the change: ${JSON.stringify(hitsFor(STORES["ua-a4"].question))}`);
+  console.log("S6 ok");
+}
+
+// S7: the install's own KBs, with its Auto Recall on again, as before.
+{
+  config((c) => { c.memory.autoRecall = true; });
+  for (let turn = 0; turn < 4 && modelOf(installDir, "garage") !== "m2"; turn += 1) {
+    await ownerTurn("S7", "anything new?");
+    await waitFor(() => modelOf(installDir, "garage") === "m2", 8_000);
+  }
+  if (modelOf(installDir, "garage") !== "m2") F("S7", "the install's garage KB was not embedded again after an owner's chat");
+  await ownerTurn("S7", "automobile wheels servicing cadence?");
+  if (!hitsFor("automobile wheels servicing cadence?").some((hit) => hit.id.startsWith("kb:garage") && hit.recallMode !== "lexical")) F("S7", `the owner did not recall the install's garage KB by meaning: ${JSON.stringify(hitsFor("automobile wheels servicing cadence?"))}`);
+  const { check } = await doctorCheck("S7");
+  if (count(check.title, "waiting to be embedded again") !== 0 || count(check.title, "current") !== 4) F("S7", `the doctor after the re-embed: ${check.title}`);
+  for (const id of ["ua-a1", "ua-a2", "ua-a4", "ua-b1"]) if (!boundToOwnIndex(storeDir(id))) F("S7", `${STORES[id].name}'s vectors are not bound to its own index`);
+  console.log("S7 ok");
+}
+
+// S8: the re-embed's own refusals, on core directly.
+{
+  const cfg = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+  const seen = [];
+  const m9 = { id: "ollama", model: "m9", embedTexts: async (texts) => { seen.push(...texts); return texts.map(() => [1, 0, 0]); } };
+  const [atlas] = core.userAgentKnowledgebaseTargets(cfg, { agentId: "ua-a1" }).targets;
+  const delta = storeDir("ua-b1");
+  const deltaBefore = JSON.stringify(tree(delta));
+  if (!atlas) F("S8", "control: no target for Atlas");
+  const refused = async (label, kbDirs) => {
+    let threw = false;
+    try { await core.reembedStaleKnowledgebase({ kbDirs, embedder: m9 }); } catch (error) { threw = error instanceof TypeError; }
+    if (!threw) F("S8", `the re-embed took ${label}`);
+  };
+  await refused("a User agent's target it didn't make (a copy pointing at another store)", [{ dir: delta, store: { ...atlas, dir: delta, agentRoot: join(D, "agents", "ua-b1") } }]);
+  await refused("another store's folder with a User agent's target", [{ dir: delta, store: atlas }]);
+  // A link swapped in for Atlas's knowledge bases folder after its store was resolved.
+  renameSync(storeDir("ua-a1"), `${storeDir("ua-a1")}.real`);
+  symlinkSync(delta, storeDir("ua-a1"));
+  try {
+    const result = await core.reembedStaleKnowledgebase({ kbDirs: [{ dir: atlas.dir, store: atlas }], embedder: m9 });
+    if (result.reembedded || seen.length) F("S8", "the re-embed followed a link swapped in for a User agent's knowledge bases folder after its store was resolved");
+  } finally {
+    rmSync(storeDir("ua-a1"));
+    renameSync(`${storeDir("ua-a1")}.real`, storeDir("ua-a1"));
+  }
+  if (JSON.stringify(tree(delta)) !== deltaBefore) F("S8", "another store's files changed when a User agent's target was refused");
+  const keys = new Set([core.userAgentKbJobKey("ua-a1", "documents"), core.userAgentKbJobKey("ua-b1", "documents"), ":shared/documents", "house/documents"]);
+  if (keys.size !== 4) F("S8", "a User store's in-flight key is the same as another store's or the install's");
+  console.log("S8 ok");
+}
+
+// S9: given up for m3; the doctor counts them, the Admin's retry clears them.
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m3"; });
+  const gaveUp = { version: 1, spec: core.memoryEmbeddingSpec({ id: "ollama", model: "m3" }), failures: 5, gaveUp: true, reason: "the embedder failed; run `mindstone doctor` to check it", updatedAt: new Date().toISOString() };
+  // As five counted failures leave it (the counting itself is smoke:kb-embeddings's).
+  for (const id of ["ua-a1", "ua-a2"]) writeFileSync(join(storeDir(id), "documents", "reembed.json"), JSON.stringify(gaveUp));
+  const { check } = await doctorCheck("S9");
+  if (count(check.title, "given up after 5 failures") !== 2) F("S9", `the doctor does not count the two given-up stores: ${check.title}`);
+  const unsigned = await fetch(`${BASE}/admin/user-agents/knowledgebases/reembed`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  const asUser = await fetch(`${BASE}/admin/user-agents/knowledgebases/reembed`, { method: "POST", headers: signFor("POST", "/admin/user-agents/knowledgebases/reembed", "{}", { ...auth, "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one" }), body: "{}" });
+  if (unsigned.status < 400 || asUser.status < 400) F("S9", `the retry for User agents answered a caller who isn't the Admin: ${unsigned.status}, ${asUser.status}`);
+  const named = await adminFetch("POST", "/admin/user-agents/knowledgebases/reembed", JSON.stringify({ agent: "ua-a1" }));
+  answers.push(await named.text());
+  if (named.status !== 400) F("S9", `the retry for User agents took a field: ${named.status}`);
+  const res = await adminFetch("POST", "/admin/user-agents/knowledgebases/reembed", "{}");
+  const text = await res.text();
+  answers.push(text);
+  const answer = JSON.parse(text);
+  if (answer.reset === 0) F("S9", `the Admin's retry reset no User agent's knowledge base: ${text}`);
+  for (const id of ["ua-a1", "ua-a2"]) if (existsSync(join(storeDir(id), "documents", "reembed.json"))) F("S9", `the Admin's retry left the given-up state of ${STORES[id].name}'s knowledge base`);
+  if (JSON.stringify(Object.keys(answer).sort()) !== JSON.stringify(["failed", "ok", "reset"]) || answer.reset !== 2 || answer.failed !== 0) F("S9", `the retry's answer is not the two counts: ${text}`);
+  const after = await doctorCheck("S9");
+  if (count(after.check.title, "given up after 5 failures") !== 0) F("S9", `the doctor still counts given-up stores after the retry: ${after.check.title}`);
+  console.log("S9 ok");
+}
+
+// S10: Users' agents off, then on again.
+{
+  config((c) => { c.multiUser.enabled = false; });
+  const before = snapshot();
+  for (let turn = 0; turn < 5 && !(modelOf(installDir, "garage") === "m3" && modelOf(installDir) === "m3"); turn += 1) {
+    await ownerTurn("S10", "anything new?");
+    await waitFor(() => modelOf(installDir, "garage") === "m3" && modelOf(installDir) === "m3", 6_000);
+  }
+  // One more: the scan that finds nothing stale, which starts the pause.
+  await ownerTurn("S10", "anything new?");
+  await sleep(2000);
+  if (modelOf(installDir, "garage") !== "m3") F("S10", "control: the install's KBs were not embedded again with Users' agents off");
+  const touched = changedSince(before).filter((id) => id !== "the install");
+  if (touched.length) F("S10", `with Users' agents off an owner's chat changed User stores: ${touched.join(", ")}`);
+  config((c) => { c.multiUser.enabled = true; });
+  await ownerTurn("S10", "anything new?");
+  await waitFor(() => modelOf(storeDir("ua-a1")) === "m3", 10_000);
+  if (modelOf(storeDir("ua-a1")) !== "m3") F("S10", "Users' agents turned on again, an owner's chat waited out the pause instead of embedding a User store again");
+  console.log("S10 ok");
+}
+
+// S11: counts only, everywhere the Admin reads.
+{
+  const leaks = [];
+  for (const answer of answers) if (/ua-[a-z0-9]/.test(answer)) leaks.push(`an Admin answer: ${answer.slice(0, 120)}`);
+  const log = readFileSync(join(D, "gateway", "gateway.log"), "utf8").split("\n").filter((line) => /knowledge base/i.test(line));
+  for (const line of log) if (/ua-[a-z0-9]/.test(line)) leaks.push(`a gateway log line: ${line.slice(0, 160)}`);
+  const audit = readFileSync(join(D, "admin", "audit.jsonl"), "utf8").split("\n").filter((line) => line.includes("\"kb_"));
+  if (!audit.some((line) => line.includes("\"scope\":\"user_agent\""))) leaks.push("control: no audit line for a User store's re-embed");
+  if (!log.some((line) => line.includes("a User agent's Documents knowledge base embedded again"))) leaks.push("control: no gateway log line for a User store's re-embed");
+  for (const line of audit) if (/ua-[a-z0-9]/.test(line)) leaks.push(`an audit line: ${line.slice(0, 160)}`);
+  if (leaks.length) F("S11", `a User agent's id where the Admin reads it: ${leaks.join("; ")}`);
+  console.log("S11 ok");
+}
+
+// S12: the doctor's cap.
+{
+  const index = JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8"));
+  const listedBefore = index.agents.filter((agent) => agent.removed !== true).length;
+  for (let n = 0; n < 200; n += 1) index.agents.push({ ...index.agents[0], id: `ua-z${n}`, name: `Extra ${n}` });
+  writeFileSync(join(D, "agents", "index.json"), JSON.stringify(index));
+  const { check, text } = await doctorCheck("S12");
+  if (count(check.title, "more not checked") !== listedBefore || !check.title.includes("at most 200 a run")) F("S12", `the doctor does not say how many User stores it didn't check (${listedBefore} of ${listedBefore + 200}): ${check.title}`);
+  if (/ua-[a-z0-9]/.test(text)) F("S12", "the doctor's answer names a User agent's id");
+  console.log("S12 ok");
+}
+
+if (failures.length) {
+  console.error(`${failures.length} failure(s):\n${failures.join("\n")}`);
+  process.exit(1);
+}
