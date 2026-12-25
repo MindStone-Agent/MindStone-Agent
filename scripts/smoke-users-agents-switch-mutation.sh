@@ -87,6 +87,7 @@ M16 the CLI needs a key to turn off|packages/mindstone-core/src/multi-user/switc
 M17 the CLI ignores --dry-run|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (process.env.NEVER_MUT === "1") {\n    // Plans only|FAIL R9f: --dry-run wrote
 M18 the write uses the first plan (no re-plan)|packages/mindstone-core/src/multi-user/switch.ts|    const again = planNow();|    const again = first;|FAIL R12: a CLI change made during the migration was lost
 M19 the default-agent fallback restored for the service token and Admins (Rule A off)|packages/mindstone-gateway/src/index.ts|  if (audience === "owner" && !removed && !isTitleRequest(config, input.model)|  if (false && audience === "owner" && !removed && !isTitleRequest(config, input.model)|FAIL R3m: side effects of a turn while off (case, install chat)
+M17b --dry-run --json applies the change|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (dryRun && !json) {\n    // Plans only|FAIL R9f: --dry-run --json wrote (on)
 EOT
 
 # The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has
