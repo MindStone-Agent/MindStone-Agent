@@ -8429,7 +8429,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The client secret's reference may not name a gateway credential or another connector's token (#415 review).
     const credentialProblem = connectorCredentialProblem("teams", teamsConfig, loaded.config, configPath, paths);
     if (credentialProblem) {
-      refuse(422, { error: `the Teams client secret reference names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret` }, { reason: "credential_refused", target: "teams_test" });
+      refuse(422, { error: `a Teams credential setting (the client secret's or the certificate's) names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret or certificate` }, { reason: "credential_refused", target: "teams_test" });
       return;
     }
     // At most TEAMS_TEST_LIMIT tests a minute: repeated invalid_client answers can get the app throttled by Entra.

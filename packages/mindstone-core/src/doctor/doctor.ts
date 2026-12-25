@@ -10,6 +10,7 @@ import { configIdIssues } from "../security/config-ids.js";
 import { readRemovedAgentsRecord, removedAgentsPath } from "../config/removed-agents.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { clientCertificateConfigured, clientKeyOwnerProblem, loadClientCertificate } from "../channels/client-certificate.js";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
@@ -85,6 +86,8 @@ export type MindStoneDoctorEmbeddingProbe = {
 
 export type MindStoneDoctorOptions = {
   env?: NodeJS.ProcessEnv;
+  /** The owner lookup for the Teams certificate's key file and the data folder (#480); tests pass their own. */
+  fileOwner?: (path: string) => { uid: number };
   /** Running in a Docker container; defaults to whether /.dockerenv exists (#242). */
   inContainer?: boolean;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
@@ -1573,6 +1576,36 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         ...(deadLetters.length ? [`dead-letters: ${deadLetters.map((status) => `${status.connectorId}=${status.queue.dead}`).join(", ")}`] : []),
       ].join(" · "),
     );
+  }
+
+  // #480: a Teams certificate (the credential Microsoft recommends for production). Its key file follows the secret
+  // file's rules: the stored-secret ownership rule, and no group or world access. The doctor also checks the key is
+  // the gateway's user's, the certificate and key match, and the certificate's dates. Never the key itself.
+  const teamsSection = (config?.channels as Record<string, unknown> | undefined)?.teams;
+  if (teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) && clientCertificateConfigured(teamsSection as Record<string, unknown>)) {
+    const section = teamsSection as Record<string, unknown>;
+    const loaded = loadClientCertificate(section, { connectorId: "teams", env, paths });
+    if (section.tokenEnv !== undefined || section.tokenFile !== undefined) {
+      // The connector and Test refuse a secret beside a certificate, so the doctor does too, whatever the files hold.
+      check(checks, "fail", "connector.teams.certificate", "Teams certificate can't be used: Teams won't start or pass its Test", "channels.teams names a client secret (tokenFile/tokenEnv) and a certificate, not both: remove tokenFile and tokenEnv from the section on the gateway host (TEAMS_SETUP.md, step 10, Route 3)");
+    } else if (!loaded.ok) {
+      check(checks, "fail", "connector.teams.certificate", "Teams certificate can't be used: Teams won't start or pass its Test", loaded.error);
+    } else {
+      const { certificate } = loaded;
+      const problems = [...loaded.warnings];
+      const ownerProblem = clientKeyOwnerProblem(certificate.keyPath, paths.dataDir, options.fileOwner);
+      if (ownerProblem) problems.push(ownerProblem);
+      check(
+        checks,
+        problems.length > 0 ? "warn" : "pass",
+        "connector.teams.certificate",
+        problems.length > 0 ? "Teams certificate works, with a warning" : "Teams certificate is ready",
+        [
+          ...problems,
+          `RSA ${certificate.keyBits} bits, valid until ${certificate.notAfter.toISOString()}, SHA-256 thumbprint (x5t#S256) ${certificate.thumbprintS256}`,
+        ].join(" · "),
+      );
+    }
   }
 
   // #61: without ownerSenders nobody on that connector is the owner, so the
