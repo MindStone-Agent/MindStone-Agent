@@ -884,7 +884,7 @@ names; read them through this table.
   identity headers with no signature gets `401 identity_signature_required`, and one whose signature
   doesn't verify is refused with the other `identity_signature_*` codes (`401`, `403` for
   `identity_signature_scope`) or `503 identity_replay_cache_full`; a request carrying a `request`
-  signature whose body is over the limit gets `413 request_too_large` before its signature is checked.
+  signature whose body is over the limit gets `413 request_too_large` before its signature is verified (after the header is parsed and its scope is checked against the route).
   All of this happens before any route runs
   (`user-api.ts:10-13`, `identity-signature.ts:461-482`), so the policy only ever sees a
   signed owner. There is no second guard for an unsigned caller.
@@ -898,10 +898,10 @@ names; read them through this table.
 - **The router (#477, decided 2026-12-10).** Each User agent has a routing switch, which the User turns
   on or off, and a default model: the one the User picked at creation, which stays locked. With the
   switch off, every turn uses the default model. With it on, the router picks per request from the
-  allowed set and falls back to the default model. The allowed set is the install's offered models,
-  narrowed to the models the User kept from `models.from`: the router picks only from models that are in
-  `models.from` after the User's narrowing and that the install still offers, never from the install's
-  wider list. Helpers are routed first; Auto for the agent's own turns comes later, once routing
+  allowed set and falls back to the default model. The allowed set is the install's offered models that
+  are also in `models.from` as the policy reads it on that turn (its per-User level included): the
+  router picks only from those, never from the install's wider list or a model the Admin has since
+  removed from `models.from`. Helpers are routed first; Auto for the agent's own turns comes later, once routing
   quality is measured. So "locked at creation" (4.2) means the default model, not every request. The
   Admin's model change on `PATCH /admin/user-agents` (Q21, for example a retired model) is a separate
   rule and changes the default model only.
