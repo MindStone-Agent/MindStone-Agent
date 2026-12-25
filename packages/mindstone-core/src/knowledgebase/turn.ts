@@ -145,30 +145,30 @@ export function knowledgebasesMadeForStore(value: TurnKnowledgebases, paths: Min
 const list = (ids: readonly string[] | undefined): readonly string[] | undefined => (ids ? Object.freeze([...ids]) : undefined);
 
 /**
- * A User agent's persona folder (#766): the grant's entries intersected with the persona answering the turn. The
- * folder is worked out here from the personas folder, never taken from the turn's components.
+ * A User agent's persona folder (#766), as a list of none or one: the grant's entries intersected with the persona
+ * answering the turn. The folder is worked out here from the personas folder, never taken from the turn's components.
  */
 function grantedPersonaFolder(
   config: MindStoneConfig | undefined,
   paths: AgentPaths,
   components: TurnKnowledgebasesInput["components"],
   grants: TurnKnowledgebaseGrants["personaKnowledgebases"],
-): TurnKnowledgebaseFolder | undefined {
+): TurnKnowledgebaseFolder[] {
   const personaId = components.loadFailed ? undefined : components.personaId;
-  if (!isSafeComponentId(personaId)) return undefined;
+  if (!isSafeComponentId(personaId)) return [];
   const personasDir = personasDirFromConfig(config, paths);
   // A persona the install can't load isn't one it offers: an entry naming it grants nothing.
-  if (!loadMindStonePersona(personasDir, personaId).ok) return undefined;
+  if (!loadMindStonePersona(personasDir, personaId).ok) return [];
   const personaDir = join(personasDir, personaId);
   const kbRoot = personaPrivateKnowledgebasesDir({ id: personaId, dir: personaDir });
-  if (!kbRoot) return undefined;
+  if (!kbRoot) return [];
   const ids = [...new Set((Array.isArray(grants) ? grants : [])
     .filter((entry) => entry?.persona === personaId)
     .filter((entry) => installIdMatches(personaDir, entry.personaInstallId))
     .filter((entry) => isSafeComponentId(entry.kb) && isRealDirectory(join(kbRoot, entry.kb)) && installIdMatches(join(kbRoot, entry.kb), entry.kbInstallId))
     .map((entry) => entry.kb))];
-  if (ids.length === 0) return undefined;
-  return {
+  if (ids.length === 0) return [];
+  return [{
     kind: "persona_private",
     dir: kbRoot,
     only: ids,
@@ -180,7 +180,7 @@ function grantedPersonaFolder(
     titleTag: "Persona KB",
     searchCommand: "kb_search",
     personaId,
-  };
+  }];
 }
 
 export function knowledgebasesForTurn(input: TurnKnowledgebasesInput): TurnKnowledgebases {
@@ -250,7 +250,6 @@ export function knowledgebasesForTurn(input: TurnKnowledgebasesInput): TurnKnowl
       searchCommand: "kb_search",
     });
   }
-  const persona = grantedPersonaFolder(config, paths, components, grants?.personaKnowledgebases);
-  if (persona) folders.push(persona);
+  folders.push(...grantedPersonaFolder(config, paths, components, grants?.personaKnowledgebases));
   return made(paths, { store: "user", folders, settings });
 }
