@@ -1,0 +1,20 @@
+{
+  "_source": {
+    "repo": "mindstone-console",
+    "ref": "acb84848b6a84f6b7a50de5bc5d0540ef93d48c0",
+    "path": "packages/api/src/files/context.ts",
+    "sha256": "326671d25d5625a740b246ad306566df23a91a7a16a8fbd8a651e45a62442578",
+    "how": "extractFileContext({ attachments: files (source 'text'), tokenCountFn: (text) => text.length }) from that ref's built packages/api/dist/index.cjs; regenerate when context.ts changes (#785)"
+  },
+  "files": [
+    {
+      "name": "notes.md",
+      "text": "# Q4 plan\n\n- ship the **Teams** files row\n- café, naïve, 日本語\n"
+    },
+    {
+      "name": "totals.csv",
+      "text": "region,total\nnorth,12\nsouth,7\n"
+    }
+  ],
+  "expected": "Attached document(s):\n```md# \"notes.md\"\n# Q4 plan\n\n- ship the **Teams** files row\n- café, naïve, 日本語\n\n\n\n---\n\n# \"totals.csv\"\nregion,total\nnorth,12\nsouth,7\n\n\n```"
+}

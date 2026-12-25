@@ -18,6 +18,9 @@
 //   GET  /_test/typing         -> typing activities received (#784), each with its time, accepted or not
 //   POST /_test/fail-typing {count} -> fail the next N typing POSTs with HTTP 503 (#784)
 //   POST /_test/hold-typing {ms}    -> answer every typing POST after ms (0: at once); each is recorded when answered
+//   POST /_test/files {files: {id: {status?, body?, bodyBase64?, contentType?, length?: number|"omit", location?}}}
+//        -> what GET /sharepoint/<id> answers (#785): a file's bytes, a status, or a redirect (location)
+//   GET  /_test/file-requests -> the file requests received: {id, authorization (the header, or null), at}; never the query
 //   POST /_test/fail-tokens {statuses} -> fail the next token requests, one status each (#486)
 //   POST /_test/hold-tokens {count} -> hold the next N token requests until released (#486
 //                                        review: a start caught mid-await on its token)
@@ -50,6 +53,8 @@ let holdNextTokens = 0;
 let heldTokenRequests = [];
 const sent = [];
 const typing = [];
+let files = {};
+const fileRequests = [];
 let failNextTyping = 0;
 let holdTypingMs = 0;
 
@@ -124,6 +129,28 @@ const server = createServer(async (req, res) => {
       }
       return answerToken(res, form);
     }
+    // #785: a stand-in for SharePoint's file download (the smoke names this stub's origin as the files origin).
+    const fileMatch = /^\/sharepoint\/([^/]+)$/.exec(url.pathname);
+    if (req.method === "GET" && fileMatch) {
+      const id = decodeURIComponent(fileMatch[1]);
+      fileRequests.push({ id, authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : null, at: Date.now() });
+      const spec = Object.hasOwn(files, id) ? files[id] : undefined;
+      if (!spec) return json(res, 404, { error: "stub: no such file" });
+      if (spec.location) {
+        res.writeHead(spec.status ?? 302, { location: spec.location });
+        return res.end();
+      }
+      const body = spec.bodyBase64 !== undefined ? Buffer.from(spec.bodyBase64, "base64") : Buffer.from(spec.body ?? "", "utf8");
+      const headers = { ...(spec.contentType ? { "content-type": spec.contentType } : {}) };
+      if (spec.length !== "omit") headers["content-length"] = String(spec.length ?? body.length);
+      res.writeHead(spec.status ?? 200, headers);
+      return res.end(body);
+    }
+    if (req.method === "POST" && url.pathname === "/_test/files") {
+      files = JSON.parse((await readRaw(req)) || "{}").files ?? {};
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === "GET" && url.pathname === "/_test/file-requests") return json(res, 200, { requests: fileRequests });
     const reply = /^\/teams\/v3\/conversations\/([^/]+)\/activities$/.exec(url.pathname);
     if (req.method === "POST" && reply) {
       const auth = req.headers.authorization ?? "";

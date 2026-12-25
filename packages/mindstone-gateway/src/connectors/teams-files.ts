@@ -51,18 +51,21 @@ export type TeamsFileRead =
 const SHAREPOINT_SUFFIX = ".sharepoint.com";
 
 /**
- * A local stub may stand in for SharePoint only when the gateway's own environment sets MINDSTONE_TEAMS_ALLOW_STUB=1
- * and names the stub's exact origin in MINDSTONE_TEAMS_STUB_FILES_ORIGIN, as the smoke does. Never on a real install.
+ * Local stubs may stand in for SharePoint only when the gateway's own environment sets MINDSTONE_TEAMS_ALLOW_STUB=1
+ * and names each stub's exact origin in MINDSTONE_TEAMS_STUB_FILES_ORIGIN (comma-separated), as the smoke does. Never
+ * on a real install.
  */
-function stubFilesOrigin(): string | undefined {
-  if (process.env.MINDSTONE_TEAMS_ALLOW_STUB !== "1") return undefined;
-  const origin = process.env.MINDSTONE_TEAMS_STUB_FILES_ORIGIN;
-  if (!origin) return undefined;
-  try {
-    return new URL(origin).origin;
-  } catch {
-    return undefined;
+function stubFilesOrigins(): ReadonlySet<string> {
+  if (process.env.MINDSTONE_TEAMS_ALLOW_STUB !== "1") return new Set();
+  const origins = new Set<string>();
+  for (const entry of (process.env.MINDSTONE_TEAMS_STUB_FILES_ORIGIN ?? "").split(",")) {
+    try {
+      if (entry.trim()) origins.add(new URL(entry.trim()).origin);
+    } catch {
+      // not an origin: ignored
+    }
   }
+  return origins;
 }
 
 /**
@@ -77,7 +80,7 @@ export function teamsDownloadUrlProblem(downloadUrl: string): string | undefined
   } catch {
     return "not an address";
   }
-  if (stubFilesOrigin() === url.origin) return undefined;
+  if (stubFilesOrigins().has(url.origin)) return undefined;
   if (url.protocol !== "https:") return "not https";
   if (url.username || url.password) return "has a user name or password";
   if (url.port) return "names a port";
@@ -118,7 +121,7 @@ export async function fetchTeamsAttachment(
   const problem = teamsDownloadUrlProblem(file.downloadUrl);
   if (problem) return unavailable(`its address is ${problem}`);
   const start = new URL(file.downloadUrl);
-  const stubOrigin = stubFilesOrigin();
+  const stubOrigins = stubFilesOrigins();
 
   let bearer: string | undefined;
   if (options.token) {
@@ -137,7 +140,7 @@ export async function fetchTeamsAttachment(
   const signal = AbortSignal.timeout(TEAMS_FILE_TIMEOUT_MS);
   let url = start;
   for (let hop = 0; ; hop += 1) {
-    const stubHop = stubOrigin !== undefined && url.origin === stubOrigin;
+    const stubHop = stubOrigins.has(url.origin);
     if (!stubHop && url.protocol !== "https:") return unavailable("a redirect that isn't https");
     if (url.username || url.password) return unavailable("a redirect with a user name or password");
     let pinned: Array<{ address: string; family: number }>;
