@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **The identity check's 413 for a signed body over 12 MiB is now logged like every other identity refusal** (#770). A request whose `request` signature carries a body over the limit was refused with `413 request_too_large` without the `[identity] refused` line the other refusals write, so an Admin reading the log couldn't see it. It now writes the same line: the code, the method, the path without its query, the key id and a short hash of the claimed user id, at most once a minute, and never the body, the signature or the user id itself. The API reference says so.
+  - `npm run smoke:signed-identity` sends a signed body over 12 MiB to a real gateway and finds its refusal line in the log, and check 11 now also checks that neither the marker text the body starts with nor its signature is in the gateway log or `/admin/logs`. `npm run smoke:signed-identity-mutation` gains M90, which drops that log call and is killed by the new row.
+
 ## [0.3.19-beta] - 2026-12-25
 
 Tested with **MindStone Console 0.2.14-beta**.

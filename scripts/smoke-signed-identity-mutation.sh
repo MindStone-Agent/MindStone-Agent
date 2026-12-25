@@ -44,6 +44,7 @@
 #       a private key elsewhere in the key block   M85 the misnamed-block warning misses a name that starts with "console"
 #   M87 the doctor's identity check dropped (#713)  M88 the doctor exits 0 on a failed check (#713)
 #   M89 the start's wait counts from the launch again (#713, smoke)
+#   M90 the identity check's 413 for a signed body over 12 MiB not logged (#770)
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -412,11 +413,16 @@ mutate "${CLI}" '    if (!report.ok) process.exitCode = 1;
 run_mutant M88 "18 string key setting: the doctor exits non-zero && 18 misspelled key setting: the doctor exits non-zero && 18 null key setting: the doctor exits non-zero && 12b the doctor exits non-zero on the stored default"
 mutate "${SMOKE}" '  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((ready + 3))" ]]; do sleep 0.25; done; fi' '  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi'
 run_mutant M89 "4c the first signed request after a delayed gateway start: 200" smoke
+
+# --- #770: the identity check's 413 is logged like every other refusal
+mutate "${MODULE}" '        this.logRefusal("request_too_large", req, parsed.kid, headers["x-mindstone-user-id"]);
+' ''
+run_mutant M90 "11 the gateway log records the identity check's 413"
 if anchors_only; then anchors_finish signed-identity "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=90
+EXPECTED_MUTANTS=91
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi
