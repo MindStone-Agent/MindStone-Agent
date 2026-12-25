@@ -109,7 +109,7 @@ import {
   type TurnCaller,
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
-import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
+import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, storeLive, testTurnPause } from "./store-work.js";
 import { conversationIdOf, planAnswer, workingNoteAnswer, type AgentDataStore, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
@@ -295,6 +295,12 @@ import {
   knowledgebasesDirFromConfig,
   personaKnowledgebasesDir,
   reembedStaleKnowledgebase,
+  resetUserAgentKnowledgebaseReembed,
+  userAgentKbJobKey,
+  userAgentKnowledgebaseTargets,
+  type UserAgentKnowledgebaseTarget,
+  type KbVectorsWriteResult,
+  type MemoryEmbeddingProvider,
   knowledgebaseReembedState,
   resetKnowledgebaseReembed,
   waitWhileTurnsRun,
@@ -2594,43 +2600,85 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
  * scan finds nothing stale or waiting for this model, scans pause for
  * KB_REEMBED_LIMITS.retryAfterMs or until the model changes: a KB made stale
  * later (a CLI ingest with another embedder, a restored file) is still found.
+ *
+ * User agents' own Documents (#767): an owner's turn scans the install's and the personas' KBs (with the install's
+ * Auto Recall on), then every listed User agent's own Documents, store by store, whatever the install's Auto Recall
+ * says (a User agent's recall is its own Ranked Recall). A User agent's own turn scans its own store only. Each store is
+ * scanned with its own target (userAgentKnowledgebaseTargets), as background work in that store (inLiveStore), with its
+ * own in-flight key (userAgentKbJobKey), and stops when its agent is removed. The pause after a clean scan is per scope
+ * (the owner's, or one store's), and the owner's also ends when the listed User agents change. Log and audit lines name
+ * a User agent's knowledge base by its kind only, never the agent: the Admin reads them.
  */
 let kbReembedRunning = false;
-let kbReembedClean: { spec: string; at: number } | undefined;
+let kbReembedClean: { spec: string; stores: string; at: number } | undefined;
+/** A User agent's own scan's pause after a clean scan, by its store key (#767). */
+const userStoreReembedClean = new Map<string, { spec: string; at: number }>();
+class KbReembedStoreGone extends Error {}
 /** Admin resets so far (#166): a scan that began before one doesn't set the pause again. */
 let kbReembedResets = 0;
 
 /** After an admin reset (#158 review, #166): the next owner chat scans again, whatever a running scan finds. */
 function noteKbReembedReset(): void {
   kbReembedClean = undefined;
+  userStoreReembedClean.clear();
   kbReembedResets += 1;
 }
 
-function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
+/** One User agent's own Documents scanned, in its store: undefined when its agent is gone (#767). */
+function reembedUserAgentStore(target: UserAgentKnowledgebaseTarget, embedder: MemoryEmbeddingProvider, now: string) {
+  return inLiveStore(target.paths, () => reembedStaleKnowledgebase({
+    kbDirs: [{ dir: target.dir, store: target }],
+    embedder,
+    now,
+    // Its own store's key only: an ingest of another store or of the install never holds it back (#767).
+    claim: ({ kbId }) => (PRIVATE_KB_INGESTS.has(userAgentKbJobKey(target.storeKey, kbId)) ? undefined : () => undefined),
+    live: () => storeLive(target.paths),
+    beforeBatch: async () => {
+      await waitWhileTurnsRun(() => turnsInFlight.values());
+      // A removal marked meanwhile: stop, so the removal doesn't wait out the run.
+      if (!storeLive(target.paths)) throw new KbReembedStoreGone();
+    },
+  }));
+}
+
+/**
+ * `agentPaths`: a User agent's own turn (agent_owner), which scans its own store only (#767). Absent: an owner's
+ * turn, which scans the install's and personas' KBs and every User agent's store.
+ */
+function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): void {
   if (kbReembedRunning) return;
   kbReembedRunning = true;
+  const ownStore = agentPaths && isUserAgentStore(agentPaths) ? agentPaths : undefined;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
   void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
-    if (config?.knowledgebases?.recall?.enabled === false || !isAutoRecallEnabled(config)) return;
+    if (config?.knowledgebases?.recall?.enabled === false) return;
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
     if (!embedder) return;
     const spec = memoryEmbeddingSpec(embedder);
-    if (kbReembedClean?.spec === spec && Date.now() - kbReembedClean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
-    const resetsAtStart = kbReembedResets;
     const paths = runtimePathsFromEnv();
-    const personasDir = personasDirFromConfig(config, paths);
-    const kbDirs = [
+    const stores = userAgentKnowledgebaseTargets(config, { paths, ...(ownStore ? { agentId: ownStore.agentId } : {}) }).targets;
+    const fingerprint = JSON.stringify([multiUserEnabled(config), stores.map((target) => target.storeKey)]);
+    if (ownStore) {
+      const clean = userStoreReembedClean.get(ownStore.agentId);
+      if (clean?.spec === spec && Date.now() - clean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
+    } else if (kbReembedClean?.spec === spec && kbReembedClean.stores === fingerprint && Date.now() - kbReembedClean.at < KB_REEMBED_LIMITS.retryAfterMs) {
+      return;
+    }
+    const resetsAtStart = kbReembedResets;
+    const now = new Date().toISOString();
+    // The install's and personas' KBs: an owner's turn only, with the install's Auto Recall on.
+    const kbDirs = ownStore || !isAutoRecallEnabled(config) ? [] : [
       { dir: knowledgebasesDirFromConfig(config, paths) },
-      ...discoverMindStonePersonas(personasDir).flatMap((persona) => {
+      ...discoverMindStonePersonas(personasDirFromConfig(config, paths)).flatMap((persona) => {
         const dir = readablePersonaKnowledgebasesDir(persona.dir);
         return dir ? [{ dir, personaId: persona.id }] : [];
       }),
     ];
-    const result = await reembedStaleKnowledgebase({
+    const result = kbDirs.length === 0 ? { deferred: 0 } : await reembedStaleKnowledgebase({
       kbDirs,
       embedder,
-      now: new Date().toISOString(),
+      now,
       // A KB being ingested is skipped, never held: the owner's own ingest
       // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
       // if they overlap (#156 review).
@@ -2639,8 +2687,37 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
         await waitWhileTurnsRun(() => turnsInFlight.values());
       },
     });
-    const done = result.reembedded;
-    if (done) {
+    let done: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true } | undefined = result.reembedded;
+    let deferred = result.deferred;
+    // Then User agents' own Documents, one store at a time, while nothing was done yet (one KB a scan).
+    for (const target of done ? [] : stores) {
+      const store = await reembedUserAgentStore(target, embedder, now);
+      if (!store) continue;
+      deferred += store.deferred;
+      if (store.reembedded) {
+        done = store.reembedded;
+        break;
+      }
+    }
+    if (done?.storeKey) {
+      // A User agent's knowledge base: named by its kind only, in the log and the audit, never by its agent.
+      appendAdminAudit(paths.dataDir, {
+        userId: "gateway",
+        action: "kb_reembedded",
+        scope: "user_agent",
+        knowledgebase: done.kbId,
+        embeddingProvider: spec,
+        vectors: done.vectors.state,
+        ...(done.vectors.state === "missing" ? { reason: done.vectors.reason } : {}),
+        ...(done.gaveUp ? { gaveUp: true } : {}),
+        ...(done.vectors.state === "missing" && done.vectors.superseded ? { superseded: true } : {}),
+        ...(done.vectors.state === "missing" && done.vectors.cause ? { cause: done.vectors.cause } : {}),
+      });
+      if (done.vectors.state === "ready") console.info(`[mindstone] a User agent's Documents knowledge base embedded again for ${spec}`);
+      else if (done.gaveUp) console.warn(`[mindstone] stopped embedding a User agent's Documents knowledge base again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until the Admin's retry for User agents' knowledge bases`);
+      else if (done.vectors.superseded) console.info("[mindstone] a User agent's Documents knowledge base was indexed while it was embedded again; the newer vectors are kept");
+      else console.warn(`[mindstone] a User agent's Documents knowledge base not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
+    } else if (done) {
       const where = `${done.personaId ? `${done.personaId}/` : ""}${done.kbId}`;
       appendAdminAudit(paths.dataDir, {
         userId: "gateway",
@@ -2659,8 +2736,9 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
       else if (done.gaveUp) console.warn(`[mindstone] stopped embedding knowledge base ${where} again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until it is tried again (the Console's Try again, or the reembed route) or ingested again`);
       else if (done.vectors.superseded) console.info(`[mindstone] knowledge base ${where} was ingested while it was embedded again; any vectors the ingest wrote are kept`);
       else console.warn(`[mindstone] knowledge base ${where} not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
-    } else if (result.deferred === 0 && kbReembedResets === resetsAtStart) {
-      kbReembedClean = { spec, at: Date.now() };
+    } else if (deferred === 0 && kbReembedResets === resetsAtStart) {
+      if (ownStore) userStoreReembedClean.set(ownStore.agentId, { spec, at: Date.now() });
+      else kbReembedClean = { spec, stores: fingerprint, at: Date.now() };
     }
   })(), { replace: true })
     .catch((error: unknown) => {
@@ -4743,6 +4821,8 @@ async function runConfiguredRouteUncounted(input: {
     if (classified) recordClassifiedContent(classified, entries, source, agentPaths, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
     queueRecallIndex(input.config, agentPaths, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
+    // A User agent's own turn: its own store's Documents only (#767).
+    else if (input.audience === "agent_owner" && isUserAgentStore(agentPaths)) queueKnowledgebaseReembed(input.config, agentPaths);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
     if (ownerLearningTurn) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
@@ -7011,6 +7091,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (!composeRefusal(error, { persona: id })) throw error;
       }
     });
+    return;
+  }
+  // The Admin's retry for User agents' Documents knowledge bases (#767): clears the re-embed state of every listed User
+  // agent's own Documents, so the next chat embeds them again. No agent is named, in the request or in the answer: the
+  // Admin sees counts, never whose (design 4.4). It enqueues nothing itself, as the install's retry doesn't.
+  if (req.method === "POST" && url.pathname === "/admin/user-agents/knowledgebases/reembed") {
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "this route takes no fields", code: "invalid" }, { reason: "invalid" });
+      return;
+    }
+    let reset = 0;
+    let failed = 0;
+    for (const target of userAgentKnowledgebaseTargets(gateConfig.config, { paths }).targets) {
+      const outcome = resetUserAgentKnowledgebaseReembed(target);
+      if (outcome === "reset") reset += 1;
+      else if (outcome === "not_cleared") failed += 1;
+    }
+    noteKbReembedReset();
+    appendAdminAudit(paths.dataDir, { userId, action: "kb_reembed_reset", scope: "user_agents", reset, failed });
+    sendJson(res, 200, { ok: true, reset, failed });
     return;
   }
   // A shared KB's id is its folder's name (#158 review, #166): any name the KB list shows,

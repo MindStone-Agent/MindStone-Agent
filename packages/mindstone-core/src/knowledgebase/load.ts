@@ -16,7 +16,7 @@ import type {
   MindStoneKnowledgebaseCatalog,
   MindStoneKnowledgebaseSummary,
 } from "./types.js";
-import { knowledgebasesMadeForStore, madeByKnowledgebasesForTurn, type TurnKnowledgebases } from "./turn.js";
+import { knowledgebasesMadeForStore, madeByKnowledgebasesForTurn, madeByUserAgentKnowledgebaseTargets, userAgentKnowledgebaseTargets, type TurnKnowledgebases, type UserAgentKnowledgebaseTarget } from "./turn.js";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts, type KbDocumentPart } from "./chunks.js";
 import { uploadedDocumentHeader } from "./documents.js";
 import { questionWords, wordMatchScore } from "./words.js";
@@ -512,30 +512,45 @@ export function clearKnowledgebaseIndex(kbDir: string, kbId: string, options: { 
  * for another model doesn't apply, and embedding the KB removes it.
  * `deferred` counts the stale KBs left for later (claimed, or waiting to be
  * retried): with none and nothing done, nothing is stale for this model.
+ *
+ * A User agent's own Documents (#767) comes as `store`, a target userAgentKnowledgebaseTargets made (any other object
+ * is refused), with `dir` its own: read with links refused, only its own KB ids, and only after its folder is checked
+ * to be inside its agent's folder; only the entries that agent's own turn may read are embedded (#530's rule,
+ * turnReadableEntries). A KB with none has nothing to embed again: not a failure.
  */
 export async function reembedStaleKnowledgebase(options: {
-  kbDirs: Array<{ dir: string; personaId?: string }>;
+  kbDirs: Array<{ dir: string; personaId?: string; store?: UserAgentKnowledgebaseTarget }>;
   embedder: MemoryEmbeddingProvider;
   now?: string;
   maxEntries?: number;
   timeoutMs?: number;
-  claim?: (target: { personaId?: string; kbId: string }) => (() => void) | undefined;
+  claim?: (target: { personaId?: string; kbId: string; storeKey?: string }) => (() => void) | undefined;
+  /** Checked before anything is recorded for a KB: false (a User agent removed meanwhile) records nothing. */
+  live?: () => boolean;
   /** Awaited before each entry is sent (#156 review): the caller holds the job while turns run. */
   beforeBatch?: () => Promise<void>;
   /** How a 429 pauses the job (#158); KB_REEMBED_LIMITS.rateLimit by default. */
   rateLimit?: { minMs: number; maxMs: number; maxWaits: number; maxTotalMs: number };
-}): Promise<{ reembedded?: { kbId: string; personaId?: string; vectors: KbVectorsWriteResult; gaveUp?: true }; deferred: number }> {
+}): Promise<{ reembedded?: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true }; deferred: number }> {
   const maxEntries = options.maxEntries ?? KB_REEMBED_LIMITS.maxEntries;
   const spec = memoryEmbeddingSpec(options.embedder);
   const yieldTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
   let deferred = 0;
-  for (const { dir, personaId } of options.kbDirs) {
-    const noLinks = personaId !== undefined;
+  for (const { dir, personaId, store } of options.kbDirs) {
+    // A User agent's store only through its own target, and only its own folder.
+    if (store !== undefined && (!madeByUserAgentKnowledgebaseTargets(store) || store.dir !== dir)) {
+      throw new TypeError("a User agent's knowledge base not listed by userAgentKnowledgebaseTargets is refused");
+    }
+    const noLinks = store ? store.noLinks : personaId !== undefined;
+    const storeKey = store?.storeKey;
     await yieldTurn();
+    if (store && !userAgentStoreHolds(store)) continue;
     for (const summary of discoverMindStoneKnowledgebases(dir)) {
       await yieldTurn();
+      if (store && !store.only.includes(summary.id)) continue;
       if (summary.error || !summary.indexed || summary.entryCount > maxEntries) continue;
       if (noLinks && privateKnowledgebaseLinkError(dir, summary.id)) continue;
+      if (store && !userAgentStoreHolds(store, summary.id)) continue;
       const loaded = loadMindStoneKnowledgebase(dir, summary.id);
       if (!loaded.ok) continue;
       const read = readKbIndexWithText(loaded.kb);
@@ -547,6 +562,12 @@ export async function reembedStaleKnowledgebase(options: {
         clearKbReembedState(loaded.kb.dir);
         continue;
       }
+      // What the agent's own turn may read, and only that, is sent to the embedder (#767, #530).
+      const entries = store ? turnReadableEntries(loaded.kb, read.index.entries, { ownFilesOnly: store.ownFilesOnly }) : read.index.entries;
+      if (entries.length === 0) {
+        clearKbReembedState(loaded.kb.dir);
+        continue;
+      }
       const state = reembedState(loaded.kb.dir, spec, noLinks);
       // Given up on for this model: not waiting, so not deferred (#156 review).
       if (state?.gaveUp) continue;
@@ -554,7 +575,7 @@ export async function reembedStaleKnowledgebase(options: {
         deferred += 1;
         continue;
       }
-      const release = options.claim ? options.claim({ personaId, kbId: summary.id }) : () => undefined;
+      const release = options.claim ? options.claim({ personaId, kbId: summary.id, ...(storeKey ? { storeKey } : {}) }) : () => undefined;
       if (!release) {
         deferred += 1;
         continue;
@@ -564,7 +585,7 @@ export async function reembedStaleKnowledgebase(options: {
         const vectors = await writeKbVectors({
           kbDir: loaded.kb.dir,
           kbId: summary.id,
-          entries: read.index.entries,
+          entries,
           indexText: read.text,
           indexPath: loaded.kb.indexPath,
           embedder: options.embedder,
@@ -577,6 +598,8 @@ export async function reembedStaleKnowledgebase(options: {
           beforeBatch: options.beforeBatch,
           rateLimit: options.rateLimit ?? KB_REEMBED_LIMITS.rateLimit,
         });
+        // A User agent removed meanwhile: nothing more is written into its store (#767).
+        if (options.live && !options.live()) return { deferred };
         // An ingest that finished meanwhile left nothing to retry (#158 review).
         const reread = readKbIndexWithText(loaded.kb);
         const stillStale = ((now) => now.state === "stale" && now.cause === "model")(
@@ -596,7 +619,7 @@ export async function reembedStaleKnowledgebase(options: {
           // An admin reset while this attempt ran: it started before the embedder was
           // fixed, so it records nothing and the next owner chat tries again (#166).
           if ((KB_REEMBED_RESETS.get(resolve(loaded.kb.dir)) ?? 0) !== resetsAtStart) {
-            return { reembedded: { kbId: summary.id, personaId, vectors }, deferred };
+            return { reembedded: { kbId: summary.id, personaId, ...(storeKey ? { storeKey } : {}), vectors }, deferred };
           }
           // Read again now: a reset during this attempt starts the count afresh (#164).
           const failures = (reembedState(loaded.kb.dir, spec, noLinks)?.failures ?? 0) + (counts ? 1 : 0);
@@ -613,9 +636,9 @@ export async function reembedStaleKnowledgebase(options: {
           };
           if (writeKbReembedState(loaded.kb.dir, next)) KB_REEMBED_STATE_FALLBACK.delete(loaded.kb.dir);
           else KB_REEMBED_STATE_FALLBACK.set(loaded.kb.dir, next);
-          if (gaveUp) return { reembedded: { kbId: summary.id, personaId, vectors, gaveUp: true }, deferred };
+          if (gaveUp) return { reembedded: { kbId: summary.id, personaId, ...(storeKey ? { storeKey } : {}), vectors, gaveUp: true }, deferred };
         }
-        return { reembedded: { kbId: summary.id, personaId, vectors }, deferred };
+        return { reembedded: { kbId: summary.id, personaId, ...(storeKey ? { storeKey } : {}), vectors }, deferred };
       } finally {
         release();
       }
@@ -674,6 +697,113 @@ export function resetKnowledgebaseReembed(
   // A state that couldn't be removed (a read-only folder) would still apply: say so (#164 review).
   // Anything the reader ignores (a folder in its place, #166) doesn't.
   return readKbReembedState(loaded.kb.dir, { noLinks: options.noLinks }) ? "not_cleared" : "reset";
+}
+
+/**
+ * The Admin's retry for User agents' Documents (#767): clears the re-embed state of one User agent's own Documents
+ * KB, through its own target (any other object is refused) and only after its folder is checked to be inside its
+ * agent's folder. "reset" when a state was there and is gone, "none" when there was none (or no such KB),
+ * "not_cleared" when it couldn't be removed.
+ */
+export function resetUserAgentKnowledgebaseReembed(store: UserAgentKnowledgebaseTarget): "reset" | "none" | "not_cleared" {
+  if (!madeByUserAgentKnowledgebaseTargets(store)) throw new TypeError("a User agent's knowledge base not listed by userAgentKnowledgebaseTargets is refused");
+  let outcome: "reset" | "none" | "not_cleared" = "none";
+  for (const kbId of store.only) {
+    if (!userAgentStoreHolds(store, kbId)) continue;
+    const kbDir = join(store.dir, kbId);
+    if (!readKbReembedState(kbDir, { noLinks: store.noLinks }) && !KB_REEMBED_STATE_FALLBACK.has(kbDir)) continue;
+    const result = resetKnowledgebaseReembed(store.dir, kbId, { noLinks: store.noLinks });
+    if (result === "not_cleared") return "not_cleared";
+    if (result === "reset") outcome = "reset";
+  }
+  return outcome;
+}
+
+/** What the doctor shows for User agents' Documents knowledge bases (#767): counts only, never an agent or a KB. */
+export type UserAgentKnowledgebaseVectorCounts = {
+  /** User agents listed in the agent index. */
+  listed: number;
+  /** Stores looked at (at most `limit`), and the rest. */
+  checked: number;
+  notChecked: number;
+  /** Embedded for the install's model (or nothing a turn reads is left to embed). */
+  current: number;
+  /** Made with another model, and the gateway will embed them again. */
+  waiting: number;
+  /** Given up for this model after KB_REEMBED_LIMITS.maxFailures counted failures. */
+  gaveUp: number;
+  /** More than KB_REEMBED_LIMITS.maxEntries entries: a re-ingest embeds them. */
+  tooLarge: number;
+  /** A store refused, a link in the KB, or a kb.json or index.json that can't be read. */
+  unreadable: number;
+  /** No Documents knowledge base yet, or one with no index. */
+  noDocuments: number;
+  /** No vectors for its current index (not embedded at ingest, or made for an older index): a re-ingest embeds them. */
+  notEmbedded: number;
+};
+
+/**
+ * The vectors state of every listed User agent's own Documents knowledge base (#767), from the same targets the
+ * re-embed uses (userAgentKnowledgebaseTargets) and the same reads (header only, links refused): no embedder call.
+ * At most `limit` stores (200 by default) are read; the rest are counted in `notChecked`.
+ */
+export function userAgentKnowledgebaseVectorCounts(
+  config: MindStoneConfig | undefined,
+  embedder: { id: string; model: string },
+  options: { paths?: MindStoneRuntimePaths; limit?: number } = {},
+): UserAgentKnowledgebaseVectorCounts {
+  const limit = options.limit ?? USER_AGENT_KB_DOCTOR_LIMIT;
+  const { targets, listed, refused } = userAgentKnowledgebaseTargets(config, { paths: options.paths });
+  const counts: UserAgentKnowledgebaseVectorCounts = { listed, checked: 0, notChecked: 0, current: 0, waiting: 0, gaveUp: 0, tooLarge: 0, unreadable: 0, noDocuments: 0, notEmbedded: 0 };
+  let budget = Math.max(0, limit - refused);
+  counts.checked = Math.min(refused, limit);
+  counts.unreadable = counts.checked;
+  counts.notChecked = Math.max(0, refused - limit);
+  const spec = memoryEmbeddingSpec(embedder);
+  for (const store of targets) {
+    if (budget <= 0) {
+      counts.notChecked += 1;
+      continue;
+    }
+    budget -= 1;
+    counts.checked += 1;
+    counts[userAgentKnowledgebaseVectorState(store, embedder, spec)] += 1;
+  }
+  // An agent the index lists with no own Documents folder at all (recall off for it, never: recall off lists none).
+  return counts;
+}
+
+/** The doctor's cap on User agents' Documents knowledge bases read in one run (#767). */
+export const USER_AGENT_KB_DOCTOR_LIMIT = 200;
+
+function userAgentKnowledgebaseVectorState(
+  store: UserAgentKnowledgebaseTarget,
+  embedder: { id: string; model: string },
+  spec: string,
+): "current" | "waiting" | "gaveUp" | "tooLarge" | "unreadable" | "noDocuments" | "notEmbedded" {
+  const kbId = store.only[0];
+  if (kbId === undefined) return "noDocuments";
+  if (!existsSync(join(store.dir, kbId))) {
+    // Not made yet: fine, unless the folder that would hold it is a link out of the store.
+    try {
+      lstatSync(store.dir);
+    } catch {
+      return "noDocuments";
+    }
+    return userAgentStoreHolds(store) ? "noDocuments" : "unreadable";
+  }
+  if (!userAgentStoreHolds(store, kbId) || (store.noLinks && privateKnowledgebaseLinkError(store.dir, kbId))) return "unreadable";
+  const loaded = loadMindStoneKnowledgebase(store.dir, kbId);
+  if (!loaded.ok) return "unreadable";
+  if (!existsSync(loaded.kb.indexPath)) return "noDocuments";
+  const read = readKbIndexWithText(loaded.kb);
+  if (!read) return "unreadable";
+  const current = readKbVectors(loaded.kb.dir, read.text, embedder, { noLinks: store.noLinks, decode: false });
+  if (current.state === "ready") return "current";
+  if (current.state !== "stale" || current.cause !== "model") return "notEmbedded";
+  if (turnReadableEntries(loaded.kb, read.index.entries, { ownFilesOnly: store.ownFilesOnly }).length === 0) return "current";
+  if (read.index.entries.length > KB_REEMBED_LIMITS.maxEntries) return "tooLarge";
+  return reembedState(loaded.kb.dir, spec, store.noLinks)?.gaveUp ? "gaveUp" : "waiting";
 }
 
 /** Resets per KB folder (#166): an attempt that was running when one came records nothing. */
@@ -841,6 +971,42 @@ function withReembedState(
     ? `${status.reason.slice(0, -KB_REEMBED_NOTE.length)} (the gateway stopped embedding it again after ${state.failures} failures${state.reason ? `: ${state.reason}` : ""})`
     : status.reason;
   return { ...status, reason, reembed };
+}
+
+/**
+ * The index entries a turn may read (#530): never a part of a removed document, and with `ownFilesOnly` (a User
+ * agent's own Documents) only entries of files in the KB's own `sources` folder. The one rule for the recall reader
+ * and the background re-embed of a User agent's Documents (#767).
+ */
+function turnReadableEntries(kb: MindStoneKnowledgebase, entries: MindStoneKbIndexEntry[], options: { ownFilesOnly?: boolean }): MindStoneKbIndexEntry[] {
+  const gone = new Map<string, boolean>();
+  const own = new Map<string, boolean>();
+  return entries.filter((entry) => {
+    // A removed document's parts are in the index until it is made again: never read meanwhile.
+    if (uploadedDocumentGone(kb.sourcesDir, entry, gone)) return false;
+    if (options.ownFilesOnly && (externalSourceEntry(entry) || !ownSourceFile(kb.sourcesDir, entry, own))) return false;
+    return true;
+  });
+}
+
+/**
+ * Whether a User agent's target is still inside its own store (#767), checked before its folder or a KB in it is read
+ * or written: the knowledge bases folder resolves inside the agent's folder, and the KB folder (with `kbId`) is a real
+ * folder, not a link, that resolves to itself there. A link swapped in after the store was resolved is refused here.
+ */
+function userAgentStoreHolds(store: UserAgentKnowledgebaseTarget, kbId?: string): boolean {
+  try {
+    const root = realpathSync.native(store.agentRoot);
+    const dir = realpathSync.native(store.dir);
+    if (!dir.startsWith(root + sep)) return false;
+    if (kbId === undefined) return true;
+    const kbDir = join(store.dir, kbId);
+    const stats = lstatSync(kbDir);
+    if (!stats.isDirectory() || stats.isSymbolicLink()) return false;
+    return realpathSync.native(kbDir) === join(dir, kbId);
+  } catch {
+    return false;
+  }
 }
 
 /** An index entry of a folder or URL source a kb.json names, not of a file in the KB's own `sources` folder. */
@@ -1088,12 +1254,7 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
     const index = read.index;
     const forVectors: Array<{ id: string; entries: MindStoneKbIndexEntry[]; lines: string[]; header: string[]; footer: string[] }> = [];
     const bySource = new Map<string, MindStoneKbIndexEntry[]>();
-    const gone = new Map<string, boolean>();
-    const own = new Map<string, boolean>();
-    for (const entry of index.entries) {
-      // A removed document's parts are in the index until it is made again: never recalled meanwhile.
-      if (uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone)) continue;
-      if (options.ownFilesOnly && (externalSourceEntry(entry) || !ownSourceFile(loaded.kb.sourcesDir, entry, own))) continue;
+    for (const entry of turnReadableEntries(loaded.kb, index.entries, { ownFilesOnly: options.ownFilesOnly })) {
       const list = bySource.get(entry.sourcePath) ?? [];
       list.push(entry);
       bySource.set(entry.sourcePath, list);
