@@ -9,12 +9,20 @@ The issues in section 19 are filed; build follows the dependency order in sectio
 on #395's plan (17, "Decided 2026-12-12"). The routes are drafted, marked planned, in
 `docs/gateway/API_REFERENCE.md`.
 
-Evidence is pinned to two commits, read on 2026-12-07:
+**Amended 2026-12-24 for #554** (sections 4.2, 4.3, 5.1, 5.2, 5.3 and 16): Chosen Users needs the
+advanced-settings permission, #394 has shipped (0.3.11-beta), the Agents page's write routes are the
+only writers of Chosen Users, `memory.autoRecall` is a creation default, the policy applies to every
+surface, the router (#477) is decided, the built-in `qa` skill is in the default grant with every
+skill surface limited to the User's grants, and the refusal order on `POST /user/agents` is stated.
+
+Evidence is pinned to two commits, read on 2026-12-07, plus the revision above:
 
 - MindStone-Agent `origin/main` at `f092bb3e` (Release 0.3.1-beta). Paths with no repo prefix
   are in this repo.
 - mindstone-console `origin/main` at `4f80c33fb` (Release 0.2.1-beta). Paths prefixed `console:`
   are in that repo.
+- The 2026-12-24 revision's code citations are read at MindStone-Agent `origin/main` at
+  `7a1a9e4e`. A citation from the first pin that had moved by then is updated to this one.
 
 A claim with no file:line is marked as a proposal, an inference, or unknown.
 
@@ -328,7 +336,7 @@ The data model is User, then many agents, each with its own memory, personas, sk
 | Entity | Fields (proposal) | Notes |
 |---|---|---|
 | Admin | LibreChat account, role ADMIN | Can be several. Each can own many agents (Q2). |
-| User | LibreChat account, role USER; `userKey = consoleSessionKeyPart(LibreChat user id)` | Key from `experiential-weights.ts:79-82`. The LibreChat id stays the same when a sign-in provider is turned on, provided the account is relinked first (13). |
+| User | LibreChat account, role USER; `userKey = consoleSessionKeyPart(LibreChat user id)` | Key from `experiential-weights.ts:81-84`. The LibreChat id stays the same when a sign-in provider is turned on, provided the account is relinked first (13). |
 | Agent | `id` (opaque, prefixed `ua-`, so it cannot collide with `config.agents`), `ownerKey`, `name`, `description`, `enabledPersonas[]`, `skills[]` (which of the Owner's private skills it uses), `sandbox` settings, `createdAt` | Kept in `<dataDir>/agents/index.json` (version 2 adds `model`, locked at creation, `rankedRecall`, on unless turned off, and `updatedAt`; version 1 entries are read with no model and Ranked Recall on; the Admin's per-agent "off" lives in the policy, not here, so the Owner's switch can't undo it, 5.1). A User may have up to `users.agents.max` agents (an Admin cap, 5.1). Admin agents are today's `config.agents`. |
 | Persona | unchanged on disk, plus availability in the policy | Admin-made only. |
 | Skill | Admin (`skillsDir`), User-private (`<dataDir>/users/<userKey>/skills`), shared (copied into `skillsDir` with `sharedFrom` and the approval id) | Section 9. |
@@ -355,6 +363,8 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
 - **The model is chosen when the agent is created, then locked to it.** Models differ in context
   window, tool quality and cost, and an agent's memory and behaviour settle around its model, so a
   switch later (or per message) can drop context silently or change what the agent can do.
+  **Amended 2026-12-24 (#477):** the model that is locked is the agent's default model. With the
+  agent's routing switch on, the router may pick another allowed model per request (5.2).
   - **The Admin decides which models are available:** the install's list (`routing.availableModels`,
     #546), narrowed per role or per User by the policy's `models.from` (5.1).
   - **The User picks the model when creating a new agent,** from that allowlist. The creation form
@@ -372,14 +382,14 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
     model (content above the agent's model's clearance, under a level whose outcome is `route`). That
     turn runs on the route's model, as any other turn would, and the agent's record keeps its model.
     The data-protection rule wins over the lock.
-  - **Admin override** (Q21, decided): if the Admin changes a locked agent's model, for example when a
+  - **The Admin's model change** (Q21, decided): if the Admin changes a locked agent's model, for example when a
     model is retired, the Console shows the new model's context size, warns if the conversation is
     longer than the new window, applies the change from the next message, and audits it. This is
     the only case the smaller-window warning applies to. Built in #395 (ruled 2026-12-12, #395 Q3),
     through `PATCH /admin/user-agents/<ua-id>`, which also holds the Admin's per-agent Ranked Recall
     switch (5.1).
   - **Docs:** a short section for Admins (setting the allowlist, what happens when a model is
-    removed, the override in Q21) and one for Users (choosing at creation, why it's fixed, how to
+    removed, the Admin's model change in Q21) and one for Users (choosing at creation, why it's fixed, how to
     get a different model by creating a new agent).
   - **Done when** (with issue 3, #391): a component test covers the creation-time choice with
     context sizes and the permanence note, and the locked read-only display with its explanation.
@@ -458,6 +468,9 @@ and never a `ua-` agent, whether a User's or an Admin's own: there a persona bri
 (5.1, amended 2026-12-12).
 The persona's availability control says what it brings.
 
+**Not built yet:** an Admin-published persona's private knowledge base reaching a User's agent (#766, https://github.com/MindStone-Agent/MindStone-Agent/issues/766).
+When it is built, it will apply #395's intersection with the User's knowledge base grants.
+
 ### 4.4 What an Admin can and cannot see
 
 | An Admin can see | An Admin cannot see, through any MindStone surface |
@@ -517,12 +530,13 @@ permission (`admin/permissions.json`).
 - **Writers.** Four, and no others:
   - the `/admin/user-policy` routes;
   - `PATCH /admin/user-agents/<ua-id>`, which writes only
-    `overrides.<owner>.perAgent.<ua-id>.rankedRecall` in the policy (its model override writes the
+    `overrides.<owner>.perAgent.<ua-id>.rankedRecall` in the policy (its model change writes the
     agent's record);
-  - the Agents page's write routes (`POST /admin/agents` and `PATCH /admin/agents/<id>`), the only
-    writers of `adminAgentAccess` ("Chosen Users", below the key table). Their `access` field
-    (`"admins"` or `"everyone"` today, #683) gains `"chosen"` plus a users list in #534; no new
-    routes are added for it;
+  - the Agents page's write routes (`POST /admin/agents`, `PATCH /admin/agents/<id>` and
+    `DELETE /admin/agents/<id>`, which only clears the agent's entry), the only writers of
+    `adminAgentAccess` ("Chosen Users", below the key table). Their `access` field (`"admins"` or
+    `"everyone"` today, #683) gains `"chosen"` plus a users list in #534; no new routes are added
+    for it;
   - the admin API's routes that remove or uninstall a skill, persona or KB, which remove that id
     from every list in the policy in the same locked write: ids only, always a narrowing, audited.
     This is tidy-up; the control is the install id ("Grants follow the item", below).
@@ -542,7 +556,9 @@ permission (`admin/permissions.json`).
   the #140 review. Any refusal reads as invalid (the fail-safe table below).
 - **The agent cap moves here.** #391's host-only `multiUser.maxAgentsPerUser` seeds both
   `users.agents.max` and `admins.agents.max` while the policy doesn't set them. The first write puts both
-  caps into the file (the seeded values, unless that write sets them). `mindstone doctor` then says the config key is
+  caps into the file (the seeded values, unless that write sets them). Design decision: the cap's
+  range is the range `multiUser.maxAgentsPerUser` accepts today (1 to 1000, `MAX_AGENTS_PER_USER_LIMIT`
+  in `user-agent-index.ts`), so any value that key holds seeds the file as it is and none is clamped. `mindstone doctor` then says the config key is
   ignored and can be removed, and config validation keeps accepting it, so an install mid-upgrade
   doesn't fail. Nothing else #395 adds lives in config.
 
@@ -560,7 +576,7 @@ permission (`admin/permissions.json`).
       "mcp": { },
       "delegate": { "ownAgents": false }
     },
-    "skills":         { "available": [], "builder": true, "sharing": true },
+    "skills":         { "available": ["qa"], "builder": true, "sharing": true },
     "personas":       { "available": [] },
     "knowledgebases": { "documents": true, "available": [] }
   },
@@ -581,7 +597,7 @@ permission (`admin/permissions.json`).
 | Key | Type | Meaning |
 |---|---|---|
 | `*.agents.create` | bool | May this role or User create agents (`POST /user/agents`). |
-| `*.agents.max` | int 1 to 50 | Cap on agents owned, counted under the agent index's lock. To stop creation, use `create: false`. |
+| `*.agents.max` | int 1 to 1000 | Cap on agents owned, counted under the agent index's lock. To stop creation, use `create: false`. |
 | `*.models.from` | `"install"` or `{ "only": [ids] }` | The models offered at creation: the install's User choices (#391's rule over #546's list: `routing.availableModels` when it is set, else only `routing.defaultModel`), or a subset of them. |
 | `tools.memory` | bool | The agent's own memory: memory search and read, saves (with the scoring done when a memory is saved), `memory_feedback`, MEMORY.md, the agent's own invariants and Ranked Recall. It never turns on background learning or the working note by itself ("Own memory, and the background models", below). |
 | `tools.todo`, `tools.kbSearch` | bool | The plan tool; `kb_search`. |
@@ -623,9 +639,10 @@ Admin agent wider than that page shows:
 - **Chosen Users widens access, so it needs the permission.** Moving an agent from Admins only to
   Chosen, or adding a User to its list, needs the advanced-settings permission, the same as
   "Everyone" (`agents-write.ts:12-14`: "Everyone" is decided by the `access` field and always needs
-  the permission). Removing a User from the list, or moving to Admins only, stays free.
+  the permission). Moving from Everyone to Chosen narrows access, so it is free, as is removing a User
+  from the list or moving to Admins only.
 - **Residual:** an entry left by a crash after the first step of "To Everyone" is cleared by the
-  next access write for that agent. Until then it only covers an agent that is already Everyone.
+  next write of that agent's `access` field. Until then it only covers an agent that is already Everyone.
 
 **Not in version 1, on purpose:** `sandbox`, its limits, and `computerUse`. Each would be a
 setting that does nothing until #396 or #399. #396 adds `sandbox` as an optional key in the same
@@ -718,7 +735,7 @@ beyond the User level".)
 
 **`memory.autoRecall` is a creation default, not an envelope term.** For a `ua-` agent,
 `memory.autoRecall` (on when absent) sets only the starting value of the agent's own Ranked Recall
-switch when the agent is created (`user-api.ts:351-352`); a later change to it changes no existing
+switch, and only when the create request doesn't set `rankedRecall` (`user-api.ts:351-352`); a later change to it changes no existing
 agent. A turn follows the agent's own `capabilities.rankedRecall` (`user-agents.ts:104-106`,
 `index.ts:4237`), which the Admin's per-agent "off" and `tools.memory` can narrow, as above.
 **Open item, not designed here:** stopping Users from turning Ranked Recall on would be its own
@@ -735,10 +752,24 @@ persona named by the request, a workflow step, a route rule or `personas.active`
 is not loaded: the enabled persona answers, or none does. Every list a persona or a workflow step
 carries (skills and KBs) is intersected with the User's grants.
 
-**Skills on a User's agent.** The built-in `qa` skill is on for `ua-` agents, as on a new install
-(#462; `core/skills/defaults.ts:33`). Every other Admin skill is on only when granted. The catalog of
-off skills a User agent sees lists only items granted to that User, never an Admin-only name; where
-something needs a grant, the text reads "ask your Admin to grant it" and names nothing else.
+**Skills on a User's agent.** The built-in `qa` skill is in the default skill grant
+(`skills.available` defaults to `["qa"]`), as it is on a new install (#462;
+`core/skills/defaults.ts:33`). The Admin can remove it. It is on for `ua-` agents while granted, stays
+inside the install envelope (installed and not disabled), and is off under chat only, which carries
+no skills at all, `qa` included. Every other Admin skill is on only when granted.
+
+Design rule: for a `ua-` agent's turn, every skill surface is limited to that User's granted skills.
+The surfaces are the prompt's "Available to turn on" catalog, `skill_describe`, `skill_load`, and any
+"outside your list" or "not installed" state that would confirm a skill exists. An id outside the
+grant gets exactly the same answer as an id that doesn't exist (`not_found`, "No skill by the id ...
+is here"). No Admin-only name, group or count appears; where something needs a grant, the text reads
+"ask your Admin to grant it" and names nothing else.
+
+Main enforces this today only through the empty skill list (`core/skills/prompt.ts:331-334`,
+`core/skills/describe-tool.ts:57`): a User agent's list is empty, so each surface answers as if no
+skill exists. Turning `qa` on for `ua-` agents makes the list non-empty, so the grant filter on all of
+these surfaces ships in the same change, before `qa` is turned on. That filter gets its own named
+mutation-test row in the build PR that turns `qa` on for `ua-` agents.
 
 **Code-running skills stay away from Users' agents until #396.** A skill is text-only only when
 `skill.json` and `SKILL.md` are present and readable, every other entry under its folder (at any
@@ -765,7 +796,7 @@ as the Admin last set it, grants.
 | State of the file | Effective policy | Console | Doctor |
 |---|---|---|---|
 | Missing, and the marker is absent (never written) | The defaults (5.3) | Normal page | Nothing |
-| Missing but the marker is present; unreadable; not JSON; over 256 KB; a link; more than one name; `version` not 1; or any known key of the wrong type | **Chat only.** No tools, no learning, no working note, no Ranked Recall, no skills, no Admin KBs, no new agents. Existing agents still answer. Chosen Users can't be read either, so each Admin agent falls back to its `routing.nonOwnerAgents` access. | A banner naming the problem, and "Reset to defaults" (classified like any write, measured from chat only; with version 1's defaults it needs no permission) | Error `userPolicy.invalid` |
+| Missing but the marker is present; unreadable; not JSON; over 256 KB; a link; more than one name; `version` not 1; or any known key of the wrong type | **Chat only.** No tools, no learning, no working note, no Ranked Recall, no skills (the built-in `qa` skill included), no Admin KBs, no new agents. Existing agents still answer. Chosen Users can't be read either, so each Admin agent falls back to its `routing.nonOwnerAgents` access. | A banner naming the problem, and "Reset to defaults" (classified like any write, measured from chat only; with version 1's defaults it needs no permission) | Error `userPolicy.invalid` |
 | Unknown keys, known version | Known keys read; unknown ones ignored (they never grant) | A note listing them | Warning |
 | A per-agent key that would widen | Ignored | Shown as "has no effect" | Warning |
 | An id that names nothing any more ("Dangling ids") | That grant is ignored | Listed as dangling | Warning |
@@ -846,8 +877,10 @@ names; read them through this table.
 - **Only owned agents in a User's store.** A User's store runs only `ua-` agents whose record its
   owner owns. A configured agent's id there gets the same 404 as an id that doesn't exist.
 - **An unsigned caller.** #394 has shipped. With `multiUser.enabled` on, a request that sends
-  identity headers without a valid signature gets `401 identity_signature_required` before any
-  route runs (`user-api.ts:10-13`, `identity-signature.ts:461`), so the policy only ever sees a
+  identity headers with no signature gets `401 identity_signature_required`, and one whose signature
+  doesn't verify is refused with the other `identity_signature_*` codes (`401`, `403` for
+  `identity_signature_scope`) or `503 identity_replay_cache_full`, all before any route runs
+  (`user-api.ts:10-13`, `identity-signature.ts:461-482`), so the policy only ever sees a
   signed owner. There is no second guard for an unsigned caller.
 - **Every user route.** `/user/*` routes check ownership and the policy (for example
   `agents.create`, the model choices and `agents.max` on create). On `POST /user/agents` the order
@@ -856,8 +889,17 @@ names; read them through this table.
   surface: the Console, Teams or any other connector. Reaching a User agent from a connector is
   separate work: #491 maps a Teams sender to a User and then to that User's `ua-` agents. Until that
   ships, connector turns run as the install's agent and never reach a User agent.
-- **The router (#477).** For a User agent the decision-model router may pick only from `models.from`
-  after the Admin's override, never from the install's wider list.
+- **The router (#477, decided 2026-12-10).** Each User agent has a routing switch, which the User turns
+  on or off, and a default model: the one the User picked at creation, which stays locked. With the
+  switch off, every turn uses the default model. With it on, the router picks per request from the
+  allowed set and falls back to the default model. The allowed set is the install's offered models,
+  narrowed by the User's narrowing of `models.from`: the router picks only from models that are in
+  `models.from` after the User's narrowing and that the install still offers, never from the install's
+  wider list. Helpers are routed first; Auto for the agent's own turns comes later, once routing
+  quality is measured. So "locked at creation" (4.2) means the default model, not every request. The
+  Admin's model change on `PATCH /admin/user-agents` (Q21, for example a retired model) is a separate
+  rule and changes the default model only.
+  **Open item, not designed here:** whether the routing switch can be changed after creation.
 - **Never only in the UI.** The Console reads `GET /user/capabilities` to hide what is not
   granted, the same split as `MindStoneAdminRoute.tsx:41-48`. It is display only; the gateway
   enforces.
@@ -874,7 +916,7 @@ These apply when the policy file is missing (and was never written) and to any k
 | Setting | Default | Why |
 |---|---|---|
 | Users can create agents | on, up to 5 each | The spec, with many agents per User. The cap guards disk and index count (Q5). |
-| Admins can create agents | on, up to 10 each | The draft's `admins.maxAgents`. #391's plan caps every owner at 5, so this is the one default that differs from #391's. With `multiUser.maxAgentsPerUser` set, it seeds both caps (5.1). With it unset, the Admins' cap goes from 5 today (`user-agent-index.ts:402`) to 10: a change in behavior that gets a CHANGELOG line when it ships. |
+| Admins can create agents | on, up to 10 each | The draft's `admins.maxAgents`. #391's plan caps every owner at 5, so this is the one default that differs from #391's. With `multiUser.maxAgentsPerUser` set, it seeds both caps (5.1). With it unset, the Admins' cap goes from 5 today (`user-agent-index.ts:402-403`) to 10: a change in behavior that gets a CHANGELOG line when it ships. |
 | Models | the install's User choices | #391's rule: `routing.availableModels` (#546) when it is set, else only `routing.defaultModel` (Q19). #546 alone reads an unset list as every model. |
 | Memory tools on own agent | on | Own memory. Background learning and the working note also need the install's switches (5.1). |
 | `todo`, `kb_search`, own Documents | on | Touch only the User's own agent. |
@@ -884,7 +926,7 @@ These apply when the policy file is missing (and was never written) and to any k
 | Sandbox | off; not a policy key until #396 adds it | Section 8. |
 | Computer use | off; not a policy key until #399 | Section 10. |
 | Delegation | off; grantable among the User's own agents only | Amended 2026-12-12 (#395 Q5), below. |
-| Admin personas, skills, KBs | none available | The Admin chooses (Q8). |
+| Admin personas, skills, KBs | none available, except the built-in `qa` skill (#462), which is in the default skill grant | The Admin chooses (Q8) and can remove `qa`. |
 | Skill Builder, sharing | on (no effect until #397) | The spec. |
 | Chosen Users | none | An Admin agent's audience is chosen on the Agents page (#534). |
 | Admins' own `ua-` agents | the same grants as Users' agents | `admins` is a role level of its own, so "per role" covers both roles. |
@@ -1957,7 +1999,7 @@ show the creation date, the model and the Owner, never the agent's name, as Q10 
 revisited with data if Admin testing shows the view can't be used.
 
 **#395 Q3. Are the Admin's actions on a User's agent part of #395?** Yes. The Admin's Ranked Recall
-"off" for one agent lives in the policy, so the Owner can't undo it. The model override (Q21) is
+"off" for one agent lives in the policy, so the Owner can't undo it. The model change (Q21) is
 audited and warns the Owner. #391 closes when this part of #395 merges. Ranked Recall stays on by
 default for Users' agents; the Admin's switch is an exception.
 
