@@ -184,6 +184,23 @@ UserAgentView { id, kind: "owned", owner: "you", name, purpose,
 - **Approvals:** the queue lists this agent's memory proposals that are its owner's (pending, or every one with `?all=1`), with their text. Approving writes the file into the agent's own `memory/` folder, never through a link (a link on the way, or in the file's place, is `422 unsafe_path` and the proposal stays pending), notes the decision in the agent's own conversation, and indexes it in the agent's own store. A proposal of another agent, another owner or the install, or of another kind, is `404 approval_unavailable`; core's `approvalVisibleTo` also never shows the install's proposals to a User agent's owner key (`console:…`).
 - **Audit:** `user_agent_created`, `user_agent_updated` (with the changed field names), `user_agent_removed`, `user_approval_approved`/`_rejected` and `refused` (with a reason) go to the admin audit log with ids and the owner key only, never a name, a purpose or a memory.
 
+#### An agent's own data: `/user/agents/<ua-id>/…` (#531)
+
+A User agent's data outside the turn, for its owner. Each route is the same code as its admin route, which reads only the default store; here it reads only the named agent's own store (`<dataDir>/agents/<id>/`). The first slice covers a conversation's plan and working note; the memory, files and Documents routes follow.
+
+```
+GET    /user/agents/<id>/conversations/<conversation>/plan           -> 200 { ok, items: [{ text, status }], counts, updatedAt? }
+DELETE /user/agents/<id>/conversations/<conversation>/plan           -> 200 { ok, cleared: true }
+GET    /user/agents/<id>/conversations/<conversation>/working-note   -> 200 { ok, sessionKey, exists, enabled, backgroundUpdates,
+                                                                              implicitLearning, decisionModel, items, pending, updatedAt? }
+```
+
+- **Who:** a signed User identity only, in the `request` scope. The service token with no signature (the install caller) gets `401 identity_signature_required`; headers sent unsigned, a signature that doesn't verify and one in another scope are refused by the identity check as on every route. Each of these is answered before any agent is looked up.
+- **The owner check first.** Every route resolves the agent through the gateway's one sink (`agentDataStore`): the id's format first (`ua-` and lower-case letters and digits, at most 64 characters), then the turn's owner check. Another user's agent (an Admin's included), an unknown id, a removed one and a malformed one get the same status, body and headers as a turn's refusal, `404 { "ok": false, "error": "there is no agent with that id that this request can use", "code": "agent_unavailable" }`, before any parameter is read, and the audit log records `refused` with reason `agent_unavailable`. An Admin reaches their own User agents' data here, never through the admin routes.
+- **The conversation is the caller's own.** The session key is built from the signed user, the agent and the conversation id, exactly as the agent's turn builds it (`user:<user part>:<agent id>:<conversation part>`); a session key in the request is never used. A conversation id is one line of at most 256 characters (`400 conversation_invalid` otherwise).
+- **The answers** are the admin routes': no plan (or `tools.todo.enabled` false) is `404 { ok: false, error: "no plan for that conversation" }`, and clearing with nothing to clear is the same 404; a conversation with no working note is `200` with `exists: false`. Clearing holds the agent's store, so a removal waits for it. A method a route doesn't take is `405`.
+- **The admin routes** (`GET`/`DELETE /admin/conversations/<id>/plan`, `GET /admin/memory/working-note`) answer exactly as before and read the default store only, whoever asks: a session key naming a User agent's conversation answers as an unknown key does.
+
 `npm run smoke:unified-session` verifies REST, HTTP RPC, WebSocket RPC, OpenAI chat completions, and OpenResponses omitted-session traffic append to one canonical transcript while preserving source metadata.
 
 ### Agent save events (#342 PR B)

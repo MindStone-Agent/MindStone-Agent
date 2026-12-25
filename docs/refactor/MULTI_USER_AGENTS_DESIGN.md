@@ -329,6 +329,17 @@ then fixed; with neither set, creation is refused readably. The cap is `multiUse
 gateway host until #395 moves it into the User policy). The index writer writes version 2 under a lock, carries version
 1 entries forward as `model: null` (they follow `routing.defaultModel`), and keeps entries the reader leaves out.
 
+**Built in #531's first slice.** Row 16, and the plan: one sink, `agentDataStore`, resolves the store every route
+outside the turn acts on, through the turn's own owner check (`turnAgentStore`), before the route reads its
+parameters. Its answer is the only way to get the store type the route bodies (`agent-data-routes.ts`) take. The
+conversation plan and the working note have one body each, mounted twice: the admin routes resolve the default store
+only, whoever asks, and `/user/agents/<ua-id>/conversations/<id>/plan` and `/working-note` resolve the named agent's
+store for its owner only (an Admin reaches their own User agents here), with the session key built from the signed
+user as the turn builds it, never taken from the request. Those routes take a signed User identity only, check the
+id's format before any lookup, and give everyone else the turn's 404, with the same status, body and headers. A
+source scan in CI fails a route that reads per-agent data without the sink. Rows 7, 8 and 18 (the learned list,
+weights, files out) follow in the next slices.
+
 ### 4.2 Target entities
 
 The data model is User, then many agents, each with its own memory, personas, skills and sandbox.

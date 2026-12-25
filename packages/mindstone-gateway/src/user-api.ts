@@ -95,15 +95,15 @@ export type UserApiDeps = {
  * the admin mount shares. One row per route: what follows the agent id, and its body.
  */
 type AgentDataRoute = (store: AgentDataStore, params: string[], context: { req: IncomingMessage; config: MindStoneConfig | undefined; deps: UserApiDeps }) => RouteAnswer;
-const AGENT_DATA_ROUTES: ReadonlyArray<{ path: RegExp; run: AgentDataRoute }> = [
+const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentDataRoute }> = [
   // A conversation's plan: GET shows it, DELETE clears it (holding the store). The key is the turn's, from the caller.
-  { path: /^\/conversations\/([^/]+)\/plan$/, run: (store, [segment], { req, config, deps }) => {
+  { name: "plan", path: /^\/conversations\/([^/]+)\/plan$/, run: (store, [segment], { req, config, deps }) => {
     const conversationId = conversationIdOf(segment!);
     if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a plan needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
     return planAnswer(store, { method: req.method, conversationId, config, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
   } },
   // A conversation's working note: GET. The key is the turn's, from the caller; never a session key from the request.
-  { path: /^\/conversations\/([^/]+)\/working-note$/, run: (store, [segment], { req, config, deps }) => {
+  { name: "working-note", path: /^\/conversations\/([^/]+)\/working-note$/, run: (store, [segment], { req, config, deps }) => {
     if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
     const conversationId = conversationIdOf(segment!);
     if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a working note needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
@@ -112,12 +112,12 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ path: RegExp; run: AgentDataRoute }> = 
 ];
 
 /** The agent-data route a path names: its agent id segment, the row and its parameters. */
-function agentDataRouteOf(route: string): { agentId: string; run: AgentDataRoute; params: string[] } | undefined {
+function agentDataRouteOf(route: string): { agentId: string; name: string; run: AgentDataRoute; params: string[] } | undefined {
   const head = /^\/user\/agents\/([^/]+)(\/.+)$/.exec(route);
   if (!head) return undefined;
   for (const row of AGENT_DATA_ROUTES) {
     const match = row.path.exec(head[2]!);
-    if (match) return { agentId: head[1]!, run: row.run, params: match.slice(1) };
+    if (match) return { agentId: head[1]!, name: row.name, run: row.run, params: match.slice(1) };
   }
   return undefined;
 }

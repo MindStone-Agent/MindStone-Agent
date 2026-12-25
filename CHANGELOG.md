@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **A User agent's plan and working note for its owner** (#531, first slice). With `multiUser.enabled` on, `GET` and `DELETE /user/agents/<ua-id>/conversations/<id>/plan` and `GET /user/agents/<ua-id>/conversations/<id>/working-note` read (and clear) a conversation's plan and working note in the agent's own store, for its owner only. The session key is built from the signed user, the agent and the conversation id, as the agent's turn builds it; a session key in the request is never used. They take a signed User identity only: the service token with no signature gets `401 identity_signature_required` before any agent is looked up. Another user's agent, an Admin's included, an unknown id, a removed one and a malformed one get the turn's `404 agent_unavailable`, with the same status, body and headers. The Console's pages for them are separate work.
+
+### Changed
+- **The routes outside the turn resolve their store through one sink** (#531, first slice). `agentDataStore` runs the turn's owner check and returns the only store type the route bodies take (`agent-data-routes.ts`). The admin plan and working note routes now use it and resolve the default store only, with the same answers as before. `npm run smoke:agent-data-routes` covers both mounts for two Users and an Admin and adds a source scan that fails when a route reads an agent's data without the sink; `npm run smoke:agent-data-routes-mutation` shows each check can fail.
+
 ## [0.3.19-beta] - 2026-12-25
 
 Tested with **MindStone Console 0.2.14-beta**.

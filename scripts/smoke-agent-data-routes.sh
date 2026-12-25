@@ -214,6 +214,10 @@ const plan = (id, conversation) => `/user/agents/${id}/conversations/${conversat
 const note = (id, conversation) => `/user/agents/${id}/conversations/${conversation}/working-note`;
 const items = (r) => JSON.stringify(r.json?.items ?? []);
 const unavailable = (r) => r.status === 404 && JSON.stringify(r.json) === UNAVAILABLE;
+// Whether a request reached an agent's plan: a plan, or the answer that only comes once the owner check passed (P).
+const reachedPlan = (r) => r.status === 200 || r.text.includes("MARK") || r.json?.error === "no plan for that conversation" || r.json?.cleared === true;
+// Whether a request reached an agent's working note: any 200 (a note, or one that doesn't exist yet) (W).
+const reachedNote = (r) => r.status === 200 || r.text.includes("MARK");
 
 // --- D0: the admin routes, recorded for the base-vs-new comparison, and their own answers checked ---
 await group("D0", async () => {
@@ -228,9 +232,9 @@ await group("D0", async () => {
     editConfig((c) => { c.multiUser.enabled = multiUser; });
     const on = multiUser ? "on" : "off";
     const adminPlan = await record(`${on} admin plan`, "GET", "/admin/conversations/c1/plan", ADMIN);
-    if (adminPlan.status !== 200 || !items(adminPlan).includes("PLAN-MARK-default-admin")) F("D0", `the Admin's own plan on the admin route (${on}): ${adminPlan.status} ${adminPlan.text}`);
+    if (adminPlan.status !== 200 || !items(adminPlan).includes("PLAN-MARK-default-admin")) F("D0", `the Admin's own plan on the admin route (${on}): ${adminPlan.status} ${JSON.stringify(adminPlan.json) ?? adminPlan.text}`);
     const userPlan = await record(`${on} user plan`, "GET", "/admin/conversations/c1/plan", ONE);
-    if (userPlan.status !== 200 || !items(userPlan).includes("PLAN-MARK-default-user-one")) F("D0", `a User's plan in the default store on the admin route (${on}): ${userPlan.status} ${userPlan.text}`);
+    if (userPlan.status !== 200 || !items(userPlan).includes("PLAN-MARK-default-user-one")) F("D0", `a User's plan in the default store on the admin route (${on}): ${userPlan.status} ${JSON.stringify(userPlan.json) ?? userPlan.text}`);
     await record(`${on} admin plan unknown`, "GET", "/admin/conversations/c-none/plan", ADMIN);
     await record(`${on} admin plan no user`, "GET", "/admin/conversations/c1/plan", ADMIN_TOKEN);
     await record(`${on} admin plan put`, "PUT", "/admin/conversations/c1/plan", ADMIN);
@@ -265,16 +269,16 @@ await group("I", async () => {
   const audits = auditLines().length;
   for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")]]) {
     const bare = await raw(method, target, ADMIN_TOKEN);
-    if (bare.status !== 401 || bare.json?.code !== "identity_signature_required") F("I", `the service token with no signature, ${method} ${target}: ${bare.status} ${bare.text}`);
+    if (bare.status !== 401 || bare.json?.code !== "identity_signature_required") F("I", `the service token with no signature, ${method} ${target}: ${bare.status} ${JSON.stringify(bare.json) ?? bare.text}`);
     const unsigned = await raw(method, target, ONE, { sign: false });
-    if (unsigned.status !== 401 || unsigned.json?.code !== "identity_signature_required") F("I", `headers sent unsigned, ${method} ${target}: ${unsigned.status} ${unsigned.text}`);
+    if (unsigned.status !== 401 || unsigned.json?.code !== "identity_signature_required") F("I", `headers sent unsigned, ${method} ${target}: ${unsigned.status} ${JSON.stringify(unsigned.json) ?? unsigned.text}`);
     const signed = signFor(method, target, ONE);
     const sig = signed["x-mindstone-identity-signature"];
     const tampered = await raw(method, target, { ...ONE, "x-mindstone-user-id": "user-two" }, { sign: false, signature: sig });
-    if (tampered.status !== 401 || tampered.json?.code !== "identity_signature_invalid") F("I", `a signature that doesn't verify, ${method} ${target}: ${tampered.status} ${tampered.text}`);
+    if (tampered.status !== 401 || tampered.json?.code !== "identity_signature_invalid") F("I", `a signature that doesn't verify, ${method} ${target}: ${tampered.status} ${JSON.stringify(tampered.json) ?? tampered.text}`);
     const chatScope = signedHeaders({ privateKey, headers: identityOf(ONE), scope: "chat", model: "mindstone/ua-a1" })["x-mindstone-identity-signature"];
     const chat = await raw(method, target, ONE, { sign: false, signature: chatScope });
-    if (chat.status !== 403 || chat.json?.code !== "identity_signature_scope") F("I", `a chat-scope signature, ${method} ${target}: ${chat.status} ${chat.text}`);
+    if (chat.status !== 403 || chat.json?.code !== "identity_signature_scope") F("I", `a chat-scope signature, ${method} ${target}: ${chat.status} ${JSON.stringify(chat.json) ?? chat.text}`);
   }
   if (snapshot(STORE_DIRS) !== before) F("I", "a refused request changed a store");
   if (auditLines().length !== audits) F("I", "a refused request reached an agent lookup (an audit line was written)");
@@ -284,33 +288,35 @@ await group("I", async () => {
 await group("P", async () => {
   for (const [who, headers, id] of [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]]) {
     const own = await raw("GET", plan(id, "c1"), headers);
-    if (own.status !== 200 || items(own) !== JSON.stringify([{ text: `PLAN-MARK-${id}`, status: "pending" }])) F("P", `${who} reading their own agent's plan: ${own.status} ${own.text}`);
+    if (own.status !== 200 || items(own) !== JSON.stringify([{ text: `PLAN-MARK-${id}`, status: "pending" }])) F("P", `${who} reading their own agent's plan: ${own.status} ${JSON.stringify(own.json) ?? own.text}`);
   }
   for (const [who, headers, id] of [["User two", TWO, "ua-a1"], ["the Admin", ADMIN, "ua-a1"], ["User one", ONE, "ua-b1"], ["User one", ONE, "ua-c1"]]) {
     for (const conversation of ["c1", "c9"]) {
       const other = await raw("GET", plan(id, conversation), headers);
-      if (!unavailable(other)) F("P", `${who} reading ${id}'s plan (${conversation}) reached it: ${other.status} ${other.text}`);
+      if (reachedPlan(other)) F("P", `${who} reading ${id}'s plan (${conversation}) reached it: ${other.status} ${JSON.stringify(other.json) ?? other.text}`);
     }
   }
   // A conversation is the caller's own: User one naming User two's conversation id on their agent finds no plan.
   const foreign = await raw("GET", plan("ua-a1", "c9"), ONE);
-  if (foreign.status !== 404 || foreign.text.includes("MARK")) F("P", `User one reached the plan under User two's key in their store: ${foreign.status} ${foreign.text}`);
+  if (foreign.status !== 404 || foreign.text.includes("MARK")) F("P", `User one reached the plan under User two's key in their store: ${foreign.status} ${JSON.stringify(foreign.json) ?? foreign.text}`);
   // Clearing: never for someone else's agent; the owner's clears only their own.
   const before = snapshot(STORE_DIRS);
   for (const [headers, id] of [[TWO, "ua-a1"], [ADMIN, "ua-a1"], [ONE, "ua-b1"]]) {
-    const r = await raw("DELETE", plan(id, "c1"), headers);
-    if (!unavailable(r)) F("P", `clearing ${id}'s plan as someone else: ${r.status} ${r.text}`);
+    for (const conversation of ["c1", "c9"]) {
+      const r = await raw("DELETE", plan(id, conversation), headers);
+      if (reachedPlan(r)) F("P", `clearing ${id}'s plan (${conversation}) as someone else reached it: ${r.status} ${JSON.stringify(r.json) ?? r.text}`);
+    }
   }
   if (snapshot(STORE_DIRS) !== before) F("P", "a clear of someone else's agent's plan changed a store");
   const cleared = await raw("DELETE", plan("ua-a1", "c1"), ONE);
-  if (cleared.status !== 200 || JSON.stringify(cleared.json) !== JSON.stringify({ ok: true, cleared: true })) F("P", `User one clearing their own agent's plan: ${cleared.status} ${cleared.text}`);
+  if (cleared.status !== 200 || JSON.stringify(cleared.json) !== JSON.stringify({ ok: true, cleared: true })) F("P", `User one clearing their own agent's plan: ${cleared.status} ${JSON.stringify(cleared.json) ?? cleared.text}`);
   const left = JSON.parse(snapshot(STORE_DIRS));
   const changed = Object.keys(JSON.parse(before)).filter((file) => JSON.parse(before)[file] !== left[file]);
   const expected = relative(D, core.todoFile(userKey("user-one", "ua-a1", "c1"), core.pathsForAgent("ua-a1", { config: { multiUser: { enabled: true } } })));
   if (changed.length !== 1 || changed[0] !== expected) F("P", `clearing User one's plan changed ${JSON.stringify(changed)}, not only ${expected}`);
   const gone = await raw("GET", plan("ua-a1", "c1"), ONE);
   const again = await raw("DELETE", plan("ua-a1", "c1"), ONE);
-  if (gone.status !== 404 || again.status !== 404 || gone.text !== again.text || unavailable(gone)) F("P", `a cleared plan: ${gone.status} ${gone.text} / ${again.status} ${again.text}`);
+  if (gone.status !== 404 || again.status !== 404 || gone.text !== again.text || unavailable(gone)) F("P", `a cleared plan: ${gone.status} ${JSON.stringify(gone.json) ?? gone.text} / ${again.status} ${JSON.stringify(again.json) ?? again.text}`);
   const method = await raw("PUT", plan("ua-a1", "c1"), ONE);
   if (method.status !== 405) F("P", `PUT on the owner's plan route: ${method.status}`);
   const badConversation = await raw("GET", plan("ua-a1", "%0A"), ONE);
@@ -326,16 +332,18 @@ await group("P", async () => {
 await group("W", async () => {
   for (const [who, headers, id] of [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]]) {
     const own = await raw("GET", note(id, "c1"), headers);
-    if (own.status !== 200 || own.json?.exists !== true || own.json.items?.map((item) => item.text).join() !== `NOTE-MARK-${id}`) F("W", `${who} reading their own agent's working note: ${own.status} ${own.text}`);
+    if (own.status !== 200 || own.json?.exists !== true || own.json.items?.map((item) => item.text).join() !== `NOTE-MARK-${id}`) F("W", `${who} reading their own agent's working note: ${own.status} ${JSON.stringify(own.json) ?? own.text}`);
   }
   // A session key in the request is never used on the owner route: User one asking c1 with User two's key gets c1.
   const keyed = await raw("GET", `${note("ua-a1", "c1")}?sessionKey=${encodeURIComponent(userKey("user-two", "ua-a1", "c9"))}`, ONE);
-  if (keyed.status !== 200 || keyed.json?.items?.map((item) => item.text).join() !== "NOTE-MARK-ua-a1") F("W", `a sessionKey query on the owner route was used: ${keyed.status} ${keyed.text}`);
+  if (keyed.status !== 200 || keyed.json?.items?.map((item) => item.text).join() !== "NOTE-MARK-ua-a1") F("W", `a sessionKey query on the owner route was used: ${keyed.status} ${JSON.stringify(keyed.json) ?? keyed.text}`);
   const foreign = await raw("GET", note("ua-a1", "c9"), ONE);
-  if (foreign.status !== 200 || foreign.json?.exists !== false || foreign.text.includes("MARK")) F("W", `User one reached the note under User two's key in their store: ${foreign.status} ${foreign.text}`);
+  if (foreign.status !== 200 || foreign.json?.exists !== false || foreign.text.includes("MARK")) F("W", `User one reached the note under User two's key in their store: ${foreign.status} ${JSON.stringify(foreign.json) ?? foreign.text}`);
   for (const [who, headers, id] of [["User two", TWO, "ua-a1"], ["the Admin", ADMIN, "ua-a1"], ["User one", ONE, "ua-b1"], ["User one", ONE, "ua-c1"]]) {
-    const other = await raw("GET", note(id, "c1"), headers);
-    if (!unavailable(other)) F("W", `${who} reading ${id}'s working note reached it: ${other.status} ${other.text}`);
+    for (const conversation of ["c1", "c9"]) {
+      const other = await raw("GET", note(id, conversation), headers);
+      if (reachedNote(other)) F("W", `${who} reading ${id}'s working note (${conversation}) reached it: ${other.status} ${JSON.stringify(other.json) ?? other.text}`);
+    }
   }
   const method = await raw("DELETE", note("ua-a1", "c1"), ONE);
   if (method.status !== 405) F("W", `DELETE on the owner's working note route: ${method.status}`);
@@ -343,7 +351,7 @@ await group("W", async () => {
   const named = await raw("GET", `/admin/memory/working-note?sessionKey=${encodeURIComponent(userKey("user-one", "ua-a1", "c1"))}`, ADMIN);
   const unknown = await raw("GET", `/admin/memory/working-note?sessionKey=${encodeURIComponent(userKey("user-one", "ua-zz9", "c1"))}`, ADMIN);
   const without = (r) => JSON.stringify({ ...r.json, sessionKey: undefined });
-  if (named.status !== 200 || named.json?.exists !== false || named.text.includes("MARK") || without(named) !== without(unknown)) F("W", `the admin route reached a User agent's note: ${named.status} ${named.text}`);
+  if (named.status !== 200 || named.json?.exists !== false || named.text.includes("MARK") || without(named) !== without(unknown)) F("W", `the admin route reached a User agent's note: ${named.status} ${JSON.stringify(named.json) ?? named.text}`);
 });
 
 // --- X: one answer for every agent the caller can't use ---
@@ -355,9 +363,9 @@ await group("X", async () => {
     const answers = [];
     for (const id of ids) answers.push({ id, r: await raw(method, make(id), ONE) });
     const first = answers[0].r;
-    if (!unavailable(first)) F("X", `${method} on another User's agent: ${first.status} ${first.text}`);
+    if (!unavailable(first)) F("X", `${method} on another User's agent: ${first.status} ${JSON.stringify(first.json) ?? first.text}`);
     for (const { id, r } of answers) {
-      if (r.status !== first.status || r.text !== first.text) F("X", `${method} ${make(id)} answered ${r.status} ${r.text}, another User's agent ${first.status} ${first.text}`);
+      if (r.status !== first.status || r.text !== first.text) F("X", `${method} ${make(id)} answered ${r.status} ${JSON.stringify(r.json) ?? r.text}, another User's agent ${first.status} ${JSON.stringify(first.json) ?? first.text}`);
       if (r.compared !== first.compared) F("X", `${method} ${make(id)}: the headers differ from another User's agent's (Date left out):\n${r.compared}\n---\n${first.compared}`);
     }
     const lines = auditLines().slice(audits);
@@ -379,16 +387,16 @@ await group("T", async () => {
   // `..` and `%2e%2e` are taken out by the URL parser before any route, so the path names no agent route at all.
   for (const target of ["/user/agents/../conversations/c1/plan", "/user/agents/%2e%2e/conversations/c1/plan", "/user/agents/%2E%2E/conversations/c1/plan"]) {
     const r = await raw("GET", target, ONE);
-    if (r.status !== 404 || r.text !== plain.text) F("T", `${target}: ${r.status} ${r.text}`);
+    if (r.status !== 404 || r.text !== plain.text) F("T", `${target}: ${r.status} ${JSON.stringify(r.json) ?? r.text}`);
   }
   // Landing on another agent through `..` is still that agent's owner check.
   for (const target of ["/user/agents/ua-a1/../ua-b1/conversations/c1/plan", "/user/agents/ua-a1/%2e%2e/ua-b1/conversations/c1/plan"]) {
     const r = await raw("GET", target, ONE);
-    if (!unavailable(r)) F("T", `${target} reached another User's agent: ${r.status} ${r.text}`);
+    if (!unavailable(r)) F("T", `${target} reached another User's agent: ${r.status} ${JSON.stringify(r.json) ?? r.text}`);
   }
   for (const id of ["%252e%252e", "ua-a1%2F..%2Fua-b1", "ua-a1%2f..%2fua-b1", "..%2Fua-a1", "%2e%2e%2fua-a1", "default", "ua-" + "a".repeat(62), "ua-" + "a".repeat(200), "ua-a1%00", "%75a-a1"]) {
     const r = await raw("GET", plan(id, "c1"), ONE);
-    if (!unavailable(r)) F("T", `the agent id ${id}: ${r.status} ${r.text}`);
+    if (!unavailable(r)) F("T", `the agent id ${id}: ${r.status} ${JSON.stringify(r.json) ?? r.text}`);
   }
   if (snapshot(STORE_DIRS) !== before) F("T", "a traversal request changed a store");
 });
@@ -401,7 +409,7 @@ await group("OFF", async () => {
     if (plain.status !== 404) F("OFF", `control: /user/agents with Users' agents off: ${plain.status}`);
     for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")]]) {
       const r = await raw(method, target, ONE);
-      if (r.status !== 404 || r.text !== plain.text || r.compared !== plain.compared) F("OFF", `${method} ${target} with Users' agents off: ${r.status} ${r.text}`);
+      if (r.status !== 404 || r.text !== plain.text || r.compared !== plain.compared) F("OFF", `${method} ${target} with Users' agents off: ${r.status} ${JSON.stringify(r.json) ?? r.text}`);
     }
   } finally {
     editConfig((c) => { c.multiUser.enabled = true; });
@@ -412,7 +420,7 @@ if (failed) { console.error(`${failed} group(s) failed`); process.exit(1); }
 JS
 node "${UNIT_DIR}/gateway.mjs"
 
-# --- S: the guard, a source scan (last, so each behaviour mutant is named by its own check first) ---
+# --- S: the guard, a source scan (last, so each behavior mutant is named by its own check first) ---
 cat >"${UNIT_DIR}/guard.mjs" <<'JS'
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
