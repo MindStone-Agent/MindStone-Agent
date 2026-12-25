@@ -25,6 +25,9 @@ set -euo pipefail
 #   TR9  the owner reset of a User's Teams conversation (#531): off with classification off; the owner's own
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
 #   TL9  no code is ever written to a file, a log or a prompt
+#   TA1-TA9 (#772) /agent in a 1:1 chat: the list (own agents only), a switch (saved where the Console reads it,
+#        audited by id), the Console's choice shown, another person's agent answered like a missing one, an ambiguous
+#        name, group chats never switching, an unlinked sender, an Admin's shared agent, and replies held for approval
 #   TL11 a live code inside other text: thrown away, never stored, never given to a model
 #   TL14 a live code typed another way (spaces, no separators, en dashes, entities, slashes, angle brackets, full-width
 #        forms, a zero-width space, digits for letters, after other four-letter words): thrown away

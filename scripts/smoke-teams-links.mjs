@@ -243,6 +243,45 @@ if (PHASE === "links") {
     same("TR2", (await put(null)).status, 200, "back to the default");
   }
 
+  // TA1 to TA7 (#772): /agent in a Teams 1:1 chat. Answered by the gateway, never by a model, never stored.
+  {
+    const before = modelRecords().length;
+    const put = (agentId) => call("PUT", "/user/teams/link", as("user-x"), { agentId });
+    // TA1: the list names the person's own agents, oldest first, the one answering marked; nobody else's.
+    const [list] = await dm("TA1", AAD.X, "/agent");
+    if (!/^Your agents for this chat:\n1\. Xavier one \(answers you now\)\n2\. Xavier two\n3\. Xavier three\nSend \/agent <name> to switch\.$/.test(list ?? "")) F("TA1", `the list: ${JSON.stringify(list)}`);
+    if (/Yara|Admin one/.test(list)) F("TA1", "the list names another person's agent");
+    // TA2: a switch, by name in any case: saved where the Console reads it, and audited by id.
+    same("TA2", await dm("TA2", AAD.X, "/agent xavier TWO"), ["Done: Xavier two answers you here now. MindStone Console shows the same choice."], "switching to Xavier two");
+    same("TA2", (await linkOf("user-x")).agentId, "ua-x2", "the Console's view after a Teams switch");
+    const switched = audits().filter((line) => line.includes('"teams_agent_switched"'));
+    same("TA2", switched.length, 1, "audit lines for the switch");
+    same("TA2", [switched[0].includes('"userId":"user-x"'), switched[0].includes('"from":null'), switched[0].includes('"to":"ua-x2"'), switched[0].includes("xavier TWO")], [true, true, true, false], "the switch's audit line (ids, never the message)");
+    answered("TA2", await dm("TA2", AAD.X, "TA2-MARK hello"), "a message after the switch");
+    same("TA2", storedIn("TA2-MARK"), { ...nowhere, x2: true }, "where the next message went");
+    // TA3: a choice made in the Console is the one /agent shows.
+    same("TA3", (await put("ua-x1")).status, 200, "choosing Xavier one in the Console");
+    const [after] = await dm("TA3", AAD.X, "/agent");
+    if (!(after ?? "").includes("1. Xavier one (answers you now)") || (after ?? "").includes("Xavier two (answers")) F("TA3", `the list after a Console choice: ${JSON.stringify(after)}`);
+    // TA4: another person's agent, and a name nobody has: one answer, and nothing switches.
+    const other = await dm("TA4", AAD.X, "/agent Yara one");
+    const missing = await dm("TA4", AAD.X, "/agent nobody-by-this-name");
+    same("TA4", [other, missing], [[T.TEAMS_AGENT_NONE_TEXT], [T.TEAMS_AGENT_NONE_TEXT]], "another person's agent and a missing one");
+    same("TA4", (await linkOf("user-x")).agentId, "ua-x1", "the choice after the refusals");
+    // TA5: a name that matches more than one of the person's agents switches neither and lists only theirs.
+    same("TA5", await dm("TA5", AAD.X, "/agent xavier"), ["More than one of your agents matches that: Xavier one, Xavier two, Xavier three. Send /agent with the exact name."], "an ambiguous name");
+    same("TA5", (await linkOf("user-x")).agentId, "ua-x1", "the choice after an ambiguous name");
+    // TA6: in a group chat, never a switch: the 1:1 line when mentioned, nothing otherwise, nothing stored.
+    same("TA6", await group("TA6", AAD.X, "/agent Xavier two", true), [T.TEAMS_AGENT_ONLY_DIRECT_TEXT], "/agent in a group chat, mentioned");
+    same("TA6", await group("TA6", AAD.X, "/agent Xavier two", false, { reply: false }), [], "/agent in a group chat, not mentioned");
+    same("TA6", (await linkOf("user-x")).agentId, "ua-x1", "the choice after /agent in a group chat");
+    // TA7: an unlinked sender is told to link first.
+    same("TA7", await dm("TA7", AAD.Z, "/agent"), [T.TEAMS_AGENT_LINK_FIRST_TEXT], "/agent from an unlinked sender");
+    same("TA1", modelRecords().length, before + 1, "model calls for the /agent rows (only TA2's message)");
+    for (const needle of ["/agent xavier", "/agent Yara", "/agent nobody", "/agent Xavier two"]) same("TA1", storedIn(needle), nowhere, `where "${needle}" was stored`);
+    same("TA3", (await put(null)).status, 200, "back to the default");
+  }
+
   // TR3: a linked sender's group chat message stays on the connector's agent.
   {
     same("TR3", (await group("TR3", AAD.X, "TR3-MARK hello", true)).length, 1, "replies in the group chat");
@@ -327,6 +366,12 @@ if (PHASE === "links") {
     answered("TR4", await dm("TR4", AAD.A, "TR4-MARK hello"), "the Admin's message");
     if (/IDENT-[A-Z][0-9]-MARK/.test(modelRecords().slice(before)[0]?.prompt ?? "")) F("TR4", "the Admin's turn ran on a User agent");
     same("TR4", holding(filesUnder(userStore("ua-a1")), "TR4-MARK").length, 0, "the Admin's own agent's files");
+    // TA8 (#772): an Admin's /agent: the shared agent first, then their own; "shared" chooses it back.
+    const [adminList] = await dm("TA8", AAD.A, "/agent");
+    same("TA8", adminList, "Your agents for this chat:\n1. the shared agent (send /agent shared) (answers you now)\n2. Admin one\nSend /agent <name> to switch.", "an Admin's list");
+    same("TA8", await dm("TA8", AAD.A, "/agent admin one"), ["Done: Admin one answers you here now. MindStone Console shows the same choice."], "an Admin choosing their own agent");
+    same("TA8", await dm("TA8", AAD.A, "/agent shared"), ["Done: the shared agent answers you here now. MindStone Console shows the same choice."], "an Admin choosing the shared agent");
+    same("TA8", (await linkOf("user-a", "admin")).agentId, null, "the Admin's choice after /agent shared");
     same("TR4", storedIn("TR4-MARK"), { ...nowhere, install: true }, "where the Admin's message was stored");
   }
 
@@ -568,6 +613,20 @@ if (PHASE === "links") {
   // The control: the held path ran (the connector's agent's draft is waiting in the install's queue).
   if (holding(approvals, "connector_send").length === 0) F("TL12", "no draft was held: the approval path never ran");
   if (holding(approvals, "user:").length > 0) F("TL12", "a User agent's session is in the install's approval queue");
+  // TA9 (#772): while replies are reviewed, /agent switches nothing and says why in one allowlisted line (no names).
+  {
+    const beforeChoice = (await linkOf("user-x")).agentId;
+    same("TA9", await dm("TA9", AAD.X, "/agent Xavier two"), [T.TEAMS_AGENT_REVIEWED_TEXT], "/agent while replies are reviewed");
+    same("TA9", (await linkOf("user-x")).agentId, beforeChoice, "the choice after /agent while replies are reviewed");
+    same("TA9", await group("TA9", AAD.X, "/agent", true), [T.TEAMS_AGENT_ONLY_DIRECT_TEXT], "/agent in a group chat while replies are reviewed");
+    same("TA9", [
+      T.unreviewedNoticeAllowed("teams_agent_reviewed", T.TEAMS_AGENT_REVIEWED_TEXT),
+      T.unreviewedNoticeAllowed("teams_agent_only_direct", T.TEAMS_AGENT_ONLY_DIRECT_TEXT),
+      T.unreviewedNoticeAllowed("teams_agent_reviewed", "Your agents for this chat:\n1. Xavier one"),
+      T.unreviewedNoticeAllowed("teams_agent_only_direct", T.TEAMS_AGENT_REVIEWED_TEXT),
+    ], [true, true, false, false], "what /agent may send without review");
+  }
+
   // TL16: an audit line that can't be written. The link is still made and the code used, but the unreviewed notice
   // isn't sent (no audit line, no unreviewed send), and nothing blames the links file.
   {
@@ -587,6 +646,7 @@ if (PHASE === "links") {
 } else if (PHASE === "off") {
   // TL13: with Users' agents off, nothing is taken for a code, and a person's unlink still works (account deletion).
   answered("TL13", await dm("TL13", AAD.X, "AAAA-BBBB-CCCC-DDDD"), "a code-shaped message with Users' agents off");
+  answered("TL13", await dm("TL13", AAD.X, "/agent"), "/agent with Users' agents off (an ordinary message)");
   answered("TL13", await dm("TL13", AAD.X, "TL13-MARK hello"), "a linked sender's message with Users' agents off");
   same("TL13", storedIn("TL13-MARK"), { ...nowhere, install: true }, "where it was stored");
   const unlinked = await call("DELETE", "/user/teams/link", as("user-x"));

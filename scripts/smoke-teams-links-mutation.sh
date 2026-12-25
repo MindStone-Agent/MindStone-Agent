@@ -103,6 +103,17 @@ the reset is offered with classification off|packages/mindstone-gateway/src/user
 the reset is offered with no Teams conversation|packages/mindstone-gateway/src/user-api.ts|  if (!link?.lastConversationId {PIPE}{PIPE} !classificationOn) return null;|  if (!link {PIPE}{PIPE} !classificationOn) return null;
 the reset is offered on an agent that isn't the caller's|packages/mindstone-gateway/src/user-api.ts|  return agentId && owned.some((agent) => agent.id === agentId) ? { agentId } : null;|  return agentId ? { agentId } : null;
 the reset is offered while replies are reviewed|packages/mindstone-gateway/src/user-api.ts|          levelReset: deps.teamsRepliesReviewed(config) ? null : teamsLevelResetOf(|          levelReset: teamsLevelResetOf(
+#772 the /agent list names nothing|packages/mindstone-gateway/src/index.ts|      await notice(teamsAgentListText(choices, current, agentLink.role));|      await notice(TEAMS_AGENT_NONE_TEXT);
+#772 a switch from Teams isn't saved|packages/mindstone-gateway/src/index.ts|      setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);|      void chosen;
+#772 another person's agent can be named|packages/mindstone-gateway/src/index.ts|    const owned = ownedUserAgents(config, agentCaller).sort(|    const owned = readUserAgentIndex(runtimePathsFromEnv().dataDir).agents.slice().sort(
+#772 /agent switches in a group chat|packages/mindstone-gateway/src/index.ts|    if (!direct) {\n      // Never switches anything here|    if (!direct && message.text === "") {\n      // Never switches anything here
+#772 /agent shows a choice the Console didn't make|packages/mindstone-gateway/src/index.ts|    const current = agentLink.agentId ?? teamsDefaultAgentId(agentLink.role, owned);|    const current = teamsDefaultAgentId(agentLink.role, owned);
+#772 an ambiguous name switches the first match|packages/mindstone-gateway/src/index.ts|    if (matches.length > 1) {|    if (matches.length > 99) {
+#772 a switch isn't audited|packages/mindstone-gateway/src/index.ts|      appendAdminAudit(dataDir, { action: "teams_agent_switched",|      void ({ action: "teams_agent_switched",
+#772 /agent switches while replies are reviewed|packages/mindstone-gateway/src/index.ts|    if (reviewed) {\n      await notice(TEAMS_AGENT_REVIEWED_TEXT|    if (reviewed && message.text === "") {\n      await notice(TEAMS_AGENT_REVIEWED_TEXT
+#772 the reviewed reply carries the name list|packages/mindstone-gateway/src/index.ts|      await notice(TEAMS_AGENT_REVIEWED_TEXT, "teams_agent_reviewed");|      await notice(teamsAgentListText([{ id: "x", name: "Xavier one" }], undefined, "user"), "teams_agent_reviewed");
+#772 an unlinked sender's /agent goes to the model|packages/mindstone-gateway/src/index.ts|    if (!agentLink) {\n      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);\n      return { kind: "handled" };|    if (!agentLink) {\n      return undefined;
+#772 /agent works with Users' agents off|packages/mindstone-gateway/src/index.ts|  const agentCommand = multiUserEnabled(config) ?|  const agentCommand = true ?
 EOT
 
 killed=0
