@@ -184,6 +184,34 @@ UserAgentView { id, kind: "owned", owner: "you", name, purpose,
 - **Approvals:** the queue lists this agent's memory proposals that are its owner's (pending, or every one with `?all=1`), with their text. Approving writes the file into the agent's own `memory/` folder, never through a link (a link on the way, or in the file's place, is `422 unsafe_path` and the proposal stays pending), notes the decision in the agent's own conversation, and indexes it in the agent's own store. A proposal of another agent, another owner or the install, or of another kind, is `404 approval_unavailable`; core's `approvalVisibleTo` also never shows the install's proposals to a User agent's owner key (`console:…`).
 - **Audit:** `user_agent_created`, `user_agent_updated` (with the changed field names), `user_agent_removed`, `user_approval_approved`/`_rejected` and `refused` (with a reason) go to the admin audit log with ids and the owner key only, never a name, a purpose or a memory.
 
+#### `/user/teams/*`: a User's Teams link (#491)
+
+With `multiUser.enabled` on, a Console user links their Teams account with a one-time code and chooses which of their agents answers their Teams 1:1 chats. These routes are called like `/user/agents` (the admin credential and a signed user, any role). A links file that can't be read is `503 teams_links_unavailable`.
+
+```
+POST   /user/teams/link-code   -> 200 { ok, code: "XXXX-XXXX-XXXX-XXXX", expiresAt }   Cache-Control: no-store
+GET    /user/teams/link        -> 200 { ok, linked, linkedAt?, source?: "code", agentId: string | null, defaultAgentId: string | null,
+                                        choices: [{ id: string | null, name }], chats: "direct" }
+PUT    /user/teams/link        -> 200 { ok, agentId }   body { agentId: "<ua-id>" | null }
+DELETE /user/teams/link        -> 200 { ok, removed }
+POST   /user/agents/<id>/classification/reset -> 200 { ok, agentId, generation }
+```
+
+- **A code** is 16 base32 characters (80 bits), shown in four groups, valid for 10 minutes and once. It is bound to the account that asked; a new one replaces the last. Only its SHA-256 hash is kept. Over 5 codes in 10 minutes for an account: `429 rate_limited`. The user sends it to the bot in a Teams 1:1 chat (`personal` conversation), as the whole message (case, dashes and a leading `link` don't matter). The gateway confirms it before anything is stored and before any model is asked, comparing every stored hash in constant time. A Teams account that sends more than 5 codes in 10 minutes is refused until the window passes. A code sent in a group chat or a channel is thrown away.
+- **`agentId`** is the chosen agent, or `null` for the default: a User's oldest agent; for an Admin, the connector's agent (`defaultAgentId: null`, offered first in `choices` as `{ id: null }`). Choosing another user's agent, a removed one or an unknown one gets the same `404 agent_unavailable` as a turn. With no link, `PUT` is `404 not_linked`.
+- **The turn.** A linked sender's 1:1 message (after the connector's `allowedSenders` check) runs on the chosen agent as a User turn (audience `agent_owner`), in session `user:<user part>:<agent id>:<conversation part>` in the agent's own store, where the conversation part is `teams:<Teams conversation id>` written as a Console conversation's is (URI-encoded, or hashed when that is over 64 characters), so it is never a Console conversation's, with its model calls attributed to the user. When the chosen agent can't be used, the bot answers with one fixed line and nothing is stored. Group chats and channels always run on the connector's agent.
+- **The reset** (#531) moves the caller's last Teams 1:1 conversation on their own agent `<id>` to a fresh session. It exists only with data classification on (otherwise the plain `404`); another user's agent and an unknown one get the agent `404`; with no Teams conversation, `404 no_conversation`.
+- **Audit:** `teams_link_code_issued`, `teams_linked` (the user id, role and `relinked`), `teams_link_refused` (the reason only), `teams_link_code_discarded`, `teams_link_agent_set`, `teams_unlinked` and `user_classification_session_reset`. Never a code.
+
+The Admin's view, on the admin API (an Admin's credential and role):
+
+```
+GET    /admin/teams/links            -> 200 { ok, links: [{ userId, role, source, linkedAt, agentId?, senderAadObjectId }] }
+DELETE /admin/teams/links/<userId>   -> 200 { ok, removed }   audited as teams_link_revoked
+```
+
+The Console sends the `DELETE` when it disables or deletes an account. The next message from that Teams account is answered as an unlinked sender's.
+
 `npm run smoke:unified-session` verifies REST, HTTP RPC, WebSocket RPC, OpenAI chat completions, and OpenResponses omitted-session traffic append to one canonical transcript while preserving source metadata.
 
 ### Agent save events (#342 PR B)

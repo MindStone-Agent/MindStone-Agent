@@ -11,6 +11,7 @@ set -euo pipefail
 #   TL5  rate limits: the 6th code an account asks for in 10 minutes, the 6th confirm a sender sends
 #   TL6  a code from account X sent by sender Y links Y to X only
 #   TL7  a sender not on allowedSenders: no answer, the code stays unused (the allowlist comes first)
+#   TL8  one link per account: a new code from another sender moves the link
 #   TR1  a linked sender's 1:1 message runs on the User's first agent, as a User turn in its store
 #   TR2  the agent chosen in the Console; another User's agent and a missing one get the same refusal
 #   TR3  a linked sender's group chat message stays on the connector's agent
@@ -20,6 +21,7 @@ set -euo pipefail
 #        answered as an unlinked sender's
 #   TR7  the User's unlink
 #   TR8  the routes' access: unsigned refused, a User can't list or revoke links
+#   TR10 a links file that can't be read: a linked sender is never answered as an unlinked one
 #   TR9  the owner reset of a User's Teams conversation (#531): off with classification off; the owner's own
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
 #   TL9  no code is ever written to a file, a log or a prompt
@@ -131,8 +133,10 @@ json.dump({"version": 2, "agents": [
   rec("ua-x2", "console:user-x", "Xavier two", "2026-12-02T00:00:00Z"),
   rec("ua-x1", "console:user-x", "Xavier one", "2026-12-01T00:00:00Z"),
   rec("ua-y1", "console:user-y", "Yara one", "2026-12-01T00:00:00Z"),
+  # An Admin with a User agent of their own: their Teams default is still the connector's agent (TR4).
+  rec("ua-a1", "console:user-a", "Admin one", "2026-12-01T00:00:00Z"),
 ]}, open(d + "/agents/index.json", "w"))
-for i, mark in [("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK")]:
+for i, mark in [("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
     open(d + "/agents/" + i + "/IDENTITY.md", "w").write("# " + i + "\n\n" + mark + ": this agent's identity.\n")
 PY

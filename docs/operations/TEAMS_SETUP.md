@@ -560,12 +560,62 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
   proposals as Teams cards are coming ([#429](https://github.com/MindStone-Agent/MindStone-Agent/issues/429), connector parity).
 - **It only replies.** It never starts a conversation, so a person has to message the bot first.
+- **With Users' agents on, a person's 1:1 chat can go to their own agent** once they link their Teams
+  account: see [Linking Teams to MindStone accounts](#linking-teams-to-mindstone-accounts-users-agents).
 - **While the endpoint is down** (the proxy stopped, DNS wrong, the gateway restarting or not
   running), messages sent to the bot never reach MindStone, and it has no way to fetch them later: it
   answers only what arrives at `/api/messages`. Don't count on Microsoft delivering them again; ask
   people to send them again once the endpoint is back. A reply that is already queued when the
   gateway restarts is still sent, because the connector remembers where each conversation's replies
   go.
+
+## Linking Teams to MindStone accounts (Users' agents)
+
+With Users' agents on (`multiUser.enabled`), each person can link their Teams account to their MindStone
+account. Their messages to the bot in a **1:1 chat** then go to their own agent, as their own turn, the
+same as a chat in the Console. **Group chats and channels are unchanged:** they always go to the agent the
+connector uses (`routing.defaultAgentId`), linked or not.
+
+**How a person links:**
+
+1. In MindStone Console, open **Settings, Teams** and choose **Get a link code**. The code is four groups
+   of four letters and digits, and it works once, for 10 minutes.
+2. In Teams, open a **1:1 chat** with the bot and send the code as the whole message. The bot answers that
+   the account is linked. The code never reaches a model and is never stored in a conversation.
+3. Back in the Console, choose which of their agents answers in Teams. With no choice made, a User's
+   first agent (the oldest one they made) answers. An Admin's default is the connector's agent, as before
+   linking, and their own agents are offered after it.
+
+**What stays the same:**
+
+- **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
+  code it sends is ignored.
+- **A code sent in a group chat or a channel stops working.** Others can read it there, so the bot throws
+  it away and, when it was @mentioned, answers "send it to me in a 1:1 chat". Get a new code and send it in
+  a 1:1 chat.
+- **One Teams account per MindStone account.** Linking again from another Teams account moves the link.
+
+**Limits:** a person can ask for 5 codes in 10 minutes, and a Teams account can send 5 codes in 10
+minutes. Past either, they wait.
+
+**Unlinking and revoking:** a person can unlink in **Settings, Teams**. An Admin sees every link (the
+account, when and how it was linked, the agent chosen; never a message) on the **Users** page and can
+revoke one there. Disabling or deleting an account in the Console revokes its link. After an unlink or a
+revoke, the next message from that Teams account is answered as before linking.
+
+**When the chosen agent can't be used** (it was removed, or isn't that person's any more), the bot answers
+"The agent you chose for Teams isn't available" and nothing is stored. They choose another in the
+Console.
+
+**Where it's kept:** `<dataDir>/connectors/teams/links.json` (mode 600) holds each link and, for a code not
+yet used, only its SHA-256 hash and its expiry. If the file can't be read, a linked person's message gets
+"Teams linking isn't working on this install right now" and is not sent to any agent; the connector's
+status says why.
+
+**Resetting a Teams conversation's classification level:** with data classification on, a person can reset
+their own Teams conversation's level on one of their agents (`POST /user/agents/<id>/classification/reset`,
+from the Console). The conversation continues in a new session, as an Admin's reset does for the
+connector's agent.
 
 ## Settings that stay on the gateway host
 

@@ -169,7 +169,7 @@ if (PHASE === "links") {
     const x = await linkOf("user-x");
     same("TL0", [x.linked, x.agentId, x.defaultAgentId, x.choices.map((c) => c.id), x.chats], [false, null, "ua-x1", ["ua-x1", "ua-x2"], "direct"], "user-x's link state");
     const a = await linkOf("user-a", "admin");
-    same("TL0", [a.linked, a.defaultAgentId, a.choices[0]], [false, null, { id: null, name: "The install's agent" }], "an Admin's link state");
+    same("TL0", [a.linked, a.defaultAgentId, a.choices], [false, null, [{ id: null, name: "The install's agent" }, { id: "ua-a1", name: "Admin one" }]], "an Admin's link state");
   }
 
   // TL1: link.
@@ -210,6 +210,9 @@ if (PHASE === "links") {
     if (!records[0].prompt.includes("IDENT-X1-MARK") || records[0].prompt.includes("IDENT-X2-MARK")) F("TR1", "the turn did not run as ua-x1 (its identity is not in the prompt)");
     same("TR1", storedIn("TR1-MARK"), { ...nowhere, x1: true }, "where the linked message was stored");
     same("TR1", linksFile().links[AAD.X].lastConversationId, dmOf(AAD.X), "the 1:1 conversation remembered for the reset");
+    // Code-shaped text inside a message is the message: answered by the agent, not taken for a code.
+    answered("TR1", await dm("TR1", AAD.X, "TR1B-MARK ABCD-EFGH-IJKL-MNOP please"), "a message with code-shaped text in it");
+    answered("TR1", await dm("TR1", AAD.X, "QRST-UVWX-YZ23-4567 TR1C-MARK"), "a message that starts with code-shaped text");
   }
 
   // TR2: the chosen agent; another User's and a missing one get the same refusal.
@@ -270,6 +273,16 @@ if (PHASE === "links") {
     same("TL6", storedIn("TL6-MARK"), { ...nowhere, y1: true }, "where W's message was stored");
   }
 
+  // TL8: one link per account. Y's next code, sent by Y, moves user-y's link from W to Y.
+  {
+    const cy3 = await code("TL8", "user-y");
+    same("TL8", await dm("TL8", AAD.Y, cy3), [LINKED], "Y's code from Y");
+    const links = Object.fromEntries((await adminLinks()).map((l) => [l.senderAadObjectId, l.userId]));
+    same("TL8", links, { [AAD.X]: "user-x", [AAD.Y]: "user-y" }, "the links after the account linked again");
+    same("TL8", await dm("TL8", AAD.W, "TL8-MARK hello").then((r) => r.length), 1, "W's next message");
+    same("TL8", storedIn("TL8-MARK"), { ...nowhere, install: true }, "where W's message went after the link moved");
+  }
+
   // TL7: a sender not on allowedSenders is never answered and never links.
   {
     const cz = await code("TL7", "user-z");
@@ -298,7 +311,8 @@ if (PHASE === "links") {
     same("TR4", await dm("TR4", AAD.A, ca), [LINKED], "an Admin's code");
     const before = modelRecords().length;
     answered("TR4", await dm("TR4", AAD.A, "TR4-MARK hello"), "the Admin's message");
-    if (/IDENT-[XY][12]-MARK/.test(modelRecords().slice(before)[0]?.prompt ?? "")) F("TR4", "the Admin's turn ran on a User agent");
+    if (/IDENT-[A-Z][0-9]-MARK/.test(modelRecords().slice(before)[0]?.prompt ?? "")) F("TR4", "the Admin's turn ran on a User agent");
+    same("TR4", holding(filesUnder(userStore("ua-a1")), "TR4-MARK").length, 0, "the Admin's own agent's files");
     same("TR4", storedIn("TR4-MARK"), { ...nowhere, install: true }, "where the Admin's message was stored");
   }
 
@@ -331,7 +345,7 @@ if (PHASE === "links") {
   {
     const removed = await call("DELETE", "/user/teams/link", as("user-y"));
     same("TR7", [removed.status, removed.json?.removed], [200, true], "the unlink");
-    answered("TR7", await dm("TR7", AAD.W, "TR7-MARK hello"), "the next message");
+    answered("TR7", await dm("TR7", AAD.Y, "TR7-MARK hello"), "the next message");
     same("TR7", storedIn("TR7-MARK"), { ...nowhere, install: true }, "where the next message was stored");
   }
 
@@ -340,7 +354,23 @@ if (PHASE === "links") {
     same("TR8", (await call("POST", "/user/teams/link-code", as("user-x"), undefined, { signed: false })).status, 401, "an unsigned code request");
     same("TR8", (await call("GET", "/admin/teams/links", as("user-x"))).status, 403, "a User listing links");
     same("TR8", (await call("DELETE", "/admin/teams/links/user-a", as("user-x"))).status, 403, "a User revoking a link");
-    same("TR8", (await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"))).status, 404, "the reset with classification off");
+    const off = await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"));
+    const unknown = await call("POST", "/user/agents/ua-x1/nothing-here", as("user-x"));
+    same("TR8", [off.status, off.text], [unknown.status, unknown.text], "the reset with classification off, beside an unknown route");
+  }
+
+  // TR10: a links file that can't be read. A linked sender (V, linked to user-z in TL5) is never answered as an
+  // unlinked one: one fixed line, nothing stored, no model call.
+  {
+    const path = join(DATA, "connectors", "teams", "links.json");
+    const saved = readFileSync(path, "utf8");
+    writeFileSync(path, "{ not json");
+    const before = modelRecords().length;
+    same("TR10", await dm("TR10", AAD.V, "TR10-MARK hello"), [T.TEAMS_LINK_BROKEN_TEXT], "the reply with the links file broken");
+    same("TR10", modelRecords().length, before, "model calls");
+    same("TR10", storedIn("TR10-MARK"), nowhere, "where the message was stored");
+    same("TR10", (await issue("user-x")).status, 503, "a code request with the links file broken");
+    writeFileSync(path, saved);
   }
 
   // TL9: no code anywhere.

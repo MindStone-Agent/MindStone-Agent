@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Mutation check for Teams turns reaching the sender's own agent (#491): each guard is turned off in a copy of the tree,
+# the copy is built, and scripts/smoke-teams-links.sh must fail. A guard whose removal leaves the smoke green is reported
+# and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
+# kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and vendor.
+# Binds the smoke's ports (base+156 and stub base+157), one mutant at a time. Takes a while.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-links-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== Teams links mutation check =="
+
+rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
+ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
+mkdir -p "${WORK}/tree/node_modules"
+for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
+  [[ -e "${entry}" ]] || continue
+  name="$(basename "${entry}")"
+  [[ "${name}" == "@mindstone-agent" ]] && continue
+  ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
+done
+mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
+for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-teams-links.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Teams links smoke test passed$" "${WORK}/smoke.log"
+}
+
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+a reused code links again|packages/mindstone-gateway/src/teams-links.ts|  delete file.codes[hash];\n  if (entry.expiresAt <= now) {|  if (entry.expiresAt <= now) {\n    delete file.codes[hash];
+an expired code links|packages/mindstone-gateway/src/teams-links.ts|  if (entry.expiresAt <= now) {\n    writeLinksFile(dataDir, file);|  if (entry.expiresAt <= now - 3_600_000) {\n    writeLinksFile(dataDir, file);
+a code from a sender the allowlist refuses is taken|packages/mindstone-gateway/src/index.ts|  if (!access.allowed) {\n    running.deniedCount += 1;|  if (!access.allowed && !(connectorId === "teams" && teamsLinkCodeIn(message.text))) {\n    running.deniedCount += 1;
+a code in a group chat links|packages/mindstone-gateway/src/index.ts|      if (!direct) {\n        // Others can read|      if (false as boolean) {\n        // Others can read
+a code posted in a group chat is not thrown away|packages/mindstone-gateway/src/index.ts|        if (discardTeamsLinkCode(dataDir, code)) appendAdminAudit|        if (code === "" && discardTeamsLinkCode(dataDir, code)) appendAdminAudit
+a code in a group chat goes on to the model and the transcript|packages/mindstone-gateway/src/index.ts|        if (params.respond) await notice(TEAMS_LINK_GROUP_TEXT);\n        return { kind: "handled" };|        if (params.respond) await notice(TEAMS_LINK_GROUP_TEXT);\n        return undefined;
+the confirm goes on to the model and the transcript|packages/mindstone-gateway/src/index.ts|      await notice(TEAMS_LINK_BROKEN_TEXT);\n    }\n    return { kind: "handled" };|      await notice(TEAMS_LINK_BROKEN_TEXT);\n    }\n    return undefined;
+codes asked for without a limit|packages/mindstone-gateway/src/teams-links.ts|  if (!issueLimiter.hit(account.userId, now)) return|  if (!issueLimiter.hit(account.userId, now) && false) return
+confirms sent without a limit|packages/mindstone-gateway/src/teams-links.ts|  if (!confirmLimiter.hit(sender, now)) return|  if (!confirmLimiter.hit(sender, now) && false) return
+a code from account X unlinks every other account|packages/mindstone-gateway/src/teams-links.ts|    if (link.userId === entry.userId && aad !== sender) {|    if (aad !== sender) {
+an account keeps its old sender when it links again|packages/mindstone-gateway/src/teams-links.ts|    if (link.userId === entry.userId && aad !== sender) {|    if (link.userId === entry.userId && aad !== sender && false) {
+a code matched inside other text|packages/mindstone-gateway/src/teams-links.ts|/^\s*(?:link\s+)?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})\s*$/i|/(?:link\s+)?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})/i
+the code is sent cacheable|packages/mindstone-gateway/src/user-api.ts|        res.setHeader("Cache-Control", "no-store");|        void 0;
+a revoked or deleted account keeps routing|packages/mindstone-gateway/src/teams-links.ts|    if (link.userId === userId) {\n      delete file.links[aad];|    if (link.userId === userId && false) {\n      delete file.links[aad];
+the Admin's revoke removes nothing|packages/mindstone-gateway/src/index.ts|      removed = removeTeamsLinksOfUser(paths.dataDir, target);|      removed = removeTeamsLinksOfUser(paths.dataDir, `${target}-not-this`) {PIPE}{PIPE} true;
+a linked sender is answered as an unlinked one|packages/mindstone-gateway/src/index.ts|  if (!link) return undefined;\n  const caller = turnCallerOf|  if (!link {PIPE}{PIPE} true) return undefined;\n  const caller = turnCallerOf
+a linked sender's group chat goes to their agent|packages/mindstone-gateway/src/index.ts|  if (!direct {PIPE}{PIPE} !message.senderId {PIPE}{PIPE} !multiUserEnabled(config)) return undefined;|  if (!message.senderId {PIPE}{PIPE} !multiUserEnabled(config)) return undefined;
+the default is the newest agent, not the first|packages/mindstone-gateway/src/teams-links.ts|  return [...owned].sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]?.id;|  return [...owned].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.id;
+an Admin's default is their own agent|packages/mindstone-gateway/src/teams-links.ts|  if (role === "admin") return undefined;\n  return [...owned]|  if (role === "admin" && false) return undefined;\n  return [...owned]
+the agent chosen in the Console is ignored|packages/mindstone-gateway/src/index.ts|  const agentId = link.agentId ?? teamsDefaultAgentId(link.role, ownedUserAgents(config, caller));|  const agentId = teamsDefaultAgentId(link.role, ownedUserAgents(config, caller));
+another User's agent can be chosen|packages/mindstone-gateway/src/user-api.ts|          const owned = claimsUserAgent(agentId) ? deps.agentStore(agentId, config, caller) : undefined; // teams agent\n          if (!owned?.ok {PIPE}{PIPE} !owned.record) return notFound(agentId);|          const owned = claimsUserAgent(agentId) ? deps.agentStore(agentId, config, caller) : undefined; // teams agent\n          if (owned === null) return notFound(agentId);
+a chosen agent that isn't usable falls back to the connector's agent|packages/mindstone-gateway/src/index.ts|  if (!store?.ok {PIPE}{PIPE} !isUserAgentStore(store.paths) {PIPE}{PIPE} !holdStoreFor(message, store.paths)) {\n    if (params.respond) await notice(TEAMS_AGENT_UNAVAILABLE_TEXT);\n    return { kind: "handled" };|  if (!store?.ok {PIPE}{PIPE} !isUserAgentStore(store.paths) {PIPE}{PIPE} !holdStoreFor(message, store.paths)) {\n    return undefined;
+a linked turn runs as the connector's audience|packages/mindstone-gateway/src/index.ts|    audience: userTurn ? "agent_owner" : ownerTurn ? "owner" : "non_owner",|    audience: ownerTurn ? "owner" : "non_owner",
+a links file that can't be read is read as no link|packages/mindstone-gateway/src/index.ts|    linkStoreBroken(error);\n    if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);\n    return { kind: "handled" };|    linkStoreBroken(error);\n    return undefined;
+the reset without the owner check|packages/mindstone-gateway/src/user-api.ts|    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // classification reset|    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === id)?.ownerKey }) : undefined; // classification reset
+the reset moves another session than the Teams one|packages/mindstone-gateway/src/user-api.ts|    const base = userAgentSessionKey(caller, id, teamsConversationPart(conversation));|    const base = userAgentSessionKey(caller, id, conversation);
+the reset served with classification off|packages/mindstone-gateway/src/user-api.ts|    if (!deps.classificationOn(config)) return deps.sendJson(res, 404, NOT_FOUND);|    void deps.classificationOn;
+the Teams conversation the reset needs is not remembered|packages/mindstone-gateway/src/index.ts|    if (message.chatId) noteTeamsLinkConversation(dataDir, message.senderId, message.chatId);|    void noteTeamsLinkConversation;
+EOT
+
+killed=0
+survived=()
+broken=()
+while IFS='|' read -r name file find replace; do
+  [[ -n "${name}" ]] || continue
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys
+path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+text = open(path).read()
+if text.count(find) != 1:
+    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+open(path, "w").write(text.replace(find, replace))
+PY
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
+  # The mutant is in what was built: the replacement is in the built file and the original is not.
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys, re
+src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+built = src.replace("/src/", "/dist/").replace(".ts", ".js")
+norm = lambda value: re.sub(r"\s+", " ", value).strip()
+text = norm(open(built).read())
+if norm(replace) not in text:
+    sys.exit(f"the mutant is not in {built}: {replace}")
+if text.count(norm(find)) > norm(replace).count(norm(find)):
+    sys.exit(f"the original is still in {built}: {find}")
+PY
+  then broken+=("${name} (not in the build)"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  else
+    killed=$((killed + 1))
+    # Which rows failed, and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL T[LR][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+  fi
+done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish teams-links "exactly once"; fi
+rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
+  echo "Teams links mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+  exit 1
+fi
+echo "Teams links mutation check passed: all ${killed} mutants killed."
