@@ -401,13 +401,14 @@ if (PHASE === "links") {
     if (/[OIB]/.test(live)) foldable = { live, account: `user-fold-${i}` };
   }
   if (!foldable) F("TL14", "no code with O, I or B in 10 tries");
-  // And one with an L, typed with a 1 for every L (while any I stays a letter).
+  // And one with an L and an I, typed with a 1 for every L (the I stays a letter): reading every 1 as I, then every I
+  // as L, would miss it. About 15% of codes hold both, so 40 tries fail about 0.13% of the time.
   let withL;
-  for (let i = 1; i <= 10 && !withL; i++) {
+  for (let i = 1; i <= 40 && !withL; i++) {
     const live = await code("TL14", `user-fold-l-${i}`);
-    if (/L/.test(live)) withL = { live, account: `user-fold-l-${i}` };
+    if (/L/.test(live) && /I/.test(live)) withL = { live, account: `user-fold-l-${i}` };
   }
-  if (!withL) F("TL14", "no code with L in 10 tries");
+  if (!withL) F("TL14", "no code with both L and I in 40 tries");
   const beforeL = modelRecords().length;
   same("TL14", await dm("TL14", AAD.Z, `TL14-MARK ${withL.live.replace(/L/g, "1")}`), [T.TEAMS_LINK_ALONE_TEXT], "a live code with a 1 for every L");
   same("TL14", modelRecords().length, beforeL, "model calls for a live code with a 1 for every L");

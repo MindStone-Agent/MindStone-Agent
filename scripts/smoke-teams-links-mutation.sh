@@ -97,6 +97,7 @@ a failed link audit is taken for a broken links file|packages/mindstone-gateway/
 the unreviewed notice goes out without its audit line|packages/mindstone-gateway/src/index.ts|      return;\n    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {|    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {
 a 1 isn't read as L|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I")]
 the tag strip runs after the entities are decoded|packages/mindstone-gateway/src/teams-links.ts|  return text\n    .replace(/<[^<>]*>/g, " ")\n|  return text\n    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")\n    .replace(/<[^<>]*>/g, " ")\n
+every 1 read as I, then every I as L (the round-4 defect)|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I"), folded.replace(/1/g, "I").replace(/I/g, "L")]
 EOT
 
 killed=0
