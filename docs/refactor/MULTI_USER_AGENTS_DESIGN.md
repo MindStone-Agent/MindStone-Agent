@@ -505,9 +505,11 @@ built at run time. Its residual: a knowledge base file read directly, a name bui
 moved between functions of one listed file (the counts are per file), and a reference on a line that
 starts as a comment.
 
-**Residual.** Host write access to the data folder is the trust boundary: anyone who holds it can already rewrite an agent's store, so a link or rename made there after a turn's store check is outside what this defends against. The store
-check (`turnAgentStore`) runs when the turn starts; a link or a rename of a store folder made on the
-host after it, between the turn's start and a `kb_search` call, is read as it then is.
+**Residual.** Host write access to the data folder is the trust boundary: anyone who holds it can
+already rewrite an agent's store, so a link or rename made there after a turn's store check is outside
+what this defends against. The store check (`turnAgentStore`) runs when the turn starts; a link or a
+rename of a store folder made on the host after it, between the turn's start and a `kb_search` call, is
+read as it then is.
 
 ### 4.4 What an Admin can and cannot see
 
