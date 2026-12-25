@@ -98,12 +98,15 @@ if (PHASE === "main") {
     await sleep(3_000);
     same("P7", await seen(GROUP, since), { replies: [], typing: [] }, "what a group message the bot doesn't answer got");
   }
-  // P0: a fast turn: the reply, and no typing (the first waits 1 s) and no "still working" line.
+  // P0: a fast turn: the reply only, no "still working" line, and no typing after the reply. (Whether a fast turn
+  // gets one typing indicator depends on how long it takes on this machine; P1 checks the first waits 1 s.)
   {
     const conv = dm("p0");
     const since = await post("P0", activity(conv, "personal", "P0 hello"));
-    const { replies, typing } = await untilReply("P0", conv, since, "CHAT-REPLY-OK", { extra: 3_000 });
-    same("P0", [replies.map((entry) => entry.text.startsWith("CHAT-REPLY-OK")), typing.length], [[true], 0], "a fast turn's replies and typing");
+    const { reply, replies, typing } = await untilReply("P0", conv, since, "CHAT-REPLY-OK", { extra: 6_000 });
+    same("P0", replies.map((entry) => entry.text.startsWith("CHAT-REPLY-OK")), [true], "a fast turn's replies");
+    const late = typing.filter((entry) => entry.at > reply.at);
+    if (late.length) F("P0", `typing after a fast turn's reply: ${JSON.stringify(late)} (reply at ${reply.at})`);
   }
   // P1 and P3: a slow 1:1 turn (24 s: past twice the threshold), with its first typing send failing.
   {

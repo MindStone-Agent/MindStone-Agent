@@ -5,7 +5,7 @@ set -euo pipefail
 # retried, and one "still working" line past the channel's threshold. Non-live: a real gateway, a stub Teams service
 # (scripts/stub-teams-server.mjs) and a local model stub (scripts/stub-memory-learning.mjs, LEARN-SLOWREPLY and
 # LEARN-SLOWFAIL), with the threshold set to 11 s.
-#   P0 a fast 1:1 turn: no typing (the first waits 1 s) and no "still working" line
+#   P0 a fast 1:1 turn: the reply only, no "still working" line, no typing after the reply
 #   P1 a 1:1 turn of 24 s (LEARN-VERYSLOW): typing sent, sent again every few seconds, the first send failing is not retried before the
 #      next one is due, and nothing after the reply
 #   P2 a turn that fails: typing stops, no line
