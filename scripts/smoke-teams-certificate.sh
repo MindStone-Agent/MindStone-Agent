@@ -160,6 +160,7 @@ const twoRev = load("twoforkey-rev.pem", "good.key");
 assert.ok(twoRev.ok && twoRev.certificate.thumbprintS256 === process.env.REUSE_X5T, "C1 the later-ending one is used in either order");
 if (process.getuid?.() !== 0) {
   refused("a key file this user can't open", load("good.crt", "locked.key"), "can't be read by this user (EACCES)");
+  refused("a key file this user can't open, with the advice", load("good.crt", "locked.key"), "run it as the gateway's user");
 }
 const chain = load("chain.pem", "good.key");
 assert.ok(chain.ok && chain.certificate.thumbprintS256 === process.env.GOOD_X5T, "C1 a chain file with another certificate first loads the app's");
@@ -397,6 +398,11 @@ write_config '{"tokenEnv":"STUB_TEAMS_APP_PASSWORD"}'
 start_gateway gateway-both.log
 wait_for_status '"state": "error"' || fail C7 "a secret and a certificate together didn't fail at startup"
 grep -q "not both" "${STATUS_FILE}" || fail C7 "the startup error doesn't say not both: $(cat "${STATUS_FILE}")"
+stop_gateway
+write_config '{"tokenFile":""}'
+start_gateway gateway-empty.log
+wait_for_status '"state": "error"' || fail C7 "an empty tokenFile beside a certificate didn't fail at startup"
+grep -q "not both" "${STATUS_FILE}" || fail C7 "the empty tokenFile's startup error doesn't say not both: $(cat "${STATUS_FILE}")"
 stop_gateway
 cp "${CERTS}/other.key" "${RUNTIME_DATA}/certs/teams.key"; chmod 600 "${RUNTIME_DATA}/certs/teams.key"
 write_config

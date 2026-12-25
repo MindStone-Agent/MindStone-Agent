@@ -81,6 +81,8 @@ the admin write check's not-both rule reads tokenFile only (#480 review 2)|packa
 of two certificates for the key, the last in the file is used (#480 closing pass)|packages/mindstone-core/src/channels/client-certificate.ts|    .sort((a, b) => Date.parse(b.validTo) - Date.parse(a.validTo))[0];|    .reverse()[0];
 the doctor's not-both rule ignores an empty tokenFile (#480 closing pass)|packages/mindstone-core/src/doctor/doctor.ts|    if (section.tokenEnv !== undefined {PIPE}{PIPE} section.tokenFile !== undefined) {|    if (section.tokenEnv {PIPE}{PIPE} section.tokenFile) {
 the admin write check's not-both rule ignores an empty tokenFile (#480 closing pass)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecret = teams.tokenEnv !== undefined {PIPE}{PIPE} teams.tokenFile !== undefined;|  const hasSecret = Boolean(teams.tokenEnv {PIPE}{PIPE} teams.tokenFile);
+the connector starts with an empty tokenFile beside a certificate (#480 final pass)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecretRef = ctx.channelConfig.tokenEnv !== undefined {PIPE}{PIPE} ctx.channelConfig.tokenFile !== undefined;|  const hasSecretRef = Boolean(ctx.channelConfig.tokenEnv {PIPE}{PIPE} ctx.channelConfig.tokenFile);
+the unreadable-file refusal drops its advice for a doctor run as another user (#480 final pass)|packages/mindstone-core/src/channels/client-certificate.ts|; if this check runs as another user than the gateway's, run it as the gateway's user` };|` };
 EOT
 
 killed=0
