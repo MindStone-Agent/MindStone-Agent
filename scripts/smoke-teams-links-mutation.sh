@@ -136,6 +136,11 @@ survived=()
 broken=()
 while IFS='|' read -r name file find replace; do
   [[ -n "${name}" ]] || continue
+  # TA20 needs macOS's immutable flag (chflags uchg); elsewhere the smoke skips it, so this mutant can't be killed there.
+  if ! anchors_only && [[ "${name}" == "#772 a switch not saved has no second audit line" && "$(uname -s)" != "Darwin" ]]; then
+    echo "skipped: ${name} (TA20 needs macOS: chflags uchg)"
+    continue
+  fi
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys

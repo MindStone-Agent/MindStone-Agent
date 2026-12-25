@@ -500,7 +500,7 @@ if (PHASE === "links") {
       same("TA20", Object.keys(added[1] ?? {}).sort(), ["action", "at", "reason", "source", "userId"], "what the not-saved line holds");
       same("TA20", [added[1]?.userId, added[1]?.reason], ["user-y", "links_file"], "the not-saved line's account and reason");
     } else {
-      // Linux has no unprivileged immutable flag: said, so a mutation run there doesn't read a survivor as a gap.
+      // Linux has no unprivileged immutable flag; the mutation check skips this row's mutant there.
       console.log("TA20 skipped: it needs macOS (chflags uchg)");
     }
     // TA18: a rich-text message of several paragraphs that starts with /agent is ordinary text, as typed lines are.

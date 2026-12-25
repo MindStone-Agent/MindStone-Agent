@@ -56,6 +56,8 @@ export BASE="http://127.0.0.1:${GATEWAY_PORT}"
 export TEAMS_STUB_URL="http://127.0.0.1:${TEAMS_STUB_PORT}"
 
 cleanup() {
+  # TA20 makes links.json immutable; a row that exits before its finally would leave it so, and rm would fail.
+  [[ "$(uname -s)" == "Darwin" ]] && chflags -R nouchg "${TEMP_RUNTIME}" 2>/dev/null || true
   for pid in ${gateway_pid:-} ${stub_pid:-} ${model_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
   rm -rf "${TEMP_RUNTIME}" "${LOG_DIR}" "${UNIT_DIR}"
 }
