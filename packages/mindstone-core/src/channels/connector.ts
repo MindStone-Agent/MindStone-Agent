@@ -200,6 +200,11 @@ export type MindStoneConnector = {
   startInbound(ctx: ConnectorContext, onMessage: (message: ConnectorInboundMessage) => Promise<void>): Promise<ConnectorInboundHandle>;
   /** Deliver one outbound message (called by the delivery queue worker; throw to retry). */
   sendOutbound(ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void>;
+  /**
+   * Optional (#784): a typing indicator in a chat the connector has heard from. Sent directly, never through the
+   * delivery queue and never retried: a late retry would show typing after the reply.
+   */
+  sendTyping?(ctx: ConnectorContext, target: { chatId: string }): Promise<void>;
   /** Optional connector-specific health probe for doctor/status. */
   probe?(ctx: ConnectorContext): Promise<{ ok: boolean; detail?: string }>;
 };

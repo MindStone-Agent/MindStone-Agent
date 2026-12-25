@@ -62,6 +62,8 @@ const JWKS_UNKNOWN_KID_REFRESH_MS = 5 * 60 * 1000;
 /** A stale key set is refetched at most this often while the metadata host fails. */
 const JWKS_STALE_RETRY_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 30_000;
+/** A typing indicator is worth a few seconds at most (#784): one that takes longer is dropped. */
+const TYPING_TIMEOUT_MS = 5_000;
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const SEEN_ACTIVITY_LIMIT = 1000;
 const CONVERSATION_CACHE_LIMIT = 2000;
@@ -326,10 +328,29 @@ export function teamsChannelConfigProblems(section: unknown): TeamsConfigProblem
     const problem = teamsTokenUrlProblem(teams.tokenUrl, tenant);
     if (problem) problems.push({ field: "tokenUrl", error: `channels.teams.${problem}` });
   }
+  if (teams.stillWorkingAfterSeconds !== undefined && !stillWorkingSecondsOk(teams.stillWorkingAfterSeconds)) {
+    problems.push({ field: "stillWorkingAfterSeconds", error: `channels.teams.stillWorkingAfterSeconds must be a whole number of seconds from ${TEAMS_STILL_WORKING_MIN_SECONDS} to ${TEAMS_STILL_WORKING_MAX_SECONDS} (remove it for the default, ${TEAMS_STILL_WORKING_DEFAULT_SECONDS})` });
+  }
   if (teams.openIdMetadataUrl !== undefined && (typeof teams.openIdMetadataUrl !== "string" || !isAllowedOpenIdMetadataUrl(teams.openIdMetadataUrl.trim()))) {
     problems.push({ field: "openIdMetadataUrl", error: "channels.teams.openIdMetadataUrl may only be https://login.botframework.com/… (Microsoft's Bot Framework keys)" });
   }
   return problems;
+}
+
+/**
+ * #784: when a Teams turn still running posts its one "still working" line, in seconds: the default, and the bounds
+ * `channels.teams.stillWorkingAfterSeconds` may set (a whole number).
+ */
+export const TEAMS_STILL_WORKING_DEFAULT_SECONDS = 30;
+export const TEAMS_STILL_WORKING_MIN_SECONDS = 10;
+export const TEAMS_STILL_WORKING_MAX_SECONDS = 3600;
+function stillWorkingSecondsOk(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= TEAMS_STILL_WORKING_MIN_SECONDS && value <= TEAMS_STILL_WORKING_MAX_SECONDS;
+}
+/** The "still working" threshold of a Teams section, in milliseconds: the configured one when valid, else the default. */
+export function teamsStillWorkingAfterMs(section: unknown): number {
+  const value = typeof section === "object" && section !== null ? (section as Record<string, unknown>).stillWorkingAfterSeconds : undefined;
+  return (stillWorkingSecondsOk(value) ? value : TEAMS_STILL_WORKING_DEFAULT_SECONDS) * 1000;
 }
 
 /** The refusing problems of a section, as messages (warnings left out). */
@@ -705,6 +726,19 @@ function rememberConversation(conversationId: string, reference: Omit<TeamsConve
   writeConversationCache(file);
 }
 
+/**
+ * The conversation reference a reply or a typing indicator goes to: one this connector has heard from, in its tenant,
+ * on an allowlisted serviceUrl. Anything else throws.
+ */
+function replyReference(chatId: string, settings: TeamsSettings): TeamsConversationReference {
+  const conversations = readConversationCache().conversations;
+  const reference = !UNSAFE_KEYS.has(chatId) && Object.hasOwn(conversations, chatId) ? conversations[chatId] : undefined;
+  if (!reference) throw new Error("Teams has no conversation reference for this chat (replies need an inbound message first; proactive messages are not supported)");
+  if (reference.tenantId !== settings.tenantId) throw new Error("Teams conversation reference belongs to another tenant");
+  if (!isAllowedTeamsServiceUrl(reference.serviceUrl, settings.allowedServiceUrls)) throw new Error("Teams conversation reference serviceUrl is not allowlisted");
+  return reference;
+}
+
 // ---------------------------------------------------------------------------
 // Setup wizard
 // ---------------------------------------------------------------------------
@@ -858,11 +892,7 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
   async sendOutbound(ctx, message: ConnectorOutboundMessage): Promise<void> {
     const settings = teamsSettings(ctx);
     if (!message.chatId) throw new Error("Teams outbound requires chatId (conversation id)");
-    const conversations = readConversationCache().conversations;
-    const reference = !UNSAFE_KEYS.has(message.chatId) && Object.hasOwn(conversations, message.chatId) ? conversations[message.chatId] : undefined;
-    if (!reference) throw new Error("Teams has no conversation reference for this chat (replies need an inbound message first; proactive messages are not supported)");
-    if (reference.tenantId !== settings.tenantId) throw new Error("Teams conversation reference belongs to another tenant");
-    if (!isAllowedTeamsServiceUrl(reference.serviceUrl, settings.allowedServiceUrls)) throw new Error("Teams conversation reference serviceUrl is not allowlisted");
+    const reference = replyReference(message.chatId, settings);
 
     const token = await botToken(ctx, settings);
     const url = `${reference.serviceUrl.replace(/\/+$/, "")}/v3/conversations/${encodeURIComponent(message.chatId)}/activities`;
@@ -883,6 +913,24 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
     if (!response.ok) throw new ConnectorHttpError(response.status, `Teams send failed: HTTP ${response.status}`);
+  },
+
+  // #784: a typing indicator while a turn runs. The same checks as a reply; sent directly by the caller, never queued.
+  async sendTyping(ctx, target): Promise<void> {
+    const settings = teamsSettings(ctx);
+    const reference = replyReference(target.chatId, settings);
+    const token = await botToken(ctx, settings);
+    const url = `${reference.serviceUrl.replace(/\/+$/, "")}/v3/conversations/${encodeURIComponent(target.chatId)}/activities`;
+    const response = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(TYPING_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ type: "typing", conversation: { id: target.chatId }, ...(reference.botId ? { from: { id: reference.botId } } : {}) }),
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
+    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams typing failed: HTTP ${response.status}`);
   },
 
   async probe(ctx) {
