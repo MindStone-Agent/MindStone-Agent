@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Mutation check for an agent's own data outside the turn (#531, slice 1): each guarantee is turned off in a copy of
+# the tree, the copy is built, and scripts/smoke-agent-data-routes.sh must fail on the check named for that mutant (its
+# first FAIL line must contain the mutant's expected text). A mutant that leaves the smoke green, or that fails some
+# other check first, fails this check. Every mutant must build, and every built file it touches must pass
+# `node --check`: a mutant that doesn't compile is a failure of this check, never a kill. The working tree is never
+# changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's port (base+152),
+# one mutant at a time.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-data-routes-mutation.XXXXXX")"
+# The exit status survives the trap: macOS bash 3.2 exits 0 after an unbound-variable error in a script with an EXIT
+# trap (and $? reads 0 inside it), so a run that didn't reach its end is a failure here unless it exited non-zero itself.
+trap 'status=$?; rm -rf "${WORK}"; if [[ "${status}" -eq 0 && "${REACHED_END:-}" != "1" ]]; then echo "Agent data routes mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== Agent data routes mutation check =="
+
+if ! anchors_only; then
+  rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
+  ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
+  mkdir -p "${WORK}/tree/node_modules"
+  for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
+    [[ -e "${entry}" ]] || continue
+    name="$(basename "${entry}")"
+    [[ "${name}" == "@mindstone-agent" ]] && continue
+    ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
+  done
+  mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
+  for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+fi
+
+# A source file's built file: packages/<p>/src/<f>.ts -> packages/<p>/dist/<f>.js.
+built_of() { printf '%s' "$1" | sed -e 's#/src/#/dist/#' -e 's#\.ts$#.js#'; }
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-agent-data-routes.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Agent data routes smoke test passed.$" "${WORK}/smoke.log"
+}
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|"; {NEWFILE} makes a file that must not
+# exist yet) | replacement | the FAIL text that must kill it (the smoke's first failure must contain it: a failure of
+# some other check is not a kill). A mutant with more than one edit in its file separates them with {AND} in both the
+# text to find and the replacement; each edit's text is found exactly once in the file as the edits before it left it.
+#
+# Not here, with reasons (each is defense in depth behind a check that is mutated here, or in another suite, and stays):
+# - callerOwns and turnAgentStore's own owner check: the sink calls them, never a copy; they are mutated in
+#   smoke-user-agents-mutation.sh (C1 to C4) and smoke-user-agents-routes-mutation.sh (W1). O5 and O6 drop the owner
+#   check for one route group each, at the sink's call.
+# - tryPathsForAgent's id pattern and folder confinement: mutated in smoke-agent-paths-mutation.sh. The sink's own id
+#   format check comes first; turnAgentStore refuses every id it refuses, with the same 404, so no answer shows it.
+#   FMT pins its answer for the ids it lists (refused and accepted; FM1, FM2), and the guard's order check pins its
+#   place before the lookup (F1).
+# - the identity check before the routes (identity-signature.ts): mutated in smoke-signed-identity-mutation.sh. The
+#   mount's own signature check behind it is I1, killed by IB, which calls the routes with an unsigned identity
+#   recorded as if that check had let it through.
+# - the sink's admin surface refusing a User agent's store: the admin routes pass the default id, which never resolves
+#   to one, so the refusal can't be reached from a route; D0 and the admin rows of P and W check those routes read the
+#   default store only.
+# - the plan DELETE's hold on the store: a removal only waits for it; the race is the removal's (store-work.ts), and
+#   holdStoreFor's own check is covered by the user agents routes suite (GR6).
+# - the 404 after a refused hold: reached only when the agent is marked removed between the sink and the clear.
+# - the conversation id's checks (one line, at most 256 characters): the same checks as the admin plan route; the id
+#   only names a file through a hash (core tools/todo.ts, memory/working-note.ts).
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+O5 the working note checks the owner|packages/mindstone-gateway/src/user-api.ts|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller });|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller: dataRoute.name === "working-note" ? { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === dataRoute.agentId)?.ownerKey } : caller });|FAIL W: User two reading ua-a1's working note (c1) reached it
+O6 the plan checks the owner|packages/mindstone-gateway/src/user-api.ts|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller });|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller: dataRoute.name === "plan" ? { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === dataRoute.agentId)?.ownerKey } : caller });|FAIL P: User two reading ua-a1's plan (c1) reached it
+O7 the classification reset checks the owner|packages/mindstone-gateway/src/user-api.ts|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller });|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller: dataRoute.name === "classification-reset" ? { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === dataRoute.agentId)?.ownerKey } : caller });|FAIL X: User one: POST on another User's agent
+D1 the sink resolves the agent's store, not the default|packages/mindstone-gateway/src/index.ts|  const store = Object.freeze({ paths: resolved.paths,|  const store = Object.freeze({ paths: user ? defaultAgentPaths() : resolved.paths,|FAIL P: User one reading their own agent's plan
+D3 the plan and note read their store|packages/mindstone-gateway/src/agent-data-routes.ts|    const plan = todoForConsole(input.config, sessionKey, store.paths);{AND}    if (!clearTodo(sessionKey, store.paths)) return{AND}    peek = peekWorkingNote(sessionKey, store.paths);|    const plan = todoForConsole(input.config, sessionKey, undefined);{AND}    if (!clearTodo(sessionKey, undefined)) return{AND}    peek = peekWorkingNote(sessionKey, undefined);|FAIL P: User one reading their own agent's plan
+N1 doesn't exist, never forbidden|packages/mindstone-gateway/src/user-api.ts|    if (!data.ok) return notFound(dataRoute.agentId);|    if (!data.ok) return readUserAgentIndex(paths.dataDir).agents.some((agent) => agent.id === dataRoute.agentId) ? refuse(403, { error: "forbidden", code: "forbidden" }, dataRoute.agentId) : notFound(dataRoute.agentId);|FAIL X: User one: GET on another User's agent
+N2 the refusal never says why|packages/mindstone-gateway/src/user-api.ts|    if (!data.ok) return notFound(dataRoute.agentId);|    if (!data.ok) { const why = deps.agentStore(dataRoute.agentId, config, caller); return deps.sendJson(res, 404, { ...Object(deps.agentUnavailableBody), reason: why.ok ? "ok" : String((why.error as { code?: unknown }).code) }); }|FAIL X: User one: GET on another User's agent
+N3 a real agent and an unknown one get the same headers|packages/mindstone-gateway/src/user-api.ts|    if (!data.ok) return notFound(dataRoute.agentId);|    if (!data.ok) { if (readUserAgentIndex(paths.dataDir).agents.some((agent) => agent.id === dataRoute.agentId)) res.setHeader("x-mindstone-agent-listed", "1"); return notFound(dataRoute.agentId); }|the headers differ from another User's agent's
+SK1 the owner routes never take a session key|packages/mindstone-gateway/src/user-api.ts|    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));|    return workingNoteAnswer(store, new URL(req.url ?? "/", "http://localhost").searchParams.get("sessionKey") ?? store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));|FAIL W: a sessionKey query on the owner route was used
+I1 the mount refuses an unsigned identity itself (the backstop)|packages/mindstone-gateway/src/user-api.ts|  if (dataRoute && !deps.signedRequest(req)) {|  if (dataRoute && !deps.signedRequest(req) && process.env.NEVER_MUT === "1") {|FAIL IB: an unsigned identity past the identity check
+I2 the install caller gets user_required on the data routes|packages/mindstone-gateway/src/user-api.ts|  const caller = deps.callerOf(req);\n  if (!caller.ownerKey) return|  if (dataRoute && !deps.signedRequest(req)) return deps.sendJson(res, 401, { ok: false, error: "unsigned", code: "identity_signature_required" });\n  const caller = deps.callerOf(req);\n  if (!caller.ownerKey) return|FAIL I: the service token naming no user
+N4 the Admin's refusal doesn't differ for a real agent|packages/mindstone-gateway/src/user-api.ts|    if (!data.ok) return notFound(dataRoute.agentId);|    if (!data.ok) { if (caller.role === "admin" && dataRoute.name === "working-note" && readUserAgentIndex(paths.dataDir).agents.some((agent) => agent.id === dataRoute.agentId)) res.setHeader("x-mindstone-agent-listed", "1"); return notFound(dataRoute.agentId); }|FAIL X: the Admin: GET /user/agents/ua-nope1/conversations/c1/working-note: the headers differ
+N5 User two's refusal doesn't differ for a real agent|packages/mindstone-gateway/src/user-api.ts|    if (!data.ok) return notFound(dataRoute.agentId);|    if (!data.ok) { if (caller.ownerKey === "console:user-two" && req.method === "DELETE" && readUserAgentIndex(paths.dataDir).agents.some((agent) => agent.id === dataRoute.agentId)) res.setHeader("x-mindstone-agent-listed", "1"); return notFound(dataRoute.agentId); }|FAIL X: User two: DELETE /user/agents/ua-nope1/conversations/c1/plan: the headers differ
+F1 the id's format is checked before any lookup|packages/mindstone-gateway/src/index.ts|  if (input.surface === "owner" && !routeUserAgentIdOk(input.agentId)) return { ok: false };\n|  void routeUserAgentIdOk;\n|FAIL S: agentDataStore doesn't check the owner surface's id format before its lookup
+FM1 the id format refuses what isn't a User agent id|packages/mindstone-gateway/src/index.ts|const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]{1,61}$/;|const ROUTE_USER_AGENT_ID = /[\s\S]*/;|FAIL FMT: the format check accepts
+FM2 the id format has a length cap|packages/mindstone-gateway/src/index.ts|const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]{1,61}$/;|const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]+$/;|FAIL FMT: the format check accepts "ua-aaaa
+G1 a new route reader can't skip the sink|packages/mindstone-gateway/src/index.ts|    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));|    void readWorkingNote(sessionKey, defaultAgentPaths());\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));|FAIL S: index.ts handleAdminRequest
+G2 a new module can't read a per-agent path unlisted|packages/mindstone-gateway/src/agent-data-extra.ts|{NEWFILE}|import { listLearnedMemories, type MindStoneConfig } from "@mindstone-agent/core";\nexport function extraLearned(config: MindStoneConfig {PIPE} undefined): number {\n  return listLearnedMemories({ config }).items.length;\n}\n|FAIL S: agent-data-extra.ts extraLearned listLearnedMemories
+EOT
+
+# The unmutated build, for each file a mutant edits: a mutant is in the build when its built file differs from this.
+if ! anchors_only; then
+  build || { tail -20 "${WORK}/build.log"; echo "the unmutated tree does not build"; exit 1; }
+  mkdir -p "${WORK}/baseline"
+  while IFS='|' read -r _ file _; do
+    [[ -n "${file}" ]] || continue
+    out="${WORK}/tree/$(built_of "${file}")"
+    [[ -f "${out}" ]] && cp "${out}" "${WORK}/baseline/${file//\//_}.js"
+  done <<<"${MUTANTS}"
+fi
+
+killed=0
+ran=0
+survived=()
+broken=()
+wrong=()
+table=()
+while IFS='|' read -r name file find replace expect; do
+  [[ -n "${name}" ]] || continue
+  # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  if anchors_only; then
+    # The anchors are checked against the working tree (each mutant on its own): a new file must not exist yet.
+    if [[ "${find}" == "{NEWFILE}" ]]; then
+      if [[ -e "${file}" ]]; then anchors_stale "${name}" "${file} already exists"; else anchors_ok; fi
+      continue
+    fi
+    if ANCHOR_FIND="${find}" python3 - "${file}" <<'PY'
+import os, sys
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+path = sys.argv[1]
+finds = [unescape(part) for part in os.environ["ANCHOR_FIND"].split("{AND}")]
+if not os.path.isfile(path):
+    sys.exit(f"no file {path}")
+text = open(path).read()
+for k, find in enumerate(finds):
+    if text.count(find) != 1:
+        sys.exit(f"edit {k + 1}: found {text.count(find)} times, wanted exactly 1: {find.splitlines()[0][:100]!r}")
+    text = text.replace(find, "\0" * len(find), 1)
+PY
+    then anchors_ok; else anchors_stale "${name}" "a text to find isn't there exactly once"; fi
+    continue
+  fi
+  ran=$((ran + 1))
+  rsync -a --delete "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import os, sys
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+path, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
+if finds == ["{NEWFILE}"]:
+    if os.path.exists(path):
+        sys.exit(f"{path} already exists")
+    open(path, "w").write(replaces[0])
+    sys.exit(0)
+if len(finds) != len(replaces):
+    sys.exit("the text to find and the replacement have different numbers of edits")
+text = open(path).read()
+for k, (find, replace) in enumerate(zip(finds, replaces)):
+    if text.count(find) != 1:
+        sys.exit(f"edit {k + 1}: the text to find occurs {text.count(find)} times in {path}")
+    text = text.replace(find, replace)
+open(path, "w").write(text)
+PY
+  then broken+=("${name} (text not found once)"); table+=("${name}|not applied|no"); continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; table+=("${name}|does not build|no"); continue; fi
+  built="${WORK}/tree/$(built_of "${file}")"
+  # The built file parses, and the mutant is in it: the replacement is there and the original is not.
+  if ! node --check "${built}" 2>"${WORK}/check.log"; then broken+=("${name} (node --check fails on ${built#"${WORK}/tree/"})"); table+=("${name}|node --check fails|no"); continue; fi
+  # The mutant is in what was built: the built file differs from the unmutated build's (a new module: it was built).
+  baseline="${WORK}/baseline/${file//\//_}.js"
+  if [[ -f "${baseline}" ]] && cmp -s "${built}" "${baseline}"; then broken+=("${name} (not in the build)"); table+=("${name}|not in the build|yes"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+    table+=("${name}|survived|yes")
+  elif [[ -z "${expect}" ]] || ! grep -m1 -E '^FAIL' "${WORK}/smoke.log" | grep -qF -- "${expect}"; then
+    # The smoke failed, but not on the check this mutant is for (or its first failure isn't that check): not a kill.
+    wrong+=("${name}: wanted \"${expect}\", first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)")
+    echo "WRONG CHECK: ${name} (first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+    table+=("${name}|wrong check|yes")
+  else
+    killed=$((killed + 1))
+    line="$(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)"
+    echo "killed: ${name} (${line})"
+    table+=("${name}|killed: ${line}|yes")
+  fi
+done <<<"${MUTANTS}"
+# anchors_finish exits; the EXIT trap above counts a run that stopped before REACHED_END as a failure.
+if anchors_only; then REACHED_END=1; anchors_finish agent-data-routes "exactly once"; fi
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
+
+echo "mutant | outcome | compiled"
+printf '%s\n' "${table[@]}"
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; then
+  echo "Agent data routes mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} killed by another check."
+  exit 1
+fi
+REACHED_END=1
+echo "Agent data routes mutation check passed: all ${killed} mutants killed."
