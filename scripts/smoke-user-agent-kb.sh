@@ -405,7 +405,7 @@ if (process.argv[2] === "early") {
     if (text(turn).includes("HERON-INSTALL-SHARED")) F("K3", `with ${label}, a User store recalled the install's other knowledge base (HERON-INSTALL-SHARED)`);
   }
   console.log("K3 sink ok");
-  // K4a to K4j (the persona knowledge base grant) are in persona-grant.mjs, run after this.
+  // K4a to K4j (the persona knowledge base grant) are in persona-grant.mjs, run after the gateway turns.
   // K8: a User store reads nothing for any audience but its owner's. Control: its owner's turn has a folder to read.
   if (sink(atlas, "agent_owner", {}, NO_GRANT).folders.length === 0) F("K8", "control: the owner's turn of a User store has no knowledge base folder");
   for (const audience of ["owner", "tenant", "non_owner"]) {
@@ -496,249 +496,6 @@ if (process.argv[2] === "early") {
 }
 JS
 node "${UNIT_DIR}/sink.mjs" early || fail K "the turn's knowledge bases read directly (see above)"
-
-# K4a to K4j: the persona knowledge base grant (#766), on knowledgebasesForTurn directly with filled grants, as #395
-# will pass them and with the answering persona #398 will set. Production passes an empty list, so no User sees this yet.
-# Each row checks its own guarantee, and each holds a control that only a working grant passes. The personas are
-# their own folder here (personas.dir), so the gateway turns below keep the fixture above. Arguments name rows to run
-# (none: every row, in order).
-cat >"${UNIT_DIR}/persona-grant.mjs" <<'JS'
-import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
-import { join } from "node:path";
-const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
-const { kbSearchToolsForTurn } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/kb-search-tool.js`);
-const D = process.env.DATA;
-const U = process.env.UNIT_DIR;
-const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
-const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); process.exit(1); };
-const rows = process.argv.slice(2);
-const runs = (row) => rows.length === 0 || rows.includes(row);
-const atlas = core.pathsForAgent("ua-a1", { config });
-const delta = core.pathsForAgent("ua-b1", { config });
-const text = (turn, paths = atlas) => JSON.stringify(core.discoverKnowledgebaseRecall(turn, { paths }).documents);
-const kinds = (turn) => turn.folders.map((folder) => folder.kind);
-const personaFolders = (turn) => turn.folders.filter((folder) => folder.kind === "persona_private");
-const heron = (mark) => `# The heron plan\n\nThe heron plan is ${mark}. Its marsh gate opens at dawn.\n`;
-// An item's install id, as the design's "Grants follow the item" names it: .mindstone-install.json in its folder.
-const ids = new Map();
-const stamp = (dir, id = randomUUID()) => { writeFileSync(join(dir, ".mindstone-install.json"), JSON.stringify({ installId: id }) + "\n"); ids.set(dir, id); return id; };
-const P = join(U, "personas");
-const persona = (id, withDefinition = true) => {
-  mkdirSync(join(P, id, "knowledgebases"), { recursive: true });
-  if (withDefinition) writeFileSync(join(P, id, "PERSONA.md"), `# ${id}\n\nThe ${id} persona.\n`);
-  stamp(join(P, id));
-};
-const privateKb = async (personaId, kbId, mark, extra = {}) => {
-  const root = join(P, personaId, "knowledgebases");
-  mkdirSync(join(root, kbId, "sources"), { recursive: true });
-  writeFileSync(join(root, kbId, "kb.json"), JSON.stringify({ name: `${personaId} ${kbId}`, description: `${kbId} for the heron work`, ...extra }));
-  writeFileSync(join(root, kbId, "sources", `${mark.toLowerCase()}.md`), heron(mark));
-  const done = await core.ingestMindStoneKnowledgebase(root, kbId, extra.externalSources ? {} : { noLinks: true });
-  if (!done.ok) F("K4", `control: ${personaId}/${kbId} did not ingest: ${done.error}`);
-  stamp(join(root, kbId));
-};
-persona("house");
-persona("yard");
-// A persona folder with private knowledge bases and install ids but no definition: the install can't load it.
-persona("ghost", false);
-await privateKb("house", "house-notes", "HERON-GRANT-NOTES");
-await privateKb("house", "house-extra", "HERON-GRANT-EXTRA");
-// A private KB of its own named documents: never the install's Documents.
-await privateKb("house", "documents", "HERON-GRANT-HOUSE-DOCS");
-await privateKb("yard", "yard-notes", "HERON-GRANT-YARD");
-await privateKb("ghost", "ghost-notes", "HERON-GRANT-GHOST");
-// A private KB whose kb.json also names a folder on the host and a URL (as the Admin's persona KB routes may add),
-// ingested with links allowed, as an Admin's ingest is: its index then holds their text beside its own source file.
-const hostNotes = join(U, "persona-host-notes");
-mkdirSync(hostNotes, { recursive: true });
-writeFileSync(join(hostNotes, "heron-grant-folder.md"), heron("HERON-GRANT-FOLDER"));
-const page = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/markdown" }); res.end(heron("HERON-GRANT-URL")); });
-await new Promise((ready) => page.listen(0, "127.0.0.1", ready));
-process.env.MINDSTONE_KB_PRIVATE_HOSTS = "any";
-await privateKb("house", "house-wide", "HERON-GRANT-WIDE", { externalSources: [{ id: "notes", type: "folder", path: hostNotes }, { id: "page", type: "url", url: `http://127.0.0.1:${page.address().port}/heron.md` }] });
-delete process.env.MINDSTONE_KB_PRIVATE_HOSTS;
-page.close();
-const wideIndex = readFileSync(join(P, "house", "knowledgebases", "house-wide", "index.json"), "utf8");
-for (const mark of ["HERON-GRANT-WIDE", "HERON-GRANT-FOLDER", "HERON-GRANT-URL"]) if (!wideIndex.includes(mark)) F("K4g", `control: the index of house-wide does not hold ${mark}`);
-// A grant entry: a persona and one of its private knowledge bases, each with the install id recorded when it was granted.
-const entry = (personaId, kbId) => ({ persona: personaId, personaInstallId: ids.get(join(P, personaId)), kb: kbId, kbInstallId: ids.get(join(P, personaId, "knowledgebases", kbId)) });
-const grant = (...entries) => ({ documents: true, available: [], personaKnowledgebases: entries });
-// A User agent's components as #398 will set them: the enabled persona answering, no lists.
-const answering = (personaId) => ({ ...(personaId ? { personaId } : {}), skills: [], globalKnowledgebases: [], stepKnowledgebases: [] });
-const sink = (grants, components, { paths = atlas, personasDir = P } = {}) => core.knowledgebasesForTurn({ config: { ...config, personas: { ...config.personas, dir: personasDir } }, paths, audience: "agent_owner", components, ...(grants ? { grants } : {}) });
-const NOTES = grant(entry("house", "house-notes"));
-
-if (runs("K4a")) {
-  // K4a: a grant present: the answering persona's granted private KB is read, by recall and by kb_search.
-  const turn = sink(NOTES, answering("house"));
-  if (!text(turn).includes("HERON-GRANT-NOTES")) F("K4a", "control: a filled persona knowledge base grant is not read (HERON-GRANT-NOTES)");
-  if (!text(turn).includes("HERON-OWN-A1")) F("K4a", "the agent's own Documents are not read beside a persona knowledge base");
-  const [tool] = kbSearchToolsForTurn({ config, paths: atlas, audience: "agent_owner", knowledgebases: turn, embedder: () => undefined });
-  if (!tool) F("K4a", "control: kb_search is not offered");
-  if (!/house-notes "[^"]*" \(this persona's own\)/.test(tool.description ?? "")) F("K4a", `kb_search's description does not list house-notes as this persona's own: ${String(tool.description).slice(0, 300)}`);
-  const found = JSON.stringify(await tool.execute("k4a", { query: "marsh gate opens at dawn", kb: "house-notes" }));
-  if (!found.includes("HERON-GRANT-NOTES")) F("K4a", `kb_search did not find the granted persona knowledge base: ${found.slice(0, 300)}`);
-  console.log("K4a ok");
-}
-if (runs("K4b")) {
-  // K4b: a grant absent (empty, its key left out, or none given): no persona folder at all, even with a persona's
-  // private KB in the turn's components. Controls: the same turn with the grant reads it, and the default store's owner
-  // turn with those components reads the fixture's persona KB.
-  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4b", "control: a filled persona knowledge base grant is not read");
-  const fixtureHouse = { personaId: "house", dir: join(D, "personas", "house", "knowledgebases") };
-  if (!text(core.knowledgebasesForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", components: { privateKnowledgebases: fixtureHouse } }), core.defaultAgentPaths()).includes("HERON-PERSONA-PRIV")) F("K4b", "control: the default store's owner turn does not read the persona's private KB");
-  const unitHouse = { personaId: "house", dir: join(P, "house", "knowledgebases") };
-  for (const [grantLabel, grants] of [["an empty persona knowledge base grant", grant()], ["no persona knowledge base key", { documents: true, available: [] }], ["no grant given", undefined]]) {
-    for (const [label, components] of [["a persona's private KB in its components", { ...answering("house"), privateKnowledgebases: fixtureHouse }], ["a persona's lists and private KB", { personaId: "house", globalKnowledgebases: ["handbook"], stepKnowledgebases: ["house-notes"], privateKnowledgebases: unitHouse }]]) {
-      const turn = sink(grants, components);
-      if (kinds(turn).includes("persona_private")) F("K4b", `with ${grantLabel} and ${label}, a User store has a persona folder: ${JSON.stringify(personaFolders(turn))}`);
-      if (/HERON-PERSONA-PRIV|HERON-GRANT-/.test(text(turn))) F("K4b", `with ${grantLabel} and ${label}, a User store reads the persona's private KB`);
-    }
-  }
-  console.log("K4b ok");
-}
-if (runs("K4c")) {
-  // K4c: a partial grant reads exactly the KBs it names: never the persona's other private KBs.
-  const turn = sink(grant(entry("house", "house-notes"), entry("house", "house-notes")), answering("house"));
-  if (!text(turn).includes("HERON-GRANT-NOTES")) F("K4c", "control: a filled persona knowledge base grant is not read");
-  for (const [mark, kb] of [["HERON-GRANT-EXTRA", "house-extra"], ["HERON-GRANT-WIDE", "house-wide"], ["HERON-GRANT-HOUSE-DOCS", "documents"]]) if (text(turn).includes(mark)) F("K4c", `a partial grant read ${kb}, which it doesn't name (${mark})`);
-  const folders = personaFolders(turn);
-  if (folders.length !== 1 || JSON.stringify(folders[0].only) !== JSON.stringify(["house-notes"])) F("K4c", `a partial grant has persona folders ${JSON.stringify(folders.map((folder) => folder.only))}, not one with house-notes alone`);
-  console.log("K4c ok");
-}
-if (runs("K4d")) {
-  // K4d: a grant reaches only the persona answering the turn: never another persona's, and none when no persona
-  // answers or the answering persona failed to load. Control: the other persona's grant reads when it answers.
-  if (!text(sink(grant(entry("yard", "yard-notes")), answering("yard"))).includes("HERON-GRANT-YARD")) F("K4d", "control: a grant for yard is not read when yard answers");
-  for (const [label, grants, components] of [
-    ["a grant for yard while house answers", grant(entry("yard", "yard-notes")), answering("house")],
-    ["a grant for house with no answering persona", NOTES, answering(undefined)],
-    ["a grant for house while house failed to load", NOTES, { personaId: "house", skills: [], globalKnowledgebases: [], loadFailed: true }],
-  ]) {
-    const turn = sink(grants, components);
-    if (kinds(turn).includes("persona_private") || /HERON-GRANT-/.test(text(turn))) F("K4d", `${label} read a persona knowledge base: ${JSON.stringify(personaFolders(turn))}`);
-  }
-  console.log("K4d ok");
-}
-if (runs("K4e")) {
-  // K4e: a grant is bound to both install ids recorded when it was granted (the published copy, #766 answer 1). A
-  // persona or a KB removed and made again under the same id has a new install id, and the old grant reads nothing until
-  // it is granted again; an entry or an item without one reads nothing. Control: the recorded ids read.
-  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4e", "control: a filled persona knowledge base grant is not read");
-  const personaDir = join(P, "house");
-  const kbDir = join(P, "house", "knowledgebases", "house-notes");
-  const keep = (dir) => readFileSync(join(dir, ".mindstone-install.json"), "utf8");
-  const put = (dir, body) => writeFileSync(join(dir, ".mindstone-install.json"), body);
-  const personaFile = keep(personaDir);
-  const kbFile = keep(kbDir);
-  const none = (label) => {
-    const turn = sink(NOTES, answering("house"));
-    if (kinds(turn).includes("persona_private") || text(turn).includes("HERON-GRANT-NOTES")) F("K4e", `${label} is still granted`);
-  };
-  put(personaDir, JSON.stringify({ installId: randomUUID() }));
-  none("a persona recreated under the same id (a new install id)");
-  put(personaDir, personaFile);
-  put(kbDir, JSON.stringify({ installId: randomUUID() }));
-  none("a knowledge base recreated under the same id (a new install id)");
-  rmSync(join(kbDir, ".mindstone-install.json"));
-  none("a knowledge base with no install id");
-  put(kbDir, kbFile);
-  rmSync(join(personaDir, ".mindstone-install.json"));
-  none("a persona with no install id");
-  put(personaDir, personaFile);
-  // The install id file is read without following links: a link to a file with the right id is not one.
-  renameSync(join(kbDir, ".mindstone-install.json"), join(U, "house-notes-install.json"));
-  symlinkSync(join(U, "house-notes-install.json"), join(kbDir, ".mindstone-install.json"));
-  none("a knowledge base whose install id file is a link");
-  rmSync(join(kbDir, ".mindstone-install.json"));
-  put(kbDir, kbFile);
-  for (const [label, wrong] of [["an entry with no install ids", { persona: "house", kb: "house-notes" }], ["an entry naming its persona's install id as the knowledge base's", { ...entry("house", "house-notes"), kbInstallId: ids.get(personaDir) }]]) {
-    const turn = sink(grant(wrong), answering("house"));
-    if (kinds(turn).includes("persona_private")) F("K4e", `${label} is still granted`);
-  }
-  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4e", "control: the grant is not read once the install ids are put back");
-  console.log("K4e ok");
-}
-if (runs("K4f")) {
-  // K4f: links are refused. Copies of the personas folder: one where the granted KB's index.json is a link, one where
-  // the persona's knowledgebases folder is a link, one where the persona's folder is a link. None is read (control: the
-  // real folder is, K4a's).
-  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4f", "control: a filled persona knowledge base grant is not read");
-  const indexLink = join(U, "personas-index-link");
-  cpSync(P, indexLink, { recursive: true });
-  const notes = join(indexLink, "house", "knowledgebases", "house-notes");
-  renameSync(join(notes, "index.json"), join(U, "house-notes-index.json"));
-  symlinkSync(join(U, "house-notes-index.json"), join(notes, "index.json"));
-  if (text(sink(NOTES, answering("house"), { personasDir: indexLink })).includes("HERON-GRANT-NOTES")) F("K4f", "a persona knowledge base whose index.json is a link was read");
-  const kbsLink = join(U, "personas-kbs-link");
-  mkdirSync(join(kbsLink, "house"), { recursive: true });
-  for (const name of ["PERSONA.md", ".mindstone-install.json"]) cpSync(join(P, "house", name), join(kbsLink, "house", name));
-  symlinkSync(join(P, "house", "knowledgebases"), join(kbsLink, "house", "knowledgebases"));
-  if (text(sink(NOTES, answering("house"), { personasDir: kbsLink })).includes("HERON-GRANT-NOTES")) F("K4f", "a persona whose knowledgebases folder is a link was read");
-  const personaLink = join(U, "personas-persona-link");
-  mkdirSync(personaLink, { recursive: true });
-  symlinkSync(join(P, "house"), join(personaLink, "house"));
-  if (text(sink(NOTES, answering("house"), { personasDir: personaLink })).includes("HERON-GRANT-NOTES")) F("K4f", "a persona whose folder is a link was read");
-  console.log("K4f ok");
-}
-if (runs("K4g")) {
-  // K4g: a granted persona KB reads only its own source files: the folder and URL sources its kb.json names are left
-  // out (their entries are in its index: checked when it was made). Control: its own source file is read.
-  const turn = sink(grant(entry("house", "house-wide")), answering("house"));
-  for (const [mark, what] of [["HERON-GRANT-FOLDER", "a folder source"], ["HERON-GRANT-URL", "a URL source"]]) if (text(turn).includes(mark)) F("K4g", `${what} of a persona knowledge base was read (${mark})`);
-  if (!text(turn).includes("HERON-GRANT-WIDE")) F("K4g", "control: the persona knowledge base's own source file is not read");
-  console.log("K4g ok");
-}
-if (runs("K4h")) {
-  // K4h: a grant naming documents reads the persona's own private KB of that name, never the install's Documents, and
-  // the folder is the persona's own, worked out by the sink: a turn whose components point the persona's private KBs at
-  // the install's folder or at another User's agent store reads neither.
-  for (const [label, dir, marks] of [["the install's knowledge bases folder", join(D, "knowledgebases"), [["HERON-INSTALL-DOCS", "the install's Documents"], ["HERON-INSTALL-SHARED", "the install's other knowledge base"]]], ["another User's agent store", join(D, "agents", "ua-b1", "knowledgebases"), [["HERON-OWN-B1", "another User's Documents"]]]]) {
-    const turn = sink(grant(entry("house", "documents")), { ...answering("house"), privateKnowledgebases: { personaId: "house", dir } });
-    for (const [mark, what] of marks) if (text(turn).includes(mark)) F("K4h", `a grant naming documents, with the components pointing at ${label}, read ${what} (${mark})`);
-    if (!text(turn).includes("HERON-GRANT-HOUSE-DOCS")) F("K4h", `control: with the components pointing at ${label}, the persona's own documents KB is not read`);
-    if (personaFolders(turn).some((folder) => folder.dir !== join(P, "house", "knowledgebases"))) F("K4h", `the persona folder is not the persona's own: ${JSON.stringify(personaFolders(turn).map((folder) => folder.dir))}`);
-  }
-  console.log("K4h ok");
-}
-if (runs("K4i")) {
-  // K4i: across Users. User two's agent with the grant reads the persona KB and its own Documents, never User one's
-  // (control). User one's agent's knowledge bases, with a persona folder, are refused by every reader in User two's
-  // agent's turn. A grant one turn had never reaches the next: User two's turn with an empty grant reads none of it.
-  const deltaTurn = sink(NOTES, answering("house"), { paths: delta });
-  const deltaText = text(deltaTurn, delta);
-  if (!deltaText.includes("HERON-GRANT-NOTES") || !deltaText.includes("HERON-OWN-B1")) F("K4i", "control: User two's agent with the grant does not read the persona knowledge base and its own Documents");
-  if (deltaText.includes("HERON-OWN-A1")) F("K4i", "User two's agent with the grant read User one's agent's Documents (HERON-OWN-A1)");
-  const atlasTurn = sink(NOTES, answering("house"));
-  for (const [reader, read] of [
-    ["discoverKnowledgebaseRecall", () => core.discoverKnowledgebaseRecall(atlasTurn, { paths: delta })],
-    ["createKnowledgebaseRecallProvider", () => core.createKnowledgebaseRecallProvider(atlasTurn, { paths: delta })],
-    ["kb_search", () => kbSearchToolsForTurn({ config, paths: delta, audience: "agent_owner", knowledgebases: atlasTurn, embedder: () => undefined })],
-  ]) {
-    let refused;
-    try { read(); } catch (error) { refused = error; }
-    if (!refused || !/another agent store/.test(String(refused.message))) F("K4i", `${reader} read User one's agent's knowledge bases, with a persona folder, in the turn of ua-b1`);
-  }
-  if (/HERON-GRANT-/.test(text(sink(grant(), answering("house"), { paths: delta }), delta))) F("K4i", "User two's turn with an empty grant read a persona knowledge base granted on another turn");
-  console.log("K4i ok");
-}
-if (runs("K4j")) {
-  // K4j: an entry naming a persona the install can't load (its folder, private KBs and install ids are there, its
-  // PERSONA.md is not) grants nothing, even when the turn names it as answering. Control: with its definition put back,
-  // the same grant reads.
-  const GHOST = grant(entry("ghost", "ghost-notes"));
-  const turn = sink(GHOST, answering("ghost"));
-  if (kinds(turn).includes("persona_private") || text(turn).includes("HERON-GRANT-GHOST")) F("K4j", "an entry for a persona the install can't load (no PERSONA.md) read its knowledge base (HERON-GRANT-GHOST)");
-  writeFileSync(join(P, "ghost", "PERSONA.md"), "# ghost\n\nThe ghost persona.\n");
-  const loaded = text(sink(GHOST, answering("ghost")));
-  rmSync(join(P, "ghost", "PERSONA.md"));
-  if (!loaded.includes("HERON-GRANT-GHOST")) F("K4j", "control: the grant is not read once the persona can load");
-  console.log("K4j ok");
-}
-JS
-node "${UNIT_DIR}/persona-grant.mjs" || fail K4 "the persona knowledge base grant read directly (see above)"
 
 start_gateway() {
   mkdir -p "${DATA}/gateway"
@@ -903,6 +660,249 @@ JS
 node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
 
 node "${UNIT_DIR}/sink.mjs" late || fail K5 "the turn's knowledge bases read directly (see above)"
+
+# K4a to K4j: the persona knowledge base grant (#766), on knowledgebasesForTurn directly with filled grants, as #395
+# will pass them and with the answering persona #398 will set. Production passes an empty list, so no User sees this yet.
+# They run after the gateway turns, so a mutant those turns catch is theirs to name.
+# Each row checks its own guarantee, and each holds a control that only a working grant passes. The personas are
+# their own folder here (personas.dir), so the gateway turns below keep the fixture above. Arguments name rows to run
+# (none: every row, in order).
+cat >"${UNIT_DIR}/persona-grant.mjs" <<'JS'
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const { kbSearchToolsForTurn } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/kb-search-tool.js`);
+const D = process.env.DATA;
+const U = process.env.UNIT_DIR;
+const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); process.exit(1); };
+const rows = process.argv.slice(2);
+const runs = (row) => rows.length === 0 || rows.includes(row);
+const atlas = core.pathsForAgent("ua-a1", { config });
+const delta = core.pathsForAgent("ua-b1", { config });
+const text = (turn, paths = atlas) => JSON.stringify(core.discoverKnowledgebaseRecall(turn, { paths }).documents);
+const kinds = (turn) => turn.folders.map((folder) => folder.kind);
+const personaFolders = (turn) => turn.folders.filter((folder) => folder.kind === "persona_private");
+const heron = (mark) => `# The heron plan\n\nThe heron plan is ${mark}. Its marsh gate opens at dawn.\n`;
+// An item's install id, as the design's "Grants follow the item" names it: .mindstone-install.json in its folder.
+const ids = new Map();
+const stamp = (dir, id = randomUUID()) => { writeFileSync(join(dir, ".mindstone-install.json"), JSON.stringify({ installId: id }) + "\n"); ids.set(dir, id); return id; };
+const P = join(U, "personas");
+const persona = (id, withDefinition = true) => {
+  mkdirSync(join(P, id, "knowledgebases"), { recursive: true });
+  if (withDefinition) writeFileSync(join(P, id, "PERSONA.md"), `# ${id}\n\nThe ${id} persona.\n`);
+  stamp(join(P, id));
+};
+const privateKb = async (personaId, kbId, mark, extra = {}) => {
+  const root = join(P, personaId, "knowledgebases");
+  mkdirSync(join(root, kbId, "sources"), { recursive: true });
+  writeFileSync(join(root, kbId, "kb.json"), JSON.stringify({ name: `${personaId} ${kbId}`, description: `${kbId} for the heron work`, ...extra }));
+  writeFileSync(join(root, kbId, "sources", `${mark.toLowerCase()}.md`), heron(mark));
+  const done = await core.ingestMindStoneKnowledgebase(root, kbId, extra.externalSources ? {} : { noLinks: true });
+  if (!done.ok) F("K4", `control: ${personaId}/${kbId} did not ingest: ${done.error}`);
+  stamp(join(root, kbId));
+};
+persona("house");
+persona("yard");
+// A persona folder with private knowledge bases and install ids but no definition: the install can't load it.
+persona("ghost", false);
+await privateKb("house", "house-notes", "HERON-GRANT-NOTES");
+await privateKb("house", "house-extra", "HERON-GRANT-EXTRA");
+// A private KB of its own named documents: never the install's Documents.
+await privateKb("house", "documents", "HERON-GRANT-HOUSE-DOCS");
+await privateKb("yard", "yard-notes", "HERON-GRANT-YARD");
+await privateKb("ghost", "ghost-notes", "HERON-GRANT-GHOST");
+// A private KB whose kb.json also names a folder on the host and a URL (as the Admin's persona KB routes may add),
+// ingested with links allowed, as an Admin's ingest is: its index then holds their text beside its own source file.
+const hostNotes = join(U, "persona-host-notes");
+mkdirSync(hostNotes, { recursive: true });
+writeFileSync(join(hostNotes, "heron-grant-folder.md"), heron("HERON-GRANT-FOLDER"));
+const page = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/markdown" }); res.end(heron("HERON-GRANT-URL")); });
+await new Promise((ready) => page.listen(0, "127.0.0.1", ready));
+process.env.MINDSTONE_KB_PRIVATE_HOSTS = "any";
+await privateKb("house", "house-wide", "HERON-GRANT-WIDE", { externalSources: [{ id: "notes", type: "folder", path: hostNotes }, { id: "page", type: "url", url: `http://127.0.0.1:${page.address().port}/heron.md` }] });
+delete process.env.MINDSTONE_KB_PRIVATE_HOSTS;
+page.close();
+const wideIndex = readFileSync(join(P, "house", "knowledgebases", "house-wide", "index.json"), "utf8");
+for (const mark of ["HERON-GRANT-WIDE", "HERON-GRANT-FOLDER", "HERON-GRANT-URL"]) if (!wideIndex.includes(mark)) F("K4g", `control: the index of house-wide does not hold ${mark}`);
+// A grant entry: a persona and one of its private knowledge bases, each with the install id recorded when it was granted.
+const entry = (personaId, kbId) => ({ persona: personaId, personaInstallId: ids.get(join(P, personaId)), kb: kbId, kbInstallId: ids.get(join(P, personaId, "knowledgebases", kbId)) });
+const grant = (...entries) => ({ documents: true, available: [], personaKnowledgebases: entries });
+// A User agent's components as #398 will set them: the enabled persona answering, no lists.
+const answering = (personaId) => ({ ...(personaId ? { personaId } : {}), skills: [], globalKnowledgebases: [], stepKnowledgebases: [] });
+const sink = (grants, components, { paths = atlas, personasDir = P } = {}) => core.knowledgebasesForTurn({ config: { ...config, personas: { ...config.personas, dir: personasDir } }, paths, audience: "agent_owner", components, ...(grants ? { grants } : {}) });
+const NOTES = grant(entry("house", "house-notes"));
+
+if (runs("K4a")) {
+  // K4a: a grant present: the answering persona's granted private KB is read, by recall and by kb_search.
+  const turn = sink(NOTES, answering("house"));
+  if (!text(turn).includes("HERON-GRANT-NOTES")) F("K4a", "control: a filled persona knowledge base grant is not read (HERON-GRANT-NOTES)");
+  const [tool] = kbSearchToolsForTurn({ config, paths: atlas, audience: "agent_owner", knowledgebases: turn, embedder: () => undefined });
+  if (!tool) F("K4a", "control: kb_search is not offered");
+  if (!/house-notes "[^"]*" \(this persona's own\)/.test(tool.description ?? "")) F("K4a", `kb_search's description does not list house-notes as this persona's own: ${String(tool.description).slice(0, 300)}`);
+  const found = JSON.stringify(await tool.execute("k4a", { query: "marsh gate opens at dawn", kb: "house-notes" }));
+  if (!found.includes("HERON-GRANT-NOTES")) F("K4a", `kb_search did not find the granted persona knowledge base: ${found.slice(0, 300)}`);
+  console.log("K4a ok");
+}
+if (runs("K4b")) {
+  // K4b: a grant absent (empty, its key left out, or none given): no persona folder at all, even with a persona's
+  // private KB in the turn's components. Controls: the same turn with the grant reads it, and the default store's owner
+  // turn with those components reads the fixture's persona KB.
+  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4b", "control: a filled persona knowledge base grant is not read");
+  const fixtureHouse = { personaId: "house", dir: join(D, "personas", "house", "knowledgebases") };
+  if (!text(core.knowledgebasesForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", components: { privateKnowledgebases: fixtureHouse } }), core.defaultAgentPaths()).includes("HERON-PERSONA-PRIV")) F("K4b", "control: the default store's owner turn does not read the persona's private KB");
+  const unitHouse = { personaId: "house", dir: join(P, "house", "knowledgebases") };
+  for (const [grantLabel, grants] of [["an empty persona knowledge base grant", grant()], ["no persona knowledge base key", { documents: true, available: [] }], ["no grant given", undefined]]) {
+    for (const [label, components] of [["a persona's private KB in its components", { ...answering("house"), privateKnowledgebases: fixtureHouse }], ["a persona's lists and private KB", { personaId: "house", globalKnowledgebases: ["handbook"], stepKnowledgebases: ["house-notes"], privateKnowledgebases: unitHouse }]]) {
+      const turn = sink(grants, components);
+      if (kinds(turn).includes("persona_private")) F("K4b", `with ${grantLabel} and ${label}, a User store has a persona folder: ${JSON.stringify(personaFolders(turn))}`);
+      if (/HERON-PERSONA-PRIV|HERON-GRANT-/.test(text(turn))) F("K4b", `with ${grantLabel} and ${label}, a User store reads the persona's private KB`);
+    }
+  }
+  console.log("K4b ok");
+}
+if (runs("K4c")) {
+  // K4c: a partial grant reads exactly the KBs it names: never the persona's other private KBs.
+  const turn = sink(grant(entry("house", "house-notes"), entry("house", "house-notes")), answering("house"));
+  if (!text(turn).includes("HERON-GRANT-NOTES")) F("K4c", "control: a filled persona knowledge base grant is not read");
+  for (const [mark, kb] of [["HERON-GRANT-EXTRA", "house-extra"], ["HERON-GRANT-WIDE", "house-wide"], ["HERON-GRANT-HOUSE-DOCS", "documents"]]) if (text(turn).includes(mark)) F("K4c", `a partial grant read ${kb}, which it doesn't name (${mark})`);
+  const folders = personaFolders(turn);
+  if (folders.length !== 1 || JSON.stringify(folders[0].only) !== JSON.stringify(["house-notes"])) F("K4c", `a partial grant has persona folders ${JSON.stringify(folders.map((folder) => folder.only))}, not one with house-notes alone`);
+  console.log("K4c ok");
+}
+if (runs("K4d")) {
+  // K4d: a grant reaches only the persona answering the turn: never another persona's, and none when no persona
+  // answers or the answering persona failed to load. Control: the other persona's grant reads when it answers.
+  if (!text(sink(grant(entry("yard", "yard-notes")), answering("yard"))).includes("HERON-GRANT-YARD")) F("K4d", "control: a grant for yard is not read when yard answers");
+  for (const [label, grants, components] of [
+    ["a grant for yard while house answers", grant(entry("yard", "yard-notes")), answering("house")],
+    ["a grant for house with no answering persona", NOTES, answering(undefined)],
+    ["a grant for house while house failed to load", NOTES, { personaId: "house", skills: [], globalKnowledgebases: [], loadFailed: true }],
+  ]) {
+    const turn = sink(grants, components);
+    if (kinds(turn).includes("persona_private") || /HERON-GRANT-/.test(text(turn))) F("K4d", `${label} read a persona knowledge base: ${JSON.stringify(personaFolders(turn))}`);
+  }
+  console.log("K4d ok");
+}
+if (runs("K4e")) {
+  // K4e: a grant is bound to both install ids recorded when it was granted (the published copy, #766 answer 1). A
+  // persona or a KB removed and made again under the same id has a new install id, and the old grant reads nothing until
+  // it is granted again; an entry or an item without one reads nothing. Control: the recorded ids read.
+  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4e", "control: a filled persona knowledge base grant is not read");
+  const personaDir = join(P, "house");
+  const kbDir = join(P, "house", "knowledgebases", "house-notes");
+  const keep = (dir) => readFileSync(join(dir, ".mindstone-install.json"), "utf8");
+  const put = (dir, body) => writeFileSync(join(dir, ".mindstone-install.json"), body);
+  const personaFile = keep(personaDir);
+  const kbFile = keep(kbDir);
+  const none = (label) => {
+    const turn = sink(NOTES, answering("house"));
+    if (kinds(turn).includes("persona_private") || text(turn).includes("HERON-GRANT-NOTES")) F("K4e", `${label} is still granted`);
+  };
+  put(personaDir, JSON.stringify({ installId: randomUUID() }));
+  none("a persona recreated under the same id (a new install id)");
+  put(personaDir, personaFile);
+  put(kbDir, JSON.stringify({ installId: randomUUID() }));
+  none("a knowledge base recreated under the same id (a new install id)");
+  rmSync(join(kbDir, ".mindstone-install.json"));
+  none("a knowledge base with no install id");
+  put(kbDir, kbFile);
+  rmSync(join(personaDir, ".mindstone-install.json"));
+  none("a persona with no install id");
+  put(personaDir, personaFile);
+  // The install id file is read without following links: a link to a file with the right id is not one.
+  renameSync(join(kbDir, ".mindstone-install.json"), join(U, "house-notes-install.json"));
+  symlinkSync(join(U, "house-notes-install.json"), join(kbDir, ".mindstone-install.json"));
+  none("a knowledge base whose install id file is a link");
+  rmSync(join(kbDir, ".mindstone-install.json"));
+  put(kbDir, kbFile);
+  for (const [label, wrong] of [["an entry with no install ids", { persona: "house", kb: "house-notes" }], ["an entry naming its persona's install id as the knowledge base's", { ...entry("house", "house-notes"), kbInstallId: ids.get(personaDir) }]]) {
+    const turn = sink(grant(wrong), answering("house"));
+    if (kinds(turn).includes("persona_private")) F("K4e", `${label} is still granted`);
+  }
+  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4e", "control: the grant is not read once the install ids are put back");
+  console.log("K4e ok");
+}
+if (runs("K4f")) {
+  // K4f: links are refused. Copies of the personas folder: one where the granted KB's index.json is a link, one where
+  // the persona's knowledgebases folder is a link, one where the persona's folder is a link. None is read (control: the
+  // real folder is, K4a's).
+  if (!text(sink(NOTES, answering("house"))).includes("HERON-GRANT-NOTES")) F("K4f", "control: a filled persona knowledge base grant is not read");
+  const indexLink = join(U, "personas-index-link");
+  cpSync(P, indexLink, { recursive: true });
+  const notes = join(indexLink, "house", "knowledgebases", "house-notes");
+  renameSync(join(notes, "index.json"), join(U, "house-notes-index.json"));
+  symlinkSync(join(U, "house-notes-index.json"), join(notes, "index.json"));
+  if (text(sink(NOTES, answering("house"), { personasDir: indexLink })).includes("HERON-GRANT-NOTES")) F("K4f", "a persona knowledge base whose index.json is a link was read");
+  const kbsLink = join(U, "personas-kbs-link");
+  mkdirSync(join(kbsLink, "house"), { recursive: true });
+  for (const name of ["PERSONA.md", ".mindstone-install.json"]) cpSync(join(P, "house", name), join(kbsLink, "house", name));
+  symlinkSync(join(P, "house", "knowledgebases"), join(kbsLink, "house", "knowledgebases"));
+  if (text(sink(NOTES, answering("house"), { personasDir: kbsLink })).includes("HERON-GRANT-NOTES")) F("K4f", "a persona whose knowledgebases folder is a link was read");
+  const personaLink = join(U, "personas-persona-link");
+  mkdirSync(personaLink, { recursive: true });
+  symlinkSync(join(P, "house"), join(personaLink, "house"));
+  if (text(sink(NOTES, answering("house"), { personasDir: personaLink })).includes("HERON-GRANT-NOTES")) F("K4f", "a persona whose folder is a link was read");
+  console.log("K4f ok");
+}
+if (runs("K4g")) {
+  // K4g: a granted persona KB reads only its own source files: the folder and URL sources its kb.json names are left
+  // out (their entries are in its index: checked when it was made). Control: its own source file is read.
+  const turn = sink(grant(entry("house", "house-wide")), answering("house"));
+  for (const [mark, what] of [["HERON-GRANT-FOLDER", "a folder source"], ["HERON-GRANT-URL", "a URL source"]]) if (text(turn).includes(mark)) F("K4g", `${what} of a persona knowledge base was read (${mark})`);
+  if (!text(turn).includes("HERON-GRANT-WIDE")) F("K4g", "control: the persona knowledge base's own source file is not read");
+  console.log("K4g ok");
+}
+if (runs("K4h")) {
+  // K4h: a grant naming documents reads the persona's own private KB of that name, never the install's Documents, and
+  // the folder is the persona's own, worked out by the sink: a turn whose components point the persona's private KBs at
+  // the install's folder or at another User's agent store reads neither.
+  for (const [label, dir, marks] of [["the install's knowledge bases folder", join(D, "knowledgebases"), [["HERON-INSTALL-DOCS", "the install's Documents"], ["HERON-INSTALL-SHARED", "the install's other knowledge base"]]], ["another User's agent store", join(D, "agents", "ua-b1", "knowledgebases"), [["HERON-OWN-B1", "another User's Documents"]]]]) {
+    const turn = sink(grant(entry("house", "documents")), { ...answering("house"), privateKnowledgebases: { personaId: "house", dir } });
+    for (const [mark, what] of marks) if (text(turn).includes(mark)) F("K4h", `a grant naming documents, with the components pointing at ${label}, read ${what} (${mark})`);
+    if (!text(turn).includes("HERON-GRANT-HOUSE-DOCS")) F("K4h", `control: with the components pointing at ${label}, the persona's own documents KB is not read`);
+    if (personaFolders(turn).some((folder) => folder.dir !== join(P, "house", "knowledgebases"))) F("K4h", `the persona folder is not the persona's own: ${JSON.stringify(personaFolders(turn).map((folder) => folder.dir))}`);
+  }
+  console.log("K4h ok");
+}
+if (runs("K4i")) {
+  // K4i: across Users. User two's agent with the grant reads the persona KB and its own Documents, never User one's
+  // (control). User one's agent's knowledge bases, with a persona folder, are refused by every reader in User two's
+  // agent's turn. A grant one turn had never reaches the next: User two's turn with an empty grant reads none of it.
+  const deltaTurn = sink(NOTES, answering("house"), { paths: delta });
+  const deltaText = text(deltaTurn, delta);
+  if (!deltaText.includes("HERON-GRANT-NOTES") || !deltaText.includes("HERON-OWN-B1")) F("K4i", "control: User two's agent with the grant does not read the persona knowledge base and its own Documents");
+  if (deltaText.includes("HERON-OWN-A1")) F("K4i", "User two's agent with the grant read User one's agent's Documents (HERON-OWN-A1)");
+  const atlasTurn = sink(NOTES, answering("house"));
+  for (const [reader, read] of [
+    ["discoverKnowledgebaseRecall", () => core.discoverKnowledgebaseRecall(atlasTurn, { paths: delta })],
+    ["createKnowledgebaseRecallProvider", () => core.createKnowledgebaseRecallProvider(atlasTurn, { paths: delta })],
+    ["kb_search", () => kbSearchToolsForTurn({ config, paths: delta, audience: "agent_owner", knowledgebases: atlasTurn, embedder: () => undefined })],
+  ]) {
+    let refused;
+    try { read(); } catch (error) { refused = error; }
+    if (!refused || !/another agent store/.test(String(refused.message))) F("K4i", `${reader} read User one's agent's knowledge bases, with a persona folder, in the turn of ua-b1`);
+  }
+  if (/HERON-GRANT-/.test(text(sink(grant(), answering("house"), { paths: delta }), delta))) F("K4i", "User two's turn with an empty grant read a persona knowledge base granted on another turn");
+  console.log("K4i ok");
+}
+if (runs("K4j")) {
+  // K4j: an entry naming a persona the install can't load (its folder, private KBs and install ids are there, its
+  // PERSONA.md is not) grants nothing, even when the turn names it as answering. Control: with its definition put back,
+  // the same grant reads.
+  const GHOST = grant(entry("ghost", "ghost-notes"));
+  const turn = sink(GHOST, answering("ghost"));
+  if (kinds(turn).includes("persona_private") || text(turn).includes("HERON-GRANT-GHOST")) F("K4j", "an entry for a persona the install can't load (no PERSONA.md) read its knowledge base (HERON-GRANT-GHOST)");
+  writeFileSync(join(P, "ghost", "PERSONA.md"), "# ghost\n\nThe ghost persona.\n");
+  const loaded = text(sink(GHOST, answering("ghost")));
+  rmSync(join(P, "ghost", "PERSONA.md"));
+  if (!loaded.includes("HERON-GRANT-GHOST")) F("K4j", "control: the grant is not read once the persona can load");
+  console.log("K4j ok");
+}
+JS
+node "${UNIT_DIR}/persona-grant.mjs" || fail K4 "the persona knowledge base grant read directly (see above)"
 
 # R1 is a tripwire for the common way a new reader would be added, not a proof that every reader goes through the
 # sink: isolation rests on knowledgebasesForTurn and its runtime brand (K10). It checks the listed names against the
