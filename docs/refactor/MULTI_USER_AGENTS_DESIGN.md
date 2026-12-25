@@ -377,13 +377,12 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
     model not on the allowlist at creation, is refused with a human-readable message in the reply
     ("This agent uses <model>, chosen when it was created. To use a different model, create a new
     agent."), never a bare 403.
-  - **Data classification still decides** (#324): with the routing switch off (the default), every
-    turn runs on the agent's default model, and data classification follows that model, as it does today:
-    restricted content goes to its configured model where a level's outcome is `route` and the content is
-    above the agent's model's clearance. Routing a User agent's own turns isn't on yet; #477's build must
-    route classification by the model actually picked. That
-    turn runs on the route's model, as any other turn would, and the agent's record keeps its model.
-    The data-protection rule wins over the lock.
+  - **Data classification still decides** (#324): with the routing switch off (the default), the
+    agent's default model is the one picked for every turn, and data classification follows that model,
+    as it does today: where a level's outcome is `route` and the content is above that model's clearance,
+    the turn runs on the route's model instead, as any other turn would, and the agent's record keeps its
+    model. The data-protection rule wins over the lock. Routing a User agent's own turns isn't on yet;
+    #477's build must route classification by the model actually picked.
   - **The Admin's model change** (Q21, decided): if the Admin changes a locked agent's model, for example when a
     model is retired, the Console shows the new model's context size, warns if the conversation is
     longer than the new window, applies the change from the next message, and audits it. This is
@@ -562,7 +561,7 @@ permission (`admin/permissions.json`).
   `users.agents.max` and `admins.agents.max` while the policy doesn't set them. The first write puts both
   caps into the file (the seeded values, unless that write sets them). Design decision: the cap's
   range is inherited from `multiUser.maxAgentsPerUser`, which accepts 1 to 1000
-  (`MAX_AGENTS_PER_USER_LIMIT`, checked at `packages/mindstone-core/src/wizard/config.ts:310`), so any value that key holds seeds the file as it is and none is clamped. `mindstone doctor` then says the config key is
+  (`MAX_AGENTS_PER_USER_LIMIT`, checked at `packages/mindstone-core/src/wizard/config.ts:310`), so a value that check accepted seeds the file as it is, and none is clamped. The check runs on config writes only; a value a hand edit stored outside the range seeds what main reads from the key (5, `packages/mindstone-core/src/paths/user-agent-index.ts:407-410`). `mindstone doctor` then says the config key is
   ignored and can be removed, and config validation keeps accepting it, so an install mid-upgrade
   doesn't fail. Nothing else #395 adds lives in config.
 
@@ -758,9 +757,12 @@ carries (skills and KBs) is intersected with the User's grants.
 
 **Skills on a User's agent.** Decided: the built-in `qa` skill is on for `ua-` agents by default, and the
 Admin can remove it (matching #462). It isn't on yet. Until the build that turns it on lands, a User
-agent's turn keeps main's empty skill list. That build must specify, and test with named mutation rows:
-(a) how the grant binds to the `qa` folder that default seeding installed, never to an Admin skill with
-the same id; (b) the grant filter on every skill surface; (c) whether Reset then needs the permission.
+agent's turn has only the Admin skills the policy grants (none by default), and with none granted it
+keeps main's empty skill list. The grant filter on every skill surface (the design rule below) ships,
+with its own named mutation row, in the first change that can make a User agent's list non-empty:
+#395's `skills.available`, or the `qa` build if that lands first. The `qa` build must also specify, and
+test with named mutation rows: (a) how the grant binds to the `qa` folder that default seeding
+installed, never to an Admin skill with the same id; (b) whether Reset then needs the permission.
 Every other Admin skill is on only when granted.
 
 Design rule: for a `ua-` agent's turn, each skill surface answers an id outside the User's grants exactly
@@ -881,7 +883,9 @@ names; read them through this table.
 - **An unsigned caller.** #394 has shipped. With `multiUser.enabled` on, a request that sends
   identity headers with no signature gets `401 identity_signature_required`, and one whose signature
   doesn't verify is refused with the other `identity_signature_*` codes (`401`, `403` for
-  `identity_signature_scope`) `503 identity_replay_cache_full`, or `413 request_too_large` for a signed body over the limit, all before any route runs
+  `identity_signature_scope`) or `503 identity_replay_cache_full`; a request carrying a `request`
+  signature whose body is over the limit gets `413 request_too_large` before its signature is checked.
+  All of this happens before any route runs
   (`user-api.ts:10-13`, `identity-signature.ts:461-482`), so the policy only ever sees a
   signed owner. There is no second guard for an unsigned caller.
 - **Every user route.** `/user/*` routes check ownership and the policy (for example
@@ -895,7 +899,7 @@ names; read them through this table.
   on or off, and a default model: the one the User picked at creation, which stays locked. With the
   switch off, every turn uses the default model. With it on, the router picks per request from the
   allowed set and falls back to the default model. The allowed set is the install's offered models,
-  narrowed by the User's narrowing of `models.from` (the models the User kept from the allowed list): the router picks only from models that are in
+  narrowed to the models the User kept from `models.from`: the router picks only from models that are in
   `models.from` after the User's narrowing and that the install still offers, never from the install's
   wider list. Helpers are routed first; Auto for the agent's own turns comes later, once routing
   quality is measured. So "locked at creation" (4.2) means the default model, not every request. The
