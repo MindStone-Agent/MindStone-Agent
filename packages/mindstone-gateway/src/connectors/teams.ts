@@ -9,6 +9,7 @@ import {
   type ConnectorContext,
   type ConnectorHttpRequest,
   type ConnectorHttpResponse,
+  type ConnectorInboundFile,
   type ConnectorInboundHandle,
   type ConnectorInboundMessage,
   type ConnectorOutboundMessage,
@@ -17,6 +18,7 @@ import {
   type MindStoneConnector,
 } from "@mindstone-agent/core";
 import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
+import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE } from "./teams-files.js";
 
 /**
  * Microsoft Teams connector (issue #32, design #20: docs/operations/TEAMS_CONNECTOR_DESIGN.md).
@@ -84,7 +86,33 @@ export type TeamsActivity = {
   channelData?: { tenant?: { id?: string } };
   text?: string;
   entities?: Array<{ type?: string; text?: string; mentioned?: { id?: string; name?: string } }>;
+  attachments?: Array<{ contentType?: unknown; name?: unknown; content?: unknown }>;
 };
+
+/**
+ * The files of a personal (1:1) message (#785), as Microsoft's Teams SDK reads them (files-accessor.ts at
+ * microsoft/teams.ts df4d0e0c): `file.download.info` attachments with a name and a `content.downloadUrl`, each field
+ * narrowed to a string or dropped; anything else (the text/html copy of the message body, cards) is skipped. Group
+ * chats and channels never carry one to a bot (Microsoft's "Send and receive files"), so none is read there.
+ */
+export function teamsActivityFiles(activity: TeamsActivity): ConnectorInboundFile[] {
+  if (activity.conversation?.conversationType !== "personal") return [];
+  const files: ConnectorInboundFile[] = [];
+  for (const attachment of Array.isArray(activity.attachments) ? activity.attachments : []) {
+    if (attachment?.contentType !== TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE) continue;
+    const name = typeof attachment.name === "string" ? attachment.name : "";
+    const content = typeof attachment.content === "object" && attachment.content !== null ? (attachment.content as Record<string, unknown>) : {};
+    const downloadUrl = typeof content.downloadUrl === "string" ? content.downloadUrl : "";
+    if (!name || !downloadUrl) continue;
+    files.push({
+      name,
+      downloadUrl,
+      ...(typeof content.tenantId === "string" && content.tenantId ? { tenantId: content.tenantId } : {}),
+      ...(typeof content.fileType === "string" && content.fileType ? { fileType: content.fileType } : {}),
+    });
+  }
+  return files;
+}
 
 // ---------------------------------------------------------------------------
 // Activity -> inbound mapping (pure, exported for the smoke)
@@ -118,9 +146,11 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
   if (typeof conversationId !== "string" || !conversationId) return undefined;
   const botId = activity.recipient?.id;
   if (botId && activity.from?.id === botId) return undefined; // never react to ourselves
-  if (typeof activity.text !== "string") return undefined;
+  // A 1:1 message may carry only files (#785): its text is then empty.
+  const files = teamsActivityFiles(activity);
+  if (typeof activity.text !== "string" && files.length === 0) return undefined;
 
-  let text = activity.text;
+  let text = typeof activity.text === "string" ? activity.text : "";
   let mentioned = false;
   for (const entity of Array.isArray(activity.entities) ? activity.entities : []) {
     if (entity?.type !== "mention" || !botId || entity.mentioned?.id !== botId) continue;
@@ -128,7 +158,7 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
     if (typeof entity.text === "string" && entity.text) text = text.split(entity.text).join("");
   }
   text = text.replace(/&nbsp;/g, " ").trim();
-  if (!text) return undefined;
+  if (!text && files.length === 0) return undefined;
 
   // Object ids are GUIDs; lower-cased so they match an allowlist entry pasted in either case (setup lower-cases too).
   const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;
@@ -136,6 +166,7 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
   return {
     messageId: typeof activity.id === "string" ? activity.id : undefined,
     text,
+    ...(files.length > 0 ? { files } : {}),
     senderId: aad,
     senderLabel: typeof activity.from?.name === "string" ? activity.from.name : undefined,
     chatId: conversationId,

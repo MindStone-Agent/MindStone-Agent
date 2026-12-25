@@ -280,6 +280,7 @@ export {
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
+import { fetchTeamsAttachment, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
 import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
@@ -12629,6 +12630,11 @@ export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
 /** #784: the one line a Teams turn still running past its threshold posts. Says nothing about when, or who replies. */
 export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
+/** #785: a file sent with a Teams message that can't be read for what it is (its type, its size, too many): change it. */
+export const TEAMS_FILE_UNSUPPORTED_TEXT =
+  "I can't read that file, so I didn't send your message to the agent. I can read text files (.txt, .md, .csv, .json) up to 1 MB, up to 5 at a time.";
+/** #785: a file sent with a Teams message that couldn't be downloaded: try again. */
+export const TEAMS_FILE_UNAVAILABLE_TEXT = "I couldn't download that file, so I didn't send your message to the agent. Try sending it again.";
 /** #784: a running Teams turn's typing indicator: the first after this long (a reply that fast needs none), then again. */
 const TEAMS_TYPING_FIRST_MS = 1_000;
 /** Teams drops a typing indicator after a few seconds, so it is sent again this often while the turn runs. */
@@ -12654,19 +12660,55 @@ export const TEAMS_AGENT_UNAVAILABLE_TEXT =
 /**
  * The only lines sent without review while a connector's replies wait for approval (#491): the gateway's own fixed
  * constants, by id. Never a model's words, never user data, nothing put into them. Each send is audited by id and
- * conversation, never by text. Today there are two: the link confirmation that tells a person their Teams messages
- * go to the shared agent while replies are reviewed, and #784's "still working" line.
+ * conversation, never by text. Today there are four: the link confirmation that tells a person their Teams messages
+ * go to the shared agent while replies are reviewed, #784's "still working" line, and #785's two file refusals.
  */
 const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
   teams_linked_reviewed: TEAMS_LINKED_REVIEWED_TEXT,
   // #784: a turn that runs long says so once. No names, nothing from the turn.
   teams_still_working: TEAMS_STILL_WORKING_TEXT,
+  // #785: a file that can't be read refuses the turn. The constant alone here: the file's name is added only when
+  // replies aren't reviewed.
+  teams_file_unsupported: TEAMS_FILE_UNSUPPORTED_TEXT,
+  teams_file_unavailable: TEAMS_FILE_UNAVAILABLE_TEXT,
 });
-export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_still_working";
+export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_still_working" | "teams_file_unsupported" | "teams_file_unavailable";
 
 /** Whether a line may go out without review: it is exactly the allowlisted constant with that id. */
 export function unreviewedNoticeAllowed(id: string | undefined, text: string): boolean {
   return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;
+}
+
+/**
+ * The files of a Teams 1:1 message, read for the turn (#785), in the Console's shape. One file that can't be read
+ * refuses the turn: the sender gets the matching fixed line (naming the file, unless replies wait for approval, when
+ * only the exact constant may go out) and nothing is stored or sent to a model. A log line says what kind of failure
+ * it was, never a name or an address.
+ */
+async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block: string } | { ok: false }> {
+  const { connectorId, message, channelConfig } = params;
+  const files = message.files ?? [];
+  const refuse = async (constant: string, id: UnreviewedNoticeId, name: string | undefined, why: string): Promise<{ ok: false }> => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file sent with a message wasn't read (${why}), so the message wasn't sent to the agent\n`);
+    const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    const replyText = reviewed || name === undefined ? constant : `${constant} ("${teamsQuotedFileName(name)}")`;
+    await sendConnectorNotice({ ...params, replyText, unreviewed: id });
+    return { ok: false };
+  };
+  if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `more than ${TEAMS_FILE_MAX_COUNT} files`);
+  const tenant = message.metadata?.teamsTenantId;
+  const read: Array<{ name: string; text: string }> = [];
+  for (const file of files) {
+    const result = await fetchTeamsAttachment(file, { ...(typeof tenant === "string" ? { conversationTenantId: tenant } : {}) });
+    if (!result.ok) {
+      return result.reason === "unsupported"
+        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", result.name, result.why)
+        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", result.name, result.why);
+    }
+    read.push({ name: result.name, text: result.text });
+  }
+  const block = teamsAttachedDocumentsBlock(read);
+  return block === undefined ? { ok: false } : { ok: true, block };
 }
 
 /**
@@ -13027,12 +13069,20 @@ async function handleConnectorInboundTurn(params: {
     }, { paths: store.paths });
   }
 
-  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: trigger.text || message.text });
+  // #785: files sent with a Teams 1:1 message are read before the message is stored, and go in front of it as the
+  // Console puts a chat attachment's text (`${block}\n${message}`): classified, stored and sent as the message is.
+  let userText = trigger.text || message.text;
+  if (connectorId === "teams" && message.chatType === "direct" && message.files && message.files.length > 0) {
+    const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
+    if (!files.ok) return;
+    userText = `${files.block}\n${userText}`;
+  }
+  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: userText });
   appendTranscriptEntry({
     sessionKey,
     agentId,
     role: "user",
-    text: trigger.text || message.text,
+    text: userText,
     source,
     ...(connectorUserLabel ? { classification: connectorUserLabel } : {}),
     metadata: {

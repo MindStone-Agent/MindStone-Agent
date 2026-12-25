@@ -20,10 +20,26 @@ import type { ChannelCapabilities, ChannelId, ChannelMeta } from "./types.js";
  *   Gateway (runtime-status.ts + the Gateway connector runtime).
  */
 
+/**
+ * A file sent with an inbound message (#785: a Teams `file.download.info` attachment in a 1:1 chat). `downloadUrl` is
+ * a credential (a pre-authorized address carries its grant in the URL): it is never written to a log, an audit line,
+ * an error, the transcript or the message's `metadata`, and is read only by the connector's fetch.
+ */
+export type ConnectorInboundFile = {
+  name: string;
+  downloadUrl: string;
+  /** The tenant a file token is asked for in; the conversation's when absent. */
+  tenantId?: string;
+  /** The file's extension, as the platform reports it (`txt`, `pdf`). */
+  fileType?: string;
+};
+
 export type ConnectorInboundMessage = {
   /** Connector-native message id (for dedup/acks). */
   messageId?: string;
   text: string;
+  /** Files sent with the message (#785). Never stored or logged; see ConnectorInboundFile. */
+  files?: ConnectorInboundFile[];
   senderId?: string;
   senderLabel?: string;
   chatId?: string;

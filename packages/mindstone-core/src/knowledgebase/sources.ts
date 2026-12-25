@@ -332,7 +332,18 @@ function isLinkLocalOrMetadata(host: string): boolean {
  *   for a test stub, still never link-local or metadata addresses.
  */
 export function kbUrlHostRefused(hostname: string): boolean {
-  const mode = process.env.MINDSTONE_KB_PRIVATE_HOSTS;
+  return hostRefusedInMode(hostname, process.env.MINDSTONE_KB_PRIVATE_HOSTS);
+}
+
+/**
+ * The default rule alone, public hosts only, whatever the host's environment says: for addresses that are never on
+ * an intranet (a Teams file's download and its redirects, #785).
+ */
+export function publicHostRefused(hostname: string): boolean {
+  return hostRefusedInMode(hostname, undefined);
+}
+
+function hostRefusedInMode(hostname: string, mode: string | undefined): boolean {
   const host = bareHost(hostname);
   if (isLinkLocalOrMetadata(host)) return true;
   if (mode === "any") return false;
@@ -346,8 +357,10 @@ export const KB_URL_FETCH_LIMITS = { timeoutMs: 20_000, maxBytes: 5 * 1024 * 102
 /** What a KB page may be: the extractor reads HTML, and markdown and plain text as they are. */
 const KB_TEXT_TYPES = new Set(["text/html", "application/xhtml+xml", "text/markdown", "text/x-markdown", "text/plain"]);
 
-class UrlHostRefused extends Error {}
-class UrlBodyTooLarge extends Error {}
+/** Thrown by `checkedAddresses` for a host refused by name (#785 uses it to say why a redirect wasn't followed). */
+export class UrlHostRefused extends Error {}
+/** Thrown by `readCappedBody` past its limit. */
+export class UrlBodyTooLarge extends Error {}
 
 /**
  * The addresses to connect to: the host must not be refused by name, nor by
@@ -355,7 +368,7 @@ class UrlBodyTooLarge extends Error {}
  * resolves to fails like one that can't be fetched, so the errors don't say
  * which internal names exist. The lookup counts toward the time limit.
  */
-async function checkedAddresses(hostname: string, refused: (host: string) => boolean, signal: AbortSignal): Promise<Array<{ address: string; family: number }>> {
+export async function checkedAddresses(hostname: string, refused: (host: string) => boolean, signal: AbortSignal): Promise<Array<{ address: string; family: number }>> {
   const host = hostname.replace(/^\[|\]$/g, "");
   if (refused(host)) throw new UrlHostRefused();
   const literal = isIP(host);
@@ -373,10 +386,10 @@ async function checkedAddresses(hostname: string, refused: (host: string) => boo
 /**
  * One GET to the addresses that were checked, never a second lookup, so DNS
  * can't change them in between. All of them, so a host whose first address
- * doesn't answer (IPv6 before IPv4) is still reached on the next.
- * Exported for the URL guard smoke only.
+ * doesn't answer (IPv6 before IPv4) is still reached on the next. `headers` replaces the KB's own (a Teams file's
+ * download, #785, sends its own Accept and, with a file token, Authorization).
  */
-export function requestPinned(url: URL, pinned: Array<{ address: string; family: number }>, signal: AbortSignal): Promise<IncomingMessage> {
+export function requestPinned(url: URL, pinned: Array<{ address: string; family: number }>, signal: AbortSignal, headers?: Record<string, string>): Promise<IncomingMessage> {
   const pinnedLookup = ((_hostname: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) => {
     if (options?.all) callback(null, pinned);
     else callback(null, pinned[0]!.address, pinned[0]!.family);
@@ -385,7 +398,7 @@ export function requestPinned(url: URL, pinned: Array<{ address: string; family:
     const send = url.protocol === "https:" ? httpsRequest : httpRequest;
     const options: RequestOptions & { autoSelectFamily: boolean } = {
       method: "GET",
-      headers: { Accept: "text/html, text/markdown, text/plain", "Accept-Encoding": "gzip, br" },
+      headers: headers ?? { Accept: "text/html, text/markdown, text/plain", "Accept-Encoding": "gzip, br" },
       signal,
       lookup: pinnedLookup,
       // Try each checked address in turn (the lookup is asked for all of them).
@@ -400,7 +413,7 @@ export function requestPinned(url: URL, pinned: Array<{ address: string; family:
 }
 
 /** The body, decompressed, and refused past `maxBytes` of text. */
-async function readCappedBody(response: IncomingMessage, maxBytes: number): Promise<Buffer> {
+export async function readCappedBody(response: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const encoding = String(response.headers["content-encoding"] ?? "identity").trim().toLowerCase();
   const decoder = encoding === "gzip" || encoding === "x-gzip" ? createGunzip()
     : encoding === "deflate" ? createInflate()
