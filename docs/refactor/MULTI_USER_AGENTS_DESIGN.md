@@ -488,8 +488,9 @@ the folder its documents were read from. The rules:
   links refused; then the install knowledge bases its `knowledgebases.available` grant names, never the
   install's `documents`. Production grants name none until #395. The persona knowledge base grant is
   empty until #766 defines it, and the turn's persona lists are not read for this store.
-- A `ua-` agent's Documents reads its own files only: the documents in its own `sources` folder. Folder
-  and URL sources its `kb.json` names are left out of recall and `kb_search`.
+- The rule for its own files: "a User agent's knowledge base reads only files in its own sources/
+  (written by the upload route or by the host), never folder or URL sources." Links stay refused. This
+  holds for recall and `kb_search`.
 
 A source check in `npm run smoke:user-agent-kb` (R1) counts every call of a knowledge base reading
 function in `packages/*/src` against an exact list, so a new reader is a deliberate change to that list.
