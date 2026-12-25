@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **A User agent's knowledge bases are covered by a smoke of real turns (#530).** It doesn't change the product. `npm run smoke:user-agent-kb` runs turns through the gateway on the scripted tool-call stub, with Users' agents on. Each Documents knowledge base in it is made as the upload route makes it.
+  - A User agent's recall and `kb_search` find a document in its own Documents knowledge base, and never one in the install's Documents knowledge base, another User's Documents, its owner's other agent's Documents, the install's other knowledge bases or another knowledge base in the agent's own folder. `kb_search` is checked on words in a document's text, not its title, with no `kb` and with `kb: "documents"`; naming one of the install's other knowledge bases is refused, and the knowledge bases it lists name neither it nor another knowledge base in an agent's folder. An agent with no Documents knowledge base of its own gets none from recall or `kb_search`, never the install's, and an agent whose Documents `kb.json` is as the upload route writes it finds its own document with `kb_search`. Recall doesn't follow a link in the agent's own Documents knowledge base, and `kb_search` reads nothing of the install's in its place.
+  - The Admin's turns still recall and search the install's knowledge bases and the active persona's private one. The default store's recall documents are byte-equal to ones built from the folders read directly, with `knowledgebases.dir` set and without it, with a persona's knowledge base list and its private knowledge bases, and a workflow step's list still narrows them.
+  - `npm run smoke:user-agent-kb-mutation` has 20 mutants on the current recall and `kb_search` code, each killed by its own check, among them one that reads the install's folder for a User agent, three that add another User's, the install's or the owner's other agent's Documents beside the agent's own, one where `kb_search` alone adds another User's, and two that fall back to the install's Documents for an agent with none, in recall and in `kb_search`.
+
 ## [0.3.19-beta] - 2026-12-25
 
 Tested with **MindStone Console 0.2.14-beta**.
