@@ -280,15 +280,15 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
   const route = url.pathname;
   const dataRoute = agentDataRouteOf(route);
-  // An agent's data (#531) is for a signed User identity only (#394): the service token with no signature (the install
-  // caller) gets the identity refusal before any agent is looked up. Headers sent unsigned, or a signature that doesn't
-  // verify, were already refused by the identity check before this route ran.
+  const caller = deps.callerOf(req);
+  if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });
+  // An agent's data (#531) is for a signed User identity only (#394). The identity check before this route already
+  // refuses a user named without a valid signature (401); this is the same refusal again, before any agent is looked
+  // up, should that check ever let an unsigned identity through. A request with no identity is refused just above.
   if (dataRoute && !deps.signedRequest(req)) {
     const refusal = identityRefusal("identity_signature_required");
     return deps.sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code });
   }
-  const caller = deps.callerOf(req);
-  if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });
   const ownerKey = caller.ownerKey;
   // Ids and the owner key only, never a name, a purpose or a memory (design §4.4).
   const audit = (event: Record<string, unknown>) => deps.audit(paths.dataDir, { userId: caller.userId, ownerKey, ...event });

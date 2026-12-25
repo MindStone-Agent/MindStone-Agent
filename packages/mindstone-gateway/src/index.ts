@@ -3688,6 +3688,9 @@ const AGENT_UNAVAILABLE_BODY = { ok: false, error: AGENT_UNAVAILABLE_TEXT, code:
 
 /** A User agent id as a route takes it from a path: the id's own pattern, at most 64 characters. Checked before any lookup. */
 const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]{1,61}$/;
+export function routeUserAgentIdOk(agentId: string): boolean {
+  return ROUTE_USER_AGENT_ID.test(agentId);
+}
 
 /**
  * The store a route outside the turn acts on (#531): the one sink every per-agent data route resolves its store
@@ -3706,7 +3709,7 @@ export function agentDataStore(input:
   | { surface: "admin"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller; consoleUser: { userId: string | undefined; owner: boolean } }
   | { surface: "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }): { ok: true; store: AgentDataStore } | { ok: false } {
   const { caller } = input;
-  if (input.surface === "owner" && !ROUTE_USER_AGENT_ID.test(input.agentId)) return { ok: false };
+  if (input.surface === "owner" && !routeUserAgentIdOk(input.agentId)) return { ok: false };
   const agentId = input.surface === "admin" ? DEFAULT_AGENT_ID : input.agentId;
   const resolved = turnAgentStore(agentId, input.config, caller);
   if (!resolved.ok) return { ok: false };

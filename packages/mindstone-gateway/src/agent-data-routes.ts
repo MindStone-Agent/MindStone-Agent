@@ -5,10 +5,16 @@
  *
  * - Every body here takes an AgentDataStore: the store the gateway's one sink (agentDataStore, in index.ts) resolved
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on
- *   the owner mount, or reads any path but the store's (`store.paths`). The guard in scripts/smoke-agent-data-routes.sh
- *   (check S) fails CI when a route reads per-agent data any other way.
- * - Only the gateway can build an AgentDataStore: its brand is a symbol this module declares and never exports, so a
- *   module that wants one has to get it from the sink (the guard also counts the casts to it: one, in the sink).
+ *   the owner mount, or reads any path but the store's (`store.paths`).
+ * - The guard in scripts/smoke-agent-data-routes.sh (check S) is a source scan of packages/mindstone-gateway/src and
+ *   its subfolders. It fails when a listed per-agent reader is called, by name, through `.call` or `.apply`, through
+ *   `x["name"]` or under an import alias, anywhere not on its allowlist, and when a body here calls one without
+ *   `store.paths`. A reference it can't see as text (a function held in another variable, a name built at run time) is
+ *   a residual it doesn't catch.
+ * - An AgentDataStore is built only by the sink: its brand is a symbol this module declares and never exports. The
+ *   guard counts the casts that could forge one (`as AgentDataStore`, `as unknown as AgentDataStore`, and `as any` in a
+ *   file that names the type): one, in the sink. Other forgeries (a type alias, an angle-bracket cast, an `any` value)
+ *   are the same residual.
  * - Each body answers with a status and a body; the mount sends it.
  */
 import { clearTodo, peekWorkingNote, todoSettings, type AgentPaths, type MindStoneConfig, type UserAgentRecord } from "@mindstone-agent/core";
