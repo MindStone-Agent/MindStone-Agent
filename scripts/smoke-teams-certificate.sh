@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Microsoft Teams certificate credential smoke (#480). Non-live; nothing here is a real credential (each run makes its
+# own self-signed certificates with openssl and throws them away).
+#   C1 units: the certificate loader's rules (RSA 2048 and up, unencrypted PEM, the certificate and key match, dates,
+#      the key file's mode), each a refusal or warning naming the setting and never the key; one file holding both
+#   C2 units: the client assertion: alg PS256, typ JWT, x5t#S256 the certificate's SHA-256 thumbprint (computed here
+#      with openssl, not by the code under test), aud the token endpoint, iss and sub the app id, a fresh jti, a 5
+#      minute lifetime, a PS256 signature the certificate's public key verifies
+#   C3 units: the admin write check: a certificate stands in for the secret, never both and never half, and both
+#      certificate settings are host-only
+#   C4 the stub plays Entra for a certificate app and refuses what Entra refuses: a tampered payload, another key,
+#      another thumbprint, alg RS256, an expired or over-long assertion, another aud, iss or sub, a replayed jti, and a
+#      client_secret beside the assertion (so a pass below means the gateway's assertion is good, not that the stub
+#      takes anything)
+#   C5 end to end, gateway token auth on: with only a certificate (no client secret anywhere), the connector starts
+#      (its startup token), answers a message through the Bot Connector, and the Test route passes; the token requests
+#      carried assertions the stub accepted and no client_secret
+#   C6 Test after the app registration's certificate changed: fails in the connector's fixed wording (HTTP 401,
+#      invalid_client), with no key and no assertion in it
+#   C7 a secret and a certificate together, and a certificate whose key is another's, fail VISIBLY at startup
+#   C8 the doctor: ready, a key file others can read, a key not the gateway user's, an expired certificate
+#   C9 no key text and no assertion in logs, status, audit, Test answers or doctor output
+# Binds gateway port base+152 and stub port base+153.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-cert-smoke.XXXXXX")"
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-cert-logs.XXXXXX")"
+CERTS="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-certs.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 152))"
+STUB_PORT="$((SMOKE_PORT_BASE + 153))"
+STUB_URL="http://127.0.0.1:${STUB_PORT}"
+GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT}"
+
+cleanup() {
+  if [[ -n "${gateway_pid:-}" ]]; then
+    kill "${gateway_pid}" >/dev/null 2>&1 || true
+    wait "${gateway_pid}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${stub_pid:-}" ]]; then
+    kill "${stub_pid}" >/dev/null 2>&1 || true
+    wait "${stub_pid}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${TEMP_RUNTIME}" "${LOG_DIR}" "${CERTS}"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL ($1): $2" >&2; exit 1; }
+command -v openssl >/dev/null || fail C0 "openssl is needed to make the test certificates"
+for port in "${GATEWAY_PORT}" "${STUB_PORT}"; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then fail C0 "port ${port} is already in use"; fi
+done
+
+RAND="$(node -e 'console.log(require("node:crypto").randomBytes(12).toString("hex"))')"
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export TEAMS_CERT_GATEWAY_TOKEN="teams-cert-gateway-${RAND}"
+export TEAMS_CERT_ADMIN_TOKEN="teams-cert-admin-${RAND}"
+export STUB_TEAMS_PORT="${STUB_PORT}"
+export MINDSTONE_TEAMS_ALLOW_STUB=1
+export TEAMS_CERT_APP_ID="11111111-2222-3333-4444-555555555555"
+export TEAMS_CERT_TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+export STUB_TEAMS_APP_ID="${TEAMS_CERT_APP_ID}"
+export STUB_TEAMS_APP_PASSWORD="no-secret-in-this-smoke-${RAND}"
+export TEAMS_STUB_URL="${STUB_URL}"
+export TEAMS_CERT_DIR="${CERTS}"
+ALLOWED_AAD="0f0f0f0f-1111-2222-3333-444444444444"
+SERVICE_URL="${STUB_URL}/teams/"
+
+cd "${PROJECT_ROOT}"
+echo "== Teams certificate credential smoke test =="
+if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >"${LOG_DIR}/build.log" 2>&1 || { tail -20 "${LOG_DIR}/build.log"; fail C0 "the build failed"; }; fi
+./scripts/init-runtime.sh >"${LOG_DIR}/init.log"
+RUNTIME_DATA="${TEMP_RUNTIME}/mindstone"
+STATUS_FILE="${RUNTIME_DATA}/connectors/teams/status.json"
+
+# --- Test certificates (made here, never real) ---
+mkcert() { # name bits days [key to reuse]
+  if [[ -n "${4:-}" ]]; then
+    openssl req -x509 -new -key "${CERTS}/$4.key" -out "${CERTS}/$1.crt" -days "$3" -subj "/CN=mindstone-smoke-$1" >/dev/null 2>&1
+  else
+    openssl req -x509 -newkey "rsa:$2" -nodes -keyout "${CERTS}/$1.key" -out "${CERTS}/$1.crt" -days "$3" -subj "/CN=mindstone-smoke-$1" >/dev/null 2>&1
+  fi
+  chmod 600 "${CERTS}/$1.key" 2>/dev/null || true
+}
+mkcert good 2048 90
+mkcert other 2048 90
+mkcert short 1024 90
+mkcert soon 2048 5
+mkcert reuse 2048 90 good   # another certificate for the same key: a different thumbprint
+openssl ecparam -name prime256v1 -genkey -noout -out "${CERTS}/ec.key" >/dev/null 2>&1
+openssl pkcs8 -topk8 -in "${CERTS}/good.key" -out "${CERTS}/encrypted.key" -passout pass:smoke-only -v2 aes-256-cbc >/dev/null 2>&1
+cat "${CERTS}/good.crt" "${CERTS}/good.key" >"${CERTS}/both.pem"; chmod 600 "${CERTS}/both.pem"
+cp "${CERTS}/good.key" "${CERTS}/open.key"; chmod 644 "${CERTS}/open.key"
+# The thumbprint, computed by openssl: the code under test must arrive at the same value.
+GOOD_X5T="$(openssl x509 -in "${CERTS}/good.crt" -outform der | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+export GOOD_X5T
+[[ -n "${GOOD_X5T}" ]] || fail C0 "openssl computed no thumbprint"
+# The key's base64 lines, for the leak checks (C9): none may appear outside the key file.
+KEY_LINES="$(grep -v -- '-----' "${CERTS}/good.key" | head -3)"
+
+# --- C1 to C4: units ---
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { constants, createHash, sign as signData, verify as verifySignature, X509Certificate, createPrivateKey } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { loadClientCertificate } from "./packages/mindstone-core/src/channels/client-certificate.ts";
+import { teamsClientAssertion, teamsChannelConfigProblems, teamsHostOnlyChanges, TEAMS_ASSERTION_LIFETIME_SECONDS } from "./packages/mindstone-gateway/src/connectors/teams.ts";
+
+const dir = process.env.TEAMS_CERT_DIR!;
+const paths = { dataDir: dir } as never;
+const load = (certificateFile: string, certificateKeyFile: string, now?: Date) =>
+  loadClientCertificate({ certificateFile, certificateKeyFile }, { connectorId: "teams", paths, env: {}, now });
+const refused = (label: string, result: ReturnType<typeof load>, fragment: string) => {
+  assert.ok(!result.ok, `C1 ${label}: should be refused`);
+  assert.ok(result.error.includes(fragment), `C1 ${label}: "${result.error}" should say ${fragment}`);
+  const keyText = readFileSync(`${dir}/good.key`, "utf8").split("\n").filter((line) => line && !line.startsWith("-----"));
+  assert.ok(!keyText.some((line) => result.error.includes(line)), `C1 ${label}: the refusal carries key text`);
+};
+
+// C1: the loader's rules.
+const good = load("good.crt", "good.key");
+assert.ok(good.ok, `C1 a good certificate loads: ${!good.ok ? good.error : ""}`);
+assert.deepEqual(good.warnings, [], "C1 a good certificate has no warnings");
+assert.equal(good.certificate.thumbprintS256, process.env.GOOD_X5T, "C1 the thumbprint is openssl's");
+assert.equal(good.certificate.keyBits, 2048);
+const both = load("both.pem", "both.pem");
+assert.ok(both.ok && both.certificate.thumbprintS256 === process.env.GOOD_X5T, "C1 one file holding the certificate and its key loads");
+refused("a 1024-bit key", load("short.crt", "short.key"), "1024 bits: use at least 2048");
+refused("an EC key", load("good.crt", "ec.key"), "EC key");
+refused("an encrypted key", load("good.crt", "encrypted.key"), "is encrypted");
+refused("a key that isn't the certificate's", load("good.crt", "other.key"), "don't match");
+refused("a missing key file", load("good.crt", "missing.key"), "certificateKeyFile not found");
+refused("a missing certificate file", load("missing.crt", "good.key"), "certificateFile not found");
+refused("a key file given as the certificate", load("good.key", "good.key"), "holds no PEM certificate");
+refused("a certificate given as the key", load("good.crt", "good.crt"), "holds no PEM private key");
+refused("only half the settings", loadClientCertificate({ certificateFile: "good.crt" }, { connectorId: "teams", paths, env: {} }), "certificateKeyFile is missing");
+const notAfter = new Date(new X509Certificate(readFileSync(`${dir}/good.crt`)).validTo);
+refused("an expired certificate", load("good.crt", "good.key", new Date(notAfter.getTime() + 86_400_000)), "expired on");
+refused("a certificate not valid yet", load("good.crt", "good.key", new Date(Date.now() - 86_400_000)), "isn't valid until");
+const soon = load("soon.crt", "soon.key");
+assert.ok(soon.ok && soon.warnings.some((w) => w.includes("expires on")), "C1 a certificate ending within 30 days loads with a warning");
+const open = load("good.crt", "open.key");
+assert.ok(open.ok && open.warnings.some((w) => w.includes("the private key file") && w.includes("group/world-readable")), "C1 a key file others can read loads with a warning");
+console.log("ok C1 certificate loader rules");
+
+// C2: the assertion, checked against openssl's thumbprint and the certificate's own public key.
+const tokenUrl = "https://login.microsoftonline.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/oauth2/v2.0/token";
+const appId = "11111111-2222-3333-4444-555555555555";
+const now = Math.floor(Date.now() / 1000);
+const assertion = teamsClientAssertion(good.certificate, appId, tokenUrl, now);
+const [h, p, s] = assertion.split(".");
+const header = JSON.parse(Buffer.from(h!, "base64url").toString());
+const claims = JSON.parse(Buffer.from(p!, "base64url").toString());
+assert.deepEqual(Object.keys(header).sort(), ["alg", "typ", "x5t#S256"], "C2 the header has alg, typ and x5t#S256 only");
+assert.equal(header.alg, "PS256"); assert.equal(header.typ, "JWT"); assert.equal(header["x5t#S256"], process.env.GOOD_X5T);
+assert.equal(claims.aud, tokenUrl); assert.equal(claims.iss, appId); assert.equal(claims.sub, appId);
+assert.equal(claims.nbf, now); assert.equal(claims.iat, now); assert.equal(claims.exp, now + 300); assert.equal(TEAMS_ASSERTION_LIFETIME_SECONDS, 300);
+assert.match(claims.jti, /^[0-9a-f-]{36}$/);
+assert.notEqual(JSON.parse(Buffer.from(teamsClientAssertion(good.certificate, appId, tokenUrl, now).split(".")[1]!, "base64url").toString()).jti, claims.jti, "C2 every assertion has its own jti");
+const certKey = new X509Certificate(readFileSync(`${dir}/good.crt`)).publicKey;
+const pss = { padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_AUTO };
+assert.ok(verifySignature("sha256", Buffer.from(`${h}.${p}`), { key: certKey, ...pss }, Buffer.from(s!, "base64url")), "C2 the certificate's public key verifies the PS256 signature");
+assert.ok(!verifySignature("sha256", Buffer.from(`${h}.${p}`), { key: certKey, padding: constants.RSA_PKCS1_PADDING }, Buffer.from(s!, "base64url")), "C2 the signature is PSS, not PKCS#1 v1.5");
+console.log("ok C2 client assertion");
+
+// C3: the admin write check.
+const ids = { appId, tenantId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" };
+const problems = (section: Record<string, unknown>) => teamsChannelConfigProblems({ ...ids, ...section }).filter((x) => !x.warning).map((x) => x.error);
+assert.deepEqual(problems({ certificateFile: "a.crt", certificateKeyFile: "a.key" }), [], "C3 a certificate stands in for the client secret");
+assert.ok(problems({}).some((e) => e.includes("has no client secret") && e.includes("certificateFile and certificateKeyFile")), "C3 neither is refused, naming both ways");
+assert.ok(problems({ tokenFile: "secrets/teams-app.secret", certificateFile: "a.crt", certificateKeyFile: "a.key" }).some((e) => e.includes("not both")), "C3 both are refused");
+assert.ok(problems({ certificateFile: "a.crt" }).some((e) => e.includes("certificateKeyFile is missing")), "C3 half a certificate is refused");
+assert.ok(problems({ certificateKeyFile: "a.key" }).some((e) => e.includes("certificateFile is missing")), "C3 the other half is refused");
+assert.deepEqual(teamsHostOnlyChanges({}, { certificateFile: "a.crt", certificateKeyFile: "a.key" }).sort(), ["certificateFile", "certificateKeyFile"], "C3 both certificate settings are host-only");
+console.log("ok C3 admin write check");
+TS
+
+STUB_TEAMS_CERT_FILE="${CERTS}/good.crt" node scripts/stub-teams-server.mjs >"${LOG_DIR}/stub.log" 2>&1 &
+stub_pid=$!
+for _ in $(seq 1 40); do curl -s "${STUB_URL}/_test/stats" >/dev/null 2>&1 && break; sleep 0.25; done
+
+# C4: the stub refuses what Entra refuses, and takes a good assertion.
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { constants, createPrivateKey, sign as signData } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { loadClientCertificate } from "./packages/mindstone-core/src/channels/client-certificate.ts";
+import { teamsClientAssertion, CLIENT_ASSERTION_TYPE } from "./packages/mindstone-gateway/src/connectors/teams.ts";
+
+const dir = process.env.TEAMS_CERT_DIR!;
+const stub = process.env.TEAMS_STUB_URL!;
+const tokenUrl = `${stub}/tenant/oauth2/v2.0/token`;
+const appId = process.env.TEAMS_CERT_APP_ID!;
+const loaded = loadClientCertificate({ certificateFile: "good.crt", certificateKeyFile: "good.key" }, { connectorId: "teams", paths: { dataDir: dir } as never, env: {} });
+assert.ok(loaded.ok);
+const cert = loaded.certificate;
+const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+const pss = { padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST };
+const signWith = (key: unknown, header: Record<string, unknown>, claims: Record<string, unknown>, padding = pss) => {
+  const input = `${b64(header)}.${b64(claims)}`;
+  return `${input}.${signData("sha256", Buffer.from(input), { key: key as never, ...padding }).toString("base64url")}`;
+};
+const now = Math.floor(Date.now() / 1000);
+const baseHeader = { alg: "PS256", typ: "JWT", "x5t#S256": cert.thumbprintS256 };
+const baseClaims = () => ({ aud: tokenUrl, iss: appId, sub: appId, jti: crypto.randomUUID(), nbf: now, iat: now, exp: now + 300 });
+const post = async (fields: Record<string, string>) => {
+  const body = new URLSearchParams({ grant_type: "client_credentials", client_id: appId, scope: "https://api.botframework.com/.default", ...fields });
+  const res = await fetch(tokenUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+};
+const withAssertion = (assertion: string) => post({ client_assertion_type: CLIENT_ASSERTION_TYPE, client_assertion: assertion });
+const refusedFor = async (label: string, answer: Promise<{ status: number; body: Record<string, unknown> }>, reason: string) => {
+  const got = await answer;
+  assert.equal(got.status, 401, `C4 ${label}: expected 401, got ${got.status}`);
+  assert.ok(String(got.body.error_description).includes(`(${reason})`), `C4 ${label}: refused for "${got.body.error_description}", expected ${reason}`);
+};
+const other = createPrivateKey(readFileSync(`${dir}/other.key`));
+const good = teamsClientAssertion(cert, appId, tokenUrl, now);
+const [gh, gp, gs] = good.split(".");
+await refusedFor("a tampered payload", withAssertion(`${gh}.${b64({ ...JSON.parse(Buffer.from(gp!, "base64url").toString()), sub: "someone-else" })}.${gs}`), "signature");
+await refusedFor("another key", withAssertion(signWith(other, baseHeader, baseClaims())), "signature");
+await refusedFor("another thumbprint", withAssertion(signWith(cert.privateKey, { ...baseHeader, "x5t#S256": "AAAA" }, baseClaims())), "x5t#S256");
+await refusedFor("alg RS256", withAssertion(signWith(cert.privateKey, { ...baseHeader, alg: "RS256" }, baseClaims(), { padding: constants.RSA_PKCS1_PADDING } as never)), "alg");
+await refusedFor("an expired assertion", withAssertion(signWith(cert.privateKey, baseHeader, { ...baseClaims(), nbf: now - 900, iat: now - 900, exp: now - 600 })), "exp");
+await refusedFor("an over-long assertion", withAssertion(signWith(cert.privateKey, baseHeader, { ...baseClaims(), exp: now + 3600 })), "lifetime");
+await refusedFor("another aud", withAssertion(signWith(cert.privateKey, baseHeader, { ...baseClaims(), aud: "https://example.invalid/token" })), "aud");
+await refusedFor("another iss", withAssertion(signWith(cert.privateKey, baseHeader, { ...baseClaims(), iss: "99999999-2222-3333-4444-555555555555" })), "iss");
+await refusedFor("another sub", withAssertion(signWith(cert.privateKey, baseHeader, { ...baseClaims(), sub: "99999999-2222-3333-4444-555555555555" })), "sub");
+await refusedFor("a client_secret beside the assertion", post({ client_secret: "x", client_assertion_type: CLIENT_ASSERTION_TYPE, client_assertion: teamsClientAssertion(cert, appId, tokenUrl) }), "client_secret sent with a certificate credential");
+await refusedFor("no assertion at all", post({}), "client_assertion_type");
+const fresh = teamsClientAssertion(cert, appId, tokenUrl);
+assert.equal((await withAssertion(fresh)).status, 200, "C4 a good assertion gets a token");
+await refusedFor("a replayed assertion", withAssertion(fresh), "jti replayed");
+console.log("ok C4 the stub refuses what Entra refuses");
+TS
+
+# --- C5: end to end with only a certificate ---
+mkdir -p "${RUNTIME_DATA}/certs"
+cp "${CERTS}/good.crt" "${RUNTIME_DATA}/certs/teams.crt"
+cp "${CERTS}/good.key" "${RUNTIME_DATA}/certs/teams.key"
+chmod 600 "${RUNTIME_DATA}/certs/teams.key"
+
+write_config() { # extra json merged into channels.teams
+  local extra="${1:-}"
+  [[ -n "${extra}" ]] || extra='{}'
+  node - "${extra}" <<'NODE'
+const { readFileSync, writeFileSync } = require("node:fs");
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+const stub = process.env.TEAMS_STUB_URL;
+config.routing = { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/mock", mock: { responsePrefix: "Mock response" } };
+config.gateway = { ...(config.gateway ?? {}), auth: { mode: "token", tokenEnv: "TEAMS_CERT_GATEWAY_TOKEN" }, admin: { tokenEnv: "TEAMS_CERT_ADMIN_TOKEN" } };
+config.session = { mode: "per_surface" };
+config.channels = {
+  teams: {
+    enabled: true,
+    appIdEnv: "TEAMS_CERT_APP_ID",
+    tenantIdEnv: "TEAMS_CERT_TENANT_ID",
+    certificateFile: "certs/teams.crt",
+    certificateKeyFile: "certs/teams.key",
+    tokenUrl: `${stub}/tenant/oauth2/v2.0/token`,
+    openIdMetadataUrl: `${stub}/v1/.well-known/openidconfiguration`,
+    allowedServiceUrls: [`${stub}/teams/`],
+    allowedSenders: ["0f0f0f0f-1111-2222-3333-444444444444"],
+    queueDrainMs: 250,
+    ...JSON.parse(process.argv[2]),
+  },
+};
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+}
+start_gateway() {
+  ./scripts/start-gateway.sh >"${LOG_DIR}/$1" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 40); do curl -s "${GATEWAY_URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+}
+stop_gateway() { kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; }
+wait_for_status() {
+  for _ in $(seq 1 60); do grep -q "$1" "${STATUS_FILE}" 2>/dev/null && return 0; sleep 0.25; done
+  echo "actual status: $(cat "${STATUS_FILE}" 2>/dev/null || echo '<missing>')" >&2
+  return 1
+}
+stats() { curl -s "${STUB_URL}/_test/stats"; }
+BODY="${LOG_DIR}/body.json"
+ADMIN=(-H "Authorization: Bearer ${TEAMS_CERT_GATEWAY_TOKEN}" -H "x-mindstone-admin-token: ${TEAMS_CERT_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
+call() { curl -s -o "${BODY}" -w '%{http_code}' -X "$1" "${ADMIN[@]}" "${GATEWAY_URL}$2" ${3:+--data "$3"}; }
+body_check() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit((0,eval)("(b)=>" + process.argv[2])(b) ? 0 : 1)' "${BODY}" "$1" || { echo "body: $(cat "${BODY}")" >&2; fail "$2" "$3"; }; }
+
+# C4's refusals were deliberate: from here, the gateway's own requests are counted.
+REFUSED_BEFORE="$(stats | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).tokenRefusals))')"
+write_config
+start_gateway gateway.log
+wait_for_status '"state": "running"' || fail C5 "the connector didn't start with a certificate"
+accepted_at_start="$(stats | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).assertionsAccepted - 1))')" # C4 had one accepted
+[[ "${accepted_at_start}" -ge 1 ]] || fail C5 "the startup token request carried no assertion the stub accepted (stats: $(stats))"
+
+# A message from an allowed sender, answered through the Bot Connector with the token the assertion bought.
+activity="$(node -e 'console.log(JSON.stringify({type:"message",id:"m-1",timestamp:new Date().toISOString(),serviceUrl:process.argv[1],channelId:"msteams",from:{id:"29:u",name:"Pat",aadObjectId:process.argv[2]},recipient:{id:"28:"+process.env.TEAMS_CERT_APP_ID,name:"bot"},conversation:{id:"a:cert-dm",conversationType:"personal",tenantId:process.env.TEAMS_CERT_TENANT_ID},channelData:{tenant:{id:process.env.TEAMS_CERT_TENANT_ID}},text:"hello over a certificate"}))' "${SERVICE_URL}" "${ALLOWED_AAD}")"
+status="$(curl -s -X POST -H 'content-type: application/json' --data "$(node -e 'console.log(JSON.stringify({target:process.argv[1],activity:JSON.parse(process.argv[2])}))' "${GATEWAY_URL}/api/messages" "${activity}")" "${STUB_URL}/_test/send" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).status))')"
+[[ "${status}" == "200" ]] || fail C5 "the activity was answered ${status}"
+replied=""
+for _ in $(seq 1 60); do
+  replied="$(curl -s "${STUB_URL}/_test/sent" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).sent.some(x=>x.conversationId==="a:cert-dm")?"yes":""))')"
+  [[ -n "${replied}" ]] && break; sleep 0.25
+done
+[[ "${replied}" == "yes" ]] || fail C5 "no reply reached the Bot Connector"
+
+# The Test route, with the advanced-settings permission.
+[[ "$(call POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" == "200" ]] || fail C5 "advanced settings"
+[[ "$(call POST /admin/connectors/teams/test '{}')" == "200" ]] || fail C5 "Test answered non-200: $(cat "${BODY}")"
+body_check 'b.test.ok === true && b.test.detail.includes("bot token acquired")' C5 "Test with the certificate didn't pass"
+cp "${BODY}" "${LOG_DIR}/test-ok.json"
+node -e 'const s=JSON.parse(process.argv[1]); process.exit(s.tokenRefusals===Number(process.argv[2]) ? 0 : 1)' "$(stats)" "${REFUSED_BEFORE}" || fail C5 "the stub refused one of the gateway's requests: $(stats)"
+echo "ok C5 a certificate alone: the connector starts, answers, and passes its Test"
+
+# --- C6: the app registration's certificate changed ---
+curl -s -X POST -H 'content-type: application/json' --data "$(node -e 'console.log(JSON.stringify({pem:require("fs").readFileSync(process.argv[1],"utf8")}))' "${CERTS}/other.crt")" "${STUB_URL}/_test/cert" >/dev/null
+[[ "$(call POST /admin/connectors/teams/test '{}')" == "200" ]] || fail C6 "Test answered non-200: $(cat "${BODY}")"
+body_check 'b.test.ok === false && b.test.detail.includes("HTTP 401") && b.test.detail.includes("invalid_client")' C6 "Test after the certificate changed should fail with HTTP 401 invalid_client"
+body_check '!b.test.detail.includes("eyJ") && !b.test.detail.includes("PRIVATE KEY")' C6 "the failed Test carries an assertion or key text"
+cp "${BODY}" "${LOG_DIR}/test-fail.json"
+curl -s -X POST -H 'content-type: application/json' --data "$(node -e 'console.log(JSON.stringify({pem:require("fs").readFileSync(process.argv[1],"utf8")}))' "${CERTS}/good.crt")" "${STUB_URL}/_test/cert" >/dev/null
+echo "ok C6 a changed certificate fails the Test in fixed wording"
+
+# --- C8 (part): the doctor on the running setup ---
+doctor() { node packages/mindstone-cli/dist/index.js doctor </dev/null 2>&1 || true; }
+doctor >"${LOG_DIR}/doctor-ready.txt"
+grep -q "connector.teams.certificate: Teams certificate is ready" "${LOG_DIR}/doctor-ready.txt" || { grep -n "teams" "${LOG_DIR}/doctor-ready.txt" >&2; fail C8 "the doctor doesn't say the certificate is ready"; }
+grep -q "${GOOD_X5T}" "${LOG_DIR}/doctor-ready.txt" || fail C8 "the doctor doesn't name the thumbprint"
+chmod 644 "${RUNTIME_DATA}/certs/teams.key"
+doctor >"${LOG_DIR}/doctor-open.txt"
+grep -q "connector.teams.certificate: Teams certificate works, with a warning" "${LOG_DIR}/doctor-open.txt" && grep -q "group/world-readable" "${LOG_DIR}/doctor-open.txt" || fail C8 "the doctor doesn't warn about a key file others can read"
+chmod 600 "${RUNTIME_DATA}/certs/teams.key"
+stop_gateway
+
+# --- C7: what fails visibly at startup ---
+write_config '{"tokenEnv":"STUB_TEAMS_APP_PASSWORD"}'
+start_gateway gateway-both.log
+wait_for_status '"state": "error"' || fail C7 "a secret and a certificate together didn't fail at startup"
+grep -q "not both" "${STATUS_FILE}" || fail C7 "the startup error doesn't say not both: $(cat "${STATUS_FILE}")"
+stop_gateway
+cp "${CERTS}/other.key" "${RUNTIME_DATA}/certs/teams.key"; chmod 600 "${RUNTIME_DATA}/certs/teams.key"
+write_config
+start_gateway gateway-mismatch.log
+wait_for_status '"state": "error"' || fail C7 "a key that isn't the certificate's didn't fail at startup"
+grep -q "don't match" "${STATUS_FILE}" || fail C7 "the startup error doesn't say the certificate and key don't match: $(cat "${STATUS_FILE}")"
+stop_gateway
+echo "ok C7 a secret with a certificate, and a mismatched key, fail visibly at startup"
+
+# --- C8: the doctor's owner check and an expired certificate (units on the doctor itself) ---
+cp "${CERTS}/good.key" "${RUNTIME_DATA}/certs/teams.key"; chmod 600 "${RUNTIME_DATA}/certs/teams.key"
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { getMindStoneDoctorReport } from "./packages/mindstone-core/src/doctor/index.ts";
+const line = () => getMindStoneDoctorReport({ env: process.env }).checks.find((c) => c.id === "connector.teams.certificate");
+const ready = line();
+assert.equal(ready?.severity, "pass", `C8 ready: ${JSON.stringify(ready)}`);
+const realUid = process.getuid!;
+process.getuid = () => realUid() + 1;
+const notMine = line();
+process.getuid = realUid;
+assert.equal(notMine?.severity, "warn", "C8 a key file another uid owns is a warning");
+assert.ok(notMine?.detail?.includes("is owned by uid") && notMine.detail.includes("chmod 600"), `C8 the owner warning says what to do: ${notMine?.detail}`);
+const RealDate = Date;
+const later = new RealDate(RealDate.now() + 400 * 86_400_000);
+// The doctor reads "now" from the clock: a year on, the 90-day certificate has expired.
+globalThis.Date = class extends RealDate { constructor(...args: unknown[]) { super(...(args.length ? args : [later.getTime()]) as []); } static now() { return later.getTime(); } } as DateConstructor;
+const expired = line();
+globalThis.Date = RealDate;
+assert.equal(expired?.severity, "fail", `C8 an expired certificate fails: ${JSON.stringify(expired)}`);
+assert.ok(expired?.detail?.includes("expired on"), "C8 the doctor says when it expired");
+console.log("ok C8 the doctor: ready, others can read the key, not the gateway user's key, expired");
+TS
+
+# --- C9: no key text and no assertion anywhere they could leak ---
+leak_scan=("${LOG_DIR}"/gateway*.log "${LOG_DIR}"/doctor-*.txt "${LOG_DIR}"/test-*.json "${STATUS_FILE}")
+[[ -f "${RUNTIME_DATA}/admin/audit.jsonl" ]] || fail C9 "no admin audit was written"
+leak_scan+=("${RUNTIME_DATA}/admin/audit.jsonl")
+while IFS= read -r file; do leak_scan+=("${file}"); done < <(find "${RUNTIME_DATA}" -name '*.json*' -newer "${RUNTIME_DATA}/config.json" -not -path '*/certs/*' 2>/dev/null)
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  for file in "${leak_scan[@]}"; do [[ -f "${file}" ]] && grep -qF -- "${line}" "${file}" && fail C9 "key text is in ${file}"; done
+done <<<"${KEY_LINES}"
+for file in "${leak_scan[@]}"; do
+  [[ -f "${file}" ]] || continue
+  # Every assertion's header starts with this (base64url of {"alg":"PS256").
+  grep -qF "eyJhbGciOiJQUzI1NiI" "${file}" && fail C9 "an assertion is in ${file}"
+  grep -qF "BEGIN PRIVATE KEY" "${file}" && fail C9 "a key block is in ${file}"
+done
+echo "ok C9 no key text and no assertion in logs, status, audit, Test answers or doctor output (${#leak_scan[@]} files)"
+
+echo "Teams certificate credential smoke test passed."

@@ -9,7 +9,8 @@ import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { readRemovedAgentsRecord, removedAgentsPath } from "../config/removed-agents.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { clientCertificateConfigured, loadClientCertificate } from "../channels/client-certificate.js";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
@@ -1573,6 +1574,37 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         ...(deadLetters.length ? [`dead-letters: ${deadLetters.map((status) => `${status.connectorId}=${status.queue.dead}`).join(", ")}`] : []),
       ].join(" · "),
     );
+  }
+
+  // #480: a Teams certificate (the credential Microsoft recommends for production). Its key file follows the secret
+  // file's rules: the stored-secret ownership rule, and no group or world access. The doctor also checks the key is
+  // the gateway's user's, the certificate and key match, and the certificate's dates. Never the key itself.
+  const teamsSection = (config?.channels as Record<string, unknown> | undefined)?.teams;
+  if (teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) && clientCertificateConfigured(teamsSection as Record<string, unknown>)) {
+    const loaded = loadClientCertificate(teamsSection as Record<string, unknown>, { connectorId: "teams", env, paths });
+    if (!loaded.ok) {
+      check(checks, "fail", "connector.teams.certificate", "Teams certificate can't be used: Teams won't start or pass its Test", loaded.error);
+    } else {
+      const { certificate } = loaded;
+      const problems = [...loaded.warnings];
+      const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      try {
+        const owner = statSync(certificate.keyPath).uid;
+        if (uid !== undefined && owner !== uid) problems.push(`the private key file ${certificate.keyPath} is owned by uid ${owner}, not uid ${uid}, which runs this check: make it the gateway's user's (chown), readable only by it (chmod 600)`);
+      } catch {
+        problems.push(`the private key file ${certificate.keyPath} can't be checked for its owner`);
+      }
+      check(
+        checks,
+        problems.length > 0 ? "warn" : "pass",
+        "connector.teams.certificate",
+        problems.length > 0 ? "Teams certificate works, with a warning" : "Teams certificate is ready",
+        [
+          ...problems,
+          `RSA ${certificate.keyBits} bits, valid until ${certificate.notAfter.toISOString()}, SHA-256 thumbprint (x5t#S256) ${certificate.thumbprintS256}`,
+        ].join(" · "),
+      );
+    }
   }
 
   // #61: without ownerSenders nobody on that connector is the owner, so the
