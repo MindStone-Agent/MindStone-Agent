@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, X509Certificate, type KeyObject } from "node:crypto";
-import { statSync } from "node:fs";
+import { statSync, type Stats } from "node:fs";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { resolveConnectorCredential, resolveConnectorSecretPath } from "./credentials.js";
 
@@ -37,6 +37,23 @@ export type ClientCertificate = {
   keyPath: string;
 };
 
+/**
+ * The doctor's owner check (#480): the key file should belong to the user that owns the data folder, which is the
+ * gateway's user (the CLI doctor can run as someone else, root included). `stat` is for the smoke.
+ */
+export function clientKeyOwnerProblem(keyPath: string, dataDir: string, stat: (path: string) => Pick<Stats, "uid"> = statSync): string | undefined {
+  let keyUid: number;
+  let dataUid: number;
+  try {
+    keyUid = stat(keyPath).uid;
+    dataUid = stat(dataDir).uid;
+  } catch {
+    return `the private key file ${keyPath} can't be checked for its owner`;
+  }
+  if (keyUid === dataUid) return undefined;
+  return `the private key file ${keyPath} is owned by uid ${keyUid}, not uid ${dataUid}, which owns the data folder (the gateway's user): make it that user's (chown), readable only by it (chmod 600)`;
+}
+
 export type ClientCertificateLoad = { ok: true; certificate: ClientCertificate; warnings: string[] } | { ok: false; error: string };
 
 function setting(value: unknown): string | undefined {
@@ -48,7 +65,7 @@ export function clientCertificateConfigured(section: ClientCertificateSettings |
   return Boolean(section && (setting(section.certificateFile) || setting(section.certificateKeyFile)));
 }
 
-const CERT_BLOCK = /-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----/;
+const CERT_BLOCKS = /-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----/g;
 const KEY_BLOCK = /-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY|ENCRYPTED PRIVATE KEY|EC PRIVATE KEY)-----[A-Za-z0-9+/=\s:,-]+?-----END \1-----/;
 
 /**
@@ -86,13 +103,15 @@ export function loadClientCertificate(
   const keyRead = read(certificateKeyFile, "certificateKeyFile");
   if ("error" in keyRead) return { ok: false, error: keyRead.error };
 
-  const certPem = CERT_BLOCK.exec(certRead.value)?.[0];
-  if (!certPem) return { ok: false, error: `certificateFile holds no PEM certificate (a "-----BEGIN CERTIFICATE-----" block): ${certRead.path}` };
-  let certificate: X509Certificate;
-  try {
-    certificate = new X509Certificate(certPem);
-  } catch {
-    return { ok: false, error: `certificateFile's certificate can't be read: ${certRead.path}` };
+  const certPems = certRead.value.match(CERT_BLOCKS) ?? [];
+  if (certPems.length === 0) return { ok: false, error: `certificateFile holds no PEM certificate (a "-----BEGIN CERTIFICATE-----" block): ${certRead.path}` };
+  const certificates: X509Certificate[] = [];
+  for (const pem of certPems) {
+    try {
+      certificates.push(new X509Certificate(pem));
+    } catch {
+      return { ok: false, error: `certificateFile's certificate can't be read: ${certRead.path}` };
+    }
   }
 
   const keyMatch = KEY_BLOCK.exec(keyRead.value);
@@ -112,7 +131,9 @@ export function loadClientCertificate(
   }
   const keyBits = privateKey.asymmetricKeyDetails?.modulusLength ?? 0;
   if (keyBits < MIN_RSA_BITS) return { ok: false, error: `certificateKeyFile's RSA key is ${keyBits} bits: use at least ${MIN_RSA_BITS}` };
-  if (!certificate.checkPrivateKey(privateKey)) return { ok: false, error: "the certificate (certificateFile) and the private key (certificateKeyFile) don't match: name the key the certificate was made from" };
+  // A chain file may hold the CA's certificates too, in any order: the app's certificate is the one that is the key's.
+  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));
+  if (!certificate) return { ok: false, error: `the certificate (certificateFile) and the private key (certificateKeyFile) don't match: name the key the certificate was made from${certificates.length > 1 ? ` (none of the file's ${certificates.length} certificates is the key's)` : ""}` };
 
   const now = options.now ?? new Date();
   const notBefore = new Date(certificate.validFrom);

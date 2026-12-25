@@ -622,12 +622,13 @@ export const CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-typ
  * A client assertion for the token request (#480): a JWT signed PS256 with the certificate's key, its `x5t#S256`
  * header the certificate's SHA-256 thumbprint, `aud` the token endpoint it is sent to, `iss` and `sub` the app id,
  * a fresh `jti`, valid from now for TEAMS_ASSERTION_LIFETIME_SECONDS ("certificate credentials" on Microsoft Learn).
- * Exported for the smoke.
+ * PSS with a salt the length of the hash (32 bytes), as RFC 7518 §3.5 has it for PS256. `aud` is the token endpoint
+ * as the URL parser writes it. Exported for the smoke.
  */
 export function teamsClientAssertion(certificate: ClientCertificate, appId: string, tokenUrl: string, nowSeconds = Math.floor(Date.now() / 1000)): string {
   const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString("base64url");
   const header = encode({ alg: "PS256", typ: "JWT", "x5t#S256": certificate.thumbprintS256 });
-  const payload = encode({ aud: tokenUrl, iss: appId, sub: appId, jti: randomUUID(), nbf: nowSeconds, iat: nowSeconds, exp: nowSeconds + TEAMS_ASSERTION_LIFETIME_SECONDS });
+  const payload = encode({ aud: new URL(tokenUrl).href, iss: appId, sub: appId, jti: randomUUID(), nbf: nowSeconds, iat: nowSeconds, exp: nowSeconds + TEAMS_ASSERTION_LIFETIME_SECONDS });
   const signature = signData("sha256", Buffer.from(`${header}.${payload}`), {
     key: certificate.privateKey,
     padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,

@@ -25,7 +25,7 @@
 // Certificate mode (#480): with STUB_TEAMS_CERT_FILE (a PEM certificate), the token endpoint plays Entra for an app
 // whose credential is that certificate. It takes no client_secret, and checks the client assertion as Entra does:
 // client_assertion_type, a three-part JWT, alg PS256, the x5t#S256 header the certificate's SHA-256 thumbprint, the
-// PS256 signature against the certificate's public key, aud the token endpoint, iss and sub the app id, a jti not
+// PS256 signature (PSS, a 32-byte salt) against the certificate's public key, aud the token endpoint, iss and sub the app id, a jti not
 // seen before, nbf not in the future, exp in the future and at most 10 minutes after nbf. Each refusal is a 401
 // invalid_client, counted by reason.
 //   POST /_test/cert {pem}     -> register another certificate (the app registration's credential changed)
@@ -97,7 +97,8 @@ function assertionProblem(form) {
   const signed = verifySignature("sha256", Buffer.from(`${parts[0]}.${parts[1]}`), {
     key: registeredCert.publicKey,
     padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,
-    saltLength: cryptoConstants.RSA_PSS_SALTLEN_AUTO,
+    // PS256's salt is the hash's length, 32 bytes (RFC 7518 §3.5), as .NET verifies it: any other salt is refused.
+    saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST,
   }, Buffer.from(parts[2], "base64url"));
   if (!signed) return "signature";
   if (claims.aud !== `${BASE}${TOKEN_PATH}`) return "aud";

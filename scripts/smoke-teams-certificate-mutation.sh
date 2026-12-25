@@ -45,7 +45,7 @@ the token request carries no client assertion (#480: the ticket's own check)|pac
 the assertion says RS256|packages/mindstone-gateway/src/connectors/teams.ts|  const header = encode({ alg: "PS256", typ: "JWT",|  const header = encode({ alg: "RS256", typ: "JWT",
 the assertion signed with PKCS#1 v1.5 padding, not PSS|packages/mindstone-gateway/src/connectors/teams.ts|    padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,|    padding: cryptoConstants.RSA_PKCS1_PADDING,
 the thumbprint is SHA-1|packages/mindstone-core/src/channels/client-certificate.ts|      thumbprintS256: createHash("sha256").update(certificate.raw).digest("base64url"),|      thumbprintS256: createHash("sha1").update(certificate.raw).digest("base64url"),
-aud is the app id, not the token endpoint|packages/mindstone-gateway/src/connectors/teams.ts|  const payload = encode({ aud: tokenUrl,|  const payload = encode({ aud: appId,
+aud is the app id, not the token endpoint|packages/mindstone-gateway/src/connectors/teams.ts|aud: new URL(tokenUrl).href, iss: appId,|aud: appId, iss: appId,
 an hour-long assertion|packages/mindstone-gateway/src/connectors/teams.ts|export const TEAMS_ASSERTION_LIFETIME_SECONDS = 300;|export const TEAMS_ASSERTION_LIFETIME_SECONDS = 3600;
 one jti for every assertion|packages/mindstone-gateway/src/connectors/teams.ts|iss: appId, sub: appId, jti: randomUUID(),|iss: appId, sub: appId, jti: appId,
 a secret and a certificate together start the connector|packages/mindstone-gateway/src/connectors/teams.ts|    if (hasSecretRef) throw new ConnectorConfigError("Teams: set the client secret|    if (false) throw new ConnectorConfigError("Teams: set the client secret
@@ -53,7 +53,7 @@ the admin write check takes a secret and a certificate together|packages/mindsto
 the admin write check still asks for a secret beside a certificate|packages/mindstone-gateway/src/connectors/teams.ts|  if (!hasSecret && !hasCertificate) problems.push(|  if (!hasSecret) problems.push(
 half a certificate passes the admin write check|packages/mindstone-gateway/src/connectors/teams.ts|      if (typeof value !== "string" {PIPE}{PIPE} !value.trim()) problems.push({ field: "certificateFile"|      if (false) problems.push({ field: "certificateFile"
 the certificate settings writable from the admin API|packages/mindstone-gateway/src/connectors/teams.ts|"tenantIdFile", "certificateFile", "certificateKeyFile"]|"tenantIdFile"]
-a key that isn't the certificate's accepted|packages/mindstone-core/src/channels/client-certificate.ts|  if (!certificate.checkPrivateKey(privateKey)) return|  if (false) return
+a key that isn't the certificate's accepted|packages/mindstone-core/src/channels/client-certificate.ts|  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));|  const certificate = certificates[0];
 a 1024-bit key accepted|packages/mindstone-core/src/channels/client-certificate.ts|const MIN_RSA_BITS = 2048;|const MIN_RSA_BITS = 1024;
 an encrypted key not named as such|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyMatch[1] === "ENCRYPTED PRIVATE KEY" {PIPE}{PIPE} /Proc-Type:\s*4,ENCRYPTED/.test(keyMatch[0])) {|  if (keyMatch.index < 0) {
 an EC key not named as such|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyMatch[1] === "EC PRIVATE KEY") return|  if (false) return
@@ -61,9 +61,18 @@ an expired certificate accepted|packages/mindstone-core/src/channels/client-cert
 a certificate not valid yet accepted|packages/mindstone-core/src/channels/client-certificate.ts|  if (now < notBefore) return|  if (false) return
 no warning before the certificate expires|packages/mindstone-core/src/channels/client-certificate.ts|  if (daysLeft < CERTIFICATE_EXPIRY_WARNING_DAYS) warnings.push|  if (false) warnings.push
 no warning for a key file others can read|packages/mindstone-core/src/channels/client-certificate.ts|    if (fileSetting === "certificateKeyFile" && resolved.warning) warnings.push|    if (fileSetting === "never" && resolved.warning) warnings.push
-the doctor doesn't check the key file's owner|packages/mindstone-core/src/doctor/doctor.ts|        if (uid !== undefined && owner !== uid) problems.push|        if (false) problems.push
-the doctor passes a certificate that can't be used|packages/mindstone-core/src/doctor/doctor.ts|      check(checks, "fail", "connector.teams.certificate"|      check(checks, "pass", "connector.teams.certificate"
+the doctor doesn't check the key file's owner|packages/mindstone-core/src/doctor/doctor.ts|      if (ownerProblem) problems.push(ownerProblem);|      void ownerProblem;
+the doctor passes a certificate that can't be used|packages/mindstone-core/src/doctor/doctor.ts|    } else if (!loaded.ok) {\n      check(checks, "fail",|    } else if (!loaded.ok) {\n      check(checks, "pass",
 the doctor doesn't name the thumbprint|packages/mindstone-core/src/doctor/doctor.ts|SHA-256 thumbprint (x5t#S256) ${certificate.thumbprintS256}`,|SHA-256 thumbprint (x5t#S256) set`,
+the assertion signed with the maximum PSS salt (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|    saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST,|    saltLength: cryptoConstants.RSA_PSS_SALTLEN_MAX_SIGN,
+aud as tokenUrl is spelled, not as the URL parser writes it (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  const payload = encode({ aud: new URL(tokenUrl).href,|  const payload = encode({ aud: tokenUrl,
+the doctor passes a certificate beside a client secret (#480 review)|packages/mindstone-core/src/doctor/doctor.ts|    if (section.tokenEnv !== undefined {PIPE}{PIPE} section.tokenFile !== undefined) {|    if (false) {
+the admin PATCH doesn't count the certificate as the secret's field (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  tokenFile: ["tokenFile", "tokenEnv", "certificateFile", "certificateKeyFile"],|  tokenFile: ["tokenFile", "tokenEnv"],
+the admin PATCH doesn't count a secret as the certificate's field (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  certificateFile: ["certificateFile", "certificateKeyFile", "tokenFile", "tokenEnv"],|  certificateFile: ["certificateFile"],
+the doctor's owner rule passes any owner (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyUid === dataUid) return undefined;|  if (keyUid >= 0) return undefined;
+a chain file read for its first certificate only (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));|  const certificate = certificates[0]!.checkPrivateKey(privateKey) ? certificates[0] : undefined;
+the key not registered for redaction (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|    ctx.registerSecret?.(loaded.certificate.keyPem);|    void loaded.certificate.keyPem;
+the assertion not registered for redaction (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  ctx.registerSecret?.(assertion);|  void assertion;
 EOT
 
 killed=0
