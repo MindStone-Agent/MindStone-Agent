@@ -597,11 +597,12 @@ with the shared agent, which `/agent shared` always chooses (an Admin's own agen
 A switch is the same choice the Console's card shows, and a choice made on the card is the one `/agent` shows.
 `/agent` is answered by MindStone itself: it never reaches a model and isn't stored. It must be the whole message:
 text that only mentions /agent is an ordinary message.
-- Another person's agent, or a name nobody has, gets "None of your agents goes by that name".
+- Another person's agent, or a name nobody has, gets "None of your agents goes by that name" (unless it is also the
+  start of one of the person's own agents' names: then it matches that agent).
 - A name that matches more than one of the person's agents switches neither: the bot lists those agents and asks
   for the exact name (or a choice on the Console's card).
-- In a group chat or a channel, `/agent` never switches anything. When the bot is @mentioned it answers "Use /agent
-  in a 1:1 chat with me"; otherwise it's ignored.
+- In a group chat or a channel, `/agent` never switches anything. When the bot is asked to answer (an @mention, or a
+  trigger prefix) it answers "Use /agent in a 1:1 chat with me"; otherwise it's ignored.
 - While Teams replies wait for approval, `/agent` switches nothing and answers "While your Admin reviews Teams
   replies, /agent can't switch agents...".
 - When the agent chosen for Teams is gone or no longer the person's, Teams refuses their messages, and `/agent` says
