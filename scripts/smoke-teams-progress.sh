@@ -11,6 +11,7 @@ set -euo pipefail
 #   P2 a turn that fails: typing stops, no line
 #   P3 exactly one "still working" line past the threshold (none at twice it), before the reply, not before 11 s
 #      (the configured value)
+#   P5b the audit file can't be written: no audit line, so the line isn't sent, and the log says why
 #   P5 replies held for approval: the line is still sent (it is on the exact-constants allowlist), audited by id and
 #      conversation, never text; typing stops once the turn ends; the allowlist refuses other text under that id
 #   P6 a channel turn: no typing (Teams doesn't show one there), the line once

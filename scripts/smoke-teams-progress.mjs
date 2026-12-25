@@ -1,8 +1,8 @@
 // The test half of scripts/smoke-teams-progress.sh (#784), run by it with the gateway, the Teams stub and the model
-// stub already up (except `units`, which needs none). Phases: `units` (PU), `main` (P0 to P3, P6, P7; threshold 11 s),
-// `approval` (P5; replies held for approval). Exits 1 at the first failed row, naming it.
+// stub already up (except `units`, which needs none). Phases: `units` (PU), `main` (P0 to P3, P3b, P6 to P9, PT;
+// threshold 11 s), `approval` (P5, P5b; replies held for approval). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const PHASE = process.argv[2];
@@ -166,6 +166,8 @@ if (PHASE === "main") {
     const { reply, replies } = await untilReply("P3b", conv, since, "CHAT-REPLY-OK", { extra: 12_000 });
     same("P3b", replies.at(-1)?.text, reply.text, `the last message after a failed line send (${JSON.stringify(replies)})`);
     same("P3b", replies.filter((entry) => entry.text === STILL).length, 0, '"still working" lines after its one send failed');
+    // The 503 was spent on the line (it was tried, once, and failed), not on nothing.
+    if (!/the "still working" line wasn't sent \(Teams send failed: HTTP 503\)/.test(readFileSync(join(process.env.LOG_DIR, "gateway.log"), "utf8"))) F("P3b", "the gateway log doesn't show the line's one send failing with the 503");
   }
   // P9: every typing send takes 4.5 s (longer than the 4 s between them, so one is always on its way): the end of the
   // turn waits for them all, so none is answered after the reply.
@@ -223,6 +225,23 @@ if (PHASE === "main") {
   const unreviewed = auditLines().slice(auditsBefore).filter((line) => line.action === "connector_notice_unreviewed");
   same("P5", unreviewed.map((line) => [line.notice, line.conversation, Object.values(line).some((value) => value === STILL)]), [["teams_still_working", conv, false]], "the unreviewed-send audit lines (id and conversation, never the text)");
   same("P5", [gw.unreviewedNoticeAllowed("teams_still_working", STILL), gw.unreviewedNoticeAllowed("teams_still_working", "Still working on your message. (CHAT-REPLY-OK)"), gw.unreviewedNoticeAllowed("teams_still_working", gw.TEAMS_LINKED_REVIEWED_TEXT)], [true, false, false], "what may go out without review under that id");
+  // P5b: the audit file can't be written: no audit line, no unreviewed send. The line isn't sent, and the log says why.
+  {
+    const conv = dm("p5b");
+    const auditFile = join(DATA, "admin", "audit.jsonl");
+    const auditsBefore = auditLines().length;
+    chmodSync(auditFile, 0o400);
+    try {
+      const since = await post("P5b", activity(conv, "personal", "LEARN-SLOWREPLY P5b"));
+      await sleep(16_000);
+      const { replies } = await seen(conv, since);
+      same("P5b", replies.filter((entry) => entry.text === STILL).length, 0, '"still working" lines with the audit file unwritable');
+    } finally {
+      chmodSync(auditFile, 0o600);
+    }
+    same("P5b", auditLines().slice(auditsBefore).filter((line) => line.action === "connector_notice_unreviewed").length, 0, "unreviewed-send audit lines with the audit file unwritable");
+    if (!/an unreviewed notice was not sent: its audit line couldn't be written/.test(readFileSync(join(process.env.LOG_DIR, "gateway.log"), "utf8"))) F("P5b", "the gateway log doesn't say the line wasn't sent for want of its audit line");
+  }
   console.log("approval ok");
 } else {
   F("phase", `unknown phase ${PHASE}`);

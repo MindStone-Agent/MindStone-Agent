@@ -12674,6 +12674,20 @@ export function unreviewedNoticeAllowed(id: string | undefined, text: string): b
  * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
  * The one exception is `unreviewed`: an allowlisted constant (UNREVIEWED_NOTICES), sent as it is and audited.
  */
+/**
+ * The audit line for a line sent without review while replies wait for approval (#491, #784): written before the
+ * send; false, and nothing may be sent, when it can't be. Ids and the conversation only, never the text.
+ */
+function auditUnreviewedNotice(connectorId: string, id: string | undefined, chatId: string | null | undefined): boolean {
+  try {
+    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: id, conversation: chatId ?? null });
+    return true;
+  } catch (error) {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+    return false;
+  }
+}
+
 async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string; unreviewed?: UnreviewedNoticeId }): Promise<void> {
   const { connectorId, ctx, message, running, channelConfig, replyText } = params;
   if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
@@ -12681,13 +12695,8 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
       return;
     }
-    try {
-      appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: params.unreviewed, conversation: message.chatId ?? null });
-    } catch (error) {
-      // No audit line, no unreviewed send.
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
-      return;
-    }
+    // No audit line, no unreviewed send.
+    if (!auditUnreviewedNotice(connectorId, params.unreviewed, message.chatId)) return;
   }
   const connector = getConnector(connectorId);
   const outbound = {
@@ -12710,8 +12719,8 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
 /**
  * #784: progress while a Teams turn the bot answers is running: a typing indicator (not in a channel, where Teams
  * doesn't show one), sent directly and never retried, and one "still working" line past the channel's threshold.
- * Returns `stop`, which every ending of the turn calls: it clears both, and waits briefly for a typing indicator already
- * on its way, so none lands after the reply.
+ * Returns `stop`, which every ending of the turn calls: it clears both, and waits, up to TEAMS_PROGRESS_SETTLE_MS, for
+ * every progress send (typing or the line) still on its way, so none lands after the reply.
  */
 function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): () => Promise<void> {
   const { connectorId, ctx, message, channelConfig } = params;
@@ -12748,13 +12757,8 @@ function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext
     if (stopped || !chatId || !connector) return;
     if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
       if (!unreviewedNoticeAllowed("teams_still_working", TEAMS_STILL_WORKING_TEXT)) return;
-      try {
-        appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: "teams_still_working", conversation: chatId });
-      } catch (error) {
-        // No audit line, no unreviewed send.
-        failed('the "still working" line (its audit line couldn\'t be written)')(error);
-        return;
-      }
+      // No audit line, no unreviewed send.
+      if (!auditUnreviewedNotice(connectorId, "teams_still_working", chatId)) return;
     }
     const line = { text: TEAMS_STILL_WORKING_TEXT, chatId, threadId: message.threadId, inReplyToMessageId: message.messageId, metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) } };
     track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));
