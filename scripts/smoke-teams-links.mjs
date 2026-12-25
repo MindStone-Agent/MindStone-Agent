@@ -2,7 +2,7 @@
 // already up. `node scripts/smoke-teams-links.mjs links` runs TL1 to TL9 and TR1 to TR8; `reset` runs TR9 (classification
 // on, a new gateway process). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
@@ -373,20 +373,46 @@ if (PHASE === "links") {
 
   // TL14: a live code typed another way (spaces, no separators, inside other text with an en dash): never confirmed,
   // and thrown away, never stored, never given to a model. Z is past its confirm limit (TL5): the discard check has none.
-  for (const [label, shape] of [
+  for (const [index, [label, shape]] of [
     ["with spaces", (c) => c.replace(/-/g, " ")],
     ["with no separators", (c) => c.replace(/-/g, "")],
     ["with en dashes inside other text", (c) => `TL14-MARK my code is ${c.replace(/-/g, "\u2013")} ok`],
     ["after other four-letter words", (c) => `TL14-MARK will meet ${c.replace(/-/g, " ")} soon`],
-  ]) {
-    const live = await code("TL14", "user-q");
+    ["in angle brackets", (c) => `TL14-MARK <${c}>`],
+    ["with an HTML entity for each dash", (c) => `TL14-MARK ${c.replace(/-/g, "&#8211;")}`],
+    ["with slashes", (c) => `TL14-MARK ${c.replace(/-/g, "/")}`],
+    ["in full-width forms", (c) => `TL14-MARK ${c.replace(/[A-Z0-9-]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))}`],
+    ["with a zero-width space inside a group", (c) => `TL14-MARK ${c.slice(0, 2)}\u200b${c.slice(2)}`],
+  ].entries()) {
+    const account = `user-q-${index}`;
+    const live = await code("TL14", account);
     const before = modelRecords().length;
     same("TL14", await dm("TL14", AAD.Z, shape(live)), [T.TEAMS_LINK_ALONE_TEXT], `a live code ${label}`);
     same("TL14", modelRecords().length, before, `model calls for a live code ${label}`);
-    same("TL14", Object.values(linksFile().codes).filter((entry) => entry.userId === "user-q").length, 0, `user-q's codes after a live code ${label}`);
+    same("TL14", Object.values(linksFile().codes).filter((entry) => entry.userId === account).length, 0, `${account}'s codes after a live code ${label}`);
   }
+  // Digits typed for the letters O, I and B (a code has none of 0, 1 or 8): the code is still seen. Accounts are
+  // tried until one's code holds such a letter.
+  let foldable;
+  for (let i = 1; i <= 10 && !foldable; i++) {
+    const live = await code("TL14", `user-fold-${i}`);
+    if (/[OIB]/.test(live)) foldable = { live, account: `user-fold-${i}` };
+  }
+  if (!foldable) F("TL14", "no code with O, I or B in 10 tries");
+  const beforeFold = modelRecords().length;
+  same("TL14", await dm("TL14", AAD.Z, `TL14-MARK ${foldable.live.replace(/O/g, "0").replace(/I/g, "1").replace(/B/g, "8")}`), [T.TEAMS_LINK_ALONE_TEXT], "a live code with digits for O, I and B");
+  same("TL14", modelRecords().length, beforeFold, "model calls for a live code with digits for letters");
+  same("TL14", Object.values(linksFile().codes).filter((entry) => entry.userId === foldable.account).length, 0, "that code after it");
   same("TL14", storedIn("TL14-MARK"), nowhere, "where the messages with a live code were stored");
-  same("TL14", (await linkOf("user-q")).linked, false, "user-q after its codes were thrown away");
+
+  // TL15: one long message (a run of "<", the kind that makes a careless tag strip backtrack) is answered quickly.
+  {
+    const started = Date.now();
+    answered("TL15", await dm("TL15", AAD.Z, `TL15-MARK ${"<".repeat(100_000)}`), "a 100,000-character run of <");
+    const took = Date.now() - started;
+    if (took > 10_000) F("TL15", `the long message took ${took} ms`);
+  }
+  same("TL14", (await linkOf("user-q-0")).linked, false, "user-q-0 after its code was thrown away");
 
   // TR7: the User's unlink.
   {
@@ -490,6 +516,21 @@ if (PHASE === "links") {
   // The control: the held path ran (the connector's agent's draft is waiting in the install's queue).
   if (holding(approvals, "connector_send").length === 0) F("TL12", "no draft was held: the approval path never ran");
   if (holding(approvals, "user:").length > 0) F("TL12", "a User agent's session is in the install's approval queue");
+  // TL16: an audit line that can't be written. The link is still made and the code used, but the unreviewed notice
+  // isn't sent (no audit line, no unreviewed send), and nothing blames the links file.
+  {
+    const cw = await code("TL16", "user-w2");
+    const auditFile = join(DATA, "admin", "audit.jsonl");
+    chmodSync(auditFile, 0o400);
+    try {
+      same("TL16", await dm("TL16", AAD.W, cw, { reply: false }), [], "the confirmation with the audit unwritable");
+    } finally {
+      chmodSync(auditFile, 0o600);
+    }
+    same("TL16", (await linkOf("user-w2")).linked, true, "the link with the audit unwritable");
+    const status = JSON.parse(readFileSync(join(DATA, "connectors", "teams", "status.json"), "utf8"));
+    if (String(status.lastError ?? "").includes("links file")) F("TL16", `the status blames the links file: ${status.lastError}`);
+  }
   console.log("approval ok");
 } else if (PHASE === "off") {
   // TL13: with Users' agents off, nothing is taken for a code, and a person's unlink still works (account deletion).

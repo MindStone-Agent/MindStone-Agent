@@ -596,10 +596,10 @@ nothing is taken for a code, and every message is answered as before.
   code it sends is ignored.
 - **A code anywhere but alone in a 1:1 chat, as shown, stops working.** In a group chat or a channel others
   can read it, and inside other text it would be stored with that text. A code typed another way (with
-  spaces or without its dashes) counts too: it is never confirmed, and it is thrown away the same way. So the bot throws the code away, doesn't
-  store the message or pass it to a model, and (in a 1:1 chat, or when @mentioned) says why. Get a new
-  code and send it alone in a 1:1 chat. Text that only looks like a code (four dashed groups that aren't a
-  live code) is an ordinary message.
+  spaces, slashes or no dashes, or with digits for its letters) is never confirmed either. In each case the
+  bot throws the code away, doesn't store the message or pass it to a model, and (in a 1:1 chat, or when
+  @mentioned) says why. Get a new code and send it alone in a 1:1 chat, as shown. Text that only looks like
+  a code (letters in groups that aren't a live code) is an ordinary message.
 - **One Teams account per MindStone account.** Linking again from another Teams account moves the link.
   The audit log records which Teams account linked and which one it replaced.
 

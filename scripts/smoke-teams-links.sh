@@ -26,7 +26,10 @@ set -euo pipefail
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
 #   TL9  no code is ever written to a file, a log or a prompt
 #   TL11 a live code inside other text: thrown away, never stored, never given to a model
-#   TL14 a live code typed another way (spaces, no separators, en dashes, after other four-letter words): thrown away
+#   TL14 a live code typed another way (spaces, no separators, en dashes, entities, slashes, angle brackets, full-width
+#        forms, a zero-width space, digits for letters, after other four-letter words): thrown away
+#   TL15 a 100,000-character run of "<" is answered quickly (no backtracking)
+#   TL16 an unwritable audit: the link is made, the unreviewed notice isn't sent, nothing blames the links file
 #   TL12 with replies held for approval, a linked sender is answered as before linking (no User reply in the
 #        install's approval queue)
 #   TL13 with Users' agents off: nothing is taken for a code, and a person's unlink still works

@@ -83,10 +83,18 @@ the link state doesn't say replies are reviewed|packages/mindstone-gateway/src/u
 any text can skip review under its id|packages/mindstone-gateway/src/index.ts|  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;|  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id);
 every held notice skips review|packages/mindstone-gateway/src/index.ts|    if (!unreviewedNoticeAllowed(params.unreviewed, replyText)) {|    if (replyText === "") {
 an unreviewed send isn't audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed",|    void ({ action: "connector_notice_unreviewed",
-a code typed with spaces isn't checked|packages/mindstone-gateway/src/teams-links.ts|const SEP = "[\\s_.\\-\\u2010-\\u2015\\u2212]{0,3}";|const SEP = "-";
-a code after other four-letter words isn't seen|packages/mindstone-gateway/src/teams-links.ts|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${GROUP}${SEP}${GROUP}${SEP}${GROUP}${SEP}${GROUP}(?![A-Za-z0-9]))`, "g");|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])${GROUP}${SEP}${GROUP}${SEP}${GROUP}${SEP}${GROUP}(?![A-Za-z0-9])`, "g");
-a rich-text paste isn't read as the code|packages/mindstone-gateway/src/teams-links.ts|    .replace(/<[^>]*>/g, " ")\n|    \n
+a code typed with spaces isn't checked|packages/mindstone-gateway/src/teams-links.ts|const SEP = "[^A-Za-z0-9]{0,12}";|const SEP = "-";
+a code after other four-letter words isn't seen|packages/mindstone-gateway/src/teams-links.ts|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}(?![A-Za-z0-9]))`, "g");|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}(?![A-Za-z0-9])`, "g");
+a rich-text paste isn't read as the code|packages/mindstone-gateway/src/teams-links.ts|    .replace(/<[^<>]*>/g, " ")\n|    \n
 the discard check's failure passes the message on|packages/mindstone-gateway/src/index.ts|        if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);\n        return { kind: "handled" };\n      }\n      if (discarded > 0) {|        return undefined;\n      }\n      if (discarded > 0) {
+the tag strip backtracks on a run of <|packages/mindstone-gateway/src/teams-links.ts|    .replace(/<[^<>]*>/g, " ")|    .replace(/<[^>]*>/g, " ")
+compatibility forms aren't folded|packages/mindstone-gateway/src/teams-links.ts|  return text\n    .normalize("NFKC")\n|  return text\n
+invisible format characters aren't taken out|packages/mindstone-gateway/src/teams-links.ts|    .normalize("NFKC")\n    .replace(/\p{Cf}/gu, "");|    .normalize("NFKC");
+entities aren't decoded|packages/mindstone-gateway/src/teams-links.ts|      return Object.hasOwn(ENTITIES, key) ? ENTITIES[key]! : whole;|      return whole;
+the text as it came isn't scanned|packages/mindstone-gateway/src/teams-links.ts|  for (const form of [text, plainTextOf(text)]) {|  for (const form of [plainTextOf(text)]) {
+digits typed for letters aren't folded|packages/mindstone-gateway/src/teams-links.ts|  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/1/g, "I").replace(/8/g, "B");|  const folded = loose.toUpperCase();
+a failed link audit is taken for a broken links file|packages/mindstone-gateway/src/index.ts|          try {\n            appendAdminAudit(dataDir, { action: "teams_linked",|          {\n            appendAdminAudit(dataDir, { action: "teams_linked",
+the unreviewed notice goes out without its audit line|packages/mindstone-gateway/src/index.ts|      return;\n    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {|    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {
 EOT
 
 killed=0

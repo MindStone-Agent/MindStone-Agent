@@ -113,16 +113,26 @@ function showCode(canonical: string): string {
   return canonical.match(/.{4}/g)!.join("-");
 }
 
+/** The named HTML entities a rich-text paste may carry between or around a code's groups. */
+const ENTITIES: Readonly<Record<string, string>> = Object.freeze({ nbsp: " ", ndash: "-", mdash: "-", minus: "-", hyphen: "-", dash: "-", lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" });
+
 /**
  * A message as a person typed it: compatibility forms folded (NFKC, so full-width letters and most dash forms become
- * plain ones), invisible format characters taken out, and HTML tags and non-breaking spaces (a rich-text paste in
- * Teams) turned into spaces.
+ * plain ones), invisible format characters taken out, HTML tags (a rich-text paste in Teams) turned into spaces and
+ * entities decoded, then folded again. Every step is linear in the text's length: a tag is `<` and then anything but
+ * `<` or `>` up to a `>`, so a long run of `<` can't make it backtrack.
  */
 function plainTextOf(text: string): string {
   return text
     .normalize("NFKC")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
+    .replace(/<[^<>]*>/g, " ")
+    .replace(/&#(\d{1,7});|&#x([0-9a-f]{1,6});|&([a-z]{2,8});/gi, (whole, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
+      const point = decimal !== undefined ? Number(decimal) : hex !== undefined ? parseInt(hex, 16) : undefined;
+      if (point !== undefined) return point <= 0x10ffff ? String.fromCodePoint(point) : whole;
+      const key = (name ?? "").toLowerCase();
+      return Object.hasOwn(ENTITIES, key) ? ENTITIES[key]! : whole;
+    })
+    .normalize("NFKC")
     .replace(/\p{Cf}/gu, "");
 }
 
@@ -132,12 +142,23 @@ const DASH = "[-\\u2010-\\u2015\\u2212]";
 /** The confirm's form: the code as shown, four groups joined by dashes, alone in the message (case ignored). */
 const CODE_ALONE = new RegExp(`^\\s*${GROUP}${DASH}${GROUP}${DASH}${GROUP}${DASH}${GROUP}\\s*$`);
 /**
- * Anything that might be a code typed another way (spaces, no separators, dots, underscores or dashes between the
- * groups), for the discard check only: it is only ever hashed and looked up, so a false match costs nothing. Every
- * start at a word boundary is tried (the lookahead overlaps), so a code after other four-letter words is still seen.
+ * Anything that might be a code typed another way, for the discard check only: four runs of four letters or digits
+ * with up to 12 other characters (spaces, punctuation, what a stripped tag leaves) or none between them. It is only
+ * ever hashed and looked up, so a false match costs nothing. Every start at a word boundary is tried (the lookahead
+ * overlaps), so a code after other four-letter words is still seen. The group and separator classes don't overlap,
+ * so it can't backtrack.
  */
-const SEP = "[\\s_.\\-\\u2010-\\u2015\\u2212]{0,3}";
-const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${GROUP}${SEP}${GROUP}${SEP}${GROUP}${SEP}${GROUP}(?![A-Za-z0-9]))`, "g");
+const LOOSE_GROUP = "([A-Za-z0-9]{4})";
+const SEP = "[^A-Za-z0-9]{0,12}";
+const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}(?![A-Za-z0-9]))`, "g");
+
+/** A loosely typed candidate as the code it might be: digits a person types for the letters the code uses. */
+function candidatesOf(loose: string): string[] {
+  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/1/g, "I").replace(/8/g, "B");
+  // A code has no 0, 1, 8 or 9: anything still holding a digit other than 2 to 7 can't be one.
+  if (/[^A-Z2-7]/.test(folded)) return [];
+  return folded.includes("I") ? [folded, folded.replace(/I/g, "L")] : [folded];
+}
 
 /**
  * The canonical code when a message is a code and nothing else, or undefined. Only the shown form counts (four
@@ -148,10 +169,15 @@ export function teamsLinkCodeIn(text: string): string | undefined {
   return match ? `${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase() : undefined;
 }
 
-/** Every piece of a message that might be a code, however it was typed, canonical, for the discard check. */
+/**
+ * Every piece of a message that might be a code, however it was typed, canonical, for the discard check. Both the
+ * text as it came and its plain form are scanned: stripping a tag must never hide a code (`<CODE>`, or a stray `<`).
+ */
 export function teamsLinkCodesWithin(text: string): string[] {
   const found = new Set<string>();
-  for (const match of plainTextOf(text).matchAll(CODE_LOOSE)) found.add(`${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase());
+  for (const form of [text, plainTextOf(text)]) {
+    for (const match of form.matchAll(CODE_LOOSE)) for (const candidate of candidatesOf(`${match[1]}${match[2]}${match[3]}${match[4]}`)) found.add(candidate);
+  }
   return [...found];
 }
 

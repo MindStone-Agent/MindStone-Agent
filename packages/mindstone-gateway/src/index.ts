@@ -12647,7 +12647,13 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
       return;
     }
-    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: params.unreviewed, conversation: message.chatId ?? null });
+    try {
+      appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: params.unreviewed, conversation: message.chatId ?? null });
+    } catch (error) {
+      // No audit line, no unreviewed send.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+      return;
+    }
   }
   const connector = getConnector(connectorId);
   const outbound = {
@@ -12660,7 +12666,10 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
   const drain = (queue: ConnectorDeliveryQueue) =>
     connector ? queue.drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
   const queue = enqueueConnectorReply(connectorId, outbound, running, drain);
-  if (!queue) return;
+  if (!queue) {
+    if (params.unreviewed) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was audited but not queued (the connector isn't running)\n`);
+    return;
+  }
   await drain(queue);
 }
 
@@ -12697,7 +12706,12 @@ async function teamsUserTurn(params: {
         }
         const confirmed = confirmTeamsLinkCode(dataDir, { canonicalCode: code, senderAadObjectId: message.senderId, tenantId, senderLabel: message.senderLabel });
         if (confirmed.ok) {
-          appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked, sender: message.senderId, ...(confirmed.replacedSenders.length ? { replacedSenders: confirmed.replacedSenders } : {}) });
+          try {
+            appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked, sender: message.senderId, ...(confirmed.replacedSenders.length ? { replacedSenders: confirmed.replacedSenders } : {}) });
+          } catch (error) {
+            // The link is made and the code used: the audit's failure is said in the log, not as a links-file failure.
+            process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a Teams link was made but its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+          }
           // While replies are reviewed, linked people are answered by the shared agent: they're told so, at once.
           const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
           await sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, ...(reviewed ? { unreviewed: "teams_linked_reviewed" as const } : {}) });
