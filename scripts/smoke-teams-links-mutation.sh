@@ -133,6 +133,7 @@ the reset is offered while replies are reviewed|packages/mindstone-gateway/src/u
 EOT
 
 killed=0
+skipped=0
 survived=()
 broken=()
 while IFS='|' read -r name file find replace; do
@@ -140,6 +141,7 @@ while IFS='|' read -r name file find replace; do
   # TA20 needs macOS's immutable flag (chflags uchg); elsewhere the smoke skips it, so this mutant can't be killed there.
   if ! anchors_only && [[ "${name}" == "#772 a switch not saved has no second audit line" && "$(uname -s)" != "Darwin" ]]; then
     echo "skipped: ${name} (TA20 needs macOS: chflags uchg)"
+    skipped=$((skipped + 1))
     continue
   fi
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
@@ -181,7 +183,9 @@ rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_mod
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
-  echo "Teams links mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+  skip_note=""; [[ ${skipped} -eq 0 ]] || skip_note=", ${skipped} skipped (TA20 needs macOS)"
+  echo "Teams links mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken${skip_note}."
   exit 1
 fi
-echo "Teams links mutation check passed: all ${killed} mutants killed."
+skip_note=""; [[ ${skipped} -eq 0 ]] || skip_note=", ${skipped} skipped (TA20 needs macOS)"
+echo "Teams links mutation check passed: all ${killed} mutants killed${skip_note}."
