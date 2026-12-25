@@ -74,8 +74,8 @@ a refusal under approval isn't allowlisted|packages/mindstone-gateway/src/index.
 a group chat's file is read|packages/mindstone-gateway/src/connectors/teams.ts|  if (activity.conversation?.conversationType !== "personal") return [];|  void activity;
 a NUL byte is read as text|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (body.includes(0)) return unsupported("not text");|    void body;
 an empty file goes in the block|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (!file.text) continue;|    void file;
-a message with only empty files runs a turn|packages/mindstone-gateway/src/index.ts|    else if (!userText) return;|    else void userText;
-the token wait has no time limit|packages/mindstone-gateway/src/connectors/teams-files.ts|        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), signal);|        bearer = await options.token(`${start.origin}/.default`, tenantId);
+a message with only empty files gets no reply|packages/mindstone-gateway/src/index.ts|    else if (!userText) userText = TEAMS_ATTACHMENT_ONLY_TEXT;|    else if (!userText) return;
+the token wait has no time limit|packages/mindstone-gateway/src/connectors/teams-files.ts|        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));|        bearer = await options.token(`${start.origin}/.default`, tenantId);
 a file-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0) return undefined;|  if (!text) return undefined;
 EOT
 

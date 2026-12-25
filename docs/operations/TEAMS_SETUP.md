@@ -328,14 +328,14 @@ People can't chat with an Azure bot until it is part of a Teams app.
    **To let people send files to the bot in a 1:1 chat** (#785), set `"supportsFiles": true` on the bot
    (`bots[]`). Without it Teams doesn't show the attach control in a 1:1 chat with the bot. Microsoft's dates
    for file downloads ([Send and receive files](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4),
-   updated November 20, 2026):
+   last updated December 12, 2026):
    - **From January 15, 2027,** also declare the resource-specific permission `File.ReadSelected.User`
      under `authorization.permissions.resourceSpecific`:
      `"authorization": { "permissions": { "resourceSpecific": [ { "name": "File.ReadSelected.User", "type": "Application" } ] } }`.
      Before that date Teams rejects a manifest that
      declares it ("users can't install your app, and users who already have it stay on the previous
      version"), so don't add it earlier. An app set up before January 15 adds it and is published again
-     after that date.
+     after that date, and by March 1, 2027 (Microsoft: "Publish the updated manifest worldwide by March 1, 2027").
    - **From March 1, 2027,** a file download needs a token from a certificate, a federated identity
      credential or a managed identity: "a token acquired with a client secret gets HTTP 401". For any
      install that will take files, use the certificate (#480) rather than the client secret.
@@ -567,7 +567,9 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
 - **Files in a 1:1 chat reach the agent** (#785, with `supportsFiles` in the manifest, step 8). A text file
   (.txt, .md, .csv or .json, up to 1 MB, up to 5 in one message) is read, and its text goes in front of the
   message, as the Console puts a chat attachment's text: the agent, classification and the conversation's
-  history see it as they would from the Console. The file itself isn't kept. If any file in a message can't
+  history see it as they would from the Console. The file itself isn't kept. An empty file is left out, as the
+  Console leaves it out; a message with only empty files and no text is answered as the Console answers a file with no
+  message ("Please refer to the attached file(s)." is the turn's text). If any file in a message can't
   be read, the bot says so with one line (naming the file, except while replies wait for approval, when the
   line is the fixed text alone) and the message isn't sent to the agent:
   - "I can't read that file, ..." for a type that isn't read (a PDF or an Office file, for one), a file over

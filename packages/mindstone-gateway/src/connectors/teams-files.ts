@@ -26,6 +26,8 @@ export const TEAMS_FILE_MAX_COUNT = 5;
 /** Redirects followed for one download; one more is refused. */
 export const TEAMS_FILE_MAX_REDIRECTS = 5;
 const TEAMS_FILE_TIMEOUT_MS = 20_000;
+/** A file token that takes longer is no token: a pre-authorized address is still fetched. */
+const TEAMS_FILE_TOKEN_TIMEOUT_MS = 5_000;
 /** The query parameter of a pre-authorized download address (the SDK's PRE_AUTHORIZED_PARAM). */
 const PRE_AUTHORIZED_PARAM = "tempauth";
 /**
@@ -107,9 +109,8 @@ function extensionOf(file: ConnectorInboundFile): string {
 /** Settles as `promise` does, or rejects when `signal` aborts first. */
 function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    if (signal.aborted) return reject(signal.reason);
     const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
+    // Watched first, so a promise that rejects after the abort is never an unhandled rejection.
     promise.then(
       (value) => {
         signal.removeEventListener("abort", onAbort);
@@ -120,6 +121,8 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
         reject(error);
       },
     );
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -129,7 +132,7 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
  */
 export async function fetchTeamsAttachment(
   file: ConnectorInboundFile,
-  options: { token?: TeamsFileTokenProvider; conversationTenantId?: string; timeoutMs?: number } = {},
+  options: { token?: TeamsFileTokenProvider; conversationTenantId?: string; timeoutMs?: number; tokenTimeoutMs?: number } = {},
 ): Promise<TeamsFileRead> {
   const name = file.name;
   const unsupported = (why: string): TeamsFileRead => ({ ok: false, reason: "unsupported", name, why });
@@ -141,17 +144,15 @@ export async function fetchTeamsAttachment(
   if (problem) return unavailable(`its address is ${problem}`);
   const start = new URL(file.downloadUrl);
   const stubOrigins = stubFilesOrigins();
-  // One time limit covers the token request and the download with its redirects.
-  const signal = AbortSignal.timeout(options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS);
 
   let bearer: string | undefined;
   if (options.token) {
     const tenantId = file.tenantId || options.conversationTenantId;
     if (tenantId) {
       try {
-        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), signal);
+        // The token has its own time limit; one that fails or is late is no token.
+        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));
       } catch {
-        if (signal.aborted) return unavailable("the file token request timed out");
         bearer = undefined;
       }
     }
@@ -159,6 +160,8 @@ export async function fetchTeamsAttachment(
   // Only a pre-authorized address works without a token: SharePoint would refuse any other, so it isn't sent.
   if (!bearer && !preAuthorized(start)) return unavailable("no file token, and its address isn't pre-authorized");
 
+  // The download's time limit, with its redirects, starts after the token.
+  const signal = AbortSignal.timeout(options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS);
   let url = start;
   for (let hop = 0; ; hop += 1) {
     const stubHop = stubOrigins.has(url.origin);

@@ -12633,6 +12633,12 @@ export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
 /** #785: a file sent with a Teams message that can't be read for what it is (its type, its size, too many): change it. */
 export const TEAMS_FILE_UNSUPPORTED_TEXT =
   "I can't read that file, so I didn't send your message to the agent. I can read text files (.txt, .md, .csv, .json) up to 1 MB, up to 5 at a time.";
+/**
+ * #785: the turn's text when a Teams message has files but no text the model can see (only empty files, no message):
+ * the Console's stand-in for an attachment-only turn (packages/api/src/files/context.ts ATTACHMENT_ONLY_TEXT, set by
+ * applyAttachmentOnlyText), so the message is answered as the Console answers it.
+ */
+export const TEAMS_ATTACHMENT_ONLY_TEXT = "Please refer to the attached file(s).";
 /** #785: a file sent with a Teams message that couldn't be downloaded: try again. */
 export const TEAMS_FILE_UNAVAILABLE_TEXT = "I couldn't download that file, so I didn't send your message to the agent. Try sending it again.";
 /** #784: a running Teams turn's typing indicator: the first after this long (a reply that fast needs none), then again. */
@@ -13078,8 +13084,9 @@ async function handleConnectorInboundTurn(params: {
     const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
     if (!files.ok) return;
     if (files.block !== undefined) userText = `${files.block}\n${userText}`;
-    // Only empty files and no text: nothing to send, as a message with no text.
-    else if (!userText) return;
+    // Only empty files and no text: the Console's stand-in, so the turn is answered (the Console stores "" and sends
+    // the stand-in; here the stand-in is also the stored text).
+    else if (!userText) userText = TEAMS_ATTACHMENT_ONLY_TEXT;
   }
   const connectorUserLabel = labelEntry(connectorClassification.policy, { text: userText });
   appendTranscriptEntry({

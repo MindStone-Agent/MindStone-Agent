@@ -110,9 +110,14 @@ if (PHASE === "units") {
   const before = requests.length;
   same("FU", (await files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: async () => { throw new Error("no"); } })).reason, "unavailable", "a token provider that fails");
   same("FU", requests.length, before, "requests after a token provider failed, for a URL that isn't pre-authorized");
-  // A provider that never answers is cut off by the download's time limit (the race is this test's own guard).
-  const hung = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: () => new Promise(() => {}), timeoutMs: 1_000 });
-  same("FU", await Promise.race([hung.then((r) => r.reason), sleep(6_000).then(() => "still waiting")]), "unavailable", "a token provider that never answers");
+  // A provider that never answers is cut off by the token's own time limit (the race is this test's own guard): no
+  // token, so an address that isn't pre-authorized is refused, and a pre-authorized one is still fetched.
+  const hung = () => new Promise(() => {});
+  const hungPlain = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: hung, tokenTimeoutMs: 1_000 });
+  same("FU", await Promise.race([hungPlain.then((r) => r.reason), sleep(6_000).then(() => "still waiting")]), "unavailable", "a token provider that never answers");
+  const hungTempauth = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain?tempauth=${MARK}`, tenantId: "t" }, { token: hung, tokenTimeoutMs: 1_000 });
+  same("FU", await Promise.race([hungTempauth.then((r) => r.text ?? r.why), sleep(6_000).then(() => "still waiting")]), "SP-BYTES", "a pre-authorized address when the token provider never answers");
+  same("FU", requests.at(-1)?.authorization, null, "the Authorization header with no token");
   sp.close();
   storage.close();
   delete process.env.MINDSTONE_TEAMS_ALLOW_STUB;
@@ -243,7 +248,8 @@ if (PHASE === "main") {
     const onlyPrompt = modelCalls().at(-1).prompt ?? "";
     if (!onlyPrompt.includes(block("notes.txt", TEXT))) F("F1", `a file-only message's turn doesn't carry the file: ${JSON.stringify(onlyPrompt.slice(-300))}`);
   }
-  // F1e: an empty file is left out as the Console leaves it out; only an empty file and no text: no turn.
+  // F1e: an empty file is left out as the Console leaves it out; only an empty file and no text: the Console's
+  // stand-in text, and the turn is answered.
   {
     const calls = modelCalls().length;
     const replies = await send("F1e", activity(dm("f1e"), "personal", "F1E-MARK hello", [attachment("empty.txt", "empty")]));
@@ -251,19 +257,15 @@ if (PHASE === "main") {
     same("F1e", modelCalls().length, calls + 1, "model calls");
     const prompt = modelCalls().at(-1).prompt ?? "";
     if (!prompt.includes("F1E-MARK hello") || prompt.includes("empty.txt") || prompt.includes("Attached document(s)")) F("F1e", "the turn with an empty file isn't the message alone");
-    // Only an empty file: the file is fetched (the path ran), then nothing is sent and no model is called.
-    const fetched = (await fileRequests()).filter((r) => r.id === "empty").length;
-    const res = await fetch(`${STUB}/_test/send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: `${BASE}/api/messages`, activity: activity(dm("f1e-only"), "personal", undefined, [attachment("empty.txt", "empty")]), jwt: {} }) });
-    same("F1e", (await res.json()).status, 200, "the gateway's answer to a message with only an empty file");
-    const until = Date.now() + 10_000;
-    while (Date.now() < until && (await fileRequests()).filter((r) => r.id === "empty").length === fetched) await sleep(150);
-    same("F1e", (await fileRequests()).filter((r) => r.id === "empty").length, fetched + 1, "downloads of the empty file in a message with only it");
-    await sleep(3_000);
-    same("F1e", (await sentList()).filter((entry) => entry.conversationId === dm("f1e-only")).length, 0, "replies to a message with only an empty file");
-    same("F1e", modelCalls().length, calls + 1, "model calls for a message with only an empty file");
+    const only = await send("F1e", activity(dm("f1e-only"), "personal", undefined, [attachment("empty.txt", "empty")]));
+    if (!only.length || !String(only[0]).startsWith("CHAT-REPLY-OK")) F("F1e", `the reply to a message with only an empty file: ${JSON.stringify(only)}`);
+    same("F1e", modelCalls().length, calls + 2, "model calls for a message with only an empty file");
+    const onlyPrompt = modelCalls().at(-1).prompt ?? "";
+    if (!onlyPrompt.includes(gw.TEAMS_ATTACHMENT_ONLY_TEXT) || onlyPrompt.includes("Attached document(s)")) F("F1e", "the turn for only an empty file isn't the Console's stand-in");
   }
   // F2: addresses refused without a request. The hosts are .invalid: a mutant that let one through can't reach a
-  // real host (FU holds the SharePoint host rules on the parsed hostname, with no request).
+  // real host (FU holds the SharePoint host rules on the parsed hostname, with no request). The http row is off the
+  // SharePoint suffix too, so FU holds the https rule alone.
   {
     const requests = (await fileRequests()).length;
     for (const [i, url] of [`https://contoso.sharepoint.com.invalid/f?tempauth=${MARK}`, `http://contoso.sharepoint.com.invalid/f?tempauth=${MARK}`].entries()) {
