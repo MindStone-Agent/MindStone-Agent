@@ -561,8 +561,8 @@ permission (`admin/permissions.json`).
 - **The agent cap moves here.** #391's host-only `multiUser.maxAgentsPerUser` seeds both
   `users.agents.max` and `admins.agents.max` while the policy doesn't set them. The first write puts both
   caps into the file (the seeded values, unless that write sets them). Design decision: the cap's
-  range is the range `multiUser.maxAgentsPerUser` accepts today (1 to 1000, `MAX_AGENTS_PER_USER_LIMIT`
-  in `user-agent-index.ts`), so any value that key holds seeds the file as it is and none is clamped. `mindstone doctor` then says the config key is
+  range is inherited from `multiUser.maxAgentsPerUser`, which accepts 1 to 1000
+  (`MAX_AGENTS_PER_USER_LIMIT`, checked at `packages/mindstone-core/src/wizard/config.ts:310`), so any value that key holds seeds the file as it is and none is clamped. `mindstone doctor` then says the config key is
   ignored and can be removed, and config validation keeps accepting it, so an install mid-upgrade
   doesn't fail. Nothing else #395 adds lives in config.
 
