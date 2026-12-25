@@ -576,6 +576,10 @@ and its name is "Documents". The Console's Documents page uses it.
     that lists none is given every shared knowledge base, this one included.
   - With `knowledgebases.recall.enabled` set to `false`, or `memory.autoRecall`
     set to `false`, nothing is recalled.
+  - A User's agent (multi-user installs) recalls and searches its own
+    Documents knowledge base, under `agents/<id>/knowledgebases/documents`,
+    never this one: only its own files, with links refused, and never a folder
+    or URL source its `kb.json` names (#530).
 - **Limits.** The same as a private knowledge base: 5 MiB of text a
   document, 200 documents and 5 MiB in all, 7,000 index entries.
 - **Removing.** A document that was uploaded is removed by its id. When the

@@ -46,7 +46,7 @@ set -euo pipefail
 # And in real turns again:
 #   K9 a User agent's Documents reads only its own files (what uploads write): folder and URL sources its kb.json names
 #      are left out of recall and kb_search (control: its index holds their entries)
-#   S1 no KB reader outside the allowlist: every call of a KB reading function in packages/*/src is counted per file and
+#   R1 no KB reader outside the allowlist: every call of a KB reading function in packages/*/src is counted per file and
 #      must match the list below exactly, so a new reader, or one more call in a listed file, fails here
 # Binds gateway port base+135 (serialize per smoke protocol); starts the model stub on a free port.
 
@@ -500,7 +500,7 @@ node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
 
 node "${UNIT_DIR}/sink.mjs" late || fail K5 "the turn's knowledge bases read directly (see above)"
 
-# S1: every call of a KB reading function in packages/*/src (not dist, not tests), counted per file, must match this
+# R1: every call of a KB reading function in packages/*/src (not dist, not tests), counted per file, must match this
 # list exactly. A reader that isn't the turn's one decision would read the install's knowledge bases for whatever turn
 # reaches it; this makes adding one a deliberate change to the list, with its reason. A call under another name (an
 # aliased import) isn't seen here: for KB recall the types still allow only knowledgebasesForTurn's output.
@@ -549,7 +549,7 @@ for (const pkg of readdirSync(join(root, "packages")).sort()) {
   const src = join(root, "packages", pkg, "src");
   try { if (statSync(src).isDirectory()) walk(src); } catch { /* a package without sources */ }
 }
-if (files.length < 100) { console.error(`FAIL S1: control: only ${files.length} source files found under packages/*/src`); process.exit(1); }
+if (files.length < 100) { console.error(`FAIL R1: control: only ${files.length} source files found under packages/*/src`); process.exit(1); }
 const got = new Map();
 for (const file of files) {
   const text = readFileSync(file, "utf8");
@@ -562,9 +562,9 @@ for (const file of files) {
 const wrong = [];
 for (const [key, count] of got) if (want.get(key) !== count) wrong.push(`${key}: ${count} call(s), the list allows ${want.get(key) ?? 0}`);
 for (const [key, count] of want) if (!got.has(key)) wrong.push(`${key}: no call, the list has ${count} (remove the line)`);
-if (wrong.length) { console.error(`FAIL S1: a KB reader outside the allowlist: ${wrong.join("; ")}`); process.exit(1); }
-console.log(`S1 ok (${got.size} listed readers in ${files.length} source files)`);
+if (wrong.length) { console.error(`FAIL R1: a KB reader outside the allowlist: ${wrong.join("; ")}`); process.exit(1); }
+console.log(`R1 ok (${got.size} listed readers in ${files.length} source files)`);
 JS
-node "${UNIT_DIR}/readers.mjs" || fail S1 "the KB reader allowlist (see above)"
+node "${UNIT_DIR}/readers.mjs" || fail R1 "the KB reader allowlist (see above)"
 
 echo "User agent knowledge bases smoke test passed."

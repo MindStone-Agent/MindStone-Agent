@@ -474,6 +474,26 @@ https://github.com/MindStone-Agent/MindStone-Agent/issues/766). Today no grant c
 private knowledge base, so none reaches a `ua-` agent. #766 decides how one is granted, and applies
 #395's intersection with the User's knowledge base grants.
 
+**One decision for a turn's knowledge bases (#530).** `knowledgebasesForTurn`
+(`packages/mindstone-core/src/knowledgebase/turn.ts`) decides which knowledge base folders a turn
+reads, from the turn's agent store, its audience, its components and the agent's grants. KB recall,
+`kb_search` and the core chat turn read only its output, and `kb_search` names a knowledge base from
+the folder its documents were read from. The rules:
+
+- The default store (the default agent and every configured agent) reads what it read before: the
+  install's knowledge bases with the persona's list and a workflow step's narrowing, then the persona's
+  private knowledge bases on the turns that may have them. Grants don't apply to it.
+- A `ua-` agent's store reads only on its owner's turn (`agent_owner`); any other audience reads no
+  knowledge base. It reads its own Documents knowledge base, the folder the upload routes write, with
+  links refused; then the install knowledge bases its `knowledgebases.available` grant names, never the
+  install's `documents`. Production grants name none until #395. The persona knowledge base grant is
+  empty until #766 defines it, and the turn's persona lists are not read for this store.
+- A `ua-` agent's Documents reads its own files only: the documents in its own `sources` folder. Folder
+  and URL sources its `kb.json` names are left out of recall and `kb_search`.
+
+A source check in `npm run smoke:user-agent-kb` (R1) counts every call of a knowledge base reading
+function in `packages/*/src` against an exact list, so a new reader is a deliberate change to that list.
+
 ### 4.4 What an Admin can and cannot see
 
 | An Admin can see | An Admin cannot see, through any MindStone surface |
