@@ -15,7 +15,8 @@ import { join } from "node:path";
  * TEAMS_LINK_CONFIRM_ATTEMPTS_PER_WINDOW tried per sender in TEAMS_LINK_WINDOW_MS. Only its SHA-256 is stored, compared
  * in constant time; the code is never written in clear or logged. The caller accepts it only in a 1:1 chat, as the whole
  * message, and never passes it to a model; a live code anywhere else (inside other text, or in a group chat or channel)
- * is thrown away and the message isn't stored.
+ * is thrown away and the message isn't stored. That discard check has no rate limit: a hit burns the code instead of
+ * linking, and at 80 bits guessing is worthless.
  *
  * **Sources.** `resolveTeamsLink` reads the links made with a code. When Entra sign-in for the Console lands (#393), a
  * second source (an account signed in through Entra, matched by tenant and object id) plugs in beside it and returns
@@ -112,29 +113,45 @@ function showCode(canonical: string): string {
   return canonical.match(/.{4}/g)!.join("-");
 }
 
-/** A code as shown: four groups of four base32 characters, joined by dashes (case ignored). */
-const CODE_SHAPE = "([A-Za-z2-7]{4})-([A-Za-z2-7]{4})-([A-Za-z2-7]{4})-([A-Za-z2-7]{4})";
-const CODE_ALONE = new RegExp(`^\\s*${CODE_SHAPE}\\s*$`);
-const CODE_WITHIN = new RegExp(`(?<![A-Za-z0-9-])${CODE_SHAPE}(?![A-Za-z0-9-])`, "g");
-/** The most code-shaped pieces of one message that are checked against the live codes. */
-const CODES_CHECKED_PER_MESSAGE = 5;
+/**
+ * A message as a person typed it: compatibility forms folded (NFKC, so full-width letters and most dash forms become
+ * plain ones), invisible format characters taken out, and HTML tags and non-breaking spaces (a rich-text paste in
+ * Teams) turned into spaces.
+ */
+function plainTextOf(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
+    .replace(/\p{Cf}/gu, "");
+}
+
+const GROUP = "([A-Za-z2-7]{4})";
+/** A dash between groups: the hyphen or another dash form (hyphen to horizontal bar, the minus sign). */
+const DASH = "[-\\u2010-\\u2015\\u2212]";
+/** The confirm's form: the code as shown, four groups joined by dashes, alone in the message (case ignored). */
+const CODE_ALONE = new RegExp(`^\\s*${GROUP}${DASH}${GROUP}${DASH}${GROUP}${DASH}${GROUP}\\s*$`);
+/**
+ * Anything that might be a code typed another way (spaces, no separators, dots, underscores or dashes between the
+ * groups), for the discard check only: it is only ever hashed and looked up, so a false match costs nothing. Every
+ * start at a word boundary is tried (the lookahead overlaps), so a code after other four-letter words is still seen.
+ */
+const SEP = "[\\s_.\\-\\u2010-\\u2015\\u2212]{0,3}";
+const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${GROUP}${SEP}${GROUP}${SEP}${GROUP}${SEP}${GROUP}(?![A-Za-z0-9]))`, "g");
 
 /**
  * The canonical code when a message is a code and nothing else, or undefined. Only the shown form counts (four
  * groups joined by dashes): ordinary words, even four words of four letters, are never taken for a code.
  */
 export function teamsLinkCodeIn(text: string): string | undefined {
-  const match = CODE_ALONE.exec(text);
+  const match = CODE_ALONE.exec(plainTextOf(text));
   return match ? `${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase() : undefined;
 }
 
-/** Every code-shaped piece of a message (at most CODES_CHECKED_PER_MESSAGE), canonical, for the discard check. */
+/** Every piece of a message that might be a code, however it was typed, canonical, for the discard check. */
 export function teamsLinkCodesWithin(text: string): string[] {
   const found = new Set<string>();
-  for (const match of text.matchAll(CODE_WITHIN)) {
-    found.add(`${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase());
-    if (found.size >= CODES_CHECKED_PER_MESSAGE) break;
-  }
+  for (const match of plainTextOf(text).matchAll(CODE_LOOSE)) found.add(`${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase());
   return [...found];
 }
 
@@ -266,21 +283,23 @@ export function refreshTeamsLinkRole(dataDir: string, userId: string, role: Team
 }
 
 /**
- * Throw away a live code that was posted where others can read it (a group chat or a channel): it can't be used
- * after that, and the User gets a new one. True when a code matched. Every hash is compared in constant time.
+ * Throw away every live code among these, posted where others can read it (a group chat or a channel) or inside other
+ * text: it can't be used after that, and the User gets a new one. Returns how many matched. The file is read once.
  */
-export function discardTeamsLinkCode(dataDir: string, canonicalCode: string): boolean {
+export function discardTeamsLinkCodes(dataDir: string, canonicalCodes: readonly string[]): number {
+  if (canonicalCodes.length === 0) return 0;
   const file = readLinksFile(dataDir);
-  const wanted = Buffer.from(hashCode(canonicalCode), "hex");
-  let found: string | undefined;
-  for (const hash of Object.keys(file.codes)) {
-    const stored = Buffer.from(hash, "hex");
-    if (stored.length === wanted.length && timingSafeEqual(stored, wanted)) found = hash;
+  let discarded = 0;
+  // A lookup by hash, not a constant-time compare: a hit is said in the reply anyway, and it only ever burns the code.
+  for (const candidate of canonicalCodes) {
+    const hash = hashCode(candidate);
+    if (Object.hasOwn(file.codes, hash)) {
+      delete file.codes[hash];
+      discarded += 1;
+    }
   }
-  if (!found) return false;
-  delete file.codes[found];
-  writeLinksFile(dataDir, file);
-  return true;
+  if (discarded > 0) writeLinksFile(dataDir, file);
+  return discarded;
 }
 
 /**

@@ -110,7 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { confirmTeamsLinkCode, discardTeamsLinkCode, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -12614,7 +12614,7 @@ export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Te
 export const TEAMS_LINK_GROUP_TEXT =
   "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Account, Microsoft Teams).";
 export const TEAMS_LINK_ALONE_TEXT =
-  "That message had a link code in it, so I didn't read it, and the code no longer works. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it to me on its own.";
+  "That message had a link code in it, with other text or not typed exactly as shown, so I didn't read it, and the code no longer works. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it to me on its own, exactly as shown, with its dashes.";
 export const TEAMS_LINKS_UNAVAILABLE_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
 export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this install right now. Tell your MindStone Admin.";
 export const TEAMS_AGENT_UNAVAILABLE_TEXT =
@@ -12717,7 +12717,7 @@ async function teamsUserTurn(params: {
     if (within.length > 0) {
       let discarded = 0;
       try {
-        for (const candidate of within) if (discardTeamsLinkCode(dataDir, candidate)) discarded += 1;
+        discarded = discardTeamsLinkCodes(dataDir, within);
       } catch (error) {
         linkStoreBroken(error);
         if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);
@@ -13023,7 +13023,8 @@ async function handleConnectorInboundTurn(params: {
       // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
       recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
       // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
-      const setupAudience: RouteAudience = (userTurn ? userTurn.role === "admin" : ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId))) ? "owner" : "non_owner";
+      // A linked person's turn never gets the Admin's line (where setup is): their link's role only picks a default.
+      const setupAudience: RouteAudience = !userTurn && ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
       replyText = setupIncompleteText(setupAudience);
       // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
       recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
@@ -13043,7 +13044,7 @@ async function handleConnectorInboundTurn(params: {
       // only to the owner in a direct message; a shared or owner channel is read by others. The turn's log line and
       // transcript event are the route's, one each, so this adds neither.
       recordFailure("an inbound message was not answered by a model: the provider refused it because the account is out of quota");
-      const quotaAudience: RouteAudience = (userTurn ? userTurn.role === "admin" : ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId))) ? "owner" : "non_owner";
+      const quotaAudience: RouteAudience = !userTurn && ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
       const refusal = providerQuotaOf(routed.body);
       replyText = refusal ? providerQuotaText(quotaAudience, refusal) : PROVIDER_QUOTA_USER_TEXT;
     } else if (routed.status !== 200) {

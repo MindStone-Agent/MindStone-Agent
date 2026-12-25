@@ -582,7 +582,8 @@ nothing is taken for a code, and every message is answered as before.
 1. In MindStone Console, open **Settings, Account, Microsoft Teams** and choose **Get a link code**. The
    code is four groups of four letters and digits joined by dashes, as shown, and it works once, for 10
    minutes.
-2. In Teams, open a **1:1 chat** with the bot and send the code as the whole message (upper or lower case).
+2. In Teams, open a **1:1 chat** with the bot and send the code as the whole message, with its dashes
+   (upper or lower case; a pasted code with formatting, or another dash such as an en dash, works too).
    The bot answers that the account is linked. That message never reaches a model and is never stored in
    a conversation.
 3. Back in the Console, the card shows the Teams name that linked. Choose which of their agents answers in
@@ -593,8 +594,9 @@ nothing is taken for a code, and every message is answered as before.
 
 - **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
   code it sends is ignored.
-- **A code anywhere but alone in a 1:1 chat stops working.** In a group chat or a channel others can read
-  it, and inside other text it would be stored with that text. So the bot throws the code away, doesn't
+- **A code anywhere but alone in a 1:1 chat, as shown, stops working.** In a group chat or a channel others
+  can read it, and inside other text it would be stored with that text. A code typed another way (with
+  spaces or without its dashes) counts too: it is never confirmed, and it is thrown away the same way. So the bot throws the code away, doesn't
   store the message or pass it to a model, and (in a 1:1 chat, or when @mentioned) says why. Get a new
   code and send it alone in a 1:1 chat. Text that only looks like a code (four dashed groups that aren't a
   live code) is an ordinary message.

@@ -371,6 +371,23 @@ if (PHASE === "links") {
     same("TL11", (await linkOf("user-y")).linked, true, "user-y is still linked to Y");
   }
 
+  // TL14: a live code typed another way (spaces, no separators, inside other text with an en dash): never confirmed,
+  // and thrown away, never stored, never given to a model. Z is past its confirm limit (TL5): the discard check has none.
+  for (const [label, shape] of [
+    ["with spaces", (c) => c.replace(/-/g, " ")],
+    ["with no separators", (c) => c.replace(/-/g, "")],
+    ["with en dashes inside other text", (c) => `TL14-MARK my code is ${c.replace(/-/g, "\u2013")} ok`],
+    ["after other four-letter words", (c) => `TL14-MARK will meet ${c.replace(/-/g, " ")} soon`],
+  ]) {
+    const live = await code("TL14", "user-q");
+    const before = modelRecords().length;
+    same("TL14", await dm("TL14", AAD.Z, shape(live)), [T.TEAMS_LINK_ALONE_TEXT], `a live code ${label}`);
+    same("TL14", modelRecords().length, before, `model calls for a live code ${label}`);
+    same("TL14", Object.values(linksFile().codes).filter((entry) => entry.userId === "user-q").length, 0, `user-q's codes after a live code ${label}`);
+  }
+  same("TL14", storedIn("TL14-MARK"), nowhere, "where the messages with a live code were stored");
+  same("TL14", (await linkOf("user-q")).linked, false, "user-q after its codes were thrown away");
+
   // TR7: the User's unlink.
   {
     const removed = await call("DELETE", "/user/teams/link", as("user-y"));
@@ -400,6 +417,10 @@ if (PHASE === "links") {
     same("TR10", modelRecords().length, before, "model calls");
     same("TR10", storedIn("TR10-MARK"), nowhere, "where the message was stored");
     same("TR10", (await issue("user-x")).status, 503, "a code request with the links file broken");
+    // Code-shaped text from an unlinked sender can't be checked either: never passed on to a model or stored.
+    same("TR10", await dm("TR10", AAD.Z, "TR10B-MARK AAAA-BBBB-CCCC-DDDD please"), [T.TEAMS_LINK_BROKEN_TEXT], "code-shaped text with the links file broken");
+    same("TR10", modelRecords().length, before, "model calls after the code-shaped text");
+    same("TR10", storedIn("TR10B-MARK"), nowhere, "where the code-shaped text was stored");
     writeFileSync(path, saved);
   }
 
@@ -408,7 +429,7 @@ if (PHASE === "links") {
     const files = [...filesUnder(process.env.MINDSTONE_AGENT_RUNTIME_DIR), ...filesUnder(LOG_DIR)];
     for (const shown of codes) {
       const canonical = shown.replace(/-/g, "");
-      for (const form of [shown, canonical, canonical.toLowerCase()]) {
+      for (const form of [shown, canonical, canonical.toLowerCase(), shown.replace(/-/g, " "), shown.replace(/-/g, "\u2013")]) {
         const found = holding(files, form);
         if (found.length) F("TL9", `a code was written to ${found.join(", ")}`);
       }
@@ -419,7 +440,8 @@ if (PHASE === "links") {
 } else if (PHASE === "reset") {
   // TR9: the owner reset, with classification on. A new process: the confirm limits start again.
   const cx = await code("TR9", "user-x");
-  same("TR9", await dm("TR9", AAD.X, cx), [LINKED], "relinking X");
+  // A rich-text paste with en dashes is the code as shown: it confirms.
+  same("TR9", await dm("TR9", AAD.X, `<p>${cx.replace(/-/g, "\u2013")}</p>`), [LINKED], "relinking X from a rich-text paste with en dashes");
   await dm("TR9", AAD.X, "TR9-BEFORE hello");
   const before = holding(filesUnder(userStore("ua-x1")), "TR9-BEFORE");
   if (before.length === 0) F("TR9", "the message before the reset was not stored in ua-x1");
