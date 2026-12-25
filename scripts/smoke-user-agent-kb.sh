@@ -34,7 +34,7 @@ set -euo pipefail
 #      a persona's KB list and its private KB; the install's handbook has a folder source, a URL source, a source file
 #      that is a link and an index.json that is a link, which the default store reads as before; a workflow step's list
 #      still narrows them, and its ids are matched against the install folder, with recall off too
-#   K7 a link in the agent's own Documents KB is never followed: with its index.json a link to an install KB's index,
+#   K7 a link in the agent's own Documents KB is never followed: with its index.json a link to an index on the host,
 #      recall doesn't read it, and kb_search reads nothing of the install's in its place (control: the real file is
 #      found first)
 # The turn's knowledge bases are decided in one place, knowledgebasesForTurn (knowledgebase/turn.ts). Checked on it
@@ -409,8 +409,9 @@ if (process.argv[2] === "early") {
   console.log("K8 ok");
   // K10: the readers take only what knowledgebasesForTurn made. A spread copy with one more folder, a JSON copy and a
   // literal are each refused before anything is read; the output can't be changed in place either.
+  // Its own content is the other checks': here only whether a reader takes an object or refuses it.
   const real = sink(atlas, "agent_owner", {}, NO_GRANT);
-  if (!text(real).includes("HERON-OWN-A1")) F("K10", "control: the output of knowledgebasesForTurn is not read");
+  try { core.discoverKnowledgebaseRecall(real); core.createKnowledgebaseRecallProvider(real); } catch (error) { F("K10", `control: a reader refused the output of knowledgebasesForTurn: ${error.message}`); }
   const install = { ...real.folders[0], kind: "install", dir: join(D, "knowledgebases"), only: undefined, ownFilesOnly: false };
   const forged = [
     ["a spread copy with the install folder added", { ...real, folders: [...real.folders, install] }],
@@ -430,7 +431,6 @@ if (process.argv[2] === "early") {
     try { change(); } catch { refused = true; }
     if (!refused) F("K10", `the output of knowledgebasesForTurn could be changed in place: ${label}`);
   }
-  if (text(real).includes("HERON-A1-EXTRA") || text(real).includes("HERON-INSTALL-DOCS")) F("K10", "the output read more after a change in place");
   console.log("K10 ok");
 } else {
   // K5: a grant reaches only the install KB it names, never the install's Documents even when it is named, and reads
@@ -482,7 +482,7 @@ start_gateway() {
 start_gateway K1
 
 cat >"${UNIT_DIR}/gateway.mjs" <<'JS'
-import { readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signFor } from "./identity.mjs";
 const D = process.env.DATA;
@@ -582,12 +582,15 @@ console.log("K6 ok");
 const real = await turn("K7", "user", "user-one", "mindstone/ua-a2", "k7-real", "K7 what is the heron plan for Beacon");
 if (!real.prompt.includes("HERON-OWN-A2")) F("K7", "control: Beacon does not recall its own Documents");
 const ownIndex = join(D, "agents", "ua-a2", "knowledgebases", "documents", "index.json");
+// The link is to an index on the host that names the agent's own source files with the install's text in them: an
+// index naming files that aren't in the agent's own sources folder is left out for that alone (K9), so only a link check
+// stops this one.
+const hostIndex = join(D, "install-host", "a2-index.json");
+writeFileSync(hostIndex, readFileSync(ownIndex, "utf8").replaceAll("HERON-OWN-A2", "HERON-INSTALL-SHARED"));
 rmSync(ownIndex);
-// The link is to the handbook's index: its entries are whole host-placed sources. An index of uploaded parts would be
-// read and still show nothing, since recall leaves out a part whose file isn't in the KB's own sources folder.
-symlinkSync(join(D, "knowledgebases", "handbook", "index.json"), ownIndex);
+symlinkSync(hostIndex, ownIndex);
 const linkedRecall = await turn("K7", "user", "user-one", "mindstone/ua-a2", "k7-link", "K7 what is the heron plan for Beacon now");
-for (const mark of ["HERON-INSTALL-SHARED", "HERON-INSTALL-DOCS"]) if (linkedRecall.all.includes(mark)) F("K7", `recall followed a link in the agent's own Documents to an install knowledge base's index (${mark})`);
+for (const mark of ["HERON-INSTALL-SHARED", "HERON-INSTALL-DOCS"]) if (linkedRecall.all.includes(mark)) F("K7", `recall followed a link in the agent's own Documents to an index on the host (${mark})`);
 // kb_search on the same turn's store. On main a User agent's recall reads with links refused (load.ts), a KB holding a
 // link is left out whole, and a turn with nothing to search isn't offered kb_search (kb-search-tool.ts). So this half
 // passes because the tool is absent, and fails if kb_search reads anything of the install's in its place.
