@@ -578,7 +578,7 @@ connector uses (`routing.defaultAgentId`), linked or not.
 
 **How a person links:**
 
-1. In MindStone Console, open **Settings, Teams** and choose **Get a link code**. The code is four groups
+1. In MindStone Console, open **Settings, Account, Microsoft Teams** and choose **Get a link code**. The code is four groups
    of four letters and digits, and it works once, for 10 minutes.
 2. In Teams, open a **1:1 chat** with the bot and send the code as the whole message. The bot answers that
    the account is linked. The code never reaches a model and is never stored in a conversation.
@@ -598,7 +598,7 @@ connector uses (`routing.defaultAgentId`), linked or not.
 **Limits:** a person can ask for 5 codes in 10 minutes, and a Teams account can send 5 codes in 10
 minutes. Past either, they wait.
 
-**Unlinking and revoking:** a person can unlink in **Settings, Teams**. An Admin sees every link (the
+**Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. An Admin sees every link (the
 account, when and how it was linked, the agent chosen; never a message) on the **Users** page and can
 revoke one there. Disabling or deleting an account in the Console revokes its link. After an unlink or a
 revoke, the next message from that Teams account is answered as before linking.

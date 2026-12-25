@@ -12604,16 +12604,16 @@ type TeamsUserTurn =
   | { kind: "user"; userId: string; role: TeamsLinkRole; agentId: string; store: { ok: true; paths: AgentPaths; record?: UserAgentRecord }; sessionKey: string };
 
 export const TEAMS_LINKED_TEXT =
-  "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Teams). Group chats and channels are unchanged.";
-export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Get a new one in MindStone Console (Settings, Teams) and send it here within 10 minutes.";
+  "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
+export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it here within 10 minutes.";
 export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Teams account. Wait 10 minutes, then send a new code.";
 export const TEAMS_LINK_GROUP_TEXT =
-  "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Teams).";
+  "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Account, Microsoft Teams).";
 export const TEAMS_LINK_OFF_TEXT = "Linking a Teams account to a MindStone account isn't turned on for this install.";
 export const TEAMS_LINKS_UNAVAILABLE_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
 export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this install right now. Tell your MindStone Admin.";
 export const TEAMS_AGENT_UNAVAILABLE_TEXT =
-  "The agent you chose for Teams isn't available. Choose one in MindStone Console (Settings, Teams), then send your message again.";
+  "The agent you chose for Teams isn't available. Choose one in MindStone Console (Settings, Account, Microsoft Teams), then send your message again.";
 /**
  * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
  * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
