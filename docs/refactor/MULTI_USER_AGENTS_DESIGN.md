@@ -335,9 +335,14 @@ parameters. Its answer is the only way to get the store type the route bodies (`
 conversation plan and the working note have one body each, mounted twice: the admin routes resolve the default store
 only, whoever asks, and `/user/agents/<ua-id>/conversations/<id>/plan` and `/working-note` resolve the named agent's
 store for its owner only (an Admin reaches their own User agents here), with the session key built from the signed
-user as the turn builds it, never taken from the request. Those routes take a signed User identity only, check the
-id's format before any lookup, and give everyone else the turn's 404, with the same status, body and headers. A
-source scan in CI fails a route that reads per-agent data without the sink. Rows 7, 8 and 18 (the learned list,
+user as the turn builds it, never taken from the request. Those routes take a signed User identity (the install
+caller gets `user_required`, as on every `/user` route), check the id's format before any lookup, and give everyone
+else the turn's 404, with the same status, body and headers. A source scan in CI (`smoke:agent-data-routes`, check
+S) covers the gateway's `src` folder and its subfolders: it fails when a listed per-agent reader is called by name,
+through `.call`, `.apply` or `x["name"]`, under an import alias, or referenced without a call, outside its allowlist;
+when a route body calls one without the sink's store; and when a cast that could forge the store type appears
+outside the sink. A reader reached by a name built at run time or re-exported under another name, and a store forged
+through a type alias or an untyped value, are a residual it doesn't catch. Rows 7, 8 and 18 (the learned list,
 weights, files out) follow in the next slices.
 
 ### 4.2 Target entities

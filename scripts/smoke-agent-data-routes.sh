@@ -12,25 +12,35 @@ set -euo pipefail
 #   D0 the default store as today: the admin plan and working note routes, for the Admin, a User and the install
 #      caller, with Users' agents on and off. Each answer is recorded (D0_OUT); with D0_BASE (a file a run against the
 #      base commit recorded), every answer and the default store's file list must be the same bytes
-#   I  the `/user` data routes take a signed User identity only: the service token with no signature gets 401
-#      identity_signature_required, and headers sent unsigned, a signature that doesn't verify and one in the chat scope
-#      are refused by the identity check, each before any agent is looked up (no audit line, nothing changed), for a
+#   I  the `/user` data routes take a signed User identity: the service token naming no user is the install caller and
+#      gets 400 user_required, the same bytes as every /user route; headers sent unsigned get 401
+#      identity_signature_required, a signature that doesn't verify 401 identity_signature_invalid and one in the chat
+#      scope 403, each from the identity check before any agent is looked up (no audit line, nothing changed), for a
 #      real id and an unknown id alike
+#   IB the mount's own signature check (the backstop): a request recorded as unsigned, called on the routes directly
+#      as if the identity check had let it through, still gets 401 identity_signature_required before any lookup
+#   FMT the id format the sink checks before any lookup: traversal, encoded, malformed, non-ua- and over-long ids are
+#      refused, real ids up to 64 characters accepted
 #   P  the plan: each owner reads and clears their own agent's plan; the other User and the Admin get the 404 on it,
 #      with nothing cleared; a conversation is keyed from the caller, so User two's conversation on User one's agent
 #      is never found; the admin route reads and clears the default store only, as today
 #   W  the working note: each owner reads their own agent's note; a `sessionKey` query on the owner route is ignored;
 #      the other User and the Admin get the 404; the admin route reads the default store only, so a key naming a User
 #      agent's conversation answers as an unknown key does
-#   X  one answer for an agent the caller can't use: another User's id, the Admin's, an unknown id, a removed one and
-#      a malformed one get the same status, body and headers (compared byte for byte, with only Date left out) on every
-#      route and method, and each audit line says agent_unavailable
+#   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
+#      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
+#      only Date left out) on every route and method, and each audit line says agent_unavailable
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
-#   S  the guard (a source scan, run last): every per-agent helper call in agent-data-routes.ts reads `store.paths`;
-#      every other call in packages/mindstone-gateway/src is on an exact allowlist; each data route calls the sink
-#      first; only the sink builds an AgentDataStore; the sink checks the id's format before its lookup
+#   S  the guard (a source scan, run last), then its own rows on seeded copies of the source (GS). What it catches:
+#      a listed per-agent reader called by name, through `.call` or `.apply`, through `x["name"]`, under an import
+#      alias, or referenced without a call (held in a variable, passed along), anywhere in packages/mindstone-gateway/src
+#      and its subfolders and not on the exact allowlist; a call in agent-data-routes.ts without `store.paths`; a data
+#      route that doesn't call the sink first; a cast that could forge an AgentDataStore (`as AgentDataStore`, `as
+#      unknown as AgentDataStore`, `as any` in a file that names the type) outside the sink. Residual, not caught: a
+#      reader reached by a name built at run time or through another module's re-export under a new name, and a store
+#      forged through a type alias, an angle-bracket cast or an untyped value
 #   Binds gateway port base+152 (serialize per smoke protocol).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -268,8 +278,10 @@ await group("I", async () => {
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
   for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")]]) {
+    // The service token naming no user is the install caller, which owns nothing: the same 400 bytes as every /user route.
     const bare = await raw(method, target, ADMIN_TOKEN);
-    if (bare.status !== 401 || bare.json?.code !== "identity_signature_required") F("I", `the service token with no signature, ${method} ${target}: ${bare.status} ${JSON.stringify(bare.json) ?? bare.text}`);
+    const bareRoute = await raw("PATCH", "/user/agents/ua-a1", ADMIN_TOKEN);
+    if (bare.status !== 400 || bare.json?.code !== "user_required" || bare.text !== bareRoute.text || bare.compared !== bareRoute.compared) F("I", `the service token naming no user, ${method} ${target}: ${bare.status} ${JSON.stringify(bare.json) ?? bare.text} (PATCH /user/agents/ua-a1: ${bareRoute.status} ${JSON.stringify(bareRoute.json) ?? bareRoute.text})`);
     const unsigned = await raw(method, target, ONE, { sign: false });
     if (unsigned.status !== 401 || unsigned.json?.code !== "identity_signature_required") F("I", `headers sent unsigned, ${method} ${target}: ${unsigned.status} ${JSON.stringify(unsigned.json) ?? unsigned.text}`);
     const signed = signFor(method, target, ONE);
@@ -282,6 +294,37 @@ await group("I", async () => {
   }
   if (snapshot(STORE_DIRS) !== before) F("I", "a refused request changed a store");
   if (auditLines().length !== audits) F("I", "a refused request reached an agent lookup (an audit line was written)");
+});
+
+// --- IB: the mount's own signature check, the backstop behind the identity check ---
+// A request the identity check recorded as unsigned (as if that check let it through) is called on the routes directly,
+// through the gateway's own deps: the data routes still refuse it with 401, before any agent is looked up.
+await group("IB", async () => {
+  const { userApiDeps } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/index.js");
+  const { handleUserRequest } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/user-api.js");
+  const { recordForwardedIdentity } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/identity-signature.js");
+  const before = snapshot(STORE_DIRS);
+  const audits = auditLines().length;
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")]]) {
+    const req = { method, url: target, headers: { ...AUTH, ...ONE } };
+    const headers = { "x-mindstone-user-id": "user-one", "x-mindstone-user-role": "user", "x-mindstone-conversation-id": null, "x-mindstone-history": null, "x-mindstone-parent-message-id": null };
+    recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent: false });
+    let sent;
+    const deps = { ...userApiDeps(), sendJson: (_res, status, body) => { sent = { status, body }; } };
+    await handleUserRequest(req, {}, new URL(target, "http://localhost"), deps);
+    if (sent?.status !== 401 || sent.body?.code !== "identity_signature_required") F("IB", `an unsigned identity past the identity check, ${method} ${target}: ${JSON.stringify(sent)}`);
+  }
+  if (snapshot(STORE_DIRS) !== before) F("IB", "an unsigned identity changed a store");
+  if (auditLines().length !== audits) F("IB", "an unsigned identity reached an agent lookup (an audit line was written)");
+});
+
+// --- FMT: the id format the sink checks before any lookup (routeUserAgentIdOk) ---
+await group("FMT", async () => {
+  const { routeUserAgentIdOk } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/index.js");
+  const refuse = ["..", ".", "%2e%2e", "%252e%252e", "ua-a1%2F..%2Fua-b1", "ua-a1/../ua-b1", "ua-", "UA-B1", "Ua-b1", "ua_b1", "ua-b1.", "ua-b1 ", " ua-b1", "ua-b1\u0000", "ua-b1ß", "ｕａ-b1", "default", "agent:x", "ua-" + "a".repeat(62), "ua-" + "a".repeat(200), ""];
+  const accept = ["ua-a1", "ua-abcdefghijkl", "ua-0", "ua-" + "a".repeat(61)];
+  for (const id of refuse) if (routeUserAgentIdOk(id)) F("FMT", `the format check accepts ${JSON.stringify(id)}`);
+  for (const id of accept) if (!routeUserAgentIdOk(id)) F("FMT", `the format check refuses ${JSON.stringify(id)}`);
 });
 
 // --- P: the plan ---
@@ -357,25 +400,24 @@ await group("W", async () => {
 // --- X: one answer for every agent the caller can't use ---
 await group("X", async () => {
   const before = snapshot(STORE_DIRS);
-  const ids = ["ua-b1", "ua-c1", "ua-nope1", "ua-gone1", "UA-B1", "ua_b1", "ua-b1x", "default"];
-  for (const [method, make] of [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")]]) {
-    const audits = auditLines().length;
-    const answers = [];
-    for (const id of ids) answers.push({ id, r: await raw(method, make(id), ONE) });
-    const first = answers[0].r;
-    if (!unavailable(first)) F("X", `${method} on another User's agent: ${first.status} ${JSON.stringify(first.json) ?? first.text}`);
-    for (const { id, r } of answers) {
-      if (r.status !== first.status || r.text !== first.text) F("X", `${method} ${make(id)} answered ${r.status} ${JSON.stringify(r.json) ?? r.text}, another User's agent ${first.status} ${JSON.stringify(first.json) ?? first.text}`);
-      if (r.compared !== first.compared) F("X", `${method} ${make(id)}: the headers differ from another User's agent's (Date left out):\n${r.compared}\n---\n${first.compared}`);
+  // For each caller: the others' real agents first, then an unknown id, a removed one and malformed ones.
+  const callers = [["User one", ONE, ["ua-b1", "ua-c1"]], ["User two", TWO, ["ua-a1", "ua-c1"]], ["the Admin", ADMIN, ["ua-a1", "ua-b1"]]];
+  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")]];
+  for (const [who, headers, others] of callers) {
+    const ids = [...others, "ua-nope1", "ua-zzzzzzzzzzzz", "ua-gone1", "UA-B1", "ua_b1", "ua-b1x", "default"];
+    for (const [method, make] of pairs) {
+      const audits = auditLines().length;
+      const answers = [];
+      for (const id of ids) answers.push({ id, r: await raw(method, make(id), headers) });
+      const first = answers[0].r;
+      if (!unavailable(first)) F("X", `${who}: ${method} on another User's agent: ${first.status} ${JSON.stringify(first.json) ?? first.text}`);
+      for (const { id, r } of answers) {
+        if (r.status !== first.status || r.text !== first.text) F("X", `${who}: ${method} ${make(id)} answered ${r.status} ${JSON.stringify(r.json) ?? r.text}, another User's agent ${first.status} ${JSON.stringify(first.json) ?? first.text}`);
+        if (r.compared !== first.compared) F("X", `${who}: ${method} ${make(id)}: the headers differ from another User's agent's (Date left out):\n${r.compared}\n---\n${first.compared}`);
+      }
+      const lines = auditLines().slice(audits);
+      if (lines.length !== ids.length || lines.some((line) => line.action !== "refused" || line.reason !== "agent_unavailable" || line.status !== 404)) F("X", `${who}: ${method}: the audit lines for the refusals: ${JSON.stringify(lines)}`);
     }
-    const lines = auditLines().slice(audits);
-    if (lines.length !== ids.length || lines.some((line) => line.action !== "refused" || line.reason !== "agent_unavailable" || line.status !== 404)) F("X", `${method}: the audit lines for the refusals: ${JSON.stringify(lines)}`);
-  }
-  // Another User's real id and an id that doesn't exist, as the Admin and as User two too.
-  for (const [headers, real] of [[ADMIN, "ua-a1"], [TWO, "ua-a1"]]) {
-    const a = await raw("GET", plan(real, "c1"), headers);
-    const b = await raw("GET", plan("ua-zzzzzzzzzzzz", "c1"), headers);
-    if (a.status !== b.status || a.text !== b.text || a.compared !== b.compared) F("X", `a real agent and an unknown one answered differently:\n${a.compared}\n${a.text}\n---\n${b.compared}\n${b.text}`);
   }
   if (snapshot(STORE_DIRS) !== before) F("X", "a refused request changed a store");
 });
@@ -424,17 +466,18 @@ if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/gateway.mjs" || gr
 
 # --- S: the guard, a source scan (last, so each behavior mutant is named by its own check first) ---
 cat >"${UNIT_DIR}/guard.mjs" <<'JS'
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { createRequire } from "node:module";
 const root = process.env.PROJECT_ROOT;
 const ts = createRequire(join(root, "package.json"))("typescript");
-const dir = join(root, "packages/mindstone-gateway/src");
-const F = (what) => { console.error(`FAIL S: ${what}`); process.exit(1); };
-// The helpers that read or write an agent's own data, and defaultAgentPaths (the default store's paths).
-const HELPERS = ["listLearnedMemories", "undoLearnedMemory", "restoreLearnedMemory", "unindexMemoryFiles", "resolveWeightableMemories", "readExperientialFields", "recentWeightChanges", "readLastRecalled", "setMemoryWeightSettings", "peekWorkingNote", "readWorkingNote", "todoForConsole", "clearTodo", "readStoredFile", "removeStoredFile", "locateKbTarget", "storeKbTargetDocument", "readConversationSidecar", "readSidecarByConversation", "rotateConnectorSession", "lookupContentLevel", "readTranscriptEntries", "listTranscriptSessions", "defaultAgentPaths"];
-// Every call of a helper outside agent-data-routes.ts: file, function, helper, how many. One more anywhere fails.
-// Each line says why that call may resolve its own store. Later slices of #531 move the admin routes' lines into the sink.
+const SRC = join(root, "packages/mindstone-gateway/src");
+// The helpers that read or write an agent's own data (the plan's and working note's core readers and writers
+// included), and defaultAgentPaths (the default store's paths).
+const HELPERS = new Set(["listLearnedMemories", "undoLearnedMemory", "restoreLearnedMemory", "unindexMemoryFiles", "resolveWeightableMemories", "readExperientialFields", "recentWeightChanges", "readLastRecalled", "setMemoryWeightSettings", "peekWorkingNote", "readWorkingNote", "writeWorkingNote", "workingNoteFile", "workingNoteDir", "addWorkingNotePending", "retractWorkingNoteSources", "todoForConsole", "clearTodo", "peekTodoState", "readTodoState", "writeTodoItems", "revertTodoForRewind", "todoFile", "readStoredFile", "removeStoredFile", "locateKbTarget", "storeKbTargetDocument", "readConversationSidecar", "readSidecarByConversation", "rotateConnectorSession", "lookupContentLevel", "readTranscriptEntries", "listTranscriptSessions", "defaultAgentPaths"]);
+// Every use of a helper outside agent-data-routes.ts: file (under src), function, helper ("(reference)" when it is used
+// without being called), how many. One more anywhere fails. Each line says why that use may resolve its own store.
+// Later slices of #531 move the admin routes' lines into the sink.
 const ALLOWED = `
 classification-gate.ts classifyBrief lookupContentLevel 1 | briefs: read no stored level for an owner of a User agent (#552); per store with the briefs slice
 classification-gate.ts classifyBrief readConversationSidecar 1 | the same
@@ -469,6 +512,7 @@ index.ts level readConversationSidecar 1 | the turn's classification, in the tur
 index.ts locateKbTarget defaultAgentPaths 1 | the admin Documents target, default store (the files and Documents slice)
 index.ts maybeRecordPromptWindowEvent readTranscriptEntries 1 | the turn, in the turn's own store
 index.ts onDecision defaultAgentPaths 1 | the admin approvals note, default store (X4)
+index.ts onRewound revertTodoForRewind 1 | the turn's rewind (an edited or regenerated message), in the turn's own store
 index.ts pendingIdentityFormation readTranscriptEntries 1 | the turn, in the turn's own store
 index.ts piSessionRunnerOptions defaultAgentPaths 1 | the turn path's fallback when no store was passed (#504)
 index.ts queueSharedDocumentsIndexAtStart locateKbTarget 1 | the start-up Documents index, default store (background job)
@@ -476,8 +520,11 @@ index.ts readEntries defaultAgentPaths 1 | the turn path's fallback when no stor
 index.ts readEntries readTranscriptEntries 1 | the turn, in the turn's own store
 index.ts removeKbDocumentBySegment locateKbTarget 1 | the admin Documents removal, default store (the files and Documents slice)
 index.ts resolveProvider defaultAgentPaths 1 | the turn path's fallback when no store was passed (#504)
+index.ts runConfiguredRouteUncounted addWorkingNotePending 1 | the turn's working note, in the turn's own store
 index.ts runConfiguredRouteUncounted readTranscriptEntries 1 | the turn, in the turn's own store
 index.ts runConfiguredRouteUncounted readWorkingNote 3 | the turn's working note, in the turn's own store
+index.ts runConfiguredRouteUncounted retractWorkingNoteSources 1 | the same
+index.ts runConfiguredRouteUncounted workingNoteFile 2 | the same
 index.ts runKbReindex locateKbTarget 1 | the Documents reindex job, default store (background job)
 index.ts sandboxShareFile removeStoredFile 1 | the turn's share_file, in the turn's own store
 index.ts sendKbDocumentList locateKbTarget 1 | the admin Documents list, default store (the files and Documents slice)
@@ -485,79 +532,178 @@ index.ts storeFile removeStoredFile 1 | the turn's MCP file store, in the turn's
 index.ts storeKbTargetDocument defaultAgentPaths 1 | the admin Documents upload, default store (the files and Documents slice)
 index.ts storeKbTargetDocument locateKbTarget 1 | the same
 index.ts workingNotePromptFor readWorkingNote 1 | the turn's prompt, in the turn's own store
+todo-tool.ts execute writeTodoItems 1 | the turn's todo tool, in the turn's own store
+todo-tool.ts todoForConsole peekTodoState 1 | the plan bodies' reader (agent-data-routes.ts passes it store.paths)
+todo-tool.ts todoPromptFor peekTodoState 1 | the turn's prompt, in the turn's own store
 web-tools.ts liveLevel readConversationSidecar 1 | the turn's web tools, in the turn's own store
 working-note.ts #dropUnsendable readWorkingNote 1 | the working note's background maintainer, in the turn's own store
+working-note.ts #dropUnsendable writeWorkingNote 1 | the working note's background maintainer, in the turn's own store
 working-note.ts #update readWorkingNote 3 | the same
-`.trim().split("\n").map((line) => { const [key, reason] = line.split(" | "); if (!reason) F(`an allowlist line has no reason: ${line}`); const words = key.trim().split(" "); return { key: words.slice(0, 3).join(" "), count: Number(words[3]) }; });
-const allowed = new Map(ALLOWED.map((row) => [row.key, row.count]));
-const files = readdirSync(dir).filter((n) => n.endsWith(".ts") && !n.endsWith(".test.ts") && !n.endsWith(".d.ts")).sort();
-const parsed = new Map(files.map((name) => [name, ts.createSourceFile(name, readFileSync(join(dir, name), "utf8"), ts.ScriptTarget.Latest, true)]));
-const fnName = (sf, node) => {
-  for (let n = node.parent; n; n = n.parent) {
-    if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.name) return n.name.getText(sf);
-    if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && n.parent && (ts.isVariableDeclaration(n.parent) || ts.isPropertyAssignment(n.parent))) return n.parent.name.getText(sf);
+working-note.ts #update writeWorkingNote 2 | the same
+`.trim().split("\n").map((line) => {
+  const [key, reason] = line.split(" | ");
+  if (!reason) throw new Error(`an allowlist line has no reason: ${line}`);
+  const words = key.trim().split(" ");
+  return { key: words.slice(0, -1).join(" "), count: Number(words.at(-1)) };
+});
+
+/**
+ * The guard over one source folder: undefined when it passes, otherwise the first failure. What it reads is text (the
+ * TypeScript syntax tree), never types: a reference it can't see as a name is a residual (see the header).
+ */
+export function scan(dir) {
+  const allowed = new Map(ALLOWED.map((row) => [row.key, row.count]));
+  const files = [];
+  const walk = (d) => { for (const n of readdirSync(d).sort()) { const p = join(d, n); if (statSync(p).isDirectory()) walk(p); else if (n.endsWith(".ts") && !n.endsWith(".test.ts") && !n.endsWith(".d.ts")) files.push(p); } };
+  walk(dir);
+  const parsed = new Map(files.map((p) => [relative(dir, p), ts.createSourceFile(relative(dir, p), readFileSync(p, "utf8"), ts.ScriptTarget.Latest, true)]));
+  const fnName = (sf, node) => {
+    for (let n = node.parent; n; n = n.parent) {
+      if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.name) return n.name.getText(sf);
+      if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && n.parent && (ts.isVariableDeclaration(n.parent) || ts.isPropertyAssignment(n.parent))) return n.parent.name.getText(sf);
+    }
+    return "(top level)";
+  };
+  const each = (node, test, out = []) => { const visit = (n) => { if (test(n)) out.push(n); ts.forEachChild(n, visit); }; visit(node); return out; };
+  const line = (sf, node) => sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+  // Every use of a helper in a file: called (by name, as `x.name`, as `x["name"]`, through `.call` or `.apply`, or
+  // under an import alias), or referenced without a call. Declarations, imports, exports and type positions aren't uses.
+  const usesIn = (sf) => {
+    const alias = new Map();
+    const uses = [];
+    const kindOf = (expr) => {
+      const parent = expr.parent;
+      if (ts.isCallExpression(parent) && parent.expression === expr) return "call";
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === expr && ["call", "apply"].includes(parent.name.text) && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) return "call";
+      return "reference";
+    };
+    const visit = (node) => {
+      if (ts.isImportSpecifier(node) && node.propertyName && HELPERS.has(node.propertyName.text) && node.name.text !== node.propertyName.text) alias.set(node.name.text, node.propertyName.text);
+      if (ts.isIdentifier(node)) {
+        const helper = HELPERS.has(node.text) ? node.text : alias.get(node.text);
+        const parent = node.parent;
+        const notAUse = !helper || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent) || ts.isTypeQueryNode(parent)
+          || ((ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isPropertySignature(parent) || ts.isPropertyDeclaration(parent) || ts.isBindingElement(parent)) && parent.name === node);
+        if (!notAUse) {
+          const expr = ts.isPropertyAccessExpression(parent) && parent.name === node ? parent : node;
+          uses.push({ node: expr, helper, kind: kindOf(expr) });
+        }
+      }
+      if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) && HELPERS.has(node.argumentExpression.text)) uses.push({ node, helper: node.argumentExpression.text, kind: kindOf(node) });
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return uses;
+  };
+
+  // 1. In agent-data-routes.ts, every helper is called with the sink's store, and nothing there resolves a store.
+  const routes = parsed.get("agent-data-routes.ts");
+  if (!routes) return "agent-data-routes.ts is missing";
+  const STORE_ARG = new Set(["store.paths", "agentDataDir(store.paths)", "{ paths: store.paths }"]);
+  for (const call of each(routes, (n) => ts.isCallExpression(n))) {
+    const name = ts.isIdentifier(call.expression) ? call.expression.text : ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : undefined;
+    if (["tryPathsForAgent", "pathsForAgent", "turnAgentStore", "agentDataStore", "agentStore", "runtimePathsFromEnv", "agentPathsOf"].includes(name)) return `agent-data-routes.ts resolves a store itself (${name}, line ${line(routes, call)})`;
   }
-  return "(top level)";
-};
-const calleeOf = (call) => (ts.isIdentifier(call.expression) ? call.expression.text : ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : undefined);
-const each = (sf, test, out = []) => { const visit = (node) => { if (test(node)) out.push(node); ts.forEachChild(node, visit); }; visit(sf); return out; };
-
-// 1. In agent-data-routes.ts, every helper call reads the sink's store, and nothing there resolves a store.
-const routes = parsed.get("agent-data-routes.ts");
-if (!routes) F("agent-data-routes.ts is missing");
-const STORE_ARG = new Set(["store.paths", "agentDataDir(store.paths)", "{ paths: store.paths }"]);
-let routeCalls = 0;
-for (const call of each(routes, (n) => ts.isCallExpression(n))) {
-  const name = calleeOf(call);
-  if (["tryPathsForAgent", "pathsForAgent", "turnAgentStore", "agentDataStore", "agentStore", "runtimePathsFromEnv", "defaultAgentPaths", "agentPathsOf"].includes(name)) F(`agent-data-routes.ts resolves a store itself (${name}, line ${routes.getLineAndCharacterOfPosition(call.getStart()).line + 1})`);
-  if (!HELPERS.includes(name)) continue;
-  routeCalls += 1;
-  if (!call.arguments.some((arg) => STORE_ARG.has(arg.getText(routes)))) F(`agent-data-routes.ts calls ${name} without the sink's store (line ${routes.getLineAndCharacterOfPosition(call.getStart()).line + 1}: ${call.getText(routes).slice(0, 120)})`);
-}
-if (routeCalls === 0) F("control: no helper call found in agent-data-routes.ts");
-
-// 2. Everywhere else, the exact allowlist.
-const seen = new Map();
-for (const [name, sf] of parsed) {
-  if (name === "agent-data-routes.ts") continue;
-  for (const call of each(sf, (n) => ts.isCallExpression(n))) {
-    const callee = calleeOf(call);
-    if (!HELPERS.includes(callee)) continue;
-    const key = `${name} ${fnName(sf, call)} ${callee}`;
-    seen.set(key, (seen.get(key) ?? 0) + 1);
+  let routeCalls = 0;
+  for (const use of usesIn(routes)) {
+    if (use.kind !== "call") return `agent-data-routes.ts references ${use.helper} without calling it (line ${line(routes, use.node)})`;
+    const call = use.node.parent && ts.isCallExpression(use.node.parent) ? use.node.parent : use.node.parent.parent;
+    routeCalls += 1;
+    if (!call.arguments.some((arg) => STORE_ARG.has(arg.getText(routes)))) return `agent-data-routes.ts calls ${use.helper} without the sink's store (line ${line(routes, call)}: ${call.getText(routes).slice(0, 120)})`;
   }
+  if (routeCalls === 0) return "control: no helper call found in agent-data-routes.ts";
+
+  // 2. Everywhere else, the exact allowlist.
+  const seen = new Map();
+  for (const [name, sf] of parsed) {
+    if (name === "agent-data-routes.ts") continue;
+    for (const use of usesIn(sf)) {
+      const key = `${name} ${fnName(sf, use.node)} ${use.helper}${use.kind === "call" ? "" : " (reference)"}`;
+      seen.set(key, (seen.get(key) ?? 0) + 1);
+    }
+  }
+  for (const [key, count] of seen) if (allowed.get(key) !== count) return `${key}: ${count} use(s), the allowlist has ${allowed.get(key) ?? 0} (a route reading an agent's data must take its store from agentDataStore)`;
+  for (const [key, count] of allowed) if (seen.get(key) !== count) return `${key}: the allowlist has ${count}, the source ${seen.get(key) ?? 0} (update the allowlist with its reason)`;
+
+  // 3. Each data route calls the sink first.
+  const index = parsed.get("index.ts");
+  const userApi = parsed.get("user-api.ts");
+  const ifWith = (sf, text) => each(sf, (n) => ts.isIfStatement(n) && n.expression.getText(sf) === text);
+  const firstCall = (sf, statement) => each(statement, (n) => ts.isCallExpression(n)).map((c) => c.expression.getText(sf))[0];
+  const dataBlock = ifWith(userApi, "dataRoute");
+  if (dataBlock.length !== 1 || !ts.isBlock(dataBlock[0].thenStatement)) return "user-api.ts: the agent data routes' block (if (dataRoute) { ... }) isn't there once";
+  if (firstCall(userApi, dataBlock[0].thenStatement.statements[0]) !== "deps.agentDataStore") return `user-api.ts: the agent data routes' first call is ${firstCall(userApi, dataBlock[0].thenStatement.statements[0])}, not the sink`;
+  const planBlock = ifWith(index, "planPath");
+  if (planBlock.length !== 1) return "index.ts: the admin plan route isn't there once";
+  const planStatements = planBlock[0].thenStatement.statements;
+  if (firstCall(index, planStatements[0]) !== "decideAdminAccess" || planStatements[1].getText(index).split("\n")[0] !== "if (!planGate.allowed) {" || firstCall(index, planStatements[2]) !== "agentDataStore") return `index.ts: the admin plan route's first statements call ${planStatements.slice(0, 3).map((st) => firstCall(index, st)).join(", ")}: the admin gate, then the sink`;
+  const noteBlock = each(index, (n) => ts.isIfStatement(n) && n.expression.getText(index).includes(`"/admin/memory/working-note"`));
+  if (noteBlock.length !== 1 || firstCall(index, noteBlock[0].thenStatement.statements[0]) !== "agentDataStore") return "index.ts: the admin working note route doesn't call the sink first";
+
+  // 4. Only the sink builds an AgentDataStore. Counted: `as AgentDataStore` (so `as unknown as AgentDataStore` too)
+  // anywhere, and `as any` in a file that names the type. One, in agentDataStore.
+  const casts = [];
+  for (const [name, sf] of parsed) {
+    const names = sf.text.includes("AgentDataStore");
+    for (const node of each(sf, (n) => ts.isAsExpression(n) && (n.type.getText(sf) === "AgentDataStore" || (names && n.type.kind === ts.SyntaxKind.AnyKeyword)))) casts.push(`${name} ${fnName(sf, node)} as ${node.type.getText(sf)}`);
+  }
+  if (casts.length !== 1 || casts[0] !== "index.ts agentDataStore as AgentDataStore") return `an AgentDataStore is built outside the sink: ${JSON.stringify(casts)}`;
+
+  // 5. The sink checks the id's format before any lookup (the check itself is FMT's).
+  const sink = each(index, (n) => ts.isFunctionDeclaration(n) && n.name?.text === "agentDataStore");
+  if (sink.length !== 1) return "index.ts: agentDataStore isn't there once";
+  const statements = sink[0].body.statements.map((st) => st.getText(index));
+  const format = statements.findIndex((st) => st.includes("routeUserAgentIdOk(input.agentId)") && st.includes(`input.surface === "owner"`) && st.includes("return { ok: false }"));
+  const lookup = statements.findIndex((st) => st.includes("turnAgentStore("));
+  if (format < 0 || lookup < 0 || format > lookup) return "agentDataStore doesn't check the owner surface's id format before its lookup";
+  return { routeCalls, sites: allowed.size };
 }
-for (const [key, count] of seen) if (allowed.get(key) !== count) F(`${key}: ${count} call(s), the allowlist has ${allowed.get(key) ?? 0} (a route reading an agent's data must take its store from agentDataStore)`);
-for (const [key, count] of allowed) if (seen.get(key) !== count) F(`${key}: the allowlist has ${count}, the source ${seen.get(key) ?? 0} (update the allowlist with its reason)`);
 
-// 3. Each data route calls the sink first.
-const index = parsed.get("index.ts");
-const userApi = parsed.get("user-api.ts");
-const ifWith = (sf, text) => each(sf, (n) => ts.isIfStatement(n) && n.expression.getText(sf) === text);
-const firstCall = (sf, statement) => each(statement, (n) => ts.isCallExpression(n)).map((c) => c.expression.getText(sf))[0];
-const dataBlock = ifWith(userApi, "dataRoute");
-if (dataBlock.length !== 1 || !ts.isBlock(dataBlock[0].thenStatement)) F("user-api.ts: the agent data routes' block (if (dataRoute) { ... }) isn't there once");
-if (firstCall(userApi, dataBlock[0].thenStatement.statements[0]) !== "deps.agentDataStore") F(`user-api.ts: the agent data routes' first call is ${firstCall(userApi, dataBlock[0].thenStatement.statements[0])}, not the sink`);
-const planBlock = ifWith(index, "planPath");
-if (planBlock.length !== 1) F("index.ts: the admin plan route isn't there once");
-const planStatements = planBlock[0].thenStatement.statements;
-if (firstCall(index, planStatements[0]) !== "decideAdminAccess" || planStatements[1].getText(index).split("\n")[0] !== "if (!planGate.allowed) {" || firstCall(index, planStatements[2]) !== "agentDataStore") F(`index.ts: the admin plan route's first statements call ${planStatements.slice(0, 3).map((st) => firstCall(index, st)).join(", ")}: the admin gate, then the sink`);
-const noteBlock = each(index, (n) => ts.isIfStatement(n) && n.expression.getText(index).includes(`"/admin/memory/working-note"`));
-if (noteBlock.length !== 1 || firstCall(index, noteBlock[0].thenStatement.statements[0]) !== "agentDataStore") F("index.ts: the admin working note route doesn't call the sink first");
+const result = scan(SRC);
+if (typeof result === "string") { console.error(`FAIL S: ${result}`); process.exit(1); }
+console.log(`S ok (${result.routeCalls} sink-store calls in agent-data-routes.ts; ${result.sites} allowlisted uses elsewhere)`);
 
-// 4. Only the sink builds an AgentDataStore: one cast to it, in agentDataStore.
-const casts = [];
-for (const [name, sf] of parsed) for (const node of each(sf, (n) => ts.isAsExpression(n) && n.type.getText(sf) === "AgentDataStore")) casts.push(`${name} ${fnName(sf, node)}`);
-if (casts.length !== 1 || casts[0] !== "index.ts agentDataStore") F(`an AgentDataStore is built outside the sink: ${JSON.stringify(casts)}`);
-
-// 5. The sink checks the id's format before any lookup.
-const sink = each(index, (n) => ts.isFunctionDeclaration(n) && n.name?.text === "agentDataStore");
-if (sink.length !== 1) F("index.ts: agentDataStore isn't there once");
-const statements = sink[0].body.statements.map((s) => s.getText(index));
-const format = statements.findIndex((s) => s.includes("ROUTE_USER_AGENT_ID.test(input.agentId)") && s.includes(`input.surface === "owner"`) && s.includes("return { ok: false }"));
-const lookup = statements.findIndex((s) => s.includes("turnAgentStore("));
-if (format < 0 || lookup < 0 || format > lookup) F("agentDataStore doesn't check the owner surface's id format before its lookup");
-console.log(`S ok (${routeCalls} sink-store calls in agent-data-routes.ts; ${allowed.size} allowlisted call sites elsewhere)`);
+// GS: the guard's own rows. Each seeds one reader (or one forged store) into a copy of the source; the scan must fail
+// on it, naming it. A seed whose anchor isn't in the source fails the row too.
+const GS_DIR = join(process.env.UNIT_DIR, "guard-seeds");
+const CORE = `from "@mindstone-agent/core";`;
+const SEEDS = [
+  ["an import alias", { "seed-alias.ts": `import { peekWorkingNote as peekNote, runtimePathsFromEnv } ${CORE}\nexport function seed(key: string) { return peekNote(key, runtimePathsFromEnv()); }\n` }, "seed-alias.ts seed peekWorkingNote: 1 use(s)"],
+  ["an element access", { "seed-element.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core["peekWorkingNote"](key); }\n` }, "seed-element.ts seed peekWorkingNote: 1 use(s)"],
+  ["a .call", { "seed-call.ts": `import { peekWorkingNote } ${CORE}\nexport function seed(key: string) { return peekWorkingNote.call(undefined, key); }\n` }, "seed-call.ts seed peekWorkingNote: 1 use(s)"],
+  ["an .apply", { "seed-apply.ts": `import { readWorkingNote } ${CORE}\nexport function seed(key: string) { return readWorkingNote.apply(undefined, [key]); }\n` }, "seed-apply.ts seed readWorkingNote: 1 use(s)"],
+  ["a reference held in a const", { "seed-held.ts": `import { peekWorkingNote } ${CORE}\nexport function seed(key: string) { const read = peekWorkingNote; return read(key); }\n` }, "seed-held.ts seed peekWorkingNote (reference): 1 use(s)"],
+  ["a subfolder", { "connectors/agent-data-sub.ts": `import { peekWorkingNote } ${CORE}\nexport function seed(key: string) { return peekWorkingNote(key); }\n` }, "connectors/agent-data-sub.ts seed peekWorkingNote: 1 use(s)"],
+  ["peekTodoState in a new file", { "seed-peek-todo.ts": `import { peekTodoState } ${CORE}\nexport function seed(key: string) { return peekTodoState(key); }\n` }, "seed-peek-todo.ts seed peekTodoState: 1 use(s)"],
+  ["readTodoState in a new file", { "seed-read-todo.ts": `import { readTodoState } from "./todo-tool.js";\nexport function seed(key: string) { return readTodoState(key); }\n` }, "seed-read-todo.ts seed readTodoState: 1 use(s)"],
+  ["a namespace property (control)", { "seed-namespace.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core.peekWorkingNote(key); }\n` }, "seed-namespace.ts seed peekWorkingNote: 1 use(s)"],
+  ["readTodoState inside planAnswer, no store", { "agent-data-routes.ts": ["  const sessionKey = store.sessionKeyFor(input.conversationId);\n", "  const sessionKey = store.sessionKeyFor(input.conversationId);\n  void readTodoState(sessionKey);\n"] }, "agent-data-routes.ts calls readTodoState without the sink's store"],
+  ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],
+  ["a store forged with as any", { "seed-forge-any.ts": `import type { AgentDataStore } from "./agent-data-routes.js";\nexport function seed(fields: object): AgentDataStore { return fields as any; }\n` }, "an AgentDataStore is built outside the sink"],
+  ["a store forged with as unknown as", { "seed-forge-unknown.ts": `import type { AgentDataStore } from "./agent-data-routes.js";\nexport function seed(fields: object) { return fields as unknown as AgentDataStore; }\n` }, "an AgentDataStore is built outside the sink"],
+];
+let rows = 0;
+for (const [label, edits, expected] of SEEDS) {
+  rmSync(GS_DIR, { recursive: true, force: true });
+  cpSync(SRC, GS_DIR, { recursive: true });
+  for (const [file, edit] of Object.entries(edits)) {
+    const path = join(GS_DIR, file);
+    if (typeof edit === "string") {
+      if (existsSync(path)) { console.error(`FAIL GS: ${label}: ${file} already exists`); process.exit(1); }
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, edit);
+    } else {
+      const text = readFileSync(path, "utf8");
+      if (text.split(edit[0]).length !== 2) { console.error(`FAIL GS: ${label}: the seed's anchor isn't in ${file} once`); process.exit(1); }
+      writeFileSync(path, text.replace(edit[0], edit[1]));
+    }
+  }
+  const seeded = scan(GS_DIR);
+  if (typeof seeded !== "string" || !seeded.includes(expected)) { console.error(`FAIL GS: the guard let ${label} through: ${JSON.stringify(seeded)}`); process.exit(1); }
+  rows += 1;
+}
+rmSync(GS_DIR, { recursive: true, force: true });
+console.log(`GS ok (${rows} seeded readers and forged stores, each caught by name)`);
 JS
 node "${UNIT_DIR}/guard.mjs"
 [[ "${groups_failed}" -eq 0 ]] || fail groups "a group above failed"

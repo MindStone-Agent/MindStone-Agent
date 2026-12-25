@@ -7,10 +7,10 @@
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on
  *   the owner mount, or reads any path but the store's (`store.paths`).
  * - The guard in scripts/smoke-agent-data-routes.sh (check S) is a source scan of packages/mindstone-gateway/src and
- *   its subfolders. It fails when a listed per-agent reader is called, by name, through `.call` or `.apply`, through
- *   `x["name"]` or under an import alias, anywhere not on its allowlist, and when a body here calls one without
- *   `store.paths`. A reference it can't see as text (a function held in another variable, a name built at run time) is
- *   a residual it doesn't catch.
+ *   its subfolders. It fails when a listed per-agent reader is used anywhere not on its allowlist: called by name,
+ *   through `.call` or `.apply`, through `x["name"]` or under an import alias, or referenced without a call. It also
+ *   fails when a body here calls one without `store.paths`. A reader reached by a name built at run time, or through
+ *   another module's re-export under a new name, is a residual it doesn't catch.
  * - An AgentDataStore is built only by the sink: its brand is a symbol this module declares and never exports. The
  *   guard counts the casts that could forge one (`as AgentDataStore`, `as unknown as AgentDataStore`, and `as any` in a
  *   file that names the type): one, in the sink. Other forgeries (a type alias, an angle-bracket cast, an `any` value)
