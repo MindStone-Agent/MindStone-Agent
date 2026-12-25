@@ -44,7 +44,7 @@ anchors_only || echo "unmutated copy: smoke passes"
 # the FAIL text that must kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
 #
 # W1, W2, W8, W17 and W18 break the recall branch for a User agent's store (load.ts); W3, W4, W14, W16, W19, W20 and
-# W22 to W24 kb_search's own reads (kb-search-tool.ts); W9 and W21 the default store's branch. W13, W15 and W17 keep the agent's own
+# W22 to W26 kb_search's own reads (kb-search-tool.ts); W9 and W21 the default store's branch. W13, W15 and W17 keep the agent's own
 # Documents and add one more folder beside it with the product's own "kb:" ids (each seeded source has its own file
 # name, so nothing is dropped as a copy): only a check that the other folder is never read can catch them.
 MUTANTS=""
@@ -67,6 +67,8 @@ W21 the default store's recall keeps a persona's KB list|packages/mindstone-core
 W22 kb_search alone never falls back to the install's Documents when the agent's own gives nothing|packages/mindstone-gateway/src/kb-search-tool.ts|  return discoverKnowledgebaseRecall({\n    config: turn.config,|  const own = discoverKnowledgebaseRecall({ config: turn.config, ...(isUserAgentStore(turn.paths) ? { paths: turn.paths } : {}) });\n  if (isUserAgentStore(turn.paths) && own.documents.length === 0) return discoverKnowledgebaseRecall({ config: turn.config, only: ["documents"] });\n  return discoverKnowledgebaseRecall({\n    config: turn.config,|FAIL K7: kb_search read an install knowledge base
 W23 kb_search refusing a KB never lists the install's other knowledge bases to a User agent|packages/mindstone-gateway/src/kb-search-tool.ts|This conversation can search: ${available.map((entry) => entry.id).join(", ")}.`|This conversation can search: ${[...available.map((entry) => entry.id), "handbook"].join(", ")}.`|FAIL K3: kb_search naming the install's other knowledge base
 W24 kb_search names a User agent's Documents from its own folder, never another User's|packages/mindstone-gateway/src/kb-search-tool.ts|isUserAgentStore(turn.paths) ? userAgentKnowledgebasesDir(turn.paths!) : knowledgebasesDirFromConfig(turn.config)|isUserAgentStore(turn.paths) ? userAgentKnowledgebasesDir(turn.paths!) + "/../../ua-b1/knowledgebases" : knowledgebasesDirFromConfig(turn.config)|FAIL K2: the kb_search description does not name the agent's own Documents
+W25 kb_search never falls back to the install's Documents for an agent with no Documents KB|packages/mindstone-gateway/src/kb-search-tool.ts|  return discoverKnowledgebaseRecall({\n    config: turn.config,|  if (isUserAgentStore(turn.paths) && !loadMindStoneKnowledgebase(userAgentKnowledgebasesDir(turn.paths!), "documents").ok) return discoverKnowledgebaseRecall({ config: turn.config, only: ["documents"] });\n  return discoverKnowledgebaseRecall({\n    config: turn.config,|FAIL K2: kb_search for an agent with no Documents of its own returned the install's Documents
+W26 kb_search searches a User agent's Documents whose kb.json is as the upload route writes it|packages/mindstone-gateway/src/kb-search-tool.ts|    const kb = loaded?.ok ? loaded.kb : undefined;|    const kb = loaded?.ok ? loaded.kb : undefined;\n    if (isUserAgentStore(turn.paths) && !kb?.description) continue;|FAIL K2: kb_search for User two's agent did not find its own document
 EOT
 killed=0
 ran=0

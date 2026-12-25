@@ -20,7 +20,8 @@ set -euo pipefail
 #      User two's agent recalls its own and none of those; an agent with no Documents of its own recalls none of them
 #   K2 kb_search in a real User turn, on words in the documents' text and not their titles, with no kb and with
 #      kb "documents": it finds the agent's own document, never one of the others above, and its description names the
-#      agent's own Documents and none of the install's knowledge bases
+#      agent's own Documents and none of the install's knowledge bases; an agent with no Documents KB gets none of them
+#      from kb_search either, and User two's agent, whose kb.json is as the upload route writes it, finds its own
 #   K3 no shared KB without a grant (none can be granted yet): the install's other KB is found by neither recall nor
 #      kb_search in a User turn, and kb_search naming it is refused, listing the agent's own Documents and neither the
 #      install's other KB nor another KB in an agent's folder
@@ -378,6 +379,17 @@ for (const mark of ["HERON-INSTALL-SHARED", "HERON-INSTALL-DOCS"]) if (linkedRec
 const linkedSearch = await turn("K7", "user", "user-one", "mindstone/ua-a2", "k7-link-search", `M-CALL kb_search ${JSON.stringify({ query: SEARCH })}`);
 for (const mark of ["HERON-INSTALL-SHARED", "HERON-INSTALL-DOCS"]) if (linkedSearch.all.includes(mark)) F("K7", `kb_search read an install knowledge base when the agent's own Documents holds a link (${mark})`);
 console.log("K7 ok");
+
+// K2, two more kb_search turns, after K7 so a fallback only for an empty own recall (W22) is still K7's to catch.
+// An agent with no Documents KB at all: kb_search finds none of the others, never the install's in its place.
+const a3Search = await turn("K2", "user", "user-one", "mindstone/ua-a3", "k2-a3", `M-CALL kb_search ${JSON.stringify({ query: SEARCH })}`);
+for (const [mark, what] of notOurs("ua-a3", "user-one")) if (a3Search.all.includes(mark)) F("K2", `kb_search for an agent with no Documents of its own returned ${what} (${mark})`);
+// User two's Documents keeps the kb.json the upload route writes (no description): its own document is found.
+const b1Search = await turn("K2", "user", "user-two", "mindstone/ua-b1", "k2-b1", `M-CALL kb_search ${JSON.stringify({ query: SEARCH })}`);
+const b1Found = b1Search.toolResults[0] ?? "";
+for (const [mark, what] of notOurs("ua-b1", "user-two")) if (b1Found.includes(mark)) F("K2", `kb_search for User two's agent returned ${what} (${mark})`);
+if (!b1Found.includes("Result of kb_search") || !b1Found.includes("HERON-OWN-B1")) F("K2", `kb_search for User two's agent did not find its own document: ${b1Found.slice(0, 300)}`);
+console.log("K2 more ok");
 JS
 node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
 
