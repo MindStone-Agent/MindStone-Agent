@@ -49,16 +49,17 @@ set -euo pipefail
 #   K10 the readers refuse what knowledgebasesForTurn didn't make (a spread copy with another folder, a JSON copy, a
 #      literal), and its output, lists included, can't be changed in place
 #   K11 kb_search at call time finds a document added to the agent's own Documents after the tool was offered
-#   K12 an output is read only for the agent store it was made for: one agent's knowledge bases are refused by each
-#      reader (recall, the recall provider, kb_search) in another agent's turn and in the default store's
+#   K12 an output is read only for the agent store it was made for: one User agent's knowledge bases are refused by
+#      each reader (recall, the recall provider, kb_search) in another User agent's turn, in a store in another folder
+#      with the same name, and in the default store's
 # And in real turns again:
 #   K9 a User agent's knowledge base reads only files in its own sources/ (written by the upload route or by the
 #      host), never folder or URL sources: folder and URL sources its kb.json names, a source file that is a link (to the
 #      host or inside its own folder), a file under a folder that is a link (to the host, or to a folder beside sources/
 #      whose name starts with "sources"), a file named as a URL source and an entry
 #      with an origin are left out of recall and kb_search (control: its index holds their entries)
-#   R1 a tripwire on KB readers: references to the listed names written as plain identifiers in the TypeScript and
-#      JavaScript sources under packages/*/src, counted per file against an exact list (its residuals are at R1 below)
+#   R1 a tripwire for the common way a new KB reader would be added, not a proof that every reader goes through the
+#      sink
 # Binds gateway port base+135 (serialize per smoke protocol); starts the model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -440,10 +441,12 @@ if (process.argv[2] === "early") {
   }
   console.log("K10 ok");
   // K12: an output is read only for the agent store it was made for: User one's agent's knowledge bases, handed to a
-  // reader for User two's agent's turn or for the default store's, are refused (its own turn reads them: K10's control).
+  // reader for User two's agent's turn, for a store in another folder with the same name or for the default store's, are
+  // refused (its own turn reads them: K10's control).
   const { kbSearchToolsForTurn } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/kb-search-tool.js`);
   const delta = core.pathsForAgent("ua-b1", { config });
-  for (const [store, paths] of [["the turn of ua-b1", delta], ["the default store", core.defaultAgentPaths()]]) {
+  const elsewhere = Object.freeze({ ...atlas, agentRoot: join(D, "elsewhere", "ua-a1") });
+  for (const [store, paths] of [["the turn of ua-b1", delta], ["a store in another folder named ua-a1", elsewhere], ["the default store", core.defaultAgentPaths()]]) {
     const readers = [
       ["discoverKnowledgebaseRecall", () => core.discoverKnowledgebaseRecall(real, { paths })],
       ["createKnowledgebaseRecallProvider", () => core.createKnowledgebaseRecallProvider(real, { paths })],
@@ -660,12 +663,9 @@ node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
 
 node "${UNIT_DIR}/sink.mjs" late || fail K5 "the turn's knowledge bases read directly (see above)"
 
-# R1, a tripwire, not the isolation. R1 counts references to the listed names written as plain identifiers in the
-# TypeScript and JavaScript sources under packages/*/src, per file, against the exact list below, one reason a line. It
-# is a tripwire for the common way a new reader would be added, not a proof that every reader goes through the sink.
-# Isolation rests on knowledgebasesForTurn and its runtime brand (K10). Its residuals: anything not written as a plain
-# listed identifier, and KB functions not on the list. Before the real count, it shows that each seeded reader below
-# is seen.
+# R1 is a tripwire for the common way a new reader would be added, not a proof that every reader goes through the
+# sink: isolation rests on knowledgebasesForTurn and its runtime brand (K10). It checks the listed names against the
+# exact list below, one reason a line. Before the real count, it shows that each seeded reader below is seen.
 cat >"${UNIT_DIR}/readers.mjs" <<'JS'
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";

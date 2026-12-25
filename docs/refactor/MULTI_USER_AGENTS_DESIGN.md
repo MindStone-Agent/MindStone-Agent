@@ -481,8 +481,8 @@ reads, from the turn's agent store, its audience, its components and the agent's
 the folder its documents were read from. The readers refuse any object `knowledgebasesForTurn` didn't
 make (each output is recorded when it is made and frozen through its lists), so a copy or a spread with
 more folders reads nothing. Each output also records the agent store it was made for, and every reader
-takes the turn's own store and refuses an output made for another, so one agent's knowledge bases are
-never read in another agent's turn, whatever caches or passes them along. A second copy of the core module loaded in one process records its own
+takes the turn's own store and refuses an output made for another store when it reads it. The default
+agent and every configured agent share the default store. A second copy of the core module loaded in one process records its own
 outputs, and its readers refuse the first copy's. The rules:
 
 - The default store (the default agent and every configured agent) reads what it read before: the
@@ -498,12 +498,9 @@ outputs, and its readers refuse the first copy's. The rules:
   source file that is a link, or that resolves outside its own `sources/`, is left out. This holds for
   recall and `kb_search`.
 
-Isolation rests on `knowledgebasesForTurn` and its runtime brand. A source check in
-`npm run smoke:user-agent-kb`, R1, counts references to the listed names written as plain identifiers
-in the TypeScript and JavaScript sources under `packages/*/src`, per file, against an exact list. It is
-a tripwire for the common way a new reader would be added, not a proof that every reader goes through
-the sink. Its residuals: anything not written as a plain listed identifier, and knowledge base
-functions not on the list.
+A source check in `npm run smoke:user-agent-kb`, R1, is a tripwire for the common way a new reader
+would be added, not a proof that every reader goes through the sink: isolation rests on
+`knowledgebasesForTurn` and its runtime brand.
 
 **Residual.** Host write access to the data folder is the trust boundary: anyone who holds it can
 already rewrite an agent's store, so a link or rename made there after a turn's store check is outside

@@ -49,7 +49,7 @@ anchors_only || echo "unmutated copy: smoke passes"
 # Every turn reads the knowledge bases knowledgebasesForTurn (turn.ts) decides. W1, W2, W5 to W10, W13, W15, W17, W18,
 # W21 and W27 break that decision; W28 the recall reader (load.ts); W3, W4, W14, W16, W19, W20 and W22 to W26 kb_search's
 # own reads (kb-search-tool.ts); W11, W12, W43 and W44 add a reader the allowlist doesn't have (R1). W29, W30 and W39
-# break the default store's folders (K6); W31 to W33 the readers' refusal of other objects (K10); W46 their refusal of another store's (K12); W34 and W35 the grants
+# break the default store's folders (K6); W31 to W33 the readers' refusal of other objects (K10); W46 and W47 their refusal of another store's (K12); W34 and W35 the grants
 # (K4, K5); W36, W37, W40 to W42 and W45 the rule that a User agent's knowledge base reads only files in its own sources/
 # (K9), W45 among them; W38 kb_search's call-time read (K11). W13, W15 and W17 keep the
 # agent's own Documents and add one more folder beside it with the product's own "kb:" ids (each seeded source has its
@@ -102,6 +102,7 @@ W43 a new module can't read knowledge bases unlisted through a namespace import|
 W44 kb_search can't decide its knowledge bases again unlisted|packages/mindstone-gateway/src/kb-search-tool.ts|      const recall = turnRecall(turn, embedder);|      const recall = turn.knowledgebases.store === "user" ? discoverKnowledgebaseRecall((await import("@mindstone-agent/core")).knowledgebasesForTurn({ config: turn.config, paths: (await import("@mindstone-agent/core")).agentPathsOf(turn.paths), audience: turn.audience, components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } }), { paths: turn.paths, ...(embedder ? { embedder } : {}) }) : turnRecall(turn, embedder);|FAIL R1: a KB reader outside the allowlist: packages/mindstone-gateway/src/kb-search-tool.ts knowledgebasesForTurn
 W45 a source file in a folder beside sources whose name starts with sources is not its own|packages/mindstone-core/src/knowledgebase/load.ts|startsWith(realpathSync.native(sourcesDir) + sep)|startsWith(realpathSync.native(sourcesDir))|FAIL K9: the agent's own Documents recalled a source file in a folder beside sources whose name starts with sources
 W46 a reader refuses knowledge bases decided for another agent store|packages/mindstone-core/src/knowledgebase/load.ts|  if (!knowledgebasesMadeForStore(sources, options.paths)) throw new TypeError("knowledge bases decided for another agent store are refused");\n||FAIL K12: discoverKnowledgebaseRecall read the knowledge bases of ua-a1 in the turn of ua-b1
+W47 a store is matched by its whole agent root, not its folder name|packages/mindstone-core/src/knowledgebase/turn.ts|  return madeHere.get(value) === agentPathsOf(paths).agentRoot;|  return (madeHere.get(value) ?? "").split("/").pop() === agentPathsOf(paths).agentRoot.split("/").pop();|FAIL K12: discoverKnowledgebaseRecall read the knowledge bases of ua-a1 in a store in another folder named ua-a1
 EOT
 # The files {NEWFILE} mutants make, from the list itself: each is removed before every mutant and at the end.
 NEW_FILES=()
