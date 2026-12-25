@@ -81,7 +81,7 @@ the reviewed confirmation is held, not sent|packages/mindstone-gateway/src/index
 the confirmation doesn't say replies are reviewed|packages/mindstone-gateway/src/index.ts|replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT,|replyText: TEAMS_LINKED_TEXT,
 the link state doesn't say replies are reviewed|packages/mindstone-gateway/src/user-api.ts|          repliesReviewed: deps.teamsRepliesReviewed(config),|          repliesReviewed: false,
 any text can skip review under its id|packages/mindstone-gateway/src/index.ts|  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;|  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id);
-every held notice skips review|packages/mindstone-gateway/src/index.ts|    if (!unreviewedNoticeAllowed(params.unreviewed, replyText)) {|    if (params.unreviewed === "never") {
+every held notice skips review|packages/mindstone-gateway/src/index.ts|    if (!unreviewedNoticeAllowed(params.unreviewed, replyText)) {|    if (replyText === "") {
 an unreviewed send isn't audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed",|    void ({ action: "connector_notice_unreviewed",
 a code typed with spaces isn't checked|packages/mindstone-gateway/src/teams-links.ts|const SEP = "[\\s_.\\-\\u2010-\\u2015\\u2212]{0,3}";|const SEP = "-";
 a code after other four-letter words isn't seen|packages/mindstone-gateway/src/teams-links.ts|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${GROUP}${SEP}${GROUP}${SEP}${GROUP}${SEP}${GROUP}(?![A-Za-z0-9]))`, "g");|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])${GROUP}${SEP}${GROUP}${SEP}${GROUP}${SEP}${GROUP}(?![A-Za-z0-9])`, "g");
