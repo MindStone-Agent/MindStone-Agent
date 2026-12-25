@@ -482,7 +482,7 @@ start_gateway() {
 start_gateway K1
 
 cat >"${UNIT_DIR}/gateway.mjs" <<'JS'
-import { readFileSync, rmSync, symlinkSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { signFor } from "./identity.mjs";
 const D = process.env.DATA;
@@ -497,7 +497,15 @@ const turn = async (group, role, user, model, conv, text) => {
   const body = JSON.stringify({ model, messages: [{ role: "user", content: text }] });
   const res = await fetch(process.env.BASE + "/v1/chat/completions", { method: "POST", headers: signFor("POST", "/v1/chat/completions", body, { ...auth, ...who(role, user, conv) }), body });
   const reply = await res.text();
-  if (res.status !== 200) F(group, `control: the turn was not answered: ${res.status} ${reply.slice(0, 300)}`);
+  if (res.status !== 200) {
+    // A reader that refused knowledge bases knowledgebasesForTurn did not make: the turn's failure, kept in its store's
+    // transcript (the reply names only a routing failure), says so.
+    const transcripts = [];
+    const walk = (dir) => { for (const entry of readdirSync(dir, { withFileTypes: true })) { const path = join(dir, entry.name); if (entry.isDirectory()) walk(path); else if (entry.isFile() && entry.name.endsWith(".jsonl")) transcripts.push(path); } };
+    walk(D);
+    const refused = transcripts.some((path) => readFileSync(path, "utf8").includes("knowledge bases not decided by knowledgebasesForTurn are refused")) ? " (a KB reader refused knowledge bases knowledgebasesForTurn did not make)" : "";
+    F(group, `control: the turn was not answered: ${res.status}${refused} ${JSON.stringify(reply.slice(0, 300))}`);
+  }
   const sent = bodies().slice(before).filter((row) => row.trigger === text);
   if (!sent.length) F(group, `control: the model was never sent the turn ${JSON.stringify(text.slice(0, 80))}`);
   return {

@@ -478,7 +478,9 @@ private knowledge base, so none reaches a `ua-` agent. #766 decides how one is g
 (`packages/mindstone-core/src/knowledgebase/turn.ts`) decides which knowledge base folders a turn
 reads, from the turn's agent store, its audience, its components and the agent's grants. KB recall,
 `kb_search` and the core chat turn read only its output, and `kb_search` names a knowledge base from
-the folder its documents were read from. The rules:
+the folder its documents were read from. The readers refuse any object `knowledgebasesForTurn` didn't
+make (each output is recorded when it is made and frozen through its lists), so a copy or a spread with
+more folders reads nothing. The rules:
 
 - The default store (the default agent and every configured agent) reads what it read before: the
   install's knowledge bases with the persona's list and a workflow step's narrowing, then the persona's
@@ -489,11 +491,22 @@ the folder its documents were read from. The rules:
   install's `documents`. Production grants name none until #395. The persona knowledge base grant is
   empty until #766 defines it, and the turn's persona lists are not read for this store.
 - The rule for its own files: "a User agent's knowledge base reads only files in its own sources/
-  (written by the upload route or by the host), never folder or URL sources." Links stay refused. This
-  holds for recall and `kb_search`.
+  (written by the upload route or by the host), never folder or URL sources." Links stay refused: a
+  source file that is a link, or that resolves outside its own `sources/`, is left out. This holds for
+  recall and `kb_search`.
 
-A source check in `npm run smoke:user-agent-kb` (R1) counts every call of a knowledge base reading
-function in `packages/*/src` against an exact list, so a new reader is a deliberate change to that list.
+The isolation rests on `knowledgebasesForTurn` and on the readers refusing other objects. A source
+check in `npm run smoke:user-agent-kb`, R1, is a tripwire beside it: it counts every reference to a
+listed knowledge base reading function (a call by name or through a namespace, `.call`, `.apply` or
+`x["name"]`, under an import alias, or referenced without a call) in the TypeScript and JavaScript
+sources under `packages/*/src`, per file, against an exact list. It can't see raw file reads or names
+built at run time. Its residual: a knowledge base file read directly, a name built at run time, a use
+moved between functions of one listed file (the counts are per file), and a reference on a line that
+starts as a comment.
+
+**Residual.** Host write access to the data folder is the trust boundary: anyone who holds it can already rewrite an agent's store, so a link or rename made there after a turn's store check is outside what this defends against. The store
+check (`turnAgentStore`) runs when the turn starts; a link or a rename of a store folder made on the
+host after it, between the turn's start and a `kb_search` call, is read as it then is.
 
 ### 4.4 What an Admin can and cannot see
 
