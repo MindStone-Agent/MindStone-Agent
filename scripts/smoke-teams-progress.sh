@@ -15,6 +15,10 @@ set -euo pipefail
 #      conversation, never text; typing stops once the turn ends; the allowlist refuses other text under that id
 #   P6 a channel turn: no typing (Teams doesn't show one there), the line once
 #   P7 a group message the bot doesn't answer: no typing, no line
+#   P8 a group chat turn the bot answers: typing as in a 1:1 chat, the line once
+#   P3b the first send at the threshold fails: the line is one attempt, so it never lands after the reply
+#   P9 typing sends slower than the 4 s between them: the end of the turn waits for every one on its way
+#   PT typing is held to a reply's conversation checks (a known conversation, its tenant, an allowlisted serviceUrl)
 #   PU the threshold's default (30 s) when unset, the configured one, and 9, 3601, 10.5 and "20" refused by the
 #      Teams config check (10 and 3600 accepted)
 # Binds gateway port base+164 and stub port base+165; the model stub takes a free port.
@@ -129,12 +133,12 @@ stop_gateway() {
 
 write_config
 start_gateway P1
-node scripts/smoke-teams-progress.mjs main || { tail -30 "${LOG_DIR}/gateway.log" >&2; fail P1 "see above"; }
+node scripts/smoke-teams-progress.mjs main || { tail -30 "${LOG_DIR}/gateway.log" >&2; fail main "see above"; }
 stop_gateway
 
 write_config approval_required
 start_gateway P5
-node scripts/smoke-teams-progress.mjs approval || { tail -30 "${LOG_DIR}/gateway.log" >&2; fail P5 "see above"; }
+node scripts/smoke-teams-progress.mjs approval || { tail -30 "${LOG_DIR}/gateway.log" >&2; fail approval "see above"; }
 stop_gateway
 
 echo "Teams progress smoke test passed"

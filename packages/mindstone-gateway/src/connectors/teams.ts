@@ -289,8 +289,9 @@ export function teamsSectionOn(section: unknown): boolean {
 /**
  * Problems with a `channels.teams` section as an admin write would store it (#405), checked the way the
  * connector reads it. Field names only, never a value. The connector checks the same things again when it
- * starts; this lets the admin API refuse them when they are saved instead. Warnings (a service URL with a
- * path) are advice, never a refusal.
+ * starts, except `stillWorkingAfterSeconds` (#784), which a bad value makes the default there, with a log line;
+ * this lets the admin API refuse them when they are saved instead. Warnings (a service URL with a path) are
+ * advice, never a refusal.
  */
 export function teamsChannelConfigProblems(section: unknown): TeamsConfigProblem[] {
   if (section === undefined || section === null) return [];
@@ -811,6 +812,11 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
   async startInbound(ctx, onMessage): Promise<ConnectorInboundHandle> {
     const settings = teamsSettings(ctx);
     if (!ctx.registerHttpRoute) throw new ConnectorConfigError("Teams needs the Gateway's HTTP server to receive activities; this host has none");
+    // #784: a "still working" threshold the config check would refuse (a hand-edited config) runs as the default; say so.
+    const stillWorking = (ctx.channelConfig as Record<string, unknown> | undefined)?.stillWorkingAfterSeconds;
+    if (stillWorking !== undefined && !stillWorkingSecondsOk(stillWorking)) {
+      process.stderr.write(`[mindstone-gateway] connector teams: channels.teams.stillWorkingAfterSeconds isn't a whole number of seconds from ${TEAMS_STILL_WORKING_MIN_SECONDS} to ${TEAMS_STILL_WORKING_MAX_SECONDS}, so the default (${TEAMS_STILL_WORKING_DEFAULT_SECONDS}) is used\n`);
+    }
     // Validate everything up front: bad metadata or credentials fail VISIBLY at startup.
     const keys = new BotFrameworkKeys(settings.openIdMetadataUrl);
     await keys.refresh();

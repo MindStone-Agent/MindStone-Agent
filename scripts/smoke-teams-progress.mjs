@@ -149,6 +149,64 @@ if (PHASE === "main") {
     same("P6", typing.length, 0, "typing in a channel");
     same("P6", replies.filter((entry) => entry.text === STILL).length, 1, '"still working" lines in a channel');
   }
+  // P8: a group chat turn the bot answers (mentioned, 13 s): typing as in a 1:1 chat, and the line once.
+  {
+    const since = await post("P8", activity(GROUP, "groupChat", "<at>MindStone</at> LEARN-SLOWREPLY P8", mention));
+    const { reply, replies, typing } = await untilReply("P8", GROUP, since, "CHAT-REPLY-OK");
+    if (typing.length < 2) F("P8", `typing in a group chat turn the bot answers: ${JSON.stringify(typing)}`);
+    if (typing.some((entry) => entry.at > reply.at)) F("P8", "typing after the reply in a group chat");
+    same("P8", replies.filter((entry) => entry.text === STILL).length, 1, '"still working" lines in a group chat');
+  }
+  // P3b: the first send at the threshold fails (one 503): the line is one attempt, never retried after the reply.
+  {
+    const conv = dm("p3b");
+    const since = await post("P3b", activity(conv, "personal", "LEARN-SLOWREPLY P3b"));
+    await sleep(Math.max(0, since + 10_300 - Date.now()));
+    await fetch(`${STUB}/_test/fail`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ count: 1 }) });
+    const { reply, replies } = await untilReply("P3b", conv, since, "CHAT-REPLY-OK", { extra: 12_000 });
+    same("P3b", replies.at(-1)?.text, reply.text, `the last message after a failed line send (${JSON.stringify(replies)})`);
+    same("P3b", replies.filter((entry) => entry.text === STILL).length, 0, '"still working" lines after its one send failed');
+  }
+  // P9: every typing send takes 4.5 s (longer than the 4 s between them, so one is always on its way): the end of the
+  // turn waits for them all, so none is answered after the reply.
+  {
+    const conv = dm("p9");
+    await fetch(`${STUB}/_test/hold-typing`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ms: 4_500 }) });
+    try {
+      const since = await post("P9", activity(conv, "personal", "LEARN-SLOWREPLY P9"));
+      const { reply, typing } = await untilReply("P9", conv, since, "CHAT-REPLY-OK", { extra: 6_000 });
+      if (typing.length < 2) F("P9", `typing sends answered: ${JSON.stringify(typing)}`);
+      const late = typing.filter((entry) => entry.at > reply.at);
+      if (late.length) F("P9", `typing answered after the reply: ${JSON.stringify(late)} (reply at ${reply.at})`);
+    } finally {
+      await fetch(`${STUB}/_test/hold-typing`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ms: 0 }) });
+    }
+  }
+  // PT: typing is held to a reply's checks: a known conversation, its tenant, an allowlisted serviceUrl. Called on
+  // the connector directly, with the config narrowed after the conversation was cached.
+  {
+    const { TEAMS_CONNECTOR } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/connectors/teams.js`);
+    const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+    const ctx = { config, channelConfig: config.channels.teams, credential: process.env.TEAMS_SMOKE_APP_PASSWORD };
+    const conv = dm("p0");
+    const count = async () => (await typingList()).filter((entry) => entry.conversationId === conv).length;
+    const before = await count();
+    await TEAMS_CONNECTOR.sendTyping(ctx, { chatId: conv });
+    same("PT", await count(), before + 1, "typing with the config as it is");
+    const refused = async (label, context, chatId, pattern) => {
+      try {
+        await TEAMS_CONNECTOR.sendTyping(context, { chatId });
+        F("PT", `${label}: typing was sent`);
+      } catch (error) {
+        if (!pattern.test(String(error?.message))) F("PT", `${label}: ${error?.message}`);
+      }
+    };
+    await refused("a narrowed serviceUrl allowlist", { ...ctx, channelConfig: { ...config.channels.teams, allowedServiceUrls: ["http://127.0.0.1:1/elsewhere/"] } }, conv, /serviceUrl is not allowlisted/);
+    process.env.TEAMS_SMOKE_OTHER_TENANT_ID = "bbbbbbbb-0000-0000-0000-000000000000";
+    await refused("another tenant", { ...ctx, channelConfig: { ...config.channels.teams, tenantIdEnv: "TEAMS_SMOKE_OTHER_TENANT_ID" } }, conv, /another tenant/);
+    await refused("a conversation never heard from", ctx, "a:never-heard-from", /no conversation reference/);
+    same("PT", await count(), before + 1, "typing sends after the refusals");
+  }
   console.log("main ok");
 } else if (PHASE === "approval") {
   // P5: replies held for approval. The line is sent (allowlisted), audited by id and conversation, never text; the

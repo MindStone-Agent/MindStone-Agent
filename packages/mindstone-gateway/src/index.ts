@@ -12627,15 +12627,18 @@ type TeamsUserTurn =
 
 export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
-/** The confirmation while Teams replies wait for the Admin's approval: linked people are answered by the shared agent. */
 /** #784: the one line a Teams turn still running past its threshold posts. Says nothing about when, or who replies. */
 export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
 /** #784: a running Teams turn's typing indicator: the first after this long (a reply that fast needs none), then again. */
 const TEAMS_TYPING_FIRST_MS = 1_000;
 /** Teams drops a typing indicator after a few seconds, so it is sent again this often while the turn runs. */
 const TEAMS_TYPING_EVERY_MS = 4_000;
-/** How long the end of a turn waits for a typing indicator already on its way, so none lands after the reply. */
-const TEAMS_TYPING_SETTLE_MS = 2_000;
+/**
+ * The longest the end of a turn waits for progress sends still on their way (typing, the line), so none lands after
+ * the reply: a reply send's own timeout. A send slower than that is given up on, and the reply goes.
+ */
+const TEAMS_PROGRESS_SETTLE_MS = 30_000;
+/** The confirmation while Teams replies wait for the Admin's approval: linked people are answered by the shared agent. */
 export const TEAMS_LINKED_REVIEWED_TEXT =
   "Done: this Teams account is linked to your MindStone account. Your Admin reviews Teams replies before they're sent, so your Teams messages go to the shared agent, not your own.";
 export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it here within 10 minutes.";
@@ -12711,17 +12714,23 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
  * on its way, so none lands after the reply.
  */
 function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): () => Promise<void> {
-  const { connectorId, ctx, message } = params;
+  const { connectorId, ctx, message, channelConfig } = params;
   const connector = getConnector(connectorId as Parameters<typeof getConnector>[0]);
   const timers: Array<ReturnType<typeof setTimeout>> = [];
   let stopped = false;
-  let inFlight: Promise<void> | undefined;
+  // Every progress send still on its way: the end of the turn waits for all of them, so none lands after the reply.
+  const inFlight = new Set<Promise<void>>();
+  const track = (send: Promise<void>) => {
+    inFlight.add(send);
+    void send.finally(() => inFlight.delete(send));
+  };
+  const failed = (what: string) => (error: unknown) => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: ${what} wasn't sent (${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))})\n`);
+  };
   const chatId = message.chatId;
   const typeOnce = () => {
     if (stopped || !chatId || !connector?.sendTyping) return;
-    inFlight = connector.sendTyping(ctx, { chatId }).catch((error: unknown) => {
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a typing indicator wasn't sent (${error instanceof Error ? error.message : String(error)})\n`);
-    });
+    track(connector.sendTyping(ctx, { chatId }).catch(failed("a typing indicator")));
   };
   if (message.chatType !== "channel") {
     const first = setTimeout(() => {
@@ -12733,18 +12742,31 @@ function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext
     first.unref?.();
     timers.push(first);
   }
+  // The line: one direct attempt, like typing, never the delivery queue, whose retries could land it after the reply.
+  // While replies wait for approval it goes out only as the allowlisted constant, audited by id, as any unreviewed line.
   const stillWorking = setTimeout(() => {
-    if (stopped) return;
-    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);
-  }, teamsStillWorkingAfterMs(params.channelConfig));
+    if (stopped || !chatId || !connector) return;
+    if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+      if (!unreviewedNoticeAllowed("teams_still_working", TEAMS_STILL_WORKING_TEXT)) return;
+      try {
+        appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: "teams_still_working", conversation: chatId });
+      } catch (error) {
+        // No audit line, no unreviewed send.
+        failed('the "still working" line (its audit line couldn\'t be written)')(error);
+        return;
+      }
+    }
+    const line = { text: TEAMS_STILL_WORKING_TEXT, chatId, threadId: message.threadId, inReplyToMessageId: message.messageId, metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) } };
+    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));
+  }, teamsStillWorkingAfterMs(channelConfig));
   stillWorking.unref?.();
   timers.push(stillWorking);
   return async () => {
     stopped = true;
     for (const timer of timers) clearTimeout(timer);
-    if (inFlight) {
+    if (inFlight.size > 0) {
       let settle: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([inFlight, new Promise<void>((resolve) => { settle = setTimeout(resolve, TEAMS_TYPING_SETTLE_MS); settle.unref?.(); })]);
+      await Promise.race([Promise.all([...inFlight]), new Promise<void>((resolve) => { settle = setTimeout(resolve, TEAMS_PROGRESS_SETTLE_MS); settle.unref?.(); })]);
       clearTimeout(settle);
     }
   };
@@ -13043,8 +13065,6 @@ async function handleConnectorInboundTurn(params: {
   const answerEveryTrigger = connectorImpl?.answerEveryTrigger === true;
   const deadlineMs = answerEveryTrigger ? connectorImpl?.answerDeadlineMs?.(channelConfig) : undefined;
   let runId: string | undefined;
-  // #784: Teams shows progress while the turn runs; every ending below stops it.
-  const stopProgress = connectorId === "teams" ? startTeamsProgress({ connectorId, ctx, message, running, channelConfig }) : undefined;
   const route = inTeamsUserAttribution(userTurn, agentId, () => runConfiguredRoute({
     sessionKey,
     agentId,
@@ -13072,6 +13092,9 @@ async function handleConnectorInboundTurn(params: {
     (routed) => ({ kind: "routed" as const, routed }),
     (error: unknown) => ({ kind: "threw" as const, error }),
   );
+  // #784: Teams shows progress while the turn runs. It starts once the run is under way (the promise above can't throw:
+  // it catches), so nothing before it can leave progress running; every ending below stops it, in the finally.
+  const stopProgress = connectorId === "teams" ? startTeamsProgress({ connectorId, ctx, message, running, channelConfig }) : undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   let outcome: Awaited<typeof route> | { kind: "timeout" };
   try {

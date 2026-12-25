@@ -570,7 +570,12 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   in the gateway's config: a whole number of seconds from 10 to 3600, 30 when unset. While replies
   wait for approval (`sendPolicy: approval_required`), this line is still sent: it is one of the
   gateway's fixed lines allowed without review, and each send is audited (`connector_notice_unreviewed`,
-  with its id and the conversation, never its text).
+  with its id and the conversation, never its text). The line is sent once, directly: if Teams refuses it, it
+  isn't tried again, so it can never arrive after the reply. A value out of range is refused when it is saved;
+  one written by hand on the host runs as 30, with a line in the gateway's log.
+- **After the line, a turn can still end without a reply.** A turn that fails, ends with no text, or ends with
+  only proposals (they wait for approval in the Console) posts nothing in Teams, so "Still working on your
+  message." is the last thing the person sees. The Teams card's status says why.
 - **It only replies.** It never starts a conversation, so a person has to message the bot first.
 - **With Users' agents on, a person's 1:1 chat can go to their own agent** once they link their Teams
   account: see [Linking Teams to MindStone accounts](#linking-teams-to-mindstone-accounts-users-agents).

@@ -257,7 +257,9 @@ reverse proxy must expose. At the proxy:
 Every request needs a valid Bot Connector JWT; the tenant must be the
 configured one and the serviceUrl on `allowedServiceUrls`; refusals are counted as
 `rejectedCount`. Replies go through the delivery queue to the serviceUrl remembered for the
-conversation. Reply-only: no proactive first contact.
+conversation. Reply-only: no proactive first contact. While a turn the bot answers runs, the connector sends a
+typing indicator (not in a channel) and, past `stillWorkingAfterSeconds`, one "still working" line (#784), each sent
+directly, never through the queue (see TEAMS_SETUP.md, "Using it in Teams").
 
 ```jsonc
 // config.channels.teams
@@ -268,6 +270,7 @@ conversation. Reply-only: no proactive first contact.
   "tenantIdEnv": "MINDSTONE_TEAMS_TENANT_ID",  // directory (tenant) GUID; required
   "allowedSenders": ["<Entra object id>"]      // lower-case GUIDs; empty = nobody
   // optional: "allowedServiceUrls": ["https://smba.trafficmanager.net/"]
+  // optional: "stillWorkingAfterSeconds": 30                    // whole seconds, 10 to 3600 (#784)
 }
 ```
 

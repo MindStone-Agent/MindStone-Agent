@@ -8,11 +8,6 @@
 # - "stops on one ending but not another": one finally stops progress for every ending of the run (answered, failed,
 #   thrown, past its deadline), so no single edit can make one ending skip it; "progress never stops" stands for all of
 #   them, and P1 (answered), P2 (failed) and P5 (held for approval) each check their own ending.
-# - the wait for a typing request already on its way when the turn ends: whether one is in flight at that moment is
-#   timing, so a stub row can't hold that trigger every run (and a row that holds it only sometimes proves nothing).
-# - typing's conversation checks (replyReference: a known conversation, its tenant, an allowlisted serviceUrl): typing
-#   only follows an inbound message the connector just verified and recorded, so no row can reach a failing check;
-#   the same checks on replies are covered by smoke:teams.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -53,16 +48,21 @@ no typing indicator|packages/mindstone-gateway/src/index.ts|  if (message.chatTy
 typing isn't sent again|packages/mindstone-gateway/src/index.ts|      const every = setInterval(typeOnce, TEAMS_TYPING_EVERY_MS);|      const every = setTimeout(() => undefined, TEAMS_TYPING_EVERY_MS);
 the first typing doesn't wait|packages/mindstone-gateway/src/index.ts|    }, TEAMS_TYPING_FIRST_MS);|    }, 0);
 progress never stops|packages/mindstone-gateway/src/index.ts|    stopped = true;\n    for (const timer of timers) clearTimeout(timer);|    void timers;
-a failed typing send is retried|packages/mindstone-gateway/src/index.ts|    inFlight = connector.sendTyping(ctx, { chatId }).catch(|    inFlight = connector.sendTyping(ctx, { chatId }).catch(() => connector?.sendTyping?.(ctx, { chatId })).catch(
+a failed typing send is retried|packages/mindstone-gateway/src/index.ts|    track(connector.sendTyping(ctx, { chatId }).catch(failed("a typing indicator")));|    track(connector.sendTyping(ctx, { chatId }).catch(() => connector?.sendTyping?.(ctx, { chatId })).catch(failed("a typing indicator")));
 typing in a channel|packages/mindstone-gateway/src/index.ts|  if (message.chatType !== "channel") {\n    const first = setTimeout(() => {|  if (message.chatType !== "channel" {PIPE}{PIPE} true) {\n    const first = setTimeout(() => {
-no "still working" line|packages/mindstone-gateway/src/index.ts|    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);|    void params;
 the line comes back every threshold|packages/mindstone-gateway/src/index.ts|  const stillWorking = setTimeout(() => {|  const stillWorking = setInterval(() => {
-the line is sent twice|packages/mindstone-gateway/src/index.ts|    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);|    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);\n    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);
-the configured threshold is ignored|packages/mindstone-gateway/src/index.ts|  }, teamsStillWorkingAfterMs(params.channelConfig));|  }, 30_000);
+the configured threshold is ignored|packages/mindstone-gateway/src/index.ts|  }, teamsStillWorkingAfterMs(channelConfig));|  }, 30_000);
 the threshold has no lower bound|packages/mindstone-gateway/src/connectors/teams.ts|value >= TEAMS_STILL_WORKING_MIN_SECONDS &&|value >= 0 &&
 the threshold has no upper bound|packages/mindstone-gateway/src/connectors/teams.ts|&& value <= TEAMS_STILL_WORKING_MAX_SECONDS;|&& value > 0;
 the threshold takes a fraction|packages/mindstone-gateway/src/connectors/teams.ts|return typeof value === "number" && Number.isInteger(value) && value >=|return typeof value === "number" && value >=
 the line waits for approval|packages/mindstone-gateway/src/index.ts|  teams_still_working: TEAMS_STILL_WORKING_TEXT,\n|
+no "still working" line|packages/mindstone-gateway/src/index.ts|    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));|    void line;
+the line is sent twice|packages/mindstone-gateway/src/index.ts|    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));|    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));\n    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));
+the line rides the retrying queue|packages/mindstone-gateway/src/index.ts|    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));|    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);
+the end of a turn doesn't wait for sends on their way|packages/mindstone-gateway/src/index.ts|    if (inFlight.size > 0) {|    if (inFlight.size > 99) {
+the line under approval isn't audited|packages/mindstone-gateway/src/index.ts|        appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: "teams_still_working", conversation: chatId });|        void chatId;
+typing skips the reply's conversation checks|packages/mindstone-gateway/src/connectors/teams.ts|    const reference = replyReference(target.chatId, settings);\n    const token = await botToken(ctx, settings);\n    const url = `${reference.serviceUrl|    const reference = readConversationCache().conversations[target.chatId] ?? replyReference(target.chatId, settings);\n    const token = await botToken(ctx, settings);\n    const url = `${reference.serviceUrl
+group chats get no typing|packages/mindstone-gateway/src/index.ts|  if (message.chatType !== "channel") {\n    const first = setTimeout(() => {|  if (message.chatType === "direct") {\n    const first = setTimeout(() => {
 EOT
 
 killed=0
