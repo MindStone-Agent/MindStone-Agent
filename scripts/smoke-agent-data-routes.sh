@@ -29,18 +29,19 @@ set -euo pipefail
 #      agent's conversation answers as an unknown key does
 #   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
 #      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
-#      only Date left out) on every route and method, and each audit line says agent_unavailable
+#      only Date left out) on GET, DELETE and PUT of the plan route and GET, POST and DELETE of the working note
+#      route, and each audit line says agent_unavailable
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
-#   S  the guard (a source scan, run last), then its own rows on seeded copies of the source (GS). The scan
-#      counts every reference to a listed function in the TypeScript and JavaScript sources; it can't see raw file reads or names built at run time.
-#      In packages/mindstone-gateway/src and its subfolders, a reference (a call by name, through `.call`, `.apply` or
-#      `x["name"]`, under an import alias, or a use without a call) not on the exact allowlist fails it; so does a call
-#      in agent-data-routes.ts without `store.paths`, a data route that doesn't call the sink first, and a cast that
-#      could forge an AgentDataStore (`as AgentDataStore`, `as unknown as AgentDataStore`, `as any` in a file that names
-#      the type) outside the sink. Residuals: raw file reads; names built at run time; a function another module
-#      re-exports under a new name; a store forged through a type alias, an angle-bracket cast or an untyped value
+#   S  the guard (a source scan of packages/mindstone-gateway/src and its subfolders, test files included, run last),
+#      then its own rows on seeded copies of the source (GS). The scan counts references to the listed functions
+#      written as plain identifiers in the TypeScript and JavaScript sources, against an exact allowlist; it also
+#      fails a call in agent-data-routes.ts without `store.paths` and a data route that doesn't call the sink first.
+#      It's a tripwire for the common way a new reader would be added, not a proof that every reader goes through the
+#      sink: isolation rests on the sink and the owner check. Anything not written as a plain listed identifier is
+#      outside what it sees. Its cast check counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in
+#      files that name the type; other ways of forging the type are outside what it sees
 #   Binds gateway port base+152 (serialize per smoke protocol).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -548,13 +549,13 @@ working-note.ts #update writeWorkingNote 2 | the same
 });
 
 /**
- * The guard over one source folder: undefined when it passes, otherwise the first failure. What it reads is text (the
- * TypeScript syntax tree), never types: a reference it can't see as a name is a residual (see the header).
+ * The guard over one source folder: { routeCalls, sites } when it passes, otherwise the first failure. It reads the
+ * syntax tree, never types (see the header for what that leaves outside it).
  */
 export function scan(dir) {
   const allowed = new Map(ALLOWED.map((row) => [row.key, row.count]));
   const files = [];
-  const walk = (d) => { for (const n of readdirSync(d).sort()) { const p = join(d, n); if (statSync(p).isDirectory()) walk(p); else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(n) && !/\.test\.[mc]?[tj]s$/.test(n) && !n.endsWith(".d.ts")) files.push(p); } };
+  const walk = (d) => { for (const n of readdirSync(d).sort()) { const p = join(d, n); if (statSync(p).isDirectory()) walk(p); else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(n) && !n.endsWith(".d.ts")) files.push(p); } };
   walk(dir);
   const parsed = new Map(files.map((p) => [relative(dir, p), ts.createSourceFile(relative(dir, p), readFileSync(p, "utf8"), ts.ScriptTarget.Latest, true)]));
   const fnName = (sf, node) => {
@@ -566,8 +567,8 @@ export function scan(dir) {
   };
   const each = (node, test, out = []) => { const visit = (n) => { if (test(n)) out.push(n); ts.forEachChild(n, visit); }; visit(node); return out; };
   const line = (sf, node) => sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-  // Every use of a helper in a file: called (by name, as `x.name`, as `x["name"]`, through `.call` or `.apply`, or
-  // under an import alias), or referenced without a call. Declarations, imports, exports and type positions aren't uses.
+  // The references to a helper in a file, and whether each is a call. Declarations, imports, exports and type
+  // positions aren't counted.
   const usesIn = (sf) => {
     const alias = new Map();
     const uses = [];
@@ -677,6 +678,7 @@ const SEEDS = [
   ["peekTodoState in a new file", { "seed-peek-todo.ts": `import { peekTodoState } ${CORE}\nexport function seed(key: string) { return peekTodoState(key); }\n` }, "seed-peek-todo.ts seed peekTodoState: 1 use(s)"],
   ["readTodoState in a new file", { "seed-read-todo.ts": `import { readTodoState } from "./todo-tool.js";\nexport function seed(key: string) { return readTodoState(key); }\n` }, "seed-read-todo.ts seed readTodoState: 1 use(s)"],
   ["a JavaScript file", { "seed-js.mjs": `import { peekWorkingNote } ${CORE}\nexport function seed(key) { return peekWorkingNote(key); }\n` }, "seed-js.mjs seed peekWorkingNote: 1 use(s)"],
+  ["a test file", { "agent-note.test.ts": `import { peekWorkingNote } ${CORE}\nexport function noteFor(key: string) { return peekWorkingNote(key); }\n` }, "agent-note.test.ts noteFor peekWorkingNote: 1 use(s)"],
   ["a namespace property (control)", { "seed-namespace.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core.peekWorkingNote(key); }\n` }, "seed-namespace.ts seed peekWorkingNote: 1 use(s)"],
   ["readTodoState inside planAnswer, no store", { "agent-data-routes.ts": ["  const sessionKey = store.sessionKeyFor(input.conversationId);\n", "  const sessionKey = store.sessionKeyFor(input.conversationId);\n  void readTodoState(sessionKey);\n"] }, "agent-data-routes.ts calls readTodoState without the sink's store"],
   ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],

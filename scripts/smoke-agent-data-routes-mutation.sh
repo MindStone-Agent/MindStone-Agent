@@ -52,7 +52,8 @@ run_smoke() {
 #   check for one route group each, at the sink's call.
 # - tryPathsForAgent's id pattern and folder confinement: mutated in smoke-agent-paths-mutation.sh. The sink's own id
 #   format check comes first; turnAgentStore refuses every id it refuses, with the same 404, so no answer shows it.
-#   Its pattern is pinned by FMT (FM1, FM2) and its place before the lookup by the guard's order check (F1).
+#   FMT pins its answer for the ids it lists (refused and accepted; FM1, FM2), and the guard's order check pins its
+#   place before the lookup (F1).
 # - the identity check before the routes (identity-signature.ts): mutated in smoke-signed-identity-mutation.sh. The
 #   mount's own signature check behind it is I1, killed by IB, which calls the routes with an unsigned identity
 #   recorded as if that check had let it through.

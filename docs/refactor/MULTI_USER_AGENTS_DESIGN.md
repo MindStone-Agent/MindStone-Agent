@@ -338,12 +338,14 @@ store for its owner only (an Admin reaches their own User agents here), with the
 user as the turn builds it, never taken from the request. Those routes take a signed User identity (the install
 caller gets `user_required`, as on every `/user` route), check the id's format before any lookup, and give everyone
 else the turn's 404, with the same status, body and headers. A source scan in CI (`smoke:agent-data-routes`, check
-S) covers the gateway's `src` folder and its subfolders. It counts every reference to a listed function in the
-TypeScript and JavaScript sources; it can't see raw file reads or names built at run time. A reference not on its
-allowlist fails it, and so does a route body calling one without the sink's store, or a cast that could forge the
-store type outside the sink. Residuals: raw file reads; names built at run time; a function another module re-exports
-under a new name; a store forged through a type alias, an angle-bracket cast or an untyped value. Rows 7, 8 and 18 (the learned list,
-weights, files out) follow in the next slices.
+S) covers the gateway's `src` folder and its subfolders, test files included. The scan counts references to the
+listed functions written as plain identifiers in the TypeScript and JavaScript sources. It's a tripwire for the
+common way a new reader would be added, not a proof that every reader goes through the sink: isolation rests on the
+sink and the owner check. Anything not written as a plain listed identifier is outside what it sees. Its cast check
+counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in files that name the type; other ways of
+forging the type are outside what it sees. Timing is a residual too: an existing agent id answers a fraction of a
+millisecond slower than a missing one, because it touches the disk; agent ids are random, so that gives nothing
+usable. Rows 7, 8 and 18 (the learned list, weights, files out) follow in the next slices.
 
 ### 4.2 Target entities
 

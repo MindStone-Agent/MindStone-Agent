@@ -283,8 +283,9 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   const caller = deps.callerOf(req);
   if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });
   // An agent's data (#531) is for a signed User identity only (#394). The identity check before this route already
-  // refuses a user named without a valid signature (401); this is the same refusal again, before any agent is looked
-  // up, should that check ever let an unsigned identity through. A request with no identity is refused just above.
+  // refuses a user named without a valid signature. Should it ever let one through, it is refused again here before
+  // any lookup: with no user and role there is no owner key, so the line above answers 400 user_required; with both,
+  // a request without a verified request-scope signature gets 401 identity_signature_required below.
   if (dataRoute && !deps.signedRequest(req)) {
     const refusal = identityRefusal("identity_signature_required");
     return deps.sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code });
