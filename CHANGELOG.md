@@ -6,6 +6,14 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **The Microsoft Teams connector can authenticate with a certificate instead of a client secret (#480).** Microsoft recommends a certificate for production. Name the certificate and its private key, PEM files placed on the gateway host, in `channels.teams.certificateFile` and `channels.teams.certificateKeyFile`. Each token request then carries a client assertion signed with the key (PS256, its `x5t#S256` header the certificate's SHA-256 thumbprint, `aud` the tenant's token endpoint, `iss` and `sub` the app id, a fresh `jti`, valid 5 minutes) instead of a client secret; the key never leaves the host. Both settings are host-only, like the secret's file: the admin API refuses a new value (`422`, `host_only`), and no route reads or writes the files. The key is read under the stored-secret ownership rule, and a section with both a secret and a certificate, or half a certificate, is refused at save, at Test and at startup ("not both").
+  - **Checks, each a refusal naming the setting and never the key:** an RSA key of at least 2048 bits, unencrypted PEM (PKCS#8 or PKCS#1); the certificate's public key matches the key; the certificate is valid now. A certificate that ends within 30 days, and a key file others can read, are warnings.
+  - **Test** (`POST /admin/connectors/teams/test`) works with the certificate, reads the files each time, and reports a refusal in the connector's fixed wording (an HTTP status and OAuth error code), with the key and any assertion redacted.
+  - **Doctor:** `connector.teams.certificate`: ready (with the end date and the SHA-256 thumbprint), a warning for a key file others can read, one another user owns, or a certificate ending within 30 days, and a failure for anything the connector would refuse.
+  - **Docs:** TEAMS_SETUP.md gains the certificate route (make or export one, upload it to the app registration with the admin role each step needs, place it on the gateway host, change it). The API reference names the two settings.
+  - `npm run smoke:teams-certificate` checks each loader rule, the assertion against an openssl-computed thumbprint and the certificate's own public key, a stub Entra token endpoint that verifies the assertion as Entra does (signature, `x5t#S256`, `aud`, `iss`, `sub`, `jti`, `exp`, lifetime) and refuses a tampered one, the connector starting, answering and passing its Test with only a certificate, Test failing in fixed wording after the app's certificate changes, the doctor's lines, and that no key text or assertion reaches logs, status, the audit, Test answers or the doctor. `npm run smoke:teams-certificate-mutation` has 23 mutants, the first a gateway that sends no assertion, each failing the smoke.
+
 ## [0.3.19-beta] - 2026-12-25
 
 Tested with **MindStone Console 0.2.14-beta**.

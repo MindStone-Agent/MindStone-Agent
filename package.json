@@ -267,6 +267,8 @@
     "smoke:user-agents-routes": "./scripts/smoke-user-agents-routes.sh",
     "smoke:user-agents-routes-mutation": "./scripts/smoke-user-agents-routes-mutation.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
+    "smoke:teams-certificate": "./scripts/smoke-teams-certificate.sh",
+    "smoke:teams-certificate-mutation": "./scripts/smoke-teams-certificate-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",
