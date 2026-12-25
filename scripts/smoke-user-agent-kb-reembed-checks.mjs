@@ -260,7 +260,9 @@ const atM2 = snapshot();
 }
 
 // U8: the re-embed's own refusals, on core directly.
-{
+if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.userAgentKbJobKey !== "function") {
+  F("U8", "this build has no User agent knowledge base targets or in-flight key to check");
+} else {
   const cfg = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
   const seen = [];
   const m9 = { id: "ollama", model: "m9", embedTexts: async (texts) => { seen.push(...texts); return texts.map(() => [1, 0, 0]); } };
