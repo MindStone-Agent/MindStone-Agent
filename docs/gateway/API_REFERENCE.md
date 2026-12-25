@@ -1057,7 +1057,7 @@ A call: `{ id, at, userId, audience, agentId, personaId, conversationId, session
   Chosen Users with `multiUser.enabled` off is `409` (`multi_user_off`), a move to Chosen while the
   policy file is invalid is `409` (`policy_invalid`), and a widening without the advanced-settings
   permission is `403` (`advanced`). `DELETE /admin/agents/<id>` clears the agent's entry. No other
-  route writes `adminAgentAccess`, and no new route is added for it.
+  route sets an entry in `adminAgentAccess` (Reset from an invalid file writes none, design 5.1), and no new route is added for it.
 - **Keys** `__proto__`, `constructor` and `prototype` are refused anywhere in a body (`400`), as in
   the admin API's config merge.
 - **Etags:** one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`: Reset is the only policy write accepted, and writes that don't touch the policy still proceed (a `model`-only `PATCH /admin/user-agents`, Agents page moves other than to Chosen, agent create and delete, and removals, which skip the tidy-up, since Reset writes no lists and the install-id rule covers the rest). Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's write routes and the skill, persona and KB removal
@@ -1148,7 +1148,7 @@ and new grant state (on or off, or ids), never any other content; a refused writ
   `creation_off`, `policy_unreadable`, `needs_agent_sandbox`, `off_by_admin`. The Console turns each into a sentence;
   it never shows a bare disabled control.
 - **Only granted items are named.** MCP tools, skills, KBs and personas appear by name only when
-  granted. For a User's agent, every skill surface (the "Available to turn on" block, `skill_describe` and `skill_load`'s refusal) sees only items granted to that User: an ungranted id gets the same answer as an unknown one, and no Admin-only name, group or count appears. Where something needs a grant, the text reads "ask your Admin to grant it". The built-in `qa` skill is in the default skill grant, and the Admin can remove it. Ungranted ones are the Admin's information, so only the category's state shows.
+  granted. For a User's agent, every skill surface (the "Available to turn on" block, `skill_describe` and `skill_load`'s refusal) sees only items granted to that User: an ungranted id gets the same answer as an unknown one, and no Admin-only name, group or count appears. Where something needs a grant, the text reads "ask your Admin to grant it". Ungranted ones are the Admin's information, so only the category's state shows.
 - With an invalid policy file, every category is off with `policy_unreadable`, and `agents.canCreate`
   is false.
 
