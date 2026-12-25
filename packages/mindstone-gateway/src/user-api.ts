@@ -35,7 +35,6 @@ import {
   readUserAgentIndex,
   rejectProposedAction,
   removeUserAgentFolder,
-  rotateConnectorSession,
   resolveConfigPath,
   runtimePathsFromEnv,
   tryPathsForAgent,
@@ -51,7 +50,9 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { callerOwns, claimsUserAgent, userAgentSessionKey, type TurnCaller } from "./user-agents.js";
+import { classificationResetAnswer, conversationIdOf, planAnswer, workingNoteAnswer, type AgentDataStore, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { identityRefusal } from "./identity-signature.js";
+import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 import { issueTeamsLinkCode, refreshTeamsLinkRole, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
 
 /** What the routes take from the gateway (index.ts), so this module never imports it. */
@@ -84,6 +85,14 @@ export type UserApiDeps = {
   classificationOn: (config: MindStoneConfig | undefined) => boolean;
   /** Whether the Teams channel holds replies for approval: linked people are then answered by the shared agent (#491). */
   teamsRepliesReviewed: (config: MindStoneConfig | undefined) => boolean;
+  /** The one sink for an agent's data outside the turn (agentDataStore, #531): the turn's owner check, then the store. */
+  agentDataStore: (input: { surface: "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }) => { ok: true; store: AgentDataStore } | { ok: false };
+  /** Whether the identity check verified a request signature on this request (#394): never the raw headers. */
+  signedRequest: (req: IncomingMessage) => boolean;
+  /** Holds a store for the rest of the request (holdStoreFor), so a removal waits; false when the agent is gone. */
+  holdStore: (req: IncomingMessage, paths: AgentPaths) => boolean;
+  /** The install's working-note settings, as the admin route shows them. */
+  workingNoteSettings: (config: MindStoneConfig | undefined) => WorkingNoteSettings;
 };
 
 /** The Teams conversation whose classification level a person can reset, for the link state (#531 on #491). */
@@ -102,6 +111,60 @@ export const TEAMS_CODE_RATE_LIMITED_TEXT = "You asked for too many Teams link c
 export const TEAMS_NOT_LINKED_TEXT = "Your account isn't linked to a Teams account yet. Get a code and send it to the bot in a Teams 1:1 chat first.";
 export const TEAMS_LINKS_FAILED_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
 export const TEAMS_NO_CONVERSATION_TEXT = "This agent has no Teams conversation of yours to reset.";
+
+/**
+ * The routes for an agent's own data (#531), each `/user/agents/<ua-id>/…` and each a body in agent-data-routes.ts that
+ * the admin mount shares. One row per route: what follows the agent id, and its body.
+ */
+type AgentDataRoute = (
+  store: AgentDataStore,
+  params: string[],
+  context: { req: IncomingMessage; config: MindStoneConfig | undefined; deps: UserApiDeps; caller: TurnCaller; dataDir: string; audit: (event: Record<string, unknown>) => void; refused: (status: number, body: { error: string; code: string }) => RouteAnswer },
+) => RouteAnswer | Promise<RouteAnswer>;
+const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentDataRoute }> = [
+  // A conversation's plan: GET shows it, DELETE clears it (holding the store). The key is the turn's, from the caller.
+  { name: "plan", path: /^\/conversations\/([^/]+)\/plan$/, run: (store, [segment], { req, config, deps }) => {
+    const conversationId = conversationIdOf(segment!);
+    if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a plan needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
+    return planAnswer(store, { method: req.method, conversationId, config, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+  } },
+  // A conversation's working note: GET. The key is the turn's, from the caller; never a session key from the request.
+  { name: "working-note", path: /^\/conversations\/([^/]+)\/working-note$/, run: (store, [segment], { req, config, deps }) => {
+    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+    const conversationId = conversationIdOf(segment!);
+    if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a working note needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
+    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));
+  } },
+  // Reset the classification level of the caller's Teams 1:1 conversation on this agent (#531 on #491): POST. Off with
+  // classification off, as the Admin's route is: the gateway's plain "not found" (after the sink, as every data route).
+  // The conversation is the caller's own, from their Teams link; never one named in the request.
+  { name: "classification-reset", path: /^\/classification\/reset$/, run: async (store, _params, { req, config, deps, caller, dataDir, audit, refused }) => {
+    if (!deps.classificationOn(config)) return { status: 404, body: NOT_FOUND };
+    if (req.method !== "POST") return refused(405, { error: "This route takes POST.", code: "method_not_allowed" });
+    let conversation: string | undefined;
+    try {
+      conversation = teamsLinkOfUser(dataDir, caller.userId!)?.lastConversationId;
+    } catch (error) {
+      if (error instanceof TeamsLinksError) return refused(503, { error: TEAMS_LINKS_FAILED_TEXT, code: "teams_links_unavailable" });
+      throw error;
+    }
+    if (!conversation) return refused(404, { error: TEAMS_NO_CONVERSATION_TEXT, code: "no_conversation" });
+    const answer = await classificationResetAnswer(store, { conversationId: teamsConversationPart(conversation), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody, withLock: deps.withWriteLock });
+    if (answer.status === 200) audit({ action: "user_classification_session_reset", agentId: store.agentId, generation: (answer.body as { generation: number }).generation });
+    return answer;
+  } },
+];
+
+/** The agent-data route a path names: its agent id segment, the row and its parameters. */
+function agentDataRouteOf(route: string): { agentId: string; name: string; run: AgentDataRoute; params: string[] } | undefined {
+  const head = /^\/user\/agents\/([^/]+)(\/.+)$/.exec(route);
+  if (!head) return undefined;
+  for (const row of AGENT_DATA_ROUTES) {
+    const match = row.path.exec(head[2]!);
+    if (match) return { agentId: head[1]!, name: row.name, run: row.run, params: match.slice(1) };
+  }
+  return undefined;
+}
 
 // --- Models Users may choose (the install's list, or routing.defaultModel alone when there is none) ---
 
@@ -262,8 +325,19 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   // The role as the identity check recorded it (#394), as the gateway's other any-role routes (usage, a plan) read it.
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, userRole: deps.userRoleOf(req), anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
+  const route = url.pathname;
+  const dataRoute = agentDataRouteOf(route);
   const caller = deps.callerOf(req);
   if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });
+  // An agent's data (#531) is for a signed User identity only (#394). The identity check before this route already
+  // refuses a user named without a valid signature. Should it ever let one through, it is refused again here before
+  // any lookup. When no owner key results (no user named, or no role header sent; a blank role header counts as
+  // sent), the line above answers 400 user_required. Otherwise a request without a verified request-scope signature
+  // gets 401 identity_signature_required below.
+  if (dataRoute && !deps.signedRequest(req)) {
+    const refusal = identityRefusal("identity_signature_required");
+    return deps.sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code });
+  }
   const ownerKey = caller.ownerKey;
   // Ids and the owner key only, never a name, a purpose or a memory (design §4.4).
   const audit = (event: Record<string, unknown>) => deps.audit(paths.dataDir, { userId: caller.userId, ownerKey, ...event });
@@ -321,7 +395,20 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     }
     deps.sendJson(res, 200, { ok: true, removed: agentId });
   };
-  const route = url.pathname;
+
+  if (dataRoute) {
+    // The sink first, before any parameter is read: every agent this caller can't use gets the same 404 bytes.
+    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller });
+    if (!data.ok) return notFound(dataRoute.agentId);
+    const refused = (status: number, body: { error: string; code: string }): RouteAnswer => {
+      audit({ action: "refused", status, reason: body.code, method: req.method, agentId: dataRoute.agentId });
+      return { status, body: { ok: false, ...body } };
+    };
+    const answer = await dataRoute.run(data.store, dataRoute.params, { req, config, deps, caller, dataDir: paths.dataDir, audit, refused });
+    if (answer.status === 404 && answer.body === deps.agentUnavailableBody) return notFound(dataRoute.agentId);
+    deps.sendJson(res, answer.status, answer.body);
+    return;
+  }
 
   if (route === "/user/agents" && req.method === "GET") {
     const details = await deps.modelDetails(config);
@@ -462,31 +549,6 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
       if (error instanceof TeamsLinksError) return refuse(503, { error: TEAMS_LINKS_FAILED_TEXT, code: "teams_links_unavailable" });
       throw error;
     }
-  }
-
-  // Reset the classification level of the caller's Teams conversation on their own agent (#531, #491): the
-  // conversation moves to a fresh session, as the Admin's reset does for the connector's agent. Off with
-  // classification off, as the Admin's route is.
-  const classificationReset = /^\/user\/agents\/([^/]+)\/classification\/reset$/.exec(route);
-  if (classificationReset) {
-    if (!deps.classificationOn(config)) return deps.sendJson(res, 404, NOT_FOUND);
-    const id = classificationReset[1]!;
-    if (req.method !== "POST") return refuse(405, { error: "This route takes POST.", code: "method_not_allowed" }, id);
-    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // classification reset
-    if (!owned?.ok || !owned.record) return notFound(id);
-    let conversation: string | undefined;
-    try {
-      conversation = teamsLinkOfUser(paths.dataDir, caller.userId!)?.lastConversationId;
-    } catch (error) {
-      if (error instanceof TeamsLinksError) return refuse(503, { error: TEAMS_LINKS_FAILED_TEXT, code: "teams_links_unavailable" }, id);
-      throw error;
-    }
-    if (!conversation) return refuse(404, { error: TEAMS_NO_CONVERSATION_TEXT, code: "no_conversation" }, id);
-    const base = userAgentSessionKey(caller, id, teamsConversationPart(conversation));
-    const rotated = await deps.withWriteLock(() => rotateConnectorSession(base, { paths: owned.paths }));
-    audit({ action: "user_classification_session_reset", agentId: id, generation: rotated.generation });
-    deps.sendJson(res, 200, { ok: true, agentId: id, generation: rotated.generation });
-    return;
   }
 
   const match = /^\/user\/agents\/([^/]+)(?:\/(approvals)(?:\/([^/]+)\/(approve|reject))?)?$/.exec(route);

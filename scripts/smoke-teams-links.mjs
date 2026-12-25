@@ -556,13 +556,14 @@ if (PHASE === "links") {
     same("TL14", Object.values(linksFile().codes).filter((entry) => entry.userId === account).length, 0, `${account}'s codes after a live code ${label}`);
   }
   // Digits typed for the letters O, I and B (a code has none of 0, 1 or 8): the code is still seen. Accounts are
-  // tried until one's code holds such a letter.
+  // tried until one's code holds an O or a B (so the 0 and 8 folds are needed: a code whose only such letter is I is
+  // still seen through the 1 fold) and an I. About 25% of codes hold both (measured over 200,000), so 40 tries fail about 0.001% of the time.
   let foldable;
-  for (let i = 1; i <= 10 && !foldable; i++) {
+  for (let i = 1; i <= 40 && !foldable; i++) {
     const live = await code("TL14", `user-fold-${i}`);
-    if (/[OIB]/.test(live)) foldable = { live, account: `user-fold-${i}` };
+    if (/[OB]/.test(live) && /I/.test(live)) foldable = { live, account: `user-fold-${i}` };
   }
-  if (!foldable) F("TL14", "no code with O, I or B in 10 tries");
+  if (!foldable) F("TL14", "no code with an O or a B and an I in 40 tries");
   // And one with an L and an I, typed with a 1 for every L (the I stays a letter): reading every 1 as I, then every I
   // as L, would miss it. About 15% of codes hold both, so 40 tries fail about 0.13% of the time.
   let withL;
@@ -680,6 +681,8 @@ if (PHASE === "links") {
   if (before.length === 0) F("TR9", "the message before the reset was not stored in ua-x1");
   const reset = await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"));
   same("TR9", [reset.status, reset.json?.generation], [200, 1], "the owner's reset");
+  const resetLine = audits().filter((line) => line.includes('"user_classification_session_reset"')).at(-1) ?? "";
+  same("TR9", [resetLine.includes('"userId":"user-x"'), resetLine.includes('"agentId":"ua-x1"'), resetLine.includes('"generation":1')], [true, true, true], "the owner's reset audit line");
   const others = await call("POST", "/user/agents/ua-y1/classification/reset", as("user-x"));
   const missing = await call("POST", "/user/agents/ua-nope/classification/reset", as("user-x"));
   same("TR9", [others.status, others.text], [missing.status, missing.text], "another User's agent and a missing one");
