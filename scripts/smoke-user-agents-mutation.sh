@@ -39,7 +39,9 @@ if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:
 anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
-# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
+# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill). A mutant of more
+# than one edit in its file separates them with {ALSO}, in the text to find and in its replacement alike; each edit's
+# text must be found exactly once.
 #
 # Not here, with reasons (each is defense in depth behind a check that is mutated here, and stays):
 # - consoleTurnCaller's own owner check (it only decides the audience and the session key): with it skipped, every entry
@@ -110,8 +112,8 @@ T8 no todo tool for a User agent turn|packages/mindstone-gateway/src/todo-tool.t
 T9 a persona for a User agent turn|packages/mindstone-gateway/src/index.ts|capabilities ? {} : input.route?.personaId|false ? {} : input.route?.personaId|FAIL GU4: a User agent turn was given PERSONA-MARK
 T10 the install invariants for a User agent turn|packages/mindstone-gateway/src/index.ts|documents: [...(capabilities ? [] : input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments]|documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments]|FAIL GU4: a User agent turn was given LOCALDOC-MARK
 T10b the install documents in a User agent recall|packages/mindstone-gateway/src/index.ts|            localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,|            localDocuments: input.config?.memory?.localDocuments,|FAIL GU4: a User agent turn recalled the install documents
-T11 KB recall reads the install folder for a User agent|packages/mindstone-core/src/knowledgebase/load.ts|  if (isUserAgentStore(options.paths)) {|  if (false) {|FAIL UA6: 
-T11b the turn gives KB recall no store|packages/mindstone-gateway/src/index.ts|              ...(capabilities ? { paths: agentPaths } : {}),|              ...({}),|FAIL GU4: a User agent turn does not recall its own Documents
+T11 KB recall reads the install folder for a User agent|packages/mindstone-core/src/knowledgebase/turn.ts|  if (!isUserAgentStore(paths)) {|  if (true) {|FAIL UA6: 
+T11b the turn gives KB recall no store|packages/mindstone-gateway/src/index.ts|      paths: agentPaths,\n      audience: input.audience,\n      components: turnComponents,{ALSO}createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: agentPaths, embedder }){ALSO}      ...kbSearchToolsForTurn({\n        config: input.config,\n        paths: agentPaths,|      paths: defaultAgentPaths(agentPaths),\n      audience: input.audience,\n      components: turnComponents,{ALSO}createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: defaultAgentPaths(agentPaths), embedder }){ALSO}      ...kbSearchToolsForTurn({\n        config: input.config,\n        paths: defaultAgentPaths(agentPaths),|FAIL GU4: a User agent turn does not recall its own Documents
 R1 the turn ignores Ranked Recall off|packages/mindstone-gateway/src/index.ts|enabled: capabilities ? capabilities.rankedRecall : |enabled: capabilities ? true : |FAIL GU1: Ranked Recall off (the record) still recalled
 R1b capabilities ignore the record|packages/mindstone-gateway/src/user-agents.ts|rankedRecall: record?.rankedRecall === true,|rankedRecall: true,|FAIL UA4: Ranked Recall is not the record
 R2 User turns recorded as not the owner|packages/mindstone-gateway/src/index.ts|      ownerTurn: audience === "owner" {PIPE}{PIPE} audience === "agent_owner",\n      ...(forwarded.userRole|      ownerTurn: audience === "owner",\n      ...(forwarded.userRole|FAIL GU1: control
@@ -144,7 +146,7 @@ A7b the CLI shows a User agent proposal|packages/mindstone-cli/src/index.ts|  co
 X1 the owner key compared in any case|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey.toLowerCase() === record.ownerKey.toLowerCase();|FAIL UA2: an owner key in another case owns the agent
 X4 skill proposals from a User agent turn|packages/mindstone-gateway/src/index.ts|    const allowSkill = input.audience === "owner";|    const allowSkill = input.audience === "owner" {PIPE}{PIPE} input.audience === "agent_owner";|FAIL GU6: a User agent turn recorded a skill_install
 X4b persona proposals from a User agent turn|packages/mindstone-gateway/src/index.ts|    const allowPersona = input.audience === "owner" && !input.scope;|    const allowPersona = (input.audience === "owner" {PIPE}{PIPE} input.audience === "agent_owner") && !input.scope;|FAIL GU6: a User agent turn recorded a persona_create
-X5 kb_search names the install knowledge bases for a User agent|packages/mindstone-gateway/src/kb-search-tool.ts|isUserAgentStore(turn.paths) ? userAgentKnowledgebasesDir(turn.paths!) : knowledgebasesDirFromConfig(turn.config)|knowledgebasesDirFromConfig(turn.config)|FAIL UA6: kb_search names an install knowledge base
+X5 kb_search names the install knowledge bases for a User agent|packages/mindstone-gateway/src/kb-search-tool.ts|  const listed = knowledgebasesOf(offered.documents, offered);|  const listed = knowledgebasesOf(offered.documents, { ...offered, kbDirOf: () => turn.config?.knowledgebases?.dir });|FAIL UA6: kb_search names an install knowledge base
 N5 a User agent turn gets skill lists|packages/mindstone-gateway/src/user-agents.ts|  return { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };|  return { skills: ["*"], globalKnowledgebases: [], stepKnowledgebases: [] };|FAIL UA4: a User agent turn components are not empty lists
 N5b one turn's lists shared with the next|packages/mindstone-gateway/src/user-agents.ts|  return { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };\n}|  return SHARED_UA_TURN_LISTS;\n}\nconst SHARED_UA_TURN_LISTS = { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };|FAIL UA4: one turn's lists reach the next
 N5c the turn ignores a User agent's lists|packages/mindstone-gateway/src/index.ts|const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds|const turnComponents = capabilities && process.env.NEVER_MUT === "1" ? userAgentTurnComponents() : input.componentBounds|FAIL GU10: a User agent turn was offered an installed skill
@@ -178,11 +180,18 @@ while IFS='|' read -r name file find replace expect; do
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
-path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+path = sys.argv[1]
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+# Several edits in one file are separated by {ALSO}, in the text to find and in its replacement alike.
+finds, replaces = sys.argv[2].split("{ALSO}"), sys.argv[3].split("{ALSO}")
+if len(finds) != len(replaces):
+    sys.exit(f"{len(finds)} texts to find and {len(replaces)} replacements")
 text = open(path).read()
-if text.count(find) != 1:
-    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
-open(path, "w").write(text.replace(find, replace))
+for find, replace in zip(map(unescape, finds), map(unescape, replaces)):
+    if text.count(find) != 1:
+        sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+    text = text.replace(find, replace)
+open(path, "w").write(text)
 PY
   then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
   if anchors_only; then anchors_ok; continue; fi
@@ -190,14 +199,16 @@ PY
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys, re
-src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+src = sys.argv[1]
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
 built = src.replace("/src/", "/dist/").replace(".ts", ".js")
 norm = lambda value: re.sub(r"\s+", " ", value).strip()
 text = norm(open(built).read())
-if norm(replace) not in text:
-    sys.exit(f"the mutant is not in {built}: {replace}")
-if text.count(norm(find)) > norm(replace).count(norm(find)):
-    sys.exit(f"the original is still in {built}: {find}")
+for find, replace in zip(map(unescape, sys.argv[2].split("{ALSO}")), map(unescape, sys.argv[3].split("{ALSO}"))):
+    if norm(replace) not in text:
+        sys.exit(f"the mutant is not in {built}: {replace}")
+    if text.count(norm(find)) > norm(replace).count(norm(find)):
+        sys.exit(f"the original is still in {built}: {find}")
 PY
   then broken+=("${name} (not in the build)"); continue; fi
   if run_smoke; then
