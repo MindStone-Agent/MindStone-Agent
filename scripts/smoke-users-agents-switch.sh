@@ -9,6 +9,9 @@ set -euo pipefail
 #      case, full-width, an invisible U+034F, a Cyrillic lookalike, junk, a misspelled default) is refused on chat, a
 #      stream and responses, on the model and on metadata.agentId: no model call and nothing written (no transcript,
 #      Pi session, memory or usage row); the exact ua- id gets "Users' agents are off on this install" for every caller
+#   R3t title and summary requests (N3): from the service token and an Admin, a metadata.agentId that isn't `default`, a
+#      configured agent or an exact ua- id is refused like an unlisted model, with no model call and no usage row; no
+#      metadata.agentId, and `default`, are answered with one model call; a User's title naming zq-7x9q is answered as today
 #   R6 generic config writes can't touch multiUser: PATCH /admin/config/multiUser (any case) is a 404, and a multiUser
 #      key carried in every editable section is refused; the config file is unchanged
 #   R7 permission: without the advanced-settings permission 403 advanced; a signed role USER refused by the admin gate
@@ -175,6 +178,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, lstatSync } from "node:fs";
 import { join, relative } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
 const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
 const { EDITABLE_SECTIONS } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/admin-api.js`);
@@ -366,6 +370,64 @@ await group("RM", async () => {
 await group("R3m", async () => {
   // Off from the start (no switch used yet): a User agent's id that doesn't exist, and every lookalike, both paths.
   await strictTurns("R3m", "ua-abcdef123456");
+});
+
+await group("R3t", async () => {
+  // Title and summary requests (#555, N3): from the service token and an Admin, a metadata.agentId that isn't exactly
+  // `default`, a configured agent id or an exact ua- id is refused like an unlisted model, before any model call, with no
+  // usage row. Controls: no metadata.agentId, and `default`, are answered with one model call each.
+  const usageRows = () => {
+    const path = join(D, "usage", "usage.sqlite");
+    if (!existsSync(path)) return 0;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try { return Number(db.prepare("SELECT COUNT(*) AS n FROM usage_calls").get().n); } finally { db.close(); }
+  };
+  const bodies = {
+    "mindstone/title": (extra) => ({ model: "mindstone/title", messages: [{ role: "user", content: "How do I rotate a gateway token?" }], ...extra }),
+    "mindstone/summary": (extra) => ({ model: "mindstone/summary", messages: [{ role: "user", content: "How do I rotate a gateway token?" }, { role: "assistant", content: "Use the admin page." }], ...extra }),
+  };
+  const callers = [
+    ["service token", (body) => installChat(body)],
+    ["Admin", (body) => call("POST", "/v1/chat/completions", adminHeaders, body)],
+  ];
+  let controlRows = 0;
+  for (const [model, make] of Object.entries(bodies)) {
+    for (const [who, send] of callers) {
+      for (const named of ["zq-7x9q", "Research", "UA-abcdef123456"]) {
+        const label = `${model}, ${who}, metadata.agentId ${named}`;
+        const callsBefore = stubCalls();
+        const rowsBefore = usageRows();
+        const r = await send(make({ metadata: { agentId: named } }));
+        await sleep(500);
+        if (!REFUSED.test(r.text)) F("R3t", `${label}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
+        if (r.text.includes("STUB-REPLY-OK")) F("R3t", `${label}: answered by the model: ${r.text.slice(0, 200)}`);
+        if (stubCalls() !== callsBefore) F("R3t", `${label}: the model was called ${stubCalls() - callsBefore} time(s)`);
+        if (usageRows() !== rowsBefore) F("R3t", `${label}: ${usageRows() - rowsBefore} usage row(s) written`);
+      }
+      // Controls: no metadata.agentId, and `default`, are answered with one model call each.
+      for (const [name, extra] of [["no metadata.agentId", {}], ["metadata.agentId default", { metadata: { agentId: "default" } }]]) {
+        const label = `${model}, ${who}, ${name}`;
+        const callsBefore = stubCalls();
+        const rowsBefore = usageRows();
+        const r = await send(make(extra));
+        await sleep(500);
+        if (r.status !== 200 || REFUSED.test(r.text)) F("R3t", `${label}: control was not answered: ${r.status} ${r.text.slice(0, 200)}`);
+        if (stubCalls() - callsBefore !== 1) F("R3t", `${label}: control made ${stubCalls() - callsBefore} model call(s), not 1`);
+        controlRows += usageRows() - rowsBefore;
+      }
+    }
+  }
+  // The row counter can see a row: the answered controls wrote some, so the refused ones writing none means something.
+  if (controlRows < 1) F("R3t", "the usage counter saw no row for any answered control, so its zero for the refused ones proves nothing");
+  // A User's title request naming zq-7x9q behaves as today: the id is dropped (a User's metadata.agentId never routes),
+  // the title is answered with one model call.
+  for (const model of Object.keys(bodies)) {
+    const callsBefore = stubCalls();
+    const r = await call("POST", "/v1/chat/completions", { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": "conv-1" }, bodies[model]({ metadata: { agentId: "zq-7x9q" } }));
+    await sleep(500);
+    if (r.status !== 200 || REFUSED.test(r.text)) F("R3t", `a User's ${model} naming zq-7x9q was not answered as today: ${r.status} ${r.text.slice(0, 200)}`);
+    if (stubCalls() - callsBefore !== 1) F("R3t", `a User's ${model} naming zq-7x9q made ${stubCalls() - callsBefore} model call(s), not 1`);
+  }
 });
 
 await group("R6", async () => {
