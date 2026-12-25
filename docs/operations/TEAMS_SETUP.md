@@ -325,6 +325,20 @@ People can't chat with an Azure bot until it is part of a Teams app.
    1 (in the manifest, `bots[].botId` must be the bot's Microsoft App ID). Choose the scopes you want:
    `personal` (1:1 chats), `groupChat` and `team`. Then either **Publish to org** from the Developer
    Portal, or download the app package (a zip of `manifest.json` and a color and an outline icon).
+   **To let people send files to the bot in a 1:1 chat** (#785), set `"supportsFiles": true` on the bot
+   (`bots[]`). Without it Teams doesn't show the attach control in a 1:1 chat with the bot. Microsoft's dates
+   for file downloads ([Send and receive files](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4),
+   updated November 20, 2026):
+   - **From January 15, 2027,** also declare the resource-specific permission `File.ReadSelected.User`
+     under `authorization.permissions.resourceSpecific`. Before that date Teams rejects a manifest that
+     declares it ("users can't install your app, and users who already have it stay on the previous
+     version"), so don't add it earlier. An app set up before January 15 adds it and is published again
+     after that date.
+   - **From March 1, 2027,** a file download needs a token from a certificate, a federated identity
+     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". For any
+     install that will take files, use the certificate (#480) rather than the client secret.
+   - Microsoft doesn't support files sent to a bot in GCC High, DoD or Teams operated by 21Vianet; there,
+     the bot answers a file with the line that it couldn't be downloaded.
    In GCC the Developer Portal runs only as an app inside Teams, not as a website; it isn't available
    in GCC High, DoD or Teams operated by 21Vianet.
 2. **Allow custom apps (Teams Administrator).** In the [Teams admin center](https://admin.teams.microsoft.com):
@@ -547,8 +561,24 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
 
 ## Using it in Teams
 
-- **1:1 chats** get a reply to every text message from an allowed person. A message with only an
-  image or a file gets no reply: the connector reads text only.
+- **1:1 chats** get a reply to every message from an allowed person.
+- **Files in a 1:1 chat reach the agent** (#785, with `supportsFiles` in the manifest, step 8). A text file
+  (.txt, .md, .csv or .json, up to 1 MB, up to 5 in one message) is read, and its text goes in front of the
+  message, as the Console puts a chat attachment's text: the agent, classification and the conversation's
+  history see it as they would from the Console. The file itself isn't kept. If any file in a message can't
+  be read, the bot says so with one line (naming the file, except while replies wait for approval, when the
+  line is the fixed text alone) and the message isn't sent to the agent:
+  - "I can't read that file, ..." for a type that isn't read (a PDF or an Office file, for one), a file over
+    1 MB, or more than 5 files: change the file.
+  - "I couldn't download that file, ..." when the download fails: send it again.
+  Files in group chats and channels aren't read: Microsoft doesn't deliver them to a bot there. A message with
+  only an image gets no reply: images are not read yet.
+- **How a file is downloaded:** only from the address in the attachment, which must be https on a SharePoint
+  host (`*.sharepoint.com`). Until a certificate is set up (#480), only a pre-authorized address (with a
+  `tempauth` parameter) is fetched; Microsoft accepts those without a token until March 1, 2027. Redirects to
+  the host holding the file are followed: at most 5, each https, each host checked so it isn't this machine,
+  a private network or a cloud metadata address, and a token never goes to a host other than the address's
+  own. The address and its query are never written to a log, the audit log or the conversation.
 - **Group chats and channels need an @mention.** Microsoft delivers a message in a group chat or
   channel to a bot only when it is @mentioned, unless the Teams app is given resource-specific consent
   to receive all messages, which step 8 doesn't add
@@ -633,7 +663,7 @@ shared agent), as before linking. People are told: their Console card says "Your
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
 bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
 review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
-(today, that confirmation and the "still working" line of a long reply), sends nothing else that way, and audits each one it sends
+(today, that confirmation, the "still working" line of a long reply, and the two lines a file that can't be read gets), sends nothing else that way, and audits each one it sends
 (`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
 Teams settings and status panel say the same next to the send policy.
 

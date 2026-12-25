@@ -214,7 +214,7 @@ if (PHASE === "main") {
     latin1: { bodyBase64: Buffer.from([0x63, 0x61, 0x66, 0xe9]).toString("base64"), contentType: "text/plain" },
     fails: { status: 500 },
     ...Object.fromEntries(["127.0.0.1:1", "10.0.0.5", "169.254.169.254", "168.63.129.16"].map((host, i) => [`private${i}`, { location: `https://${host}/latest?${MARK}` }])),
-    tohttp: { location: `http://example.com/f?${MARK}` },
+    tohttp: { location: `http://example.invalid/f?${MARK}` },
     ...Object.fromEntries([0, 1, 2, 3, 4].map((i) => [`five${i}`, { location: `${addr(`five${i + 1}`)}` }])),
     five5: { body: "FIVE-OK", contentType: "text/plain" },
     ...Object.fromEntries([0, 1, 2, 3, 4, 5].map((i) => [`six${i}`, { location: `${addr(`six${i + 1}`)}` }])),

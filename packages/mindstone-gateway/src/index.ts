@@ -13072,7 +13072,8 @@ async function handleConnectorInboundTurn(params: {
   // #785: files sent with a Teams 1:1 message are read before the message is stored, and go in front of it as the
   // Console puts a chat attachment's text (`${block}\n${message}`): classified, stored and sent as the message is.
   let userText = trigger.text || message.text;
-  if (connectorId === "teams" && message.chatType === "direct" && message.files && message.files.length > 0) {
+  // Only a 1:1 message has files: the connector reads none from a group chat or a channel (teamsActivityFiles).
+  if (connectorId === "teams" && message.files && message.files.length > 0) {
     const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
     if (!files.ok) return;
     userText = `${files.block}\n${userText}`;
