@@ -4,7 +4,8 @@ set -euo pipefail
 # Users' agents at turn time (#391, second slice, part a). Non-live: a local model stub, no model is ever called.
 #   UA1 the agent index: version 1 still read (no model, Ranked Recall on), version 2 read, bad entries left out
 #   UA2 the owner check: turnAgentStore for the install, an Admin, the owner and another User; agentIdFromModel never
-#       turns a "ua-" model into "default" with Users' agents on, and is unchanged with them off
+#       turns a "ua-" model into "default", with Users' agents on or off (#555: off, it is refused, and a configured
+#       ua- agent id keeps working)
 #   UA3 session keys: user:<user>:<agent>:<conversation>; the "user:" prefix kept; per-store state keys; the
 #       session-key readers (owner, conversation label)
 #   UA4 what a User agent's turn may use (capabilitiesForTurn and every tool gate)
@@ -157,16 +158,24 @@ if (store("ua-a1", on, ua.turnCallerOf({ userId: "ONE", userRole: "user" }, true
 for (const id of ["default", "helper", "someone"]) if (store(id, on, INSTALL).paths?.store !== "default") F("UA2", `${id} is not the default store`);
 if (gw.agentIdFromModel(on, "mindstone/ua-a1", undefined, "non_owner") !== "ua-a1") F("UA2", "a User agent model fell back to default with Users' agents on");
 if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "UA-a1") F("UA2", "the prefix in another case fell back to default with Users' agents on");
-if (gw.agentIdFromModel(off, "mindstone/ua-a1", undefined, "non_owner") !== "default") F("UA2", "with Users' agents off a ua- model no longer falls back as before");
+// With Users' agents off (#555): a ua- model is refused, never answered by the default agent; a configured agent
+// whose id takes the prefix keeps working while off.
+{
+  const offId = gw.agentIdFromModel(off, "mindstone/ua-a1", undefined, "non_owner");
+  if (offId === "default" || store(offId, off, ONE).ok) F("UA2", `with Users' agents off a ua- model ran as ${offId}`);
+  if (gw.agentIdFromModel({ ...off, agents: { ...(off.agents ?? {}), "ua-a1": { id: "ua-a1" } } }, "mindstone/ua-a1", undefined, "owner") !== "ua-a1") F("UA2", "with Users' agents off a configured ua- agent stopped working");
+}
 // A model that looks like a User agent but isn't written exactly is refused (never the default agent) with them on.
 for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1", "mindstone/ ua-a1", "mindstone//ua-a1", "\u200bmindstone/ua-a1", "\uff4dindstone/ua-a1", "mindstone/\uff55\uff41-a1", "mindstone/ua\u0000-a1"]) {
   const id = gw.agentIdFromModel(on, model, undefined, "non_owner");
   if (id === "default" || store(id, on, ONE).ok) F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}`);
-  if (gw.agentIdFromModel(off, model, undefined, "non_owner") !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} no longer falls back as before`);
+  const offId = gw.agentIdFromModel(off, model, undefined, "non_owner");
+  if (offId === "default" || store(offId, off, ONE).ok) F("UA2", `with Users' agents off ${JSON.stringify(model)} ran as ${offId}`);
 }
 // Other strings that are not a ua- id keep the existing fallback to the default agent (the hyphen only).
 for (const model of ["mindstone/ua_a1", "mindstone/ua\u2010a1", "mindstone/helper-ua-a1"]) {
   if (gw.agentIdFromModel(on, model, undefined, "non_owner") !== "default") F("UA2", `${JSON.stringify(model)} no longer falls back to the default agent`);
+  if (gw.agentIdFromModel(off, model, undefined, "non_owner") !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} no longer falls back to the default agent`);
 }
 console.log("UA2 ok");
 
