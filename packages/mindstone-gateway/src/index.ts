@@ -1402,6 +1402,7 @@ export function userApiDeps(): UserApiDeps {
     withWriteLock: withAdminWriteLock,
     indexMemoryNow,
     classificationOn: (config) => classificationPolicyFor(config).enabled,
+    teamsRepliesReviewed: (config) => connectorSendPolicy("teams", (config?.channels as Record<string, unknown> | undefined)?.teams as Record<string, unknown> | undefined) === "approval_required",
   };
 }
 
@@ -12605,6 +12606,9 @@ type TeamsUserTurn =
 
 export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
+/** The confirmation while Teams replies wait for the Admin's approval: linked people are answered by the shared agent. */
+export const TEAMS_LINKED_REVIEWED_TEXT =
+  "Done: this Teams account is linked to your MindStone account. Your Admin reviews Teams replies before they're sent, so your Teams messages go to the shared agent, not your own.";
 export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it here within 10 minutes.";
 export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Teams account. Wait 10 minutes, then send a new code.";
 export const TEAMS_LINK_GROUP_TEXT =
@@ -12618,10 +12622,12 @@ export const TEAMS_AGENT_UNAVAILABLE_TEXT =
 /**
  * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
  * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
+ * `evenWhenHeld`: the one exception, the link confirmation, a fixed line with no model's words in it, so a person
+ * is told at once that their messages go to the shared agent while replies are reviewed (#491).
  */
-async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string }): Promise<void> {
+async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string; evenWhenHeld?: boolean }): Promise<void> {
   const { connectorId, ctx, message, running, channelConfig, replyText } = params;
-  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+  if (!params.evenWhenHeld && connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
     return;
   }
@@ -12674,7 +12680,9 @@ async function teamsUserTurn(params: {
         const confirmed = confirmTeamsLinkCode(dataDir, { canonicalCode: code, senderAadObjectId: message.senderId, tenantId, senderLabel: message.senderLabel });
         if (confirmed.ok) {
           appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked, sender: message.senderId, ...(confirmed.replacedSenders.length ? { replacedSenders: confirmed.replacedSenders } : {}) });
-          await notice(TEAMS_LINKED_TEXT);
+          // While replies are reviewed, linked people are answered by the shared agent: they're told so, at once.
+          const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+          await sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, evenWhenHeld: reviewed });
         } else {
           appendAdminAudit(dataDir, { action: "teams_link_refused", reason: confirmed.reason, sender: message.senderId });
           await notice(confirmed.reason === "rate_limited" ? TEAMS_LINK_RATE_LIMITED_TEXT : TEAMS_LINK_INVALID_TEXT);

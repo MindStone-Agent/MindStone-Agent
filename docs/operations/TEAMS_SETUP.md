@@ -606,8 +606,12 @@ minutes. Past either, they wait.
 
 **Replies that wait for approval:** with `sendPolicy: "approval_required"` on the Teams channel, replies
 are held in the install's approval queue, which the Admin reads. A person's own agent's replies never go
-there, so on such an install a linked person's 1:1 messages are answered by the connector's agent, as
-before linking. The bot's link confirmations aren't sent either; the Console card shows the link.
+there, so on such an install a linked person's 1:1 messages are answered by the connector's agent (the
+shared agent), as before linking. People are told: their Console card says "Your Admin reviews Teams
+replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
+bot's link confirmation. That confirmation is the one line sent without waiting for approval: it is the
+gateway's fixed text, with no model's words in it. The Console's status panel says the same next to the
+Teams send policy.
 
 **Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. On the
 **Users** page an Admin sees which accounts are linked, and since when, and can revoke one there. The

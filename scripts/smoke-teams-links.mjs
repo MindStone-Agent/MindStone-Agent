@@ -172,6 +172,7 @@ if (PHASE === "links") {
   // TL0: the link state and the choices, before linking.
   {
     const x = await linkOf("user-x");
+    same("TL0", x.repliesReviewed, false, "repliesReviewed with replies sent as they are");
     same("TL0", [x.linked, x.agentId, x.defaultAgentId, x.choices.map((c) => c.id), x.chats], [false, null, "ua-x1", ["ua-x1", "ua-x2", "ua-x3"], "direct"], "user-x's link state");
     const a = await linkOf("user-a", "admin");
     same("TL0", [a.linked, a.defaultAgentId, a.choices], [false, null, [{ id: null, name: "The install's agent" }, { id: "ua-a1", name: "Admin one" }]], "an Admin's link state");
@@ -441,7 +442,11 @@ if (PHASE === "links") {
   console.log("reset ok");
 } else if (PHASE === "approval") {
   // TL12: with replies held for approval, a linked sender is answered as before linking: a User's private replies are
-  // never written to the install's approval queue, which the Admin reads.
+  // never written to the install's approval queue, which the Admin reads. The person is told: the Console card says
+  // so, and so does the bot's confirmation, which is sent at once (a fixed line, no model's words).
+  same("TL12", (await linkOf("user-x")).repliesReviewed, true, "the link state says replies are reviewed");
+  const cy = await code("TL12", "user-y");
+  same("TL12", await dm("TL12", AAD.Y, cy), [T.TEAMS_LINKED_REVIEWED_TEXT], "the confirmation while replies are reviewed");
   await dm("TL12", AAD.X, "TL12-MARK hello", { reply: false });
   await sleep(3_000);
   same("TL12", storedIn("TL12-MARK"), { ...nowhere, install: true }, "where the held turn was stored");

@@ -82,6 +82,8 @@ export type UserApiDeps = {
   indexMemoryNow: (config: MindStoneConfig | undefined, paths: AgentPaths) => void;
   /** Whether data classification is on (a conversation's level can be reset, #531). */
   classificationOn: (config: MindStoneConfig | undefined) => boolean;
+  /** Whether the Teams channel holds replies for approval: linked people are then answered by the shared agent (#491). */
+  teamsRepliesReviewed: (config: MindStoneConfig | undefined) => boolean;
 };
 
 export const TEAMS_CODE_RATE_LIMITED_TEXT = "You asked for too many Teams link codes. Wait 10 minutes, then ask again.";
@@ -410,6 +412,9 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           // An Admin's first choice is the connector's agent, as before linking.
           choices: [...(role === "admin" ? [{ id: null, name: "The install's agent" }] : []), ...owned.map((agent) => ({ id: agent.id, name: agent.name }))],
           chats: "direct",
+          // true: the Admin reviews Teams replies before they're sent, so this person's Teams messages go to the
+          // shared agent, not their own, until that policy is off.
+          repliesReviewed: deps.teamsRepliesReviewed(config),
         });
         return;
       }
