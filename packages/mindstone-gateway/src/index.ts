@@ -2170,7 +2170,7 @@ const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choose one f
  * "ua-" exactly (that goes on to the owner check and its own refusal). A `mindstone/...` model must be exactly an id
  * of the caller's own model list (openAiModels: its agents, the default-model entries, its own User agents), or
  * `mindstone/default`, or an exact `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's
- * own ids) keep today's routing. Title and summary requests are decided before this.
+ * own ids) keep today's routing. Title and summary requests are not asked about their model, only their metadata.agentId.
  */
 function namesUnlistedId(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, caller: TurnCaller): boolean {
   if (typeof metadataAgentId === "string" && metadataAgentId) {
@@ -2900,7 +2900,10 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // isn't exactly an id of this caller's model list is refused, with nothing stored and no model asked (the removed
   // agent's answer). Users keep the default agent's answer for an unknown or a hidden id (#137, #675), so nothing tells
   // them which hidden ids exist.
-  if (audience === "owner" && !removed && !isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model) && namesUnlistedId(config, model, metadata.agentId, caller)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
+  // The gateway's own title and summary requests run no agent turn, so their model is no id to check; their
+  // metadata.agentId still names the usage row's agent, so it gets the same check ("mindstone/default" has no model branch).
+  const titleOrSummary = isTitleRequest(config, input.model) || isSummaryRequest(config, input.model);
+  if (audience === "owner" && !removed && namesUnlistedId(config, titleOrSummary ? "mindstone/default" : model, metadata.agentId, caller)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
   // the entry point's store check, which refuses it before anything is stored.

@@ -86,8 +86,9 @@ M15 off, a User agent's id falls back to the default store|packages/mindstone-co
 M16 the CLI needs a key to turn off|packages/mindstone-core/src/multi-user/switch.ts|  const consoleKey = facts.source === "console" {PIPE}{PIPE} change.enabled === true;|  const consoleKey = true;|FAIL R9e: the CLI couldn't turn off with the Console key removed
 M17 the CLI ignores --dry-run|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (process.env.NEVER_MUT === "1") {\n    // Plans only|FAIL R9f: --dry-run wrote
 M18 the write uses the first plan (no re-plan)|packages/mindstone-core/src/multi-user/switch.ts|    const again = planNow();|    const again = first;|FAIL R12: a CLI change made during the migration was lost
-M19 the default-agent fallback restored for the service token and Admins (Rule A off)|packages/mindstone-gateway/src/index.ts|  if (audience === "owner" && !removed && !isTitleRequest(config, input.model)|  if (false && audience === "owner" && !removed && !isTitleRequest(config, input.model)|FAIL RM: side effects of a turn while off (mindstone/Mock)
+M19 the default-agent fallback restored for the service token and Admins (Rule A off)|packages/mindstone-gateway/src/index.ts|  if (audience === "owner" && !removed && namesUnlistedId(config, titleOrSummary|  if (false && audience === "owner" && !removed && namesUnlistedId(config, titleOrSummary|FAIL RM: side effects of a turn while off (mindstone/Mock)
 M17b --dry-run --json applies the change|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (dryRun && !json) {\n    // Plans only|FAIL R9f: --dry-run --json wrote (on)
+M20 title and summary requests skip the metadata.agentId check (N3: the order before the fix)|packages/mindstone-gateway/src/index.ts|namesUnlistedId(config, titleOrSummary ? "mindstone/default" : model, metadata.agentId, caller)|!titleOrSummary && namesUnlistedId(config, model, metadata.agentId, caller)|FAIL R3t: mindstone/title, service token, metadata.agentId zq-7x9q: not refused
 EOT
 
 # The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has

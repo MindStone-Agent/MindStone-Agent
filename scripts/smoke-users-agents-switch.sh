@@ -9,8 +9,9 @@ set -euo pipefail
 #      case, full-width, an invisible U+034F, a Cyrillic lookalike, junk, a misspelled default) is refused on chat, a
 #      stream and responses, on the model and on metadata.agentId: no model call and nothing written (no transcript,
 #      Pi session, memory or usage row); the exact ua- id gets "Users' agents are off on this install" for every caller
-#   R3t title and summary requests (N3): from the service token and an Admin, a metadata.agentId that isn't `default`, a
-#      configured agent or an exact ua- id is refused like an unlisted model, with no model call and no usage row; no
+#   R3t title and summary requests (N3): from the service token, a metadata.agentId that isn't `default`, a
+#      configured agent or an exact ua- id is refused like an unlisted model, with no model call and no usage row (an
+#      Admin's signed request has its metadata.agentId dropped: default agent, no row under the id); no
 #      metadata.agentId, and `default`, are answered with one model call; a User's title naming zq-7x9q is answered as today
 #   R6 generic config writes can't touch multiUser: PATCH /admin/config/multiUser (any case) is a 404, and a multiUser
 #      key carried in every editable section is refused; the config file is unchanged
@@ -390,6 +391,15 @@ await group("R3t", async () => {
     ["service token", (body) => installChat(body)],
     ["Admin", (body) => call("POST", "/v1/chat/completions", adminHeaders, body)],
   ];
+  // A signed Admin request's metadata.agentId is dropped before routing (#394: the agent comes from what was signed),
+  // so an Admin can't name an id here: the request is the default agent's, never under the named id. The check is that
+  // no usage row carries the named id and nothing is refused wrongly.
+  const rowsUnder = (id) => {
+    const path = join(D, "usage", "usage.sqlite");
+    if (!existsSync(path)) return 0;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try { return Number(db.prepare("SELECT COUNT(*) AS n FROM usage_calls WHERE agent_id = ?").get(id).n); } finally { db.close(); }
+  };
   let controlRows = 0;
   for (const [model, make] of Object.entries(bodies)) {
     for (const [who, send] of callers) {
@@ -399,6 +409,12 @@ await group("R3t", async () => {
         const rowsBefore = usageRows();
         const r = await send(make({ metadata: { agentId: named } }));
         await sleep(500);
+        if (who === "Admin") {
+          if (r.status !== 200 || REFUSED.test(r.text)) F("R3t", `${label}: the Admin's request was not answered as the default agent's: ${r.status} ${r.text.slice(0, 200)}`);
+          if (stubCalls() - callsBefore !== 1) F("R3t", `${label}: ${stubCalls() - callsBefore} model call(s), not 1`);
+          if (rowsUnder(named) !== 0) F("R3t", `${label}: a usage row was written under ${named}`);
+          continue;
+        }
         if (!REFUSED.test(r.text)) F("R3t", `${label}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
         if (r.text.includes("STUB-REPLY-OK")) F("R3t", `${label}: answered by the model: ${r.text.slice(0, 200)}`);
         if (stubCalls() !== callsBefore) F("R3t", `${label}: the model was called ${stubCalls() - callsBefore} time(s)`);
