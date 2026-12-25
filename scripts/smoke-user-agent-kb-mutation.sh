@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Mutation check for a User agent's knowledge bases at turn time (#530): each guarantee scripts/smoke-user-agent-kb.sh
+# checks is broken in a copy of the tree, the copy is built, and the smoke must fail on the check named for that mutant
+# (its first FAIL line must contain the mutant's expected text). A mutant that leaves the smoke green, or that fails some
+# other check first, fails this check. Every mutant must build, and every file it changes must pass node --check once
+# built: a mutant that doesn't compile or parse is a failure of this check, never a kill. The working tree is never
+# changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's port (base+135),
+# one mutant at a time. Takes a while.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agent-kb-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== User agent knowledge bases mutation check =="
+
+anchors_only || bash -n scripts/smoke-user-agent-kb.sh || { echo "the smoke itself does not parse (bash -n)"; exit 1; }
+rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
+ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
+mkdir -p "${WORK}/tree/node_modules"
+for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
+  [[ -e "${entry}" ]] || continue
+  name="$(basename "${entry}")"
+  [[ "${name}" == "@mindstone-agent" ]] && continue
+  ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
+done
+mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
+for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-user-agent-kb.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^User agent knowledge bases smoke test passed.$" "${WORK}/smoke.log"
+}
+
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
+
+# name (the guarantee it breaks) | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement |
+# the FAIL text that must kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
+#
+# W1, W2 and W8 break the recall branch for a User agent's store (load.ts), W3, W4 and W14 kb_search's own reads
+# (kb-search-tool.ts), W9 the default store's branch. W13 and W15 keep the agent's own Documents and add one more
+# folder beside it, so only a check that another User's, or the install's, Documents is never read can catch them.
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+W1 a User agent reads only its own Documents, never the install's|packages/mindstone-core/src/knowledgebase/load.ts|    knowledgebaseRecallDocuments(recall, loaders, userAgentKnowledgebasesDir(options.paths!), {|    knowledgebaseRecallDocuments(recall, loaders, knowledgebasesDirFromConfig(options.config), {|FAIL K1: User one's agent recalled the install's Documents
+W2 a User agent never reads another agent's Documents|packages/mindstone-core/src/knowledgebase/load.ts|  return join(agentDataDir(paths), "knowledgebases");|  return join(agentDataDir(paths), "..", "ua-b1", "knowledgebases");|FAIL K1: User one's agent recalled another User's Documents
+W3 kb_search reads only the agent's own Documents, never the install's|packages/mindstone-gateway/src/kb-search-tool.ts|    ...(isUserAgentStore(turn.paths) ? { paths: turn.paths } : {}),\n    only: turn.components.globalKnowledgebases,|    only: isUserAgentStore(turn.paths) ? ["documents"] : turn.components.globalKnowledgebases,|FAIL K2: kb_search returned the install's Documents
+W4 kb_search names a User agent's KBs from its own folder|packages/mindstone-gateway/src/kb-search-tool.ts|isUserAgentStore(turn.paths) ? userAgentKnowledgebasesDir(turn.paths!) : knowledgebasesDirFromConfig(turn.config)|knowledgebasesDirFromConfig(turn.config)|FAIL K2: the kb_search description names an install knowledge base
+W8 a link in the agent's own Documents is never followed|packages/mindstone-core/src/knowledgebase/load.ts|      only: [USER_AGENT_DOCUMENTS_KB_ID],\n      embedder: options.embedder,\n      noLinks: true,|      only: [USER_AGENT_DOCUMENTS_KB_ID],\n      embedder: options.embedder,\n      noLinks: false,|FAIL K7: recall followed a link
+W9 the default store's recall is unchanged|packages/mindstone-core/src/knowledgebase/load.ts|    only: options.only,\n    step: options.step,|    only: options.only,|FAIL K6: a workflow step's list no longer narrows
+W13 another User's Documents never reach a User agent beside its own|packages/mindstone-core/src/knowledgebase/load.ts|      searchCommand: "kb_search",\n    });\n    return recall;|      searchCommand: "kb_search",\n    });\n    knowledgebaseRecallDocuments(recall, loaders, join(agentDataDir(options.paths!), "..", "ua-b1", "knowledgebases"), { only: [USER_AGENT_DOCUMENTS_KB_ID], embedder: options.embedder, noLinks: true, idPrefix: "kb:other:", label: "Knowledgebase", titleTag: "KB", searchCommand: "kb_search" });\n    return recall;|FAIL K1: User one's agent recalled another User's Documents
+W14 kb_search finds a User agent's own document|packages/mindstone-gateway/src/kb-search-tool.ts|      let documents = recall.documents;|      let documents = isUserAgentStore(turn.paths) ? [] : recall.documents;|FAIL K2: kb_search did not find the agent's own document
+W15 the install's Documents never reach a User agent beside its own|packages/mindstone-core/src/knowledgebase/load.ts|      searchCommand: "kb_search",\n    });\n    return recall;|      searchCommand: "kb_search",\n    });\n    knowledgebaseRecallDocuments(recall, loaders, knowledgebasesDirFromConfig(options.config), { only: [USER_AGENT_DOCUMENTS_KB_ID], embedder: options.embedder, noLinks: true, idPrefix: "kb:install:", label: "Knowledgebase", titleTag: "KB", searchCommand: "kb_search" });\n    return recall;|FAIL K1: User one's agent recalled the install's Documents
+EOT
+killed=0
+ran=0
+survived=()
+broken=()
+wrong=()
+while IFS='|' read -r name file find replace expect; do
+  [[ -n "${name}" ]] || continue
+  # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  ran=$((ran + 1))
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys
+path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+text = open(path).read()
+if text.count(find) != 1:
+    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+open(path, "w").write(text.replace(find, replace))
+PY
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
+  built="${WORK}/tree/$(printf '%s' "${file}" | sed 's#/src/#/dist/#; s#\.ts$#.js#')"
+  # The built file parses: a mutant that breaks the syntax is never counted as a kill.
+  if ! node --check "${built}" 2>"${WORK}/check.log"; then broken+=("${name} (node --check fails on ${built#"${WORK}/tree/"})"); tail -3 "${WORK}/check.log"; continue; fi
+  # The mutant is in what was built: the replacement is in the built file and the original is not.
+  if ! python3 - "${built}" "${find}" "${replace}" <<'PY'
+import sys, re
+built, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+# The build drops TypeScript's non-null "!" and keeps the rest of these lines as written.
+norm = lambda value: re.sub(r"\s+", " ", value.replace("!)", ")")).strip()
+text = norm(open(built).read())
+if norm(replace) not in text:
+    sys.exit(f"the mutant is not in {built}: {replace}")
+if text.count(norm(find)) > norm(replace).count(norm(find)):
+    sys.exit(f"the original is still in {built}: {find}")
+PY
+  then broken+=("${name} (not in the build)"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  elif [[ -z "${expect}" ]] || ! grep -m1 -E '^FAIL' "${WORK}/smoke.log" | grep -qF -- "${expect}"; then
+    # The smoke failed, but not on the check this mutant is for (or its first failure isn't that check): not a kill.
+    wrong+=("${name}: wanted \"${expect}\", first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)")
+    echo "WRONG CHECK: ${name} (first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+  else
+    killed=$((killed + 1))
+    echo "killed: ${name} ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+  fi
+done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish user-agent-kb "exactly once"; fi
+rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
+
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; then
+  echo "User agent knowledge bases mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} killed by another check."
+  exit 1
+fi
+echo "User agent knowledge bases mutation check passed: all ${killed} mutants killed."
