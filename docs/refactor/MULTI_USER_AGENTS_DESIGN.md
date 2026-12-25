@@ -480,7 +480,8 @@ reads, from the turn's agent store, its audience, its components and the agent's
 `kb_search` and the core chat turn read only its output, and `kb_search` names a knowledge base from
 the folder its documents were read from. The readers refuse any object `knowledgebasesForTurn` didn't
 make (each output is recorded when it is made and frozen through its lists), so a copy or a spread with
-more folders reads nothing. The rules:
+more folders reads nothing. A second copy of the core module loaded in one process records its own
+outputs, and its readers refuse the first copy's. The rules:
 
 - The default store (the default agent and every configured agent) reads what it read before: the
   install's knowledge bases with the persona's list and a workflow step's narrowing, then the persona's

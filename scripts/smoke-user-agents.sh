@@ -291,7 +291,11 @@ if (userKb.includes("INSTALL-DOCS-MARK") || userKb.includes("INSTALL-NOTES-MARK"
 if (userKb.includes("OWN-EXTRA-MARK")) F("UA6", "a User agent reads a knowledge base in its folder other than Documents");
 // kb_search names only the agent's own Documents knowledge base in its description, never an install KB's name.
 const kbTools = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
-const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: { ...kbConfig, routing: { mode: "pi-session" } }, audience: "agent_owner", knowledgebases: userKbs({ ...kbConfig, routing: { mode: "pi-session" } }), paths: userPaths });
+// kb_search reads with the built core it imports: its knowledge bases are made by that same core, since a reader takes
+// only what its own knowledgebasesForTurn made.
+const builtCore = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/dist/index.js");
+const toolConfig = { ...kbConfig, routing: { mode: "pi-session" } };
+const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: toolConfig, audience: "agent_owner", knowledgebases: builtCore.knowledgebasesForTurn({ config: toolConfig, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } }), paths: userPaths });
 if (/INSTALL-NAME|INSTALL-DESC/.test(userKbTool?.description ?? "")) F("UA6", `kb_search names an install knowledge base for a User agent: ${userKbTool.description}`);
 if (!userKbTool || !userKbTool.description.includes("OWN-NAME documents")) F("UA6", `control: kb_search does not name the agent's own Documents: ${userKbTool?.description ?? "(no tool)"}`);
 const installKb = JSON.stringify(core.discoverKnowledgebaseRecall(core.knowledgebasesForTurn({ config: kbConfig, paths: core.defaultAgentPaths(), audience: "owner", components: {} })).documents);
