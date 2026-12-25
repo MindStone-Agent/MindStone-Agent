@@ -86,6 +86,18 @@ export type UserApiDeps = {
   teamsRepliesReviewed: (config: MindStoneConfig | undefined) => boolean;
 };
 
+/** The Teams conversation whose classification level a person can reset, for the link state (#531 on #491). */
+function teamsLevelResetOf(
+  link: { agentId?: string; lastConversationId?: string } | undefined,
+  owned: ReadonlyArray<{ id: string; createdAt: string }>,
+  role: TeamsLinkRole,
+  classificationOn: boolean,
+): { agentId: string } | null {
+  if (!link?.lastConversationId || !classificationOn) return null;
+  const agentId = link.agentId ?? teamsDefaultAgentId(role, owned);
+  return agentId && owned.some((agent) => agent.id === agentId) ? { agentId } : null;
+}
+
 export const TEAMS_CODE_RATE_LIMITED_TEXT = "You asked for too many Teams link codes. Wait 10 minutes, then ask again.";
 export const TEAMS_NOT_LINKED_TEXT = "Your account isn't linked to a Teams account yet. Get a code and send it to the bot in a Teams 1:1 chat first.";
 export const TEAMS_LINKS_FAILED_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
@@ -415,6 +427,10 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           // true: the Admin reviews Teams replies before they're sent, so this person's Teams messages go to the
           // shared agent, not their own, until that policy is off.
           repliesReviewed: deps.teamsRepliesReviewed(config),
+          // The Teams conversation whose classification level the caller can reset (#531), on which of their agents:
+          // set when classification is on, the link has a Teams 1:1 conversation, and the agent Teams uses (the chosen
+          // one, else the default) is the caller's own. null otherwise.
+          levelReset: teamsLevelResetOf(link, owned, role, deps.classificationOn(config)),
         });
         return;
       }

@@ -173,6 +173,7 @@ if (PHASE === "links") {
   {
     const x = await linkOf("user-x");
     same("TL0", x.repliesReviewed, false, "repliesReviewed with replies sent as they are");
+    same("TL0", x.levelReset, null, "levelReset with no Teams conversation and classification off");
     same("TL0", [x.linked, x.agentId, x.defaultAgentId, x.choices.map((c) => c.id), x.chats], [false, null, "ua-x1", ["ua-x1", "ua-x2", "ua-x3"], "direct"], "user-x's link state");
     const a = await linkOf("user-a", "admin");
     same("TL0", [a.linked, a.defaultAgentId, a.choices], [false, null, [{ id: null, name: "The install's agent" }, { id: "ua-a1", name: "Admin one" }]], "an Admin's link state");
@@ -216,6 +217,8 @@ if (PHASE === "links") {
     if (!records[0].prompt.includes("IDENT-X1-MARK") || records[0].prompt.includes("IDENT-X2-MARK")) F("TR1", "the turn did not run as ua-x1 (its identity is not in the prompt)");
     same("TR1", storedIn("TR1-MARK"), { ...nowhere, x1: true }, "where the linked message was stored");
     same("TR1", linksFile().links[AAD.X].lastConversationId, dmOf(AAD.X), "the 1:1 conversation remembered for the reset");
+    // With classification off there is no level to reset, whatever the link holds.
+    same("TR1", (await linkOf("user-x")).levelReset, null, "levelReset with classification off and a Teams conversation");
     // Code-shaped text inside a message is the message: answered by the agent, not taken for a code.
     answered("TR1", await dm("TR1", AAD.X, "TR1B-MARK ABCD-EFGH-IJKL-MNOP please"), "a message with code-shaped text in it");
     answered("TR1", await dm("TR1", AAD.X, "QRST-UVWX-YZ23-4567 TR1C-MARK"), "a message that starts with code-shaped text");
@@ -488,6 +491,23 @@ if (PHASE === "links") {
   // A rich-text paste with en dashes is the code as shown: it confirms.
   same("TR9", await dm("TR9", AAD.X, `<p>${cx.replace(/-/g, "\u2013")}</p>`), [LINKED], "relinking X from a rich-text paste with en dashes");
   await dm("TR9", AAD.X, "TR9-BEFORE hello");
+  // The link state offers the reset on the agent the Teams chat uses (what the Console's button reads).
+  same("TR9", (await linkOf("user-x")).levelReset, { agentId: "ua-x1" }, "levelReset with classification on and a Teams conversation");
+  same("TR9", (await linkOf("user-z")).levelReset, null, "levelReset for a linked account with no agent of its own");
+  // Null when the agent Teams uses isn't the caller's own (answered as for an agent that doesn't exist: nothing named).
+  {
+    const path = join(DATA, "connectors", "teams", "links.json");
+    const saved = readFileSync(path, "utf8");
+    const file = JSON.parse(saved);
+    file.links[AAD.X].agentId = "ua-y1";
+    writeFileSync(path, JSON.stringify(file, null, 2));
+    same("TR9", (await linkOf("user-x")).levelReset, null, "levelReset with the chosen agent another person's");
+    writeFileSync(path, saved);
+  }
+  // Null when the link has no Teams conversation yet (linked, an agent of its own, nothing sent).
+  const cyReset = await code("TR9", "user-y");
+  same("TR9", await dm("TR9", AAD.Y, cyReset), [LINKED], "relinking Y");
+  same("TR9", (await linkOf("user-y")).levelReset, null, "levelReset with no Teams conversation yet");
   const before = holding(filesUnder(userStore("ua-x1")), "TR9-BEFORE");
   if (before.length === 0) F("TR9", "the message before the reset was not stored in ua-x1");
   const reset = await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"));

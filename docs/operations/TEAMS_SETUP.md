@@ -637,9 +637,8 @@ read, a linked person's message gets "Teams linking isn't working on this instal
 sent to any agent; the connector's status says why.
 
 **Resetting a Teams conversation's classification level:** with data classification on, a person can reset
-their own Teams conversation's level on one of their agents (`POST /user/agents/<id>/classification/reset`;
-the Console relays it at `/api/mindstone-teams/agents/<id>/classification/reset`, with no button for it
-yet). The conversation continues in a new session, as an Admin's reset does for the connector's agent.
+their own Teams conversation's level on one of their agents (the **Reset the classification level** button on their Teams card, which calls
+`POST /user/agents/<id>/classification/reset`). The conversation continues in a new session, as an Admin's reset does for the connector's agent.
 
 ## Settings that stay on the gateway host
 
