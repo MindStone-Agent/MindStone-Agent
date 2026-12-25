@@ -47,6 +47,8 @@ export type TurnKnowledgebaseAudience = "owner" | "tenant" | "non_owner" | "agen
  * persona's private knowledge base `kb` may reach the User's agent while that persona answers its turn. Each id is
  * stored with the install id it was granted under ("Grants follow the item", design 5.1); a persona or knowledge base
  * removed and made again under the same id has a new one, so the entry grants nothing until it is granted again.
+ * The policy writer (#395's routes, #766 part 2) refuses an entry whose persona isn't available, and granting one needs
+ * the advanced-settings permission, while granting the persona itself doesn't; this decision only reads the entries.
  */
 export type PersonaKnowledgebaseGrant = {
   readonly persona: string;
