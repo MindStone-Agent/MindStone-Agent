@@ -186,7 +186,7 @@ UserAgentView { id, kind: "owned", owner: "you", name, purpose,
 
 #### An agent's own data: `/user/agents/<ua-id>/…` (#531)
 
-A User agent's data outside the turn, for its owner. Each route is the same code as its admin route, which reads only the default store; here it reads only the named agent's own store (`<dataDir>/agents/<id>/`). The first slice covers a conversation's plan and working note; the memory, files and Documents routes follow.
+A User agent's data outside the turn, for its owner. Each route is the same code as its admin route, which reads only the default store; here it reads only the named agent's own store (`<dataDir>/agents/<id>/`). The first slice covers a conversation's plan and working note, the second the memory routes; the files and Documents routes follow.
 
 ```
 GET    /user/agents/<id>/conversations/<conversation>/plan           -> 200 { ok, items: [{ text, status }], counts, updatedAt? }
@@ -200,6 +200,24 @@ GET    /user/agents/<id>/conversations/<conversation>/working-note   -> 200 { ok
 - **The conversation is the caller's own.** The session key is built from the signed user, the agent and the conversation id, exactly as the agent's turn builds it (`user:<user part>:<agent id>:<conversation part>`); a session key in the request is never used. A conversation id is one line of at most 256 characters (`400 conversation_invalid` otherwise).
 - **The answers** are the admin routes': no plan (or `tools.todo.enabled` false) is `404 { ok: false, error: "no plan for that conversation" }`, and clearing with nothing to clear is the same 404; a conversation with no working note is `200` with `exists: false`. Clearing holds the agent's store, so a removal waits for it. A method a route doesn't take is `405`.
 - **The admin routes** (`GET`/`DELETE /admin/conversations/<id>/plan`, `GET /admin/memory/working-note`) answer exactly as before and read the default store only, whoever asks: a session key naming a User agent's conversation answers as an unknown key does.
+
+The second slice adds the memory group: what was learned in the agent's store, undoing one, and a memory's weights and settings. Each is the same code as its admin route.
+
+```
+GET    /user/agents/<id>/memory/learned?limit=&before=        -> 200 { ok, items: [{ id, kind, lesson, importance, excerpt, created,
+                                                                     conversationId, source, memoryId, owner: "you", weights,
+                                                                     recentWeightChanges }], next?, decisionModel }
+POST   /user/agents/<id>/memory/learned/<learned id>/undo      -> 200 { ok, id, undone: true }
+GET    /user/agents/<id>/memory/weights?id=<memory or chunk id> -> 200 { ok, memoryId, class, store, weights, recentWeightChanges }
+POST   /user/agents/<id>/memory/settings                       -> 200 { ok, memoryId, weights }
+         { "memoryId" (or "chunkId"), "critical"?, "evergreen"?, "halfLifeDays"? }
+```
+
+- **Who and the owner check:** as for the plan and working note above: a signed User identity, the id's format, then the turn's owner check, before the query or the request body is read; every agent the caller can't use gets the same `404 agent_unavailable` bytes.
+- **The store is the owner's.** Every memory in a User agent's store is its owner's, so each listed item is `owner: "you"`, and the weights and settings take any weighable memory of that store. A memory, chunk or learned id is looked up in that store only, so another store's id gets the same `404` as an unknown one.
+- **The install's own memory is not a User agent's.** A User agent's store never resolves the install's `memory.localDocuments`, and the install's `memory.files` folders are not its folders, so their ids get the same `404` as an unknown memory here (they stay the default store's, on the admin routes).
+- **The answers** are the admin routes': the same `400`s for a bad `limit`, `before`, learned id or settings body, the same `404` wording for no weighable memory, `409` for an undo already done and for a front matter field held as a block, and `503` (nothing undone) when the recall index can't be updated. The undo and the settings write run under the write lock and hold the agent's store, so a removal waits for them; the undo takes the memory out of that store's recall index only. Both are audited with the agent's id (`memory_learned_undone`, `memory_settings_changed`; refusals as `refused`). A method a route doesn't take is `405`.
+- **The admin memory routes** (`GET /admin/memory/learned`, `GET /admin/memory/weights`, `POST /admin/memory/settings`, `POST /admin/memory/learned/<id>/undo`) answer exactly as before and read the default store only, whoever asks.
 
 `npm run smoke:unified-session` verifies REST, HTTP RPC, WebSocket RPC, OpenAI chat completions, and OpenResponses omitted-session traffic append to one canonical transcript while preserving source metadata.
 
