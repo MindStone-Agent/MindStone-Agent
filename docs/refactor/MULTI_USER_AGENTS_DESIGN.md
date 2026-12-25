@@ -601,7 +601,7 @@ permission (`admin/permissions.json`).
 |---|---|---|
 | `*.agents.create` | bool | May this role or User create agents (`POST /user/agents`). |
 | `*.agents.max` | int 1 to 1000 | Cap on agents owned, counted under the agent index's lock. To stop creation, use `create: false`. |
-| `*.models.from` | `"install"` or `{ "only": [ids] }` | The models offered at creation: the install's User choices (#391's rule over #546's list: `routing.availableModels` when it is set, else only `routing.defaultModel`), or a subset of them. |
+| `*.models.from` | `"install"` or `{ "only": [ids] }` | The models offered at creation, and the bound on the router's picks on every turn (5.2): the install's User choices (#391's rule over #546's list: `routing.availableModels` when it is set, else only `routing.defaultModel`), or a subset of them. |
 | `tools.memory` | bool | The agent's own memory: memory search and read, saves (with the scoring done when a memory is saved), `memory_feedback`, MEMORY.md, the agent's own invariants and Ranked Recall. It never turns on background learning or the working note by itself ("Own memory, and the background models", below). |
 | `tools.todo`, `tools.kbSearch` | bool | The plan tool; `kb_search`. |
 | `tools.webSearch`, `tools.webFetch` | bool | Each web tool separately. |
@@ -901,7 +901,7 @@ names; read them through this table.
   allowed set and falls back to the default model. The allowed set is the install's offered models that
   are also in `models.from` as the policy reads it on that turn (its per-User level included): the
   router picks only from those, never from the install's wider list or a model the Admin has since
-  removed from `models.from`. Helpers are routed first; Auto for the agent's own turns comes later, once routing
+  removed from `models.from`. The fallback is the agent's default model even when the Admin has since removed it from `models.from`; the Admin changes the default only with the model change below (Q21). Helpers are routed first; Auto for the agent's own turns comes later, once routing
   quality is measured. So "locked at creation" (4.2) means the default model, not every request. The
   Admin's model change on `PATCH /admin/user-agents` (Q21, for example a retired model) is a separate
   rule and changes the default model only.
