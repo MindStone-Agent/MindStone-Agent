@@ -10948,7 +10948,7 @@ function usersAgentsDeps(dataDir: string): Parameters<typeof handleUsersAgentsRe
     ifMatchSatisfied,
     advancedSettings: () => readAdminPermissions(dataDir).advancedSettings,
     audit: (event) => appendAdminAudit(dataDir, event),
-    writeLock: withAdminWriteLock,
+    adminLock: withAdminWriteLock,
     bootId: GATEWAY_BOOT_ID,
     verifiedKid: (req) => { const identity = forwardedIdentityOf(req); return identity.state === "signed" && identity.scope === "request" ? identity.kid : undefined; },
   };

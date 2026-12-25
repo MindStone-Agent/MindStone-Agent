@@ -30,7 +30,8 @@ export type UsersAgentsRouteDeps = {
   ifMatchSatisfied: (header: string, etag: string) => boolean;
   advancedSettings: () => boolean;
   audit: (event: UsersAgentsAuditEvent) => void;
-  writeLock: <T>(work: () => T | Promise<T>) => Promise<T>;
+  /** The gateway's admin write lock (withAdminWriteLock). */
+  adminLock: <T>(work: () => T | Promise<T>) => Promise<T>;
   /** This process's boot id (made once at start). */
   bootId: string;
   /** The key id this request's `request`-scope signature verified with, or undefined. */
@@ -73,7 +74,7 @@ export async function handleUsersAgentsRequest(
   const change = usersAgentsChangeOf(body);
   if ("ok" in change && change.ok === false) return refuse(change.status, change.code, change.text);
   const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : undefined;
-  await deps.writeLock(async () => {
+  await deps.adminLock(async () => {
     if (!deps.advancedSettings()) return refuse(403, "advanced", "switching Users' agents needs the advanced-settings permission");
     if (deps.readConfig(where.configPath).error) return unreadable();
     if (ifMatch && !deps.ifMatchSatisfied(ifMatch, deps.configEtagOf(where.configPath))) return refuse(412, "etag", "the config changed since you read it; reload and try again");
