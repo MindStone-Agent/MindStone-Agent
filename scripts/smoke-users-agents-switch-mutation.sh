@@ -41,9 +41,22 @@ run_smoke() {
 # kill it (the smoke's first failure must contain it: a failure of some other check is not a kill). After the build, the
 # mutated file's built JavaScript must pass `node --check`; a mutant that fails it is broken, never killed.
 #
+# Equivalent mutants, kept and marked (#555):
+# - M6 (the host-only rule dropped) is killed only by a `multiUser` key carried inside another section
+#   (`channels.multiUser`), which nothing reads: a generic PATCH writes only `<section>.*`, so it can never reach the
+#   top-level flag. The lock on the flag itself is the section exclusion, M6b. M6 shows the nested refusal holds, not
+#   extra protection for the switch.
+# - The Console's verified-key check for turning off and for the cap (core planUsersAgentsChange, `facts.source ===
+#   "console"` for a change that isn't a turn-on) isn't mutated here: it is equivalent live. Every unsigned way to reach
+#   the route is stopped first by signed identity's enforcement (#394: 401 for unsigned identity headers while a key is
+#   set or the switch is on) or by the admin gate (403 without the admin role), so only a direct core call could see it.
+# - M2b (any verified key id accepted) is killed only by R2b's direct core call, for the same reason: the gateway
+#   verifies a signature only with the keys it has, so over HTTP no request carries a key id it doesn't hold.
+#
 # Not here, with reasons:
-# - the switch's file lock: a second writer would be another process between the two locked steps; the gateway's own
-#   writes are serialized by the admin write lock, and the smoke has no second process writing the config.
+# - the switch's file lock itself: R12's CLI writes while the lock is free (during the Console's migration, between
+#   the two locked steps), and M18 shows the re-plan keeps that write; a writer inside one of the short locked steps
+#   would need another process at that exact moment. The gateway's own writes are serialized by the admin write lock.
 # - the signed-request requirement for the route on its own: with a Console key set the gateway's identity check
 #   refuses an unsigned request naming a user before any route runs (smoke-signed-identity's mutants), and the route's
 #   own kid test is M2b.
@@ -52,11 +65,11 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 M1 the migration skipped (no marker written)|packages/mindstone-core/src/multi-user/switch.ts|  if (ran {PIPE}{PIPE} read.state === "absent") {|  if (false) {|FAIL R1: no migration marker
 M2 no key check (the usable-key test removed)|packages/mindstone-core/src/multi-user/switch.ts|  if (consoleKey && usable < 1) return refusal(|  if (false) return refusal(|FAIL R2: turned on without a Console key
 M2b the key id not checked (only the key count tested)|packages/mindstone-core/src/multi-user/switch.ts|    if (!verified {PIPE}{PIPE} !configuredConsoleKeyIds(current).includes(verified)) return refusal(|    if (!verified) return refusal(|FAIL R2b: a request verified with 0123456789abcdef was accepted
-M3 the fallback to the default agent put back (off, a ua- model answers as default)|packages/mindstone-gateway/src/index.ts|  if (!multiUserEnabled(config) && looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;|  if (false) return NOT_A_USER_AGENT_ID;|FAIL R3: side effects of a ua- turn while off (chat): the model was called
-M3b the readable off refusal dropped (the generic refusal instead)|packages/mindstone-gateway/src/index.ts|  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = {|  if (false) removed = {|FAIL R3: the chat answer doesn't say Users' agents are off
+M3 the fallback to the default agent put back (off, a ua- model answers as default)|packages/mindstone-gateway/src/index.ts|  if (!multiUserEnabled(config) && looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;|  if (false) return NOT_A_USER_AGENT_ID;|FAIL R3m: side effects of a turn while off (model exact, install chat)
+M3b the readable off refusal dropped (the generic refusal instead)|packages/mindstone-gateway/src/index.ts|  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = {|  if (false) removed = {|FAIL R3m: model exact, install chat: the answer doesn't say Users' agents are off
 M4 the cap not written|packages/mindstone-core/src/multi-user/switch.ts|multiUser.maxAgentsPerUser = change.maxAgentsPerUser;|multiUser.maxAgentsPerUser = stored.maxAgentsPerUser;|FAIL R4: cap unchanged
 M5 the limit off by one|packages/mindstone-core/src/wizard/config.ts|maxAgents > MAX_AGENTS_PER_USER_LIMIT)) issues.push|maxAgents > MAX_AGENTS_PER_USER_LIMIT + 1)) issues.push|FAIL R5: 1001 accepted
-M6 the generic-write refusal dropped (multiUser no longer host-only)|packages/mindstone-gateway/src/index.ts|  /^(.+\.)?multiUser(\.{PIPE}$)/,\n|\n|FAIL R6: a multiUser key carried in
+M6 EQUIVALENT for the flag: the host-only rule dropped (killed only through a nested key, see the header)|packages/mindstone-gateway/src/index.ts|  /^(.+\.)?multiUser(\.{PIPE}$)/,\n|\n|FAIL R6: a multiUser key carried in
 M6b multiUser an editable section|packages/mindstone-gateway/src/admin-api.ts|  "workspace",\n]|  "workspace",\n  "multiUser",\n]|FAIL R6: a generic write of multiUser.enabled answered
 M7 the advanced-settings permission not checked|packages/mindstone-gateway/src/users-agents-api.ts|    if (!deps.advancedSettings()) return refuse(403,|    if (false) return refuse(403,|FAIL R7: without the advanced-settings permission
 M8 the bootId never changes|packages/mindstone-gateway/src/index.ts|const GATEWAY_BOOT_ID = randomUUID();|const GATEWAY_BOOT_ID = "00000000-0000-4000-8000-000000000000";|FAIL R8: bootId unchanged across a restart
@@ -68,6 +81,13 @@ M13 the CLI's audit line in another shape|packages/mindstone-core/src/multi-user
 M14 ua- config ids not refused|packages/mindstone-core/src/multi-user/switch.ts|    if (reservedConfigAgentIdCount(current) > 0) return refusal(|    if (false) return refusal(|FAIL P: a ua- config id
 M14b the turn pause variable not refused|packages/mindstone-core/src/multi-user/switch.ts|    if ((facts.env ?? process.env).MINDSTONE_TEST_TURN_PAUSE_FILE) return refusal(|    if (false) return refusal(|FAIL P: the turn pause variable
 M14c a bad marker not refused|packages/mindstone-core/src/multi-user/switch.ts|    if (readMultiUserMigrationMarker(dataDir).state === "bad") return refusal(|    if (false) return refusal(|FAIL P: a bad marker
+M3c the off answer's stream sent as plain JSON|packages/mindstone-gateway/src/index.ts|        if (input.stream === true) {\n          sendOpenAiStream(res, { id: noticeId, model: noticeModel, content: caller.removed.text });|        if (process.env.NEVER_MUT === "1") {\n          sendOpenAiStream(res, { id: noticeId, model: noticeModel, content: caller.removed.text });|FAIL R3m: the off answer's stream form
+M15 off, a User agent's id falls back to the default store|packages/mindstone-core/src/paths/agent.ts|  if (!on) return { ok: false, error: new AgentPathsError("multi_user_off", id) };|  if (!on) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };|FAIL R3m: side effects of a turn while off (metadata exact, chat)
+M15b off, the prefix spelled another way runs as today|packages/mindstone-core/src/paths/agent.ts|  if (!on && spelled && !isConfiguredAgentId(options.config, id)) return|  if (false) return|FAIL R3m: side effects of a turn while off (metadata other case, chat)
+M15c the prefix folded by case only|packages/mindstone-core/src/paths/agent.ts|  const folded = id.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();|  const folded = id.toLowerCase();|FAIL R3m: side effects of a turn while off (metadata full-width, chat)
+M16 the CLI needs a key to turn off|packages/mindstone-core/src/multi-user/switch.ts|  const consoleKey = facts.source === "console" {PIPE}{PIPE} change.enabled === true;|  const consoleKey = true;|FAIL R9e: the CLI couldn't turn off with the Console key removed
+M17 the CLI ignores --dry-run|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (process.env.NEVER_MUT === "1") {\n    // Plans only|FAIL R9f: --dry-run wrote
+M18 the write uses the first plan (no re-plan)|packages/mindstone-core/src/multi-user/switch.ts|    const again = planNow();|    const again = first;|FAIL R12: a CLI change made during the migration was lost
 EOT
 
 # The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has

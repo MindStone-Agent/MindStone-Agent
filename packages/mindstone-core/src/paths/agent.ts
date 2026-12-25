@@ -126,9 +126,13 @@ export function tryPathsForAgent(
   const base = installPathsOf(options.paths ?? runtimePathsFromEnv());
   const id = agentId ?? DEFAULT_AGENT_ID;
   const on = multiUserEnabled(options.config);
-  // With User agents on, the prefix in another case ("UA-abc1") is refused too: on a case-insensitive disk its folder is
-  // a User agent's. Off, such an id runs as today.
-  if (on && hasReservedPrefix(id) && !id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
+  // An id that spells the prefix another way than exactly "ua-" (another case, full-width forms, spaces, zero-width or
+  // control characters, a "mindstone/" in front, folded as spellsUserAgentId): with User agents on it is refused (on a
+  // case-insensitive disk "UA-abc1" is a User agent's folder). Off (#555), it is refused too, unless the config defines
+  // an agent of that exact id: it names a User agent, and never runs as the default agent.
+  const spelled = spellsUserAgentId(id) && !id.startsWith(USER_AGENT_ID_PREFIX);
+  if (on && spelled) return { ok: false, error: new AgentPathsError("invalid_agent_id", id) };
+  if (!on && spelled && !isConfiguredAgentId(options.config, id)) return { ok: false, error: new AgentPathsError("multi_user_off", id) };
   if (!id.startsWith(USER_AGENT_ID_PREFIX)) return { ok: true, paths: { ...defaultAgentPaths(base), agentId: id } };
   // A `config.agents` key that already starts "ua-" keeps working while User agents are off (F3: the doctor warns).
   // With them on, the prefix means a User agent only.
@@ -141,6 +145,16 @@ export function tryPathsForAgent(
   // entry in it that exists are themselves, not links. A deeper or later link needs write access to the host's data folder.
   if (!storeStaysInPlace(join(base.dataDir, "agents"), paths.agentRoot, id)) return { ok: false, error: new AgentPathsError("store_outside", id) };
   return { ok: true, paths };
+}
+
+/**
+ * Whether an id spells the User agent prefix: folded the way the gateway folds a model id (NFKC, so full-width forms
+ * read as ASCII; whitespace, control and format characters such as zero-width spaces removed; lower case), it starts
+ * "ua-", with or without "mindstone/" (any number of slashes) in front.
+ */
+export function spellsUserAgentId(id: string): boolean {
+  const folded = id.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
+  return /^(mindstone\/+)?ua-/.test(folded);
 }
 
 function isConfiguredAgentId(config: MindStoneConfig | undefined, id: string): boolean {

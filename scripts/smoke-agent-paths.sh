@@ -307,11 +307,14 @@ for (const [plain, other] of [["ua-ss1", "ua-\u00df1"], ["ua-s1", "ua-\u017f1"],
   if (readSecret || left !== "IDENTITY.md") F(`${plain}: its store reached ${JSON.stringify(other)}, which this disk treats as its name (secret read ${readSecret}, that folder now holds ${left})`);
   if (folds && (resolved.ok || resolved.error.code !== "store_outside")) F(`${plain}: ${JSON.stringify(other)} in its place was not refused on a disk that folds them (${resolved.ok ? resolved.paths.agentRoot : resolved.error.code})`);
 }
-// With User agents on, the prefix in another case is refused; off, such an id is the default store as before.
+// With User agents on, the prefix in another case is refused. Off (#555), it is refused too (multi_user_off): it names a
+// User agent and never runs as the default agent, unless the config defines an agent of that exact id.
 const upper = core.tryPathsForAgent("UA-abc1", { config: on });
 if (upper.ok || upper.error.code !== "invalid_agent_id") F(`UA-abc1 with multiUser on was not refused (${upper.ok ? upper.paths.store : upper.error.code})`);
 const upperOff = core.tryPathsForAgent("UA-abc1", { config: off });
-if (!upperOff.ok || upperOff.paths.store !== "default") F("UA-abc1 with multiUser off left the default store");
+if (upperOff.ok || upperOff.error.code !== "multi_user_off") F(`UA-abc1 with multiUser off was not refused (${upperOff.ok ? upperOff.paths.store : upperOff.error.code})`);
+const configuredOff = core.tryPathsForAgent("UA-abc1", { config: { ...off, agents: { ...(off?.agents ?? {}), "UA-abc1": { id: "UA-abc1" } } } });
+if (!configuredOff.ok || configuredOff.paths.store !== "default") F("a configured UA-abc1 with multiUser off left the default store");
 // An unknown id without the prefix: the default store, as before, on and off.
 for (const config of [on, off, undefined]) {
   const someone = core.tryPathsForAgent("someone-else", { config });

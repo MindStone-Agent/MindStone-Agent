@@ -37,14 +37,15 @@ export type UsersAgentsChange = { enabled?: boolean; maxAgentsPerUser?: unknown 
  * What the caller can vouch for. From the Console, `verifiedConsoleKeyId` is the key id this request's signature
  * verified with (undefined when it didn't verify): the Console just signed it and the gateway checked it, which is the
  * proof that the Console's private key and the gateway's public key match. The CLI and the installer can't see the
- * Console's private key, so they check only that the gateway has a usable key (the doctor shows the match after the
- * restart).
+ * Console's private key, so they check only that the gateway has a usable key configured; neither they nor the doctor
+ * can show that it is the Console's (only a request the Console signs can).
  */
 export type UsersAgentsFacts = { source: UsersAgentsSource; verifiedConsoleKeyId?: string; env?: NodeJS.ProcessEnv };
 
 export type UsersAgentsRefusalCode =
   | "invalid_body"
   | "config_unreadable"
+  | "config_missing"
   | "console_key_missing"
   | "console_not_signing"
   | "reserved_ids"
@@ -262,6 +263,8 @@ export async function applyUsersAgentsChange(input: {
   const planNow = (): UsersAgentsPlan | UsersAgentsRefusal => {
     const loaded = loadMindStoneConfig(configPath);
     if (loaded.error) return refusal(503, "config_unreadable", "the config can't be read; fix it on the gateway host");
+    // Never a new config file: a path with no config is refused, so nothing is written there.
+    if (!loaded.exists) return refusal(404, "config_missing", "there is no config file at that path; nothing was written");
     return planUsersAgentsChange(loaded.config, change, facts, dataDir);
   };
   const first = withFileLock(lockPath, "the Users' agents setting", planNow);

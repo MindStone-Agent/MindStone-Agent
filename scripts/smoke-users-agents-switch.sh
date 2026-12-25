@@ -4,6 +4,11 @@ set -euo pipefail
 # The switch for Users' agents (#555, slice A): PUT /admin/users-agents, `mindstone config --section multiUser`, and the
 # gateway's boot id. Non-live: a local model stub, no model is ever called outside this machine.
 #   R0 the switch reads off on a fresh install: GET /admin/users-agents, /user/agents a 404, a bootId on status
+#   R3m off, every spelling of a User agent's id on both paths (metadata.agentId from the install caller, and the
+#      model from the install caller and a signed User): exact, another case, full-width, zero-width, a trailing space,
+#      two slashes; each on chat, a stream and responses: no model call and nothing written (no transcript, Pi session,
+#      memory or usage row); the model path's answer says Users' agents are off, a stream as a stream
+#   S  off, core's id resolution refuses every spelling of the prefix (multi_user_off), except a configured agent's id
 #   R6 generic config writes can't touch multiUser: PATCH /admin/config/multiUser (any case) is a 404, and a multiUser
 #      key carried in every editable section is refused; the config file is unchanged
 #   R7 permission: without the advanced-settings permission 403 advanced; a signed role USER refused by the admin gate
@@ -21,8 +26,12 @@ set -euo pipefail
 #      are off on this install", with no model call and nothing written (no transcript, Pi session, memory or usage
 #      row); the agents folder, index and marker unchanged; the Admin's default turn works; a user: session key named
 #      while off leaves the agent's folder unread
-#   R12 turn-on race: paused inside the migration, /user/agents is a 404 and a ua- turn is refused; after, 200
-#   R9 the CLI: refused without a key (exit 1, nothing changed), on with a key, the cap's rule, --yes needed, alone only
+#   R12 turn-on race: paused inside the migration, /user/agents is a 404 and a ua- turn is refused; a cap change from
+#      the CLI made meanwhile is kept (the write re-plans on the config as it is then); after, 200
+#   R9 the CLI: refused without a key (exit 1, nothing changed), on with a key, the cap's rule, --yes needed and the
+#      "what changes" text shown, alone only, a missing --config path refused with nothing created
+#   R9e the CLI turns off with the Console key removed, and with a key no Console holds; turning on still needs a key
+#   R9f --dry-run writes nothing and runs no migration
 #   R13 one setting: the route and the CLI leave the same multiUser JSON and audit lines of the same shape
 # Binds gateway port base+152 (serialize per smoke protocol); starts a local model stub on a free port.
 # SMOKE_CONTINUE=1: a failed check ends its group only, and every group is tried (for the fail-first run on main).
@@ -142,6 +151,8 @@ c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "UA_GATEWAY_
 c["gateway"]["admin"] = {"tokenEnv": "UA_ADMIN_TOKEN"}
 c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["UA_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["http"] = {"chatCompletions": {"enabled": True}, "responses": {"enabled": True}}
+# No release check: nothing leaves this machine.
+c["updates"] = {"check": False}
 json.dump(c, open(p, "w"), indent=2)
 os.makedirs(os.environ["DATA"] + "/admin", exist_ok=True)
 json.dump({"advancedSettings": True, "grantedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}, open(os.environ["DATA"] + "/admin/permissions.json", "w"))
@@ -161,7 +172,7 @@ cat >"${UNIT_DIR}/smoke.mjs" <<'JS'
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, lstatSync } from "node:fs";
 import { join, relative } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
 const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
 const { EDITABLE_SECTIONS } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/admin-api.js`);
@@ -196,7 +207,7 @@ const send = async (signed, method, path, headers = {}, body) => {
   const res = await fetch(process.env.BASE + path, { method, headers: signed ? signFor(method, path, text ?? null, all) : all, ...(text === undefined ? {} : { body: text }) });
   const out = await res.text();
   let json; try { json = JSON.parse(out); } catch {}
-  return { status: res.status, text: out, json };
+  return { status: res.status, text: out, json, type: res.headers.get("content-type") ?? "" };
 };
 const call = (...args) => send(true, ...args);
 const unsignedCall = (...args) => send(false, ...args);
@@ -209,8 +220,7 @@ const INDEX = join(D, "agents", "index.json");
 const audit = () => existsSync(join(D, "admin", "audit.jsonl")) ? readFileSync(join(D, "admin", "audit.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 const lastAudit = (action) => audit().filter((e) => e.action === action).at(-1);
 const stubCalls = () => readFileSync(process.env.STUB_RECORD, "utf8").split("\n").filter(Boolean).length;
-// Every file under the runtime folder but the gateway's own logs and state, the admin audit log, the release check's
-// file and the stub's record:
+// Every file under the runtime folder but the gateway's own logs and state, the admin audit log and the stub's record:
 // what a turn writes (transcripts, Pi sessions, memory, the usage ledger) shows here.
 const manifest = (root = process.env.MINDSTONE_AGENT_RUNTIME_DIR) => {
   const out = new Map();
@@ -218,8 +228,8 @@ const manifest = (root = process.env.MINDSTONE_AGENT_RUNTIME_DIR) => {
     for (const name of readdirSync(dir)) {
       const path = join(dir, name);
       const rel = relative(root, path);
-      // The gateway's own background state (its start record, the release check's file) is written whatever a turn does.
-      if (rel === "mindstone/gateway" || rel === "mindstone/admin/audit.jsonl" || rel === "mindstone/admin/updates.json" || rel.endsWith(".log")) continue;
+      // The gateway's own logs and start record are written whatever a turn does.
+      if (rel === "mindstone/gateway" || rel === "mindstone/admin/audit.jsonl" || rel.endsWith(".log")) continue;
       const st = lstatSync(path);
       if (st.isDirectory()) { out.set(rel + "/", "dir"); walk(path); }
       else out.set(rel, createHash("sha256").update(readFileSync(path)).digest("hex"));
@@ -229,17 +239,63 @@ const manifest = (root = process.env.MINDSTONE_AGENT_RUNTIME_DIR) => {
   return out;
 };
 const manifestDiff = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k)).sort();
+// One turn that must have no side effects: no model call, and nothing written (named by kind, then every path).
+const noSideEffects = async (group, label, send) => {
+  const callsBefore = stubCalls();
+  const before = manifest();
+  const r = await send();
+  await sleep(1000);
+  const effects = [];
+  if (stubCalls() !== callsBefore) effects.push(`the model was called ${stubCalls() - callsBefore} time(s)`);
+  const changed = manifestDiff(before, manifest());
+  const kinds = [["transcript", /transcript/i], ["Pi session", /pi-session|sessions?\//i], ["memory", /memory/i], ["usage row", /usage/i]].filter(([, re]) => changed.some((path) => re.test(path))).map(([kind]) => kind);
+  if (changed.length) effects.push(`written (${kinds.join(", ") || "other"}): ${changed.slice(0, 12).join(", ")}`);
+  if (effects.length) F(group, `side effects of a turn while off (${label}): ${effects.join("; ")}`);
+  if (r.text.includes("STUB-REPLY-OK")) F(group, `answered by the default agent (${label})`);
+  return r;
+};
+// The spellings of a User agent's id that name it another way than exactly (#555).
+const spellings = (id) => [["exact", id], ["other case", id.toUpperCase()], ["full-width", id.replace("ua-", "\uff55\uff41-")], ["zero-width", `\u200b${id}`], ["trailing space", `${id} `], ["two slashes", `mindstone//${id}`]];
+const installChat = (body) => unsignedCall("POST", "/v1/chat/completions", {}, body);
+const installResponses = (body) => unsignedCall("POST", "/v1/responses", {}, body);
+// Every off turn naming a User agent, on both paths and three surfaces, for one id.
+const offTurns = async (group, id) => {
+  for (const [name, spelled] of spellings(id)) {
+    const metadata = { agentId: spelled };
+    for (const [surface, send] of [
+      ["chat", () => installChat({ model: "mindstone/default", metadata, messages: [{ role: "user", content: "hello" }] })],
+      ["stream", () => installChat({ model: "mindstone/default", metadata, stream: true, messages: [{ role: "user", content: "hello" }] })],
+      ["responses", () => installResponses({ model: "mindstone/default", metadata, input: "hello" })],
+    ]) {
+      const r = await noSideEffects(group, `metadata ${name}, ${surface}`, send);
+      if (r.status < 400) F(group, `metadata ${name}, ${surface}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
+    }
+    const model = name === "two slashes" ? spelled : `mindstone/${spelled}`;
+    for (const [surface, send] of [
+      ["install chat", () => installChat({ model, messages: [{ role: "user", content: "hello" }] })],
+      ["User chat", () => chat("user-one", model, "hello")],
+      ["User stream", () => chat("user-one", model, "hello", "user", { stream: true })],
+      ["User responses", () => responses("user-one", model, "hello")],
+    ]) {
+      const r = await noSideEffects(group, `model ${name}, ${surface}`, send);
+      if (!r.text.includes("Users' agents are off on this install")) F(group, `model ${name}, ${surface}: the answer doesn't say Users' agents are off: ${r.status} ${r.text.slice(0, 200)}`);
+      if (surface === "User stream" && (!r.type.includes("text/event-stream") || !r.text.includes("data: [DONE]"))) F(group, `the off answer's stream form (model ${name}): ${r.type} ${r.text.slice(0, 120)}`);
+      if (surface !== "User stream" && !r.text.includes("multi_user_off")) F(group, `model ${name}, ${surface}: no multi_user_off code: ${r.text.slice(0, 200)}`);
+    }
+  }
+};
 const status = () => call("GET", "/admin/status", ADMIN);
 const chat = (user, model, text, role = "user", extra = {}) => call("POST", "/v1/chat/completions", { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": "conv-1" }, { model, messages: [{ role: "user", content: text }], ...extra });
 const responses = (user, model, text, role = "user") => call("POST", "/v1/responses", { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": "conv-1" }, { model, input: text });
-const CLI = (args, env = {}) => spawnSync(process.execPath, [`${process.env.PROJECT_ROOT}/packages/mindstone-cli/dist/index.js`, "config", "--section", "multiUser", ...args], { encoding: "utf8", env: { ...process.env, ...env } });
-const withoutKey = (run) => {
-  const kept = readFileSync(CONFIG, "utf8");
-  const c = JSON.parse(kept);
-  delete c.gateway.consoleIdentity;
-  writeFileSync(CONFIG, JSON.stringify(c, null, 2));
-  try { return run(); } finally { writeFileSync(CONFIG, kept); }
-};
+// The CLI runs as a child process the event loop keeps serving (never spawnSync): a long blocking stretch would leave
+// fetch holding keep-alive sockets the gateway already closed.
+const CLI = (args, env = {}) => new Promise((resolveRun) => {
+  const child = spawn(process.execPath, [`${process.env.PROJECT_ROOT}/packages/mindstone-cli/dist/index.js`, "config", "--section", "multiUser", ...args], { env: { ...process.env, ...env } });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (c) => { stdout += c; });
+  child.stderr.on("data", (c) => { stderr += c; });
+  child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+});
 const withoutKeyAsync = async (run) => {
   const kept = readFileSync(CONFIG, "utf8");
   const c = JSON.parse(kept);
@@ -265,6 +321,29 @@ await group("R0", async () => {
   const ua = await call("GET", "/user/agents", as("user-one"));
   if (ua.status !== 404) F("R0", `/user/agents with Users' agents off: ${ua.status}`);
   userAgents404 = ua.text;
+});
+
+await group("R3m", async () => {
+  // Off from the start (no switch used yet): a User agent's id that doesn't exist, every spelling, both paths.
+  await offTurns("R3m", "ua-abcdef123456");
+});
+
+await group("S", async () => {
+  const off = cfg();
+  for (const [name, spelled] of spellings("ua-abc1")) {
+    const got = core.tryPathsForAgent(spelled, { config: off });
+    if (got.ok) F("S", `off, ${name} (${JSON.stringify(spelled)}) got the ${got.paths.store} store`);
+  }
+  // A configured agent whose id takes the prefix keeps working while off (F3), whatever its case.
+  for (const id of ["ua-conf1", "UA-Conf1"]) {
+    const got = core.tryPathsForAgent(id, { config: { ...off, agents: { ...off.agents, [id]: { id } } } });
+    if (!got.ok || got.paths.store !== "default") F("S", `off, the configured agent ${id} stopped working: ${JSON.stringify(got.error?.code)}`);
+  }
+  const on = { ...off, multiUser: { enabled: true } };
+  for (const [name, spelled] of spellings("ua-abc1").slice(1)) {
+    const got = core.tryPathsForAgent(spelled, { config: on });
+    if (got.ok || got.error.code !== "invalid_agent_id") F("S", `on, ${name} not refused as invalid: ${JSON.stringify(got.ok ? got.paths.store : got.error.code)}`);
+  }
 });
 
 await group("R6", async () => {
@@ -430,22 +509,8 @@ await group("R3", async () => {
     const r = await call(method, path, as("user-one"), body);
     if (r.status !== 404 || r.text !== userAgents404) F("R3", `${method} ${path} with Users' agents off: ${r.status} ${r.text}`);
   }
-  // The owner's own conversation with their agent, every way the Console sends one.
-  for (const [label, send] of [["chat", () => chat("user-one", `mindstone/${id}`, "hello my agent")], ["chat stream", () => chat("user-one", `mindstone/${id}`, "hello my agent", "user", { stream: true })], ["responses", () => responses("user-one", `mindstone/${id}`, "hello my agent")], ["another case", () => chat("user-one", `mindstone/${id.toUpperCase()}`, "hello")]]) {
-    const callsBefore = stubCalls();
-    const before = manifest();
-    const r = await send();
-    await sleep(1000);
-    const effects = [];
-    if (stubCalls() !== callsBefore) effects.push(`the model was called ${stubCalls() - callsBefore} time(s)`);
-    const changed = manifestDiff(before, manifest());
-    // Named by kind, then every path: a transcript, a Pi session, memory, a usage row, or anything else written.
-    const kinds = [["transcript", /transcript/i], ["Pi session", /pi-session|sessions?\//i], ["memory", /memory/i], ["usage row", /usage/i]].filter(([, re]) => changed.some((path) => re.test(path))).map(([kind]) => kind);
-    if (changed.length) effects.push(`written (${kinds.join(", ") || "other"}): ${changed.slice(0, 12).join(", ")}`);
-    if (effects.length) F("R3", `side effects of a ua- turn while off (${label}): ${effects.join("; ")}`);
-    if (!r.text.includes("Users' agents are off on this install") || (label !== "chat stream" && !r.text.includes("multi_user_off"))) F("R3", `the ${label} answer doesn't say Users' agents are off: ${r.status} ${r.text.slice(0, 300)}`);
-    if (r.text.includes("STUB-REPLY-OK")) F("R3", `a User agent's model answered by the default agent (${label})`);
-  }
+  // The owner's own conversation with their real agent, and the install caller naming it, every spelling and surface.
+  await offTurns("R3", id);
   const admin = await chat("admin-one", "mindstone/default", "hello", "admin");
   if (admin.status !== 200 || !admin.text.includes("STUB-REPLY-OK")) F("R3", `the Admin's default turn: ${admin.status} ${admin.text.slice(0, 300)}`);
   // The install caller naming a User agent's session key while off: the default store's own session, never the agent's.
@@ -471,45 +536,114 @@ await group("R12", async () => {
     const callsBefore = stubCalls();
     const turn = await chat("user-one", `mindstone/${userAgentIds[0]}`, "mid-migration");
     if (stubCalls() !== callsBefore || turn.text.includes("STUB-REPLY-OK")) F("R12", `a ua- turn mid-migration reached a model: ${turn.text.slice(0, 200)}`);
+    // A change from the CLI while the Console's turn-on is in its migration: the switch's file lock is free then, so it
+    // lands, and the Console's write, planned again on the config as it is now, keeps it.
+    const cli = await CLI(["--max-agents-per-user", "3", "--yes", "--json"]);
+    if (cli.status !== 0 || cfg().multiUser?.maxAgentsPerUser !== 3) F("R12", `control: the CLI's cap change mid-migration: exit ${cli.status} ${cli.stdout}${cli.stderr}`);
   } finally {
     rmSync(pause, { force: true });
   }
   const done = await pending;
   if (done.status !== 200 || done.json?.enabled !== true) F("R12", `turning on after the pause: ${done.status} ${done.text}`);
+  if (cfg().multiUser?.maxAgentsPerUser !== 3 || done.json.maxAgentsPerUser !== 3) F("R12", `a CLI change made during the migration was lost: the cap is ${cfg().multiUser?.maxAgentsPerUser}, answered ${done.json.maxAgentsPerUser}`);
+  const capLine = lastAudit("users_agents_cap_changed");
+  if (capLine?.source !== "cli" || capLine.to !== 3 || lastAudit("users_agents_turned_on")?.source !== "console") F("R12", `the audit lines: ${JSON.stringify(capLine)}`);
+  if ((await put({ maxAgentsPerUser: 1 })).status !== 200) F("R12", "the cap back to 1");
   const ua = await call("GET", "/user/agents", as("user-one"));
   if (ua.status !== 200 || (ua.json?.agents ?? []).length !== 2) F("R12", `after turning on again the agents didn't come back: ${ua.status} ${ua.text.slice(0, 200)}`);
 });
 
 await group("R9", async () => {
-  const off = CLI(["--users-agents", "off", "--yes", "--json"]);
+  const off = await CLI(["--users-agents", "off", "--yes", "--json"]);
   if (off.status !== 0 || cfg().multiUser?.enabled !== false) F("R9", `the CLI turning off: ${off.status} ${off.stdout}${off.stderr}`);
-  withoutKey(() => {
+  await withoutKeyAsync(async () => {
     const before = sha(CONFIG);
-    const r = CLI(["--users-agents", "on", "--yes", "--json"]);
+    const r = await CLI(["--users-agents", "on", "--yes", "--json"]);
     const out = (() => { try { return JSON.parse(r.stdout); } catch { return {}; } })();
     if (r.status !== 1 || out.code !== "console_key_missing" || out.error !== core.USERS_AGENTS_TEXT.keyMissing) F("R9b", `CLI turned on without a key: exit ${r.status} ${r.stdout}${r.stderr}`);
     if (sha(CONFIG) !== before) F("R9b", "CLI turned on without a key: the config changed");
   });
   rmSync(MARKER, { force: true });
-  const on = CLI(["--users-agents", "on", "--yes", "--json"]);
+  const on = await CLI(["--users-agents", "on", "--yes", "--json"]);
   if (on.status !== 0 || cfg().multiUser?.enabled !== true) F("R9", `the CLI turning on: exit ${on.status} ${on.stdout}${on.stderr}`);
   if (!existsSync(MARKER) || JSON.parse(readFileSync(MARKER, "utf8")).version !== 1) F("R9", "the CLI's turn-on wrote no marker");
   const line = lastAudit("users_agents_turned_on");
   if (line?.source !== "cli" || line.userId !== null || line.kid !== null) F("R9", `the CLI's audit line: ${JSON.stringify(line)}`);
-  const human = CLI(["--max-agents-per-user", "4", "--yes"]);
+  const human = await CLI(["--max-agents-per-user", "4", "--yes"]);
   if (human.status !== 0 || !human.stdout.includes("up to 4 agents")) F("R9", `the CLI's words: ${human.stdout}${human.stderr}`);
   for (const bad of ["1001", "0", "2.5", "x"]) {
     const before = sha(CONFIG);
-    const r = CLI(["--max-agents-per-user", bad, "--yes", "--json"]);
+    const r = await CLI(["--max-agents-per-user", bad, "--yes", "--json"]);
     if (r.status !== 1 || !r.stdout.includes("cap_invalid") || sha(CONFIG) !== before) F("R9c", `the CLI accepted cap ${bad}: exit ${r.status} ${r.stdout}`);
   }
-  const five = CLI(["--max-agents-per-user", "5", "--yes", "--json"]);
+  const five = await CLI(["--max-agents-per-user", "5", "--yes", "--json"]);
   if (five.status !== 0 || cfg().multiUser.maxAgentsPerUser !== 5) F("R9c", `the CLI's cap 5: ${five.stdout}${five.stderr}`);
   const before = sha(CONFIG);
-  const unconfirmed = CLI(["--users-agents", "off"]);
+  const unconfirmed = await CLI(["--users-agents", "off"]);
   if (unconfirmed.status !== 1 || sha(CONFIG) !== before) F("R9d", `without --yes: exit ${unconfirmed.status}`);
+  // What changes, said before anything applies (the ticket's "says what changes before it applies").
+  for (const line of core.USERS_AGENTS_TEXT.turnOff) if (!unconfirmed.stdout.includes(line)) F("R9d", `turning off without --yes doesn't say: ${line}`);
+  if (!unconfirmed.stderr.includes("Nothing was changed: add --yes to apply.")) F("R9d", `without --yes: ${unconfirmed.stderr}`);
+  await CLI(["--users-agents", "off", "--yes"]);
+  const onAsk = await CLI(["--users-agents", "on"]);
+  for (const line of core.USERS_AGENTS_TEXT.turnOn) if (!onAsk.stdout.includes(line)) F("R9d", `turning on without --yes doesn't say: ${line}`);
+  if (onAsk.status !== 1 || cfg().multiUser?.enabled !== false) F("R9d", "turning on without --yes applied");
+  if ((await CLI(["--users-agents", "on", "--yes"])).status !== 0) F("R9d", "back on");
+  // A missing --config path: refused, and no file is made there.
+  const missing = join(process.env.UNIT_DIR, "no-such", "config.json");
+  const gone = await CLI(["--users-agents", "off", "--yes", "--config", missing]);
+  if (gone.status !== 1 || existsSync(missing) || !gone.stderr.includes("There is no MindStone config at")) F("R9d", `a missing --config path: exit ${gone.status}, made: ${existsSync(missing)} ${gone.stderr}`);
+  const goneEnv = await CLI(["--users-agents", "off", "--yes"], { MINDSTONE_AGENT_CONFIG: missing });
+  if (goneEnv.status !== 1 || existsSync(missing)) F("R9d", `a missing MINDSTONE_AGENT_CONFIG path: exit ${goneEnv.status}`);
   const mixed = spawnSync(process.execPath, [`${process.env.PROJECT_ROOT}/packages/mindstone-cli/dist/index.js`, "config", "--sections", "multiUser,gateway", "--users-agents", "off", "--yes"], { encoding: "utf8" });
   if (mixed.status !== 1 || sha(CONFIG) !== before) F("R9d", `with another section: exit ${mixed.status}`);
+});
+
+await group("R9e", async () => {
+  // Turning off needs no Console key: an install whose Console can't sign can always be turned off from the host.
+  const foreign = JSON.parse(spawnSync(process.execPath, ["--input-type=module", "-e", `import { generateIdentityKeys } from "${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));`], { encoding: "utf8" }).stdout);
+  for (const [label, edit] of [["the Console key removed", (c) => { delete c.gateway.consoleIdentity; }], ["a key no Console holds", (c) => { c.gateway.consoleIdentity = { publicKeys: [foreign.publicKey] }; }]]) {
+    if ((await CLI(["--users-agents", "on", "--yes"])).status !== 0 || cfg().multiUser?.enabled !== true) F("R9e", `control: on before ${label}`);
+    const kept = readFileSync(CONFIG, "utf8");
+    const c = JSON.parse(kept);
+    edit(c);
+    writeFileSync(CONFIG, JSON.stringify(c, null, 2));
+    try {
+      const off = await CLI(["--users-agents", "off", "--yes", "--json"]);
+      if (off.status !== 0 || cfg().multiUser?.enabled !== false) F("R9e", `the CLI couldn't turn off with ${label}: exit ${off.status} ${off.stdout}${off.stderr}`);
+      const line = lastAudit("users_agents_turned_off");
+      if (line?.source !== "cli") F("R9e", `with ${label}: the audit line ${JSON.stringify(line)}`);
+      const on = await CLI(["--users-agents", "on", "--yes", "--json"]);
+      // Turning on still needs a usable key: refused with the key removed; with a key no Console holds it is usable,
+      // and only a request the Console signs could show it isn't the Console's.
+      if (label === "the Console key removed" && (on.status !== 1 || cfg().multiUser?.enabled !== false)) F("R9e", `turned on with ${label}: exit ${on.status}`);
+    } finally {
+      const now = JSON.parse(readFileSync(CONFIG, "utf8"));
+      const restored = JSON.parse(kept);
+      restored.multiUser = now.multiUser;
+      writeFileSync(CONFIG, JSON.stringify(restored, null, 2));
+    }
+  }
+});
+
+await group("R9f", async () => {
+  for (const args of [["--users-agents", "off"], ["--users-agents", "on"], ["--max-agents-per-user", "9"]]) {
+    if ((await CLI(["--users-agents", args[1] === "on" ? "off" : "on", "--yes"])).status !== 0) F("R9f", "control: the starting state");
+    const before = sha(CONFIG);
+    rmSync(MARKER, { force: true });
+    const auditBefore = audit().length;
+    const r = await CLI([...args, "--yes", "--dry-run"]);
+    if (r.status !== 0 || sha(CONFIG) !== before || existsSync(MARKER) || audit().length !== auditBefore) F("R9f", `--dry-run wrote (${args.join(" ")}): exit ${r.status}, config ${sha(CONFIG) === before ? "kept" : "changed"}, marker ${existsSync(MARKER) ? "written" : "absent"}`);
+    if (!r.stdout.includes("Dry run:") || !r.stdout.includes("Nothing was written.")) F("R9f", `--dry-run doesn't say so: ${r.stdout}`);
+  }
+  // A refusal is said, and nothing is written.
+  await withoutKeyAsync(async () => {
+    await CLI(["--users-agents", "off", "--yes"]);
+    const before = sha(CONFIG);
+    const r = await CLI(["--users-agents", "on", "--dry-run", "--json"]);
+    if (r.status !== 1 || !r.stdout.includes("console_key_missing") || sha(CONFIG) !== before) F("R9f", `a refused --dry-run: exit ${r.status} ${r.stdout}`);
+  });
+  if ((await CLI(["--users-agents", "on", "--max-agents-per-user", "5", "--yes"])).status !== 0) F("R9f", "back on");
 });
 
 await group("R13", async () => {
@@ -522,8 +656,8 @@ await group("R13", async () => {
   const routeOn = pick("users_agents_turned_on");
   const routeCap = pick("users_agents_cap_changed");
   // Through the CLI.
-  if (CLI(["--users-agents", "off", "--max-agents-per-user", "5", "--yes"]).status !== 0) F("R13", "the CLI turning off");
-  if (CLI(["--users-agents", "on", "--max-agents-per-user", "7", "--yes"]).status !== 0) F("R13", "the CLI turning on");
+  if ((await CLI(["--users-agents", "off", "--max-agents-per-user", "5", "--yes"])).status !== 0) F("R13", "the CLI turning off");
+  if ((await CLI(["--users-agents", "on", "--max-agents-per-user", "7", "--yes"])).status !== 0) F("R13", "the CLI turning on");
   const cliJson = JSON.stringify(cfg().multiUser);
   const cliOn = pick("users_agents_turned_on");
   const cliCap = pick("users_agents_cap_changed");

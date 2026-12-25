@@ -80,6 +80,7 @@ import {
   TERMINAL_APPROVALS_NOTE,
   runMindStoneConfigWizard,
   applyUsersAgentsChange,
+  planUsersAgentsChange,
   appendUsersAgentsAudit,
   usersAgentsState,
   USERS_AGENTS_CAP_LIMIT,
@@ -1618,9 +1619,11 @@ function parseConfigWizardSections(argv: string[]): MindStoneConfigWizardSection
 /**
  * `mindstone config --section multiUser` (#555): Users' agents on or off, and the cap, through core's
  * applyUsersAgentsChange (the same checks, migration and audit as the Console's switch, with source "cli"). With
- * --users-agents or --max-agents-per-user it runs without prompts and needs --yes; with neither it asks. The CLI can't
- * see the Console's private key: turning on needs a usable Console key on the gateway, and the doctor's
- * multiUser.identity line shows the match after the restart.
+ * --users-agents or --max-agents-per-user it runs without prompts and needs --yes; with neither it asks. --dry-run
+ * plans only: it says what would change, or why it is refused, and writes nothing (no migration either). The CLI can't
+ * see the Console's private key: turning on needs a usable Console key configured on the gateway, and nothing here (nor
+ * the doctor) can show that it is the Console's. That is proven only when a request the Console signs verifies.
+ * Turning off and the cap need no key, so an install whose Console can't sign can always be turned off here.
  */
 async function runUsersAgentsConfig(argv: string[]): Promise<void> {
   const json = hasOption(argv, "--json");
@@ -1636,7 +1639,10 @@ async function runUsersAgentsConfig(argv: string[]): Promise<void> {
   const configPath = resolve(optionValue(argv, "--config") ?? resolveConfigPath(process.env, paths));
   const loaded = loadMindStoneConfig(configPath);
   if (loaded.error) return fail("config_unreadable", `Cannot load MindStone config at ${configPath}: ${loaded.error}`);
+  // Never a new config file: a missing path (a typo in --config or MINDSTONE_AGENT_CONFIG) is refused.
+  if (!loaded.exists) return fail("config_missing", `There is no MindStone config at ${configPath}. Nothing was written. Check the path, or run mindstone onboard first.`);
   const current = usersAgentsState(loaded.config);
+  const dryRun = hasOption(argv, "--dry-run");
   const switchFlag = optionValue(argv, "--users-agents");
   const capFlag = optionValue(argv, "--max-agents-per-user");
   const change: UsersAgentsChange = {};
@@ -1647,7 +1653,7 @@ async function runUsersAgentsConfig(argv: string[]): Promise<void> {
     }
     // The number as typed: the config validator decides (a whole number from 1 to 1000), so "2.5" and "x" are refused.
     if (capFlag !== undefined) change.maxAgentsPerUser = /^-?\d+(\.\d+)?$/.test(capFlag.trim()) ? Number(capFlag.trim()) : capFlag;
-    if (!hasOption(argv, "--yes")) {
+    if (!hasOption(argv, "--yes") && !dryRun) {
       if (!json) print([...(change.enabled === true ? USERS_AGENTS_TEXT.turnOn : change.enabled === false ? USERS_AGENTS_TEXT.turnOff : [])]);
       return fail("confirm_needed", "Nothing was changed: add --yes to apply.");
     }
@@ -1668,6 +1674,20 @@ async function runUsersAgentsConfig(argv: string[]): Promise<void> {
       prompter.close();
     }
   }
+  if (dryRun) {
+    // Plans only: nothing is written and no migration runs.
+    const plan = planUsersAgentsChange(loaded.config, change, { source: "cli", env: process.env }, paths.dataDir);
+    if (!plan.ok) return fail(plan.code, plan.text);
+    if (json) {
+      console.log(JSON.stringify({ ok: true, dryRun: true, ...plan.after, actions: plan.actions, migrate: plan.migrate, overCapOwners: plan.overCapOwners }));
+      return;
+    }
+    print([
+      ...(plan.actions.includes("turned_on") ? USERS_AGENTS_TEXT.turnOn : plan.actions.includes("turned_off") ? USERS_AGENTS_TEXT.turnOff : []),
+      `Dry run: Users' agents would be ${plan.after.enabled ? "on" : "off"}, with up to ${plan.after.maxAgentsPerUser} agents each. Nothing was written.`,
+    ]);
+    return;
+  }
   const result = await applyUsersAgentsChange({
     configPath,
     dataDir: paths.dataDir,
@@ -1685,7 +1705,7 @@ async function runUsersAgentsConfig(argv: string[]): Promise<void> {
   print([
     `Users' agents are ${result.after.enabled ? "on" : "off"}; each person may create up to ${result.after.maxAgentsPerUser} agents.`,
     ...(result.overCapOwners > 0 ? [`${result.overCapOwners} people have more agents than the new limit. They keep them all and can't create more until they have fewer.`] : []),
-    ...(result.actions.includes("turned_on") ? ["After the restart, mindstone doctor's multiUser.identity line shows whether the Console's signing key matches the gateway's."] : []),
+    ...(result.actions.includes("turned_on") ? ["A Console key is configured on the gateway. Whether it is your Console's key shows only when a request the Console signs verifies (switching from the Console does that); mindstone doctor shows only that a key is configured."] : []),
     ...(result.restartRequired ? [restart] : []),
   ]);
 }
