@@ -241,6 +241,20 @@ export function discardTeamsLinkCode(dataDir: string, canonicalCode: string): bo
   return true;
 }
 
+/**
+ * The agent an account's Teams 1:1 chat goes to when no choice was made: a User's first agent (the oldest they own);
+ * for an Admin, none (the connector's agent, as before linking).
+ */
+export function teamsDefaultAgentId(role: TeamsLinkRole, owned: ReadonlyArray<{ id: string; createdAt: string }>): string | undefined {
+  if (role === "admin") return undefined;
+  return [...owned].sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]?.id;
+}
+
+/** A Teams 1:1 chat's part of a User agent session key: never the same as a Console conversation's. */
+export function teamsConversationPart(chatId: string | undefined): string {
+  return `teams:${chatId ?? "none"}`;
+}
+
 /** The link for a Teams sender, from every source (#393 adds Entra sign-in as the second), or undefined. */
 export function resolveTeamsLink(dataDir: string, senderAadObjectId: string): TeamsLink | undefined {
   const sender = senderAadObjectId.trim().toLowerCase();

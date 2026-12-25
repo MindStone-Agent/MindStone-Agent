@@ -110,7 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { confirmTeamsLinkCode, discardTeamsLinkCode, noteTeamsLinkConversation, resolveTeamsLink, teamsLinkCodeIn, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCode, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -1401,6 +1401,7 @@ export function userApiDeps(): UserApiDeps {
     drainStore: drainStoreWork,
     withWriteLock: withAdminWriteLock,
     indexMemoryNow,
+    classificationOn: (config) => classificationPolicyFor(config).enabled,
   };
 }
 
@@ -5779,6 +5780,16 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/admin/teams/links") {
+    // Who is linked to a Teams account (#491): the account, how and when, and the agent chosen. Never a message.
+    try {
+      sendJson(res, 200, { ok: true, links: listTeamsLinks(paths.dataDir) });
+    } catch (error) {
+      if (!(error instanceof TeamsLinksError)) throw error;
+      sendJson(res, 503, { ok: false, error: TEAMS_LINKS_UNAVAILABLE_TEXT, code: "teams_links_unavailable" });
+    }
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/admin/memory/learned") {
     // "What I learned" (#317 phase 2): memories learned from the owner's chats and still in memory,
     // newest first. ?limit= (1 to 100, default 20) and ?before=<the previous page's last id>.
@@ -6349,6 +6360,33 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     appendAdminAudit(paths.dataDir, { userId, action: "refused", status, ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+
+  // Revoke an account's Teams link (#491): the Admin on the Users page, and the Console when it disables or deletes
+  // the account. The next message from that Teams account is answered as an unlinked sender's.
+  const teamsLinkRevoke = /^\/admin\/teams\/links\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "DELETE" && teamsLinkRevoke) {
+    let target: string;
+    try {
+      target = decodeURIComponent(teamsLinkRevoke[1]!);
+    } catch {
+      target = "";
+    }
+    if (!/^[^\u0000-\u001F\u007F]{1,256}$/.test(target)) {
+      refuse(400, { error: "name the account by its user id", code: "user_invalid" }, { reason: "user_invalid", action: "teams_link_revoked" });
+      return;
+    }
+    let removed: boolean;
+    try {
+      removed = removeTeamsLinksOfUser(paths.dataDir, target);
+    } catch (error) {
+      if (!(error instanceof TeamsLinksError)) throw error;
+      refuse(503, { error: TEAMS_LINKS_UNAVAILABLE_TEXT, code: "teams_links_unavailable" }, { reason: "teams_links_unavailable", action: "teams_link_revoked" });
+      return;
+    }
+    appendAdminAudit(paths.dataDir, { userId, action: "teams_link_revoked", target, removed });
+    sendJson(res, 200, { ok: true, removed });
+    return;
+  }
 
   // Reset a connector conversation's classification level (#324 PR 2, §3.3): advanced settings, audited.
   // The conversation moves to a fresh session, so its history isn't sent again; nothing is relabelled.
@@ -12572,14 +12610,10 @@ export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Te
 export const TEAMS_LINK_GROUP_TEXT =
   "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Teams).";
 export const TEAMS_LINK_OFF_TEXT = "Linking a Teams account to a MindStone account isn't turned on for this install.";
+export const TEAMS_LINKS_UNAVAILABLE_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
 export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this install right now. Tell your MindStone Admin.";
 export const TEAMS_AGENT_UNAVAILABLE_TEXT =
   "The agent you chose for Teams isn't available. Choose one in MindStone Console (Settings, Teams), then send your message again.";
-/** A Teams 1:1 chat's part of a User agent session key: never the same as a Console conversation's. */
-export function teamsConversationPart(chatId: string | undefined): string {
-  return `teams:${chatId ?? "none"}`;
-}
-
 /**
  * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
  * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
@@ -12674,7 +12708,7 @@ async function teamsUserTurn(params: {
   const caller = turnCallerOf({ userId: link.userId, userRole: link.role }, true);
   // The agent chosen in the Console, else the User's first agent. An Admin's default is the connector's agent, and a
   // User with no agent of their own keeps it too: answered as before linking.
-  const agentId = link.agentId ?? (link.role === "admin" ? undefined : ownedUserAgents(config, caller)[0]?.id);
+  const agentId = link.agentId ?? teamsDefaultAgentId(link.role, ownedUserAgents(config, caller));
   if (!agentId) return undefined;
   // One answer for an agent that is missing, removed, or no longer this User's.
   const store = claimsUserAgent(agentId) ? turnAgentStore(agentId, config, caller) : undefined;

@@ -35,6 +35,7 @@ import {
   readUserAgentIndex,
   rejectProposedAction,
   removeUserAgentFolder,
+  rotateConnectorSession,
   resolveConfigPath,
   runtimePathsFromEnv,
   tryPathsForAgent,
@@ -50,7 +51,8 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
+import { callerOwns, claimsUserAgent, userAgentSessionKey, type TurnCaller } from "./user-agents.js";
+import { issueTeamsLinkCode, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
 
 /** What the routes take from the gateway (index.ts), so this module never imports it. */
 export type UserApiDeps = {
@@ -78,7 +80,14 @@ export type UserApiDeps = {
   /** The admin write lock (approvals are decided under it, as on the admin route). */
   withWriteLock: <T>(work: () => T | Promise<T>) => Promise<T>;
   indexMemoryNow: (config: MindStoneConfig | undefined, paths: AgentPaths) => void;
+  /** Whether data classification is on (a conversation's level can be reset, #531). */
+  classificationOn: (config: MindStoneConfig | undefined) => boolean;
 };
+
+export const TEAMS_CODE_RATE_LIMITED_TEXT = "You asked for too many Teams link codes. Wait 10 minutes, then ask again.";
+export const TEAMS_NOT_LINKED_TEXT = "Your account isn't linked to a Teams account yet. Get a code and send it to the bot in a Teams 1:1 chat first.";
+export const TEAMS_LINKS_FAILED_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
+export const TEAMS_NO_CONVERSATION_TEXT = "This agent has no Teams conversation of yours to reset.";
 
 // --- Models Users may choose (the install's list, or routing.defaultModel alone when there is none) ---
 
@@ -361,6 +370,91 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     if (!created.ok) return refuse(409, { error: "You already have an agent with that name. Choose another name.", code: "name_taken", field: "name" });
     audit({ action: "user_agent_created", agentId: created.record.id });
     deps.sendJson(res, 201, { ok: true, agent: viewOf(created.record, await deps.modelDetails(config)) });
+    return;
+  }
+
+  // Teams (#491): the caller's own link, made with a one-time code they send to the bot in a Teams 1:1 chat. Only
+  // 1:1 chats go to the caller's agent; group chats and channels stay on the connector's agent.
+  if (route === "/user/teams/link-code" || route === "/user/teams/link") {
+    const userId = caller.userId!; // an owner key is made from a user id
+    const role: TeamsLinkRole = caller.role === "admin" ? "admin" : "user";
+    try {
+      if (route === "/user/teams/link-code") {
+        if (req.method !== "POST") return refuse(405, { error: "This route takes POST.", code: "method_not_allowed" });
+        const issued = issueTeamsLinkCode(paths.dataDir, { userId, role });
+        if (!issued.ok) return refuse(429, { error: TEAMS_CODE_RATE_LIMITED_TEXT, code: "rate_limited" });
+        audit({ action: "teams_link_code_issued" });
+        // Shown once, to this caller: never kept on the way.
+        res.setHeader("Cache-Control", "no-store");
+        deps.sendJson(res, 200, { ok: true, code: issued.code, expiresAt: issued.expiresAt });
+        return;
+      }
+      if (req.method === "GET") {
+        const link = teamsLinkOfUser(paths.dataDir, userId);
+        const owned = ownedAgents(config, caller, paths.dataDir).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        deps.sendJson(res, 200, {
+          ok: true,
+          linked: Boolean(link),
+          ...(link ? { linkedAt: link.linkedAt, source: link.source } : {}),
+          // null: the default, which is defaultAgentId (null there: the connector's agent).
+          agentId: link?.agentId ?? null,
+          defaultAgentId: teamsDefaultAgentId(role, owned) ?? null,
+          // An Admin's first choice is the connector's agent, as before linking.
+          choices: [...(role === "admin" ? [{ id: null, name: "The install's agent" }] : []), ...owned.map((agent) => ({ id: agent.id, name: agent.name }))],
+          chats: "direct",
+        });
+        return;
+      }
+      if (req.method === "PUT") {
+        const body = await deps.readBody(req, res);
+        if (!body) return;
+        const agentId = body.agentId;
+        if (agentId !== null && typeof agentId !== "string") return refuse(422, { error: "Send agentId: one of your agents, or null for the default.", code: "agent_invalid", field: "agentId" });
+        if (typeof agentId === "string") {
+          // The turn's owner check: one answer for an agent that is missing, removed or someone else's.
+          const owned = claimsUserAgent(agentId) ? deps.agentStore(agentId, config, caller) : undefined; // teams agent
+          if (!owned?.ok || !owned.record) return notFound(agentId);
+        }
+        if (!setTeamsLinkAgent(paths.dataDir, userId, agentId ?? undefined)) return refuse(404, { error: TEAMS_NOT_LINKED_TEXT, code: "not_linked" });
+        audit({ action: "teams_link_agent_set", agentId: agentId ?? null });
+        deps.sendJson(res, 200, { ok: true, agentId: agentId ?? null });
+        return;
+      }
+      if (req.method === "DELETE") {
+        const removed = removeTeamsLinksOfUser(paths.dataDir, userId);
+        audit({ action: "teams_unlinked", removed });
+        deps.sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+      return refuse(405, { error: "This route takes GET, PUT or DELETE.", code: "method_not_allowed" });
+    } catch (error) {
+      if (error instanceof TeamsLinksError) return refuse(503, { error: TEAMS_LINKS_FAILED_TEXT, code: "teams_links_unavailable" });
+      throw error;
+    }
+  }
+
+  // Reset the classification level of the caller's Teams conversation on their own agent (#531, #491): the
+  // conversation moves to a fresh session, as the Admin's reset does for the connector's agent. Off with
+  // classification off, as the Admin's route is.
+  const classificationReset = /^\/user\/agents\/([^/]+)\/classification\/reset$/.exec(route);
+  if (classificationReset) {
+    if (!deps.classificationOn(config)) return deps.sendJson(res, 404, NOT_FOUND);
+    const id = classificationReset[1]!;
+    if (req.method !== "POST") return refuse(405, { error: "This route takes POST.", code: "method_not_allowed" }, id);
+    const owned = claimsUserAgent(id) ? deps.agentStore(id, config, caller) : undefined; // classification reset
+    if (!owned?.ok || !owned.record) return notFound(id);
+    let conversation: string | undefined;
+    try {
+      conversation = teamsLinkOfUser(paths.dataDir, caller.userId!)?.lastConversationId;
+    } catch (error) {
+      if (error instanceof TeamsLinksError) return refuse(503, { error: TEAMS_LINKS_FAILED_TEXT, code: "teams_links_unavailable" }, id);
+      throw error;
+    }
+    if (!conversation) return refuse(404, { error: TEAMS_NO_CONVERSATION_TEXT, code: "no_conversation" }, id);
+    const base = userAgentSessionKey(caller, id, teamsConversationPart(conversation));
+    const rotated = await deps.withWriteLock(() => rotateConnectorSession(base, { paths: owned.paths }));
+    audit({ action: "user_classification_session_reset", agentId: id, generation: rotated.generation });
+    deps.sendJson(res, 200, { ok: true, agentId: id, generation: rotated.generation });
     return;
   }
 
