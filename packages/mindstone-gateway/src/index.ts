@@ -64,7 +64,7 @@ import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
-import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
+import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
 import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
@@ -90,7 +90,7 @@ import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress,
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AGENT_REMOVED_CODE, mayAddressAgent, removedAgentDelegateText, removedAgentNamed, removedAgentRefusal, type RemovedAgentEntry } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
-import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
+import { AgentPathsError, DEFAULT_AGENT_ID, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
   NO_USER_AGENT_MODEL_TEXT,
@@ -110,6 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
+import { conversationIdOf, planAnswer, workingNoteAnswer, type AgentDataStore, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -334,11 +335,8 @@ import {
   LEARNED_LIST_MAX_LIMIT,
   addWorkingNotePending,
   isWorkingNoteSessionKey,
-  peekWorkingNote,
   readWorkingNote,
   revertTodoForRewind,
-  clearTodo,
-  todoSettings,
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
@@ -1402,6 +1400,13 @@ export function userApiDeps(): UserApiDeps {
     drainStore: drainStoreWork,
     withWriteLock: withAdminWriteLock,
     indexMemoryNow,
+    agentDataStore,
+    signedRequest: (req) => {
+      const identity = forwardedIdentityOf(req);
+      return identity.state === "signed" && identity.scope === "request";
+    },
+    holdStore: (req, paths) => holdStoreFor(req, paths),
+    workingNoteSettings: workingNoteSettingsView,
   };
 }
 
@@ -2384,6 +2389,11 @@ function workingNoteConfiguredOn(config: MindStoneConfig | undefined): boolean {
  */
 function workingNotePlacementOn(config: MindStoneConfig | undefined): boolean {
   return config?.memory?.workingNote?.enabled !== false;
+}
+
+/** The install's working-note settings as the working note routes show them (agent-data-routes.ts). */
+function workingNoteSettingsView(config: MindStoneConfig | undefined): WorkingNoteSettings {
+  return { enabled: workingNotePlacementOn(config), backgroundUpdates: workingNoteOn(config), implicitLearning: implicitLearningOn(config), decisionModel: decisionModelStatus(config) };
 }
 
 /**
@@ -3711,6 +3721,49 @@ export function turnAgentStore(agentId: string, config: MindStoneConfig | undefi
 
 /** The refusal body (REST and the turn): the same bytes for every reason. */
 const AGENT_UNAVAILABLE_BODY = { ok: false, error: AGENT_UNAVAILABLE_TEXT, code: AGENT_UNAVAILABLE_CODE } as const;
+
+/** A User agent id as a route takes it from a path: the id's own pattern, at most 64 characters. Checked before any lookup. */
+const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]{1,61}$/;
+export function routeUserAgentIdOk(agentId: string): boolean {
+  return ROUTE_USER_AGENT_ID.test(agentId);
+}
+
+/**
+ * The store a route outside the turn acts on (#531): the one sink every per-agent data route resolves its store
+ * through, first, before it reads its parameters. It is the turn's own owner check (turnAgentStore), never a second one.
+ *
+ * - "admin": the admin routes. Always the default store, whatever the caller: it never resolves a User agent's store,
+ *   so no admin route reads a User agent's private data (design §4.4). The admin gate still runs before it.
+ * - "owner": the `/user/agents/<ua-id>/…` routes. A User agent's store, for its owner only (ownership is by owner key,
+ *   never role, so an Admin reaches only their own). The id's format is checked before any lookup. Every refusal is
+ *   `{ ok: false }`, which the route answers with AGENT_UNAVAILABLE_BODY: someone else's agent, an unknown id, a removed
+ *   one and a malformed one get the same 404 bytes, and the reason is never said.
+ *
+ * The answer is the only way to get an AgentDataStore (agent-data-routes.ts), which the route bodies take.
+ */
+export function agentDataStore(input:
+  | { surface: "admin"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller; consoleUser: { userId: string | undefined; owner: boolean } }
+  | { surface: "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }): { ok: true; store: AgentDataStore } | { ok: false } {
+  const { caller } = input;
+  if (input.surface === "owner" && !routeUserAgentIdOk(input.agentId)) return { ok: false };
+  const agentId = input.surface === "admin" ? DEFAULT_AGENT_ID : input.agentId;
+  const resolved = turnAgentStore(agentId, input.config, caller);
+  if (!resolved.ok) return { ok: false };
+  const user = resolved.paths.store === "user";
+  if (input.surface === "owner" && (!user || !resolved.record)) return { ok: false };
+  if (input.surface === "admin" && user) return { ok: false };
+  const consoleUser = input.surface === "admin" ? input.consoleUser : undefined;
+  const sessionKeyFor = user
+    ? (conversationId: string) => userAgentSessionKey(caller, agentId, conversationId)
+    : (conversationId: string) => {
+      // Today's Console key for the forwarded user, as the chat turn builds it (requestAudience): the owner (role
+      // "admin", or no role header at all) by their id, anyone else as `non-owner:<id>`.
+      if (!consoleUser?.userId) throw new Error("a conversation's key needs the forwarded user id");
+      return consoleConversationSessionKey(consoleUser.owner ? consoleUser.userId : `non-owner:${consoleUser.userId}`, conversationId);
+    };
+  const store = Object.freeze({ paths: resolved.paths, agentId, store: user ? "user" : "default", ...(resolved.record ? { record: resolved.record } : {}), sessionKeyFor }) as unknown as AgentDataStore;
+  return { ok: true, store };
+}
 
 async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
@@ -5655,35 +5708,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         sendJson(res, planGate.status, { ok: false, error: planGate.error });
         return;
       }
-      let conversationId: string;
-      try {
-        conversationId = decodeURIComponent(planPath[1]!);
-      } catch {
-        conversationId = "";
-      }
-      if (!userId || !/^[^\u0000-\u001F\u007F]{1,256}$/.test(conversationId)) {
+      // The default store, through the one sink (#531): never a User agent's, whoever asks. Their plans are on
+      // /user/agents/<ua-id>/conversations/<id>/plan.
+      const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+      if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      const conversationId = conversationIdOf(planPath[1]!);
+      if (!userId || conversationId === undefined) {
         sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
         return;
       }
       // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
-      const sessionKey = consoleConversationSessionKey(requestAudience(req) === "owner" ? userId : `non-owner:${userId}`, conversationId);
-      const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
-      if (req.method === "GET") {
-        // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
-        if (!todoSettings(gateConfig.config).enabled) return notFound();
-        const plan = todoForConsole(gateConfig.config, sessionKey, paths);
-        if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
-        sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
-        return;
-      }
-      if (req.method === "DELETE") {
-        // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
-        // Nothing to clear (no file) is the same 404 as GET's.
-        if (!clearTodo(sessionKey, paths)) return notFound();
-        sendJson(res, 200, { ok: true, cleared: true });
-        return;
-      }
-      sendJson(res, 405, { ok: false, error: "GET or DELETE" });
+      const answer = planAnswer(data.store, { method: req.method, conversationId, config: gateConfig.config, hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
+      sendJson(res, answer.status, answer.body);
       return;
     }
   }
@@ -5899,33 +5935,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
     // The working note of one conversation (#317 phase 2, PR 2; #201), by its session key: the items
     // with their citations, and how many owner messages wait for the next update.
+    // The default store only, through the one sink (#531): a User agent's note is read on its owner's route, by
+    // conversation (/user/agents/<ua-id>/conversations/<id>/working-note), so a key naming one finds nothing here.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     const sessionKey = url.searchParams.get("sessionKey");
     if (!isWorkingNoteSessionKey(sessionKey)) {
       sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
       return;
     }
     // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
-    let peek: ReturnType<typeof peekWorkingNote>;
-    try {
-      peek = peekWorkingNote(sessionKey, paths);
-    } catch {
-      sendJson(res, 503, { ok: false, error: "the working note could not be read" });
-      return;
-    }
-    const state = peek.state;
-    sendJson(res, 200, {
-      ok: true,
-      sessionKey,
-      exists: peek.exists,
-      ...(peek.corrupt ? { corrupt: true } : {}),
-      enabled: workingNotePlacementOn(gateConfig.config),
-      backgroundUpdates: workingNoteOn(gateConfig.config),
-      implicitLearning: implicitLearningOn(gateConfig.config),
-      decisionModel: decisionModelStatus(gateConfig.config),
-      items: state.items,
-      pending: state.pending.length,
-      ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
-    });
+    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));
+    sendJson(res, answer.status, answer.body);
     return;
   }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
