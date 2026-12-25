@@ -48,7 +48,10 @@ anchors_only || echo "unmutated copy: smoke passes"
 #
 # Every turn reads the knowledge bases knowledgebasesForTurn (turn.ts) decides. W1, W2, W5 to W10, W13, W15, W17, W18,
 # W21 and W27 break that decision; W28 the recall reader (load.ts); W3, W4, W14, W16, W19, W20 and W22 to W26 kb_search's
-# own reads (kb-search-tool.ts); W11 and W12 add a reader the allowlist doesn't have (R1). W13, W15 and W17 keep the
+# own reads (kb-search-tool.ts); W11, W12, W43 and W44 add a reader the allowlist doesn't have (R1). W29, W30 and W39
+# break the default store's folders (K6); W31 to W33 the readers' refusal of other objects (K10); W34 and W35 the grants
+# (K4, K5); W36, W37 and W40 to W42 the rule that a User agent's knowledge base reads only files in its own sources/
+# (K9); W38 kb_search's call-time read (K11). W13, W15 and W17 keep the
 # agent's own Documents and add one more folder beside it with the product's own "kb:" ids (each seeded source has its
 # own file name, so nothing is dropped as a copy): only a check that the other folder is never read can catch them.
 MUTANTS=""
@@ -63,7 +66,7 @@ W7 the install's Documents is never read through a grant|packages/mindstone-core
 W8 a link in the agent's own Documents is never followed|packages/mindstone-core/src/knowledgebase/turn.ts|      only: [SHARED_DOCUMENTS_KB.id],\n      noLinks: true,|      only: [SHARED_DOCUMENTS_KB.id],\n      noLinks: false,|FAIL K7: recall followed a link
 W9 the default store's recall keeps a workflow step's list|packages/mindstone-core/src/knowledgebase/turn.ts|      only: list(components.globalKnowledgebases),\n      step: list(components.stepKnowledgebases),|      only: list(components.globalKnowledgebases),|FAIL K6: a workflow step's list no longer narrows
 W10 a User store reads no knowledge base for any audience but its owner's|packages/mindstone-core/src/knowledgebase/turn.ts|  if (off {PIPE}{PIPE} audience !== "agent_owner") return made({ store: "user", folders: [], settings });|  if (off) return made({ store: "user", folders: [], settings });|FAIL K8: a User store with the audience owner reads knowledge bases
-W11 a turn reader can't read knowledge bases outside the turn's one decision|packages/mindstone-gateway/src/index.ts|            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder }),|            knowledgebases: (void knowledgebasesDirFromConfig(input.config), createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder })),|FAIL R1: a KB reader outside the allowlist: packages/mindstone-gateway/src/index.ts knowledgebasesDirFromConfig: 6 call(s)
+W11 a turn reader can't read knowledge bases outside the turn's one decision|packages/mindstone-gateway/src/index.ts|            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder }),|            knowledgebases: (void knowledgebasesDirFromConfig(input.config), createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder })),|FAIL R1: a KB reader outside the allowlist: packages/mindstone-gateway/src/index.ts knowledgebasesDirFromConfig: 7 reference(s), the list allows 6
 W12 a new module can't read knowledge bases unlisted|packages/mindstone-gateway/src/kb-extra.ts|{NEWFILE}|import { discoverMindStoneKnowledgebases } from "@mindstone-agent/core";\n\n/** The knowledge base ids in a folder. */\nexport function knowledgebaseIdsIn(dir: string): string[] {\n  return discoverMindStoneKnowledgebases(dir).map((kb) => kb.id);\n}\n|FAIL R1: a KB reader outside the allowlist: packages/mindstone-gateway/src/kb-extra.ts discoverMindStoneKnowledgebases
 W13 another User's Documents never reach a User agent beside its own|packages/mindstone-core/src/knowledgebase/turn.ts|      searchCommand: "kb_search",\n    });\n  }\n  // The install's Documents KB is the Admin's own documents|      searchCommand: "kb_search",\n    });\n    folders.push({ kind: "own_documents", dir: documentsKbRoot(config, paths) + "/../../ua-b1/knowledgebases", only: [SHARED_DOCUMENTS_KB.id], noLinks: true, ownFilesOnly: true, idPrefix: "kb:", label: "Knowledgebase", titleTag: "KB", searchCommand: "kb_search" });\n  }\n  // The install's Documents KB is the Admin's own documents|FAIL K1: User one's agent recalled another User's Documents
 W14 kb_search finds a User agent's own document|packages/mindstone-gateway/src/kb-search-tool.ts|      let documents = recall.documents;|      let documents = turn.knowledgebases.store === "user" ? [] : recall.documents;|FAIL K2: kb_search did not find the agent's own document
@@ -80,8 +83,33 @@ W24 kb_search names a User agent's Documents from its own folder, never another 
 W25 kb_search never falls back to the install's Documents for an agent with no Documents KB|packages/mindstone-gateway/src/kb-search-tool.ts|  return discoverKnowledgebaseRecall(turn.knowledgebases, embedder ? { embedder } : {});{ALSO}  loadMindStoneKnowledgebase,\n|  if (turn.knowledgebases.store === "user" && !turn.knowledgebases.folders.some((folder) => loadMindStoneKnowledgebase(folder.dir, "documents").ok)) return discoverKnowledgebaseRecall(knowledgebasesForTurn({ config: turn.config, paths: defaultAgentPaths(), audience: "owner", components: { globalKnowledgebases: ["documents"] } }));\n  return discoverKnowledgebaseRecall(turn.knowledgebases, embedder ? { embedder } : {});{ALSO}  loadMindStoneKnowledgebase,\n  knowledgebasesForTurn,\n  defaultAgentPaths,\n|FAIL K2: kb_search for an agent with no Documents of its own returned the install's Documents
 W26 kb_search searches a User agent's Documents whose kb.json is as the upload route writes it|packages/mindstone-gateway/src/kb-search-tool.ts|    const kb = loaded?.ok ? loaded.kb : undefined;|    const kb = loaded?.ok ? loaded.kb : undefined;\n    if ((dir ?? "").includes("/agents/") && !kb?.description) continue;|FAIL K2: kb_search for User two's agent did not find its own document
 W27 a User agent's Documents reads only its own files, never a folder or URL source its kb.json names|packages/mindstone-core/src/knowledgebase/turn.ts|      ownFilesOnly: true,|      ownFilesOnly: false,|FAIL K9: the agent's own Documents recalled a folder source its kb.json names
-W28 the recall reader leaves out folder and URL sources where the turn says so|packages/mindstone-core/src/knowledgebase/load.ts|      if (options.ownFilesOnly && externalSourceEntry(entry)) continue;\n||FAIL K9: the agent's own Documents recalled a folder source its kb.json names
+W28 the recall reader leaves out entries of folder and URL sources where the turn says so|packages/mindstone-core/src/knowledgebase/load.ts|(externalSourceEntry(entry) {PIPE}{PIPE} !ownSourceFile(loaded.kb.sourcesDir, entry, own))|!ownSourceFile(loaded.kb.sourcesDir, entry, own)|FAIL K9: the agent's own Documents recalled an entry named as a URL source
+W29 the default store reads a KB with a link in it as before|packages/mindstone-core/src/knowledgebase/turn.ts|      noLinks: false,|      noLinks: true,|FAIL K6: the data dir's folder: the default store's recall documents are not the ones its folders hold
+W30 the default store reads folder and URL sources and linked source files as before|packages/mindstone-core/src/knowledgebase/turn.ts|      noLinks: false,\n      ownFilesOnly: false,|      noLinks: false,\n      ownFilesOnly: true,|FAIL K6: the data dir's folder: the default store's recall documents are not the ones its folders hold
+W31 the readers refuse knowledge bases knowledgebasesForTurn did not make|packages/mindstone-core/src/knowledgebase/load.ts|  if (!madeByKnowledgebasesForTurn(sources)) throw new TypeError("knowledge bases not decided by knowledgebasesForTurn are refused");\n||FAIL K10: discoverKnowledgebaseRecall read a spread copy with the install folder added
+W32 a turn that widens its knowledge bases with a spread copy is refused at the reader|packages/mindstone-gateway/src/index.ts|            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder }),|            knowledgebases: createKnowledgebaseRecallProvider(capabilities ? { ...turnKnowledgebases, folders: [...turnKnowledgebases.folders, { ...turnKnowledgebases.folders[0], dir: turnKnowledgebases.folders[0].dir + "/../../../knowledgebases" }] } : turnKnowledgebases, { embedder }),|FAIL K1: control: the turn was not answered
+W33 the output of knowledgebasesForTurn is frozen through its lists|packages/mindstone-core/src/knowledgebase/turn.ts|    ...(folder.only ? { only: Object.freeze([...folder.only]) } : {}),|    ...(folder.only ? { only: [...folder.only] } : {}),|FAIL K10: the output of knowledgebasesForTurn could be changed in place: a KB id pushed into its own Documents list
+W34 with no grant given no persona private KB reaches a User store|packages/mindstone-core/src/knowledgebase/turn.ts|  return made({ store: "user", folders, settings });|  if (!grants && components.privateKnowledgebases) folders.push({ kind: "persona_private", dir: components.privateKnowledgebases.dir, noLinks: true, ownFilesOnly: false, idPrefix: `pkb:${components.privateKnowledgebases.personaId}:`, label: "Persona private knowledgebase", titleTag: "Persona KB", searchCommand: "kb_search", personaId: components.privateKnowledgebases.personaId });\n  return made({ store: "user", folders, settings });|FAIL K4: with no grant given and a persona's private KB in its components
+W35 a granted install KB is read with links refused|packages/mindstone-core/src/knowledgebase/turn.ts|      only: granted,\n      noLinks: true,|      only: granted,\n      noLinks: false,|FAIL K5: a granted install knowledge base whose index.json is a link was read
+W36 an entry named as a folder or URL source is left out without an origin|packages/mindstone-core/src/knowledgebase/load.ts|  return entry.origin !== undefined {PIPE}{PIPE} /^(folder{PIPE}url):/.test(entry.sourcePath);|  return entry.origin !== undefined;|FAIL K9: the agent's own Documents recalled an entry named as a URL source
+W37 an entry with an origin is left out without a source prefix|packages/mindstone-core/src/knowledgebase/load.ts|  return entry.origin !== undefined {PIPE}{PIPE} /^(folder{PIPE}url):/.test(entry.sourcePath);|  return /^(folder{PIPE}url):/.test(entry.sourcePath);|FAIL K9: the agent's own Documents recalled an entry with an origin
+W38 kb_search reads the turn's folders again at call time|packages/mindstone-gateway/src/kb-search-tool.ts|      const recall = turnRecall(turn, embedder);|      const recall = offered;|FAIL K11: kb_search at call time did not find a document added
+W39 the default store's step ids are matched against the install folder|packages/mindstone-core/src/knowledgebase/turn.ts|    return made({ store: "default", folders, installDir, settings });|    return made({ store: "default", folders, settings });|FAIL K6: the data dir's folder: the step ids are matched against
+W40 a User agent's Documents reads only source files of its own|packages/mindstone-core/src/knowledgebase/load.ts|(externalSourceEntry(entry) {PIPE}{PIPE} !ownSourceFile(loaded.kb.sourcesDir, entry, own))|externalSourceEntry(entry)|FAIL K9: the agent's own Documents recalled a source file that is a link to the host
+W41 a source file that is a link is not its own, even inside its sources folder|packages/mindstone-core/src/knowledgebase/load.ts|      const stats = lstatSync(path);\n      own = stats.isFile() && !stats.isSymbolicLink();|      const stats = statSync(path);\n      own = stats.isFile();|FAIL K9: the agent's own Documents recalled a source file that is a link inside its own sources folder
+W42 a source file under a linked folder is not its own|packages/mindstone-core/src/knowledgebase/load.ts|      if (own) own = realpathSync.native(path).startsWith(realpathSync.native(sourcesDir) + sep);\n||FAIL K9: the agent's own Documents recalled a source file under a folder that is a link to the host
+W43 a new module can't read knowledge bases unlisted through a namespace import|packages/mindstone-gateway/src/kb-namespace.ts|{NEWFILE}|import * as core from "@mindstone-agent/core";\n\n/** The knowledge base ids in a folder. */\nexport function knowledgebaseIdsIn(dir: string): string[] {\n  return core.discoverMindStoneKnowledgebases(dir).map((kb) => kb.id);\n}\n|FAIL R1: a KB reader outside the allowlist: packages/mindstone-gateway/src/kb-namespace.ts discoverMindStoneKnowledgebases
+W44 kb_search can't decide its knowledge bases again unlisted|packages/mindstone-gateway/src/kb-search-tool.ts|      const recall = turnRecall(turn, embedder);|      const recall = turn.knowledgebases.store === "user" ? discoverKnowledgebaseRecall((await import("@mindstone-agent/core")).knowledgebasesForTurn({ config: turn.config, paths: turn.paths as never, audience: turn.audience, components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } }), embedder ? { embedder } : {}) : turnRecall(turn, embedder);|FAIL R1: a KB reader outside the allowlist: packages/mindstone-gateway/src/kb-search-tool.ts knowledgebasesForTurn
 EOT
+# The files {NEWFILE} mutants make, from the list itself: each is removed before every mutant and at the end.
+NEW_FILES=()
+while IFS='|' read -r _ new_file new_find _; do
+  [[ "${new_find}" == "{NEWFILE}" ]] && NEW_FILES+=("${new_file}")
+done <<<"${MUTANTS}"
+remove_new_files() {
+  local new_file
+  for new_file in ${NEW_FILES[@]+"${NEW_FILES[@]}"}; do rm -f "${WORK}/tree/${new_file}"; done
+}
 killed=0
 ran=0
 survived=()
@@ -93,8 +121,8 @@ while IFS='|' read -r name file find replace expect; do
   if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
   ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
-  # A file a mutant added is removed: the rsync above puts back changed files, never removes added ones.
-  rm -f "${WORK}/tree/packages/mindstone-gateway/src/kb-extra.ts"
+  # Every file a mutant adds is removed: the rsync above puts back changed files, never removes added ones.
+  remove_new_files
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import os, sys
 path = sys.argv[1]
@@ -152,7 +180,7 @@ PY
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish user-agent-kb "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
-rm -f "${WORK}/tree/packages/mindstone-gateway/src/kb-extra.ts"
+remove_new_files
 # A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
 if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
 

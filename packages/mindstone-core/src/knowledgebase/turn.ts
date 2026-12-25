@@ -7,8 +7,9 @@ import { SHARED_DOCUMENTS_KB, documentsKbRoot } from "./shared.js";
 
 /**
  * The knowledge bases a turn reads (#530): the one place that decides them, from the turn's agent store. KB recall,
- * `kb_search` and the core chat turn read only what this returns (discoverKnowledgebaseRecall and
- * createKnowledgebaseRecallProvider take nothing else), so a reader added later can't pick a folder of its own.
+ * `kb_search` and the core chat turn read only what this returns. discoverKnowledgebaseRecall and
+ * createKnowledgebaseRecallProvider take only an object this function made: each one is recorded here when it is made,
+ * frozen through its lists, and the readers refuse any other object (a copy, a spread with more folders, a literal).
  *
  * - The default store (the default agent and every configured agent): the install's knowledge bases folder with the
  *   persona's list and a workflow step's narrowing, then the persona's private knowledge bases when the turn has
@@ -16,7 +17,8 @@ import { SHARED_DOCUMENTS_KB, documentsKbRoot } from "./shared.js";
  * - A User agent's store: only with the audience `agent_owner`, which is the only audience such a turn has; any other
  *   audience gets no knowledge base at all. Its own Documents knowledge base (`documentsKbRoot`, the folder the
  *   upload routes write), read with links refused and with only the documents in its own folder: folder and URL
- *   sources its kb.json may name are left out. Then the install knowledge bases its grant names, never the install's
+ *   sources its kb.json may name are left out, and so is a source file that is a link or resolves outside its own
+ *   `sources` folder. Then the install knowledge bases its grant names, never the install's
  *   Documents knowledge base. The turn's persona lists and private knowledge bases are never read for it: what a
  *   User agent may have beyond its own Documents comes only through its grants.
  * - `knowledgebases.recall.enabled: false` leaves every store with none.
@@ -51,7 +53,10 @@ export type TurnKnowledgebaseFolder = {
   readonly step?: readonly string[];
   /** A KB with a link in it is left out. */
   readonly noLinks: boolean;
-  /** Only documents in the KB's own `sources` folder: folder and URL sources in its kb.json are left out. */
+  /**
+   * Only documents in the KB's own `sources` folder: folder and URL sources in its kb.json are left out, and so is a
+   * source file that is a link, that resolves outside that folder, or that isn't there.
+   */
   readonly ownFilesOnly: boolean;
   readonly idPrefix: string;
   readonly label: string;
@@ -84,8 +89,23 @@ export type TurnKnowledgebasesInput = {
   grants?: TurnKnowledgebaseGrants;
 };
 
+/** Every output knowledgebasesForTurn made, and only those: what the readers accept. */
+const madeHere = new WeakSet<object>();
+
 function made(value: Omit<TurnKnowledgebases, typeof turnKnowledgebasesBrand>): TurnKnowledgebases {
-  return Object.freeze({ ...value, folders: Object.freeze(value.folders.map((folder) => Object.freeze({ ...folder }))) }) as TurnKnowledgebases;
+  const folders = Object.freeze(value.folders.map((folder) => Object.freeze({
+    ...folder,
+    ...(folder.only ? { only: Object.freeze([...folder.only]) } : {}),
+    ...(folder.step ? { step: Object.freeze([...folder.step]) } : {}),
+  })));
+  const output = Object.freeze({ ...value, settings: Object.freeze({ ...value.settings }), folders }) as TurnKnowledgebases;
+  madeHere.add(output);
+  return output;
+}
+
+/** Whether knowledgebasesForTurn made this object: the readers read nothing from any other. */
+export function madeByKnowledgebasesForTurn(value: unknown): value is TurnKnowledgebases {
+  return typeof value === "object" && value !== null && madeHere.has(value);
 }
 
 const list = (ids: readonly string[] | undefined): readonly string[] | undefined => (ids ? Object.freeze([...ids]) : undefined);

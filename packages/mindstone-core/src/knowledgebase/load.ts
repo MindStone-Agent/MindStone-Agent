@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "../memory/embedding.js";
 import type { MemoryDocument } from "../memory/types.js";
@@ -16,7 +16,7 @@ import type {
   MindStoneKnowledgebaseCatalog,
   MindStoneKnowledgebaseSummary,
 } from "./types.js";
-import type { TurnKnowledgebases } from "./turn.js";
+import { madeByKnowledgebasesForTurn, type TurnKnowledgebases } from "./turn.js";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts, type KbDocumentPart } from "./chunks.js";
 import { uploadedDocumentHeader } from "./documents.js";
 import { questionWords, wordMatchScore } from "./words.js";
@@ -849,6 +849,26 @@ function externalSourceEntry(entry: MindStoneKbIndexEntry): boolean {
 }
 
 /**
+ * Whether an index entry's source file is the KB's own (#530): a file, not a link, really inside its `sources` folder
+ * (a folder above it that is a link to elsewhere is caught by the real path). Missing or unreadable: not its own.
+ */
+function ownSourceFile(sourcesDir: string, entry: MindStoneKbIndexEntry, seen: Map<string, boolean>): boolean {
+  let own = seen.get(entry.sourcePath);
+  if (own === undefined) {
+    try {
+      const path = join(sourcesDir, entry.sourcePath);
+      const stats = lstatSync(path);
+      own = stats.isFile() && !stats.isSymbolicLink();
+      if (own) own = realpathSync.native(path).startsWith(realpathSync.native(sourcesDir) + sep);
+    } catch {
+      own = false;
+    }
+    seen.set(entry.sourcePath, own);
+  }
+  return own;
+}
+
+/**
  * Whether an index entry's document is gone (#279): a part of an uploaded
  * document whose stored file is no longer under `sources/`. A removed
  * document stops being recalled and searched at once, before the index is
@@ -1000,6 +1020,8 @@ export function discoverKnowledgebaseRecallDocuments(sources: TurnKnowledgebases
 
 /** The recall documents, plus each one's entry vectors where the KB has usable ones (#125 §5). */
 export function discoverKnowledgebaseRecall(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions = {}): KnowledgebaseRecall {
+  // Only what knowledgebasesForTurn made: a copy or a spread with other folders is refused before anything is read.
+  if (!madeByKnowledgebasesForTurn(sources)) throw new TypeError("knowledge bases not decided by knowledgebasesForTurn are refused");
   const loaders: VectorLoader[] = [];
   let vectors: Map<string, KnowledgebaseDocumentVectors> | undefined;
   const dirs = new Map<string, string>();
@@ -1061,10 +1083,11 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
     const forVectors: Array<{ id: string; entries: MindStoneKbIndexEntry[]; lines: string[]; header: string[]; footer: string[] }> = [];
     const bySource = new Map<string, MindStoneKbIndexEntry[]>();
     const gone = new Map<string, boolean>();
+    const own = new Map<string, boolean>();
     for (const entry of index.entries) {
       // A removed document's parts are in the index until it is made again: never recalled meanwhile.
       if (uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone)) continue;
-      if (options.ownFilesOnly && externalSourceEntry(entry)) continue;
+      if (options.ownFilesOnly && (externalSourceEntry(entry) || !ownSourceFile(loaded.kb.sourcesDir, entry, own))) continue;
       const list = bySource.get(entry.sourcePath) ?? [];
       list.push(entry);
       bySource.set(entry.sourcePath, list);
